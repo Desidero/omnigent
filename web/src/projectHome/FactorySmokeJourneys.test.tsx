@@ -296,6 +296,8 @@ function serve({
       return json({
         hosts: [{ host_id: "intake-host", name: "Synthetic host", status: "online" }],
       });
+    // The project's Account menu.
+    if (path === "/v1/hosts/intake-host/providers") return json({ providers: [] });
     if (path === "/v1/hosts/intake-host/filesystem")
       return json({
         data: [{ name: "repo", path: "/work/repo", type: "directory" }],
