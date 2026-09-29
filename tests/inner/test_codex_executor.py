@@ -5281,21 +5281,116 @@ def test_populate_codex_home_config_does_not_overwrite_existing(tmp_path: Path) 
     previous partial start), it is not replaced.
 
     Guards against double-start races or manual overrides placed
-    in the temp dir before the populator runs.
+    in the temp dir before the populator runs. A login file of unknown
+    origin is replaced: it may be another account's.
     """
-    from omnigent.inner.codex_executor import _populate_codex_home_config
+    from omnigent.inner.codex_executor import (
+        _CODEX_HOME_SOURCE_RECORD,
+        _populate_codex_home_config,
+    )
 
     source = tmp_path / "real_codex_home"
     source.mkdir()
     (source / "auth.json").write_text('{"new": true}')
+    (source / "config.toml").write_text('model = "new"\n')
     target = tmp_path / "temp_codex_home"
     target.mkdir()
-    (target / "auth.json").write_text('{"old": true}')
+    (target / "config.toml").write_text('model = "old"\n')
 
     _populate_codex_home_config(target, source)
+    assert (target / "config.toml").read_text() == 'model = "old"\n'
 
-    assert (target / "auth.json").read_text() == '{"old": true}'
+    # Where linking fails the login is copied; it stays while it is the source's.
+    (target / "auth.json").unlink()
+    (target / "auth.json").write_text('{"new": true}')
+    _populate_codex_home_config(target, source)
     assert not (target / "auth.json").is_symlink()
+    assert (target / "config.toml").read_text() == 'model = "old"\n'
+
+    # So does a login made in the session when the source has none.
+    (source / "auth.json").rename(source / "logged-out")
+    (target / "auth.json").write_text('{"in-session": true}')
+    _populate_codex_home_config(target, source)
+    assert (target / "auth.json").read_text() == '{"in-session": true}'
+    (source / "logged-out").rename(source / "auth.json")
+
+    (target / _CODEX_HOME_SOURCE_RECORD).unlink()
+    _populate_codex_home_config(target, source)
+    assert (target / "auth.json").read_text() == '{"new": true}'
+    assert (target / "auth.json").is_symlink()
+    assert (target / "config.toml").read_text() == 'model = "new"\n'
+
+
+@pytest.mark.parametrize(
+    "older_home", [None, "unrecorded", "auth-elsewhere", "auth-copied", "mcp-login-elsewhere"]
+)
+def test_populate_codex_home_config_follows_a_changed_source(
+    tmp_path: Path, older_home: str | None
+) -> None:
+    """A reused private home moves to the new login directory with its rollouts."""
+    from omnigent.inner.codex_executor import (
+        _CODEX_HOME_SOURCE_RECORD,
+        _populate_codex_home_config,
+    )
+
+    sources = {name: tmp_path / name for name in ("first", "second")}
+    for name, source in sources.items():
+        (source / "rules").mkdir(parents=True)
+        (source / "auth.json").write_text(name)
+        (source / ".credentials.json").write_text(name)
+        (source / "config.toml").write_text(f'[mcp_servers.{name}]\ncommand = "{name}"\n')
+        (source / "AGENTS.md").write_text(name)
+        (source / "hooks.json").write_text(name)
+    (sources["first"] / "AGENTS.override.md").write_text("first")
+    home = tmp_path / "private"
+    rollout = home / "sessions" / "2026" / "rollout-1.jsonl"
+    rollout.parent.mkdir(parents=True)
+    rollout.write_text("history")
+
+    _populate_codex_home_config(home, sources["first"])
+    # Startup replaces the hooks link with a file that merges the user's hooks.
+    (home / "hooks.json").unlink()
+    (home / "hooks.json").write_text("first merged")
+    (home / "models_cache.json").write_text("first")
+    (home / ".omnigent-developer-instructions-state.toml").write_text("base = 'first'")
+    if older_home == "unrecorded":
+        (home / _CODEX_HOME_SOURCE_RECORD).unlink()
+    elif older_home is not None:
+        # An earlier build recorded the new source but only added missing links.
+        (home / _CODEX_HOME_SOURCE_RECORD).write_text(f"{sources['second']}\n")
+        if older_home == "auth-copied":
+            (home / "auth.json").unlink()
+            (home / "auth.json").write_text("first")
+        if older_home in ("auth-elsewhere", "auth-copied"):
+            (home / ".credentials.json").unlink()
+            (home / ".credentials.json").hardlink_to(sources["second"] / ".credentials.json")
+        else:
+            (home / "auth.json").unlink()
+            (home / "auth.json").symlink_to(sources["second"] / "auth.json")
+    _populate_codex_home_config(home, sources["second"])
+
+    for name in ("auth.json", ".credentials.json", "AGENTS.md", "hooks.json"):
+        assert (home / name).read_text() == "second", name
+    assert (home / "rules").resolve() == (sources["second"] / "rules").resolve()
+    assert "[mcp_servers.second]" in (home / "config.toml").read_text()
+    assert "first" not in (home / "config.toml").read_text()
+    for name in (
+        "AGENTS.override.md",
+        "models_cache.json",
+        ".omnigent-developer-instructions-state.toml",
+    ):
+        assert not (home / name).is_symlink() and not (home / name).exists(), name
+    assert rollout.read_text() == "history"
+
+    # The same source again keeps the session's own edits.
+    (home / "config.toml").write_text('model = "picked-in-session"\n')
+    _populate_codex_home_config(home, sources["second"])
+    assert "picked-in-session" in (home / "config.toml").read_text()
+
+    # A source that is gone leaves no account behind.
+    _populate_codex_home_config(home, tmp_path / "missing")
+    assert not (home / "auth.json").is_symlink() and not (home / ".credentials.json").exists()
+    assert rollout.exists()
 
 
 @pytest.mark.parametrize(
