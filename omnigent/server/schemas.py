@@ -502,6 +502,9 @@ class AgentObject(BaseModel):
         the user's Claude settings and user-scope MCP servers. ``False`` when the
         spec's ``skills: none`` runs the CLI with no setting sources; ``True``
         when the bundle cannot be loaded.
+    :param pins_credential: Whether the spec names its own credential, so a session
+        for this agent refuses a ``provider_override``. ``False`` when the bundle
+        cannot be loaded.
     :param policies: Guardrails policies declared on the agent.
         Each entry summarises the policy name, type, and
         phases. Empty list when the spec declares no policies
@@ -544,6 +547,7 @@ class AgentObject(BaseModel):
     mcp_servers: list[MCPServerSummary] = Field(default_factory=list)
     mcp_servers_editable: bool = False
     loads_user_settings: bool = True
+    pins_credential: bool = False
     mcp_registry_editable: bool = False
     policies: list[PolicySummary] = Field(default_factory=list)
     skills: list[SkillSummary] = Field(default_factory=list)
@@ -1911,6 +1915,13 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
         sessions, which keep their own permission rules, and for harnesses
         without such a mode. A CLI that refuses the mode at launch, as Claude
         Code does when its settings turn auto mode off, starts in its default.
+    :param provider_override: Optional name of a ``providers:`` entry on the
+        session's host, e.g. ``"claude-max2"`` for a second Claude
+        subscription account. The host validates it against its providers
+        for the session's harness family when launching the runner, and a
+        missing login fails the launch. ``None`` uses the family default.
+        Create-time only; host-bound sessions only. Sub-agents inherit it
+        when they run in the same family.
     :param smart_routing_message: The user's first-message text, used to
         route the harness at create time. Only read on the top-level
         Smart Routing path (``harness_override: "auto"`` on a native
@@ -1959,6 +1970,7 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     cost_control_mode_override: str | None = None
     subagent_routing_override: str | None = None
     harness_override: str | None = None
+    provider_override: str | None = None
     smart_routing_message: str | None = None
 
     @model_validator(mode="after")
@@ -2146,6 +2158,9 @@ class SessionCreateMetadata(_SandboxProfileSelection):
         the JSON create's ``model_override``, so the bundle's model stays
         its default. Validated against the shared model-id charset.
         ``None`` means use the agent default.
+    :param provider_override: The host provider the session runs on, as on the
+        JSON create, e.g. ``"claude-max2"``. Requires ``host_id``; a child
+        upload cannot set it.
     :param host_id: Optional host to launch the runner on, e.g.
         ``"host_a1b2c3d4..."``. When set, the server generates a
         binding token, writes the expected runner_id to the session
@@ -2197,6 +2212,7 @@ class SessionCreateMetadata(_SandboxProfileSelection):
     labels: dict[str, str] = Field(default_factory=dict)
     reasoning_effort: str | None = None
     model_override: str | None = None
+    provider_override: str | None = None
     host_id: str | None = None
     # A managed create's ``host_id``, moved here at validation (mirrors SessionCreateRequest).
     requested_host_id: SkipJsonSchema[str | None] = None
@@ -2623,6 +2639,8 @@ class SessionResponse(BaseModel):
         a row created before this became explicit inherits nothing.
         Stamped ``"on"`` at create for Smart Routing sessions; also set
         via ``PATCH /v1/sessions/{id}``.
+    :param provider_override: The host provider the session was created on,
+        e.g. ``"claude-max2"``; ``None`` for the family default.
     :param share_workspace_files: Whether the owner opted into letting
         view-level collaborators browse the workspace (Files/Changes/GitHub
         surfaces). ``False`` by default — read grants share the conversation
@@ -2814,6 +2832,7 @@ class SessionResponse(BaseModel):
     harness: str | None = None
     permission_mode: str | None = None
     model_override: str | None = None
+    provider_override: str | None = None
     cost_control_mode_override: str | None = None
     subagent_routing_override: str | None = None
     share_workspace_files: bool = False

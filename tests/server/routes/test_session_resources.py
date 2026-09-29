@@ -262,6 +262,12 @@ class _ConversationStore:
             conv.git_branch = git_branch
         return conv
 
+    def set_provider_override(self, conversation_id: str, provider: str | None) -> Conversation:
+        """Set the provider a conversation runs on."""
+        conv = self._conversations[conversation_id]
+        conv.provider_override = provider
+        return conv
+
     def append(
         self,
         conversation_id: str,
@@ -2395,6 +2401,7 @@ async def test_transfer_terminal_authorizes_sessions_and_proxies_to_runner(
     source.host_id = "host_arca"
     source.workspace = "/home/alice/workspace"
     source.git_branch = "feature/clear"
+    source.provider_override = "codex-alt"
     terminal_resource = {
         "id": "terminal_bash_s1",
         "object": "session.resource",
@@ -2437,6 +2444,8 @@ async def test_transfer_terminal_authorizes_sessions_and_proxies_to_runner(
     assert target.host_id == "host_arca"
     assert target.workspace == "/home/alice/workspace"
     assert target.git_branch == "feature/clear"
+    # A relaunch of the replacement must not fall back to the default account.
+    assert target.provider_override == "codex-alt"
 
 
 @pytest.mark.asyncio

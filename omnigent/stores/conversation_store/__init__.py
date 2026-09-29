@@ -1140,6 +1140,7 @@ class ConversationStore(ABC):
         subagent_routing_override: str | None = None,
         harness_override: str | None = None,
         side_chat_parent_id: str | None = None,
+        provider_override: str | None = None,
     ) -> Conversation:
         """
         Create a new conversation. Generates a unique
@@ -1205,6 +1206,7 @@ class ConversationStore(ABC):
         :param side_chat_parent_id: The session whose Workspace rail lists this
             conversation as a side chat, e.g. ``"conv_abc123"``; ``None`` for
             anything else.
+        :param provider_override: Optional host provider the session runs on.
         :returns: The newly created :class:`Conversation`.
         :raises NameAlreadyExistsError: If
             ``parent_conversation_id`` is not ``None`` and a
@@ -1969,6 +1971,19 @@ class ConversationStore(ABC):
         including the ordinary archive labels.
         """
         raise NotImplementedError
+
+    def set_provider_override(
+        self, conversation_id: str, provider: str | None
+    ) -> Conversation | None:
+        """Set the provider a session runs on, keeping its other overrides.
+
+        :param conversation_id: Conversation id, e.g. ``"conv_abc123"``.
+        :param provider: A ``providers:`` entry name, e.g. ``"claude-max2"``,
+            or ``None`` for the host default.
+        :returns: The updated conversation, or ``None`` if it does not exist.
+        :raises NotImplementedError: When the store cannot change it.
+        """
+        raise NotImplementedError("this store cannot change a session's provider")
 
     @abstractmethod
     def update_conversation_with_changes(

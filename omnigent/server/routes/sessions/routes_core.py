@@ -261,6 +261,7 @@ from omnigent.server.routes._sessions.helpers import (
     _require_codex_approval_mode_forward,
     _require_collaboration_mode_forward,
     _require_cost_control_label_authority,
+    _require_host_chooses_provider,
     _require_permission_mode_forward,
     _resolve_harness,
     _runner_supports_side_chat_settings,
@@ -278,6 +279,7 @@ from omnigent.server.routes._sessions.helpers import (
     _title_content_from_item,
     _validate_terminal_launch_args,
     _validated_cost_control_mode_override,
+    _validated_provider_override,
     _validated_subagent_routing_override,
     reconcile_orphaned_running_status,
     tunnel_is_local,
@@ -2084,6 +2086,7 @@ def register_core_routes(
                 ),
                 # The session had no runner bound, so nothing is superseded.
                 superseded_runner_ids=(),
+                provider=target.conv.provider_override,
             )
         )
         launch_timeout_s = resolve_launch_timeout_s()
@@ -3187,6 +3190,24 @@ def register_core_routes(
                 "This role's child",
             )
 
+        from omnigent.models.model_catalog import spec_harness
+
+        if parsed_metadata.provider_override is not None:
+            if parsed_metadata.parent_session_id is not None:
+                raise OmnigentError(
+                    "An uploaded sub-agent runs on its parent's provider. Create it from an "
+                    "existing agent to choose another.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            _validated_provider_override(
+                parsed_metadata.provider_override,
+                spec,
+                host_id=parsed_metadata.host_id,
+                host_type=parsed_metadata.host_type,
+                harness=spec_harness(spec),
+            )
+            _require_host_chooses_provider(request, parsed_metadata.host_id)
+
         # Caller-supplied external host: validate the workspace against
         # the uploaded spec's os_env boundary BEFORE creating the row
         # (mirroring the JSON path — a bad workspace never produces a
@@ -3264,7 +3285,6 @@ def register_core_routes(
             parent=inference_parent,
             model_override=parsed_metadata.model_override,
         )
-        from omnigent.models.model_catalog import spec_harness
         from omnigent.server.routes._session_harness_readiness import (
             require_codex_plan_launch_support,
             validate_create_harness_readiness,
@@ -3409,6 +3429,12 @@ def register_core_routes(
                             ),
                             remove_created_worktree,
                         )
+                if parsed_metadata.provider_override is not None:
+                    await asyncio.to_thread(
+                        conversation_store.set_provider_override,
+                        result.session_id,
+                        parsed_metadata.provider_override,
+                    )
                 if parsed_metadata.sibling_source_id is not None:
                     from omnigent.server.session_families import complete_sibling_creation
 
