@@ -1473,6 +1473,17 @@ session, or restarting the runner, drops it.
 It uses the existing compaction support in Claude SDK and native Claude, Codex,
 OpenCode, Cursor, Pi, Hermes, Qwen and Devin. Other harnesses return an error.
 
+`sys_session_list` can narrow its session view with `updated_after` (an
+ISO-8601 time; sessions active since then) and sort it with `order_by`
+(`created`, the default, or `updated`).
+`sys_session_get_history`
+returns the most recent items by default. With `order: "asc"` it reads forward
+from the first item, and `after` set to a `next_cursor` from an earlier read
+resumes just after it, so an agent can walk a long transcript in pages or pick
+up where its last run stopped. Results carry `next_cursor` and `has_more`
+(plus `has_older` on a most-recent read); a cursor that no longer resolves
+returns `invalid_cursor`.
+
 ## Complete example
 
 ```yaml
