@@ -2727,11 +2727,11 @@ def register_resources_routes(
         """
         Move a terminal resource to another session without closing it.
 
-        Used by native Claude ``/clear`` rotation: ownership changes
-        from the previous conversation to the fresh one while the tmux
-        pane keeps running. A successful transfer also carries the
-        source host, workspace, and git branch to the target because the
-        live terminal remains on that same placement. The caller must own
+        Used by native Claude ``/clear`` rotation and Codex's new thread:
+        ownership changes from the previous conversation to the fresh one
+        while the tmux pane keeps running. A successful transfer also
+        carries the source host, workspace, git branch and provider to the
+        target because the live terminal remains on that same placement. The caller must own
         both sessions and the source host.
 
         :param request: The incoming FastAPI request (for auth) with
@@ -2807,6 +2807,10 @@ def register_resources_routes(
                 conv.host_id,
                 conv.workspace,
                 conv.git_branch,
+            )
+            # The pane keeps the account it was started on, so relaunches must too.
+            await asyncio.to_thread(
+                conversation_store.set_provider_override, target_session_id, conv.provider_override
             )
 
         # Announce both sides back to back on the loop, as the synchronous calls

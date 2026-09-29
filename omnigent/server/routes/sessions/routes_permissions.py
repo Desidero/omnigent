@@ -455,6 +455,7 @@ def _to_agent_object(
     skills: list[SkillSummary] = []
     terminals: list[str] = []
     loads_user_settings = True
+    pins_credential = False
     # Harness/kind for the UI; None until the spec loads (mirrors the
     # GET /v1/agents catalog so both endpoints report it consistently).
     harness: str | None = None
@@ -486,6 +487,7 @@ def _to_agent_object(
                 if s.user_invocable
             ]
             loads_user_settings = loaded.spec.loads_user_settings
+            pins_credential = loaded.spec.executor.pins_credential
             from omnigent.mcp_selection import selected_mcp_spec
 
             # Only a caller who may edit this session's own agent sees full
@@ -539,4 +541,5 @@ def _to_agent_object(
         skills=skills,
         terminals=terminals,
         loads_user_settings=loads_user_settings,
+        pins_credential=pins_credential,
     )
