@@ -49,6 +49,7 @@ from omnigent.host.frames import (
     HostMcpToolsResultFrame,
     HostPluginsResultFrame,
     HostProbeAccountsFrame,
+    HostProvidersResultFrame,
     HostSetMcpServerEnabledResultFrame,
     HostSkillContentResultFrame,
     HostSkillsResultFrame,
@@ -259,6 +260,11 @@ def update_harness_accounts(conn: HostConnection, accounts: HarnessAccounts) -> 
     """Apply a successful account probe and record its per-connection age."""
     conn.hello.harness_accounts = dict(accounts)
     conn.harness_accounts_probed_at = time.monotonic()
+
+
+def _fail_pending_providers(conn: HostConnection) -> None:
+    """Fail provider listings as soon as their host disappears."""
+    _fail_pending_inventory(conn.pending_providers, conn.host_id)
 
 
 # How long a runner exit report stays answerable, and how many are kept.
@@ -529,6 +535,7 @@ class HostConnection:
     :param pending_mcp_servers: Per-``request_id`` futures for MCP inventory requests.
     :param pending_skill_content: Per-request futures for transient SKILL.md reads.
     :param pending_mcp_tools: Per-request futures for lazy MCP discovery.
+    :param pending_providers: Per-``request_id`` futures for provider listings.
     """
 
     workspace_id: int
@@ -656,6 +663,9 @@ class HostConnection:
         default_factory=dict
     )
     pending_mcp_servers: dict[str, asyncio.Future[HostMcpServersResultFrame]] = field(
+        default_factory=dict,
+    )
+    pending_providers: dict[str, asyncio.Future[HostProvidersResultFrame]] = field(
         default_factory=dict,
     )
     # Import streams one session per frame, so the tunnel pushes each onto a
@@ -838,6 +848,7 @@ class HostRegistry:
                 _fail_pending_clones(old)
                 _fail_pending_harness_rpcs(old)
                 _fail_pending_chrome_profile_rpcs(old)
+                _fail_pending_providers(old)
             self._hosts[key] = conn
             if hello.interactive_shells is not None:
                 self._interactive_shells[host_id] = normalize_interactive_shells(
@@ -925,6 +936,7 @@ class HostRegistry:
         _fail_pending_clones(removed)
         _fail_pending_harness_rpcs(removed)
         _fail_pending_chrome_profile_rpcs(removed)
+        _fail_pending_providers(removed)
         return True
 
     def mark_frame_seen(self, conn: HostConnection) -> bool:
