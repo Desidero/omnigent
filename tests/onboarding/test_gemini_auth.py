@@ -269,6 +269,7 @@ def test_keyring_login_uses_bounded_cli_probe(
         capture_output=True,
         text=True,
         cwd=None,
+        env=None,
     )
 
 
