@@ -261,6 +261,7 @@ async def test_presession_catalog_matches_filtered_invocations(
     spec = replace(
         loaded.spec,
         skills_filter=skill_filter,
+        executor=replace(loaded.spec.executor, profile="work" if memory_on else None),
         skills=[
             SkillSpec(name="bundled", description="Bundled precedence", content="Instructions"),
             SkillSpec(name="workflow", description="Custom workflow", content="Instructions"),
@@ -281,6 +282,7 @@ async def test_presession_catalog_matches_filtered_invocations(
     assert [s.name for s in session.skills] == ["bundled", "workflow"]
     # `skills: none` runs claude-sdk with no setting sources, so /mcp hides user servers.
     assert builtin.loads_user_settings is session.loads_user_settings is (skill_filter != "none")
+    assert builtin.pins_credential is session.pins_credential is memory_on
     discovery = HostSkillDiscovery(
         lambda _: pytest.fail("Pre-session discovery needs no bundle fetch")
     )

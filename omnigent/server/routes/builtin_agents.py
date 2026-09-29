@@ -111,6 +111,7 @@ def _to_agent_object(
     terminals: list[str] = []
     harness: str | None = None
     loads_user_settings = True
+    pins_credential = False
     # Prefer the stored entity's description; fall back to the spec's
     # top-level description when the stored value is unset (single-file
     # YAML agents don't persist it at registration today). Lets the
@@ -146,6 +147,7 @@ def _to_agent_object(
         # when the bundle can't be loaded (the except below).
         harness = loaded.spec.executor.harness_kind
         loads_user_settings = loaded.spec.loads_user_settings
+        pins_credential = loaded.spec.executor.pins_credential
     except Exception:  # spec load failure must not break the list
         _logger.debug(
             "Failed to load spec for agent %s; mcp_servers/skills will be empty",
@@ -163,6 +165,7 @@ def _to_agent_object(
         mcp_servers=mcp_servers,
         mcp_servers_editable=False,
         loads_user_settings=loads_user_settings,
+        pins_credential=pins_credential,
         skills=skills,
         terminals=terminals,
         # Seeded built-ins use a deterministic, name-derived id; an

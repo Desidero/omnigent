@@ -641,6 +641,11 @@ class ExecutorSpec:  # type: ignore[explicit-any]  # config: dict[str, Any] fiel
     auth: ApiKeyAuth | DatabricksAuth | ProviderAuth | None = None
 
     @property
+    def pins_credential(self) -> bool:
+        """Whether the spec names its own credential, in ``auth`` or a legacy ``profile``."""
+        return self.auth is not None or bool(self.profile or self.config.get("profile"))
+
+    @property
     def harness_kind(self) -> str:
         """
         The agent's harness/kind for display and discovery.
