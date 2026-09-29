@@ -383,6 +383,7 @@ from omnigent.server.routes._sessions.helpers import (
     _HostRunnerStopAttempt,
     _inheritable_parent_runner_id,
     _inherited_parent_permission_launch_args,
+    _inherited_provider_override,
     _invalidate_runner_backed_snapshot_state,
     _is_acp_executor_harness,
     _is_codex_native_subagent,
@@ -453,6 +454,7 @@ from omnigent.server.routes._sessions.helpers import (
     _repl_terminal_ui_labels,
     _require_declared_subagent,
     _require_external_status_forward,
+    _require_host_chooses_provider,
     _resolve_harness,
     _resolve_llm_model,
     _resolve_subagent_spec,
@@ -480,6 +482,7 @@ from omnigent.server.routes._sessions.helpers import (
     _validated_cost_control_mode_override,
     _validated_harness_override,
     _validated_harness_override_executor_type,
+    _validated_provider_override,
     _validated_subagent_routing_override,
     _wait_for_managed_runner_tunnel,
     _wait_for_runner_client,
@@ -2322,6 +2325,7 @@ def _build_session_response(
         harness=harness,
         permission_mode=session_permission_mode(conv, harness) if harness else None,
         model_override=conv.model_override,
+        provider_override=conv.provider_override,
         cost_control_mode_override=conv.cost_control_mode_override,
         subagent_routing_override=conv.subagent_routing_override,
         share_workspace_files=conv.share_workspace_files,
@@ -16847,6 +16851,29 @@ async def _create_session_from_existing_agent(
             _validated_harness_override, body.harness_override, agent
         )
 
+    provider_override = await asyncio.to_thread(
+        lambda: _validated_provider_override(
+            body.provider_override,
+            agent,
+            host_id=body.host_id,
+            host_type=body.host_type,
+            harness=selected_harness,
+            sub_agent_name=body.sub_agent_name,
+        )
+    )
+    if provider_override is not None:
+        _require_host_chooses_provider(request, body.host_id)
+    if provider_override is None and _parent_for_routing is not None:
+        # A sub-agent in the parent's family runs on the parent's account.
+        _parent = _parent_for_routing
+        provider_override = await asyncio.to_thread(
+            lambda: _inherited_provider_override(
+                _parent,
+                child_harness=selected_harness,
+                child_host_id=body.host_id,
+            )
+        )
+
     inference_snapshot = None
     from omnigent.server.runtime_compatibility import (
         registry_services,
@@ -17641,6 +17668,7 @@ async def _create_session_from_existing_agent(
                 "cost_control_mode_override": cost_control_mode_override,
                 "subagent_routing_override": subagent_routing_override,
                 "harness_override": harness_override,
+                "provider_override": provider_override,
             }
         )
         if body.sibling_source_id is not None and request.app.state.feature_flags.enabled(
@@ -17672,6 +17700,7 @@ async def _create_session_from_existing_agent(
                     cost_control_mode_override=cost_control_mode_override,
                     subagent_routing_override=subagent_routing_override,
                     harness_override=harness_override,
+                    provider_override=provider_override,
                     **snapshot_kwargs,
                 )
             )
