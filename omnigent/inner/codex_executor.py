@@ -233,9 +233,21 @@ _CODEX_HOME_SYMLINK_FILES = ("auth.json", ".credentials.json", "memories_1.sqlit
 # an ``O_NOFOLLOW`` open, which fails on a symlink (ELOOP). A hard link shares the
 # inode, so refreshes still reach the real home.
 _CODEX_HOME_HARDLINK_FILES = frozenset({".credentials.json"})
-# Unlike a symlink, a hard link records no path back to its source home, so the
-# private home records it here for nested launches to resolve.
+# The private home records its source home here, for nested launches to resolve and
+# for a relaunch to notice that the source changed.
 _CODEX_HOME_SOURCE_RECORD = ".omnigent-codex-source"
+# Regular files in a private home that hold one account's login, or are derived
+# from its config.
+_CODEX_HOME_ACCOUNT_FILES = (
+    "auth.json",
+    ".credentials.json",
+    "config.toml",
+    "hooks.json",
+    "models_cache.json",
+    ".omnigent-config-profile.toml",
+    ".omnigent-developer-instructions-state.toml",
+    ".omnigent-developer-instructions-base",
+)
 _CODEX_HOME_GLOBAL_INSTRUCTION_FILES = ("AGENTS.md", "AGENTS.override.md", "hooks.json")
 # Name of the hooks file inside a CODEX_HOME. Symlinked from the user's home
 # by default; generated as a merged regular file when subagent routing is on.
@@ -1211,28 +1223,26 @@ def _private_codex_home_config_source(path: Path) -> Path | None:
     """
     Infer the original config source from a private Codex home.
 
-    A parent Omnigent launch bridges ``auth.json`` and ``config.toml`` into
-    its private home as symlinks. If a nested launch inherits that private
-    ``CODEX_HOME``, those symlink targets are the only durable record of a
-    custom parent source, along with the source recorded beside a
-    hard-linked credential store.
+    A parent Omnigent launch records its source in the private home. A home
+    from before that record has only the targets of its bridged symlinks to
+    tell a nested launch which custom source it inherited.
 
     :param path: Private ``CODEX_HOME`` path, e.g.
         ``"/home/user/.omnigent/codex-native/<hash>/codex-home"``.
-    :returns: The shared parent directory of bridged config symlink targets,
-        or ``None`` if the private home has no usable source symlink.
+    :returns: The recorded source, else the shared parent directory of bridged
+        symlink targets, or ``None`` if the private home has neither.
     """
+    with suppress(OSError):
+        recorded = (path / _CODEX_HOME_SOURCE_RECORD).read_text().strip()
+        if recorded:
+            return Path(recorded)
     source_dirs: set[Path] = set()
     for filename in _CODEX_HOME_SYMLINK_FILES:
         config_file = path / filename
         if not config_file.is_symlink():
             continue
         with suppress(OSError):
-            source_dirs.add(config_file.resolve().parent)
-    with suppress(OSError):
-        recorded = (path / _CODEX_HOME_SOURCE_RECORD).read_text().strip()
-        if recorded:
-            source_dirs.add(Path(recorded))
+            source_dirs.add(config_file.readlink().parent.resolve())
     if len(source_dirs) == 1:
         return next(iter(source_dirs))
     return None
@@ -1260,6 +1270,71 @@ def _resolve_codex_home_config_source(source_dir: Path, home_codex_home: Path) -
             return private_source
         return home_codex_home
     return source_dir
+
+
+def _bridges_another_codex_login(target_dir: Path, source_dir: Path) -> bool:
+    """
+    Whether the private home's own login files belong to another home than *source_dir*.
+
+    The source record alone cannot say so: an earlier build recorded a new
+    source without moving the links to it.
+
+    :param target_dir: The session's private Codex home.
+    :param source_dir: The source home of this launch.
+    :returns: ``True`` when a link leads elsewhere, or a login of unknown origin
+        is in the way.
+    """
+    for name in ("auth.json", "memories_1.sqlite"):
+        link = target_dir / name
+        if link.is_symlink() and link.readlink().parent.resolve() != source_dir.resolve():
+            return True
+    auth_file = target_dir / "auth.json"
+    if auth_file.is_file() and not auth_file.is_symlink():
+        # Linking can fall back to a copy. A stale one is replaced: it may be another
+        # account's. Where the source has no login, the session made this one.
+        if not (target_dir / _CODEX_HOME_SOURCE_RECORD).is_file():
+            return True
+        source_auth = source_dir / "auth.json"
+        if source_auth.is_file() and auth_file.read_bytes() != source_auth.read_bytes():
+            return True
+    try:
+        bridged = (target_dir / ".credentials.json").stat()
+    except OSError:
+        return False
+    try:
+        source = (source_dir / ".credentials.json").stat()
+    except OSError:
+        # Unlinked, it is a login the session itself made.
+        return bridged.st_nlink > 1
+    # Across filesystems it had to be a copy.
+    return bridged.st_dev == source.st_dev and bridged.st_ino != source.st_ino
+
+
+def _drop_previous_codex_source(target_dir: Path, source_dir: Path) -> None:
+    """
+    Remove what *target_dir* bridged from a source other than *source_dir*.
+
+    A session keeps its private home across relaunches, and its login directory
+    can change in between. Credentials, config and the caches derived from them
+    belong to the old account; rollouts and other session state stay.
+
+    :param target_dir: The session's private Codex home.
+    :param source_dir: The source home of this launch.
+    """
+    previous = _private_codex_home_config_source(target_dir)
+    if (previous is None or previous == source_dir.resolve()) and not _bridges_another_codex_login(
+        target_dir, source_dir
+    ):
+        return
+    for name in _CODEX_HOME_ACCOUNT_FILES:
+        (target_dir / name).unlink(missing_ok=True)
+    for link in (
+        *_CODEX_HOME_SYMLINK_FILES,
+        *_CODEX_HOME_GLOBAL_INSTRUCTION_FILES,
+        *_CODEX_HOME_SYMLINK_DIRS,
+    ):
+        if (target_dir / link).is_symlink():
+            (target_dir / link).unlink()
 
 
 def _relayable_elicitation_methods() -> frozenset[str]:
@@ -1385,11 +1460,15 @@ def _populate_codex_home_config(
                 verify_brokered_codex_native_tools_disabled(probe.launch_path, target_dir)
         finally:
             probe.close()
+    _drop_previous_codex_source(target_dir, source_dir)
     if not source_dir.is_dir():
         return
 
     if minimal_config is None:
         minimal_config = codex_minimal_config_requested()
+    if include_credentials or not minimal_config:
+        # A brokered home takes nothing from the source, so it does not name it.
+        (target_dir / _CODEX_HOME_SOURCE_RECORD).write_text(f"{source_dir.resolve()}\n")
     symlink_files: tuple[str, ...] = _CODEX_HOME_SYMLINK_FILES
     if not include_credentials:
         symlink_files = tuple(
@@ -1426,8 +1505,6 @@ def _populate_codex_home_config(
                 exc,
             )
             shutil.copy2(source_file, link_path)
-        if filename in _CODEX_HOME_HARDLINK_FILES:
-            (target_dir / _CODEX_HOME_SOURCE_RECORD).write_text(f"{source_dir.resolve()}\n")
 
     if not minimal_config:
         for reldir in _CODEX_HOME_SYMLINK_DIRS:
