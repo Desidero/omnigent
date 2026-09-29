@@ -165,7 +165,8 @@ def resolve_bound_provider(
     config: dict[str, object], harness: str, auth: object = None, *, allow_empty: bool = False
 ) -> ProviderEntry | None:
     """Resolve an authoritative binding before legacy family defaults or spec credentials."""
-    from omnigent.onboarding.provider_config import load_providers
+    from omnigent.onboarding.provider_config import load_providers, session_provider
+    from omnigent.onboarding.subscription_accounts import require_no_other_binding
     from omnigent.spec.types import ProviderAuth
 
     binding = binding_for_harness(config, harness)
@@ -183,6 +184,8 @@ def resolve_bound_provider(
             f"Configured provider {binding.provider!r} is unavailable",
             code=ErrorCode.INVALID_INPUT,
         )
+    if auth is None and (chosen := session_provider(config)) is not None:
+        require_no_other_binding(config, chosen, harness)
     if binding.model_allowlist == () and not allow_empty:
         raise OmnigentError(
             f"Harness {harness!r} has no allowed models", code=ErrorCode.INVALID_INPUT
