@@ -54,6 +54,7 @@ import type { ReactNode } from "react";
 
 import { authenticatedFetch } from "@/lib/identity";
 import { composerContextToLabels } from "@/lib/composerContextAdapters";
+import { useHostProviders } from "@/hooks/useHostProviders";
 import { createBundledSession, getSessionSlim, launchRunner } from "@/lib/sessionsApi";
 import { setSessionHost } from "@/lib/sessionHost";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -128,6 +129,9 @@ vi.mock("@/lib/identity", () => ({
 vi.mock("@/components/ui/toast", async (importOriginal) => ({
   ...(await importOriginal<typeof ToastModule>()),
   showToast: vi.fn(),
+}));
+vi.mock("@/hooks/useHostProviders", () => ({
+  useHostProviders: vi.fn(() => ({ data: [] })),
 }));
 vi.mock("@/hooks/useHosts", () => ({
   useHostFileMentions: () => null,
@@ -778,6 +782,37 @@ describe("NewChatLandingScreen project-aware create (first-class project_id)", (
       hostId: "host_1",
       workspace: REPO,
     });
+  });
+
+  it("creates a custom agent's session on its host when an account is chosen", async () => {
+    // The host has not answered with its accounts yet.
+    vi.mocked(useHostProviders).mockReturnValue({ data: undefined } as ReturnType<
+      typeof useHostProviders
+    >);
+    setProjectConfig({ host_id: "host_1", workspace: REPO, provider: "max2" });
+    vi.mocked(createBundledSession).mockResolvedValue({ id: "conv_new", agentId: "ag_pending" });
+    renderLanding({ session_bundle_workspaces: true });
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("alpha"),
+    );
+    fireEvent.click(screen.getByTestId("test-create-pending"));
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "hello" },
+    });
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await waitFor(() => expect(navigateMock).toHaveBeenCalled());
+
+    const [, metadata] = vi.mocked(createBundledSession).mock.calls[0];
+    expect(metadata).toMatchObject({
+      provider_override: "max2",
+      host_id: "host_1",
+      workspace: REPO,
+    });
+    // The create launched it: a second launch would start another runner.
+    expect(vi.mocked(launchRunner)).not.toHaveBeenCalled();
+    vi.mocked(useHostProviders).mockReturnValue({ data: [] } as unknown as ReturnType<
+      typeof useHostProviders
+    >);
   });
 
   it("sends a client-chosen host_id and routes the session by it on a managed bundled create", async () => {

@@ -46,6 +46,7 @@ import type * as SandboxProfilesModule from "@/lib/sandboxProfilesApi";
 import { fetchSandboxProfiles } from "@/lib/sandboxProfilesApi";
 import type { Host } from "@/hooks/useHosts";
 import { useHostModelOptions, useHosts } from "@/hooks/useHosts";
+import { useHostProviders, type HostProvider } from "@/hooks/useHostProviders";
 import type { AvailableAgent } from "@/hooks/useAvailableAgents";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import type { ProjectConfig } from "@/lib/projectsApi";
@@ -94,6 +95,9 @@ vi.mock("@/lib/identity", () => ({
   authenticatedFetch: vi.fn(),
   getCurrentUserId: vi.fn(() => null),
   resolveIdentity: vi.fn(async () => null),
+}));
+vi.mock("@/hooks/useHostProviders", () => ({
+  useHostProviders: vi.fn(() => ({ data: [] })),
 }));
 vi.mock("@/hooks/useHosts", () => ({
   useHostFileMentions: () => null,
@@ -1815,5 +1819,209 @@ describe("NewChatLandingScreen project repository prefill", () => {
     await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
     const body = await submitAndReadBody();
     expect(body.workspaces).toEqual([]);
+  });
+});
+
+describe("NewChatLandingScreen project account", () => {
+  const MAX1: HostProvider = {
+    name: "max1",
+    kind: "subscription",
+    label: "claude CLI login (~/.claude)",
+    default: true,
+    ready: true,
+  };
+  const MAX2: HostProvider = { ...MAX1, name: "max2", label: "~/.claude-max2", default: false };
+
+  function setHostProviders(data: HostProvider[] | undefined): void {
+    vi.mocked(useHostProviders).mockReturnValue({ data } as ReturnType<typeof useHostProviders>);
+  }
+
+  afterEach(() => setHostProviders([]));
+
+  // Accounts are a Claude feature, so these run on the Claude Code harness.
+  beforeEach(() => {
+    vi.mocked(useAvailableAgents).mockReturnValue({
+      data: [
+        agent({
+          id: "ag_claude",
+          name: "claude-native-ui",
+          display_name: "Claude Code",
+          harness: "claude-native",
+        }),
+      ],
+    } as ReturnType<typeof useAvailableAgents>);
+    vi.mocked(useHostModelOptions).mockReturnValue({
+      data: [{ id: "opus", displayName: "Opus" }],
+    } as ReturnType<typeof useHostModelOptions>);
+  });
+
+  /** Open the harness menu's config page, where the Account section lives. */
+  function openAccounts(): void {
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-agent-config-ag_claude"));
+  }
+
+  function closeAccounts(): void {
+    fireEvent.keyDown(screen.getByTestId("new-chat-landing-agent-accounts"), { key: "Escape" });
+  }
+
+  function expectCheckedAccount(name: string): void {
+    expect(screen.getByTestId(`new-chat-landing-agent-account-${name}`)).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+  }
+
+  it("pre-selects the project's account and posts it as provider_override", async () => {
+    setHostProviders([MAX1, MAX2]);
+    setProjectConfig({ host_id: "host_1", workspace: REPO, provider: "max2" });
+    renderLanding();
+
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-agent-select")).toBeEnabled());
+    openAccounts();
+    expectCheckedAccount("max2");
+    closeAccounts();
+    expect(screen.queryByTestId("new-chat-landing-project-account-fallback")).toBeNull();
+    const body = await submitAndReadBody();
+    expect(body.provider_override).toBe("max2");
+  });
+
+  it("lets the user override the project's account", async () => {
+    setHostProviders([MAX1, MAX2]);
+    setProjectConfig({ host_id: "host_1", workspace: REPO, provider: "max2" });
+    renderLanding();
+
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-agent-select")).toBeEnabled());
+    openAccounts();
+    fireEvent.click(screen.getByTestId("new-chat-landing-agent-account-max1"));
+    expectCheckedAccount("max1");
+    closeAccounts();
+    const body = await submitAndReadBody();
+    expect("provider_override" in body).toBe(false);
+  });
+
+  it("keeps the user's pick when the host stops listing its accounts", async () => {
+    setHostProviders([MAX1, MAX2]);
+    setProjectConfig({ host_id: "host_1", workspace: REPO });
+    renderLanding();
+
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-agent-select")).toBeEnabled());
+    openAccounts();
+    fireEvent.click(screen.getByTestId("new-chat-landing-agent-account-max2"));
+    closeAccounts();
+    setHostProviders(undefined);
+    const body = await submitAndReadBody();
+    expect(body.provider_override).toBe("max2");
+  });
+
+  it("keeps the project's account in view until the host lists its accounts", async () => {
+    setHostProviders(undefined);
+    setProjectConfig({ host_id: "host_1", workspace: REPO, provider: "max2" });
+    renderLanding();
+
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-agent-select")).toBeEnabled());
+    openAccounts();
+    expectCheckedAccount("max2");
+  });
+
+  it.each([
+    { picked: "max2", project: undefined, sent: "max2" },
+    { picked: "max1", project: "max2", sent: undefined },
+  ])("restores the picked account $picked with the draft", async ({ picked, project, sent }) => {
+    setHostProviders([MAX1, MAX2]);
+    setProjectConfig({ host_id: "host_1", workspace: REPO, provider: project });
+    const { unmount } = renderLanding();
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-agent-select")).toBeEnabled());
+    openAccounts();
+    fireEvent.click(screen.getByTestId(`new-chat-landing-agent-account-${picked}`));
+    closeAccounts();
+    unmount();
+
+    renderLanding();
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-agent-select")).toBeEnabled());
+    openAccounts();
+    expectCheckedAccount(picked);
+    closeAccounts();
+    const body = await submitAndReadBody();
+    expect(body.provider_override).toBe(sent);
+  });
+
+  it("drops the pick on another host, and says which account runs instead", async () => {
+    vi.mocked(useHosts).mockReturnValue({
+      data: [host(), host({ host_id: "host_2", name: "desk" })],
+    } as ReturnType<typeof useHosts>);
+    setHostProviders([MAX1, MAX2]);
+    setProjectConfig({ host_id: "host_1", workspace: REPO });
+    renderLanding();
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-agent-select")).toBeEnabled());
+    openAccounts();
+    fireEvent.click(screen.getByTestId("new-chat-landing-agent-account-max2"));
+    closeAccounts();
+
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
+    fireEvent.click(await screen.findByTestId("new-chat-landing-host-host_2"));
+
+    expect(
+      await screen.findByTestId("new-chat-landing-project-account-fallback"),
+    ).toHaveTextContent("picked was for another host or harness; using the default account.");
+    openAccounts();
+    expectCheckedAccount("max1");
+  });
+
+  it.each([
+    { from: "the catalog", row: { pins_credential: true } },
+    { from: "a recent session", row: { sessionId: "conv_source" } },
+  ])(
+    "starts an agent from $from with its own credential despite the project's account",
+    async ({ row }) => {
+      vi.mocked(useAvailableAgents).mockReturnValue({
+        data: [agent({ id: "ag_claude", name: "pinned", ...row })],
+      } as ReturnType<typeof useAvailableAgents>);
+      vi.mocked(authenticatedFetch).mockResolvedValue({
+        ok: true,
+        json: async () => ({ id: "ag_claude", name: "pinned", pins_credential: true }),
+      } as Response);
+      setHostProviders([MAX1, MAX2]);
+      setProjectConfig({ host_id: "host_1", workspace: REPO, provider: "max1" });
+      renderLanding();
+
+      await waitFor(() =>
+        expect(screen.getByTestId("new-chat-landing-project-account-fallback")).toHaveTextContent(
+          'Project account "max1" isn\'t used: this agent has its own credential.',
+        ),
+      );
+      vi.mocked(authenticatedFetch).mockClear();
+      const body = await submitAndReadBody();
+      expect("provider_override" in body).toBe(false);
+    },
+  );
+
+  it("falls back to the default with a visible hint when the host doesn't list it", async () => {
+    setHostProviders([MAX1, MAX2]);
+    setProjectConfig({ host_id: "host_1", workspace: REPO, provider: "codex-alt" });
+    renderLanding();
+
+    expect(
+      await screen.findByTestId("new-chat-landing-project-account-fallback"),
+    ).toHaveTextContent(/"codex-alt" isn't available for this harness on this host/);
+    openAccounts();
+    expectCheckedAccount("max1");
+    closeAccounts();
+    const body = await submitAndReadBody();
+    expect("provider_override" in body).toBe(false);
+  });
+
+  it("keeps today's behaviour for a project without an account", async () => {
+    setHostProviders([MAX1, MAX2]);
+    setProjectConfig({ host_id: "host_1", workspace: REPO });
+    renderLanding();
+
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-agent-select")).toBeEnabled());
+    openAccounts();
+    expectCheckedAccount("max1");
+    closeAccounts();
+    expect(screen.queryByTestId("new-chat-landing-project-account-fallback")).toBeNull();
+    const body = await submitAndReadBody();
+    expect("provider_override" in body).toBe(false);
   });
 });
