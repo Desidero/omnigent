@@ -1467,6 +1467,7 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
         (following, _as_user(BOB)),
         ({**following, "order": "desc" if order == "asc" else "asc"}, headers),
         ({**params, "before": forward["last_id"]}, headers),
+        ({**following, "updated_after": 0}, headers),
     ):
         invalid = await client.get("/v1/sessions", params=changed, headers=caller)
         assert invalid.status_code == 400 and hidden not in invalid.text
