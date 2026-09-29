@@ -1,6 +1,7 @@
 // Project settings dialog: edits the stored defaults (`config`) the new-session
-// composer prefills (host, workspace, agent, worktree and base branch, and a model
-// and effort for native harnesses), shown with the project's last start applied.
+// composer prefills (host, workspace, agent, worktree and base branch, a model
+// and effort for native harnesses, and the account — a host `providers:` entry —
+// new sessions run on), shown with the project's last start applied.
 
 import { replaceEqualDeep, useQueryClient } from "@tanstack/react-query";
 import { ChevronDownIcon } from "lucide-react";
@@ -29,6 +30,7 @@ import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import { useAgentModelChoices } from "@/hooks/useAgentModelChoices";
 import { useStableCallback } from "@/hooks/useStableCallback";
 import { useHosts } from "@/hooks/useHosts";
+import { useHostProviders } from "@/hooks/useHostProviders";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
 import { isFeatureEnabled, sandboxOptionLabel } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -42,6 +44,7 @@ import {
   type FactoryRuntimeConfigIssue,
 } from "@/lib/factoryRuntimeConfig";
 import { factoryKeys } from "@/lib/factoryApi";
+import { nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
 import type { ProjectConfig } from "@/lib/projectsApi";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
 import {
@@ -151,6 +154,8 @@ export function ProjectSettingsDialog({
   // Default reasoning effort, offered alongside the model for harnesses with an
   // effort ladder; NONE stores no default (unset key).
   const [effort, setEffort] = useState<string>(NONE);
+  // Default account (provider name); NONE runs on the host's default.
+  const [provider, setProvider] = useState<string>(NONE);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
   const [factoryStatus, setFactoryStatus] = useState<{
@@ -248,6 +253,7 @@ export function ProjectSettingsDialog({
     setPendingRepoUrl("");
     setRepositoryChanged(false);
     setRepositoryProblem(null);
+    setProvider(c.provider ?? NONE);
     setWorkspaceOpen(false);
     setConnectOpen(false);
     setRuntimeIssue(null);
@@ -268,6 +274,7 @@ export function ProjectSettingsDialog({
       (repositoryVisible && repositoryChanged) ||
       useWorktree !== (seeded.use_worktree ?? readAlwaysUseWorktree()) ||
       baseBranch !== (seeded.base_branch ?? "") ||
+      provider !== (seeded.provider ?? NONE) ||
       agentId !== (seeded.agent_id ?? null) ||
       model !== (seeded.model ?? NONE) ||
       effort !== (seeded.effort || NONE)
@@ -365,6 +372,9 @@ export function ProjectSettingsDialog({
       if (permissionMode === NONE) delete config.permission_mode;
       else config.permission_mode = permissionMode;
     }
+    // A sandbox brings its own credentials, so a host account can't apply.
+    if (provider !== NONE && hostId !== SANDBOX_HOST_CHOICE) config.provider = provider;
+    else delete config.provider;
 
     const runtimeChanged = factoryRuntimeConfigChanged(stored ?? {}, config);
     const workspaceChangedHosts =
@@ -453,6 +463,24 @@ export function ProjectSettingsDialog({
   const shown = choices.shownEffort(effort === NONE ? null : effort, model === NONE ? null : model);
   const supportsEffortDefault = shown.options !== null;
   const effortValue = shown.value ?? NONE;
+  // Accounts are listed per host and harness; with no host default, list the
+  // first online host's, like the model catalog above.
+  const accountHarness =
+    nativeCodingAgentForAvailableAgent(selectedAgent)?.harness ?? selectedAgent?.harness ?? null;
+  const accountHostId = hostId === SANDBOX_HOST_CHOICE ? null : modelCatalogHostId;
+  const accountHost = onlineHosts.find((h) => h.host_id === accountHostId) ?? null;
+  const { data: accountOptions = [] } = useHostProviders(accountHostId, accountHarness);
+  // Keep unlisted accounts (the stored one included, so it is an option before
+  // the draft seeds to it) as labeled items so saving can't drop them.
+  const unlistedProviders = [
+    ...new Set([stored?.provider, provider].filter((p): p is string => !!p && p !== NONE)),
+  ].filter((name) => !accountOptions.some((p) => p.name === name));
+  const accountHint =
+    hostId === SANDBOX_HOST_CHOICE
+      ? "Sandbox sessions use the sandbox's own credentials"
+      : accountHost === null || accountHarness === null
+        ? "Pick a host and an agent to list their accounts"
+        : `Account new sessions run on (as listed on ${accountHost.name}); falls back to the host default where unavailable`;
   // The host the agent picker's readiness badges check against (its config
   // hints show whether a harness is set up there). Null when no concrete host.
   const warningHost = onlineHosts.find((h) => h.host_id === browsableHostId) ?? null;
@@ -818,6 +846,41 @@ export function ProjectSettingsDialog({
             disabled={inputsDisabled}
             onDropdownOpenChange={onDropdownOpenChange}
           />
+
+          <Field label="Account" hint={accountHint}>
+            <Select
+              value={hostId === SANDBOX_HOST_CHOICE ? NONE : provider}
+              onValueChange={(v) => setProvider(v || NONE)}
+              onOpenChange={onDropdownOpenChange}
+              disabled={
+                inputsDisabled ||
+                hostId === SANDBOX_HOST_CHOICE ||
+                (accountOptions.length === 0 && provider === NONE)
+              }
+            >
+              <SelectTrigger className="w-full" data-testid="project-settings-account">
+                <SelectValue placeholder="No default" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={NONE}>No default</SelectItem>
+                {accountOptions.map((p) => (
+                  <SelectItem
+                    key={p.name}
+                    value={p.name}
+                    disabled={!p.ready}
+                    data-testid={`project-settings-account-${p.name}`}
+                  >
+                    {p.name}
+                    {p.default ? " (host default)" : ""}
+                    {p.ready ? "" : " · not signed in"}
+                  </SelectItem>
+                ))}
+                {unlistedProviders.map((name) => (
+                  <SelectItem key={name} value={name}>{`${name} (not listed here)`}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Field>
 
           {projectId !== null && (
             <FactoryOptInField
