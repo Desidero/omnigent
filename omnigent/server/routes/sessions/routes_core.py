@@ -3945,6 +3945,7 @@ def register_core_routes(
         pinned: bool = Query(default=False),
         expand_families: bool = Query(default=False),
         visibility: str = Query(default="all", pattern="^(all|mine|shared|archived)$"),
+        updated_after: int | None = Query(default=None, ge=0),
     ) -> Response:
         """
         List sessions with cursor-based pagination.
@@ -4016,6 +4017,9 @@ def register_core_routes(
             ``"all"`` (default) returns all accessible non-archived
             sessions, matching the legacy behaviour. ``include_archived``
             adds archived rows to ``"mine"``, ``"shared"`` and ``"all"``.
+        :param updated_after: When set, only return sessions whose
+            ``updated_at`` (Unix epoch seconds of last activity) is
+            strictly later than this value. ``None`` disables the filter.
         :returns: A :class:`PaginatedList` of
             :class:`SessionListItem`.
         """
@@ -4116,6 +4120,7 @@ def register_core_routes(
                             pinned,
                             expand_families,
                             visibility,
+                            updated_after,
                         ],
                         separators=(",", ":"),
                     ).encode()
@@ -4196,6 +4201,7 @@ def register_core_routes(
                 # Pins are per-user: filter to the caller's own pin key.
                 pinned_owner=user_id,
                 **cursor_options,
+                updated_after=updated_after,
             )
             if backwards:
                 page.data.reverse()
