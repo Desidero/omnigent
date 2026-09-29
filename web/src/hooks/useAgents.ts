@@ -50,6 +50,8 @@ export interface Agent {
    * servers; false when the spec's `skills: none` runs the CLI with no setting sources.
    * Absent on older servers, which the web reads as true. */
   loads_user_settings?: boolean;
+  /** Whether the spec names its own credential, so no account can be chosen for it. */
+  pins_credential?: boolean;
   /** Whether the active session's agent bundle can be edited through the UI. */
   mcp_servers_editable?: boolean;
   /** Whether managed MCP services can be selected for the active session. */
@@ -82,6 +84,7 @@ interface AgentObjectWire {
   harness?: string | null;
   mcp_servers?: McpServerSummary[];
   loads_user_settings?: boolean;
+  pins_credential?: boolean;
   mcp_servers_editable?: boolean;
   mcp_registry_editable?: boolean;
   policies?: PolicySummary[];
@@ -105,6 +108,7 @@ async function fetchSessionAgent(sessionId: string): Promise<Agent> {
     harness: json.harness ?? null,
     mcp_servers: json.mcp_servers,
     loads_user_settings: json.loads_user_settings,
+    pins_credential: json.pins_credential,
     mcp_servers_editable: json.mcp_servers_editable,
     mcp_registry_editable: json.mcp_registry_editable,
     policies: json.policies,

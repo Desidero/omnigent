@@ -412,6 +412,10 @@ import {
   useSandboxConnectionBlocks,
 } from "@/hooks/useSandboxConnectionBlocks";
 import { markSandboxLaunch } from "@/hooks/useSandboxLaunchSelectionCheck";
+import { useHostProviders } from "@/hooks/useHostProviders";
+import { buildAccountSection } from "@/components/composer/accountSection";
+import { harnessFamily } from "@/lib/forkHarness";
+import { resolveSessionProvider } from "@/lib/sessionProvider";
 import { useSkills } from "@/hooks/useSkills";
 import { useOnboardingRunnerHost } from "@/hooks/useOnboardingRunnerHost";
 import { findConnectedArcaHost, readArcaHostId, writeArcaHostId } from "@/lib/arcaHost";
@@ -432,6 +436,7 @@ import {
   prefetchAvailableAgentDetails,
   type AvailableAgent,
 } from "@/hooks/useAvailableAgents";
+import { useSessionAgent } from "@/hooks/useAgents";
 import { useAutoGrowTextarea } from "@/hooks/useAutoGrowTextarea";
 import { useComposerAttachments } from "@/hooks/useComposerAttachments";
 import { useFileDropTarget } from "@/hooks/useFileDropTarget";
@@ -2284,9 +2289,23 @@ export function AgentHarnessPicker({
   );
 }
 
+/**
+ * The account the user picked, and what it was picked for. Another project, host or
+ * harness family has its own accounts, so the pick doesn't carry over to them.
+ */
+interface ProviderPick {
+  project: string;
+  hostId: string | null;
+  family: ReturnType<typeof harnessFamily>;
+  /** `null` = the host's default, picked as such. */
+  name: string | null;
+}
+
 // Drafts survive navigation within this page load, with one slot per source; a
 // refresh keeps only the text and its tags. Successful creation clears only its slot.
 export interface LandingDraft {
+  /** The account picked for the session, if any. */
+  providerPick: ProviderPick | null;
   /** Parked when a link or idea fills the composer; kept in step with edits. */
   fromLink?: boolean;
   /**
@@ -2773,6 +2792,7 @@ function NewChatLandingContent({
           effort: c.effort,
           sandboxProvider: c.sandbox_provider,
           repository: projectRepository(c.repository),
+          provider: c.provider,
         }
       : {};
     return withProjectLaunchDefaults(stored, projectLaunch);
@@ -3244,6 +3264,9 @@ function NewChatLandingContent({
   const [pickedAgentId, setPickedAgentId] = useState<string | null>(
     () => restoredDraft?.pickedAgentId ?? (projectParam !== "" ? null : rememberedAgentId),
   );
+  const [providerPick, setProviderPick] = useState<ProviderPick | null>(
+    () => restoredDraft?.providerPick ?? null,
+  );
   const agentExplicitlySelectedRef = useRef(false);
   const [selectedHostId, setSelectedHostId] = useState<string | null>(
     () => restoredDraft?.selectedHostId ?? siblingSource?.hostId ?? null,
@@ -3574,6 +3597,7 @@ function NewChatLandingContent({
   const onScreenRef = useRef(true);
   const draftRef = useRef<LandingDraft>(null as unknown as LandingDraft);
   draftRef.current = {
+    providerPick,
     mcpRegistryServices,
     project: projectParam,
     message,
@@ -4526,10 +4550,6 @@ function NewChatLandingContent({
     const { [AUTO_HARNESS_ID]: _dropped, ...rest } = brainHarnessLabelsAll;
     return rest;
   }, [brainHarnessLabelsAll, brainRoutable]);
-  const isEntryConfigurable = (agent: AvailableAgent) =>
-    (sandboxHasModelCatalog && agent.id === effectiveAgentId) ||
-    nativeAgentHasModelSettings(agent) ||
-    agentHasAdvancedSettings(agent, brainHarnessLabelsAll);
   // Only an eligible harness can display active per-turn Smart Routing.
   const routingOn = smartRoutingEligible && costControlMode === "on";
   // Both fully-auto flavors own harness and model, but only top-level Smart
@@ -5040,6 +5060,53 @@ function NewChatLandingContent({
   // Smart Routing owns the model while it is on, so the menu keeps
   // "Models unavailable" and offers no harness Default row.
   const sandboxOffersHarnessDefault = sandboxUsesHarnessDefault && !routingOn;
+  const skillsHarness = autoRoutingSelected
+    ? null
+    : (selectedNativeHarness ?? pickedHarness ?? selectedAgent?.harness ?? null);
+  // Accounts live on the host, so a sandbox or a routed harness offers none, and a
+  // starter project's Lead launches on the host's default account.
+  const accountsApply =
+    !sandboxSelected &&
+    !smartRoutingHarnessSelected &&
+    !autoRoutingSelected &&
+    homeProjectDraft === null;
+  const accountHarness = accountsApply ? skillsHarness : null;
+  const { data: listedHostProviders } = useHostProviders(selectedHostId, accountHarness);
+  const pickScope = {
+    project: projectParam,
+    hostId: selectedHostId,
+    family: harnessFamily(accountHarness),
+  };
+  const pickInProject = providerPick?.project === projectParam ? providerPick : null;
+  const pickApplies =
+    accountHarness === null ||
+    (pickInProject?.hostId === pickScope.hostId && pickInProject.family === pickScope.family);
+  // A session-derived agent's row doesn't say whether it pins a credential.
+  const accountAgent: AvailableAgent | undefined = selectedAgent;
+  const { data: sourceAgent } = useSessionAgent(
+    prefillConfig?.provider ? (accountAgent?.sessionId ?? null) : null,
+  );
+  const { override: effectiveProviderOverride, fallback: accountFallback } = resolveSessionProvider(
+    {
+      userPick: pickApplies ? pickInProject?.name : undefined,
+      pickedElsewhere: pickInProject !== null && !pickApplies,
+      projectProvider: prefillConfig?.provider,
+      agentPinsCredential: accountAgent?.pins_credential ?? sourceAgent?.pins_credential,
+      providers: accountHarness !== null ? listedHostProviders : undefined,
+      accountsApply,
+    },
+  );
+  const accountSection = buildAccountSection({
+    providers: accountHarness !== null ? listedHostProviders : [],
+    value: effectiveProviderOverride,
+    testIdPrefix: "new-chat-landing-agent",
+    onSelect: (name) => setProviderPick({ ...pickScope, name }),
+    disabled: creating,
+  });
+  const isEntryConfigurable = (agent: AvailableAgent) =>
+    (agent.id === effectiveAgentId && (sandboxHasModelCatalog || accountSection !== undefined)) ||
+    nativeAgentHasModelSettings(agent) ||
+    agentHasAdvancedSettings(agent, brainHarnessLabelsAll);
   const modelSection: ComposerConfigSection | undefined =
     sandboxHasModelCatalog ||
     supportsModelPicker ||
@@ -5261,7 +5328,7 @@ function NewChatLandingContent({
           }
           models={modelSection}
           efforts={effortSection}
-          extra={fusionSections}
+          extra={[...(fusionSections ?? []), ...(accountSection ? [accountSection] : [])]}
         />
       </>
     ) : null;
@@ -6233,9 +6300,6 @@ function NewChatLandingContent({
     !sandboxRepoOverCap &&
     !sandboxRepoPending;
 
-  const skillsHarness = autoRoutingSelected
-    ? null
-    : (selectedNativeHarness ?? pickedHarness ?? selectedAgent?.harness ?? null);
   // Native prompts stay plain text; SDK skill invocations require the sandbox's catalog.
   const arcletSkills =
     sandboxSelected && effectiveSandboxProvider === "arclet" && isNativeTerminalAgent;
@@ -6930,6 +6994,8 @@ function NewChatLandingContent({
     { label: selectedAgentHasAdvancedSettings ? "Agent" : "Harness", value: agentLabel },
     ...harnessTriggerDetails,
     ...configSummary.filter((detail) => detail.label === "Connection"),
+    // Only a non-default account is worth calling out.
+    ...(effectiveProviderOverride ? [{ label: "Account", value: effectiveProviderOverride }] : []),
   ];
 
   // Pick top-level Smart Routing. The create call needs a concrete agent_id, so
@@ -7478,6 +7544,11 @@ function NewChatLandingContent({
         }
         const metadata: Parameters<typeof createBundledSession>[1] = { labels: createLabels };
         if (siblingSourceId) metadata.sibling_source_id = siblingSourceId;
+        // A chosen account is checked against the host the create names.
+        if (effectiveProviderOverride !== null) {
+          metadata.provider_override = effectiveProviderOverride;
+        }
+        const launchesWithCreate = Boolean(siblingSourceId) || effectiveProviderOverride !== null;
         // The new sandbox's host id, minted client-side as the JSON create does.
         const managedBundleHostId = sandboxSelected ? await managedSandboxHostId(info) : undefined;
         if (sandboxSelected) {
@@ -7494,7 +7565,7 @@ function NewChatLandingContent({
             metadata.git = null;
           }
           if (serverOwnsInitialInput) metadata.initial_input = initialInput;
-        } else if (siblingSourceId && selectedHostId) {
+        } else if (launchesWithCreate && selectedHostId) {
           metadata.host_id = selectedHostId;
           if (bundledGitOptions) {
             metadata.git = {
@@ -7512,7 +7583,7 @@ function NewChatLandingContent({
         if (
           !sandboxSelected &&
           workspaceTrimmed &&
-          (siblingSourceId || !workspaceFromProjectConfig)
+          (launchesWithCreate || !workspaceFromProjectConfig)
         ) {
           metadata.workspace = workspaceTrimmed;
         }
@@ -7536,7 +7607,7 @@ function NewChatLandingContent({
         // otherwise both sandbox and computer bundled creates emit nothing. Split
         // by the picked host; interactionTelemetry completes/settles the span.
         markSessionCreated(data.id, sandboxSelected ? "sandbox" : "computer");
-        if (!siblingSourceId && !sandboxSelected && selectedHostId && workspaceTrimmed) {
+        if (!launchesWithCreate && !sandboxSelected && selectedHostId && workspaceTrimmed) {
           await launchRunner(selectedHostId, data.id, workspaceTrimmed, bundledGitOptions);
         }
         // Only now does the session exist for this create: a runner that failed to launch
@@ -7700,6 +7771,7 @@ function NewChatLandingContent({
           harness_override: smartRoutingHarnessSelected
             ? AUTO_HARNESS_ID
             : (pickedHarness ?? undefined),
+          provider_override: effectiveProviderOverride ?? undefined,
           smart_routing_message:
             smartRoutingHarnessSelected || pinnedNativeRoutes ? initialPrompt : undefined,
         });
@@ -9631,6 +9703,16 @@ function NewChatLandingContent({
                   })
                 }
               />
+            )}
+
+            {accountFallback && (
+              <p
+                className="flex items-center gap-2 pl-2 text-xs text-amber-600 dark:text-amber-500"
+                data-testid="new-chat-landing-project-account-fallback"
+              >
+                <TriangleAlertIcon className="size-3.5 shrink-0" />
+                <span>{accountFallback}</span>
+              </p>
             )}
 
             {/* Same slot, same styling as the readiness notice above: the host
