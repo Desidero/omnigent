@@ -15,17 +15,29 @@ import shlex
 import sys
 from collections.abc import Mapping, MutableMapping
 from pathlib import Path
+from urllib.parse import urlparse
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.harness_aliases import canonicalize_harness
 from omnigent.onboarding.provider_config import (
     ANTHROPIC_FAMILY,
+    BEDROCK_KIND,
+    CLI_CONFIG_KIND,
+    DATABRICKS_KIND,
     OPENAI_FAMILY,
+    SESSION_PROVIDER_ENV,
     SUBSCRIPTION_CONFIG_DIR_ENV,
     SUBSCRIPTION_KIND,
     ProviderEntry,
     default_provider_for_harness,
+    harness_family,
     load_config,
+    load_providers,
+    provider_families,
+    provider_family_for_harness,
+    session_provider,
     subscription_config_dir,
+    subscription_source_descriptor,
 )
 
 _logger = logging.getLogger(__name__)
@@ -155,6 +167,149 @@ def require_subscription_dir_active(entry: ProviderEntry, active_dir: Path) -> N
     )
 
 
+def require_session_account_dir(cli: str, launch_dir: Path) -> None:
+    """Fail when the session's *cli* account is not the login its CLI starts with.
+
+    The host points the runner at the account the session chose, but an agent
+    spec's ``env`` or the host's harness startup command can still move the
+    CLI to another login directory.
+
+    :param cli: The subscription CLI, e.g. ``"claude"``.
+    :param launch_dir: The login directory the CLI process would use, e.g.
+        ``Path("/srv/claude")``.
+    :raises OmnigentError: ``harness_not_configured`` when the session chose a
+        *cli* subscription account whose login directory differs.
+    """
+    entry = session_provider(load_config())
+    if entry is None or entry.kind != SUBSCRIPTION_KIND or entry.cli != cli:
+        return
+    expected = subscription_login_dir(entry)
+    if os.path.realpath(expected) == os.path.realpath(launch_dir):
+        return
+    raise OmnigentError(
+        f"This session runs on account {entry.name!r} ({expected}), but its {cli} "
+        f"terminal would start with the login in {launch_dir}: the agent's env or this "
+        f"host's {cli} startup command changes {SUBSCRIPTION_CONFIG_DIR_ENV[cli]} or HOME. "
+        "Remove that setting, or start the session on the account that uses that directory.",
+        code=ErrorCode.HARNESS_NOT_CONFIGURED,
+    )
+
+
+# Harnesses that start Claude's or Codex's own CLI, in every spelling specs use.
+_CLI_LOGIN_HARNESSES: frozenset[str] = frozenset(
+    {"claude-native", "native-claude", "claude-sdk", "claude_sdk"}
+    | {"codex-native", "native-codex", "codex"}
+)
+# The harnesses that run on a chosen ``providers:`` entry and on nothing else.
+_ACCOUNT_HARNESSES: frozenset[str] = _CLI_LOGIN_HARNESSES | {"openai-agents", "agents_sdk"}
+
+
+def require_account_harness(harness: str | None) -> None:
+    """Fail unless a session of *harness* can run on a chosen provider.
+
+    Pi, Antigravity and the rest mix providers or keep a login of their own, so a
+    choice would be dropped without a word.
+
+    :param harness: The session's harness, e.g. ``"claude-native"``.
+    :raises OmnigentError: ``invalid_input`` when it cannot.
+    """
+    if canonicalize_harness(harness) not in _ACCOUNT_HARNESSES:
+        raise OmnigentError(
+            f"The {harness or 'unknown'!r} harness cannot run on a chosen provider; "
+            "only Claude and Codex harnesses can.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
+def _serves_harness(entry: ProviderEntry, harness: str) -> bool:
+    """Return whether a session of *harness* can run on *entry*."""
+    harness = canonicalize_harness(harness) or harness
+    if harness not in _ACCOUNT_HARNESSES:
+        return False
+    if provider_family_for_harness(harness) not in provider_families(entry):
+        return False
+    if entry.kind == BEDROCK_KIND:
+        return harness in ("claude-native", "native-claude")
+    return entry.kind != SUBSCRIPTION_KIND or harness in _CLI_LOGIN_HARNESSES
+
+
+def require_no_other_binding(
+    config: dict[str, object], entry: ProviderEntry, harness: str
+) -> None:
+    """Fail when the host binds *harness* to another provider than the chosen *entry*.
+
+    An ``inference.harnesses`` binding decides the provider before anything else,
+    so the choice would be dropped without a word.
+
+    :param config: The parsed ``~/.omnigent/config.yaml`` mapping.
+    :param entry: The provider the session chose.
+    :param harness: The harness that starts, e.g. ``"claude-native"``.
+    :raises OmnigentError: ``harness_not_configured`` naming the binding.
+    """
+    from omnigent.inference_config import binding_for_harness
+
+    if not _serves_harness(entry, harness):
+        return
+    try:
+        binding = binding_for_harness(config, harness)
+    except ValueError as exc:
+        raise OmnigentError(
+            f"Invalid 'inference' settings in ~/.omnigent/config.yaml: {exc}",
+            code=ErrorCode.INVALID_INPUT,
+        ) from exc
+    if binding is not None and binding.provider != entry.name:
+        raise OmnigentError(
+            f"Provider {entry.name!r} cannot run the {harness!r} harness: 'inference.harnesses' "
+            f"in this host's ~/.omnigent/config.yaml binds it to {binding.provider!r}. Choose "
+            f"{binding.provider!r}, or remove that binding.",
+            code=ErrorCode.HARNESS_NOT_CONFIGURED,
+        )
+
+
+def session_runner_env(
+    config: dict[str, object], provider: str, harness: str | None
+) -> dict[str, str]:
+    """Return the runner env for a session that chose *provider*.
+
+    Validates the choice on this host and fails loudly rather than letting
+    the session run on another credential.
+
+    :param config: The parsed ``~/.omnigent/config.yaml`` mapping.
+    :param provider: The chosen ``providers:`` entry name, e.g. ``"claude-max2"``.
+    :param harness: The session's canonical harness, or ``None`` when unknown.
+    :returns: :data:`SESSION_PROVIDER_ENV` plus the login-dir env, the chosen
+        provider's directory winning for the family it serves.
+    :raises OmnigentError: When the provider is not configured here, the harness
+        cannot run on it or is bound to another, or it is a subscription that is
+        not logged in.
+    """
+    entry = load_providers(config).get(provider)
+    if entry is None:
+        raise OmnigentError(
+            f"Provider {provider!r} is not configured on this host. Add it under "
+            "'providers:' in ~/.omnigent/config.yaml.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    # Smart Routing has not settled an "auto" session's harness yet.
+    if harness is not None and harness != "auto":
+        require_account_harness(harness)
+        if not _serves_harness(entry, harness):
+            raise OmnigentError(
+                f"Provider {provider!r} cannot run the {harness!r} harness.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        require_no_other_binding(config, entry, harness)
+    require_subscription_login(entry)
+    env = default_accounts_env(config)
+    for cli, cli_harness in _CLI_HARNESS.items():
+        if entry.cli == cli or harness_family(cli_harness) in provider_families(entry):
+            # The chosen provider owns this CLI's family: drop the default's dir.
+            env.pop(SUBSCRIPTION_CONFIG_DIR_ENV[cli], None)
+    env.update(subscription_home_env(entry))
+    env[SESSION_PROVIDER_ENV] = provider
+    return env
+
+
 def default_accounts_env(config: dict[str, object]) -> dict[str, str]:
     """Return the login-dir env for each CLI whose default provider pins one.
 
@@ -192,3 +347,51 @@ def apply_default_account_env(harness: str, env: MutableMapping[str, str] | None
         return
     if entry is not None:
         target.update(subscription_home_env(entry))
+
+
+def _provider_label(entry: ProviderEntry, family: str) -> str:
+    """Describe *entry* for a picker without resolving or revealing credentials."""
+    if entry.kind == SUBSCRIPTION_KIND:
+        return subscription_source_descriptor(entry)
+    if entry.kind == DATABRICKS_KIND:
+        return f"Databricks profile {entry.profile}" if entry.profile else "Databricks"
+    if entry.kind == CLI_CONFIG_KIND:
+        return entry.display_name or f"{entry.cli} provider {entry.model_provider}"
+    if entry.kind == BEDROCK_KIND:
+        return "AWS Bedrock"
+    raw = entry.families.get(family)
+    # A base URL may carry a user name and password.
+    host = urlparse(raw.base_url).netloc.rpartition("@")[2] if raw is not None else ""
+    return f"{entry.kind} · {host}" if host else entry.kind
+
+
+def provider_choices(config: dict[str, object], harness: str) -> list[dict[str, str | bool]]:
+    """List the configured providers a session of *harness* could run on.
+
+    :param config: The parsed ``~/.omnigent/config.yaml`` mapping.
+    :param harness: A canonical harness, e.g. ``"claude-native"``.
+    :returns: Rows of ``name`` / ``kind`` / ``label`` / ``default`` / ``ready``;
+        ``ready`` is ``False`` for a subscription account that is not logged in.
+        Empty for a harness with no provider family.
+    :raises OmnigentError: If the provider config is malformed.
+    """
+    family = provider_family_for_harness(harness)
+    if family is None:
+        return []
+    default = default_provider_for_harness(config, harness)
+    rows: list[dict[str, str | bool]] = []
+    for entry in load_providers(config).values():
+        if not _serves_harness(entry, harness):
+            continue
+        rows.append(
+            {
+                "name": entry.name,
+                "kind": entry.kind,
+                "label": _provider_label(entry, family),
+                "default": default is not None and default.name == entry.name,
+                "ready": entry.cli not in _CLI_FAMILY
+                or entry.kind != SUBSCRIPTION_KIND
+                or subscription_logged_in(entry),
+            }
+        )
+    return rows

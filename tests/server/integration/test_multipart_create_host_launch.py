@@ -32,6 +32,7 @@ from fastapi import FastAPI
 from omnigent.harness_availability import HarnessAvailability
 from omnigent.host.frames import (
     CAP_CODEX_PLAN_AT_LAUNCH,
+    CAP_SESSION_PROVIDER,
     HostHelloFrame,
     HostLaunchRunnerFrame,
     HostStatFrame,
@@ -153,18 +154,24 @@ async def register_host(
     :param app: App whose ``host_registry`` to register into.
     :param db_uri: DB URI so the ``host_id`` FK target row exists.
     :returns: Async iterator yielding a ``register`` factory. Kwargs:
-        ``launch_status`` (``"launched"``/``"failed"``). Returns the
+        ``launch_status`` (``"launched"``/``"failed"``) and the host's
+        ``capabilities``. Returns the
         :class:`_HostCapture` accumulating frames the host received.
     """
     conns: list[HostConnection] = []
 
-    def _register(*, launch_status: str = "launched") -> _HostCapture:
+    def _register(
+        *, launch_status: str = "launched", capabilities: list[str] | None = None
+    ) -> _HostCapture:
         HostStore(db_uri).upsert_on_connect(_HOST_ID, "bundle-host", RESERVED_USER_LOCAL)
         conn = app.state.host_registry.register(
             host_id=_HOST_ID,
             ws=_FakeWebSocket(),  # type: ignore[arg-type] — duck-typed
             hello=HostHelloFrame(
-                version="0.1.0-test", frame_protocol_version=1, name="bundle-host"
+                version="0.1.0-test",
+                frame_protocol_version=1,
+                name="bundle-host",
+                capabilities=capabilities or [],
             ),
             owner=RESERVED_USER_LOCAL,
         )
@@ -284,6 +291,70 @@ async def test_multipart_create_with_host_id_binds_and_launches(
     )
     # Workspace validation ran against the host (host.stat round-trip).
     assert any(frame.path == _WORKSPACE for frame in cap.stats)
+
+
+_CLAUDE_EXECUTOR = {"type": "omnigent", "config": {"harness": "claude-sdk"}}
+
+
+async def test_multipart_create_launches_on_the_chosen_provider(
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    conv_store: SqlAlchemyConversationStore,
+) -> None:
+    """An uploaded agent's session runs on the account chosen with it."""
+    cap = register_host(capabilities=[CAP_SESSION_PROVIDER])
+
+    resp = await _multipart_create(
+        client,
+        {"host_id": _HOST_ID, "workspace": _WORKSPACE, "provider_override": "claude-max2"},
+        executor=_CLAUDE_EXECUTOR,
+    )
+
+    assert resp.status_code == 201, resp.text
+    conv = conv_store.get_conversation(resp.json()["session_id"])
+    assert conv is not None
+    assert conv.provider_override == "claude-max2"
+    assert [frame.provider for frame in cap.launch] == ["claude-max2"]
+
+
+@pytest.mark.parametrize(
+    ("placement", "capabilities", "executor", "detail"),
+    [
+        ({}, [CAP_SESSION_PROVIDER], {}, "requires a session bound to a connected host"),
+        ({"host_id": _HOST_ID, "workspace": _WORKSPACE}, [], {}, "Update the host"),
+        (
+            {"host_id": _HOST_ID, "workspace": _WORKSPACE},
+            [CAP_SESSION_PROVIDER],
+            {"auth": {"type": "provider", "name": "claude-max1"}},
+            "pins its credential",
+        ),
+        ({"parent_session_id": "parent"}, [CAP_SESSION_PROVIDER], {}, "its parent's provider"),
+    ],
+    ids=["no-host", "old-host", "pinned", "child"],
+)
+async def test_multipart_create_refuses_a_provider_it_cannot_apply(
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    placement: dict[str, object],
+    capabilities: list[str],
+    executor: dict[str, object],
+    detail: str,
+) -> None:
+    """A choice that would be ignored fails the create, with nothing launched."""
+    cap = register_host(capabilities=capabilities)
+    if "parent_session_id" in placement:
+        parent = await _multipart_create(client, {}, agent_name="parent-agent")
+        placement = {"parent_session_id": parent.json()["session_id"]}
+
+    resp = await _multipart_create(
+        client,
+        {**placement, "provider_override": "claude-max2"},
+        executor={**_CLAUDE_EXECUTOR, **executor},
+    )
+
+    assert resp.status_code == 400, resp.text
+    assert detail in resp.text
+    assert cap.launch == []
 
 
 async def test_multipart_create_launch_failure_keeps_binding(

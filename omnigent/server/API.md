@@ -640,6 +640,10 @@ Request parts:
     the uploaded bundle's `executor.model` / `executor.reasoning_effort`, as on
     the JSON create. Servers that accept `model_override` here report
     `session_bundle_model_override` in `GET /v1/info`; older ones reject it.
+    `host_id` (string) binds the session to a host, and `provider_override`
+    (string) picks one of that host's providers, both as on the JSON create;
+    `provider_override` needs `host_id` and `workspace`, and fails with 400 on
+    a child upload or for an agent that pins its credential.
     `terminal_launch_args` carries pass-through CLI args for a native
     terminal wrapper, e.g. `["--permission-mode", "bypassPermissions"]`
     (same field as the JSON create path below). Unknown fields fail with 400.
