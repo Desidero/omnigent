@@ -9794,6 +9794,7 @@ async def _auto_create_claude_terminal(
         BRIDGE_ID_LABEL_KEY,
         apply_claude_launch_mcp_policy,
         augment_claude_args,
+        claude_launch_config_dir,
         claude_terminal_relay_env,
         ensure_claude_workspace_trusted,
         prepare_bridge_dir,
@@ -9802,6 +9803,7 @@ async def _auto_create_claude_terminal(
     from omnigent.harnesses.claude_native.forwarder import reset_transcript_forward_state
     from omnigent.inner.bundle_skills import claude_agents_skill_overlay
     from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
+    from omnigent.onboarding.subscription_accounts import require_session_account_dir
 
     workspace = str(
         _claude_session_workspace(
@@ -10662,7 +10664,8 @@ async def _auto_create_claude_terminal(
         # the watcher reports the exit deterministically via `#{pane_dead}`.
         keep_alive_after_exit=True,
     )
-    # Seed trust and onboarding in the config selected by the terminal's launch environment.
+    # Seed trust and onboarding in the config selected by the terminal's launch
+    # environment, once that environment is known to log in to the session's account.
     try:
         from omnigent.mcp_inheritance import resolve_mcp_inheritance
 
@@ -10670,6 +10673,7 @@ async def _auto_create_claude_terminal(
         launch_env = _claude_terminal_launch_env(
             env_spec, require_resolved=not resolve_mcp_inheritance("claude-native").inherit
         )
+        require_session_account_dir("claude", claude_launch_config_dir(launch_cwd, launch_env))
         wrapped_command = env_wrapper_command(
             env_spec.command or "", list(env_spec.args), _claude_terminal_pre_wrapper_env(env_spec)
         )
