@@ -359,7 +359,8 @@ executor:
 
 To route through a LiteLLM proxy, OpenRouter or another Anthropic- or
 OpenAI-compatible endpoint, declare a `key`, `gateway` or `local` provider in
-`~/.omnigent/config.yaml` and reference it (`auth: {type: provider, name: …}`),
+`~/.omnigent/config.yaml` ([Model providers](providers.md)) and reference it
+(`auth: {type: provider, name: …}`),
 or set `copilot: {backend: provider, provider: <name>}` to make it Copilot's
 default. Copilot then uses the SDK's bring-your-own-key mode: no GitHub token is
 used, the model id is the provider's own (a Claude model uses the provider's
