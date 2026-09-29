@@ -89,7 +89,7 @@ from omnigent.harness_plugins import (
     NativeCodingAgent,
 )
 from omnigent.harnesses.codex_native.side_chat import is_side_chat_child
-from omnigent.host.frames import RUNNER_LOG_TAIL_HEADING
+from omnigent.host.frames import HARNESS_NOT_CONFIGURED_ERROR_CODE, RUNNER_LOG_TAIL_HEADING
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.models.model_metadata import concrete_reported_model
@@ -2734,6 +2734,129 @@ def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
         ) from exc
     require_harness_override_executor(agent, loaded.spec)
     return canonical
+
+
+# A ``providers:`` key: the server only checks its shape; the host owns the list.
+_PROVIDER_OVERRIDE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def _require_host_chooses_provider(request: Request, host_id: str | None) -> None:
+    """Refuse a chosen provider on a connected host too old to apply it.
+
+    :param request: The create request, for the app's host registry.
+    :param host_id: The session's host, or ``None``.
+    :raises OmnigentError: ``invalid_input`` when the host must be updated first.
+    """
+    from omnigent.host.frames import CAP_SESSION_PROVIDER
+
+    registry: HostRegistry | None = getattr(request.app.state, "host_registry", None)
+    connection = registry.get(host_id) if registry is not None and host_id else None
+    if connection is not None and CAP_SESSION_PROVIDER not in connection.hello.capabilities:
+        raise OmnigentError(
+            "Update the host to choose a provider per session.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
+def _validated_provider_override(
+    value: str | None,
+    agent: Agent | AgentSpec,
+    *,
+    host_id: str | None,
+    host_type: str,
+    harness: str | None,
+    sub_agent_name: str | None = None,
+) -> str | None:
+    """
+    Validate a session-create ``provider_override``.
+
+    The name is resolved against the host's ``providers:`` when the host
+    launches the runner, so here it only needs a sane shape, a host to resolve
+    on, and an agent that does not already pin its own credential.
+
+    :param value: The requested provider name, e.g. ``"claude-max2"``.
+    :param agent: The bound agent row, or the spec of an agent uploaded with the session.
+    :param host_id: The session's host, or ``None``.
+    :param host_type: ``"external"`` or ``"managed"``.
+    :param harness: The harness the session runs.
+    :param sub_agent_name: The sub-agent whose spec runs, if any.
+    :returns: *value*, or ``None`` when unset.
+    :raises OmnigentError: ``invalid_input`` when the name is malformed, the
+        session is not bound to an external host, its harness cannot run on a
+        chosen provider, or the spec cannot be read or pins another credential
+        through ``executor.auth`` or a legacy ``profile``.
+    """
+    if value is None:
+        return None
+    if not _PROVIDER_OVERRIDE_RE.fullmatch(value):
+        raise OmnigentError(
+            f"invalid provider_override {value!r}: expected a providers: entry name",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    if host_id is None or host_type != "external":
+        raise OmnigentError(
+            "provider_override selects one of a host's providers and requires a "
+            "session bound to a connected host",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    from omnigent.onboarding.subscription_accounts import require_account_harness
+    from omnigent.runtime import get_agent_cache
+    from omnigent.runtime.workflow import _find_spec_by_name
+    from omnigent.spec.types import ProviderAuth
+
+    require_account_harness(harness)
+
+    try:
+        spec = (
+            agent
+            if isinstance(agent, AgentSpec)
+            else get_agent_cache()
+            .load(agent.id, agent.bundle_location, expand_env=agent.session_id is None)
+            .spec
+        )
+    except (KeyError, AttributeError, ValueError, ImportError, OSError) as exc:
+        raise OmnigentError(
+            f"Cannot load agent {agent.name!r} to check which provider it may use",
+            code=ErrorCode.INVALID_INPUT,
+        ) from exc
+    if sub_agent_name:
+        spec = _find_spec_by_name(spec, sub_agent_name) or spec
+    auth = spec.executor.auth
+    if spec.executor.pins_credential and not (
+        isinstance(auth, ProviderAuth) and auth.name == value
+    ):
+        raise OmnigentError(
+            f"agent {agent.name!r} pins its credential in executor."
+            f"{'profile' if auth is None else 'auth'}, so its provider cannot be "
+            "chosen per session",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return value
+
+
+def _inherited_provider_override(
+    parent: Conversation | None, *, child_harness: str | None, child_host_id: str | None
+) -> str | None:
+    """
+    Return the parent's provider for a sub-agent that runs in the same family.
+
+    :param parent: The parent session, or ``None``.
+    :param child_harness: The child's canonical harness, e.g. ``"claude-native"``.
+    :param child_host_id: The child's host; ``None`` co-locates on the parent's runner.
+    :returns: The parent's ``provider_override`` when the child runs on the same
+        host and in the same provider family, else ``None``.
+    """
+    if parent is None or parent.provider_override is None:
+        return None
+    if child_host_id is not None and child_host_id != parent.host_id:
+        return None
+    from omnigent.onboarding.provider_config import provider_family_for_harness
+
+    child_family = provider_family_for_harness(child_harness)
+    parent_family = provider_family_for_harness(_resolve_harness(parent))
+    if child_family is None or child_family != parent_family:
+        return None
+    return parent.provider_override
 
 
 def _validated_harness_override_executor_type(agent: Agent) -> None:
@@ -7937,6 +8060,16 @@ async def _launch_runner_on_host_locked(
             error_code="recovery_cancelled",
             error="Recovery was superseded before runner launch",
         )
+    from omnigent.server.routes._host_launch import require_provider_support
+
+    try:
+        require_provider_support(conv.provider_override, host_conn)
+    except OmnigentError as exc:
+        return _HostLaunchAttempt(
+            runner_id=conv.runner_id or "",
+            error_code=HARNESS_NOT_CONFIGURED_ERROR_CODE,
+            error=exc.message,
+        )
     superseded_runner_id = conv.runner_id
     reap_superseded = await _owns_host_runner(conv, conversation_store)
     binding_token = secrets.token_urlsafe(32)
@@ -8062,6 +8195,7 @@ async def _launch_runner_on_host_locked(
                 # runner may now serve its /clear or /switch successor.
                 superseded_runner_ids=(superseded_runner_id,) if superseded_runner_id else (),
                 recovery=recovery is not None,
+                provider=conv.provider_override,
             )
         )
         if recovery is not None and (
@@ -14823,6 +14957,7 @@ __all__ = [
     "_if_none_match_matches",
     "_inheritable_parent_runner_id",
     "_inherited_parent_permission_launch_args",
+    "_inherited_provider_override",
     "_invalidate_runner_backed_snapshot_state",
     "_is_acp_executor_harness",
     "_is_claude_native_subagent",
@@ -14941,6 +15076,7 @@ __all__ = [
     "_require_declared_subagent",
     "_require_external_status_forward",
     "_require_filesystem_attachment_harness",
+    "_require_host_chooses_provider",
     "_require_host_conn_for_worktree",
     "_require_permission_mode_forward",
     "_resolve_harness",
@@ -14985,6 +15121,7 @@ __all__ = [
     "_validated_cost_control_mode_override",
     "_validated_harness_override",
     "_validated_harness_override_executor_type",
+    "_validated_provider_override",
     "_validated_spec_smart_routing_harness",
     "_validated_subagent_routing_override",
     "_wait_for_managed_runner_tunnel",

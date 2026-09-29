@@ -31,6 +31,7 @@ from fastapi import HTTPException, Request
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.host.frames import CAP_SESSION_PROVIDER
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import check_session_access
@@ -287,6 +288,25 @@ def host_absent_error(
     return OmnigentError("host is offline", code=ErrorCode.CONFLICT)
 
 
+def require_provider_support(provider: str | None, conn: HostConnection) -> None:
+    """
+    Refuse to run a chosen provider on a host that would ignore the choice.
+
+    A host version from before per-session providers drops the launch frame's
+    ``provider`` field and starts the session on its default account.
+
+    :param provider: The session's provider, e.g. ``"claude-max2"``, or ``None``.
+    :param conn: The live connection of the host about to launch the session.
+    :raises OmnigentError: ``harness_not_configured`` when the host is too old.
+    """
+    if provider is not None and CAP_SESSION_PROVIDER not in conn.hello.capabilities:
+        raise OmnigentError(
+            f"Update the host to run this session on provider {provider!r}: its version "
+            "of Omnigent would start it on the default account.",
+            code=ErrorCode.HARNESS_NOT_CONFIGURED,
+        )
+
+
 def resolve_host_launch(
     *,
     user_id: str | None,
@@ -330,7 +350,8 @@ def resolve_host_launch(
         a different user.
     :raises OmnigentError: 409 (CONFLICT) if the host is genuinely offline,
         or 400 (WRONG_REPLICA) if it is live but its tunnel is on another
-        replica (a wrong-replica landing — the caller re-addresses keyless).
+        replica (a wrong-replica landing — the caller re-addresses keyless);
+        ``harness_not_configured`` if it cannot apply the session's provider.
     """
     host = resolve_host_owner(
         user_id=user_id,
@@ -374,4 +395,5 @@ def resolve_host_launch(
             host=host,
         )
 
+    require_provider_support(conv.provider_override, conn)
     return HostLaunchTarget(host=host, conn=conn, conv=conv)
