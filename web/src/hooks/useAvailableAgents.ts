@@ -34,6 +34,9 @@ export interface AvailableAgent {
   // same-named `omnigent run` upload, but lets a newer upload supersede a
   // user-registered template (builtin === false).
   builtin?: boolean;
+  // Its spec names its own credential, so no account can be chosen for it.
+  // Omitted on session-derived agents and on older servers.
+  pins_credential?: boolean;
   // True when the server declares this agent's harness generic-ACP (harness
   // catalog ``integration_mode === "acp-subprocess"``) — a builtin ACP CLI row
   // (devin / grok) or a user-configured ``acp:<slug>`` agent. Stamped on by
@@ -136,6 +139,7 @@ interface BuiltinAgentWire {
   // True only for server-seeded built-ins (deterministic id). Absent on
   // older servers, where every catalog row degrades to a protected entry.
   builtin?: boolean;
+  pins_credential?: boolean;
   created_at?: number | null;
   updated_at?: number | null;
 }
@@ -199,6 +203,7 @@ function agentFromWire(a: BuiltinAgentWire): AvailableAgent {
     // undefined as "protected" (same as true), so omission is safe.
     ...(a.builtin !== undefined ? { builtin: a.builtin } : {}),
     ...(a.created_at !== undefined ? { created_at: a.created_at } : {}),
+    ...(a.pins_credential ? { pins_credential: true } : {}),
   };
 }
 
