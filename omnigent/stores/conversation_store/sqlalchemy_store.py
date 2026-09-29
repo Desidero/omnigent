@@ -677,6 +677,7 @@ def _to_conversation(
         cost_control_mode_override=overrides["cost_control_mode_override"],
         subagent_routing_override=overrides["subagent_routing_override"],
         harness_override=overrides["harness_override"],
+        provider_override=overrides["provider_override"],
         # Stored as ``"on"`` / absent; surfaced as a plain bool on the entity.
         share_workspace_files=overrides["share_workspace_files"] == "on",
         sub_agent_name=meta.sub_agent_name if meta else None,
@@ -2358,6 +2359,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         subagent_routing_override: str | None = None,
         harness_override: str | None = None,
         side_chat_parent_id: str | None = None,
+        provider_override: str | None = None,
         *,
         fence_project: ProjectFence = False,
     ) -> Conversation:
@@ -2440,6 +2442,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 "cost_control_mode_override": cost_control_mode_override,
                 "subagent_routing_override": subagent_routing_override,
                 "harness_override": harness_override,
+                "provider_override": provider_override,
             }
         )
         prepared_labels = _prepare_label_updates(labels) if labels else {}
@@ -8272,6 +8275,41 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
         return stmt.where(row < cursor_row_values if descending_scan else row > cursor_row_values)
 
+    def set_provider_override(
+        self, conversation_id: str, provider: str | None
+    ) -> Conversation | None:
+        """
+        Set the provider a session runs on, keeping its other overrides.
+
+        :param conversation_id: Conversation id, e.g. ``"conv_abc123"``.
+        :param provider: A ``providers:`` entry name, e.g. ``"claude-max2"``,
+            or ``None`` for the host default.
+        :returns: The updated conversation, or ``None`` if it does not exist.
+        """
+        now = now_epoch()
+
+        def update_ap(ap_sess: Session) -> bool:
+            row_query = select(SqlConversation).where(
+                SqlConversation.workspace_id == current_workspace_id(),
+                SqlConversation.id == conversation_id,
+            )
+            if self._supports_for_update:
+                row_query = row_query.with_for_update()
+            row = ap_sess.scalar(row_query)
+            if not row:
+                return False
+            overrides = _decode_session_overrides(row.session_overrides)
+            overrides["provider_override"] = provider
+            row.session_overrides = _encode_session_overrides(overrides)
+            row.updated_at = now
+            return True
+
+        if not run_write_transaction(
+            self._conv_session_immediate, "set_session_provider", update_ap
+        ):
+            return None
+        return self.get_conversation(conversation_id)
+
     def update_conversation_with_changes(
         self,
         conversation_id: str,
@@ -10999,6 +11037,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                         }
                         if continue_source
                         else {}
+                    ),
+                    "provider_override": (
+                        source_overrides["provider_override"] if copy_model_settings else None
                     ),
                 }
             )

@@ -39,6 +39,7 @@ from omnigent.entities import Conversation, MessageData, NewConversationItem
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.host.connect import HostProcess
 from omnigent.host.frames import (
+    CAP_SESSION_PROVIDER,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     WORKSPACE_MISSING_ERROR_CODE,
     HostHarnessReadinessFrame,
@@ -250,12 +251,14 @@ async def _connect_host(
     *,
     name: str = "laptop",
     recover_interrupted_sessions: bool = False,
+    capabilities: list[str] | None = None,
 ) -> ApplicationCommunicator:
     """Connect a mock host over the WebSocket tunnel and wait for it
     to register in the app's host registry.
 
     :param app: The FastAPI app under test (its ``state.host_registry``
         is the same instance the session-create launch path reads).
+    :param capabilities: Capabilities the host announces, if any.
     :returns: The connected ASGI communicator, ready to exchange frames.
     """
     path = f"/v1/hosts/{host_id}/tunnel"
@@ -270,6 +273,7 @@ async def _connect_host(
             frame_protocol_version=1,
             name=name,
             recover_interrupted_sessions=recover_interrupted_sessions,
+            capabilities=capabilities or [],
         )
     )
     await comm.send_input({"type": "websocket.receive", "text": hello})
@@ -568,6 +572,146 @@ async def test_inline_launch_binds_runner_and_returns_host(
     assert conv.runner_id == body["runner_id"]
     assert conv.host_id == _HOST_ID
     assert conv.workspace == _WORKSPACE
+
+
+async def test_inline_launch_carries_the_session_provider(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+) -> None:
+    """A chosen provider is persisted and handed to the host at launch.
+
+    The host resolves it against its own ``providers:``; without it in the
+    frame the session would silently run on the host's default account.
+    """
+    comm = await _connect_host(app, capabilities=[CAP_SESSION_PROVIDER])
+    agent = await create_test_agent(client)
+
+    responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _WORKSPACE,
+            "provider_override": "claude-max2",
+        },
+    )
+    frame = await responder
+
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["provider_override"] == "claude-max2"
+    assert frame.provider == "claude-max2"
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(resp.json()["id"])
+    assert conv is not None
+    assert conv.provider_override == "claude-max2"
+
+
+async def _session_on_provider(
+    client: httpx.AsyncClient, comm: ApplicationCommunicator, provider: str = "claude-max2"
+) -> dict[str, Any]:
+    """Create a claude-native session on *provider*, answering the host's launch."""
+    agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
+    )
+    responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _WORKSPACE,
+            "provider_override": provider,
+        },
+    )
+    await responder
+    assert resp.status_code == 201, resp.text
+    return resp.json()
+
+
+async def test_relaunch_keeps_the_session_provider_or_fails(
+    client: httpx.AsyncClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relaunched runner starts on the session's account, never on the host's default."""
+    from omnigent.server.routes import sessions as sessions_module
+
+    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.0)
+    comm = await _connect_host(app, capabilities=[CAP_SESSION_PROVIDER])
+    session = await _session_on_provider(client, comm)
+
+    post = asyncio.create_task(_post_hello(client, session["id"]))
+    frame = await _wait_for_launch(comm, budget_s=budget(5.0))
+    post.cancel()
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        await post
+    assert frame is not None and frame.provider == "claude-max2"
+
+    # A host that was downgraded would drop the field and use its default account.
+    app.state.host_registry.get(_HOST_ID).hello.capabilities.clear()
+    refused = await _post_hello(client, session["id"])
+    assert refused.status_code == 202, refused.text
+    items = (await client.get(f"/v1/sessions/{session['id']}/items")).json()["data"]
+    assert "Update the host to run this session on provider 'claude-max2'" in items[-1]["message"]
+    assert not await _expect_no_launch(comm, budget_s=0.2)
+
+
+async def test_fork_launched_from_the_hosts_route_keeps_the_provider_or_fails(
+    client: httpx.AsyncClient, app: FastAPI
+) -> None:
+    """A fork carries its source's account to the runner the web dialog launches for it."""
+    comm = await _connect_host(app, capabilities=[CAP_SESSION_PROVIDER])
+    source = await _session_on_provider(client, comm)
+
+    async def fork_launch() -> dict[str, str]:
+        fork = await client.post(f"/v1/sessions/{source['id']}/fork", json={})
+        assert fork.status_code == 201, fork.text
+        assert fork.json()["provider_override"] == "claude-max2"
+        return {"session_id": fork.json()["id"], "workspace": _WORKSPACE}
+
+    responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+    launched = await client.post(f"/v1/hosts/{_HOST_ID}/runners", json=await fork_launch())
+    frame = await responder
+    assert launched.status_code == 200, launched.text
+    assert frame.provider == "claude-max2"
+
+    app.state.host_registry.get(_HOST_ID).hello.capabilities.clear()
+    refused = await client.post(f"/v1/hosts/{_HOST_ID}/runners", json=await fork_launch())
+    assert refused.status_code == 412, refused.text
+    assert "Update the host" in refused.json()["error"]["message"]
+    assert not await _expect_no_launch(comm, budget_s=0.2)
+
+
+@pytest.mark.parametrize(
+    "payload,capabilities,detail",
+    [
+        ({}, [CAP_SESSION_PROVIDER], "requires a session bound to a connected host"),
+        ({"host_id": _HOST_ID, "workspace": _WORKSPACE}, [], "Update the host"),
+        (
+            {"host_id": _HOST_ID, "workspace": _WORKSPACE, "provider_override": "../x"},
+            [CAP_SESSION_PROVIDER],
+            "invalid provider_override",
+        ),
+    ],
+)
+async def test_session_provider_is_rejected_where_it_cannot_apply(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    payload: dict[str, str],
+    capabilities: list[str],
+    detail: str,
+) -> None:
+    """A provider choice fails the create instead of being ignored."""
+    comm = await _connect_host(app, capabilities=capabilities)
+    agent = await create_test_agent(client)
+
+    resp = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "provider_override": "claude-max2", **payload},
+    )
+
+    assert resp.status_code == 400, resp.text
+    assert detail in resp.text
+    del comm
 
 
 async def test_inline_launch_stamps_terminal_view_label_at_creation(

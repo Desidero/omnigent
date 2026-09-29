@@ -1001,6 +1001,25 @@ def test_bounded_fetch_labels_pages_keyset_and_chunks_keys(
     assert [s for s in on_empty_stmts if "FROM conversation_labels" in s] == []
 
 
+def test_set_provider_override_keeps_the_other_overrides(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Switching a session's provider leaves its model and effort as they were."""
+    created = conversation_store.create_conversation(
+        reasoning_effort="high", model_override="model-a", provider_override="claude-max1"
+    )
+
+    switched = conversation_store.set_provider_override(created.id, "claude-max2")
+
+    assert switched is not None
+    assert switched.provider_override == "claude-max2"
+    assert switched.model_override == "model-a"
+    assert switched.reasoning_effort == "high"
+    cleared = conversation_store.set_provider_override(created.id, None)
+    assert cleared is not None and cleared.provider_override is None
+    assert conversation_store.set_provider_override("0" * 32, "claude-max2") is None
+
+
 def test_create_with_existing_caller_supplied_id_raises(db_uri: str) -> None:
     """A stable caller id turns a retry from another store into a typed conflict."""
     from omnigent.stores.conversation_store import ConversationAlreadyExistsError
