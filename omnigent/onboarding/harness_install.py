@@ -48,6 +48,7 @@ import tempfile
 import threading
 import time
 from collections import deque
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlparse
@@ -933,7 +934,7 @@ READINESS_CLI_PROBE_TIMEOUT_S = 10.0
 # Cache successful probes to limit subprocess churn during readiness checks.
 # Launchers can delegate to an updated executable without changing themselves.
 _VERSION_PROBE_CACHE: dict[tuple[str, int, int], tuple[str, float]] = {}
-_LOGIN_PROBE_CACHE: dict[tuple[str, str] | tuple[str, str, str], float] = {}
+_LOGIN_PROBE_CACHE: dict[tuple[str, ...], float] = {}
 _PROBE_CACHE_LOCK = threading.Lock()
 # ponytail: a 60s TTL bounds staleness without tracking launcher dependencies.
 _VERSION_PROBE_CACHE_TTL_S = 60.0
@@ -1492,8 +1493,22 @@ def install_harness_cli(key: str) -> bool:
     return try_install_harness_cli(key).installed
 
 
+def _subprocess_env(env: Mapping[str, str] | None) -> dict[str, str] | None:
+    """Overlay *env* on this process's environment, or ``None`` to inherit it."""
+    return {**os.environ, **env} if env else None
+
+
+def _logged_in_as(key: str, env: Mapping[str, str] | None) -> bool:
+    """Probe the login selected by *env*, or the process default when empty."""
+    return harness_cli_logged_in(key, env=env) if env else harness_cli_logged_in(key)
+
+
 def harness_cli_logged_in(
-    key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S, *, isolated_agy: bool = False
+    key: str,
+    timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S,
+    *,
+    isolated_agy: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> bool:
     """Return whether the harness CLI itself reports a usable login.
 
@@ -1523,6 +1538,8 @@ def harness_cli_logged_in(
         the readiness path where a hung CLI must not stall the refresh.
     :param isolated_agy: Check the native session's isolated Gemini login separately
         from the user's default CLI login.
+    :param env: Extra environment for the probe, e.g.
+        ``{"CLAUDE_CONFIG_DIR": "/home/u/.claude-max2"}`` to check one account.
     :returns: ``True`` when the CLI reports a usable login; ``False`` when the
         key has no status command, the CLI binary is missing, the status
         process failed to spawn, or the CLI reports no login.
@@ -1544,7 +1561,12 @@ def harness_cli_logged_in(
     # refresh is the ambient storm. Negatives always re-probe so a login
     # made a moment ago is seen immediately.
     isolated_agy = isolated_agy and key == GEMINI_FAMILY
-    cache_key = (key, binary, "isolated") if isolated_agy else (key, binary)
+    cache_key = (
+        key,
+        binary,
+        *(("isolated",) if isolated_agy else ()),
+        *(f"{k}={v}" for k, v in sorted((env or {}).items())),
+    )
     with _PROBE_CACHE_LOCK:
         if time.monotonic() < _LOGIN_PROBE_CACHE.get(cache_key, 0.0):
             return True
@@ -1569,6 +1591,7 @@ def harness_cli_logged_in(
                 capture_output=True,
                 text=True,
                 cwd=probe_cwd,
+                env=_subprocess_env(env),
             )
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -1595,7 +1618,7 @@ def harness_cli_logged_in(
     return logged_in
 
 
-def harness_login(key: str) -> bool:
+def harness_login(key: str, *, env: Mapping[str, str] | None = None) -> bool:
     """Run the harness CLI's interactive subscription login; return logged-in state.
 
     Lets ``configure harnesses`` be the single place to sign in: when the user
@@ -1609,6 +1632,8 @@ def harness_login(key: str) -> bool:
 
     :param key: A harness family, ``"anthropic"`` (Claude), ``"openai"``
         (Codex), or ``"gemini"`` (Antigravity).
+    :param env: Extra environment for the login, e.g. ``{"CODEX_HOME": ...}``
+        to sign a second account into its own directory.
     :returns: ``True`` when the harness CLI is logged in after the attempt
         (including the already-logged-in short-circuit); ``False`` when the key
         has no login command, the CLI binary is missing, the login process
@@ -1629,7 +1654,7 @@ def harness_login(key: str) -> bool:
 
     def _logged_in() -> bool:
         # Genie has no status command; its onboarding writes the provider instead.
-        return genie_onboarded() if key == GENIE_KEY else harness_cli_logged_in(key)
+        return genie_onboarded() if key == GENIE_KEY else _logged_in_as(key, env)
 
     if _logged_in():
         return True
@@ -1661,9 +1686,10 @@ def harness_login(key: str) -> bool:
                     stdout=tty_fd,
                     stderr=tty_fd,
                     cwd=cwd,
+                    env=_subprocess_env(env),
                 )
             else:
-                subprocess.run(argv, check=False, timeout=600, cwd=cwd)
+                subprocess.run(argv, check=False, timeout=600, cwd=cwd, env=_subprocess_env(env))
         finally:
             if tty_fd is not None:
                 os.close(tty_fd)
@@ -1674,7 +1700,7 @@ def harness_login(key: str) -> bool:
     return _logged_in()
 
 
-def harness_logout(key: str) -> bool:
+def harness_logout(key: str, *, env: Mapping[str, str] | None = None) -> bool:
     """Run the harness CLI's logout; return whether it is now logged out.
 
     Drives the harness's own logout command (``claude auth logout`` /
@@ -1685,6 +1711,8 @@ def harness_logout(key: str) -> bool:
 
     :param key: A harness family, ``"anthropic"`` (Claude) or ``"openai"``
         (Codex).
+    :param env: Extra environment selecting the account, as for
+        :func:`harness_login`.
     :returns: ``True`` when the harness CLI is logged out after the attempt;
         ``False`` when the key has no logout command, the binary is missing, the
         process failed to spawn, or a login still resolves afterward.
@@ -1695,7 +1723,9 @@ def harness_logout(key: str) -> bool:
     if shutil.which(spec.binary) is None:
         return False
     try:
-        subprocess.run([spec.binary, *spec.logout_args], check=False, timeout=60)
+        subprocess.run(
+            [spec.binary, *spec.logout_args], check=False, timeout=60, env=_subprocess_env(env)
+        )
     except (OSError, subprocess.TimeoutExpired):
         return False
     # Drop cached logged-in verdicts so the confirmation below re-probes —
@@ -1703,4 +1733,4 @@ def harness_logout(key: str) -> bool:
     with _PROBE_CACHE_LOCK:
         for cache_key in [k for k in _LOGIN_PROBE_CACHE if k[0] == key]:
             del _LOGIN_PROBE_CACHE[cache_key]
-    return not harness_cli_logged_in(key)
+    return not _logged_in_as(key, env)
