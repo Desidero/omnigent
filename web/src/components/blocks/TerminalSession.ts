@@ -27,6 +27,7 @@ import { CodexTerminalPalette, codexTerminalTheme } from "./CodexTerminalPalette
 import { TerminalLinkProvider } from "./TerminalLinkProvider";
 import { TERMINAL_FIND_LIMIT, type TerminalFindResults } from "./terminalFind";
 import { parseTmuxRepliesMessage, suppressRepliesTmuxSends } from "./TerminalQueryReplies";
+import { TerminalTouchSelection } from "./terminalTouchSelection";
 import { SHIFT_ENTER_CSI_U } from "./terminalExtraKeysModel";
 
 const TERMINAL_BOLD_WEIGHT_OFFSET = 300;
@@ -677,6 +678,8 @@ export class TerminalSession implements DraftTerminal {
   /** Drops xterm's replies to the queries tmux answers, once the runner lists them. */
   private queryReplies: { dispose: () => void } | null = null;
   private readonly codexPalette: CodexTerminalPalette | null;
+  /** Long-press text selection; the view renders its handles and menu. */
+  readonly touchSelection: TerminalTouchSelection;
   private readonly onClipboardRequest?: TerminalClipboardListener;
   /** Whether this visible, interactive attach may write the local clipboard. */
   private clipboardEnabled: boolean;
@@ -793,6 +796,7 @@ export class TerminalSession implements DraftTerminal {
     // Load the GPU renderer after open() (it needs the mounted canvas).
     // Falls back to the DOM renderer when WebGL is unavailable.
     this.webgl = loadWebglRenderer(this.term);
+    this.touchSelection = new TerminalTouchSelection(this.term, () => this.screenMetrics());
     try {
       this.fit.fit();
     } catch (err) {
@@ -943,11 +947,13 @@ export class TerminalSession implements DraftTerminal {
         if (e.touches.length !== 1) {
           this.touchStart = null;
           this.touchScrolling = false;
+          this.touchSelection.cancelPress();
           return;
         }
         this.touchStart = { x: e.touches[0].clientX, y: e.touches[0].clientY };
         this.touchScrolling = false;
         this.touchPartialLines = 0;
+        this.touchSelection.touchStart(this.touchStart.x, this.touchStart.y);
       },
       { signal },
     );
@@ -956,6 +962,11 @@ export class TerminalSession implements DraftTerminal {
       (e) => {
         if (this.touchStart === null || e.touches.length !== 1) return;
         const touch = e.touches[0];
+        // After a long-press the finger extends the selection instead.
+        if (this.touchSelection.touchMove(touch.clientX, touch.clientY)) {
+          if (e.cancelable) e.preventDefault();
+          return;
+        }
         if (!this.touchScrolling) {
           // Slop gate: taps and long-press jitter stay with the browser.
           // Past the slop, the dominant axis decides — a mostly-horizontal
@@ -963,6 +974,7 @@ export class TerminalSession implements DraftTerminal {
           const dx = Math.abs(touch.clientX - this.touchStart.x);
           const dy = Math.abs(touch.clientY - this.touchStart.y);
           if (Math.max(dx, dy) < TOUCH_SCROLL_SLOP_PX) return;
+          this.touchSelection.cancelPress();
           if (dx > dy) {
             this.touchStart = null;
             return;
@@ -999,8 +1011,28 @@ export class TerminalSession implements DraftTerminal {
       this.touchScrolling = false;
       this.touchPartialLines = 0;
     };
-    container.addEventListener("touchend", endTouch, { signal });
-    container.addEventListener("touchcancel", endTouch, { signal });
+    container.addEventListener(
+      "touchend",
+      (e) => {
+        // Cancelling a long-press's touchend keeps iOS from turning it into a
+        // click, which would reach the pane program as a mouse report.
+        if (this.touchSelection.touchEnd()) {
+          if (e.cancelable) e.preventDefault();
+        } else if (this.touchStart !== null && !this.touchScrolling) {
+          this.touchSelection.tap();
+        }
+        endTouch();
+      },
+      { passive: false, signal },
+    );
+    container.addEventListener(
+      "touchcancel",
+      () => {
+        this.touchSelection.touchEnd();
+        endTouch();
+      },
+      { signal },
+    );
 
     // ResizeObserver fires on any layout-affecting change (window
     // resize, font load, CSS class change). tmux deduplicates same-
@@ -1170,6 +1202,11 @@ export class TerminalSession implements DraftTerminal {
     this.ws.send(INPUT_ENCODER.encode(data));
   }
 
+  /** Paste text the way a browser paste would (bracketed when the program asks). */
+  paste(text: string): void {
+    this.term.paste(text);
+  }
+
   /** Whether the program enabled application cursor keys (DECCKM). */
   applicationCursorKeys(): boolean {
     return this.term.modes.applicationCursorKeysMode;
@@ -1207,6 +1244,7 @@ export class TerminalSession implements DraftTerminal {
     this.dataDispose.dispose();
     this.osc52Dispose.dispose();
     this.queryReplies?.dispose();
+    this.touchSelection.dispose();
     try {
       this.ws.close();
     } catch {
