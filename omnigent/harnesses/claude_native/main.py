@@ -518,6 +518,8 @@ class ClaudeNativeUcodeConfig:
         equivalence information.
     :param subscription_auth: Use the selected claude.ai login without inherited
         API keys or bearer tokens. Claude still owns its model configuration.
+    :param named_account: The login is one particular account, so every inherited
+        Claude credential and transport setting is removed; ``env`` holds its token.
     :param catalog_stale: Model discovery failed and the provider models are cached.
     """
 
@@ -527,6 +529,7 @@ class ClaudeNativeUcodeConfig:
     routable_models: tuple[str, ...] = ()
     model_overrides: dict[str, str] = field(default_factory=dict)
     subscription_auth: bool = False
+    named_account: bool = False
     catalog_stale: bool = False
 
     @property
@@ -1769,6 +1772,10 @@ def native_claude_auth_env_unset(
     claude_config: ClaudeNativeUcodeConfig | None,
 ) -> tuple[str, ...]:
     """Inherited credentials that would override the selected authentication."""
+    if claude_config is not None and claude_config.named_account:
+        from omnigent.onboarding.subscription_accounts import CLAUDE_CREDENTIAL_ENV
+
+        return tuple(sorted(CLAUDE_CREDENTIAL_ENV - claude_config.env.keys()))
     if claude_config is not None and (
         claude_config.api_key_helper or claude_config.subscription_auth
     ):
@@ -1833,7 +1840,10 @@ def build_native_claude_terminal_env(
     configured_base_url = (
         claude_config.env.get(_UCODE_CLAUDE_BASE_URL_ENV) if claude_config is not None else None
     )
-    base_url = configured_base_url or os.environ.get(_UCODE_CLAUDE_BASE_URL_ENV, "")
+    named_account = claude_config is not None and claude_config.named_account
+    base_url = configured_base_url or (
+        "" if named_account else os.environ.get(_UCODE_CLAUDE_BASE_URL_ENV, "")
+    )
     if is_databricks_ai_gateway_url(base_url):
         terminal_env[_CLAUDE_CODE_CUSTOM_HEADERS_ENV] = with_gateway_attribution_lines(
             terminal_env.get(_CLAUDE_CODE_CUSTOM_HEADERS_ENV)
@@ -1842,7 +1852,7 @@ def build_native_claude_terminal_env(
             via_ug=is_ug_route(base_url),
             client_surface=client_surface,
         )
-    if _ambient_env_is_non_anthropic_gateway(configured_base_url):
+    if not named_account and _ambient_env_is_non_anthropic_gateway(configured_base_url):
         terminal_env[_CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK_ENV] = "1"
     # A user-provided env file keeps priority; it replaces the tmux scrub.
     if _CLAUDE_CODE_ENV_FILE_ENV not in terminal_env and not os.environ.get(
@@ -3955,6 +3965,7 @@ def _native_claude_config_from_entry(
     entry: ProviderEntry,
     *,
     refresh_models: bool = True,
+    pinned: bool = False,
 ) -> ClaudeNativeUcodeConfig | None:
     """Map a resolved provider entry to a native Claude launch config.
 
@@ -3969,8 +3980,12 @@ def _native_claude_config_from_entry(
     :param entry: The resolved provider entry.
     :param refresh_models: Forwarded to the ucode path's model discovery; pass
         ``False`` for a network-free lookup.
+    :param pinned: Whether the agent spec names *entry* in ``executor.auth``.
     :returns: The launch config, or ``None`` to use Claude's own login.
+    :raises OmnigentError: If the spec or the session names *entry* and it has no
+        usable credential.
     """
+    from omnigent.errors import OmnigentError
     from omnigent.onboarding.provider_config import (
         BEDROCK_KIND,
         DATABRICKS_KIND,
@@ -3978,14 +3993,35 @@ def _native_claude_config_from_entry(
         KEY_KIND,
         LOCAL_KIND,
     )
+    from omnigent.onboarding.subscription_accounts import (
+        chosen_provider_unusable,
+        is_chosen_provider,
+        is_named_account,
+        subscription_token_env,
+    )
 
-    if entry.kind in (KEY_KIND, GATEWAY_KIND, LOCAL_KIND):
-        return _provider_config_for_native_claude(entry)
-    if entry.kind == BEDROCK_KIND:
-        return _bedrock_config_for_native_claude(entry)
-    if entry.kind == DATABRICKS_KIND:
-        log_info_once(_logger, "native-claude routing: Databricks ucode profile %r", entry.profile)
-        return _ucode_config_for_profile(entry.profile, refresh_models=refresh_models)
+    if entry.kind in (KEY_KIND, GATEWAY_KIND, LOCAL_KIND, BEDROCK_KIND, DATABRICKS_KIND):
+        if entry.kind == BEDROCK_KIND:
+            config = _bedrock_config_for_native_claude(entry)
+        elif entry.kind == DATABRICKS_KIND:
+            log_info_once(
+                _logger, "native-claude routing: Databricks ucode profile %r", entry.profile
+            )
+            config = _ucode_config_for_profile(entry.profile, refresh_models=refresh_models)
+        else:
+            config = _provider_config_for_native_claude(entry)
+        if config is None and is_chosen_provider(entry, pinned=pinned):
+            raise chosen_provider_unusable(entry, "Claude Code")
+        return config
+
+    if is_named_account(entry):
+        try:
+            token_env = subscription_token_env(entry)
+        except OmnigentError as exc:
+            # The launch checks the token again and refuses without it.
+            _logger.warning("native-claude: %s", exc)
+            token_env = {}
+        return ClaudeNativeUcodeConfig(env=token_env, subscription_auth=True, named_account=True)
     if managed_claude_gateway_signal()[1] or claude_ambient_transport().leaves_login():
         log_info_once(
             _logger,
@@ -4224,7 +4260,11 @@ def resolve_native_claude_config(
             # sets from the session's account; a spec pinning another must fail.
             require_subscription_dir_active(entry, claude_config_dir())
         if entry is not None:
-            return _native_claude_config_from_entry(entry, refresh_models=refresh_models)
+            return _native_claude_config_from_entry(
+                entry,
+                refresh_models=refresh_models,
+                pinned=isinstance(spec.executor.auth, ProviderAuth),
+            )
         ucode_config = _ucode_config_for_profile(
             spec.executor.profile, refresh_models=refresh_models
         )

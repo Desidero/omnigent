@@ -2722,10 +2722,6 @@ def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
     return canonical
 
 
-# A ``providers:`` key: the server only checks its shape; the host owns the list.
-_PROVIDER_OVERRIDE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-
-
 def _require_host_chooses_provider(request: Request, host_id: str | None) -> None:
     """Refuse a chosen provider on a connected host too old to apply it.
 
@@ -2774,7 +2770,10 @@ def _validated_provider_override(
     """
     if value is None:
         return None
-    if not _PROVIDER_OVERRIDE_RE.fullmatch(value):
+    from omnigent.onboarding.provider_config import PROVIDER_NAME_RE
+
+    # The server only checks the name's shape; the host owns the list.
+    if not PROVIDER_NAME_RE.fullmatch(value):
         raise OmnigentError(
             f"invalid provider_override {value!r}: expected a providers: entry name",
             code=ErrorCode.INVALID_INPUT,

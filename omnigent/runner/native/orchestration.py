@@ -8746,6 +8746,21 @@ def _opencode_session_instructions_from_spec(
     return build_instructions_nullable(spec, None, [])
 
 
+def _claude_native_pinned_provider(agent_spec: AgentSpec | ResolvedSpec | None) -> str | None:
+    """
+    Return the provider an agent spec pins through ``executor.auth``, if any.
+
+    :param agent_spec: Agent spec object, or a resolved wrapper carrying a
+        ``spec`` attribute. ``None`` means no spec was available.
+    :returns: The ``providers:`` entry name, e.g. ``"claude-max2"``, or ``None``.
+    """
+    from omnigent.spec.types import ProviderAuth
+
+    spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
+    auth = spec.executor.auth if spec is not None else None
+    return auth.name if isinstance(auth, ProviderAuth) else None
+
+
 def _native_startup_instructions_from_spec(
     agent_spec: AgentSpec | ResolvedSpec | None,
 ) -> str:
@@ -10659,7 +10674,10 @@ async def _auto_create_claude_terminal(
     from omnigent.harnesses.claude_native.forwarder import reset_transcript_forward_state
     from omnigent.inner.bundle_skills import claude_agents_skill_overlay
     from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
-    from omnigent.onboarding.subscription_accounts import require_session_account_dir
+    from omnigent.onboarding.subscription_accounts import (
+        claude_account_env,
+        require_session_account_dir,
+    )
 
     workspace = str(
         _claude_session_workspace(
@@ -11069,6 +11087,8 @@ async def _auto_create_claude_terminal(
         load_runtime_inference_config,
         resolve_bound_model,
     )
+    from omnigent.onboarding.provider_config import session_provider_name
+    from omnigent.spec.types import ProviderAuth
 
     inference_config = load_runtime_inference_config()
     claude_binding = binding_for_harness(inference_config, "claude-native")
@@ -11082,7 +11102,13 @@ async def _auto_create_claude_terminal(
         # configuration failure, not permission to bypass the gateway.
         raise
     except Exception:
-        if claude_binding is not None:
+        launch_spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
+        if (
+            claude_binding is not None
+            or session_provider_name() is not None
+            or (launch_spec is not None and isinstance(launch_spec.executor.auth, ProviderAuth))
+        ):
+            # A chosen provider is never swapped for Claude's own login.
             raise
         _logger.warning(
             "native-claude: could not derive a provider/ucode launch config "
@@ -11751,11 +11777,28 @@ async def _auto_create_claude_terminal(
         from omnigent.mcp_inheritance import resolve_mcp_inheritance
         from omnigent.server.feature_flags import Feature, resolve_feature_flags
 
+        claude_login = claude_config is None or claude_config.subscription_auth
+        pinned_provider = _claude_native_pinned_provider(agent_spec)
+        if claude_login:
+            # Claude's own login: a token account hands Claude its token.
+            account_env = await asyncio.to_thread(claude_account_env, pinned_provider)
+            env_spec = dataclasses.replace(
+                env_spec,
+                env={**env_spec.env, **account_env},
+                env_unset=[name for name in env_spec.env_unset if name not in account_env],
+            )
         launch_cwd = _claude_terminal_launch_cwd(env_spec, agent_os_env)
         launch_env, launch_env_resolved = _resolve_claude_terminal_launch_env(
             env_spec, require_resolved=not resolve_mcp_inheritance("claude-native").inherit
         )
-        require_session_account_dir("claude", claude_launch_config_dir(launch_cwd, launch_env))
+        if claude_login:
+            require_session_account_dir(
+                "claude",
+                claude_launch_config_dir(launch_cwd, launch_env),
+                launch_env,
+                pinned=pinned_provider,
+                cwd=launch_cwd,
+            )
         wrapped_command = env_wrapper_command(
             env_spec.command or "", list(env_spec.args), _claude_terminal_pre_wrapper_env(env_spec)
         )

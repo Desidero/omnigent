@@ -5277,6 +5277,8 @@ def resolve_native_codex_launch(
         ``--profile`` selects the config-file layer the bridged config is read
         through, as :func:`build_codex_native_server` applies it at start.
     :returns: The resolved :class:`NativeCodexLaunch`.
+    :raises OmnigentError: If the provider the spec or the session names has no
+        usable credential.
     """
     from omnigent.inference_config import (
         load_runtime_inference_config,
@@ -5293,12 +5295,16 @@ def resolve_native_codex_launch(
         default_provider_for_harness,
         load_config,
     )
+    from omnigent.onboarding.subscription_accounts import (
+        chosen_provider_unusable,
+        is_chosen_provider,
+    )
     from omnigent.runtime.workflow import (
         _load_global_auth,
         _resolve_provider_for_build,
         _synthesize_codex_api_key_provider,
     )
-    from omnigent.spec.types import DatabricksAuth
+    from omnigent.spec.types import DatabricksAuth, ProviderAuth
 
     explicit = load_runtime_inference_config(load_config())
     bound = resolve_bound_provider(
@@ -5378,6 +5384,8 @@ def resolve_native_codex_launch(
                         launch.model,
                     )
                 return launch
+            if is_chosen_provider(spec_entry, pinned=isinstance(spec.executor.auth, ProviderAuth)):
+                raise chosen_provider_unusable(spec_entry, "Codex")
             _logger.warning(
                 "native-codex: spec-level provider %r has no usable openai credential — "
                 "falling back to machine-level resolution.",
@@ -5517,6 +5525,8 @@ def resolve_native_codex_launch(
                 _logger, "native-codex routing: provider %r (model=%s)", entry.name, launch.model
             )
         return launch
+    if is_chosen_provider(entry):
+        raise chosen_provider_unusable(entry, "Codex")
     # Default provider can't route on its own (no openai surface / no usable
     # credential / unresolvable secret) → Codex's own login.
     _logger.warning(
