@@ -320,6 +320,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _host_launch_failure_message,
     _host_runner_bindings,
     _mark_dispatch_in_flight,
+    _mark_forward_in_flight,
     _maybe_relaunch_managed_sandbox,
     _maybe_wake_stale_resumable_managed_sandbox,
     _native_pane_harness,
@@ -343,6 +344,10 @@ from omnigent.server.routes._sessions.orchestration import (
     _wait_for_host_bound_runner_client,
     _wait_for_host_reconnect,
     ensure_runner_connected,
+)
+from omnigent.server.routes.sessions.routes_provider import (
+    finish_switch_before_turn,
+    refuse_turn_before_switch,
 )
 from omnigent.server.scheduled import session_triggers
 from omnigent.server.scheduled.telemetry import start_fire_stage
@@ -3465,15 +3470,21 @@ def register_events_routes(
             # 5xx on failure. SDK harnesses return 204 (no-op) because
             # their context is controlled entirely by the vendor harness.
             # A 4xx/5xx from the runner is surfaced as an error.
-            # TUI budget, not the 5s default: the claude-native handler
-            # drives a delivery-verified slash-command inject, and a timeout
-            # here would surface as an error mid-TUI-compact.
-            runner_result = await _forward_session_change_to_runner(
-                session_id,
-                runner_router,
-                {"type": _COMPACT_TYPE},
-                timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
-            )
+            with _mark_forward_in_flight(session_id):
+                await refuse_turn_before_switch(
+                    conv,
+                    conversation_store,
+                    own_traffic=_has_bound_runner_authority(request, conv),
+                )
+                # TUI budget, not the 5s default: the claude-native handler
+                # drives a delivery-verified slash-command inject, and a timeout
+                # here would surface as an error mid-TUI-compact.
+                runner_result = await _forward_session_change_to_runner(
+                    session_id,
+                    runner_router,
+                    {"type": _COMPACT_TYPE},
+                    timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
+                )
             if runner_result is not None and runner_result.status_code == 200:
                 return {"queued": False}
             if runner_result is not None and runner_result.status_code != 204:
@@ -4531,6 +4542,16 @@ def register_events_routes(
                 raise _session_not_found()
             conv = conv_after_wake
             _runner_needs_session_init = True
+        if starts_turn:
+            previous_runner_id = conv.runner_id
+            conv = await finish_switch_before_turn(
+                request.app.state,
+                conv,
+                conversation_store,
+                runner_router,
+                own_traffic=_has_bound_runner_authority(request, conv),
+            )
+            _runner_needs_session_init |= conv.runner_id != previous_runner_id
         runner_client = await _get_runner_client(session_id, runner_router, conversation=conv)
         dispatch_conv = conv if runner_client is not None else None
         if runner_client is None:
@@ -4590,6 +4611,19 @@ def register_events_routes(
                 conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
                 if conv is None:
                     raise _session_not_found()
+                # That runner may be idle and about to switch accounts: replace it first.
+                conv = await finish_switch_before_turn(
+                    request.app.state,
+                    conv,
+                    conversation_store,
+                    runner_router,
+                    own_traffic=_has_bound_runner_authority(request, conv),
+                )
+                runner_client = await _get_runner_client(
+                    session_id, runner_router, conversation=conv
+                ) or await _heal_subagent_runner_binding_via_parent(
+                    conv, runner_router, _tunnel_registry, conversation_store
+                )
                 # For native-terminal sub-agents (pi-native, claude-native)
                 # the runner must initialize the child's terminal session.
                 # For SDK/non-native sub-agents the parent runner already
@@ -5124,6 +5158,8 @@ def register_events_routes(
         if dispatch_conv is None:
             raise _session_not_found()
         conv = dispatch_conv
+        own_traffic = _has_bound_runner_authority(request, conv)
+        await refuse_turn_before_switch(conv, conversation_store, own_traffic=own_traffic)
         if human_input:
             await _end_run_pull_request_turn(request.app, session_id, conv.labels)
         # A human's next turn ends attribution from an earlier continuation.
@@ -5328,19 +5364,22 @@ def register_events_routes(
                 )
             if runner_router is not None:
                 await asyncio.to_thread(runner_router.require_runtime_support, conv)
-            item_id = await _dispatch_skill_slash_command_to_runner(
-                session_id,
-                conv,
-                body,
-                conversation_store,
-                runner_client,
-                agent=_agent,
-                has_mcp_servers=_has_mcp_servers,
-                runs_genie=_runs_genie,
-                created_by=created_by,
-                legacy_skill_names=_legacy_skill_names,
-                startup_input=request if isinstance(request, StartupInputContext) else None,
-            )
+            with _mark_forward_in_flight(session_id):
+                # Again, because a switch may have been asked for since the first check.
+                await refuse_turn_before_switch(conv, conversation_store, own_traffic=own_traffic)
+                item_id = await _dispatch_skill_slash_command_to_runner(
+                    session_id,
+                    conv,
+                    body,
+                    conversation_store,
+                    runner_client,
+                    agent=_agent,
+                    has_mcp_servers=_has_mcp_servers,
+                    runs_genie=_runs_genie,
+                    created_by=created_by,
+                    legacy_skill_names=_legacy_skill_names,
+                    startup_input=request if isinstance(request, StartupInputContext) else None,
+                )
             if pending_background_title is not None:
                 pending_background_title.schedule(expected_seed_title=conv.title)
             activity.attributes["outcome"] = "accepted"
@@ -5408,6 +5447,7 @@ def register_events_routes(
             host_registry=getattr(request.app.state, "host_registry", None),
             startup_input=request if isinstance(request, StartupInputContext) else None,
             native_terminal=native_terminal,
+            own_traffic=own_traffic,
             factory=factory,
             factory_live=factory_live,
             factory_project=factory_project,

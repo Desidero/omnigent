@@ -3247,6 +3247,10 @@ class SessionForkRequest(_SandboxProfileSelection):
         (``"default"``, ``"off"``, ``"reset"``) resets it. Validated
         against the shared effort vocabulary; provider support is enforced
         at launch. Set by the web fork dialog's effort picker.
+    :param provider_override: The host provider the fork runs on, e.g.
+        ``"claude-max2"``. **Omitting** the field inherits the source's within
+        the same provider family; ``null`` is the default of the host the fork
+        binds to. Only valid with ``host_type: "external"``.
     :param terminal_launch_args: Per-session native-terminal pass-through
         args to apply to the fork, e.g. ``["--permission-mode", "auto"]``
         (the fork dialog's permission-/approval-mode selector).
@@ -3310,6 +3314,7 @@ class SessionForkRequest(_SandboxProfileSelection):
     up_to_response_id: str | None = None
     model_override: str | None = None
     reasoning_effort: str | None = None
+    provider_override: str | None = None
     terminal_launch_args: list[str] | None = None
     codex_bypass_sandbox: bool = False
     host_type: Literal["external", "managed"] = "external"

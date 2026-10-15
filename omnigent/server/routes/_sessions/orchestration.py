@@ -7747,6 +7747,10 @@ async def ensure_runner_connected(
         refreshed = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         return refreshed if refreshed is not None else conv
 
+    from omnigent.server.routes.sessions.routes_provider import finish_switch_before_turn
+
+    conv = await finish_switch_before_turn(app_state, conv, conversation_store, runner_router)
+
     # Fast path: a live runner tunnel is already reachable.
     runner_client = await _get_runner_client(
         session_id,
@@ -11074,6 +11078,11 @@ _dispatch_in_flight: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
 _session_moves_in_flight: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
 
 
+# Sessions whose runner is being sent a message or ``/compact`` right now. Unlike
+# ``_dispatch_in_flight`` this leaves out what a request waits for before that.
+_forwards_in_flight: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+
+
 @contextlib.contextmanager
 def _count_in_flight(
     counts: WorkspaceScopedCache[str, int], conversation_id: str
@@ -11097,6 +11106,18 @@ def _mark_dispatch_in_flight(conversation_id: str) -> contextlib.AbstractContext
     :param conversation_id: Session/conversation identifier.
     """
     return _count_in_flight(_dispatch_in_flight, conversation_id)
+
+
+def _mark_forward_in_flight(conversation_id: str) -> contextlib.AbstractContextManager[None]:
+    """
+    Count input as being sent to *conversation_id*'s runner until the block exits.
+
+    An account switch keeps the runner until then, so enter it before
+    ``refuse_turn_before_switch`` lets the input through.
+
+    :param conversation_id: Session/conversation identifier.
+    """
+    return _count_in_flight(_forwards_in_flight, conversation_id)
 
 
 def _mark_session_moving(conversation_id: str) -> contextlib.AbstractContextManager[None]:
@@ -11155,7 +11176,7 @@ async def _dispatch_session_event_to_runner(
     session_id = kwargs.get("session_id", args[0] if args else None)
     if not isinstance(session_id, str):
         return await _facade._dispatch_session_event_to_runner(*args, factory=factory, **kwargs)
-    with _mark_dispatch_in_flight(session_id):
+    with _mark_dispatch_in_flight(session_id), _mark_forward_in_flight(session_id):
         return await _facade._dispatch_session_event_to_runner(*args, factory=factory, **kwargs)
 
 
@@ -11280,6 +11301,7 @@ async def _dispatch_session_event_to_runner_impl(
     factory_live: bool | None = None,
     factory_project: Project | None = None,
     runs_genie: bool = False,
+    own_traffic: bool = False,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -11360,12 +11382,16 @@ async def _dispatch_session_event_to_runner_impl(
     :param native_terminal: The caller's per-request native-terminal check, so
         a message whose session it already resolved is not resolved again.
         ``None`` resolves it here.
+    :param own_traffic: Whether the event comes from the session's own work in
+        progress; see :func:`refuse_turn_before_switch`.
     :returns: A :class:`_SessionEventDispatchResult` carrying the
         persisted item id (non-native) or the pending-input id
         (claude-native message bypass).
     """
+    from omnigent.server.routes.sessions.routes_provider import refuse_turn_before_switch
     from omnigent.server.session_journal import require_current_workflow_run
 
+    await refuse_turn_before_switch(conv, conversation_store, own_traffic=own_traffic)
     delegate_automation = False
     actor_factory_live = factory_live
     if (
@@ -14482,6 +14508,7 @@ async def _wake_parent_for_blocked_child(
             if parent_agent is not None
             else None,
             factory=None,
+            own_traffic=True,
         )
     except (httpx.HTTPError, OmnigentError):
         _logger.warning(
@@ -17250,6 +17277,12 @@ async def _create_session_from_existing_agent(
             # Joined, so a create undone after a cancellation deletes these items too.
             await to_thread_joined(conversation_store.append, target.id, new_items)
         else:
+            from omnigent.server.mcp_identity import runner_authorized
+            from omnigent.server.routes.sessions.routes_provider import refuse_turn_before_switch
+
+            own_traffic = runner_authorized(request, target, bound_only=True)
+            # The caller undoes the create, so nothing is left half started.
+            await refuse_turn_before_switch(target, conversation_store, own_traffic=own_traffic)
             await _ensure_runner_relay_ready(
                 target.id,
                 target.runner_id,
@@ -17309,6 +17342,7 @@ async def _create_session_from_existing_agent(
                             agent.bundle_location, target.labels
                         ),
                         factory=factory,
+                        own_traffic=own_traffic,
                     )
                 )
                 if pending_background_title is not None:

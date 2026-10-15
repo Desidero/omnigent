@@ -1962,6 +1962,33 @@ async def test_saved_input_waits_while_clear_moves_the_session(
         await runner.aclose()
 
 
+async def test_saved_input_waits_for_an_account_switch(startup_env: _Env) -> None:
+    """A refusal before the prompt is sent leaves it saved for the worker's next try."""
+    from omnigent.server.routes.sessions.routes_provider import SwitchPendingError
+
+    env = startup_env
+    session_id = await _create(env)
+    item = _bind(env, session_id)
+    startup = ManagedStartupInputs(env.conv_store, env.app.state.host_registry)
+    refusals: list[Exception] = [SwitchPendingError("Waiting to switch", code="conflict")]
+    delivered: list[str] = []
+
+    async def dispatch(context: StartupInputContext, session_id: str, event: SessionEventInput):
+        if refusals:
+            raise refusals.pop()
+        assert await context.claim(env.conv_store, session_id)
+        delivered.append(session_id)
+        return {"queued": True}
+
+    startup.dispatch = dispatch
+    await startup._deliver(env.app, session_id, item)
+    [pending] = env.conv_store.list_pending_inputs(session_id)
+    assert (pending.id, pending.status) == (item.id, "in_progress")
+
+    await startup._deliver(env.app, session_id, item)
+    assert delivered == [session_id]
+
+
 async def test_pending_input_retains_request_options_on_service_restart(startup_env: _Env) -> None:
     env = startup_env
     event = {**_INPUT, "model_override": "chosen-model", "tools": []}

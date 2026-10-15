@@ -59,6 +59,7 @@ from omnigent.harnesses.claude_native.bridge import (
     stop_hook_feedback_cancels,
     transcript_has_forked_from_marker,
     transcript_has_recent_local_command,
+    turn_open_by_hooks,
     url_component,
     write_active_session_id,
     write_resume_cost_baseline,
@@ -192,6 +193,13 @@ def _subagent_id_from_meta_path(meta_path: Path) -> str:
 
 
 _DEFAULT_POLL_INTERVAL_S = 0.25
+# How long Claude's files must be quiet before its output counts as complete: after the
+# turn's Stop hook (its last reply can follow it), and when no hook ended the turn.
+_ENDED_TURN_QUIET_S = 1.0
+_UNENDED_TURN_QUIET_S = 3.0
+# How long a sub-agent may take to be registered. One whose parent can't be found is
+# retried on every poll and might never be, so it counts only while its files are new.
+_SUBAGENT_REGISTRATION_S = 5.0
 # An observer hook can legitimately report late — Claude Code's own startup and
 # first tool call sit in front of it — so a slow start is not a failure. Notice
 # it early at WARNING and only call it broken once the hook has stayed silent
@@ -10056,6 +10064,57 @@ def _hook_end_offset(bridge_dir: Path) -> int:
         ``0`` when no complete hook record exists yet.
     """
     return _complete_jsonl_end_offset(bridge_dir / _HOOKS_FILE)
+
+
+def unforwarded_output(bridge_dir: Path) -> str | None:
+    """
+    Name what the server doesn't have yet of what Claude wrote, or is about to write.
+
+    The pane goes idle before Claude's ``Stop`` hook runs and before the last reply is
+    posted, and Claude can write that reply after the hook. So this checks that the turn
+    was ended by its hook, that the files are quiet, and that the durable cursors, which
+    only pass what the server accepted, reached their ends.
+
+    :param bridge_dir: Native Claude bridge directory.
+    :returns: What is outstanding, e.g. ``"transcript"``, or ``None`` when nothing is.
+    """
+    hooks_file = bridge_dir / _HOOKS_FILE
+    transcript_path = read_transcript_path(bridge_dir)
+    # An interrupted or blocked turn ends without a hook; silence ends it here.
+    turn_open = turn_open_by_hooks(bridge_dir)
+    quiet_s = _UNENDED_TURN_QUIET_S if turn_open else _ENDED_TURN_QUIET_S
+    written_at = [
+        path.stat().st_mtime
+        for path in (hooks_file, transcript_path)
+        if path is not None and path.is_file()
+    ]
+    if written_at and time.time() - max(written_at) < quiet_s:
+        return "turn end" if turn_open else "recent writes"
+    hook_state = _read_hook_state(bridge_dir)
+    hooks_sent = (hook_state.byte_offset or 0) if hook_state is not None else 0
+    if hooks_sent < _hook_end_offset(bridge_dir):
+        return "hooks"
+    if transcript_path is None:
+        return None
+    state = _read_forward_state(bridge_dir)
+    sent = state.byte_offset or 0 if state and state.transcript_path == transcript_path else 0
+    if sent < _transcript_end_offset(transcript_path):
+        return "transcript"
+    children = _read_subagent_forward_state(bridge_dir).subagents
+    for meta_path in _subagents_dir_for_transcript(transcript_path).glob(_SUBAGENT_META_GLOB):
+        subagent_id = _subagent_id_from_meta_path(meta_path)
+        child = children.get(subagent_id)
+        child_path = meta_path.with_name(f"agent-{subagent_id}.jsonl")
+        if child is None:
+            newest = max(p.stat().st_mtime for p in (meta_path, child_path) if p.is_file())
+            if time.time() - newest < _SUBAGENT_REGISTRATION_S:
+                return "new sub-agent"
+        # Without a child session its registration was given up, so nothing is sent for it.
+        elif child.child_conversation_id and (
+            child.byte_offset < _transcript_end_offset(child_path)
+        ):
+            return "sub-agent transcript"
+    return None
 
 
 def _poll_snapshot(hooks_file: Path, transcript_path: Path) -> tuple[int | None, int]:

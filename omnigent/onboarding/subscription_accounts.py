@@ -9,6 +9,7 @@ honors (:data:`~omnigent.onboarding.provider_config.SUBSCRIPTION_CONFIG_DIR_ENV`
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -674,6 +675,21 @@ def _provider_label(entry: ProviderEntry, family: str) -> str:
     return f"{entry.kind} · {host}" if host else entry.kind
 
 
+def _claude_switch_group(entry: ProviderEntry) -> str:
+    """Return an opaque id of the Claude directory a session on *entry* uses.
+
+    A session keeps its conversation in that directory, so it can only move
+    between providers that share one. Every provider uses the host's own
+    Claude directory except a subscription with its own ``config_dir``.
+
+    :param entry: A provider serving the ``anthropic`` family.
+    :returns: e.g. ``"3f2a9c1d0b7e"``; never the path itself.
+    """
+    directory = subscription_config_dir(entry) if entry.cli == "claude" else None
+    resolved = directory or _default_login_dir("claude", os.environ)
+    return hashlib.sha256(os.path.realpath(resolved).encode()).hexdigest()[:12]
+
+
 def _accepts_sessions(config: dict[str, object], entry: ProviderEntry, harness: str) -> bool:
     """Whether the host would start a session of *harness* that chose *entry*."""
     try:
@@ -685,14 +701,18 @@ def _accepts_sessions(config: dict[str, object], entry: ProviderEntry, harness: 
     return True
 
 
-def provider_choices(config: dict[str, object], harness: str) -> list[dict[str, str | bool]]:
+def provider_choices(
+    config: dict[str, object], harness: str
+) -> list[dict[str, str | bool | None]]:
     """List the configured providers a session of *harness* could run on.
 
     :param config: The parsed ``~/.omnigent/config.yaml`` mapping.
     :param harness: A canonical harness, e.g. ``"claude-native"``.
-    :returns: Rows of ``name`` / ``kind`` / ``label`` / ``default`` / ``ready``;
-        ``ready`` is ``False`` when the host would refuse a session on it (not
-        logged in, or its settings replace it).
+    :returns: Rows of ``name`` / ``kind`` / ``label`` / ``default`` / ``ready``
+        / ``switch_group``; ``ready`` is ``False`` when the host would refuse a
+        session on it (not logged in, or its settings replace it), and a running
+        Claude session can switch between rows with the same ``switch_group``
+        (``None`` for other families).
         Empty for a harness with no provider family.
     :raises OmnigentError: If the provider config is malformed.
     """
@@ -701,17 +721,25 @@ def provider_choices(config: dict[str, object], harness: str) -> list[dict[str, 
         return []
     default = default_provider_for_harness(config, harness)
     default_name = _bound_provider_name(config, harness) or (default.name if default else None)
-    rows: list[dict[str, str | bool]] = []
+    rows: list[dict[str, str | bool | None]] = []
     for entry in load_providers(config).values():
         if not _serves_harness(entry, harness):
             continue
+        try:
+            ready = _accepts_sessions(config, entry, harness)
+            switch_group = _claude_switch_group(entry) if family == ANTHROPIC_FAMILY else None
+        except OmnigentError as exc:
+            # One unusable entry, e.g. an unset variable in config_dir, keeps the others.
+            _logger.warning("Provider %s cannot be used: %s", entry.name, exc)
+            ready, switch_group = False, None
         rows.append(
             {
                 "name": entry.name,
                 "kind": entry.kind,
                 "label": _provider_label(entry, family),
                 "default": entry.name == default_name,
-                "ready": _accepts_sessions(config, entry, harness),
+                "ready": ready,
+                "switch_group": switch_group,
             }
         )
     return rows
