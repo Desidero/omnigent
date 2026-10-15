@@ -1461,6 +1461,12 @@ Request body matches `SessionForkRequest`:
     source's full native transcript. When null or omitted, the full
     history is copied.
 
+  provider_override (string | null, optional)
+    The host provider the fork runs on. Omitted, the fork inherits the
+    source's within the same provider family; null is the default of the
+    host the fork binds to. Refused with 400 on a side chat, on a
+    `host_type: "managed"` fork, and for an agent that cannot take one.
+
   continuation (boolean, default false)
     The fork carries the source's conversation on, as a terminal
     `/rewind` does, rather than starting a new one. It is shared as the
