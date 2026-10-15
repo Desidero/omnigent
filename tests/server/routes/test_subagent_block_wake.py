@@ -194,6 +194,7 @@ async def test_record_publish_delivers_wake_message_to_parent(
         runner_router: Any | None = None,
         agent_revision: str | None = None,
         factory: Any | None = None,
+        own_traffic: bool = False,
     ) -> str:
         delivered.append(
             _DispatchCall(

@@ -452,6 +452,23 @@ async def test_expected_host_rejects_a_stale_callers_binding(
         assert env.peer.started == []
 
 
+async def test_expected_host_rejects_a_move_during_an_account_switch(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Restarting on another account takes time, in which the session can move."""
+    async with wake_environment(db_uri) as env:
+
+        async def switch(_state: Any, conv: Any, *_args: Any) -> Any:
+            env.store.set_host_id(conv.id, "b" * 32, workspace="/other")
+            return env.store.get_conversation(conv.id)
+
+        monkeypatch.setattr(
+            "omnigent.server.routes.sessions.routes_provider.finish_switch_before_turn", switch
+        )
+        assert await _start(env, "direct", expected_host_id=env.conv.host_id) == "host_changed"
+        assert env.peer.started == []
+
+
 @pytest.mark.parametrize("api", ["direct", "background"])
 async def test_runner_only_rejects_a_host_with_a_lingering_runner_registration(
     db_uri: str, api: str

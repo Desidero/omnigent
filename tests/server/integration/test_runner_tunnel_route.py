@@ -211,6 +211,7 @@ async def _send_hello(
     *,
     runner_id: str = _RUNNER_ID,
     connection_id: str | None = None,
+    session_provider: str | None = None,
 ) -> None:
     """Send the runner hello frame.
 
@@ -218,6 +219,7 @@ async def _send_hello(
     :param registry: Registry shared with the tunnel router.
     :param runner_id: Runner id expected to register.
     :param connection_id: Optional runner-minted connection id to advertise.
+    :param session_provider: Optional provider the runner was launched on.
     :returns: None.
     """
     hello = HelloFrame(
@@ -226,6 +228,7 @@ async def _send_hello(
         harnesses=["claude-sdk"],
         envs=["os_sandbox"],
         connection_id=connection_id,
+        session_provider=session_provider,
     )
     await communicator.send_input(
         {"type": "websocket.receive", "text": encode_frame(hello)},
