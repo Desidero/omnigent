@@ -31,7 +31,8 @@ class HostProviderSummary(BaseModel):
         ``databricks``, ``cli-config``, or ``bedrock``.
     :param label: Where it authenticates, e.g. ``"claude CLI login (~/.claude-max2)"``.
     :param default: Whether sessions use it when none is chosen.
-    :param ready: ``False`` when a subscription account is not logged in.
+    :param ready: ``False`` when the host would refuse a session on it, e.g.
+        because the account is not logged in.
     """
 
     name: str

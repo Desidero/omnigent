@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import tempfile
+from pathlib import Path
 
 from omnigent.debug_logging import runner_primary_session_id
 from omnigent.runner.background_titles.service import (
@@ -19,6 +20,43 @@ from omnigent.runner.identity import strip_runner_auth_secrets
 from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR
 
 _logger = logging.getLogger("omnigent.runner.background_titles.claude_native")
+
+
+def _log_account_skip(error: Exception) -> None:
+    """Log why a title was skipped, by error type only: a message may quote provider config."""
+    _logger.warning(
+        "background Claude Code title skipped: could not use the session's account (%s)",
+        type(error).__name__,
+        extra={"session_id": runner_primary_session_id()},
+    )
+
+
+def _account_checked_env(
+    env: dict[str, str], pinned: str | None, *, claude_login: bool, cwd: str
+) -> dict[str, str]:
+    """
+    Return *env* with the session account's token, checked as the terminal launch checks it.
+
+    :param env: The helper's environment without an account token.
+    :param pinned: The provider the session's agent pins, which wins over the session's account.
+    :param claude_login: Whether Claude signs in with its own login or a token account's token,
+        not a gateway credential.
+    :param cwd: The helper's working directory, e.g. ``"/tmp/omnigent-claude-title-x1"``.
+    :raises OmnigentError: When the account is not usable here, or *env* would start Claude on
+        another login directory or token.
+    """
+    from omnigent.harnesses.claude_native.bridge import claude_launch_config_dir
+    from omnigent.onboarding.subscription_accounts import (
+        claude_account_env,
+        require_session_account_dir,
+    )
+
+    if claude_login:
+        env = {**env, **claude_account_env(pinned)}
+    require_session_account_dir(
+        "claude", claude_launch_config_dir(Path(cwd), env), env, pinned=pinned
+    )
+    return env
 
 
 async def generate_background_title(context: BackgroundTitleContext) -> str | None:
@@ -33,11 +71,22 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
         build_native_claude_terminal_env,
         resolve_native_claude_config,
     )
-    from omnigent.runner.native.orchestration import _claude_terminal_env_unset
+    from omnigent.onboarding.provider_config import session_provider_name
+    from omnigent.runner.native.orchestration import (
+        _claude_native_pinned_provider,
+        _claude_terminal_env_unset,
+    )
 
+    pinned = _claude_native_pinned_provider(context.session_spec)
     try:
-        claude_config = await asyncio.to_thread(resolve_native_claude_config, spec=None)
-    except Exception:  # match the native terminal's auth fallback
+        claude_config = await asyncio.to_thread(
+            resolve_native_claude_config, spec=context.session_spec
+        )
+    except Exception as error:  # match the native terminal's auth fallback
+        if pinned is not None or session_provider_name() is not None:
+            # The session or its agent chose the account: never title it on another login.
+            _log_account_skip(error)
+            return None
         _logger.warning(
             "background Claude Code title could not resolve provider config; "
             "falling back to Claude Code's native login",
@@ -112,6 +161,17 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
     # A fresh directory, not context.cwd: the session workspace is tenant-authored content and
     # this process is not sandboxed.
     with tempfile.TemporaryDirectory(prefix="omnigent-claude-title-") as title_cwd:
+        try:
+            env = await asyncio.to_thread(
+                _account_checked_env,
+                env,
+                pinned,
+                claude_login=claude_config is None or claude_config.subscription_auth,
+                cwd=title_cwd,
+            )
+        except Exception as error:  # noqa: BLE001 - any config error skips the title
+            _log_account_skip(error)
+            return None
         process = await asyncio.create_subprocess_exec(
             command,
             *launch_args,
