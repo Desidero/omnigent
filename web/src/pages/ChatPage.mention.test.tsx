@@ -159,6 +159,7 @@ vi.mock("@/hooks/useHosts", async (importOriginal) => ({
   useHostFileMentions: (id: string | null) =>
     id === "host-opted-in" ? { "acp:demo": true } : null,
 }));
+vi.mock("@/hooks/useHostProviders", () => ({ useHostProviders: () => ({ data: [] }) }));
 vi.mock("@/hooks/RunnerHealthProvider", async (importOriginal) => ({
   ...(await importOriginal<typeof RunnerHealthProviderModule>()),
   useSessionHostOnline: () => undefined,
