@@ -87,6 +87,7 @@ from omnigent.inner.databricks_executor import DatabricksAuthError
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.inner.native_attachments import framework_context_ids
 from omnigent.llms.errors import detect_request_size_overflow
+from omnigent.native import _native_forwarder_health
 from omnigent.native.failure_telemetry import failure_log_attributes, normalize_failure_context
 from omnigent.native.input_diagnostics import input_attributes
 from omnigent.native.native_coding_agents import (
@@ -964,6 +965,12 @@ _NO_BODY_STATUS_CODES = {204, 304}
 # key here only together with its forwarder's ``turn_completed`` plumbing,
 # or that harness's sub-agent completions stop reaching parent inboxes.
 _TURN_OUTCOME_CONFIRMING_NATIVE_AGENTS = frozenset({"claude", "pi"})
+
+# How long native forwarders must have posted nothing before their output counts as sent.
+# Most can't name what is left, and the server reports a turn's end while still handling it.
+_FORWARDER_POSTS_QUIET_S = 1.0
+# How long input typed into a native terminal may take to show up as a turn there.
+_NATIVE_TURN_START_S = 5.0
 
 
 # Not in the retryable-harness-error allowlist — desync is terminal, not transient.
@@ -2236,6 +2243,8 @@ def create_runner_app(
     # Sessions whose compaction control is being dispatched right now.
     _session_compact_dispatching: dict[str, asyncio.Task[None]] = {}
     app.state.session_compact_dispatching = _session_compact_dispatching
+    # When input was last typed into each session's native terminal, by ``time.monotonic``.
+    _native_input_typed_at: dict[str, float] = {}
     _native_pane_status: dict[str, str] = {}
     app.state.native_pane_status = _native_pane_status
     # Sessions whose forwarder reported a running edge it has not closed yet. A web turn
@@ -3888,6 +3897,38 @@ def create_runner_app(
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    @app.get("/v1/unsent-output")
+    async def unsent_output() -> dict[str, Any]:
+        """
+        Name what this runner still has to send or start, by session.
+
+        An empty ``unsent`` means stopping the runner loses nothing its sessions' turns
+        produced. ``tool_calls`` lists the sessions with a ``sys_call_async`` call still
+        running, which can outlive its turn by any length of time.
+        """
+        unsent = await asyncio.to_thread(_native_runtime.unsent_forwarder_output)
+        # Read after the forwarders: a finished sub-agent schedules its parent's wake
+        # before its turn end counts as sent.
+        for session_id in _subagent_wake_pending:
+            unsent.setdefault(session_id, "wake")
+        for session_id in {*_active_turns, *filter(_native_turn_in_flight, _native_pane_status)}:
+            unsent.setdefault(session_id, "turn")
+        for session_id in _undelivered_input_reports:
+            unsent.setdefault(session_id, "undelivered input")
+        now = time.monotonic()
+        for session_id, typed_at in _native_input_typed_at.items():
+            if now - typed_at < _NATIVE_TURN_START_S:
+                unsent.setdefault(session_id, "typed input")
+        posted_at = _native_forwarder_health.last_post_at()
+        if posted_at is not None and now - posted_at < _FORWARDER_POSTS_QUIET_S:
+            unsent.setdefault(runner_primary_session_id() or "runner", "recent posts")
+        tool_calls = [
+            session_id
+            for session_id, handles in _session_async_tasks.items()
+            if _has_live_async_tasks({session_id: handles})
+        ]
+        return {"unsent": unsent, "tool_calls": tool_calls}
+
     @app.post(
         "/v1/sessions/{conversation_id}/background-title",
         response_model=BackgroundSessionTitleResponse,
@@ -5280,6 +5321,7 @@ def create_runner_app(
         _required_terminal_exit_errors.pop(session_id, None)
         _clean_terminal_exit_responses.pop(session_id, None)
         _forget_native_pane_status(session_id)
+        _native_input_typed_at.pop(session_id, None)
         _native_interrupt_runner.clear_pending_interrupt(session_id)
         _ingest_next_seq.pop(session_id, None)
         _ingest_now_serving.pop(session_id, None)
@@ -6130,6 +6172,8 @@ def create_runner_app(
             # A delivered turn proves the pane takes input, so any sign-in wait is over,
             # and a watcher still polling could only ask for a resend that already happened.
             _sign_in_holds.pop(conv_id, None)
+            if is_native_harness(_session_harness_name(conv_id)):
+                _native_input_typed_at[conv_id] = time.monotonic()
             if (watcher := _sign_in_watchers.pop(conv_id, None)) is not None:
                 watcher.cancel()
             if not has_buffered and not _suppress_status:
@@ -11522,8 +11566,14 @@ def create_runner_app(
     }
 
     async def _compact_session(session_id: str) -> Response:
-        handler = _compact_handlers.get(_session_harness_name(session_id) or "")
-        return await handler(session_id) if handler is not None else Response(status_code=204)
+        harness = _session_harness_name(session_id)
+        handler = _compact_handlers.get(harness or "")
+        if handler is None:
+            return Response(status_code=204)
+        response = await handler(session_id)
+        if is_native_harness(harness):
+            _native_input_typed_at[session_id] = time.monotonic()
+        return response
 
     def _compaction_is_busy(session_id: str) -> bool:
         if session_id in _active_turns or _session_message_buffers.get(session_id):

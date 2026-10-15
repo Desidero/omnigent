@@ -1913,6 +1913,7 @@ async def _send_hello(
         CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
         CAP_FILESYSTEM_ATTACHMENTS,
     )
+    from omnigent.onboarding.provider_config import session_provider_name
     from omnigent.runner.background_titles.service import CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS
     from omnigent.runtime.project_instructions_notice import CAP_PROJECT_INSTRUCTION_REFRESH
 
@@ -1939,6 +1940,7 @@ async def _send_hello(
                 direct_attach_token=direct_attach_token,
                 connection_id=connection_id,
                 process_age_ms=process_age_ms,
+                session_provider=session_provider_name() or "",
                 harnesses=[
                     "claude-native",
                     "claude-sdk",
