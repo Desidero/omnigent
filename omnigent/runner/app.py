@@ -3928,6 +3928,10 @@ def create_runner_app(
                 )
                 if resolved_harness != resolver_harness:
                     return BackgroundSessionTitleResponse(status="unsupported")
+            session_spec = _unwrap_spec_entry(_session_spec_cache.get(conversation_id))
+            if session_spec is None and effective_harness in ("claude-native", "codex-native"):
+                # The agent may pin the account that pays for the title.
+                session_spec = await _resolve_session_agent_spec(conversation_id)
         except (httpx.HTTPError, RuntimeError, _SubAgentMetadataUnavailableError) as exc:
             return JSONResponse(
                 status_code=503,
@@ -3947,7 +3951,7 @@ def create_runner_app(
             process_manager=process_manager,
             cwd=resolver_cwd,
             model_override=body.model_override,
-            session_spec=_unwrap_spec_entry(_session_spec_cache.get(conversation_id)),
+            session_spec=session_spec,
             additional_instructions=body.additional_instructions,
         )
         try:

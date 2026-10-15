@@ -703,9 +703,13 @@ def configure_agent_harness_with_provider(
         # An account with its own login directory: the harness process (and
         # the CLI it drives) reads CLAUDE_CONFIG_DIR / the source CODEX_HOME.
         if (harness_type, entry.cli) in (("claude-sdk", "claude"), ("codex", "codex")):
-            from omnigent.onboarding.subscription_accounts import subscription_home_env
+            from omnigent.onboarding.subscription_accounts import (
+                subscription_home_env,
+                subscription_token_env,
+            )
 
             env.update(subscription_home_env(entry))
+            env.update(subscription_token_env(entry))
         return
 
     if entry.kind == CLI_CONFIG_KIND:
@@ -1450,6 +1454,16 @@ def _build_claude_sdk_spawn_env(
     provider = _resolve_provider_for_build(spec, harness_type="claude-sdk", for_launch=True)
     if provider is not None:
         configure_agent_harness_with_provider(env, provider, harness_type="claude-sdk")
+        from omnigent.onboarding.subscription_accounts import (
+            claude_account_env_unset,
+            require_pinned_account_dir,
+        )
+
+        if isinstance(spec.executor.auth, ProviderAuth):
+            require_pinned_account_dir(provider)
+        env["HARNESS_CLAUDE_SDK_UNSET_ENV"] = json.dumps(
+            claude_account_env_unset(provider, cwd=cwd)
+        )
     else:
         # No provider resolved → the only remaining credential is an ApiKeyAuth
         # (spec ``executor.auth`` or the global ``auth:`` block). The databricks /
@@ -1559,6 +1573,12 @@ def claude_terminal_model_access(
     profile = launch_env.get("HARNESS_CLAUDE_SDK_DATABRICKS_PROFILE")
     model_env = dict(os.environ)
     model_env.pop("ANTHROPIC_API_KEY", None)
+    for name in json.loads(launch_env.get("HARNESS_CLAUDE_SDK_UNSET_ENV", "[]")):
+        model_env.pop(name, None)
+    # The session's account: its login directory and token.
+    for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"):
+        if name in launch_env:
+            model_env[name] = launch_env[name]
     user_settings_source_paths: tuple[Path, ...] = ()
     user_settings_has_api_key_helper = False
     if launch_env.get("HARNESS_CLAUDE_SDK_GATEWAY") in ("1", "true"):
@@ -1809,6 +1829,10 @@ def _build_codex_spawn_env(
     # :func:`_resolve_provider_for_build`. Otherwise the existing path is
     # unchanged.
     provider = _resolve_provider_for_build(spec, harness_type="codex", for_launch=True)
+    if provider is not None and isinstance(spec.executor.auth, ProviderAuth):
+        from omnigent.onboarding.subscription_accounts import require_pinned_account_dir
+
+        require_pinned_account_dir(provider)
     _apply_codex_provider_env(env, spec, provider)
     _apply_codex_tool_switches(env, spec)
     # Skills bridge — same shape as the claude-sdk variant. Always
