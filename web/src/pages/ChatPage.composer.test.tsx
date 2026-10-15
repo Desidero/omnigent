@@ -32,6 +32,7 @@ import type * as AgentLabelsModule from "@/lib/agentLabels";
 import type * as GoalApiModule from "@/lib/goalApi";
 import type * as UseChildSessionsModule from "@/hooks/useChildSessions";
 import type { ChildSessionInfo } from "@/hooks/useChildSessions";
+import type { HostProvider } from "@/hooks/useHostProviders";
 import type * as FileViewerContextModule from "@/shell/FileViewerContext";
 import * as CodeMirrorModule from "@/components/composer/engine/CodeMirrorComposerInput";
 import { resetCodeMirrorComposerLoadForTests } from "@/components/composer/engine/codeMirrorComposerLoader";
@@ -261,6 +262,7 @@ const { composerSessionSnapshot } = vi.hoisted(() => ({
     labels: {} as Record<string, string>,
     gitBranch: null as string | null,
     sideChatAllowed: null as boolean | null,
+    providerOverride: null as string | null,
   },
 }));
 vi.mock("@/hooks/useSession", async (importOriginal) => ({
@@ -271,6 +273,12 @@ vi.mock("@/hooks/useSession", async (importOriginal) => ({
     error: null,
   }),
 }));
+const { hostProvidersMock } = vi.hoisted(() => ({
+  hostProvidersMock: vi.fn((_hostId: string | null, _harness: string | null) => ({
+    data: [] as HostProvider[],
+  })),
+}));
+vi.mock("@/hooks/useHostProviders", () => ({ useHostProviders: hostProvidersMock }));
 vi.mock("@/hooks/useHosts", async (importOriginal) => ({
   ...(await importOriginal<typeof UseHostsModule>()),
   useHosts: () => ({ data: [] }),
@@ -13671,5 +13679,166 @@ describe("Composer reply quotes in the CodeMirror editor", () => {
     act(() => mic.current!.onVoiceDiscard!());
     expect(editor().value).toBe(value);
     expect(editor().selectionStart).toBe(2);
+  });
+});
+
+describe("Composer account switch", () => {
+  const MAX1: HostProvider = {
+    name: "claude-max1",
+    kind: "subscription",
+    label: "claude CLI login (~/.claude-max1)",
+    default: true,
+    ready: true,
+    switch_group: "claude",
+  };
+  const MAX2: HostProvider = {
+    ...MAX1,
+    name: "claude-max2",
+    label: "~/.claude-max2",
+    default: false,
+  };
+  const MAX3: HostProvider = {
+    ...MAX2,
+    name: "claude-max3",
+    label: "~/.claude-max3",
+    ready: false,
+  };
+  // An older host omits switch_group, so nothing can swap onto it in place.
+  const DBX: HostProvider = {
+    name: "databricks",
+    kind: "databricks",
+    label: "Databricks profile alt",
+    default: false,
+    ready: true,
+  };
+
+  // A fresh conversation per test, so no earlier test's entry state carries over.
+  let sessionId = "";
+  let sessionCount = 0;
+  beforeEach(() => {
+    sessionId = `conv_acct_${++sessionCount}`;
+    useChatStore.setState({ conversationId: sessionId, sessionHarness: "claude-native" });
+    composerSessionSnapshot.hostId = "host_1";
+    hostProvidersMock.mockReturnValue({ data: [MAX1, MAX2, MAX3, DBX] });
+  });
+  afterEach(() => {
+    cleanup();
+    composerSessionSnapshot.hostId = null;
+    composerSessionSnapshot.providerOverride = null;
+    hostProvidersMock.mockReturnValue({ data: [] });
+    useChatStore.setState({ conversationId: null, sessionHarness: null });
+    vi.restoreAllMocks();
+  });
+
+  async function openAccounts() {
+    openSessionConfig();
+    fireEvent.click(screen.getByTestId("composer-agent-edit"));
+    return screen.findByTestId("composer-agent-accounts");
+  }
+
+  it("lists the host's accounts and blocks ones that need a separate login", async () => {
+    composerSessionSnapshot.providerOverride = "claude-max2";
+    render(<Composer {...composerProps()} />);
+    await openAccounts();
+
+    expect(hostProvidersMock).toHaveBeenLastCalledWith("host_1", "claude-native");
+    expect(screen.getByTestId("composer-agent-account-claude-max2")).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(screen.getByTestId("composer-agent-account-claude-max1")).not.toHaveAttribute(
+      "data-disabled",
+    );
+    const notSignedIn = screen.getByTestId("composer-agent-account-claude-max3");
+    expect(notSignedIn).toHaveAttribute("data-disabled");
+    expect(notSignedIn).toHaveTextContent("not signed in");
+    const separate = screen.getByTestId("composer-agent-account-databricks");
+    expect(separate).toHaveAttribute("data-disabled");
+    expect(separate).toHaveTextContent("Separate login — start a new session");
+  });
+
+  it("is hidden with a single account or outside Claude harnesses", async () => {
+    hostProvidersMock.mockReturnValue({ data: [MAX1] });
+    const view = render(<Composer {...composerProps()} />);
+    openSessionConfig();
+    fireEvent.click(screen.getByTestId("composer-agent-edit"));
+    await screen.findByTestId("composer-agent-efforts");
+    expect(screen.queryByTestId("composer-agent-accounts")).toBeNull();
+    view.unmount();
+
+    hostProvidersMock.mockClear();
+    useChatStore.setState({ sessionHarness: "codex-native" });
+    render(<Composer {...composerProps()} />);
+    expect(hostProvidersMock).toHaveBeenLastCalledWith(null, null);
+  });
+
+  it.each([
+    ["now", 0, "Switched to claude-max2 — Claude is restarting"],
+    ["now", 1, "Switched to claude-max2 — Claude is restarting. This stops 1 background task."],
+    ["after_turn", 0, "Switches to claude-max2 once its current work is done"],
+    [
+      "after_turn",
+      2,
+      "Switches to claude-max2 once its current work is done. This stops 2 background tasks.",
+    ],
+  ] as const)(
+    "POSTs the switch and reports its effect (%s, %i)",
+    async (applied, stops, notice) => {
+      const fetchSpy = vi.spyOn(identity, "authenticatedFetch").mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            provider_override: "claude-max2",
+            applied,
+            stops_background_tasks: stops,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      const success = vi.spyOn(toast, "success");
+      render(<Composer {...composerProps()} />);
+      await openAccounts();
+
+      fireEvent.click(screen.getByTestId("composer-agent-account-claude-max2"));
+
+      await waitFor(() => expect(success).toHaveBeenCalledWith(notice));
+      const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+      expect(url).toBe(`/v1/sessions/${sessionId}/provider`);
+      expect(init.method).toBe("POST");
+      expect(JSON.parse(init.body as string)).toEqual({ provider: "claude-max2" });
+    },
+  );
+
+  it("warns before a pick that background tasks end with the switch", async () => {
+    const view = render(<Composer {...composerProps()} />);
+    await openAccounts();
+    expect(screen.queryByTestId("composer-agent-account-notice")).toBeNull();
+    view.unmount();
+
+    useChatStore.setState({ backgroundTaskCount: 2 });
+    try {
+      render(<Composer {...composerProps()} />);
+      await openAccounts();
+      expect(screen.getByTestId("composer-agent-account-notice")).toHaveTextContent(
+        "Switching stops 2 background tasks",
+      );
+    } finally {
+      useChatStore.setState({ backgroundTaskCount: 0 });
+    }
+  });
+
+  it("shows the server's error when the switch is refused", async () => {
+    vi.spyOn(identity, "authenticatedFetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({ error: { code: "conflict", message: "claude-max2 is not signed in" } }),
+        { status: 409, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const error = vi.spyOn(toast, "error");
+    render(<Composer {...composerProps()} />);
+    await openAccounts();
+
+    fireEvent.click(screen.getByTestId("composer-agent-account-claude-max2"));
+
+    await waitFor(() => expect(error).toHaveBeenCalledWith("claude-max2 is not signed in"));
   });
 });

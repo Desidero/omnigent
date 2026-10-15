@@ -103,7 +103,9 @@ import {
   rewindSession,
   type RewindAttachment,
   SIGN_IN_EXPIRED_CODE,
+  type ProviderSwitchResult,
   type SessionItemsPage,
+  switchSessionProvider,
   updateSession,
 } from "@/lib/sessionsApi";
 import { runSessionTimerMutation, stopSupersededSessionLoop } from "@/lib/sessionTimersApi";
@@ -1616,6 +1618,13 @@ export interface ChatActions {
     model: string | null,
     opts?: { expectConfirmation?: boolean; sessionId?: string },
   ) => Promise<boolean>;
+  /**
+   * Move the active session (or *sessionId*) onto another of its host's
+   * providers (``null`` = the host default) and record it on the
+   * ``["session", id]`` snapshot. Resolves with when it applies and what it stops;
+   * rejects with the server's error.
+   */
+  setProvider: (provider: string | null, sessionId?: string) => Promise<ProviderSwitchResult>;
   /**
    * Set the active session's cost-control switch — optimistic local
    * flip, then PATCH; the server's canonical value (or a rollback on
@@ -5009,6 +5018,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       setterFor(conversationId)({ sessionModelOverride: canonical });
     }
     return true;
+  },
+
+  setProvider: async (provider, sessionId) => {
+    const conversationId = sessionId ?? get().conversationId;
+    if (!conversationId) throw new Error("No active session to switch.");
+    const { providerOverride, ...result } = await switchSessionProvider(conversationId, provider);
+    queryClient?.setQueryData<Session>(["session", conversationId], (session) =>
+      session ? { ...session, providerOverride } : session,
+    );
+    return result;
   },
 
   setCostControlMode: async (mode, sessionId) => {
