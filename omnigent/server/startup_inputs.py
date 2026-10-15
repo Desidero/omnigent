@@ -1897,6 +1897,11 @@ class ManagedStartupInputs:
             )
             raise
         except Exception as exc:
+            from omnigent.server.routes.sessions.routes_provider import SwitchPendingError
+
+            if isinstance(exc, SwitchPendingError):
+                _logger.info("Saved message for %s waits for its account switch", session_id)
+                return
             if await self._waits_out_session_move(session_id, exc):
                 return
             log_delivery(

@@ -3955,13 +3955,28 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
 async def _send_prompt(
     deps: FireDeps, conv: Conversation, runner_client: Any, task: ScheduledTask
 ) -> None:
+    """Dispatch the task's prompt, holding off an account switch until the runner has it."""
+    from omnigent.server.routes._sessions.orchestration import _mark_forward_in_flight
+
+    with _mark_forward_in_flight(conv.id):
+        await _send_prompt_to_runner(deps, conv, runner_client, task)
+
+
+async def _send_prompt_to_runner(
+    deps: FireDeps, conv: Conversation, runner_client: Any, task: ScheduledTask
+) -> None:
     """Initialize the runner's session if needed and dispatch the task's prompt."""
     from omnigent.server.routes.sessions import (
         _dispatch_session_event_to_runner,
         _ensure_runner_session_initialized,
     )
+    from omnigent.server.routes.sessions.routes_provider import refuse_turn_before_switch
 
+    # A session set these for itself, and nothing resends them.
+    own_traffic = task.kind in ("timer", "reminder")
     with fire_stage("runner_start", session_id=conv.id):
+        # Before the prompt counts as sent, so an automation's run is retried.
+        await refuse_turn_before_switch(conv, deps.conversation_store, own_traffic=own_traffic)
         await _ensure_runner_session_initialized(
             conv.id, conv, runner_client, deps.conversation_store
         )
@@ -3990,6 +4005,7 @@ async def _send_prompt(
             factory=getattr(deps.app_state, "factory", None),
             runner_router=deps.runner_router,
             agent_revision=agent_revision,
+            own_traffic=own_traffic,
         )
         if result.accepted:
             log_prompt_sent(conv.id, dispatch_id=dispatch_id)

@@ -4987,6 +4987,77 @@ async def test_a_continue_waits_for_the_first_sandbox_still_provisioning(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["timer", "reminder", "automation"])
+async def test_only_its_own_timers_prompt_a_session_waiting_to_change_accounts(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """They are its own work and never resent; an automation is refused while it may be."""
+    from omnigent.server.routes import sessions
+    from omnigent.server.routes.sessions import routes_provider
+
+    task = replace(_continuing_task(), kind=kind)
+    conv = _continued_session(runner_id="runner_1")
+    pending = SimpleNamespace(session_id="conv_other", tool_calls=frozenset())
+    monkeypatch.setattr(routes_provider, "_pending_switches", {conv.runner_id: pending})
+    monkeypatch.setattr(routes_provider, "_busy_sessions", AsyncMock(return_value={}))
+    prepare, dispatch = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(sessions, "_ensure_runner_session_initialized", prepare)
+    monkeypatch.setattr(sessions, "_dispatch_session_event_to_runner", dispatch)
+    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
+    deps = _deps(
+        FakeScheduledTaskStore(rows={"task_1": task}),
+        conversation_store=_ExistingConversationStore(conv),
+    )
+
+    sending = fire_mod._send_prompt(deps, conv, object(), task)
+
+    if kind != "automation":
+        await sending
+        assert dispatch.await_args is not None
+        assert dispatch.await_args.kwargs["own_traffic"] is True
+    else:
+        with pytest.raises(routes_provider.SwitchPendingError):
+            await sending
+        prepare.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["timer", "reminder", "automation"])
+async def test_an_account_switch_keeps_the_runner_while_a_prompt_is_on_its_way(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """The prompt counts from the check that lets it through, and nothing resends a timer."""
+    from omnigent.server.routes import sessions
+    from omnigent.server.routes._sessions.orchestration import _forwards_in_flight
+    from omnigent.server.routes.sessions import routes_provider
+
+    task = replace(_continuing_task(), kind=kind)
+    conv = _continued_session(runner_id="runner_1")
+    counted: dict[str, bool] = {}
+
+    def step(name: str) -> AsyncMock:
+        async def record(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
+            counted[name] = conv.id in _forwards_in_flight
+            return SimpleNamespace(accepted=True)
+
+        return AsyncMock(side_effect=record)
+
+    monkeypatch.setattr(routes_provider, "refuse_turn_before_switch", step("check"))
+    monkeypatch.setattr(sessions, "_ensure_runner_session_initialized", step("prepare"))
+    monkeypatch.setattr(sessions, "_dispatch_session_event_to_runner", step("send"))
+    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
+    deps = _deps(
+        FakeScheduledTaskStore(rows={"task_1": task}),
+        conversation_store=_ExistingConversationStore(conv),
+    )
+
+    await fire_mod._send_prompt(deps, conv, object(), task)
+
+    assert counted == {"check": True, "prepare": True, "send": True}
+    assert conv.id not in _forwards_in_flight
+
+
+@pytest.mark.asyncio
 async def test_a_sandbox_continue_never_reaches_a_runner_outside_its_sandbox(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
