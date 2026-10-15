@@ -1085,3 +1085,28 @@ def test_global_api_key_routes_without_model_or_cli_login(
     assert "model" not in config
     assert launch.model is None
     assert launch.login_required is False
+
+
+@pytest.mark.parametrize("chosen_by", ["session", "spec"])
+def test_chosen_provider_without_a_credential_never_uses_the_codex_login(
+    _isolated: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    chosen_by: str,
+) -> None:
+    """The user's ChatGPT plan must not pay for a session on a broken gateway."""
+    _write_codex_login(tmp_path / "home", logged_in=True)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("UNSET_GATEWAY_KEY", raising=False)
+    gateway = {"base_url": "https://gw.example/v1", "api_key_ref": "env:UNSET_GATEWAY_KEY"}
+    _seed(_isolated, {"gw": {"kind": "gateway", "openai": gateway}})
+    spec = None
+    if chosen_by == "session":
+        monkeypatch.setenv("OMNIGENT_SESSION_PROVIDER", "gw")
+    else:
+        spec = AgentSpec(
+            spec_version=1, executor=ExecutorSpec(auth=ProviderAuth(name="gw"), type="omnigent")
+        )
+
+    with pytest.raises(OmnigentError, match=r"UNSET_GATEWAY_KEY|cannot route Codex"):
+        resolve_native_codex_launch(model=None, spec=spec)
