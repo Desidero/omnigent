@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import stat
 import threading
@@ -34,6 +35,7 @@ from omnigent.runner.background_titles.service import (
 )
 from omnigent.runner.identity import RUNNER_AUTH_SECRET_ENV_VARS
 from omnigent.runtime.harnesses.process_manager import _build_harness_spawn_env
+from omnigent.spec.types import AgentSpec, ExecutorSpec, ProviderAuth
 from tests.runner.helpers import NullServerClient
 
 
@@ -683,6 +685,200 @@ async def test_claude_native_title_skips_under_windows_native_claude_on_wsl(
     )
 
     assert title is None
+
+
+def _claude_account_title(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    session: str | None,
+    pinned: str | None = None,
+    tokens: dict[str, str],
+    **accounts: Any,
+) -> tuple[Any, list[dict[str, str]]]:
+    """
+    Return a title request on a host with *accounts*, and the env of each process it starts.
+
+    :param session: The account the session chose, e.g. ``"max2"``, or ``None``.
+    :param pinned: The provider the session's agent pins, e.g. ``"max1"``, or ``None``.
+    :param tokens: The stored account tokens by secret name.
+    :param accounts: ``providers:`` entries by name, on top of ``claude``'s subscription kind.
+    """
+    from omnigent.onboarding.provider_config import SESSION_PROVIDER_ENV
+
+    monkeypatch.setattr("omnigent.onboarding.secrets.load_secret", tokens.get)
+    base = {"kind": "subscription", "cli": "claude"}
+    providers = {name: {**base, **entry} for name, entry in accounts.items()}
+    (tmp_path / "config.yaml").write_text(json.dumps({"providers": providers}))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    monkeypatch.delenv(SESSION_PROVIDER_ENV, raising=False)
+    if session is not None:
+        monkeypatch.setenv(SESSION_PROVIDER_ENV, session)
+    monkeypatch.setattr(
+        "omnigent.claude_launcher.resolve_claude_launch", lambda command, args: ("claude-x", args)
+    )
+    envs: list[dict[str, str]] = []
+
+    class FakeProcess:
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"Debug authentication timeout", b""
+
+    async def create_subprocess_exec(*_args: str, env: dict[str, str], **_kwargs: Any) -> Any:
+        envs.append(env)
+        return FakeProcess()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_subprocess_exec)
+    context = BackgroundTitleContext(
+        prompt="investigate the timeout",
+        harness="claude-native",
+        spawn_env={},
+        process_manager=None,
+        cwd=tmp_path,
+        session_spec=AgentSpec(
+            spec_version=1,
+            name="titled",
+            executor=ExecutorSpec(auth=ProviderAuth(name=pinned) if pinned else None),
+        ),
+    )
+    return claude_native_titles.generate_background_title(context), envs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("session", "pinned", "default", "token"),
+    [
+        ("max2", None, {}, "fake-token-max2"),
+        (None, None, {"token_ref": "keychain:max1"}, "fake-token-max1"),
+        (None, None, {}, None),
+        (None, "max2", {}, "fake-token-max2"),
+        ("max2", "max1", {"token_ref": "keychain:max1"}, "fake-token-max1"),
+    ],
+    ids=[
+        "chosen-account",
+        "default-token-account",
+        "stored-login",
+        "agents-account",
+        "agents-account-over-chosen",
+    ],
+)
+async def test_claude_native_title_runs_on_the_sessions_account(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    session: str | None,
+    pinned: str | None,
+    default: dict[str, str],
+    token: str | None,
+) -> None:
+    """Token accounts share one login directory, so the helper needs the account's token."""
+    title, envs = _claude_account_title(
+        monkeypatch,
+        tmp_path,
+        session=session,
+        pinned=pinned,
+        tokens={"max1": "fake-token-max1", "max2": "fake-token-max2"},
+        max1={"default": True, **default},
+        max2={"token_ref": "keychain:max2"},
+    )
+    assert await title == "Debug authentication timeout"
+    assert [env.get("CLAUDE_CODE_OAUTH_TOKEN") for env in envs] == [token]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "chosen_by,problem",
+    [
+        *itertools.product(
+            ["session", "agent"], ["no-token", "unknown-account", "config-error", "other-dir"]
+        ),
+        ("host-default", "no-token"),
+    ],
+)
+async def test_claude_native_title_is_skipped_when_the_sessions_account_is_unusable(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    problem: str,
+    chosen_by: str,
+) -> None:
+    """The title never falls back to another login than the one the session or its agent chose."""
+    account = "removed" if problem == "unknown-account" else "max2"
+    title, envs = _claude_account_title(
+        monkeypatch,
+        tmp_path,
+        session=account if chosen_by == "session" else None,
+        pinned=account if chosen_by == "agent" else None,
+        tokens={} if problem == "no-token" else {"max2": "fake-token-max2"},
+        max1={"default": chosen_by != "host-default"},
+        max2={"token_ref": "keychain:max2", "default": chosen_by == "host-default"},
+    )
+    if problem == "config-error":
+
+        def fail(*, spec: object = None) -> None:
+            raise RuntimeError("bad config near fake-token-max2")
+
+        monkeypatch.setattr(
+            "omnigent.harnesses.claude_native.main.resolve_native_claude_config", fail
+        )
+    elif problem == "other-dir":
+        monkeypatch.setattr(
+            "omnigent.harnesses.claude_native.main.build_native_claude_terminal_env",
+            lambda *_args, **_kwargs: {"CLAUDE_CONFIG_DIR": str(tmp_path / "elsewhere")},
+        )
+    assert await title is None
+    assert envs == []
+    assert "could not use the session's account" in caplog.text
+    assert "fake-token" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_native_title_knows_an_agents_pinned_account_before_its_terminal_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nothing has cached the session's agent yet, and it decides who pays."""
+    spec = AgentSpec(
+        spec_version=1,
+        name="pinned",
+        executor=ExecutorSpec(config={"harness": "claude-native"}, auth=ProviderAuth(name="max2")),
+    )
+    contexts: list[BackgroundTitleContext] = []
+
+    async def generate_title(context: BackgroundTitleContext) -> str:
+        contexts.append(context)
+        return "Debug authentication timeout"
+
+    async def resolve_spec(_agent_id: str, _session_id: str | None = None) -> AgentSpec:
+        return spec
+
+    class _Server(NullServerClient):
+        async def get(self, url: str, **kwargs: Any) -> Any:
+            session = {"id": "conv_test", "agent_id": "agent_test", "labels": {}}
+            return httpx.Response(200, json=session, request=httpx.Request("GET", url))
+
+    async def resolve_harness_config(**kwargs: Any) -> tuple[str, dict[str, str]]:
+        return kwargs["harness_override"] or "claude-native", {}
+
+    monkeypatch.setattr("omnigent.runner.app._resolve_harness_config", resolve_harness_config)
+    monkeypatch.setattr("omnigent.runner.app.run_background_title", generate_title)
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_FakeHarnessClient()),  # type: ignore[arg-type]
+        server_client=_Server(),  # type: ignore[arg-type]
+        spec_resolver=resolve_spec,
+    )
+    async with _runner_client(app) as client:
+        response = await client.post(
+            "/v1/sessions/conv_test/background-title",
+            json={"prompt": "investigate the timeout", "agent_id": "agent_test"},
+        )
+
+    assert response.json().get("status") == "generated", response.text
+    [context] = contexts
+    assert context.session_spec is not None
+    assert context.session_spec.executor.auth == ProviderAuth(name="max2")
 
 
 @pytest.mark.asyncio
