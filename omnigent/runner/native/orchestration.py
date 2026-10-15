@@ -286,6 +286,8 @@ def _readvertise_live_claude_tmux_target(
 # garbage-collected mid-run, and the handle for cancelling a session's previous
 # forwarder on terminal re-create (else both mirror, double-posting items).
 _AUTO_FORWARDER_TASKS: dict[str, asyncio.Task[object]] = {}
+# Checks naming what a live forwarder has still to send, e.g. ``"transcript"``.
+_AUTO_FORWARDER_UNSENT: dict[str, Callable[[], str | None]] = {}
 
 # Include the child's 10-second termination grace and forced-exit cleanup.
 _AUTO_FORWARDER_CANCEL_TIMEOUT_S = 15.0
@@ -314,6 +316,7 @@ async def _cancel_auto_forwarder_task(session_id: str) -> None:
     :returns: None.
     """
     task = _AUTO_FORWARDER_TASKS.pop(session_id, None)
+    _AUTO_FORWARDER_UNSENT.pop(session_id, None)
     if task is None or task.done():
         return
     task.cancel()
@@ -407,7 +410,33 @@ async def teardown_all_opencode_native_servers() -> None:
             await teardown_opencode_native_server(session_id)
 
 
-def _register_auto_forwarder_task(session_id: str, task: asyncio.Task[object]) -> None:
+def unsent_forwarder_output() -> dict[str, str]:
+    """
+    Name what each session's native terminal produced that the server doesn't have yet.
+
+    Reads files, so call it off the event loop. A session whose forwarder died is left
+    out: nothing would send its output.
+
+    :returns: What is outstanding by session id, e.g. ``{"conv_abc123": "transcript"}``.
+    """
+    unsent: dict[str, str] = {}
+    for session_id, check in list(_AUTO_FORWARDER_UNSENT.items()):
+        try:
+            outstanding = check()
+        except OSError as exc:
+            # A file replaced during the check: look again on the next call.
+            outstanding = f"unreadable: {type(exc).__name__}"
+        if outstanding is not None:
+            unsent[session_id] = outstanding
+    return unsent
+
+
+def _register_auto_forwarder_task(
+    session_id: str,
+    task: asyncio.Task[object],
+    *,
+    unsent: Callable[[], str | None] | None = None,
+) -> None:
     """
     Register a session's transcript-forwarder task in the keyed registry.
 
@@ -418,17 +447,23 @@ def _register_auto_forwarder_task(session_id: str, task: asyncio.Task[object]) -
 
     :param session_id: Session/conversation id, e.g. ``"conv_abc123"``.
     :param task: Freshly created forwarder task for this session.
+    :param unsent: Names what the task has still to send, ``None`` when nothing;
+        see :func:`unsent_forwarder_output`.
     :returns: None.
     """
     incumbent = _AUTO_FORWARDER_TASKS.get(session_id)
     if incumbent is not None and incumbent is not task:
         incumbent.cancel()
     _AUTO_FORWARDER_TASKS[session_id] = task
+    _AUTO_FORWARDER_UNSENT.pop(session_id, None)
+    if unsent is not None:
+        _AUTO_FORWARDER_UNSENT[session_id] = unsent
 
     def _evict(done_task: asyncio.Task[object]) -> None:
         """Drop the registry entry unless a successor already replaced it; log the exit."""
         if _AUTO_FORWARDER_TASKS.get(session_id) is done_task:
             del _AUTO_FORWARDER_TASKS[session_id]
+            _AUTO_FORWARDER_UNSENT.pop(session_id, None)
         # Obituary: a stopped forwarder takes mirroring, status and the busy
         # signal with it, so no exit path may be silent. ``exception()`` also
         # retrieves the failure (no "Task exception was never retrieved").
@@ -12042,7 +12077,7 @@ async def _auto_create_claude_terminal(
     # ``False`` correctly forwards everything from the beginning. This
     # mirrors the CLI client's ``prepared.cold_resumed`` handling in
     # ``claude_native.py``.
-    from omnigent.harnesses.claude_native.forwarder import supervise_forwarder
+    from omnigent.harnesses.claude_native.forwarder import supervise_forwarder, unforwarded_output
 
     async def _supervise_bridge() -> None:
         hook_auth_task = (
@@ -12080,7 +12115,9 @@ async def _auto_create_claude_terminal(
         _supervise_bridge(),
         name=f"claude-forwarder-{session_id}",
     )
-    _register_auto_forwarder_task(session_id, _forwarder_task)
+    _register_auto_forwarder_task(
+        session_id, _forwarder_task, unsent=functools.partial(unforwarded_output, bridge_dir)
+    )
     _logger.info(
         "Auto-created claude terminal + forwarder for session %s; "
         "forwarder_task=%s elapsed_ms=%.0f",

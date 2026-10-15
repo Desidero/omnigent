@@ -4415,3 +4415,24 @@ async def test_pending_sign_in_cancellation_clears_launch_marker(tmp_path, monke
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("provider", ["claude-max2", None])
+async def test_hello_names_the_account_the_host_launched_this_runner_on(
+    monkeypatch: pytest.MonkeyPatch, provider: str | None
+) -> None:
+    from omnigent.onboarding.provider_config import SESSION_PROVIDER_ENV
+    from omnigent.runner.transports.ws_tunnel.serve import _send_hello
+
+    if provider is None:
+        monkeypatch.delenv(SESSION_PROVIDER_ENV, raising=False)
+    else:
+        monkeypatch.setenv(SESSION_PROVIDER_ENV, provider)
+    sent: list[str] = []
+
+    async def send(text: str) -> None:
+        sent.append(text)
+
+    await _send_hello(send, "0.1.0")
+
+    assert json.loads(sent[0])["session_provider"] == (provider or "")
