@@ -115,6 +115,17 @@ def test_hello_process_age_tolerates_older_and_newer_peers() -> None:
         assert tolerated.process_age_ms is None
 
 
+@pytest.mark.parametrize("provider", ["claude-max2", "", None])
+def test_hello_reports_the_provider_the_runner_was_launched_on(provider: str | None) -> None:
+    """The host default is reported as such; an older runner reports nothing."""
+    hello = HelloFrame(runner_version="1", frame_protocol_version=1, session_provider=provider)
+
+    encoded = encode_frame(hello)
+
+    assert ("session_provider" in json.loads(encoded)) is (provider is not None)
+    assert decode_frame(encoded) == hello
+
+
 def test_hello_attachment_capability_round_trip() -> None:
     """New capabilities survive hello; legacy hellos keep their original shape."""
     from omnigent.inner.native_attachments import CAP_FILESYSTEM_ATTACHMENTS
