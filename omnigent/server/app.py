@@ -7140,6 +7140,11 @@ def create_app(
             conversation_store.list_conversations_by_runner_id, runner_id
         )
         bound_ids = {conv.id for conv in convs}
+        from omnigent.server.routes.sessions.routes_provider import note_runner_connected
+
+        await note_runner_connected(
+            app.state, convs, conversation_store, runner_router, host_registry
+        )
 
         def is_independent(conv: Conversation) -> bool:
             return not (

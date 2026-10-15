@@ -2858,6 +2858,64 @@ def _inherited_provider_override(
     return parent.provider_override
 
 
+def _session_choosing_account(
+    conv: Conversation, conversation_store: ConversationStore
+) -> Conversation | None:
+    """
+    Return the closest session, from *conv* up, that a provider was chosen for.
+
+    A sub-agent with a choice of its own has its own runner, which the sub-agents
+    below it share.
+
+    :param conv: The session row, top-level or child.
+    :param conversation_store: Store used to read the ancestors.
+    :returns: *conv* or an ancestor, or ``None`` when none made a choice.
+    """
+    current: Conversation | None = conv
+    seen: set[str] = set()
+    while current is not None and current.id not in seen:
+        seen.add(current.id)
+        # A choice needs a host, so one on a hostless child is an old copy of its parent's.
+        if current.provider_override is not None and (
+            current.host_id is not None or current.parent_conversation_id is None
+        ):
+            return current
+        if current.parent_conversation_id is None:
+            return None
+        current = conversation_store.get_conversation(current.parent_conversation_id)
+    return None
+
+
+def _session_provider(conv: Conversation, conversation_store: ConversationStore) -> str | None:
+    """
+    Return the provider *conv*'s runner has to run on.
+
+    Only a choice made for the session itself is stored on its row. A sub-agent
+    without one runs on its closest ancestor's when both are on the same host and
+    in the same provider family, so it follows that ancestor's later switches.
+
+    :param conv: The session row, top-level or child.
+    :param conversation_store: Store used to read the ancestors.
+    :returns: The ``providers:`` entry name, or ``None`` for the host default.
+    """
+    current = _session_choosing_account(conv, conversation_store)
+    if current is None:
+        return None
+    if current is conv:
+        return conv.provider_override
+    if conv.host_id is not None and conv.host_id != current.host_id:
+        return None
+    from omnigent.onboarding.provider_config import provider_family_for_harness
+
+    harness = _resolve_harness(conv)
+    # An auto child has no family yet, but shares the runner of its ancestor.
+    if harness is not None and harness != "auto":
+        family = provider_family_for_harness(harness)
+        if family is None or family != provider_family_for_harness(_resolve_harness(current)):
+            return None
+    return current.provider_override
+
+
 def _validated_harness_override_executor_type(agent: Agent) -> None:
     """Validate that *agent* is an ``executor.type: omnigent`` spec.
 
@@ -6373,6 +6431,10 @@ def _publish_status(
         _session_background_agents_cache.pop(session_id, None)
     if previous_status != status:
         _publish_child_status_to_parent(session_id, status)
+        # A provider switch waits for its runner's sessions to finish their turns.
+        from omnigent.server.routes.sessions.routes_provider import note_session_status
+
+        note_session_status(status)
     if (
         status in ("idle", "failed")
         and previous_status in ("running", "waiting")
@@ -15091,6 +15153,8 @@ __all__ = [
     "_seed_missing_title",
     "_seed_missing_title_from_user_message",
     "_session_change_runner_resolvable",
+    "_session_choosing_account",
+    "_session_provider",
     "_session_status_from_cache",
     "_session_status_with_child_rollup",
     "_set_background_tasks",
