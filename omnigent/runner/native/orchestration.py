@@ -8166,6 +8166,21 @@ def _opencode_session_instructions_from_spec(
     return build_instructions_nullable(spec, None, [])
 
 
+def _claude_native_pinned_provider(agent_spec: AgentSpec | ResolvedSpec | None) -> str | None:
+    """
+    Return the provider an agent spec pins through ``executor.auth``, if any.
+
+    :param agent_spec: Agent spec object, or a resolved wrapper carrying a
+        ``spec`` attribute. ``None`` means no spec was available.
+    :returns: The ``providers:`` entry name, e.g. ``"claude-max2"``, or ``None``.
+    """
+    from omnigent.spec.types import ProviderAuth
+
+    spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
+    auth = spec.executor.auth if spec is not None else None
+    return auth.name if isinstance(auth, ProviderAuth) else None
+
+
 def _native_startup_instructions_from_spec(
     agent_spec: AgentSpec | ResolvedSpec | None,
 ) -> str:
@@ -9799,7 +9814,10 @@ async def _auto_create_claude_terminal(
     from omnigent.harnesses.claude_native.forwarder import reset_transcript_forward_state
     from omnigent.inner.bundle_skills import claude_agents_skill_overlay
     from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
-    from omnigent.onboarding.subscription_accounts import require_session_account_dir
+    from omnigent.onboarding.subscription_accounts import (
+        claude_account_env,
+        require_session_account_dir,
+    )
 
     workspace = str(
         _claude_session_workspace(
@@ -10667,11 +10685,19 @@ async def _auto_create_claude_terminal(
         from omnigent.mcp_inheritance import resolve_mcp_inheritance
         from omnigent.server.feature_flags import Feature, resolve_feature_flags
 
+        if claude_config is None or claude_config.subscription_auth:
+            # Claude's own login: a token account hands Claude its token.
+            account_env = await asyncio.to_thread(
+                claude_account_env, _claude_native_pinned_provider(agent_spec)
+            )
+            env_spec = dataclasses.replace(env_spec, env={**env_spec.env, **account_env})
         launch_cwd = _claude_terminal_launch_cwd(env_spec, agent_os_env)
         launch_env, launch_env_resolved = _resolve_claude_terminal_launch_env(
             env_spec, require_resolved=not resolve_mcp_inheritance("claude-native").inherit
         )
-        require_session_account_dir("claude", claude_launch_config_dir(launch_cwd, launch_env))
+        require_session_account_dir(
+            "claude", claude_launch_config_dir(launch_cwd, launch_env), launch_env
+        )
         wrapped_command = env_wrapper_command(
             env_spec.command or "", list(env_spec.args), _claude_terminal_pre_wrapper_env(env_spec)
         )
