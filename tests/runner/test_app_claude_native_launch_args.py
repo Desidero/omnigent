@@ -2132,6 +2132,186 @@ async def test_auto_create_claude_terminal_keeps_the_session_account(
         registry.launch_required_terminal.assert_not_called()
 
 
+def _launch_claude_with(
+    monkeypatch: pytest.MonkeyPatch, *, launch_config: object, agent_spec: object | None = None
+) -> None:
+    """
+    Give ``_auto_create_claude_terminal`` a resolved launch config and agent spec.
+
+    :param launch_config: What the resolver returns, or an exception it raises.
+    :param agent_spec: The session's resolved agent spec, if any.
+    """
+    from unittest.mock import AsyncMock
+
+    from omnigent.runner.native import orchestration
+
+    auto_create = orchestration._auto_create_claude_terminal
+
+    async def launch(*args: object, **kwargs: object) -> object:
+        kwargs["resolve_launch_config"] = AsyncMock(side_effect=[launch_config])
+        return await auto_create(*args, **kwargs, agent_spec=agent_spec)
+
+    monkeypatch.setattr(orchestration, "_auto_create_claude_terminal", launch)
+
+
+@pytest.mark.parametrize("credential", ["config_dir", "token_ref"])
+async def test_auto_create_claude_terminal_drops_other_credentials_of_the_host(
+    bridge_dir: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, credential: str
+) -> None:
+    """A session's account is not replaced by credentials the runner inherited."""
+    from unittest.mock import Mock
+
+    from omnigent.harnesses.claude_native.main import resolve_native_claude_config
+    from omnigent.onboarding.provider_config import SESSION_PROVIDER_ENV
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+
+    account = {"kind": "subscription", "cli": "claude"} | (
+        {"config_dir": str(tmp_path / "account")}
+        if credential == "config_dir"
+        else {"token_ref": "keychain:max2"}
+    )
+    config = {"providers": {"max2": account}}
+    seeded: list[dict[str, str]] = []
+    registry = Mock(spec=SessionResourceRegistry)
+    registry.launch_required_terminal.side_effect = RuntimeError("stop after seeding")
+    monkeypatch.setenv(SESSION_PROVIDER_ENV, "max2")
+    monkeypatch.setattr(
+        "omnigent.onboarding.secrets.load_secret", {"max2": "sk-ant-oat01-max2"}.get
+    )
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "account"))
+    inherited = {
+        "ANTHROPIC_API_KEY": "sk-ant-other",
+        "ANTHROPIC_AUTH_TOKEN": "other",
+        "ANTHROPIC_BASE_URL": "https://gateway.example",
+        "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-other",
+        "CLAUDE_CODE_USE_BEDROCK": "1",
+    }
+    for name, value in inherited.items():
+        monkeypatch.setenv(name, value)
+    for module in ("provider_config", "subscription_accounts"):
+        monkeypatch.setattr(f"omnigent.onboarding.{module}.load_config", lambda: config)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.bridge.ensure_claude_workspace_trusted",
+        lambda workspace, env=None, **_kwargs: seeded.append(dict(env or {})),
+    )
+    _launch_claude_with(monkeypatch, launch_config=resolve_native_claude_config(spec=None))
+
+    with pytest.raises(RuntimeError, match="stop after seeding"):
+        await _auto_create_claude_terminal_for_test(
+            monkeypatch,
+            session_id="conv_inherited",
+            workspace=bridge_dir,
+            registry=registry,
+        )
+
+    launched = registry.launch_required_terminal.call_args
+    spec = next(v for v in (*launched.args, *launched.kwargs.values()) if hasattr(v, "env_unset"))
+    pane_env = {k: v for k, v in {**os.environ, **spec.env}.items() if k not in spec.env_unset}
+    account_token = (
+        {} if credential == "config_dir" else {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-max2"}
+    )
+    for env in (seeded[0], pane_env):
+        assert {k: env[k] for k in inherited if k in env} == account_token
+
+
+@pytest.mark.parametrize("wrapper_token", [None, "sk-ant-oat01-other"])
+async def test_auto_create_claude_terminal_hands_claude_the_account_token(
+    bridge_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    wrapper_token: str | None,
+) -> None:
+    """
+    A session on a token account starts Claude with that account's token.
+
+    Token accounts share one login directory, so the token is what selects the
+    account; a startup command that replaces it fails before seeding.
+
+    :param wrapper_token: Token an ``env`` startup wrapper sets, or ``None``.
+    """
+    from unittest.mock import Mock
+
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.onboarding.provider_config import SESSION_PROVIDER_ENV
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+
+    account = {"kind": "subscription", "cli": "claude", "token_ref": "keychain:max2"}
+    config = {"providers": {"max2": account}}
+    seeded: list[dict[str, str] | None] = []
+    registry = Mock(spec=SessionResourceRegistry)
+    registry.launch_required_terminal.side_effect = RuntimeError("stop after seeding")
+    monkeypatch.setenv(SESSION_PROVIDER_ENV, "max2")
+    monkeypatch.setattr(
+        "omnigent.onboarding.secrets.load_secret", {"max2": "sk-ant-oat01-max2"}.get
+    )
+    monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", lambda: config)
+    monkeypatch.setattr("omnigent.onboarding.subscription_accounts.load_config", lambda: config)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.bridge.ensure_claude_workspace_trusted",
+        lambda workspace, env=None, **_kwargs: seeded.append(env),
+    )
+    if wrapper_token is not None:
+        monkeypatch.setattr(
+            "omnigent.harness_startup_config.resolve_harness_command", lambda *_a, **_k: "env"
+        )
+        monkeypatch.setattr(
+            "omnigent.harness_startup_config.resolve_harness_args",
+            lambda _harness, cli_args, cfg=None: [
+                f"CLAUDE_CODE_OAUTH_TOKEN={wrapper_token}",
+                "claude",
+                *cli_args,
+            ],
+        )
+
+    expected = RuntimeError if wrapper_token is None else OmnigentError
+    with pytest.raises(expected) as failure:
+        await _auto_create_claude_terminal_for_test(
+            monkeypatch, session_id="conv_token_account", workspace=bridge_dir, registry=registry
+        )
+
+    if wrapper_token is None:
+        assert len(seeded) == 1
+        assert seeded[0] is not None
+        assert seeded[0]["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat01-max2"
+    else:
+        assert isinstance(failure.value, OmnigentError)
+        assert failure.value.code == ErrorCode.HARNESS_NOT_CONFIGURED
+        assert "sk-ant-oat01" not in failure.value.message
+        assert seeded == []
+
+
+@pytest.mark.parametrize("chosen_by", ["session", "spec"])
+async def test_auto_create_claude_terminal_refuses_a_chosen_provider_without_its_secret(
+    bridge_dir: Path, monkeypatch: pytest.MonkeyPatch, chosen_by: str
+) -> None:
+    """The launch must not swap a chosen gateway for the user's Claude login."""
+    from unittest.mock import Mock
+
+    from omnigent.errors import OmnigentError
+    from omnigent.onboarding.provider_config import SESSION_PROVIDER_ENV
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+    from omnigent.spec.types import AgentSpec, ExecutorSpec, ProviderAuth
+
+    registry = Mock(spec=SessionResourceRegistry)
+    auth = None
+    if chosen_by == "session":
+        monkeypatch.setenv(SESSION_PROVIDER_ENV, "gw")
+    else:
+        auth = ProviderAuth(name="gw")
+    spec = AgentSpec(spec_version=1, executor=ExecutorSpec(type="omnigent", auth=auth))
+    _launch_claude_with(
+        monkeypatch, launch_config=OmnigentError("GATEWAY_KEY is not set"), agent_spec=spec
+    )
+
+    with pytest.raises(OmnigentError, match="GATEWAY_KEY is not set"):
+        await _auto_create_claude_terminal_for_test(
+            monkeypatch,
+            session_id="conv_gateway",
+            workspace=bridge_dir,
+            registry=registry,
+        )
+    registry.launch_required_terminal.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "subagent_started,turn_started",
     [(True, True), (True, False), (False, True), (False, False)],

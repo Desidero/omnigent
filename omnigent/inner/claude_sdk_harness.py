@@ -146,6 +146,8 @@ _ENV_GATEWAY_AUTH_REFRESH_INTERVAL_MS = "HARNESS_CLAUDE_SDK_GATEWAY_AUTH_REFRESH
 # executor strips ANTHROPIC_API_KEY before connecting to avoid subscription
 # auth being bypassed).
 _ENV_API_KEY_HELPER = "HARNESS_CLAUDE_SDK_API_KEY_HELPER"
+# JSON list of inherited variables that would sign Claude in as another account.
+_ENV_UNSET = "HARNESS_CLAUDE_SDK_UNSET_ENV"
 
 
 def _resolve_os_env() -> OSEnvSpec:
@@ -290,6 +292,8 @@ def _build_claude_sdk_executor() -> Executor:
         but credentials are missing — the inner executor's
         constructor fails loud (matches its existing behavior).
     """
+    for name in json.loads(os.environ.get(_ENV_UNSET) or "[]"):
+        os.environ.pop(name, None)
     gateway_raw = os.environ.get(_ENV_GATEWAY, "").strip().lower()
     gateway = gateway_raw in ("1", "true", "yes")
     bundle_dir_raw = os.environ.get(_ENV_BUNDLE_DIR, "").strip()
