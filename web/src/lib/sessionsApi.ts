@@ -212,6 +212,8 @@ interface SessionResponseWire {
   /** Effective brain harness (override-aware), e.g. ``"claude-sdk"``. */
   harness?: string | null;
   model_override?: string | null;
+  /** Host provider the session runs on; `null` = the host default. */
+  provider_override?: string | null;
   inference_configured?: boolean;
   inference_error?: string | null;
   /** Per-session cost-control switch; `null`/absent = spec default. */
@@ -422,6 +424,7 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     llmModel: wire.llm_model,
     harness: wire.harness ?? null,
     modelOverride: wire.model_override,
+    providerOverride: wire.provider_override,
     costControlModeOverride: wire.cost_control_mode_override,
     subagentRoutingOverride: wire.subagent_routing_override,
     shareWorkspaceFiles: wire.share_workspace_files ?? false,
@@ -1797,6 +1800,41 @@ export async function updateSession(
     replaces,
   });
   return sessionFromWire(await readJsonOrThrow<SessionResponseWire>(res));
+}
+
+export interface ProviderSwitchResult {
+  /** When the switch takes effect: now (runner restarts) or once the current work ends. */
+  applied: "now" | "after_turn";
+  /** Background tasks (e.g. a dev server) the runner's restart stops. */
+  stopsBackgroundTasks: number;
+}
+
+/**
+ * Move a session to another of its host's providers (accounts). `null` goes
+ * back to the host default. Only providers sharing the current one's switch
+ * group are accepted; others need a new session.
+ */
+export async function switchSessionProvider(
+  sessionId: string,
+  provider: string | null,
+): Promise<ProviderSwitchResult & { providerOverride: string | null }> {
+  const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sessionId)}/provider`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ provider }),
+    retryRateLimited: true,
+    replaces: `session:${sessionId}:provider`,
+  });
+  const wire = await readJsonOrThrow<{
+    provider_override: string | null;
+    applied: ProviderSwitchResult["applied"];
+    stops_background_tasks?: number;
+  }>(res);
+  return {
+    providerOverride: wire.provider_override ?? null,
+    applied: wire.applied,
+    stopsBackgroundTasks: wire.stops_background_tasks ?? 0,
+  };
 }
 
 interface RunnerSummaryWire {
