@@ -767,28 +767,61 @@ async def _wake_runner_for_model_change(
     runner_router: RunnerRouter | None,
 ) -> Conversation:
     """Restore a sleeping native session before applying an explicit model pick."""
+    return await wake_native_runner(
+        request.app.state,
+        conv,
+        conversation_store,
+        runner_router,
+        offline_message=(
+            "Cannot switch models while the session host is offline. Reconnect the host and retry."
+        ),
+        request=request,
+    )
+
+
+async def wake_native_runner(
+    app_state: Any,
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    runner_router: RunnerRouter | None,
+    *,
+    offline_message: str,
+    request: Request | None = None,
+    expected_host_id: str | None = None,
+) -> Conversation:
+    """Bring a native session's runner and terminal up if it is not running.
+
+    :param app_state: The FastAPI ``app.state`` carrying the host registry.
+    :param conv: The session, e.g. one whose runner just stopped.
+    :param conversation_store: Store for the runner binding.
+    :param runner_router: Routes requests to the session's runner.
+    :param offline_message: Error message when the host is offline.
+    :param request: The client's HTTP request, or ``None`` for a server-internal wake.
+    :param expected_host_id: Start the runner only while the session is on this host.
+    :returns: The refreshed conversation.
+    :raises OmnigentError: ``runner_unavailable`` when the host is offline or
+        the terminal does not start.
+    """
     if await _get_runner_client(conv.id, runner_router) is not None:
         return conv
     runner_client, conv = await ensure_runner_connected(
         session_id=conv.id,
         conv=conv,
-        app_state=request.app.state,
+        app_state=app_state,
         conversation_store=conversation_store,
         runner_router=runner_router,
         raise_host_refusal=True,
         request=request,
+        expected_host_id=expected_host_id,
     )
     if runner_client is None:
-        raise OmnigentError(
-            "Cannot switch models while the session host is offline. Reconnect the host and retry.",
-            code=ErrorCode.RUNNER_UNAVAILABLE,
-        )
+        raise OmnigentError(offline_message, code=ErrorCode.RUNNER_UNAVAILABLE)
     terminal_ready = await _ensure_runner_session_initialized(
         conv.id,
         conv,
         runner_client,
         conversation_store,
-        initializer=getattr(request.app.state, "runner_session_initializer", None),
+        initializer=getattr(app_state, "runner_session_initializer", None),
         suppress_recovery_turn=True,
         require_success=True,
     )
@@ -7339,6 +7372,32 @@ def register_core_routes(
             clear_override_model = False
             model_override_set = True
 
+        if body.provider_override is not None:
+            if body.side_chat:
+                raise OmnigentError(
+                    "A side chat runs on its session's provider.", code=ErrorCode.INVALID_INPUT
+                )
+            fork_target = dataclasses.replace(
+                source,
+                agent_id=base_agent.id,
+                sub_agent_name=source.sub_agent_name if continue_source else None,
+                harness_override=source.harness_override if copy_model_settings else None,
+            )
+            fork_harness = continuation_harness or await asyncio.to_thread(
+                _resolve_harness, fork_target, agent_store=agent_store, agent_cache=agent_cache
+            )
+            await asyncio.to_thread(
+                lambda: _validated_provider_override(
+                    body.provider_override,
+                    base_agent,
+                    # An external fork binds its host afterwards.
+                    host_id=source.host_id or "",
+                    host_type=body.host_type,
+                    harness=fork_harness,
+                    sub_agent_name=fork_target.sub_agent_name,
+                )
+            )
+
         override_effort: str | None = None
         clear_override_effort = False
         if effort_set:
@@ -7861,6 +7920,14 @@ def register_core_routes(
             if clone_location is not None:
                 await _delete_unreturned_agent_copy(new_conv.id, fork_agent_id, clone_location)
             raise
+
+        if "provider_override" in fields_set and not body.side_chat:
+            new_conv = (
+                await asyncio.to_thread(
+                    conversation_store.set_provider_override, new_conv.id, body.provider_override
+                )
+                or new_conv
+            )
 
         # Create the fork-owned rows the rewritten items now reference —
         # before the fork is announced or returned, so no reader sees the ids

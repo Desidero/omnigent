@@ -5616,6 +5616,13 @@ def record_hook_event(bridge_dir: Path, payload: _JsonObject) -> None:
                 state["background_agents_after_turn"] = _background_agent_hold(payload)
             elif event_name in {"UserPromptSubmit", "StopFailure", "SessionStart"}:
                 state["background_agents_after_turn"] = None
+            if event_name == "UserPromptSubmit":
+                state["turn_open"] = True
+            elif event_name in {"Stop", "StopFailure"} or (
+                # Claude also compacts, and reports a start, in the middle of a turn.
+                event_name == "SessionStart" and payload.get("source") != "compact"
+            ):
+                state["turn_open"] = False
         else:
             _logger.debug(
                 "Ignoring identity fields from side-channel hook event; "
@@ -5626,6 +5633,18 @@ def record_hook_event(bridge_dir: Path, payload: _JsonObject) -> None:
             )
         state["updated_at"] = time.time()
         _write_json_file(bridge_dir / _STATE_FILE, state)
+
+
+def turn_open_by_hooks(bridge_dir: Path) -> bool:
+    """
+    Whether the main session took a prompt that no hook has ended yet.
+
+    :param bridge_dir: Bridge directory path.
+    :returns: ``False`` after ``Stop`` or ``StopFailure``. Stays ``True`` for a
+        turn that ends without one: interrupted, blocked, or its process died.
+    """
+    state = _read_json_file(bridge_dir / _STATE_FILE)
+    return isinstance(state, dict) and state.get("turn_open") is True
 
 
 def read_transcript_path(bridge_dir: Path) -> Path | None:

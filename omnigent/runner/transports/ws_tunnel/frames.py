@@ -83,6 +83,8 @@ class HelloFrame:
         from runners that predate it.
     :param process_age_ms: Age of the runner process at its first hello, e.g.
         ``850``. ``None`` on a reconnect, or from an older runner.
+    :param session_provider: The host provider the runner was launched on, e.g.
+        ``"claude-max2"``; ``""`` for the host default. ``None`` from an older runner.
     """
 
     runner_version: str
@@ -95,6 +97,7 @@ class HelloFrame:
     capabilities: list[str] = field(default_factory=list)
     connection_id: str | None = None
     process_age_ms: int | None = None
+    session_provider: str | None = None
 
 
 @dataclass
@@ -297,6 +300,8 @@ def encode_frame(frame: Frame) -> str:
             payload["connection_id"] = frame.connection_id
         if frame.process_age_ms is not None:
             payload["process_age_ms"] = frame.process_age_ms
+        if frame.session_provider is not None:
+            payload["session_provider"] = frame.session_provider
         # Emitted only when the listener is actually up, so old servers
         # (which ignore unknown keys) and advert-less runners share one
         # wire shape.
@@ -555,6 +560,7 @@ def _decode_hello(msg: _JsonObject) -> HelloFrame:
         connection_id=_optional_str(msg, "connection_id", "") or None,
         # Diagnostic only: a malformed value must not refuse the runner.
         process_age_ms=age if type(age := msg.get("process_age_ms")) is int else None,
+        session_provider=_optional_nullable_str(msg, "session_provider"),
     )
 
 
