@@ -6008,6 +6008,10 @@ def _publish_status(
         _session_background_agents_cache.pop(session_id, None)
     if previous_status != status:
         _publish_child_status_to_parent(session_id, status)
+        # A provider switch waits for its runner's sessions to finish their turns.
+        from omnigent.server.routes.sessions.routes_provider import note_session_status
+
+        note_session_status(status)
     if (
         status in ("idle", "failed")
         and previous_status in ("running", "waiting")
