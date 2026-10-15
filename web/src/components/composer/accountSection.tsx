@@ -42,6 +42,7 @@ export function buildAccountSection({
   onSelect,
   disabled = false,
   blockedReason,
+  notice,
 }: {
   /** `undefined` until the host lists them; a chosen one is shown meanwhile. */
   providers: readonly HostProvider[] | undefined;
@@ -54,6 +55,8 @@ export function buildAccountSection({
   disabled?: boolean;
   /** Extra reason a ready row can't be picked (shown as its hint). */
   blockedReason?: (provider: HostProvider) => string | undefined;
+  /** Shown above the accounts, e.g. what a switch stops. */
+  notice?: string;
 }): ComposerConfigSection | undefined {
   if (providers === undefined) {
     if (value === null) return undefined;
@@ -78,6 +81,14 @@ export function buildAccountSection({
   return {
     testId: `${testIdPrefix}-accounts`,
     header: "Account",
+    leading: notice ? (
+      <div
+        className="px-2 py-1 text-xs text-muted-foreground"
+        data-testid={`${testIdPrefix}-account-notice`}
+      >
+        {notice}
+      </div>
+    ) : undefined,
     choices: ordered.map((provider) => {
       const checked = provider === selected;
       const blocked = provider.ready ? blockedReason?.(provider) : undefined;
