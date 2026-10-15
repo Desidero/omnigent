@@ -18,6 +18,7 @@ the e2e suite and requires API keys.
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -111,6 +112,9 @@ def test_executor_factory_reads_env_vars(
     monkeypatch.setenv("HARNESS_CLAUDE_SDK_PERMISSION_MODE", "acceptEdits")
     monkeypatch.setenv("HARNESS_CLAUDE_SDK_SYSTEM_PROMPT_PRESET", "claude_code")
 
+    monkeypatch.setenv("HARNESS_CLAUDE_SDK_UNSET_ENV", '["ANTHROPIC_AUTH_TOKEN", "NOT_SET"]')
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "another-account")
+
     captured: dict[str, Any] = {}
 
     def _fake_init(
@@ -147,6 +151,8 @@ def test_executor_factory_reads_env_vars(
     ):
         claude_sdk_harness._build_claude_sdk_executor()
 
+    # A credential the session's account replaces never reaches the CLI.
+    assert "ANTHROPIC_AUTH_TOKEN" not in os.environ
     # Each env var threaded through to the corresponding
     # constructor kwarg.
     assert captured["model"] == "test-model-id"

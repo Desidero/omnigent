@@ -2191,6 +2191,76 @@ def test_spec_pinned_codex_account_sets_source_codex_home(
     assert env["HARNESS_CODEX_MODEL_PROVIDER"] == "openai"
 
 
+def test_token_account_hands_claude_sdk_its_token(
+    config_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Claude token account sets CLAUDE_CODE_OAUTH_TOKEN and keeps the login dir."""
+    monkeypatch.setattr(
+        "omnigent.onboarding.secrets.load_secret", {"max2": "sk-ant-oat01-max2"}.get
+    )
+    _write_config(
+        config_home,
+        {
+            "providers": {
+                "max2": {
+                    "kind": "subscription",
+                    "cli": "claude",
+                    "token_ref": "keychain:max2",
+                    "default": True,
+                }
+            }
+        },
+    )
+
+    env = _build_claude_sdk_spawn_env(_make_spec(harness="claude-sdk"), workdir=None)
+
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat01-max2"
+    assert "CLAUDE_CONFIG_DIR" not in env
+    unset = json.loads(env["HARNESS_CLAUDE_SDK_UNSET_ENV"])
+    assert {"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"} <= set(unset)
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in unset
+
+
+@pytest.mark.parametrize("credential", ["config_dir", "token_ref"])
+def test_sandboxed_claude_model_access_uses_the_sessions_account(
+    config_home: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, credential: str
+) -> None:
+    """Model access for a Claude account never comes from the runner's own credentials."""
+    from omnigent.runtime.workflow import claude_terminal_model_access
+
+    account_dir = tmp_path / "claude-max2"
+    account_dir.mkdir()
+    (account_dir / ".credentials.json").write_text(
+        json.dumps({"claudeAiOauth": {"accessToken": "max2-token", "expiresAt": 32503680000000}})
+    )
+    monkeypatch.setattr("omnigent.onboarding.secrets.load_secret", {"max2": "max2-token"}.get)
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "other")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "other")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://gateway.example")
+    value = str(account_dir) if credential == "config_dir" else "keychain:max2"
+    account = {"kind": "subscription", "cli": "claude", credential: value, "default": True}
+    _write_config(config_home, {"providers": {"max2": account}})
+
+    spec = _make_spec(harness="claude-sdk")
+    access = claude_terminal_model_access(spec, cwd=tmp_path)
+
+    assert access is not None
+    assert access.base_url == "https://api.anthropic.com"
+    assert access.credential() == "max2-token"
+
+    # An empty token in Claude's settings unsets the account's own, so that is refused.
+    (account_dir / "settings.json").write_text(
+        json.dumps({"env": {"CLAUDE_CODE_OAUTH_TOKEN": ""}})
+    )
+    if credential == "config_dir":
+        access = claude_terminal_model_access(spec, cwd=tmp_path)
+        assert access is not None and access.credential() == "max2-token"
+    else:
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(account_dir))
+        with pytest.raises(OmnigentError, match=r"sets env.CLAUDE_CODE_OAUTH_TOKEN,"):
+            claude_terminal_model_access(spec, cwd=tmp_path)
+
+
 def test_default_login_subscription_leaves_login_dir_env_unset(config_home: Path) -> None:
     """A subscription without config_dir keeps the process's own login dir."""
     _write_config(
@@ -2201,6 +2271,39 @@ def test_default_login_subscription_leaves_login_dir_env_unset(config_home: Path
     env = _build_claude_sdk_spawn_env(_make_spec(harness="claude-sdk"), workdir=None)
 
     assert "CLAUDE_CONFIG_DIR" not in env
+    # A plain default means whatever the host is signed in with, tokens included.
+    assert json.loads(env["HARNESS_CLAUDE_SDK_UNSET_ENV"]) == []
+
+
+@pytest.mark.parametrize("cli", ["claude", "codex"])
+def test_pinned_plain_account_refuses_another_accounts_directory(
+    config_home: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cli: str
+) -> None:
+    """An agent pinning the CLI's own login must not inherit the default account's."""
+    plain = {"kind": "subscription", "cli": cli}
+    other = {**plain, "config_dir": str(tmp_path / "other"), "default": True}
+    _write_config(config_home, {"providers": {"plain": plain, "other": other}})
+    harness, build, home = {
+        "claude": ("claude-sdk", _build_claude_sdk_spawn_env, "CLAUDE_CONFIG_DIR"),
+        "codex": ("codex", _build_codex_spawn_env, "CODEX_HOME"),
+    }[cli]
+    monkeypatch.setenv(home, str(tmp_path / "other"))
+
+    spec = _make_spec(harness=harness, auth=ProviderAuth(name="plain"))
+    with pytest.raises(OmnigentError, match="Subscription account 'plain' uses"):
+        build(spec, workdir=None)
+
+    # Another entry may spell out the CLI's own directory; the login is the same one.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    own = tmp_path / f".{cli}"
+    own.mkdir()
+    _write_config(
+        config_home, {"providers": {"plain": plain, "other": {**other, "config_dir": str(own)}}}
+    )
+    monkeypatch.setenv(home, str(own))
+    env = build(spec, workdir=None)
+    # The host's own token still signs in a pin of the CLI's own login.
+    assert json.loads(env.get("HARNESS_CLAUDE_SDK_UNSET_ENV", "[]")) == []
 
 
 def test_openai_agents_cli_config_default_fails_loud(config_home: Path) -> None:

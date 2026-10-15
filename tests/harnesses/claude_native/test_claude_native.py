@@ -23,7 +23,7 @@ import sys
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
@@ -11320,6 +11320,38 @@ def test_bedrock_config_for_native_claude_non_anthropic_returns_none() -> None:
     assert claude_native._bedrock_config_for_native_claude(entry) is None
 
 
+@pytest.mark.parametrize("chosen_by", ["session", "spec"])
+@pytest.mark.parametrize(
+    "provider",
+    [
+        {"kind": "bedrock", "anthropic": {"base_url": "https://gw", "auth_command": "false"}},
+        {"kind": "databricks", "profile": "not-configured"},
+    ],
+    ids=lambda provider: provider["kind"],
+)
+def test_chosen_provider_without_a_credential_never_uses_the_claude_login(
+    _isolated_provider_config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    chosen_by: str,
+    provider: dict[str, object],
+) -> None:
+    """The user's Claude plan must not pay for a session on a broken gateway."""
+    from omnigent.errors import OmnigentError
+    from omnigent.spec.types import ProviderAuth
+
+    _seed_config(_isolated_provider_config, {"gw": {**provider, "default": True}})
+    spec = _no_auth_claude_spec()
+    # As the host default it still leaves Claude on its own login.
+    assert claude_native.resolve_native_claude_config(spec=spec) is None
+
+    if chosen_by == "session":
+        monkeypatch.setenv("OMNIGENT_SESSION_PROVIDER", "gw")
+    else:
+        spec = replace(spec, executor=replace(spec.executor, auth=ProviderAuth(name="gw")))
+    with pytest.raises(OmnigentError, match="'gw' was chosen for this session but cannot route"):
+        claude_native.resolve_native_claude_config(spec=spec)
+
+
 def test_resolve_native_claude_config_spec_provider_default(
     _isolated_provider_config: Path,
 ) -> None:
@@ -15320,7 +15352,7 @@ def test_configured_provider_wins_over_connect_broker_spec_branch(
     monkeypatch.setattr(
         claude_native,
         "_native_claude_config_from_entry",
-        lambda entry, *, refresh_models: sentinel,
+        lambda entry, *, refresh_models, pinned: sentinel,
     )
     from omnigent.host import databricks_credential as dc
 
