@@ -45,6 +45,7 @@ import { useDesktopHostId } from "@/lib/desktopHostId";
 import { TERMINAL_FILE_DROP_LABEL, TERMINAL_LOCAL_PATH_DROP_LABEL } from "@/lib/terminalFileInput";
 import { terminalLocalPathsAvailable } from "@/lib/terminalLocalPaths";
 import { type TerminalDropTarget, useTerminalFileInput } from "./useTerminalFileInput";
+import { canReadNativeClipboard, readNativeClipboardText } from "@/lib/nativeBridge";
 import { useFileViewer, useWorkspacePaths } from "@/shell/FileViewerContext";
 import { CLAUDE_TERMINAL_ID, registerClaudeDraftTerminal } from "@/lib/claudeTerminalDraft";
 import { ShellCommandDraftContext } from "@/shell/ShellCommandContext";
@@ -616,6 +617,12 @@ export function TerminalView({
     const session = sessionRef.current;
     if (!session || readOnly) return;
     session.touchSelection.clear();
+    if (canReadNativeClipboard()) {
+      void readNativeClipboardText().then((text) => {
+        if (text && sessionRef.current === session) session.paste(text);
+      });
+      return;
+    }
     if (typeof navigator === "undefined" || !navigator.clipboard?.readText) {
       toast.error("Pasting isn't available in this browser.");
       return;
