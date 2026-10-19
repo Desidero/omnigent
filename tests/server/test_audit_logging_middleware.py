@@ -563,3 +563,25 @@ async def test_offline_host_send_refusal_logs_warning_and_keeps_response(
     assert [record.levelno for record in records] == [logging.WARNING]
     assert records[0].getMessage().startswith("Host offline:")
     assert records[0].exc_info is None
+
+
+async def test_middleware_hands_resolved_user_to_telemetry(
+    auth_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The user the auth provider resolves is what the HTTP middleware stamps on
+    # the already-started server span; the telemetry side is covered by
+    # tests/runtime/test_telemetry.py.
+    import httpx
+
+    from omnigent.runtime import telemetry
+
+    stamped: list[str | None] = []
+    monkeypatch.setattr(telemetry, "set_request_user", stamped.append)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=auth_app), base_url="http://test"
+    ) as client:
+        response = await client.get("/health", headers={"X-Forwarded-Email": "alice@example.com"})
+
+    assert response.status_code == 200
+    assert stamped == ["alice@example.com"]
