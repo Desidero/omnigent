@@ -1498,3 +1498,19 @@ def test_redaction_prefix_hits_follow_the_final_output(
     redacted, found = redact_log_text_with_hits(text, hit_prefix_chars=limit)
     assert redacted == redact_log_text(text)
     assert found == rules
+
+
+def test_configure_process_logging_records_process_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The destination becomes the process source that runner-id attribution reads."""
+    from omnigent import debug_logging
+
+    monkeypatch.setattr(debug_logging, "_process_source", None)
+    configure_process_logging(
+        "harness",
+        log_path=tmp_path / "harness.log",
+        logger_names=("omnigent.test_process_source",),
+        root=False,
+    )
+    assert debug_logging._process_source == "harness"
