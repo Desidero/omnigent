@@ -1,18 +1,19 @@
 // Markdown rendering for chat text: assistant bubbles, user bubbles, and any
 // other surface that shows agent-authored markdown.
 //
-// Two affordances beyond plain markdown, both routing to the FileViewer so a
-// file the agent names is one click away:
+// Three affordances beyond plain markdown. The first two route to the
+// FileViewer so a file the agent names is one click away:
 //
 //   1. Inline-code paths (`` `src/App.tsx` ``): see `WorkspacePathInlineCode`.
 //   2. Markdown links whose href is a file path: see `WorkspaceFileLink`.
+//   3. Item labels (`[Q3]`) that preview where they were raised: see `ItemLabelChip`.
 //
 // Lives apart from `BlockRenderer` so approval cards can render agent markdown
 // without importing the block dispatcher that renders them.
 
 import type React from "react";
 import { useInRouterContext } from "react-router-dom";
-import { Link, useNavigate, useRebasePath } from "@/lib/routing";
+import { Link, useNavigate, useRebasePath, useSearchParams } from "@/lib/routing";
 import { cloneElement, createContext, useContext, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -58,6 +59,7 @@ import { ZoomableImage } from "@/components/ImageLightbox";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
 import { VideoPlayer, type VideoPlayerProps } from "@/components/VideoPlayer";
 import { isRemoteVideoUrl, isVideoFile } from "@/lib/video";
+import { useHoverPopover } from "@/hooks/useHoverPopover";
 import { useThrottledValue } from "@/hooks/useThrottledValue";
 import { withBasePath } from "@/lib/basePath";
 import {
@@ -79,7 +81,18 @@ import {
   unpinSessionLink,
   usePinnedSessionLinks,
 } from "@/lib/pinnedSessionLinks";
+import {
+  ITEM_LABEL_HREF_PREFIX,
+  ItemLabelIndexContext,
+  ItemLabelMessageContext,
+  extractItemBlock,
+  extractLabelSentence,
+  remarkItemLabels,
+  type ItemLabelEntry,
+  type ItemLabelSource,
+} from "@/lib/itemLabels";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
+import { relativeTime } from "@/lib/relativeTime";
 import {
   LinkRuleMatchersContext,
   SESSION_REFERENCE_HREF_PREFIX,
@@ -88,6 +101,7 @@ import {
   remarkLinkRules,
   type ParkedReference,
 } from "@/lib/linkRules";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
 import {
   parseMentionPillTitle,
@@ -1047,6 +1061,151 @@ function citesSamePlace(
   );
 }
 
+const ITEM_LABEL_BADGE_CLASS =
+  "inline-flex items-baseline rounded border border-border bg-muted px-1 font-mono text-[0.85em] leading-snug";
+const ITEM_LABEL_CLOSED_CLASS = "line-through opacity-60";
+
+/** Classes for an item label chip: a clickable badge, struck through once closed. */
+export function itemLabelChipClass(closed: boolean): string {
+  return cn(
+    ITEM_LABEL_BADGE_CLASS,
+    "cursor-pointer text-link transition-colors hover:bg-accent",
+    closed && ITEM_LABEL_CLOSED_CLASS,
+  );
+}
+
+function describeSource(source: ItemLabelSource): string {
+  const age = source.createdAtS === undefined ? "" : relativeTime(source.createdAtS * 1000);
+  const when = age === "now" ? "just now" : age && `${age} ago`;
+  return `${source.role === "user" ? "User" : "Agent"}${when ? ` · ${when}` : ""}`;
+}
+
+/** The block that defined an item, plus how it was closed, as the messages show them. */
+function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: () => void }) {
+  const { label, source, closedBy } = item;
+  // Only mounted inside a transcript, which always sits under a router.
+  const [, setSearchParams] = useSearchParams();
+  const block = useMemo(() => extractItemBlock(source.text, label), [source.text, label]);
+  const closing = useMemo(
+    () => (closedBy ? extractLabelSentence(closedBy.text, label) : null),
+    [closedBy, label],
+  );
+  const showMessage = (messageId: string) => {
+    onClose();
+    setSearchParams((previous) => {
+      const next = new URLSearchParams(previous);
+      next.set(MESSAGE_QUERY_PARAM, messageId);
+      return next;
+    });
+  };
+  return (
+    <>
+      <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
+        <span>
+          <span className="font-mono font-medium text-foreground">{label}</span>
+          {` · ${describeSource(source)}`}
+        </span>
+        <button
+          type="button"
+          className="shrink-0 text-link hover:underline"
+          onClick={() => showMessage(source.messageId)}
+        >
+          Show in conversation
+        </button>
+      </div>
+      {/* Labels inside the preview resolve relative to the defining message. */}
+      <ItemLabelMessageContext.Provider value={source.messageId}>
+        <FilePathAwareMessageResponse>{block ?? source.text}</FilePathAwareMessageResponse>
+      </ItemLabelMessageContext.Provider>
+      {closedBy && (
+        <div className="flex flex-col gap-1 border-t border-border pt-2">
+          <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
+            <span>{`Closed · ${describeSource(closedBy)}`}</span>
+            <button
+              type="button"
+              className="shrink-0 text-link hover:underline"
+              onClick={() => showMessage(closedBy.messageId)}
+            >
+              Show
+            </button>
+          </div>
+          {closing && (
+            <ItemLabelMessageContext.Provider value={closedBy.messageId}>
+              <FilePathAwareMessageResponse>{closing}</FilePathAwareMessageResponse>
+            </ItemLabelMessageContext.Provider>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
+/**
+ * A popover previewing `item`, opened by clicking the `children` trigger; with
+ * `openOnHover`, a desktop mouse hover previews it too.
+ */
+export function ItemLabelPopover({
+  item,
+  openOnHover = false,
+  children,
+}: {
+  item: ItemLabelEntry;
+  openOnHover?: boolean;
+  children: React.ReactElement;
+}) {
+  const { open, onOpenChange, triggerProps, contentProps } = useHoverPopover(openOnHover);
+  return (
+    <Popover open={open} onOpenChange={onOpenChange}>
+      <PopoverTrigger asChild {...triggerProps}>
+        {children}
+      </PopoverTrigger>
+      <PopoverContent
+        align="start"
+        className="max-h-[min(28rem,60vh)] w-[min(36rem,calc(100vw-2rem))] overflow-y-auto"
+        {...contentProps}
+      >
+        <ItemLabelPreview item={item} onClose={() => onOpenChange(false)} />
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+/**
+ * Renders an item label. In the message that defines it the label is a static
+ * badge; anywhere later it is a chip whose popover previews the defining block
+ * with a link to the message. Both are struck through once the item is closed.
+ * Until the transcript uses labels, or for a label with no loaded definition or
+ * outside a transcript, it stays as the text that was written.
+ */
+function ItemLabelChip({ label, children }: { label: string; children: React.ReactNode }) {
+  const index = useContext(ItemLabelIndexContext);
+  const messageId = useContext(ItemLabelMessageContext);
+  const item = index?.enabled ? index.items.get(label) : undefined;
+
+  if (!item) return children;
+  const closed = item.closedBy !== null;
+  if (item.source.messageId === messageId) {
+    return (
+      <span
+        className={cn(ITEM_LABEL_BADGE_CLASS, "font-medium", closed && ITEM_LABEL_CLOSED_CLASS)}
+      >
+        {label}
+      </span>
+    );
+  }
+  return (
+    <ItemLabelPopover item={item} openOnHover>
+      <button
+        type="button"
+        aria-label={`Show item ${label}${closed ? " (closed)" : ""}`}
+        className={itemLabelChipClass(closed)}
+      >
+        {label}
+      </button>
+    </ItemLabelPopover>
+  );
+}
+
 /**
  * Reads a message as the link rules do: through the remark plugins that run
  * before them. Null for text that renders as plain text instead.
@@ -1094,8 +1253,18 @@ function SessionReferenceLink({ href, children }: { href: string; children: Reac
   );
 }
 
-/** Routes session references to {@link SessionReferenceLink} and every other link to {@link WorkspaceFileLink}. */
+/**
+ * Routes item-label links to {@link ItemLabelChip}, session references to
+ * {@link SessionReferenceLink}, and every other link to {@link WorkspaceFileLink}.
+ */
 function ChatMarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
+  if (props.href?.startsWith(ITEM_LABEL_HREF_PREFIX)) {
+    return (
+      <ItemLabelChip label={props.href.slice(ITEM_LABEL_HREF_PREFIX.length)}>
+        {props.children}
+      </ItemLabelChip>
+    );
+  }
   if (props.href?.startsWith(SESSION_REFERENCE_HREF_PREFIX)) {
     return <SessionReferenceLink href={props.href}>{props.children}</SessionReferenceLink>;
   }
@@ -1607,10 +1776,11 @@ function remarkHtmlAsText() {
  * `<pre>` wrapper and Shiki highlighting. Overriding `code` here would replace
  * block rendering too, stripping `<pre>` and collapsing whitespace.
  *
- * The user's link rules (from {@link LinkRuleMatchersContext}) link the
- * references left in plain text. They also read what the built-in pull
- * request links parked: `PR #12` and `owner/repo#12` are theirs, and a bare
- * `#12` no rule matches stays with the built-in links.
+ * Item labels (`[Q3]`) become {@link ItemLabelChip}s via `remarkItemLabels`;
+ * after them, the user's link rules (from {@link LinkRuleMatchersContext})
+ * link the references left in plain text. They also read what the built-in
+ * pull request links parked: `PR #12` and `owner/repo#12` are theirs, and a
+ * bare `#12` no rule matches stays with the built-in links.
  *
  * When `breaks` is set, single newlines render as `<br>` (remark-breaks)
  * instead of collapsing to spaces per CommonMark. Used for user bubbles
@@ -1672,8 +1842,8 @@ export function FilePathAwareMessageResponse({
   const pluginsBeforeRules = useMemo(
     (): PluggableList => [
       ...Object.values(defaultRemarkPlugins),
-      // Before the leading command split: PR and link-rule splitting rebuild text nodes,
-      // which would drop its `kbd` tag, and their new nodes have no source position.
+      // Before the leading command split: PR, label and link-rule splitting rebuild text
+      // nodes, which would drop its `kbd` tag, and their new nodes have no source position.
       ...(linkPullRequestRefs
         ? [
             [
@@ -1698,6 +1868,7 @@ export function FilePathAwareMessageResponse({
         : []),
       ...(ticketProjectId ? [remarkFactoryTicketReferences] : []),
       ...(literalHtml ? [remarkHtmlAsText] : []),
+      remarkItemLabels,
     ],
     [literalHtml, linkPullRequestRefs, ticketProjectId, mentionForms, personMentionMarker],
   );
