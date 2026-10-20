@@ -62,6 +62,7 @@ import { showsUncommittedBelowReply } from "@/lib/factoryCardPins";
 import { useSearchParams } from "@/lib/routing";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
 import { onFindOpened } from "@/lib/nativeBridge";
+import { ItemLabelIndexContext } from "@/lib/itemLabels";
 import { useMessageDeepLink } from "@/hooks/useMessageDeepLink";
 import { useMessageNavHotkeys } from "@/hooks/useMessageNavHotkeys";
 import { useUserMessageNav } from "@/hooks/useUserMessageNav";
@@ -69,6 +70,7 @@ import { useQuickPickPaletteEnabled } from "@/shell/screenCommands/useQuickPickP
 import { ChatTasksPreview, hasTaskPreview } from "@/shell/ChatTasksPreview";
 import { setChatPaneTasksShown, useChatPaneTasksHost } from "@/shell/chatPaneToolbarHost";
 import { LinkRulesScope } from "@/components/chat/LinkRulesScope";
+import { OpenItemsPanel } from "@/components/chat/OpenItemsPanel";
 import {
   RunnerStartingIndicator,
   McpStartupIndicator,
@@ -77,6 +79,7 @@ import {
 import { CHAT_COLUMN_WIDTH } from "@/pages/chatLayout";
 import {
   BubbleView,
+  buildBubbleItemLabelIndex,
   HistoryAutoLoader,
   HistoryLoadingIndicator,
   JumpToTopButton,
@@ -519,7 +522,12 @@ function TranscriptImpl({
 
   const showWorkingIndicator =
     !sandboxFailed && shouldShowWorkingIndicator(display.showsWorking, display.bubbles);
-  const hasPinnedBanner = display.hasTasks;
+  const itemLabelIndex = useMemo(
+    () => buildBubbleItemLabelIndex(display.bubbles),
+    [display.bubbles],
+  );
+  const hasOpenItems = itemLabelIndex.enabled && itemLabelIndex.items.size > 0;
+  const hasPinnedBanner = display.hasTasks || hasOpenItems;
   const empty = display.bubbles.length === 0 && !showWorkingIndicator && !display.mcpStartupActive;
   const emptyState =
     empty && !sandboxLaunching && !sandboxFailed ? (
@@ -544,7 +552,7 @@ function TranscriptImpl({
     ) : (
       content
     );
-  return (
+  const transcript = (
     <TaskMarkersProvider value={taskMarkers}>
       {/* Task preview pinned above the thread, or in the chat card's own toolbar row when it
       has one. Sibling of the viewport (not an overlay) so it shrinks the scroll area rather than
@@ -562,6 +570,13 @@ function TranscriptImpl({
             className="mt-14 md:mt-12"
           />
         ))}
+      {/* The first pinned row clears the header; chat-tasks-preview adds the
+      native shells' safe-area shift (index.css). */}
+      <OpenItemsPanel
+        className={
+          display.hasTasks && !tasksToolbarHost ? undefined : "chat-tasks-preview mt-14 md:mt-12"
+        }
+      />
       {/* Wrapper div gives us a ref to scope the SelectionPopup to the
       conversation area without requiring Conversation to forward refs. */}
       <div
@@ -717,6 +732,11 @@ function TranscriptImpl({
         )}
       </div>
     </TaskMarkersProvider>
+  );
+  return (
+    <ItemLabelIndexContext.Provider value={itemLabelIndex}>
+      {transcript}
+    </ItemLabelIndexContext.Provider>
   );
 }
 
