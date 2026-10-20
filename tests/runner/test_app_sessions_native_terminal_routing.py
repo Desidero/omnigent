@@ -1195,7 +1195,7 @@ async def test_ensure_terminal_route_recreates_dead_registered_pane(
             assert resp.status_code == 500, resp.text
             assert terminal_launches == []
             return
-        from omnigent.runtime.prompt import WORKSPACE_IMAGE_INSTRUCTION
+        from omnigent.runtime.prompt import ITEM_LABEL_INSTRUCTION, WORKSPACE_IMAGE_INSTRUCTION
 
         assert len(terminal_launches) == 1
         rule = (
@@ -1203,7 +1203,8 @@ async def test_ensure_terminal_route_recreates_dead_registered_pane(
             / "config/rules/omnigent_instructions.md"
         )
         assert rule.read_text(encoding="utf-8") == (
-            f"---\ntrigger: always_on\n---\n\n{WORKSPACE_IMAGE_INSTRUCTION}\n"
+            "---\ntrigger: always_on\n---\n\n"
+            f"{WORKSPACE_IMAGE_INSTRUCTION}\n\n{ITEM_LABEL_INSTRUCTION}\n"
         )
     assert resp.status_code == 200, resp.text
     assert resp.json()["name"] == "re-created", (
