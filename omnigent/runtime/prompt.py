@@ -135,6 +135,32 @@ SIDE_REFERENCE_ONLY_INSTRUCTIONS = (
     "for this side conversation. Only messages after this boundary are active."
 )
 
+# The chat renders a later mention of a bracketed label as a chip that previews
+# where the item was raised, and a struck-through label as a closed item
+# (web/src/lib/itemLabels.ts matches the label shape).
+ITEM_LABEL_INSTRUCTION = (
+    "Item labels: when you raise something that needs the user's decision or "
+    "attention later (a question, risk, finding, or follow-up), tag it once at "
+    "the start of that item with a short bracketed label: [Q1], [Q2] for "
+    "questions, [R1] for risks, [F1] for findings, [T1] for follow-up tasks. "
+    "Follow the label with a short bold title of a few words, then the full "
+    "detail: [Q2] **Docker socket access?** Full detail... The chat UI lists "
+    "items by that title and shows the whole item when the label is mentioned "
+    "later. Afterwards, refer to the item "
+    'by its label ("still need your call on [Q2]") instead of restating it. '
+    "Labels are session-wide: keep counting up across messages and never reuse "
+    "a label for a different item. When the user writes a label, it means that "
+    "item. Don't wrap labels in backticks or code, and use labels only for items "
+    "like these.\n\n"
+    "Closing items: when an item is resolved, decided, rejected, done, or no "
+    "longer relevant, close it by writing its label struck through, as in "
+    '~~[Q2]~~, inside the sentence that says how it ended ("~~[Q2]~~ copied the '
+    'rows as-is, per your answer"). Close each item once, as soon as it is '
+    "settled. After that, write its label struck through whenever you mention it "
+    "again; a plain mention reopens it. The chat UI pins a list of open items, so "
+    "closing settled ones keeps that list accurate."
+)
+
 
 def is_git_checkout(path: Path) -> bool:
     """
@@ -203,7 +229,9 @@ def _framework_instructions_for(spec: AgentSpec) -> list[str]:
     The embedded-browser priority guidance follows the ``browser_*``
     registration gate (``ToolManager._register_browser_tools``): every
     agent unless the spec sets ``tool_groups.browser: false``, in which
-    case the prompt must not steer the model toward tools it lacks.
+    case the prompt must not steer the model toward tools it lacks. The
+    item-label guidance applies to every agent, since every transcript
+    renders label chips.
 
     :param spec: The parsed AgentSpec.
     :returns: The applicable spec-level framework instructions.
@@ -215,6 +243,7 @@ def _framework_instructions_for(spec: AgentSpec) -> list[str]:
     if spec.tool_groups.browser:
         instructions.append(EMBEDDED_BROWSER_PRIORITY_INSTRUCTION)
     instructions.append(WORKSPACE_IMAGE_INSTRUCTION)
+    instructions.append(ITEM_LABEL_INSTRUCTION)
     return instructions
 
 
@@ -376,12 +405,13 @@ def build_native_startup_instructions(
     :param spec: Resolved agent spec, or ``None`` when unavailable.
     :param link_rules: The user's chat link rules at launch.
     :param git_workspace: The session's git checkout, or ``None`` outside one.
-    :returns: Author instructions followed by workspace-image and chat-links
-        guidance.
+    :returns: Author instructions followed by workspace-image, item-label and
+        chat-links guidance.
     """
     authored = raw_author_instructions(spec) if spec is not None else None
     framework = (
         WORKSPACE_IMAGE_INSTRUCTION,
+        ITEM_LABEL_INSTRUCTION,
         *link_rule_instructions(link_rules, git_workspace),
     )
     return append_framework_instructions(authored, framework) or "\n\n".join(framework)
