@@ -312,6 +312,7 @@ import { useSandboxLaunchSelectionCheck } from "@/hooks/useSandboxLaunchSelectio
 import { useRememberSandboxSessionCatalog } from "@/hooks/useSandboxSessionCatalog";
 import { ComposerWorkspaceStatus } from "@/components/composer/ComposerWorkspaceStatus";
 import { ComposerPrLink } from "@/components/composer/ComposerPrLink";
+import { ComposerPrWatch } from "@/components/composer/ComposerPrWatch";
 import { ComposerContextRing } from "@/components/composer/ComposerContextRing";
 import { ComposerGitStatusSource } from "@/components/composer/ComposerGitStatusSource";
 import type { ComposerGitStatus } from "@/hooks/useComposerGitStatus";
@@ -5097,6 +5098,8 @@ function ComposerImpl(
                   }
                   conversationId={composerSessionId ?? undefined}
                 />
+                {/* Self-gates on the pr_watch feature and the session's PR state. */}
+                <ComposerPrWatch conversationId={composerSessionId} />
                 <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1">
                   <div
                     data-testid="composer-task-indicators"
