@@ -65,8 +65,9 @@ shows **Combine** and, where rows can be steered, **Send all**:
 
 Some messages are never combined and stay where they are: `!` shell commands,
 `/`-led messages (commands, skills, and paths the harness reads first), `$`
-skills on Codex, and failed sends awaiting retry (the server may already hold
-them). Nothing moves across such a message, so Combine merges the runs on
+skills on Codex, failed sends awaiting retry (the server may already hold
+them), and item-comment messages (their drafts are tracked by the exact text
+sent). Nothing moves across such a message, so Combine merges the runs on
 either side of it separately; a change of agent also starts a new run. The
 merge is a pure function over the queued messages (`combinedQueue` in
 `web/src/lib/messageQueue.ts`).
