@@ -205,6 +205,7 @@ from omnigent.server.bundles import (
     validate_cross_user_agent,
 )
 from omnigent.server.child_questions import child_questions_turn_flag
+from omnigent.server.child_status_relay import RunnerStatusRelay, relay_outcome_to_parent
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
 from omnigent.server.feature_flags import Feature
@@ -382,7 +383,6 @@ from omnigent.server.routes._sessions.helpers import (
     _HostRunnerStopAttempt,
     _inheritable_parent_runner_id,
     _inherited_parent_permission_launch_args,
-    _inherited_provider_override,
     _invalidate_runner_backed_snapshot_state,
     _is_acp_executor_harness,
     _is_codex_native_subagent,
@@ -463,7 +463,9 @@ from omnigent.server.routes._sessions.helpers import (
     _RunnerForwardResult,
     _scope_muted_label_seed,
     _seed_missing_title_from_user_message,
+    _session_choosing_account,
     _session_model_and_context_window,
+    _session_provider,
     _session_status_from_cache,
     _session_status_with_child_rollup,
     _SessionEventDispatchResult,
@@ -5530,7 +5532,8 @@ async def _heal_subagent_runner_binding_via_parent(
 
     A sub-agent child copies its parent's ``runner_id`` once at creation and is
     never repointed when the parent's runner is later relaunched.  This walks up
-    the ancestor chain (immediate parent → root) to find the nearest live runner,
+    the ancestor chain (immediate parent → root, or the ancestor that runs on an
+    account of its own) to find the nearest live runner,
     heals the child's DB row to point at that runner, and returns the live
     ``httpx.AsyncClient`` so the caller can proceed as if the binding were always
     current.
@@ -5563,15 +5566,18 @@ async def _heal_subagent_runner_binding_via_parent(
     # live runner.  A single hop covers the common case; two hops cover nested
     # sub-agents where the immediate parent's runner is also stale but the root
     # is still healthy.
+    chosen = await asyncio.to_thread(_session_choosing_account, child_conv, conversation_store)
+    if chosen is child_conv:
+        # A child on its own provider runs in its own runner, launched with that
+        # provider; its host relaunches it rather than an ancestor adopting it.
+        return None
+    # Ancestors above the one with its own account run on another account.
+    top_id = chosen.id if chosen is not None else child_conv.root_conversation_id
     candidate_ids: list[str] = []
     if child_conv.parent_conversation_id and child_conv.parent_conversation_id != child_conv.id:
         candidate_ids.append(child_conv.parent_conversation_id)
-    if (
-        child_conv.root_conversation_id
-        and child_conv.root_conversation_id != child_conv.id
-        and child_conv.root_conversation_id not in candidate_ids
-    ):
-        candidate_ids.append(child_conv.root_conversation_id)
+    if top_id and top_id != child_conv.id and top_id not in candidate_ids:
+        candidate_ids.append(top_id)
     if not candidate_ids:
         return None
 
@@ -9124,6 +9130,7 @@ async def _persist_native_terminal_failure(
         conv,
         error,
         runner_router,
+        conversation_store,
     )
     return consumed.id
 
@@ -9221,7 +9228,9 @@ async def _persist_host_launch_failure_turn(
     )
     # A host-launched sub-agent that cannot start must wake its parent,
     # the same way a boot failure does — no-ops for top-level sessions.
-    await _forward_native_subagent_terminal_failure(session_id, conv, error, runner_router)
+    await _forward_native_subagent_terminal_failure(
+        session_id, conv, error, runner_router, conversation_store
+    )
     return consumed.id
 
 
@@ -9230,6 +9239,7 @@ async def _forward_native_subagent_terminal_failure(
     conv: Conversation,
     error: ErrorData,
     runner_router: RunnerRouter | None,
+    conversation_store: ConversationStore,
 ) -> None:
     """
     Wake the parent runner when a native sub-agent fails to boot its terminal.
@@ -9257,6 +9267,7 @@ async def _forward_native_subagent_terminal_failure(
     :param error: Boot error to relay to the parent as the turn result.
     :param runner_router: Router used to resolve the sub-agent's runner,
         or ``None`` (then the global client is used).
+    :param conversation_store: Store used to find a parent on another runner.
     :returns: None.
     """
     if conv.kind != "sub_agent" or _is_codex_native_subagent(conv):
@@ -9271,6 +9282,12 @@ async def _forward_native_subagent_terminal_failure(
         session_id,
         runner_router,
         forward_body,
+    )
+    await relay_outcome_to_parent(
+        conv,
+        conversation_store,
+        runner_router,
+        {**forward_body["data"], "turn_outcome": "failed"},
     )
     try:
         _require_external_status_forward(session_id, "failed", runner_result)
@@ -10480,14 +10497,23 @@ async def _forward_event_to_runner(
             # every one of them must be gateway-backed for the workspace router
             # to serve the pick; otherwise the built-in judge does.
             _auto_host = await _session_routing_host(conv, host_store)
-            _auto_backed = _gateway_backed(_auto_host, _AUTO_ROUTING_HARNESSES)
-            _auto_static = _static_table_backed(_auto_host, _AUTO_ROUTING_HARNESSES)
+            _auto_account = await asyncio.to_thread(_session_provider, conv, conversation_store)
+            _auto_backed = _gateway_backed(
+                _auto_host, _AUTO_ROUTING_HARNESSES, provider_override=_auto_account
+            )
+            _auto_static = _static_table_backed(
+                _auto_host, _AUTO_ROUTING_HARNESSES, provider_override=_auto_account
+            )
             # For a forced-auto child, route against the parent's catalog (full
             # spawnable-worker map) rather than the child's leaf "self" catalog.
+            # A child that chose a provider has its own runner, and is offered
+            # that runner's catalog instead.
             _auto_harness, _auto_model, _auto_verdict, _auto_error = await route_session_harness(
                 _auto_text,
                 session_id=session_id,
-                catalog_session_id=conv.parent_conversation_id,
+                catalog_session_id=(
+                    None if conv.provider_override is not None else conv.parent_conversation_id
+                ),
                 runner_client=runner_client,
                 gateway_backed=_auto_backed,
                 allow_static_fallback=_auto_static,
@@ -10637,19 +10663,34 @@ async def _forward_event_to_runner(
                 _child_host = await _session_routing_host(conv, host_store)
                 if _child_host is None and _parent_conv is not None:
                     _child_host = await _session_routing_host(_parent_conv, host_store)
-                _child_backed = _gateway_backed(_child_host, _child_gateway_harnesses)
-                _child_static = _static_table_backed(_child_host, _child_gateway_harnesses)
+                _child_account = await asyncio.to_thread(
+                    _session_provider, conv, conversation_store
+                )
+                _child_backed = _gateway_backed(
+                    _child_host, _child_gateway_harnesses, provider_override=_child_account
+                )
+                _child_static = _static_table_backed(
+                    _child_host, _child_gateway_harnesses, provider_override=_child_account
+                )
                 # Route against the PARENT's catalog: it enumerates the
                 # spawnable workers (claude_code/codex/pi) with full model
                 # lists, whereas this child's own leaf catalog is "self"-only
                 # and would force the static fallback (a smaller/different set).
+                # A child on another account is offered its own runner's
+                # catalog instead: the parent's lists another provider's models.
+                _own_account = _on_own_account(conv, _parent_conv)
                 _routed_harness, _routed_model, _verdict, _route_err = await route_session_harness(
                     _user_text,
                     session_id=session_id,
-                    catalog_session_id=conv.parent_conversation_id,
+                    catalog_session_id=None if _own_account else conv.parent_conversation_id,
                     runner_client=runner_client,
                     allowed_family=_child_family,
                     harness_candidates=_child_candidates,
+                    catalog=(
+                        await _own_runner_catalog(session_id, _child_harness, runner_client)
+                        if _own_account and _child_harness is not None and _child_pinned
+                        else None
+                    ),
                     gateway_backed=_child_backed,
                     allow_static_fallback=_child_static,
                 )
@@ -10703,8 +10744,12 @@ async def _forward_event_to_runner(
                 # A turn cannot change harness, so only this session's own
                 # family has to be gateway-backed for the workspace router.
                 _turn_host = await _session_routing_host(conv, host_store)
-                _turn_backed = _gateway_backed(_turn_host, (_harness or "",))
-                _turn_static = _static_table_backed(_turn_host, (_harness or "",))
+                _turn_backed = _gateway_backed(
+                    _turn_host, (_harness or "",), provider_override=conv.provider_override
+                )
+                _turn_static = _static_table_backed(
+                    _turn_host, (_harness or "",), provider_override=conv.provider_override
+                )
                 # ``_or_decline``: a routing outage returns an error string
                 # rather than raising. Raised here it became a 500 on the
                 # events POST, so a router that was merely down cost the user
@@ -11644,7 +11689,11 @@ async def _dispatch_session_event_to_runner_impl(
                 # the gateway the built-in judge routes off the pane's picker
                 # vocabulary, which is the only reachable candidate set anyway.
                 _native_backed = _gateway_backed(
-                    await _session_routing_host(conv, host_store), (_harness or "",)
+                    await _session_routing_host(conv, host_store),
+                    (_harness or "",),
+                    provider_override=await asyncio.to_thread(
+                        _session_provider, conv, conversation_store
+                    ),
                 )
                 # ``_or_decline``: a routing outage must not 500 the message
                 # POST. The pane keeps its own model and the card says why.
@@ -12834,6 +12883,8 @@ async def _relay_runner_stream_once(
     turn_last_item_id: str | None = None
     pending_subagent_return_id: str | None = None
     pending_subagent_return_status = "completed"
+    # A child on another account reports to its parent's runner from here.
+    status_relay = RunnerStatusRelay(session_id, conversation_store)
     failure_agent_name: str | None = None
     # Wall-clock time when the current turn's response.in_progress arrived,
     # used to compute per-turn latency in TurnEndEvent.
@@ -13073,6 +13124,15 @@ async def _relay_runner_stream_once(
 
                     if evt_type == "session.status":
                         status = event.get("status", "")
+                        await status_relay.on_status(
+                            event,
+                            turn_end=(
+                                pending_subagent_return_status
+                                if pending_subagent_return_id is not None
+                                else None
+                            ),
+                            response_id=pending_subagent_return_id,
+                        )
                         if status in {"idle", "failed"} and pending_subagent_return_id is not None:
                             await record_subagent_activity(
                                 session_id,
@@ -13219,6 +13279,7 @@ async def _relay_runner_stream_once(
                         _turn_first_token_s = None
                         _turn_tool_calls = 0
                         pending_subagent_return_id = None
+                        status_relay.on_turn_start()
                         resp_obj = event.get("response", {})
                         _rid = resp_obj.get("id")
                         if isinstance(_rid, str) and _rid:
@@ -14712,23 +14773,81 @@ def _ungatewayed_native_harnesses(host: Host | None, harnesses: Sequence[str]) -
     return not_gateway_backed(reported_gateway_inference(host), harnesses)
 
 
-def _gateway_backed(host: Host | None, harnesses: Sequence[str]) -> bool:
+def _gateway_backed(
+    host: Host | None,
+    harnesses: Sequence[str],
+    *,
+    provider_override: str | None = None,
+) -> bool:
     """Whether the external router can serve a call over *harnesses* on *host*.
+
+    A host reports gateway backing for its default provider only, so a session
+    that chose a provider is never counted as backed: the server cannot tell
+    whether that account reaches the gateway's catalog.
 
     :param host: The session's target host, or ``None``.
     :param harnesses: Every harness family the call may land on.
-    :returns: ``True`` unless the host explicitly reports one as not backed.
+    :param provider_override: The session's chosen provider, e.g.
+        ``"claude-max2"``, or ``None`` for the host default.
+    :returns: ``True`` unless the session chose a provider or the host
+        explicitly reports a harness as not backed.
     """
+    if provider_override is not None:
+        return False
     return not _ungatewayed_native_harnesses(host, harnesses)
 
 
-def _static_table_backed(host: Host | None, harnesses: Sequence[str]) -> bool:
+def _static_table_backed(
+    host: Host | None,
+    harnesses: Sequence[str],
+    *,
+    provider_override: str | None = None,
+) -> bool:
     """Whether *host* may fill a routing menu from the gateway-only static ``databricks-*`` table.
-    Stricter than :func:`_gateway_backed`; :func:`gateway_backs_static_table` holds the rule."""
+    Stricter than :func:`_gateway_backed`; :func:`gateway_backs_static_table` holds the rule.
+    A session that chose a provider never may: the table isn't that account's catalog."""
     from omnigent.gateway_inference import gateway_backs_static_table
     from omnigent.server.routing_backend import reported_gateway_inference
 
+    if provider_override is not None:
+        return False
     return gateway_backs_static_table(reported_gateway_inference(host), harnesses)
+
+
+def _on_own_account(conv: Conversation, parent: Conversation | None) -> bool:
+    """Whether *conv* runs on a provider account its parent does not share.
+
+    :param conv: The child session row.
+    :param parent: Its parent's row, or ``None`` when it cannot be read.
+    :returns: ``True`` when the parent's model catalog, resolved under the
+        parent's provider, does not describe what *conv* can run.
+    """
+    return conv.provider_override is not None and (
+        parent is None or parent.provider_override != conv.provider_override
+    )
+
+
+async def _own_runner_catalog(
+    session_id: str,
+    harness: str,
+    runner_client: httpx.AsyncClient,
+) -> dict[str, list[str]] | None:
+    """The models *harness* can run on this session's own runner.
+
+    A runner resolves its catalog under the provider it was launched on, so
+    this is the account-accurate candidate list for a session that chose one.
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
+    :param harness: The session's own harness, e.g. ``"claude-sdk"``.
+    :param runner_client: HTTP client pointed at the session's runner.
+    :returns: ``{harness: model ids}``, or ``None`` when the runner lists none.
+    """
+    from omnigent.server.smart_routing import catalog_models_for_harness, fetch_runner_models
+
+    models = catalog_models_for_harness(
+        await fetch_runner_models(session_id, runner_client), harness, allow_self=True
+    )
+    return {harness: models} if models else None
 
 
 def _oss_routing_available(caps: Any = None) -> bool:  # type: ignore[explicit-any]
@@ -14820,11 +14939,16 @@ async def _spawn_routing_backing(
     request: Request,
     conv: Conversation,
     harnesses: Sequence[str],
+    conversation_store: ConversationStore,
 ) -> tuple[bool, bool]:
     """``(gateway_backed, allow_static_fallback)`` for a spawn, from a single host read."""
     host_store = getattr(request.app.state, "host_store", None)
     host = await _session_routing_host(conv, host_store)
-    return _gateway_backed(host, harnesses), _static_table_backed(host, harnesses)
+    account = await asyncio.to_thread(_session_provider, conv, conversation_store)
+    return (
+        _gateway_backed(host, harnesses, provider_override=account),
+        _static_table_backed(host, harnesses, provider_override=account),
+    )
 
 
 def _harness_labels(harnesses: Sequence[str]) -> str:
@@ -15077,6 +15201,10 @@ def _fixed_native_routing_harness(
     # A client-pinned model wins over the router, exactly as it does per turn.
     if body.model_override is not None:
         return None
+    # The host's pre-launch catalog lists its default provider's models, so a
+    # session on a chosen account routes on its first prompt, off its own pane.
+    if body.provider_override is not None:
+        return None
     return harness if harness in AUTO_NATIVE_ROUTING_HARNESSES else None
 
 
@@ -15100,7 +15228,8 @@ def _spawn_pins_its_harness(
         cannot resolve a sub-agent spec, so only the explicit pin is seen.
     :returns: ``True`` when the child's harness is already chosen.
     """
-    if body.harness_override is not None:
+    # An account serves one CLI, so choosing one settles the CLI too.
+    if body.harness_override is not None or body.provider_override is not None:
         return True
     if not body.sub_agent_name:
         return False
@@ -15854,7 +15983,15 @@ async def _create_session_from_existing_agent(
     _native_routed_model: str | None = None
     _native_routing_verdict: dict[str, Any] | None = None
     _native_routing_error: str | None = None
-    if _native_smart_routing:
+    if _native_smart_routing and body.provider_override is not None:
+        # An account serves one CLI family, and the host's pre-launch catalog
+        # lists its default provider's models: keep the wrapper the client
+        # named and leave the model to the pane's first prompt.
+        _native_routing_error = (
+            f"Not routed at create: this session runs on the {body.provider_override!r} "
+            "account, so it keeps the harness it was created with."
+        )
+    elif _native_smart_routing:
         (
             _routed_agent_name,
             _native_routed_model,
@@ -16200,16 +16337,6 @@ async def _create_session_from_existing_agent(
     )
     if provider_override is not None:
         _require_host_chooses_provider(request, body.host_id)
-    if provider_override is None and _parent_for_routing is not None:
-        # A sub-agent in the parent's family runs on the parent's account.
-        _parent = _parent_for_routing
-        provider_override = await asyncio.to_thread(
-            lambda: _inherited_provider_override(
-                _parent,
-                child_harness=selected_harness,
-                child_host_id=body.host_id,
-            )
-        )
 
     inference_snapshot = None
     from omnigent.server.runtime_compatibility import (
@@ -16275,7 +16402,9 @@ async def _create_session_from_existing_agent(
         if continuation is not None and has_level_cap(continuation.labels)
         else None
     )
-    if _parent_for_routing is not None:
+    # A child that chooses a provider (validated above to be host-bound) gets
+    # a runner launched with it; the parent's runner carries the parent's accounts.
+    if _parent_for_routing is not None and body.provider_override is None:
         inherited_runner_id = parent_runner_id
 
     registry_labels: dict[str, str] = {}
@@ -17386,6 +17515,7 @@ async def _create_session_from_existing_agent(
         request=request,
         # So the creator reads back the mute they created the session with.
         viewer_id=user_id,
+        parent=_parent_for_routing,
     )
     return response, conv, body
 
@@ -19123,6 +19253,7 @@ async def _get_session_snapshot(
     request: Request | None = None,
     include_usage: bool = True,
     agent: Agent | None = None,
+    parent: Conversation | None = None,
 ) -> SessionResponse:
     """
     Read a full session snapshot from the store.
@@ -19171,6 +19302,7 @@ async def _get_session_snapshot(
     :param agent: The already-fetched bound agent row to reuse, skipping the
         ``agent_store.get`` read here and in the harness resolutions below.
         ``None`` reads it here as before.
+    :param parent: The session's already-fetched parent row, to save reading it.
     :returns: The fully populated :class:`SessionResponse`.
     :raises OmnigentError: 404 if no session exists, 500 if the
         underlying conversation has no agent binding
@@ -19547,6 +19679,10 @@ async def _get_session_snapshot(
         )
         response.labels["omnigent.codex_native.side_chat_resume"] = (
             "true" if supported else "false"
+        )
+    if conv.parent_conversation_id is not None and response.provider_override is None:
+        response.provider_override = await asyncio.to_thread(
+            _session_provider, conv, conv_store, parent=parent
         )
     response.inference_configured = inference_configured
     response.inference_error = inference_error
