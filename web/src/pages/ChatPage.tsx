@@ -331,6 +331,7 @@ import { useRememberSandboxSessionCatalog } from "@/hooks/useSandboxSessionCatal
 import { ComposerWorkspaceStatus } from "@/components/composer/ComposerWorkspaceStatus";
 import { ComposerPrLink } from "@/components/composer/ComposerPrLink";
 import { ComposerSessionLinksMenu } from "@/components/composer/ComposerSessionLinks";
+import { ComposerPrWatch } from "@/components/composer/ComposerPrWatch";
 import { ComposerContextRing } from "@/components/composer/ComposerContextRing";
 import {
   ComposerContextTray,
@@ -5347,6 +5348,8 @@ function ComposerImpl(
                   }
                   conversationId={composerSessionId ?? undefined}
                 />
+                {/* Self-gates on the pr_watch feature and the session's PR state. */}
+                <ComposerPrWatch conversationId={composerSessionId} />
                 <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1">
                   <ComposerSessionLinksMenu conversationId={composerSessionId} />
                   <div
