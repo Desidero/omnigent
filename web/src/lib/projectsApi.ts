@@ -17,7 +17,9 @@ import { apiErrorFromResponse } from "./sessionsApi";
 /**
  * Default session settings a project stores, pre-filled into the new-chat
  * composer. All fields optional — an unset key means "no default for this
- * slot". Factory role sessions also use these launch settings.
+ * slot". The server persists the object whole and reads the session-create defaults
+ * (`agent_id`, `workspace`, `git`, `labels`) from it; Factory role sessions also use
+ * these launch settings.
  */
 export interface ProjectConfig {
   /** Default host id, or the sandbox sentinel. */
@@ -90,6 +92,12 @@ export interface ProjectConfig {
    * harness on it, the composer falls back to the host default and says so.
    */
   provider?: string;
+  /**
+   * Labels stamped on every session created in the project, under any labels
+   * the create request sets itself. Applied server-side at creation only, so
+   * moving an existing session into the project doesn't add them.
+   */
+  labels?: Record<string, string>;
 }
 
 /** A first-class project. Mirrors the `ProjectObject` response shape. */
