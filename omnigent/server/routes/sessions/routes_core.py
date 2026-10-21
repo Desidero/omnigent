@@ -260,6 +260,7 @@ from omnigent.server.routes._sessions.helpers import (
     _publish_sandbox_status,
     _publish_session_superseded,
     _publish_terminal_pending,
+    _reject_malformed_label_keys,
     _reject_reserved_cost_control_label_seed,
     _reject_server_reserved_label_seed,
     _remembered_claude_continuation_mode,
@@ -3181,6 +3182,9 @@ def register_core_routes(
             parent_session_id=parsed_metadata.parent_session_id,
             host_type=parsed_metadata.host_type,
         )
+        _reject_malformed_label_keys(parsed_metadata.labels)
+        _reject_reserved_cost_control_label_seed(parsed_metadata.labels)
+        _reject_server_reserved_label_seed(parsed_metadata.labels, at_creation=True)
         from omnigent.server.routes._session_create_validation import (
             resolve_project_session_create,
             server_sandbox_providers,
@@ -3207,8 +3211,6 @@ def register_core_routes(
             parent_session_id=parsed_metadata.parent_session_id,
             host_type=parsed_metadata.host_type,
         )
-        _reject_reserved_cost_control_label_seed(parsed_metadata.labels)
-        _reject_server_reserved_label_seed(parsed_metadata.labels, at_creation=True)
         if project_resolution.launch_labels:
             parsed_metadata.labels = {
                 **(parsed_metadata.labels or {}),
@@ -5687,6 +5689,7 @@ def register_core_routes(
                     code=ErrorCode.FORBIDDEN,
                 )
         if body.labels:
+            _reject_malformed_label_keys(body.labels)
             _reject_server_reserved_label_seed(body.labels)
             # Stored spellings use the key column's collation, including MySQL aliases.
             stored_labels = await asyncio.to_thread(
@@ -5805,7 +5808,7 @@ def register_core_routes(
                 require_owned_session, session_id, user_id, conversation_store, permission_store
             )
             family_pin_value = str(int(time.time() * 1000)) if body.family_pinned else ""
-        labels_to_set = dict(body.labels or {})
+        labels_to_set: dict[str, str | None] = dict(body.labels or {})
         if PINNED_LABEL_KEY in labels_to_set:
             pin_source = pre_write_conv
             owner_grant = (
@@ -5831,13 +5834,15 @@ def register_core_routes(
                 active = [member for member in members if not member.archived]
                 retained = active or members
                 if retained and retained[0].id == session_id:
-                    family_pin_value = labels_to_set.pop(PINNED_LABEL_KEY)
+                    # A null pin deletes it, like the empty-string unpin.
+                    family_pin_value = labels_to_set.pop(PINNED_LABEL_KEY) or ""
                     if not family_pin_value:
                         labels_to_set[pinned_label_key(user_id)] = ""
         # Pins are per-user. The client writes the canonical ``omnigent.pinned``
         # key; rewrite it to the caller's per-user key so one user's pin doesn't
         # pin the session for everyone with access. Empty value (unpin) carries
-        # through to the delete-clear loop below under the per-user key.
+        # through to the delete-clear loop below under the per-user key, as does
+        # a null.
         if PINNED_LABEL_KEY in labels_to_set:
             labels_to_set[pinned_label_key(user_id)] = labels_to_set.pop(PINNED_LABEL_KEY)
         if MUTED_LABEL_KEY in labels_to_set:
@@ -6866,30 +6871,41 @@ def register_core_routes(
                 session_triggers.notify("session.archived", session_id)
             elif body.archived is False and archived_before:
                 session_triggers.notify("session.unarchived", session_id)
-        # Empty values delete pins, mutes and the retired project label. Web clients and
-        # 0.27–0.28 runners still send ""; in 0.29.0, remove those sends, the store's
-        # family clears and this delete together.
+        # A null value deletes its label. Empty values also delete pins, mutes and the
+        # retired project label: web clients and 0.27–0.28 runners still send ""; in
+        # 0.29.0, remove those sends, the store's family clears and the retired key here
+        # together. Reserved keys were rejected above whether set or deleted.
         for _clear_key in (
             RETIRED_PROJECT_LABEL_KEY,
             pinned_label_key(user_id),
             muted_label_key(user_id),
         ):
             if labels_to_set.get(_clear_key) == "":
-                labels_to_set = {k: v for k, v in labels_to_set.items() if k != _clear_key}
-                await asyncio.to_thread(conversation_store.delete_label, session_id, _clear_key)
-        if labels_to_set:
-            await asyncio.to_thread(conversation_store.set_labels, session_id, labels_to_set)
+                labels_to_set[_clear_key] = None
+        labels_to_upsert = {k: v for k, v in labels_to_set.items() if v is not None}
+        labels_to_delete = [k for k, v in labels_to_set.items() if v is None]
+        # One store transaction, so a failed upsert does not leave the deletes
+        # behind and a concurrent reader never sees a half-applied edit.
+        if labels_to_delete:
+            await asyncio.to_thread(
+                conversation_store.set_labels,
+                session_id,
+                labels_to_upsert,
+                delete_keys=labels_to_delete,
+            )
+        elif labels_to_upsert:
+            await asyncio.to_thread(conversation_store.set_labels, session_id, labels_to_upsert)
         # Only when the switch was forwarded: a silent PATCH writes no label,
         # and an unconfirmed mode must not reach the picker.
-        if _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in labels_to_set:
+        if _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in labels_to_upsert:
             _publish_permission_mode(
                 session_id,
-                labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY],
+                labels_to_upsert[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY],
             )
-        if _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY in labels_to_set:
+        if _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY in labels_to_upsert:
             _publish_codex_approval_mode(
                 session_id,
-                labels_to_set[_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY],
+                labels_to_upsert[_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY],
             )
         # Archiving means "get this out of my way", which contradicts a pin
         # ("keep it at the top"), so drop the archiver's own pin — otherwise the
