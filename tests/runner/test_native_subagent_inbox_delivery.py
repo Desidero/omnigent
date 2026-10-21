@@ -575,6 +575,89 @@ async def test_nested_subagent_parent_without_inbox_is_acked(
 
 
 @pytest.mark.asyncio
+async def test_child_in_its_own_runner_is_acked_without_parent_inbox(
+    _clean_subagent_registry: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A child launched in its own runner (on another account) is ACKed, not retried.
+
+    Its parent runs on another runner, so its inbox never appears here and a
+    503 would only make the forwarder retry until it gives up.
+    """
+    from omnigent.debug_logging import PRIMARY_SESSION_ID_ENV_VAR
+
+    monkeypatch.setenv(PRIMARY_SESSION_ID_ENV_VAR, CHILD_SESSION_ID)
+    http, items = await _post_native_idle(
+        child_body=_child_snapshot(sub_agent_name=None, parent_session_id=PARENT_SESSION_ID),
+        seed_parent_inbox=False,
+        register_work=False,
+    )
+
+    assert http == 204
+    assert items == []
+
+
+@pytest.mark.asyncio
+async def test_relayed_edges_settle_a_dispatch_to_a_child_hosted_elsewhere(
+    _clean_subagent_registry: None,
+) -> None:
+    """The parent's runner settles a child on another account from the server's relay.
+
+    The child runs in another runner, so this one only sees the edges the
+    server relays: a start that keeps the launch reaper off a running child,
+    then one result per dispatch, even when the forwarder retries the end.
+    """
+    subagent_work._session_inboxes_ref[PARENT_SESSION_ID] = asyncio.Queue()
+    subagent_work.register_child_session(
+        CHILD_SESSION_ID,
+        parent_session_id=PARENT_SESSION_ID,
+        title="review",
+        tool="reviewer",
+        session_name="review",
+    )
+    entry = subagent_work.register_subagent_work(
+        parent_session_id=PARENT_SESSION_ID,
+        child_session_id=CHILD_SESSION_ID,
+        agent="reviewer",
+        title="review",
+    )
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        server_client=_SnapshotServerClient(
+            _child_snapshot(sub_agent_name=None, parent_session_id=PARENT_SESSION_ID)
+        ),  # type: ignore[arg-type]
+    )
+    finished = {"status": "idle", "turn_completed": True, "turn_outcome": "completed"}
+
+    async with _runner_client(app) as client:
+        started = await client.post(
+            f"/v1/sessions/{CHILD_SESSION_ID}/events",
+            json={"type": "external_session_status", "data": {"status": "running"}},
+        )
+        reaped = subagent_work.reap_stalled_subagent_launches(
+            now=entry.created_at + 3600, timeout_s=180
+        )
+        ends = [
+            await client.post(
+                f"/v1/sessions/{CHILD_SESSION_ID}/events",
+                json={
+                    "type": "external_session_status",
+                    "data": {**finished, "output": "review complete: LGTM"},
+                },
+            )
+            for _ in range(2)
+        ]
+
+    assert started.status_code == 204
+    assert reaped == []
+    assert [end.status_code for end in ends] == [204, 204]
+    inbox = subagent_work._session_inboxes_ref[PARENT_SESSION_ID]
+    items = [inbox.get_nowait() for _ in range(inbox.qsize())]
+    assert [(item["status"], item["output"]) for item in items] == [
+        ("completed", "review complete: LGTM")
+    ]
+
+
+@pytest.mark.asyncio
 async def test_retained_result_is_delivered_when_parent_inbox_is_created(
     _clean_subagent_registry: None,
 ) -> None:
