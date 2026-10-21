@@ -905,6 +905,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_POLICY_UNAVAILABLE_ACTION",
         # The refused-tunnel backoff base, so the host's runners follow the same schedule.
         TUNNEL_AUTH_RETRY_BASE_ENV_VAR,
+        # Unity Gateway request-tags opt-out (a boolean); the runner reads it.
+        "OMNIGENT_GATEWAY_REQUEST_TAGS",
         # Opaque request-routing headers (dev/test): a JSON header map folded by
         # cli_auth.databricks_request_headers into every client→server connection
         # so a request pins to a specific server instance/replica. Must reach the
