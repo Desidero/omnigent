@@ -307,6 +307,7 @@ def register_resources_routes(
     register_initial_file_upload: Callable[..., None] | None = None,
     pull_request_refresher: server_prs.PullRequestRefresher | None = None,
     read_only_code_hosts: Sequence[str] = (),
+    register_pr_info_reader: Callable[..., None] | None = None,
 ) -> None:
     """Register the resources routes on router.
 
@@ -4288,6 +4289,15 @@ def register_resources_routes(
         )
         # Applied here, not in _github_info: background refreshes have no caller.
         return info_for_viewer(info, viewer)
+
+    async def read_pr_info(
+        session_id: str, conv: Conversation, pr_url: str, *, allow_cached: bool = False
+    ) -> dict[str, Any]:
+        """Read a linked PR like the panel does, unredacted, for the PR watcher."""
+        return await _github_info(session_id, conv, pr_url, allow_cached=allow_cached)
+
+    if register_pr_info_reader is not None:
+        register_pr_info_reader(read_pr_info)
 
     @router.get(
         "/sessions/{session_id}/resources/github/changes",
