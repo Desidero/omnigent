@@ -271,7 +271,8 @@ async def test_snapshot_does_not_trace_a_missing_runner_to_its_host(
     assert resources.status_code == 400, resources.text
     assert resources.json()["error"]["code"] == "wrong_replica"
     assert resources.json()["error"]["slice_key"] == host.host_id
-    assert len(_conversation_point_reads(statements)) == 1, statements
+    # Its own row, and its parent's for the account it follows.
+    assert len(_conversation_point_reads(statements)) == 2, statements
     assert not any("FROM hosts" in sql for sql in statements), statements
 
 
