@@ -100,6 +100,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "automation_run_history_chart": False,
         "automation_random_minute": True,
         "splittable_terminal_view_ui": False,
+        "pr_watch": False,
         "sidebar_windowed_rows": True,
         "sidebar_owner_filter_all_default": False,
         "chat_composer_codemirror": False,
