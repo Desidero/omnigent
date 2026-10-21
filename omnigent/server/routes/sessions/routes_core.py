@@ -269,6 +269,7 @@ from omnigent.server.routes._sessions.helpers import (
     _same_provider_family,
     _scope_muted_label_seed,
     _session_change_runner_resolvable,
+    _session_provider,
     _session_status_cache,
     _session_status_from_cache,
     _set_read_state,
@@ -2116,7 +2117,7 @@ def register_core_routes(
                 ),
                 # The session had no runner bound, so nothing is superseded.
                 superseded_runner_ids=(),
-                provider=target.conv.provider_override,
+                provider=target.provider,
             )
         )
         launch_timeout_s = resolve_launch_timeout_s()
@@ -7545,6 +7546,17 @@ def register_core_routes(
         except Exception:
             await drop_unused_copy()
             raise
+
+        if copy_model_settings and source.parent_conversation_id and not body.side_chat:
+            # The fork is top-level, so it keeps what the sub-agent took from its parent.
+            provider = await asyncio.to_thread(_session_provider, source, conversation_store)
+            if provider != new_conv.provider_override:
+                new_conv = (
+                    await asyncio.to_thread(
+                        conversation_store.set_provider_override, new_conv.id, provider
+                    )
+                    or new_conv
+                )
 
         try:
             await record_profile(request, new_conv.id, sandbox_profile, conversation_store)
