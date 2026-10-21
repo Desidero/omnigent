@@ -87,6 +87,10 @@ Additive fields:
 - ``pr`` may carry ``review_decision``, GitHub's ``reviewDecision`` (``"APPROVED"``,
   ``"CHANGES_REQUESTED"`` or ``"REVIEW_REQUIRED"``), null when no review rule applies;
   omitted when the provider or its CLI cannot report it.
+- ``pr`` may carry ``mergeable``: false for a merge conflict, null while unknown.
+- A reviewer may carry ``submitted_at``, when their latest review was submitted.
+- A comment or reviewer may carry ``author_association``, the author's relationship
+  to the repository, e.g. ``"OWNER"``, ``"MEMBER"``, ``"COLLABORATOR"`` or ``"NONE"``.
 - A changed file's ``lines_added`` and ``lines_removed`` may be null.
 - Report lookup failures in ``warnings``. Mark incomplete checks/comments with
   ``checks.partial`` / ``comments_partial``; changed files use ``has_more`` or ``warning``.
