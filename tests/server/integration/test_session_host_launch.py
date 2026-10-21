@@ -595,6 +595,136 @@ async def test_inline_launch_carries_the_session_provider(
     assert conv.provider_override == "claude-max2"
 
 
+async def test_child_on_its_own_provider_gets_its_own_runner(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+) -> None:
+    """A child that chooses a provider is launched on the host, not co-located.
+
+    The provider lives in the runner's environment, so sharing the parent's
+    runner would run the child on the parent's account.
+    """
+    comm = await _connect_host(app, capabilities=[CAP_SESSION_PROVIDER])
+    agent = await create_test_agent(client)
+    responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+    parent = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "host_id": _HOST_ID, "workspace": _WORKSPACE},
+    )
+    await responder
+    assert parent.status_code == 201, parent.text
+
+    responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+    child = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "parent_session_id": parent.json()["id"],
+            "host_id": _HOST_ID,
+            "workspace": _WORKSPACE,
+            "provider_override": "claude-max2",
+        },
+    )
+    frame = await responder
+
+    assert child.status_code == 201, child.text
+    assert frame.session_id == child.json()["id"]
+    assert frame.provider == "claude-max2"
+    assert child.json()["runner_id"] not in (None, parent.json()["runner_id"])
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(child.json()["id"])
+    assert conv is not None
+    assert conv.parent_conversation_id == parent.json()["id"]
+
+
+async def test_child_on_its_own_provider_reports_to_its_parents_runner(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The status of a child in its own runner reaches the parent's runner too.
+
+    The parent's runner holds the dispatch the child's start acknowledges and
+    the inbox its result goes to; without the relay the parent's launch reaper
+    reports a running child as failed, and its result never wakes the parent.
+    """
+    comm = await _connect_host(app, capabilities=[CAP_SESSION_PROVIDER])
+    agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
+    )
+    responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+    parent = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "host_id": _HOST_ID, "workspace": _WORKSPACE},
+    )
+    await responder
+    responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+    child = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "parent_session_id": parent.json()["id"],
+            "host_id": _HOST_ID,
+            "workspace": _WORKSPACE,
+            "provider_override": "claude-max2",
+        },
+    )
+    await responder
+    child_id = child.json()["id"]
+    parent_runner_answer = httpx.Response(204)
+    relayed: list[dict[str, Any]] = []
+
+    def _parent_runner(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/v1/sessions/{child_id}/events"
+        relayed.append(json.loads(request.content))
+        return parent_runner_answer
+
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(204)),
+            base_url="http://child-runner",
+        ) as child_runner,
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(_parent_runner), base_url="http://parent-runner"
+        ) as parent_runner,
+    ):
+        runners: dict[str, Any] = {parent.json()["id"]: parent_runner, child_id: child_runner}
+
+        async def _resolve(session_id: str, runner_router: object, **_: object) -> Any:
+            return runners[session_id]
+
+        monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", _resolve)
+
+        async def _post(data: dict[str, Any]) -> httpx.Response:
+            return await client.post(
+                f"/v1/sessions/{child_id}/events",
+                json={"type": "external_session_status", "data": data},
+            )
+
+        lull = await _post({"status": "idle"})
+        finished = await _post({"status": "idle", "turn_completed": True, "output": "done"})
+        parent_runner_answer = httpx.Response(
+            503,
+            json={"error": "subagent_delivery_not_confirmed", "reason": "missing_parent_inbox"},
+        )
+        undelivered = await _post({"status": "idle", "turn_completed": True, "output": "done"})
+        # A parent's runner that is away is retried by the server, not the forwarder.
+        monkeypatch.setattr("omnigent.server.child_status_relay._TERMINAL_RETRY_DELAYS_S", ())
+        runners[parent.json()["id"]] = None
+        parent_away = await _post({"status": "idle", "turn_completed": True, "output": "done"})
+
+    assert lull.status_code == 202, lull.text
+    assert finished.status_code == 202, finished.text
+    # A Claude idle without its Stop hook may be a lull, so it is not relayed.
+    assert [event["data"]["status"] for event in relayed] == ["idle", "idle"]
+    assert relayed[0]["type"] == "external_session_status"
+    assert relayed[0]["data"]["turn_outcome"] == "completed"
+    assert relayed[0]["data"]["output"] == "done"
+    # The parent's runner answers for delivery, so the forwarder retries until it lands.
+    assert undelivered.status_code == 503, undelivered.text
+    assert parent_away.status_code == 202, parent_away.text
+
+
 @pytest.mark.parametrize(
     "payload,capabilities,detail",
     [
