@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
@@ -3777,6 +3777,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         updated_at: int | None = None,
         *,
         require_conversation: bool = False,
+        delete_keys: Iterable[str] = (),
     ) -> None:
         """
         Upsert guardrails labels on a conversation.
@@ -3784,19 +3785,25 @@ class SqlAlchemyConversationStore(ConversationStore):
         Single-transaction batched UPSERT — either every key
         lands or none do (POLICIES.md §6.3). Keys whose value
         is unchanged are not rewritten, so their ``updated_at``
-        stays at the last real change. Empty updates is a no-op.
+        stays at the last real change.
+        *delete_keys* are removed first, in that transaction.
+        Empty updates and no deletes is a no-op.
 
         :param conversation_id: The conversation to update,
             e.g. ``"conv_abc123"``.
         :param updates: Mapping from label key to new value.
-            Example: ``{"integrity": "0"}``. Empty dict
-            returns immediately without opening a transaction.
+            Example: ``{"integrity": "0"}``. Empty dict with
+            no *delete_keys* returns immediately without
+            opening a transaction.
         :param updated_at: Caller-supplied timestamp
             (``None`` → current wall-clock). See the abstract
             method docstring for why callers may want to
             pass their own.
+        :param delete_keys: Label keys to delete before the
+            upsert, e.g. ``["team"]``; missing keys are ignored.
         """
-        if not updates:
+        stable_deletes = tuple(delete_keys)
+        if not updates and not stable_deletes:
             return
         self._write_labels(
             conversation_id,
@@ -3804,6 +3811,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             updated_at,
             settle_failure=False,
             require_conversation=require_conversation,
+            delete_keys=stable_deletes,
         )
 
     def settle_launch_failure(self, conversation_id: str, labels: dict[str, str]) -> bool:
@@ -3819,6 +3827,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         settle_failure: bool,
         require_conversation: bool = False,
+        delete_keys: tuple[str, ...] = (),
     ) -> bool:
         stamp = updated_at if updated_at is not None else now_epoch()
         stable_updates = dict(updates)
@@ -3879,7 +3888,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                     _write_session_recovery(
                         session, conversation_id, replace(recovery, phase="stopped")
                     )
-            _upsert_labels(session, conversation_id, stable_updates, stamp)
+            if delete_keys:
+                session.execute(
+                    delete(SqlConversationLabel).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id == conversation_id,
+                        SqlConversationLabel.key.in_(delete_keys),
+                    )
+                )
+            if stable_updates:
+                _upsert_labels(session, conversation_id, stable_updates, stamp)
             if not settle_failure:
                 return False
             # The launch owns the locked startup labels until commit. Appends,
