@@ -1,4 +1,4 @@
-"""Sub-agents inherit their parent's provider only within its family and host."""
+"""Sub-agents follow their parent's provider only within its family and host."""
 
 from __future__ import annotations
 
@@ -10,29 +10,33 @@ import pytest
 from omnigent.entities import Conversation
 from omnigent.errors import OmnigentError
 from omnigent.server.routes._sessions.helpers import (
-    _inherited_provider_override,
+    _session_provider,
     _validated_provider_override,
 )
 from omnigent.spec.types import ApiKeyAuth, ExecutorSpec, ProviderAuth
 
 
-def _parent(**overrides: Any) -> Conversation:
+def _conv(conv_id: str, **overrides: Any) -> Conversation:
     values: dict[str, Any] = {
-        "id": "conv_parent",
+        "id": conv_id,
         "root_conversation_id": "conv_parent",
         "created_at": 0,
         "updated_at": 0,
         "host_id": "host-a",
-        "provider_override": "claude-max2",
+        "harness_override": "claude-native",
     }
-    values.update(overrides)
-    return Conversation(**values)
+    return Conversation(**{**values, **overrides})
+
+
+def _provider(child: Conversation, *ancestors: Conversation) -> str | None:
+    rows = {row.id: row for row in ancestors}
+    return _session_provider(child, SimpleNamespace(get_conversation=rows.get))  # type: ignore[arg-type]
 
 
 @pytest.fixture(autouse=True)
-def _parent_runs_claude(monkeypatch: pytest.MonkeyPatch) -> None:
+def _harness_from_row(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        "omnigent.server.routes.sessions._resolve_harness", lambda *_a, **_k: "claude-native"
+        "omnigent.server.routes.sessions._resolve_harness", lambda conv: conv.harness_override
     )
 
 
@@ -41,28 +45,47 @@ def _parent_runs_claude(monkeypatch: pytest.MonkeyPatch) -> None:
     [
         ("claude-sdk", "host-a", "claude-max2"),
         ("claude-native", None, "claude-max2"),
+        ("auto", None, "claude-max2"),
         ("codex", "host-a", None),
         ("claude-sdk", "host-b", None),
     ],
 )
-def test_child_inherits_within_family_and_host(
+def test_child_follows_its_ancestors_provider_within_family_and_host(
     child_harness: str, child_host: str | None, expected: str | None
 ) -> None:
-    assert (
-        _inherited_provider_override(
-            _parent(), child_harness=child_harness, child_host_id=child_host
-        )
-        == expected
+    root = _conv("conv_parent", provider_override="claude-max2")
+    middle = _conv("conv_middle", parent_conversation_id="conv_parent", host_id=None)
+    child = _conv(
+        "conv_child",
+        parent_conversation_id="conv_middle",
+        host_id=child_host,
+        harness_override=child_harness,
     )
 
+    assert _provider(child, root, middle) == expected
+    # Nothing is stored on the child, so it follows the ancestor's next switch.
+    root = _conv("conv_parent", provider_override="claude-max1")
+    assert _provider(child, root, middle) == (expected and "claude-max1")
+    assert _provider(child, _conv("conv_parent"), middle) is None
 
-def test_parent_without_provider_passes_nothing_on() -> None:
-    assert (
-        _inherited_provider_override(
-            _parent(provider_override=None), child_harness="claude-sdk", child_host_id="host-a"
-        )
-        is None
+
+def test_child_keeps_the_provider_chosen_for_it() -> None:
+    parent = _conv("conv_parent", provider_override="claude-max1")
+    chosen = _conv(
+        "conv_child", parent_conversation_id="conv_parent", provider_override="claude-max2"
     )
+    assert _provider(chosen, parent) == "claude-max2"
+    # Older servers copied the parent's provider onto a child on its runner.
+    copied = _conv(
+        "conv_child",
+        parent_conversation_id="conv_parent",
+        provider_override="claude-max2",
+        host_id=None,
+    )
+    assert _provider(copied, parent) == "claude-max1"
+    # A fork has no host until it is bound, and keeps its choice meanwhile.
+    fork = _conv("conv_fork", provider_override="claude-max2", host_id=None)
+    assert _provider(fork) == "claude-max2"
 
 
 _TARGET: dict[str, Any] = {
