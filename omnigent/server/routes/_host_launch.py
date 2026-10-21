@@ -116,11 +116,14 @@ class HostLaunchTarget:
     :param conn: The live host WebSocket connection on this replica,
         used to send the launch frame.
     :param conv: The session/conversation the runner will bind to.
+    :param provider: The host provider the runner runs on, or ``None`` for the
+        host default.
     """
 
     host: Host
     conn: HostConnection
     conv: Conversation
+    provider: str | None = None
 
 
 def resolve_host_owner(
@@ -395,5 +398,8 @@ def resolve_host_launch(
             host=host,
         )
 
-    require_provider_support(conv.provider_override, conn)
-    return HostLaunchTarget(host=host, conn=conn, conv=conv)
+    from omnigent.server.routes._sessions.helpers import _session_provider
+
+    provider = _session_provider(conv, conversation_store)
+    require_provider_support(provider, conn)
+    return HostLaunchTarget(host=host, conn=conn, conv=conv, provider=provider)

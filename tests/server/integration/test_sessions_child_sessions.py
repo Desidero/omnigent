@@ -2829,6 +2829,42 @@ async def test_subagent_message_is_rejected_when_heal_finds_no_live_ancestor(
     assert store.get_conversation(child["id"]).runner_id == runner_before
 
 
+async def test_message_to_a_nested_child_names_the_offline_account_session(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its account's runner is down, so the message is refused, not run or consumed."""
+    chosen = await _create_native_child(client, name="msg-nested-account")
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_host_id(chosen["id"], "b4d81b1a6812ae1cf32221c5a2a70ba0", "/work/repo")
+    store.set_provider_override(chosen["id"], "max2")
+    nested = _seed_child(
+        conv_store=store,
+        parent_id=chosen["id"],
+        title="impl:nested",
+        agent_id=chosen["agent_id"],
+    )
+
+    async def _runner_none(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(routes_events_module, "_get_runner_client", _runner_none)
+
+    resp = await client.post(
+        f"/v1/sessions/{nested.id}/events",
+        json={
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        },
+    )
+
+    assert resp.status_code == 503, resp.text
+    message = resp.json()["error"]["message"]
+    assert "account 'max2' with 'impl:task-1'" in message
+    assert (await client.get(f"/v1/sessions/{nested.id}/items")).json()["data"] == []
+
+
 @pytest.mark.parametrize("event_type", ["message", "retry_session"])
 @pytest.mark.parametrize("closed", [False, True])
 async def test_side_chat_recovers_on_parent_runner(
