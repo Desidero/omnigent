@@ -2833,33 +2833,11 @@ def _validated_provider_override(
     return value
 
 
-def _inherited_provider_override(
-    parent: Conversation | None, *, child_harness: str | None, child_host_id: str | None
-) -> str | None:
-    """
-    Return the parent's provider for a sub-agent that runs in the same family.
-
-    :param parent: The parent session, or ``None``.
-    :param child_harness: The child's canonical harness, e.g. ``"claude-native"``.
-    :param child_host_id: The child's host; ``None`` co-locates on the parent's runner.
-    :returns: The parent's ``provider_override`` when the child runs on the same
-        host and in the same provider family, else ``None``.
-    """
-    if parent is None or parent.provider_override is None:
-        return None
-    if child_host_id is not None and child_host_id != parent.host_id:
-        return None
-    from omnigent.onboarding.provider_config import provider_family_for_harness
-
-    child_family = provider_family_for_harness(child_harness)
-    parent_family = provider_family_for_harness(_resolve_harness(parent))
-    if child_family is None or child_family != parent_family:
-        return None
-    return parent.provider_override
-
-
 def _session_choosing_account(
-    conv: Conversation, conversation_store: ConversationStore
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    *,
+    parent: Conversation | None = None,
 ) -> Conversation | None:
     """
     Return the closest session, from *conv* up, that a provider was chosen for.
@@ -2869,6 +2847,7 @@ def _session_choosing_account(
 
     :param conv: The session row, top-level or child.
     :param conversation_store: Store used to read the ancestors.
+    :param parent: *conv*'s parent row when already loaded, to save reading it.
     :returns: *conv* or an ancestor, or ``None`` when none made a choice.
     """
     current: Conversation | None = conv
@@ -2882,11 +2861,19 @@ def _session_choosing_account(
             return current
         if current.parent_conversation_id is None:
             return None
-        current = conversation_store.get_conversation(current.parent_conversation_id)
+        if current is conv and parent is not None:
+            current = parent
+        else:
+            current = conversation_store.get_conversation(current.parent_conversation_id)
     return None
 
 
-def _session_provider(conv: Conversation, conversation_store: ConversationStore) -> str | None:
+def _session_provider(
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    *,
+    parent: Conversation | None = None,
+) -> str | None:
     """
     Return the provider *conv*'s runner has to run on.
 
@@ -2896,9 +2883,10 @@ def _session_provider(conv: Conversation, conversation_store: ConversationStore)
 
     :param conv: The session row, top-level or child.
     :param conversation_store: Store used to read the ancestors.
+    :param parent: *conv*'s parent row when already loaded, to save reading it.
     :returns: The ``providers:`` entry name, or ``None`` for the host default.
     """
-    current = _session_choosing_account(conv, conversation_store)
+    current = _session_choosing_account(conv, conversation_store, parent=parent)
     if current is None:
         return None
     if current is conv:
@@ -8124,7 +8112,8 @@ async def _launch_runner_on_host_locked(
     from omnigent.server.routes._host_launch import require_provider_support
 
     try:
-        require_provider_support(conv.provider_override, host_conn)
+        provider = await asyncio.to_thread(_session_provider, conv, conversation_store)
+        require_provider_support(provider, host_conn)
     except OmnigentError as exc:
         return _HostLaunchAttempt(
             runner_id=conv.runner_id or "",
@@ -8256,7 +8245,7 @@ async def _launch_runner_on_host_locked(
                 # runner may now serve its /clear or /switch successor.
                 superseded_runner_ids=(superseded_runner_id,) if superseded_runner_id else (),
                 recovery=recovery is not None,
-                provider=conv.provider_override,
+                provider=provider,
             )
         )
         if recovery is not None and (
@@ -15018,7 +15007,6 @@ __all__ = [
     "_if_none_match_matches",
     "_inheritable_parent_runner_id",
     "_inherited_parent_permission_launch_args",
-    "_inherited_provider_override",
     "_invalidate_runner_backed_snapshot_state",
     "_is_acp_executor_harness",
     "_is_claude_native_subagent",
