@@ -159,6 +159,7 @@ from omnigent.server.performance_metrics import (
     set_request_user_agent_for_access_log,
 )
 from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_owner_id
+from omnigent.server.pr_watch import build_pr_watcher
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
 from omnigent.server.routes._host_launch import routed_slice_key
@@ -2870,6 +2871,10 @@ def create_app(
             # Turn completion is event-driven, with a lazy-on-read stale-running
             # backstop. Persistent scheduling separately recovers expired startups.
 
+        pr_watcher = build_pr_watcher(app_inst, conversation_store, host_registry)
+        if pr_watcher is not None:
+            await pr_watcher.start()
+
         managed_sandbox_reaper: ManagedSandboxReaper | None = None
         if sandbox_config is not None:
             if host_store is None:
@@ -2993,6 +2998,8 @@ def create_app(
                 await scheduled_task_scheduler.stop()
             elif scheduled_task_scheduler is not None:
                 scheduled_task_scheduler.stop()
+            if pr_watcher is not None:
+                await pr_watcher.shutdown()
             if managed_sandbox_reaper is not None:
                 await managed_sandbox_reaper.shutdown()
             metrics_publish_task.cancel()
@@ -5042,6 +5049,10 @@ def create_app(
             )
             if plane == "all"
             else None,
+            register_pr_info_reader=lambda handler: setattr(app.state, "pr_info_reader", handler),
+            register_server_message=lambda handler: setattr(
+                app.state, "server_message_dispatch", handler
+            ),
         ),
         prefix="/v1",
         tags=["sessions"],
