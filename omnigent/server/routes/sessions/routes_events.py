@@ -127,6 +127,11 @@ from omnigent.server.background_session_titles import (
     prepare_background_session_title,
     schedule_background_child_task_summary,
 )
+from omnigent.server.child_status_relay import (
+    parent_on_another_runner,
+    relay_forwarded_edge,
+    relay_outcome_to_parent,
+)
 from omnigent.server.failed_status_diagnostics import (
     bound_runner_connection,
     failed_status_intake_attributes,
@@ -2993,6 +2998,14 @@ def register_events_routes(
                     "Couldn't confirm the session's runner stopped; no replacement was created.",
                     code=ErrorCode.RUNNER_UNAVAILABLE,
                 )
+            if stop_confirmed:
+                # A child on another account: only its parent's runner holds the dispatch.
+                await relay_outcome_to_parent(
+                    conv,
+                    conversation_store,
+                    runner_router,
+                    {"status": "idle", "turn_outcome": "cancelled"},
+                )
             if not stop_delivered:
                 # False-success backstop. The stop reached NO live runner
                 # (``_stop_session_via_runner`` returned False, so there was
@@ -3765,6 +3778,23 @@ def register_events_routes(
                 runner_router,
                 forward_body,
             )
+            # A child on another account runs in its own runner; the dispatch and
+            # inbox this edge settles are in its parent's runner, whose answer counts.
+            relay_parent = await parent_on_another_runner(conv, conversation_store)
+            if relay_parent is not None:
+                if not harness_resolved:
+                    harness = await asyncio.to_thread(
+                        _native_pane_harness,
+                        conv,
+                        agent_store=agent_store,
+                        agent_cache=agent_cache,
+                    )
+                    harness_resolved = True
+                parent_answer = await relay_forwarded_edge(
+                    conv, relay_parent, data, harness, runner_router
+                )
+                if parent_answer is not None:
+                    runner_result = parent_answer
             if (
                 conv.kind == "sub_agent"
                 and status in {"idle", "failed"}
