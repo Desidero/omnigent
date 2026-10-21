@@ -71,6 +71,7 @@ class Feature(StrEnum):
     TIMER_IDENTITY_RETRIES = "timer_identity_retries"
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
+    PR_WATCH = "pr_watch"
     SIDEBAR_WINDOWED_ROWS = "sidebar_windowed_rows"
     SIDEBAR_OWNER_FILTER_ALL_DEFAULT = "sidebar_owner_filter_all_default"
     CHAT_COMPOSER_CODEMIRROR = "chat_composer_codemirror"
@@ -980,6 +981,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.34.0",
         frontend_visible=False,
         default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.PR_WATCH,
+        description="Keep a session on its pull requests until CI and review are clear",
+        owner="server",
+        review_by_release="0.27.0",
     ),
 )
 

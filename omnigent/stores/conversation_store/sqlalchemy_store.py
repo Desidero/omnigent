@@ -197,6 +197,7 @@ from omnigent.stores.conversation_store import (
     SpawnTreeUsage,
     StartupAttemptSuperseded,
     family_pinned_label_key,
+    is_pr_watch_label,
     pending_input_is_waiting,
     pinned_label_key,
     runner_seen_is_fresh,
@@ -6965,6 +6966,28 @@ class SqlAlchemyConversationStore(ConversationStore):
         if changed:
             _upsert_prepared_labels(session, conversation_id, changed, stamp, skip_pre_read=True)
 
+    def list_label_family_conversations_all_workspaces(self, key: str) -> list[tuple[int, str]]:
+        """List every conversation carrying label *key* or a dotted child, across workspaces."""
+        stmt = (
+            select(SqlConversationLabel.workspace_id, SqlConversationLabel.conversation_id)
+            .where(
+                or_(
+                    SqlConversationLabel.key == key,
+                    SqlConversationLabel.key.startswith(f"{key}.", autoescape=True),
+                )
+            )
+            .distinct()
+            .order_by(
+                asc(SqlConversationLabel.workspace_id),
+                asc(SqlConversationLabel.conversation_id),
+            )
+        )
+        with self._conv_session("list_label_family_conversations_for_all_workspaces") as session:
+            return [
+                (int(workspace_id), str(conversation_id))
+                for workspace_id, conversation_id in session.execute(stmt).all()
+            ]
+
     def delete_label(
         self,
         conversation_id: str,
@@ -11053,6 +11076,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 and not key.startswith(LOOP_TIMER_LABEL_PREFIX)
                 and not key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX)
                 and not key.startswith(f"{_SANDBOX_REPO_LABEL_KEY}.")
+                and not is_pr_watch_label(key)
                 and not (source_workspace_missing and key.startswith("omnigent.last_task_error_"))
             }
             # The fork's history is its source tree's, whose root carries every mark and the
