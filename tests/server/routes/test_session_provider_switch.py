@@ -15,6 +15,7 @@ import pytest
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import CAP_SESSION_PROVIDER
+from omnigent.server.child_status_relay import runs_in_own_account_runner
 from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes.sessions import routes_provider
 from omnigent.server.schemas import SessionEventInput
@@ -486,6 +487,7 @@ async def test_the_default_of_a_sub_agent_is_saved_by_name(calls: dict[str, list
     result = await _switch(store, None, launched_on="max2")
 
     assert (result.provider_override, result.applied) == ("max1", "now")
+    assert runs_in_own_account_runner(store.conv)
     assert calls["stop"] == [("conv_child", "host-a", "runner-1")]
     assert calls["wake"] == ["max1"]
 

@@ -25,6 +25,7 @@ from omnigent.onboarding.subscription_accounts import (
     apply_default_account_env,
     claude_account_env,
     default_accounts_env,
+    host_provider_summary,
     provider_choices,
     require_session_account_dir,
     require_subscription_dir_active,
@@ -625,6 +626,7 @@ def test_one_unusable_account_does_not_hide_the_others(
 
     assert (rows["max1"]["ready"], rows["max2"]["ready"]) == (True, False)
     assert rows["max2"]["switch_group"] is None
+    assert {row["name"] for row in host_provider_summary(config)} >= {"max1", "max2", "codex_b"}
 
 
 def test_provider_label_leaves_out_credentials_in_the_base_url() -> None:
@@ -683,6 +685,33 @@ def test_provider_choices_list_family_providers_without_secrets(tmp_path: Path) 
     # Picker labels never name the host's login directories.
     assert str(tmp_path) not in json.dumps(rows)
     assert provider_choices(_session_config(tmp_path), "cursor") == []
+
+
+def test_host_provider_summary_names_each_providers_clis_and_defaults(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _write_claude_login(tmp_path / "m1")
+    config = _session_config(tmp_path)
+
+    rows = {row.pop("name"): row for row in host_provider_summary(config)}
+
+    assert rows["max1"] == {
+        "kind": "subscription",
+        "label": "claude login (own directory)",
+        "clis": ["claude"],
+        "default_for": ["claude"],
+        "ready": True,
+    }
+    assert rows["max2"]["ready"] is False
+    assert rows["codex_b"]["clis"] == rows["codex_b"]["default_for"] == ["codex"]
+    assert rows["dbx"]["clis"] == ["claude", "codex"]
+    assert rows["openrouter"]["clis"] == ["claude"]
+    assert str(tmp_path) not in json.dumps(rows)
+
+    # Inside a runner on Databricks, children of either CLI default to it.
+    monkeypatch.setenv(SESSION_PROVIDER_ENV, "dbx")
+    dbx = next(row for row in host_provider_summary(config) if row["name"] == "dbx")
+    assert dbx["default_for"] == ["claude", "codex"]
 
 
 def test_host_launch_env_uses_defaults_or_the_session_choice(

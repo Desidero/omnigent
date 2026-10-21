@@ -30,6 +30,8 @@ def _conv(
     parent_id: str | None = None,
     root_id: str | None = None,
     labels: dict[str, str] | None = None,
+    host_id: str | None = None,
+    provider_override: str | None = None,
 ) -> Any:
     """Build a minimal conversation stand-in with the fields the helper reads."""
     return types.SimpleNamespace(
@@ -38,6 +40,8 @@ def _conv(
         parent_conversation_id=parent_id,
         root_conversation_id=root_id or conv_id,
         labels=labels or {},
+        host_id=host_id,
+        provider_override=provider_override,
     )
 
 
@@ -89,6 +93,38 @@ def _patch_forward_and_wait(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(sessions_mod, "_wait_for_runner_client", _fake_wait)
     monkeypatch.setattr(sessions_mod, "_forward_session_change_to_runner", _fake_forward)
     return state
+
+
+@pytest.mark.parametrize("parent_account", [None, "claude-alt"])
+async def test_child_on_its_own_provider_is_never_moved_to_the_parent_runner(
+    _patch_forward_and_wait: dict[str, Any], parent_account: str | None
+) -> None:
+    """A child launched in its own runner on a chosen account keeps that runner.
+
+    On the parent's runner it would run on whatever account the parent switches to.
+    """
+    child = _conv(
+        "conv_child",
+        runner_id="runner_child",
+        parent_id="conv_parent",
+        host_id="host_1",
+        provider_override="claude-alt",
+    )
+    store = _FakeStore(
+        _conv("conv_parent", runner_id="runner_parent", provider_override=parent_account)
+    )
+
+    result = await _recover_subagent_status_forward_via_parent(
+        child,
+        runner_router=None,
+        tunnel_registry=object(),
+        conversation_store=store,  # type: ignore[arg-type]
+        forward_body={"type": "external_session_status", "data": {"status": "idle"}},
+    )
+
+    assert result is None
+    assert store.rebinds == []
+    assert _patch_forward_and_wait["forwarded_with"] == []
 
 
 async def test_recover_rebinds_to_parent_runner_and_redelivers(
@@ -461,6 +497,47 @@ async def test_heal_resolves_the_nearest_owner_in_a_nested_lineage(
     )
     assert result is None
     assert store.rebinds == []
+
+
+@pytest.mark.parametrize("own_runner_online", [True, False])
+@pytest.mark.parametrize("depth", [1, 2])
+async def test_heal_never_crosses_an_ancestor_with_its_own_account(
+    monkeypatch: pytest.MonkeyPatch, own_runner_online: bool, depth: int
+) -> None:
+    """The root's runner is online, but on another account than the nested child's."""
+    from omnigent.server.routes._sessions import orchestration
+
+    online = {"root-live": "root client"}
+    if own_runner_online:
+        online["own-live"] = "own client"
+    root = _conv("root", runner_id="root-live", host_id="host", provider_override="max1")
+    chosen = _conv(
+        "chosen",
+        runner_id="own-live",
+        parent_id="root",
+        root_id="root",
+        host_id="host",
+        provider_override="max2",
+    )
+    middle = _conv("middle", runner_id="old", parent_id="chosen", root_id="root")
+    nested = _conv(
+        "nested", runner_id="old", parent_id="middle" if depth == 2 else "chosen", root_id="root"
+    )
+    store = _OwnershipStore([root, chosen, middle, nested], {"root": "owner"})
+
+    async def wait(*_args: Any, runner_id: str, **_kwargs: Any) -> Any:
+        return online.get(runner_id)
+
+    monkeypatch.setattr(orchestration, "_wait_for_runner_client", wait)
+    result = await orchestration._heal_subagent_runner_binding_via_parent(
+        nested,
+        _owner_router("owner"),
+        object(),
+        store,  # type: ignore[arg-type]
+    )
+
+    assert result == ("own client" if own_runner_online else None)
+    assert store.rebinds == ([("nested", "own-live")] if own_runner_online else [])
 
 
 async def test_heal_refuses_router_without_owner_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
