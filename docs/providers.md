@@ -157,8 +157,9 @@ How the choice applies:
   `CLAUDE_CONFIG_DIR` or `HOME` so that Claude would sign in from a directory
   other than the chosen account's, or replaces a token account's token.
 - Sub-agents inherit the choice when they run in the same family, for example
-  a Claude sub-agent of a Claude session. A Codex sub-agent of a Claude session
-  uses the Codex default.
+  a Claude sub-agent of a Claude session, and follow the parent when it
+  switches. A Codex sub-agent of a Claude session uses the parent's provider if
+  that serves Codex too, as Databricks does, otherwise the Codex default.
 - It overrides the family default only. An agent whose spec pins
   `executor.auth` or a legacy `executor.profile` keeps its own credential, and
   the API rejects a different choice for it. A host whose `inference:` config
@@ -169,6 +170,69 @@ How the choice applies:
   together with `host_id` and `workspace`.
 - Only sessions on a connected host can choose. Managed sandboxes use their
   deployment's inference settings.
+- Smart Routing never asks the workspace router for a session on a chosen
+  provider, because a host reports gateway backing for its default provider
+  only. The built-in routing model picks from the models the session's own
+  runner lists; a server without one leaves the session unrouted. A native
+  session is routed on its first prompt instead of at create, and a sub-agent
+  on another account than its parent is offered its own runner's models, not
+  the parent's.
+
+## Child sessions an agent starts
+
+An agent with `spawn: true` can start a child session on one of its host's
+providers by passing `provider` to `sys_session_create`, for example a Claude
+session on Databricks starting one child on a Claude subscription and another
+on a Codex subscription:
+
+```json
+{"agent_id": "ag_...", "provider": "claude-max2", "message": "..."}
+```
+
+`sys_list_models` lists the choices under `host_providers`, with each
+provider's kind, the CLIs it serves (`claude` for claude-native and claude-sdk
+agents, `codex` for codex-native and codex agents), which CLIs use it by default
+and whether it is signed in. Without `provider` the child runs on the parent's
+provider when that serves the child's CLI, otherwise on the host default.
+
+The tool checks the choice before the child starts. It returns
+`provider_not_found` when the host has no such provider, `provider_not_ready`
+when the account is not signed in (with the command that signs it in),
+`provider_not_for_harness` when the provider cannot run the child's agent
+(listing the ones that can), and `provider_unavailable` when the parent is not
+on a connected host. `provider` works only with `agent_id`, not `config_path`.
+
+A child given a `provider` gets its own runner on the same host and workspace,
+even when its parent is on that provider at the time, so it stays there when the
+parent switches. An agent whose spec pins `executor.auth` to something else is
+refused rather than run on its pin. Sub-agents of that child follow it, not its
+parent: while its runner is stopped, a message to one of them fails and names the
+session to start first.
+
+The account also decides which of the user's MCP servers and settings the child
+gets, so a child is the way to use tools that only one account has:
+
+- **Claude with its own `config_dir`:** the MCP servers in that directory's
+  `.claude.json`, their logins, and that account's claude.ai connectors. None
+  of the parent's.
+- **Claude with a `token_ref`:** the ones in the host's shared
+  `~/.claude.json`, the same as on the host's default login, but no claude.ai
+  connectors.
+- **Codex:** the `mcp_servers` in the `config.toml` of the account's directory,
+  with the MCP logins stored there.
+
+Add a server to an account with `CLAUDE_CONFIG_DIR=~/.claude-alt claude mcp add
+--scope user ...` or `CODEX_HOME=~/.codex-alt codex mcp add ...`. MCP servers in
+the child's agent spec come on top, and so does the project's `.mcp.json` for
+Claude.
+
+The server relays the child's status to the parent's runner, so the parent sees
+it start, gets its result in its inbox and is woken, once per message, like for
+any child; a confirmed stop of the child (`sys_cancel_task` on a Claude child)
+reports it cancelled. Known limit: after an interrupt that leaves the child's
+process running (Esc in its terminal, or interrupting it from the web UI), a
+Claude child's parent hears nothing until the child's next turn ends, and a
+Codex child's interrupted turn is reported as completed with its partial output.
 
 ## Switching a running session
 
