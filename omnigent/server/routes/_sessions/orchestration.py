@@ -206,6 +206,7 @@ from omnigent.server.routes._session_create_validation import (
     validate_acp_spec_models as _validate_acp_spec_models,
 )
 from omnigent.server.routes._session_create_validation import (
+    create_labels,
     validate_session_agent,
     validate_session_model_metadata,
 )
@@ -379,6 +380,7 @@ from omnigent.server.routes._sessions.helpers import (
     _query_host_runner_status,
     _read_state_entry,
     _record_daily_cost,
+    _reject_malformed_label_keys,
     _reject_reserved_cost_control_label_seed,
     _reject_server_reserved_label_seed,
     _relay_persist,
@@ -13634,7 +13636,7 @@ async def _inherited_mcp_labels(
     state = request.app.state
     deployment = getattr(state, "sandbox_config", None)
     services = session_mcp_services(deployment, created_by.labels)
-    if not services or session_mcp_services(deployment, body.labels or {}) or spec is None:
+    if not services or session_mcp_services(deployment, create_labels(body)) or spec is None:
         return {}
     new_sandbox = body.host_type == "managed"
     host_id = body.host_id
@@ -13886,6 +13888,11 @@ async def _create_session_from_existing_agent(
         # Continuations retain live filing, without applying new-project launch defaults.
         body.model_fields_set.discard("project_id")
     factory = getattr(request.app.state, "factory", None)
+    # Checked before the project merge: a null (a default left off this
+    # session) for a reserved key is rejected like a set would be.
+    _reject_malformed_label_keys(body.labels)
+    _reject_reserved_cost_control_label_seed(body.labels)
+    _reject_server_reserved_label_seed(body.labels, at_creation=True)
     if role_session is None:
         project_resolution = await resolve_project_session_create(
             body=body,
@@ -13953,8 +13960,6 @@ async def _create_session_from_existing_agent(
     )
     assert body.agent_id is not None
 
-    _reject_reserved_cost_control_label_seed(body.labels)
-    _reject_server_reserved_label_seed(body.labels, at_creation=True)
     _scope_muted_label_seed(body.labels, user_id)
     from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
 
