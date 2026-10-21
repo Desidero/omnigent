@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { buildItemCommentMessage } from "@/lib/itemComments";
 import { describe, expect, it } from "vitest";
 import { readComposerDraft, serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
 import type { QueuedMessage } from "@/store/chatStore";
@@ -130,13 +131,17 @@ describe("combinedQueue", () => {
     ]);
   });
 
-  it("keeps Codex $skill messages, failed and rate-limited sends separate", () => {
+  it("keeps Codex $skill messages, failed and rate-limited sends and item-comment messages separate", () => {
+    const comments = buildItemCommentMessage([
+      { label: "Q2", title: "Cutoff", comments: [{ text: "Use UTC.", attachments: [] }] },
+    ]);
     const skillPrefix = "$";
     expect(keepsQueuedMessageSeparate(queued("q_1", "$review now"), { skillPrefix })).toBe(true);
     expect(keepsQueuedMessageSeparate(queued("q_1", "$5 is fine"))).toBe(false);
     expect(keepsQueuedMessageSeparate(queued("q_1", "x", { requiresRetry: true }))).toBe(true);
     const rateLimit = { retries: 1, since: 0, resendAt: null, order: 1 };
     expect(keepsQueuedMessageSeparate(queued("q_1", "x", { rateLimit }))).toBe(true);
+    expect(keepsQueuedMessageSeparate(queued("q_1", comments))).toBe(true);
     expect(keepsQueuedMessageSeparate(queued("q_1", "plain text"))).toBe(false);
   });
 

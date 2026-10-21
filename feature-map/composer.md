@@ -621,7 +621,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   queue strip's header offers **Combine** (merge them into one message, texts
   joined by a blank line, attachments kept) and, where rows can be steered,
   **Send all** (combine, then steer the queue). `!` commands, `/`-led messages,
-  Codex `$` skills and failed sends stay separate and in place. Side-chat strips have the same actions.
+  Codex `$` skills, failed sends and item-comment messages stay separate and in
+  place. Side-chat strips have the same actions.
 - `host-offline-hold`: a message sent to a native session whose host is offline
   waits in the queue as "Waiting for host", ahead of other queued messages, and
   sends once the host reconnects; no failed turn is recorded.
