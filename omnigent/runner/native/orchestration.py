@@ -876,6 +876,7 @@ class _CodexNativeLaunchConfig:
         reads. A session the forwarder rotated onto carries the original
         session's id here. ``None`` when unlabelled: the bridge is then keyed
         by the session id.
+    :param labels: The session's labels, for the Unity Gateway request tags.
     """
 
     workspace: Path
@@ -898,6 +899,7 @@ class _CodexNativeLaunchConfig:
     #: offers are left to top-level sessions.
     has_parent: bool = False
     reported_model: str | None = None
+    labels: Mapping[str, str] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1890,6 +1892,11 @@ async def _codex_native_launch_config(
         bridge_id=bridge_id,
         has_parent=bool(snapshot.get("parent_session_id")),
         reported_model=_snapshot_reported_model(snapshot),
+        labels=(
+            {str(key): str(value) for key, value in labels.items()}
+            if isinstance(labels, dict)
+            else {}
+        ),
     )
 
 
@@ -6689,6 +6696,7 @@ async def _auto_create_codex_terminal(
         terminal_launch_args=launch_config.terminal_launch_args or (),
         reasoning_effort=launch_config.reasoning_effort,
         model_catalog_rows=_fresh_codex_catalog,
+        session_labels=launch_config.labels,
         # Codex can show project-trust and legacy-model migration prompts before
         # creating a thread. This TUI runs detached for the web UI, so persist
         # the runner-owned acknowledgements in the private session config.
@@ -10846,6 +10854,7 @@ async def _auto_create_claude_terminal(
         _merge_default_model_arg,
         _serves_canonical_anthropic_ids,
         build_native_claude_terminal_env,
+        claude_config_with_gateway_request_tags,
         claude_config_with_launch_model_pinned,
         claude_config_with_routed_arms_pinned,
         resolve_claude_native_model_selection,
@@ -11789,7 +11798,9 @@ async def _auto_create_claude_terminal(
         # MCP schemas are loaded on demand.
         {
             **build_native_claude_terminal_env(
-                claude_config,
+                claude_config_with_gateway_request_tags(
+                    claude_config, session_id=session_id, labels=claude_labels
+                ),
                 client_surface=resource_registry.client_surface(session_id),
                 auto_compact_window=claude_window,
             ),
