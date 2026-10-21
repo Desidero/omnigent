@@ -1,3 +1,4 @@
+import { parseItemCommentMessage } from "@/lib/itemComments";
 import { readComposerDraft, serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
 import type { SessionStatus } from "@/lib/types";
 import type { QueuedMessage } from "@/store/chatStore";
@@ -46,8 +47,9 @@ export interface CombineQueueOptions {
 
 /**
  * Whether a queued message has to be sent on its own: a `!` shell command, a
- * `/`-led command, skill or path (the harness reads the first text), or a failed
- * send that may already be on the server.
+ * `/`-led command, skill or path (the harness reads the first text), a failed
+ * send that may already be on the server, or an item-comment message, whose
+ * comment tracking matches the exact text it was sent with.
  */
 export function keepsQueuedMessageSeparate(
   message: QueuedMessage,
@@ -60,7 +62,8 @@ export function keepsQueuedMessageSeparate(
     lead.startsWith(skillPrefix) ||
     message.command !== undefined ||
     message.requiresRetry === true ||
-    message.rateLimit !== undefined
+    message.rateLimit !== undefined ||
+    parseItemCommentMessage(message.text) !== null
   );
 }
 
