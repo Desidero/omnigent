@@ -56,6 +56,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "automations_v2": True,
         "automation_run_history_chart": False,
         "splittable_terminal_view_ui": False,
+        "pr_watch": False,
         "sidebar_windowed_rows": False,
         "chat_composer_codemirror": False,
         "workflows": True,
