@@ -1696,7 +1696,10 @@ async def test_adapter_extracts_trace_input_only_when_tracing(
     if tracing_enabled:
         extract.assert_called_once_with(request.input)
         tracing_context.start_agent_span.assert_called_once_with(
-            agent_name="test-agent", user_message="newest", model="test-agent"
+            agent_name="test-agent",
+            user_message="newest",
+            model="test-agent",
+            request_model=None,
         )
     else:
         extract.assert_not_called()
