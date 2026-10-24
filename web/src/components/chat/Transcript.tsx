@@ -62,7 +62,11 @@ import { showsUncommittedBelowReply } from "@/lib/factoryCardPins";
 import { useSearchParams } from "@/lib/routing";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
 import { onFindOpened } from "@/lib/nativeBridge";
-import { ItemLabelIndexContext } from "@/lib/itemLabels";
+import {
+  ItemLabelIndexContext,
+  ItemLabelSessionContext,
+  type ItemLabelIndex,
+} from "@/lib/itemLabels";
 import { useMessageDeepLink } from "@/hooks/useMessageDeepLink";
 import { useMessageNavHotkeys } from "@/hooks/useMessageNavHotkeys";
 import { useUserMessageNav } from "@/hooks/useUserMessageNav";
@@ -734,9 +738,9 @@ function TranscriptImpl({
     </TaskMarkersProvider>
   );
   return (
-    <ItemLabelIndexContext.Provider value={itemLabelIndex}>
+    <ItemLabelScope index={itemLabelIndex} sessionId={display.conversationId ?? null}>
       {transcript}
-    </ItemLabelIndexContext.Provider>
+    </ItemLabelScope>
   );
 }
 
@@ -843,6 +847,25 @@ function TranscriptTurnRailContent({
       ensureItemVisible={ensureItemVisible}
       activeTurnId={activeTurnId}
     />
+  );
+}
+
+/** Gives the transcript's item labels their index, and the session they belong to. */
+function ItemLabelScope({
+  index,
+  sessionId,
+  children,
+}: {
+  index: ItemLabelIndex;
+  sessionId: string | null;
+  children: React.ReactNode;
+}) {
+  return (
+    <ItemLabelIndexContext.Provider value={index}>
+      <ItemLabelSessionContext.Provider value={sessionId}>
+        {children}
+      </ItemLabelSessionContext.Provider>
+    </ItemLabelIndexContext.Provider>
   );
 }
 
