@@ -880,3 +880,196 @@ it("leaves the above-list shift to the observer during normal paging", () => {
     vi.unstubAllGlobals();
   }
 });
+
+/**
+ * Renders the list over a mocked virtualizer whose model is `model.rows`
+ * (list-relative, mutable) and whose rendered window is `model.window` (all rows
+ * when unset), with StickToBottom's own scroller standing in for the browser.
+ * `notify` plays a change back through the virtualizer's onChange, the way a
+ * ResizeObserver batch or a mount measurement reaches it.
+ */
+function renderHeldList(model: {
+  rows: { key: string; start: number; size: number }[];
+  window?: number[];
+  scrollHeight?: () => number;
+}) {
+  const passThrough = vi.mocked(useVirtualizer).getMockImplementation()!;
+  vi.mocked(useVirtualizer).mockImplementation((options) => {
+    const items = () =>
+      model.rows.map((row, index) => ({
+        index,
+        key: row.key,
+        start: options.scrollMargin! + row.start,
+        size: row.size,
+        end: options.scrollMargin! + row.start + row.size,
+        lane: 0,
+      }));
+    const instance = { ...passThrough(options) } as Record<string, unknown>;
+    Object.defineProperty(instance, "measurementsCache", { get: items });
+    return Object.assign(instance, {
+      getVirtualItems: () => {
+        const all = items();
+        return model.window ? model.window.map((index) => all[index]!) : all;
+      },
+      getVirtualItemForOffset: (offset: number) =>
+        items().findLast((item) => item.start <= offset) ?? items()[0],
+      getTotalSize: () => model.rows.at(-1)!.start + model.rows.at(-1)!.size,
+    }) as never;
+  });
+  const bubbles = model.rows.map((row) => ({ ...bubble, itemId: row.key.slice("user:".length) }));
+  const view = render(list(false, document.createElement("div"), vi.fn(), false, bubbles));
+  // The hold writes through StickToBottom, so hand it StickToBottom's own scroller.
+  const scroller = view.container.querySelector<HTMLElement>('[role="log"] > div')!;
+  let top = 0;
+  const scrollHeight = model.scrollHeight ?? (() => 100_000);
+  Object.defineProperties(scroller, {
+    scrollTop: {
+      configurable: true,
+      get: () => top,
+      // The browser clamps to the bottom the list has grown to so far.
+      set: (value: number) => {
+        top = Math.max(0, Math.min(value, scrollHeight() - 500));
+      },
+    },
+    clientHeight: { configurable: true, value: 500 },
+    scrollHeight: { configurable: true, get: scrollHeight },
+  });
+  scroller.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
+  // The list sits at the scroller's top: its offset is 0 wherever it is scrolled.
+  const wrapper = view.container.querySelector<HTMLElement>("[data-index]")!.parentElement!;
+  wrapper.getBoundingClientRect = () => ({ top: -top }) as DOMRect;
+  const rerender = () => view.rerender(list(false, scroller, vi.fn(), false, bubbles));
+  return {
+    scroller,
+    rerender,
+    notify: () => vi.mocked(useVirtualizer).mock.lastCall![0].onChange!(undefined as never, false),
+    restore: () => vi.mocked(useVirtualizer).mockImplementation(passThrough),
+    virtualizer: () =>
+      vi.mocked(useVirtualizer).mock.results.at(-1)!.value as {
+        shouldAdjustScrollPositionOnItemSizeChange?: () => boolean;
+      },
+  };
+}
+
+/** Rows 200px tall, 16px apart, the `grown` one `extra` taller. */
+function heldRows(
+  count: number,
+  grown = -1,
+  extra = 0,
+  moreGrowth: readonly (readonly [index: number, extra: number])[] = [],
+) {
+  let start = 0;
+  return Array.from({ length: count }, (_, index) => {
+    const size =
+      200 +
+      (index === grown ? extra : 0) +
+      moreGrowth.reduce((sum, [at, more]) => sum + (at === index ? more : 0), 0);
+    const row = { key: `user:user-${index}`, start, size };
+    start += size + 16;
+    return row;
+  });
+}
+
+it("holds the row under the reader while rows above it change height", () => {
+  const model = { rows: heldRows(3) };
+  const held = renderHeldList(model);
+  try {
+    held.scroller.scrollTop = 216;
+    held.rerender();
+    expect(held.scroller.scrollTop).toBe(216);
+    // The hold is the only in-list compensation; the library's own is off.
+    expect(held.virtualizer().shouldAdjustScrollPositionOnItemSizeChange?.()).toBe(false);
+
+    // The row above the reader grows by 100: the reader's row keeps its place.
+    model.rows = heldRows(3, 0, 100);
+    held.notify();
+    expect(held.scroller.scrollTop).toBe(316);
+
+    // It shrinks back: so does the offset.
+    model.rows = heldRows(3);
+    held.notify();
+    expect(held.scroller.scrollTop).toBe(216);
+
+    // The reader's own row grows below its top: nothing above it moved.
+    model.rows = heldRows(3, 1, 300);
+    held.notify();
+    expect(held.scroller.scrollTop).toBe(216);
+  } finally {
+    held.restore();
+  }
+});
+
+it("holds the reader's row when it has left the rendered window", () => {
+  // The window the virtualizer renders after a change need not include the
+  // reader's row any more (a row above it grew by a few thousand pixels); the
+  // hold finds it in the measurements of every row.
+  const model: { rows: ReturnType<typeof heldRows>; window?: number[] } = { rows: heldRows(12) };
+  const held = renderHeldList(model);
+  try {
+    held.scroller.scrollTop = 6 * 216;
+    held.rerender();
+    held.notify();
+    model.rows = heldRows(12, 2, 3_000);
+    model.window = [0, 1, 2, 3];
+    held.notify();
+    expect(held.scroller.scrollTop).toBe(6 * 216 + 3_000);
+  } finally {
+    held.restore();
+  }
+});
+
+it("lands a hold write the browser clamped once the list has grown", () => {
+  let sizer = 2_000;
+  const model = { rows: heldRows(8), scrollHeight: () => sizer };
+  const held = renderHeldList(model);
+  try {
+    held.scroller.scrollTop = 1_400;
+    held.rerender();
+    held.notify();
+    // A row above grows by 600 while the list's sizer still reads 2,000: the
+    // write is clamped at the old bottom.
+    model.rows = heldRows(8, 1, 600);
+    held.notify();
+    expect(held.scroller.scrollTop).toBe(1_500);
+    // The sizer catches up in the next commit: the rest of the hold lands.
+    sizer = 2_600;
+    held.rerender();
+    expect(held.scroller.scrollTop).toBe(2_000);
+
+    // Clamped again, and the reader scrolls before the list grows: their
+    // position wins and nothing lands later.
+    model.rows = heldRows(8, 1, 1_000);
+    held.notify();
+    expect(held.scroller.scrollTop).toBe(2_100);
+    held.scroller.scrollTop = 1_800;
+    fireEvent.scroll(held.scroller);
+    sizer = 3_000;
+    held.rerender();
+    expect(held.scroller.scrollTop).toBe(1_800);
+  } finally {
+    held.restore();
+  }
+});
+
+it("adds a second hold to one the browser clamped before the list grew", () => {
+  let sizer = 2_000;
+  const model = { rows: heldRows(8), scrollHeight: () => sizer };
+  const held = renderHeldList(model);
+  try {
+    held.scroller.scrollTop = 1_400;
+    held.rerender();
+    held.notify();
+    // +600 lands 500 short; another row grows by 50 before the sizer catches up.
+    model.rows = heldRows(8, 1, 600);
+    held.notify();
+    expect(held.scroller.scrollTop).toBe(1_500);
+    // Row 5 sits above where the reader meant to be, though below where the clamp left them.
+    model.rows = heldRows(8, 1, 600, [[5, 50]]);
+    held.notify();
+    sizer = 3_000;
+    held.rerender();
+    expect(held.scroller.scrollTop).toBe(2_050);
+  } finally {
+    held.restore();
+  }
+});
