@@ -1,0 +1,1172 @@
+# The custom patch series
+
+This branch is upstream Omnigent plus a series of patches that are waiting to
+land upstream or are kept locally. Each section below is one series, by name:
+what it changes for you, how to turn it on, and where its usage docs live.
+"Proposed from `<branch>`" names the contribution branch the patch goes
+upstream from; "carried" means a copy of someone else's upstream pull request.
+This page exists only on this branch; the build writes it from the notes of
+the series it holds.
+
+## admin-roster-ui
+
+The config `admins:` roster names the first admins, and admins make or remove
+everyone else on Settings > Members, under header, OIDC or accounts sign-in.
+The page now lists users under header auth too, marks roster admins "from
+config" (locked, since sign-in would promote them again), refuses to remove
+the last admin, and asks before an admin removes their own role. Users appear
+once the server has seen them, so under header auth a user must open the app
+once before they can be made admin. The Databricks Apps entry point now passes
+the config's `admins` and `allowed_domains` to the server, as `omnigent server`
+and the Docker image do. Roster entries `group:<name>` are reserved for group
+admins and ignored with a warning.
+
+- **Turn on:** on by default; list the first admins under `admins:` in the server config.
+- **Docs:** [admins.md](../admins.md); the Admin Roster section of
+  [API.md](../../omnigent/server/API.md#admin-roster).
+- **Upstream:** not proposed yet. Related upstream issues: https://github.com/omnigent-ai/omnigent/issues/12448, https://github.com/omnigent-ai/omnigent/issues/12449, https://github.com/omnigent-ai/omnigent/issues/15230, https://github.com/omnigent-ai/omnigent/issues/13067.
+
+## antigravity-cooldown
+
+The `antigravity` extra locks `google-antigravity` 0.1.23 instead of 0.1.2:
+`uv.toml` no longer holds the SDK at a fixed `exclude-newer-package` date,
+and the antigravity harness reads a turn's token usage from
+`conversation.last_turn_usage`, which the newer SDK fills in place of
+`Step.usage_metadata`.
+
+- **Turn on:** on by default for installs that take the extra
+  (`pip install "omnigent[antigravity]"` with the build's constraints).
+- **Docs:** none (dependency re-lock and a fix). When a refresh conflicts in
+  this patch's `uv.lock` hunk, do not merge it by hand: take the new base's
+  `uv.lock` (`git checkout --ours uv.lock` during the rebase), keep the
+  patch's `uv.toml` change, and run
+  `uv lock --upgrade-package google-antigravity`.
+- **Upstream:** proposed from `fix/antigravity-cooldown` (upstream PR [#14704](https://github.com/omnigent-ai/omnigent/pull/14704)).
+
+## antigravity-shell
+
+The Gemini (`harness: antigravity`) agent can run shell commands. The SDK's
+default policy denied its `run_command` tool outright and the harness turned
+that into a failed turn. Now each shell call passes Omnigent's own gate: the
+agent's `tool_call` policies first (DENY refuses, ASK asks), then
+`executor.config.permission_mode` (`auto`, the default, and
+`bypassPermissions` run it; any other value, e.g. `default`, asks on an
+approval card). A refused call fails as a tool call with its reason and the
+model carries on; rejecting the card ends the turn, as on the other SDK
+harnesses. Approval cards say "Antigravity wants to use run_command".
+
+- **Turn on:** on by default; set `executor.config.permission_mode: default`
+  to be asked before every command.
+- **Docs:** [Agent YAML](../AGENT_YAML_SPEC.md) (Antigravity (Gemini)).
+- **Upstream:** not proposed yet. Bug report
+  [#8484](https://github.com/omnigent-ai/omnigent/issues/8484); the open
+  [#8497](https://github.com/omnigent-ai/omnigent/pull/8497) routes the SDK's
+  ask-user handler to the card instead and does not apply Omnigent policies.
+
+## app-error-boundary
+
+Upstream's render error fallback ("Unable to display …" with Try again) also
+shows the error, the component stack and the path, with Copy details and
+Reload.
+
+- **Turn on:** on by default; shown only when rendering crashes.
+- **Docs:** none (error screen).
+- **Upstream:** drafted, not on a contribution branch yet.
+
+## automation-guard-shared-sessions
+
+Automations follow the same private-session rule as orchestration: a session
+shared with edit access can't change its owner's automations. An agent in
+such a session (shared directly, through its parent session, through the
+session a side chat was opened from, or through its project) can no longer
+create, clone, update, run or delete an automation, or set or cancel another
+session's timers; its own session's timers keep working. A runner that names
+no calling session is checked against every open session it serves, for
+automations, timers and workflow writes, since automations run saved
+workflows. The proactive agent's settings, prompt and run-now routes refuse
+requests sent for an agent. The web UI and direct REST calls are unchanged.
+
+- **Turn on:** on by default; there is no setting. `sys_reminder_set` is
+  refused from such a session too, since it uses the same create route.
+- **Docs:** "Sessions shared with edit access" in
+  [Automations](../AUTOMATIONS.md); `sys_workflow_save` in
+  [Session journal](../session-journal.md).
+- **Upstream:** not proposed upstream yet.
+
+## chat-item-comments
+
+Reply to labelled items in their cards, like comments on a document, and send
+the replies together as one structured message the agent answers item by item.
+A reply typed in an item's card is saved as a comment draft as it is typed and
+shows there as pending; the composer's one send button takes the drafts along
+with the typed message, or alone; commands and `!` shell inputs go alone.
+
+- **Turn on:** on by default; type in the **Reply** box of an item's card.
+- **Docs:** [Item labels in chat](../chat-item-labels.md) (Comment on items).
+- **Upstream:** not proposed yet: there is no upstream issue or pull request.
+  It is prepared on `feat/chat-item-comments`, to go up together with the
+  labelled-items renderer of `chat-item-labels`.
+
+## chat-item-labels
+
+Bracketed labels such as `[Q2]` in chat become chips that preview the item
+they refer to; `~~[Q2]~~` closes it, and an Open items bar lists what is still
+open, puts the items the latest reply mentions first, and lets you dismiss
+items. Agents get an instruction to label and close items.
+
+- **Turn on:** on by default; labels render once a transcript uses them.
+- **Docs:** [Item labels in chat](../chat-item-labels.md).
+- **Upstream:** not proposed yet: there is no upstream issue or pull request.
+  The first patch is prepared on `feat/chat-item-citations`; the latest-reply
+  emphasis and dismissing items are kept here only.
+
+## claude-code-sandbox-models
+
+Claude Code in a sandbox whose provider lists gateway models offers only
+Claude models in the session's model menu, side chats and New Chat. A
+gateway-managed Claude Code fills its own picker with every model the
+gateway serves (OpenAI, Google, Moonshot, Z.ai...), and picking one it
+cannot run there left the turn spinning. The server filters the list, so an
+editor viewing someone else's shared session sees the same rows as its
+owner.
+
+- **Turn on:** on by default; applies to `claude-native` sessions on a
+  sandbox provider that advertises `default_models` without a bound profile.
+- **Docs:** [Default model options](../../designs/MANAGED_SANDBOX_MODEL_SELECTION.md#default-model-options),
+  [composer model picker](../../feature-map/composer.md).
+- **Upstream:** proposed from `fix/claude-code-gateway-models` (not opened;
+  upstream lists every row the CLI offers on purpose, [#7459](https://github.com/omnigent-ai/omnigent/pull/7459));
+  fork issue [#68](https://github.com/Desidero/omnigent/issues/68).
+
+## claude-config-dir
+
+claude-native and claude-sdk follow Claude Code's `CLAUDE_CONFIG_DIR` for
+everything Omnigent reads and writes on Claude's behalf (settings, status line,
+transcripts, trust, the sandbox's writable roots) instead of assuming
+`~/.claude`.
+
+- **Turn on:** on by default; set `CLAUDE_CONFIG_DIR` as you would for the
+  Claude CLI.
+- **Docs:** none of its own; the per-account login directories that rely on it
+  are in [Model providers](../providers.md).
+- **Upstream:** not upstream yet; tracked by issue [#7124](https://github.com/omnigent-ai/omnigent/issues/7124) (upstream PR [#9617](https://github.com/omnigent-ai/omnigent/pull/9617),
+  which carried it, was closed without merging).
+
+## claude-native-alias-pick
+
+A Claude model picked in New Chat for a sandbox now launches. When the
+sandbox's model list is not known yet, the picker offers Claude Code's
+aliases (Opus, Sonnet, Haiku, Fable), while a gateway-backed session lists
+only served ids such as `system.ai.claude-opus-5-5[1m]`. The pick used to
+match no row, so the session started on the default model and the picker
+reset it ("Opus isn't available in this sandbox"). An alias now names its
+family's row: the family's default row, else the row the launch pins the
+alias to, else the newest version, preferring the plain spelling over its
+`[1m]` sibling.
+
+- **Turn on:** on by default.
+- **Docs:** none (a fix; the picker behaves as documented).
+- **Upstream:** proposed from `fix/claude-native-sandbox-alias-pick` (pull request not opened yet).
+
+## claude-native-coordinator-messages
+
+A parent agent's follow-ups to a running Claude sub-agent appear in the
+sub-agent's chat as "Message from parent agent".
+
+- **Turn on:** on by default.
+- **Docs:** none (fix).
+- **Upstream:** proposed from `fix/claude-native-coordinator-messages`.
+
+## claude-native-delegate-idle
+
+A Claude lead session stops showing Working, and takes follow-ups without
+Steer, once its turn ends while agent-team teammates keep running. Upstream's
+background-agent hold ([#12561](https://github.com/omnigent-ai/omnigent/pull/12561)) does this for sub-agents; this series counts
+teammates as background agents too.
+
+- **Turn on:** on by default.
+- **Docs:** none (fix).
+- **Upstream:** proposed as an extension of upstream's [#12561](https://github.com/omnigent-ai/omnigent/pull/12561).
+
+## claude-native-subagent-status
+
+A Claude sub-agent that is still shown as working when its parent records its
+result is settled then: idle for a completed result, failed for a failed one.
+Without it, a sub-agent killed in the middle of a tool call stays "running"
+until the forwarder's ten-minute mid-turn window runs out.
+
+- **Turn on:** on by default.
+- **Docs:** none (fix).
+- **Upstream:** not proposed. Upstream fixed the other half of this series
+  (a sub-agent in a long tool call stays "running") in PR [#13811](https://github.com/omnigent-ai/omnigent/pull/13811), so that half
+  was dropped; the open upstream PR [#12411](https://github.com/omnigent-ai/omnigent/pull/12411) also touches this code.
+
+## claude-native-teammates
+
+Claude Code agent-team teammates show up as child sessions titled
+"<name>: <description>", and their deliveries no longer appear as raw
+`<teammate-message>` bubbles in the lead's chat.
+
+- **Turn on:** on by default.
+- **Docs:** none (fixes).
+- **Upstream:** proposed from `fix/claude-native-teammate-children` and
+  `fix/claude-native-teammate-delivery`.
+
+## claude-sdk-auto-compact
+
+Claude SDK sessions compact automatically when their context fills, even when
+a user, project or local Claude setting has `autoCompactEnabled: false`.
+claude-sdk now launches Claude Code with `autoCompactEnabled: true` in its
+`--settings`, as claude-native already does, so a long-running session or a
+continued automation no longer fails every turn with "Prompt is too long"
+until someone runs `/compact`.
+
+- **Turn on:** on by default. To keep auto-compaction off, set
+  `DISABLE_AUTO_COMPACT=1` in the environment Claude Code starts with, or
+  turn it off in managed policy.
+- **Docs:** [Session compaction: Automatic compaction in Claude Code](../session-compaction.md#automatic-compaction-in-claude-code).
+- **Upstream:** proposed from `fix/claude-sdk-auto-compact` (pull request not
+  opened yet); mirrors https://github.com/omnigent-ai/omnigent/pull/14666 for
+  claude-sdk.
+
+## claude-sdk-web-tools
+
+claude-sdk agents can use Claude Code's own WebSearch and WebFetch.
+
+- **Turn on:** `native_tools: [WebSearch, WebFetch]` under the agent's
+  `executor` (`executor.config.native_tools` in a directory bundle).
+- **Docs:** [Agent YAML spec](../AGENT_YAML_SPEC.md) (Claude SDK built-in web
+  tools).
+- **Upstream:** not proposed yet: there is no upstream issue or pull request.
+  It is prepared on `feat/claude-sdk-native-tools`.
+
+## codex-native-mode-instructions
+
+A Default-mode Codex turn keeps Codex's own Default mode instructions instead
+of having them replaced by the agent's developer instructions (the Plan toggle
+already does this upstream).
+
+- **Turn on:** on by default.
+- **Docs:** none (fix).
+- **Upstream:** proposed from `fix/codex-native-default-mode-instructions`.
+
+## codex-saved-sandbox-catalog
+
+New Chat offers Codex the models its last sandbox session reported when the
+server cannot list Codex models itself. The owner listing builds Codex rows
+from the server's own Codex, so a server without one previewed nothing and
+New Chat offered only Default. The preview now says why
+(`harness_catalog_unavailable`, with the models the workspace serves), and
+New Chat then uses the agent's saved sandbox session catalog, keeping only
+rows the workspace still serves. A stopgap until the server can list Codex
+models without a local CLI; until one Codex session has run, only Default
+shows.
+
+- **Turn on:** on by default.
+- **Docs:** none (a fix; the preview's reason is in [Providers that list their owner's models](../../designs/MANAGED_SANDBOX_MODEL_SELECTION.md#providers-that-list-their-owners-models)).
+- **Upstream:** not proposed; fork issue [#69](https://github.com/Desidero/omnigent/issues/69) (stopgap, not its proper fix).
+
+## credential-local-key
+
+A trial or single-machine server with neither AWS KMS nor Vault can turn on
+the credential store, and so the per-user connections built on it, with a key
+the operator keeps in a file (AES-256-GCM). It is an explicit choice and never
+a fallback. The trade-off: anyone who can read the key file and the database
+can read every stored token, no decrypt is logged or revocable, and changing
+the key means every user reconnects.
+
+- **Turn on:** create the key (`(umask 077 && openssl rand -base64 32 > <file>)`),
+  then set `OMNIGENT_CREDENTIAL_CIPHER=local` and
+  `OMNIGENT_CREDENTIAL_LOCAL_KEY_FILE=<file>`, with no KMS or Vault key set.
+- **Docs:** "Local key file (explicit opt-in)" in the
+  [credential store design](../../designs/CREDENTIAL_STORE.md#local-key-file-explicit-opt-in);
+  a pointer in the [MCP registry README](../../examples/mcp-registry/README.md#administrator-configuration).
+- **Upstream:** not proposed, no contribution branch. Upstream's design says
+  "There is no non-KMS fallback", so this needs a maintainer's agreement before
+  a proposal; no open issue or pull request asks for a local key (searched
+  2026-11-26). Open neighbours on the same builder:
+  [#9887](https://github.com/omnigent-ai/omnigent/pull/9887) (Azure Key Vault),
+  [#14901](https://github.com/omnigent-ai/omnigent/pull/14901) (KMS envelope
+  encryption), [#13868](https://github.com/omnigent-ai/omnigent/pull/13868) (KMS region).
+
+## databricks-apps-docs
+
+Documentation only: what a Databricks App needs after the first deploy. How the
+server config and the MCP registry reach the app, which config keys the Apps
+entry point honours, turning on smart routing, the per-user Databricks
+connection and its credential store (with an upgrade note for an app that
+reached KMS through its own AWS config), sharing defaults, that sessions need
+a host, telemetry, and deploy practicalities. It also gives the account
+connection's refresh token lifetime and a harness setup that works in a
+Databricks sandbox (no `inference:` binding, the extras, OpenCode,
+Antigravity, a bootstrap, curating the picker). The routing example uses
+`router_name: task_v3`. Needs `deploy-overlay` and
+`kms-uc-service-credential`, whose settings it uses, and `admin-roster-ui`,
+which makes the entry point honour `admins` and adds the Members page admin
+actions it points to.
+It also says how to turn on Factory on an App and why inbound webhooks
+can't be assumed to reach one.
+
+- **Turn on:** nothing to turn on.
+- **Docs:** [Configuring the app](../../deploy/databricks/README.md#configuring-the-app)
+  in the deploy guide.
+- **Upstream:** not upstream yet and not proposed.
+
+## databricks-apps-greenlet
+
+The Databricks App's deploy-time lock now always installs greenlet, so the
+OpenTelemetry SQLAlchemy instrumentor loads and SQL spans are recorded. That
+lock resolves SQLAlchemy 2.1, which moved greenlet to its `asyncio` extra, and
+nothing else the App installs pulls it in.
+
+- **Turn on:** on by default for `deploy/databricks/deploy.py` deploys.
+- **Docs:** none (no setting; SQL spans record as the tracing setup expects).
+- **Upstream:** not proposed yet; an issue is drafted in `custom/proposals/databricks-apps-greenlet/issue.md`.
+
+## databricks-apps-spa-xz
+
+The Databricks Apps deploy ships the web UI as one archive beside the app,
+and Databricks Apps refuses any app file over 10 MB. Under gzip that archive
+has grown to about the limit, so the deploy now packs it with xz (about
+7.6 MB for the same UI) and checks every app file against 10,000,000 bytes,
+the smaller reading of the documented "10 MB". The app still serves a gzip
+archive from an earlier build, and a damaged archive no longer stops startup.
+
+- **Turn on:** on by default for `deploy/databricks/deploy.py` deploys.
+- **Docs:** [Databricks Apps deploy guide](../../deploy/databricks/README.md) (the Deploy section and the troubleshooting table).
+- **Upstream:** proposed from `fix/databricks-apps-spa-xz` (pull request not opened yet).
+
+## databricks-sandbox-model-catalog
+
+With a Databricks sandbox selected, New Chat lists the models the signed-in
+user's own workspace serves for the chosen harness (Claude Code, Claude SDK,
+Codex, Pi; Pi with the workspace's open models and its own chat serving
+endpoints), spelled as the harness's in-sandbox picker spells them, so a pick
+is kept after launch instead of being reset to Default.
+
+- **Turn on:** on with the `databricks` sandbox provider once Databricks
+  account connections are configured; `GET /v1/info` then advertises
+  `default_models` for that provider.
+- **Docs:** [Providers that list their owner's models](../../designs/MANAGED_SANDBOX_MODEL_SELECTION.md#providers-that-list-their-owners-models),
+  [Models in New Chat](../../deploy/databricks/README.md).
+- **Upstream:** proposed from `feat/databricks-sandbox-model-catalog`.
+
+## databricks-token-refresh
+
+When the workspace rejects a user's stored Databricks refresh token, a
+Databricks Sandbox launch now says to reconnect Databricks instead of
+"Connect Databricks first", which read as if the user had never connected.
+Concurrent requests for one user share one refresh, so a token endpoint that
+rotates refresh tokens no longer sees parallel refreshes invalidate each
+other, and requests queued behind a rejected refresh fail at once.
+
+- **Turn on:** on by default.
+- **Docs:** [DATABRICKS_CONNECT.md](../../designs/DATABRICKS_CONNECT.md) (the Refresh paragraph).
+- **Upstream:** proposed from `fix/databricks-token-refresh` (not filed yet); fork issue [#71](https://github.com/Desidero/omnigent/issues/71).
+
+## delete-stops-runner
+
+Deleting a session stops its host-launched runner once no remaining session
+uses it.
+
+- **Turn on:** on by default.
+- **Docs:** [Sessions](../../feature-map/sessions.md) (`delete`).
+- **Upstream:** proposed from `fix/delete-stops-runner`.
+
+## deploy-features-list
+
+`deploy/databricks/deploy.py --features a,b` deploys again. The list used to
+go to the bundle as `--var features=a,b`, which the Databricks CLI splits on
+commas, so any deploy naming more than one feature failed. It now travels as
+`BUNDLE_VAR_features` in the environment of the `databricks bundle` commands.
+
+- **Turn on:** on by default.
+- **Docs:** none of its own (a fix); the variable is noted beside `--features`
+  in [the Databricks Apps deploy guide](../../deploy/databricks/README.md).
+- **Upstream:** not upstream yet and not proposed; upstream has the same bug.
+
+## deploy-overlay
+
+A Databricks Apps deployment keeps its own settings in one untracked YAML file
+instead of hand-editing `databricks.yml`, `deploy.py` and `src/`: the
+workspace host, extra `omnigent` extras for the app install (such as `kms`),
+app env vars, env vars backed by a secret scope, and files for the app source.
+
+- **Turn on:** `deploy.py --overlay deploy/databricks/deploy.local.yml`; a
+  deploy without `--overlay` is unchanged.
+- **Docs:** [Deployment overlay](../../deploy/databricks/README.md#deployment-overlay)
+  in the deploy guide, and the quick deploy in [Databricks](../databricks.md).
+- **Upstream:** not upstream yet and not proposed.
+
+## docker-entrypoint-spaces
+
+Spaces can turn on in the Docker image and on Databricks Apps. Both
+entrypoints called `create_app` without a space store, so `/v1/info` reported
+`spaces: false` even with `spaces` in `OMNIGENT_FEATURES`. The Docker
+entrypoint now builds the same store as `omnigent server`, in `spaces/`
+under the artifact directory (on the same persistent volume) or at the
+config's `space_location`; a Databricks App builds one
+only when its config sets `space_location`, since its local disk is lost on
+restart or redeploy.
+
+- **Turn on:** `spaces` in `OMNIGENT_FEATURES`; on Databricks Apps also
+  `space_location` in the server config.
+- **Docs:** [Docker: Spaces](../../deploy/docker/README.md#spaces),
+  [Databricks Apps: Storage](../../deploy/databricks/README.md#storage), the
+  `spaces` row of [Feature flags](../../designs/FEATURE_FLAGS.md).
+- **Upstream:** proposed from `fix/docker-entrypoint-spaces` (issue and pull
+  request not opened yet).
+
+## entrypoint-stores
+
+The Docker image and the Databricks Apps entrypoint build the Inbox, proactive
+agent and shared-preference stores the way `omnigent server` does. Without
+them those deployments report `inbox_items_available: false`, agents cannot
+post to the Inbox, the proactive agent stays off, and the shared-preference API
+(and anything stored through it, such as saved chat link rules) is never
+mounted, even with `shared_preferences_authority_id` set.
+
+- **Turn on:** on by default; the shared-preference store needs
+  `shared_preferences_authority_id` in the server config, as with
+  `omnigent server`.
+- **Docs:** [shared-preferences-api.md](../shared-preferences-api.md) (which entrypoints mount the API).
+- **Upstream:** proposed from `fix/databricks-docker-entrypoint-stores` (pull request not opened yet).
+
+## factory-role-host-picker
+
+The project owner picks where each Factory role runs, in the role's
+**Agent & model** settings: **Project default**, the sandbox option when the
+server offers sandboxes, or one of the owner's online hosts with a **Folder**
+there. So the Lead can run on a connected host while the other roles run in
+sandboxes. Before, a role's host could be set only through the API.
+
+- **Turn on:** on by default; the sandbox option needs managed sandboxes on the server.
+- **Docs:** [Sessions](../../feature-map/sessions.md) (Factory **Team**).
+- **Upstream:** proposed from https://github.com/Desidero/omnigent/tree/feat/factory-role-host-picker; stacked on the branch of `factory-sandbox-role-start`.
+
+## factory-sandbox-role-start
+
+In a project that runs on sandboxes, Factory roles start in a new sandbox, as
+the project's new chats do. Before, the Lead and every other role of such a
+project were created with no host and no runner, so they never ran, and
+**Start** kept joining that idle session.
+
+- **Turn on:** on by default.
+- **Docs:** [Sessions](../../feature-map/sessions.md) (Factory **Team**).
+- **Upstream:** proposed from https://github.com/Desidero/omnigent/tree/fix/factory-sandbox-role-start; issue to be filed.
+
+## factory-updates-ws-close
+
+When a client drops the Factory updates websocket, the server closes it
+without logging a `WebSocketDisconnect` traceback.
+
+- **Turn on:** on by default.
+- **Docs:** none (log noise only; no setting or documented behavior changes).
+- **Upstream:** proposed from `fix/factory-updates-ws-close` (pull request not opened yet).
+
+## factory-wake-idle-router
+
+Factory ticket activity reaches a project's Lead (its router session) even
+after the Lead's runner shut down while idle, or its managed sandbox stopped:
+when the session's host is connected but its runner is not, the delivery
+starts a runner on that host, as a message typed in the web UI does; when the
+host is a stopped sandbox, it resumes or relaunches the sandbox as its owner
+first. The turn is saved and delivered on the notifier's next retry.
+
+- **Turn on:** on by default.
+- **Docs:** [Sessions](../../feature-map/sessions.md) (Factory **Team**, **Routing**).
+- **Upstream:** issue https://github.com/omnigent-ai/omnigent/issues/16118.
+
+## gateway-request-tags
+
+Requests to a Databricks Unity Gateway carry the session id and the session's
+labels in the `Databricks-Ai-Gateway-Request-Tags` header, next to upstream's
+CI tags and within its 4 KiB budget.
+
+- **Turn on:** on by default for gateway providers;
+  `OMNIGENT_GATEWAY_REQUEST_TAGS=0` in the host's (or CLI's) environment turns
+  it off.
+- **Docs:** [Databricks](../databricks.md) (Session request tags).
+- **Upstream:** proposed from `feat/gateway-request-tags`.
+
+## history-prefetch
+
+The next older page of history is fetched as soon as a scroll-up comes near
+the top, ahead of the moment it is shown, so paging back through a long
+transcript stalls less. One gesture can page in at most 600 items with your
+hands off.
+
+- **Turn on:** on by default.
+- **Docs:** none (performance).
+- **Upstream:** proposed from `fix/history-prefetch` (upstream PR [#13257](https://github.com/omnigent-ai/omnigent/pull/13257)).
+
+## kms-uc-service-credential
+
+The credential store's AWS KMS backend can sign with the short-lived AWS
+credentials of a Unity Catalog service credential, so a server with no AWS
+identity of its own (a Databricks App) can use KMS without static keys, an AWS
+config file or a helper script. The credentials are renewed before they expire.
+
+- **Turn on:** set `OMNIGENT_CREDENTIAL_KMS_UC_SERVICE_CREDENTIAL` to the
+  service credential's name, next to `OMNIGENT_CREDENTIAL_KMS_KEY_ID` and
+  `AWS_DEFAULT_REGION`; install the `kms` and `databricks` extras. Unset, KMS
+  uses boto3's default credential chain as before.
+- **Docs:** [Credential store](../../designs/CREDENTIAL_STORE.md)
+  (Databricks identity → KMS) and the deploy guide's Databricks account
+  connection.
+- **Upstream:** not upstream yet and not proposed.
+
+## lean-history-items
+
+History pages carry only the head of long tool outputs, and expanding a tool
+row fetches the full result. Needs `history-prefetch`.
+
+- **Turn on:** on by default in the web app; API clients opt in with
+  `tool_output=preview` on `GET /v1/sessions/{id}/items`.
+- **Docs:** `omnigent/server/API.md` (List Session Items, Get Session Item).
+- **Upstream:** proposed from `feat/lean-history-items` (upstream PR [#13259](https://github.com/omnigent-ai/omnigent/pull/13259)).
+
+## link-chips
+
+Links show what they point at, the way the chat would have written them: the
+user's link rules, read in reverse, turn a pull request URL into `PR #84` (in
+the session's repository; `owner/repo#84` elsewhere), a Jira URL into
+`BST-2135`, an artifact into its title. A link label's chip shows its target
+after the label, `L1 │ PR #84`, and a bare URL an open link label pins shows
+as that chip. Rows in the Links list, the links of stored items and a stored
+link's card show the kind's icon, the title, then the reference or host.
+Links the rules know get their kind's icon in prose too, in the link colour.
+
+- **Turn on:** on by default with the series; which links are recognised
+  follows the rules in Settings → General → **Chat links**.
+- **Docs:** [Chat link rules](../chat-link-rules.md) (How links show),
+  [Item labels in chat](../chat-item-labels.md) (Links),
+  [Open items](../open-items.md) (The item card) and
+  [Preferences](../../feature-map/preferences.md) (`chat-link-rules`).
+- **Upstream:** not proposed yet: it builds on `link-rules`,
+  `open-items-links-compact` and the open items series, none of which is
+  upstream.
+
+## link-rules
+
+Short references in chat messages (`BST-2135`, `PR #123`, `!123`,
+`owner/repo#123`, `session:<id>`) render as links, from rules each user sets in
+Settings and agents can change with approval. Git hosts are stored as `git`
+rules (GitHub, GitLab, Azure DevOps, plus self-hosted ones); the session's
+repository picks the one that links `issue #123`, `PR #123` and `!123`, and
+GitHub links `owner/repo#123` in every session. In a git checkout, agents are
+asked to say `issue #123` or `PR #123`. A bare `#123` is left to upstream's
+built-in pull request links, which link it only to a pull request the session
+already links; while any rule is on, the rules take the place of the built-in
+`owner/repo#12` links.
+
+- **Turn on:** GitHub, GitLab, Azure DevOps and session references are on by
+  default. Edit, add (**Add git host** for GitHub Enterprise or a self-managed
+  GitLab) or turn on rules in Settings → General → **Chat links**; saving needs
+  `shared_preferences_authority_id` in the server config. A saved rule of the
+  old `github` kind reads as the GitHub `git` rule. Agents use
+  `sys_link_rules`, and each change waits for your approval.
+- **Docs:** [Chat link rules](../chat-link-rules.md), [Server API](../../omnigent/server/API.md) (Chat Link Rules),
+  [Shared preference operations](../shared-preferences-api.md), [Agent YAML](../AGENT_YAML_SPEC.md)
+  (`tool_groups.link_rules`) and [Preferences](../../feature-map/preferences.md) (`chat-link-rules`).
+- **Upstream:** not proposed yet: no pull request is open. It is to go up from
+  `feat/chat-link-rules`, the git-reference part (issue and pull request
+  notation, its instruction) from `feat/git-ref-notation`; the related upstream
+  issue is [#11176](https://github.com/omnigent-ai/omnigent/issues/11176) (open).
+
+## mcp-registry-icons
+
+A service in the MCP registry file can set `icon`, an embedded SVG or PNG
+(`data:image/svg+xml;base64,` or `data:image/png;base64,`, at most 16,384
+characters), which the managed MCP picker shows in place of the plug. An SVG
+is drawn in the muted text colour, so it follows the theme. Remote URLs and
+payloads that are not an image of the named type fail registry validation.
+
+- **Turn on:** add `icon` to a service in the `OMNIGENT_MCP_REGISTRY` file.
+  Upgrade the server first, and remove the field before rolling back: a build
+  without this series rejects it as an unknown key and fails startup.
+- **Docs:** "Administrator configuration" in the
+  [registry README](../../examples/mcp-registry/README.md#administrator-configuration);
+  the picker in the [composer feature map](../../feature-map/composer.md).
+- **Upstream:** not proposed from here. Upstream has its own issue for the same
+  field, [#13294](https://github.com/omnigent-ai/omnigent/issues/13294) (open), and a draft pull request,
+  [#13295](https://github.com/omnigent-ai/omnigent/pull/13295), that takes a wider set of values (https URLs,
+  same-origin paths, and SVG, PNG or WebP data URIs, base64 or URL-encoded, up
+  to 32 KB). Every value accepted here is accepted there, so this series can be
+  dropped if that merges.
+
+## mcp-registry-rpc-errors
+
+When a registry MCP service answers with a JSON-RPC error, **Test connection**
+in Settings → MCP and an agent's tool call show the service's error code and
+message instead of "MCP request failed. Ask the server operator to check
+diagnostics." The message is put on one line, cut to 300 characters, and
+the request's own credential, bearer tokens, JWTs, `access_token`-style values
+and long opaque strings are replaced by `[redacted]`. A message that reads like an authorization failure
+(`invalid_grant`, a failed token exchange, `unauthorized`, ...) adds what to
+do for the service's `auth`: reconnect the account, authorize the connection
+with the service, or ask the operator. The server log says `failure=rpc` and
+the code.
+
+- **Turn on:** on by default wherever an MCP registry is configured.
+- **Docs:** the test endpoint's errors in the
+  [registry API](../../designs/MCP_REGISTRY_API.md#catalog-and-account-connections).
+- **Upstream:** proposed from `fix/mcp-registry-rpc-errors`; no upstream
+  issue or pull request yet. The upstream copy has its own provider-name map;
+  this copy reuses `_PROVIDER_LABELS` from `mcp-sign-in-status`, which inserts
+  at the same spot and is why this series needs it.
+
+## mcp-registry-test-budget
+
+**Test connection** in Settings → MCP no longer waits a minute or more on a
+service that stalls. A service that answers a JSON-RPC request (such as
+`initialize`) with an empty HTTP 202, which streamable HTTP allows only for
+notifications and responses, fails at once with "MCP service accepted the …
+request (HTTP 202) but never answered it", for tests and agent tool calls
+alike; before, the MCP client waited out the service's whole `timeout`. Any
+other stall is bounded by one budget: the service's `timeout` capped at 25
+seconds, covering the credential lookup, discovery and the session close. A
+test that runs out of time returns 504 saying the status is unknown. If
+Settings gets no answer within 30 seconds, or gets a gateway's non-JSON 504,
+it shows "Test timed out before the server answered; the result is unknown".
+Agent tool calls keep the service's full timeout.
+
+- **Turn on:** on by default wherever an MCP registry is configured.
+- **Docs:** the test endpoint's statuses, budget and 202 handling in the
+  [registry API](../../designs/MCP_REGISTRY_API.md#catalog-and-account-connections).
+- **Upstream:** proposed from `fix/mcp-registry-test-budget`; no upstream
+  issue or pull request yet.
+
+## mcp-registry-tool-patterns
+
+An entry in an MCP registry service's `tools` allowlist can be a pattern in
+which `*` stands for any run of characters (`search_*`, `*_read`,
+`get_*_by_id`), or `"*"` alone for every tool, so the registry file no longer
+has to be regenerated each time a service adds a tool. The match is literal,
+case-sensitive and anchored; exact names work as before. A pattern is checked
+on every listing and call, not expanded once, so a tool the service adds later
+is callable as soon as its name matches.
+
+- **Turn on:** write a pattern in `tools` in the `OMNIGENT_MCP_REGISTRY` file
+  and restart the server. Replace patterns with names before rolling back: a
+  build without this series reads a pattern as an exact name that matches
+  nothing, without an error.
+- **Docs:** "Tool allowlist patterns" in the
+  [registry README](../../examples/mcp-registry/README.md#tool-allowlist-patterns);
+  one line in the [gateway design](../../designs/MCP_REGISTRY_GATEWAY.md).
+- **Upstream:** not proposed, no contribution branch. No open upstream issue or
+  pull request asks for patterns (searched 2026-11-26); upstream's design
+  treats the exact allowlist as the administrator's review step. Neighbours on
+  the same model: [#13295](https://github.com/omnigent-ai/omnigent/pull/13295)
+  (icons, draft) and [#14064](https://github.com/omnigent-ai/omnigent/issues/14064)
+  (Basic auth).
+
+## mcp-sign-in-status
+
+Settings → MCP and the launch picker show each managed MCP service's real
+sign-in state for the signed-in user (Connected, Sign in needed, No sign-in
+needed, Unavailable, Error) instead of "Connected" whenever a credential row
+exists or the service needs none. The state is read from the stored account,
+and an expired access token is refreshed first, so a lapsed or revoked sign-in
+reads as Sign in needed; the MCP service is not contacted. Every card that
+needs a sign-in has a **Sign in** button straight to the right flow (generic
+OAuth, the shared GitHub connection, or the Databricks connection with a
+workspace field), and a **Test connection** that fails because the credential
+is missing or rejected turns into Sign in needed with that button.
+
+- **Turn on:** on by default wherever an MCP registry is configured.
+- **Docs:** "Sign-in status" in the
+  [registry README](../../examples/mcp-registry/README.md#administrator-configuration);
+  the catalog fields and the test failure body in the
+  [registry API](../../designs/MCP_REGISTRY_API.md#catalog-and-account-connections);
+  `managed-mcp-status` in the [composer feature map](../../feature-map/composer.md).
+- **Upstream:** not proposed, no contribution branch. No open upstream issue
+  or pull request covers the registry's status (searched 2026-12-05); the
+  nearest are [#15475](https://github.com/omnigent-ai/omnigent/issues/15475)
+  (a 403 state for host MCP servers) and
+  [#12654](https://github.com/omnigent-ai/omnigent/pull/12654) (sign-in for
+  host harness MCP servers).
+
+## new-chat-project-prompt
+
+Starting a new session asks which project it belongs to: the new-session hotkey,
+the sidebar's New session links and ⌘K's New chat (either palette) open a
+"Start a new session in…" picker with No project first, then every project.
+Picking one opens the composer with that project's defaults. On a project's
+home page they don't ask: the session starts in that project. Below the `md`
+breakpoint the prompt is a bottom sheet without a search field.
+
+- **Turn on:** on by default once you have a project; turn it off with
+  Settings → General → Sessions → **Ask for a project when starting a session**
+  (kept per device).
+- **Docs:** [Composer](../../feature-map/composer.md) (`new-session-project-prompt`).
+- **Upstream:** proposed from `feat/new-chat-project-prompt`,
+  [#11397](https://github.com/omnigent-ai/omnigent/pull/11397) (draft, written
+  when the prompt was a step of the one command palette); issue
+  [#11083](https://github.com/omnigent-ai/omnigent/issues/11083). It no longer
+  builds on `palette-new-chat-in-project`: the prompt is its own picker, so the
+  two only meet in the feature map and the palette's test file.
+
+## open-items-answers
+
+Comments on stored open items join each item's thread: just before a
+"Comments on N items" message is sent, the browser that sends it records each
+stored item's comments as the user's replies, so the item shows as answered
+in the Open items panel and to the agent in `sys_open_items_list` when its
+turn starts. A stored item's chip opens a card that leads with the stored
+item (title, a link item's URL as a link, detail, links), then its thread
+from the store, each reply once, instead of sentences found in the chat,
+with the chat excerpt folded last; a chip of a label written only in the
+chat offers **Record**. The reply box and pending replies follow a stored
+item's thread in its card and in its expanded panel row. **Comment and
+close**, chosen per item beside Reply or in comment mode, also closes the
+item, as the user, with the comment as its resolution.
+
+- **Turn on:** on by default with `open-items-panel` and
+  `chat-item-comments`, on a server that stores open items.
+- **Docs:** [Open items](../open-items.md) (In the web UI: Reply in the
+  thread, Comments join the thread, The item card, Record, Comment and close), [Item labels in chat](../chat-item-labels.md) (Comment on items).
+- **Upstream:** not proposed yet; it follows
+  https://github.com/omnigent-ai/omnigent/issues/14639, like the store.
+
+## open-items-filters
+
+The Open items panel gets a search box and one row of chips (Open,
+Answered and Closed with counts, the kinds present, the topics in use) once
+it holds five items or more, and groups items by status, topic or kind. The
+grouping is remembered per browser; the search, chips and folds survive
+closing the panel. On a phone the search stays first in the sheet and the
+chips scroll sideways in one row; opening the panel does not focus the
+search, so the keyboard stays down.
+
+- **Turn on:** on by default with `open-items-panel`, on a server that stores
+  open items; the chat-only panel is unchanged.
+- **Docs:** [Open items](../open-items.md) (In the web UI: Groups, Search and
+  filters).
+- **Upstream:** not proposed yet; it follows
+  https://github.com/omnigent-ai/omnigent/issues/14639, like the store.
+
+## open-items-links-compact
+
+The Open items bar of `chat-item-labels` becomes a compact button in the
+session header, beside Agent info, with the number of open items as a badge;
+it opens a popover on desktop and a sheet on phones. The panel also lists the
+session's links: pages the agent's messages link to (first version:
+`claude.ai` artifact links), collected without the agent doing anything, and
+links pinned with a link label, `[L1] **Title** https://…`. A first version,
+meant to be tried and revised.
+
+- **Turn on:** on by default with the series; there is no setting, so leave
+  the series out of a build to keep the bar.
+- **Docs:** [Item labels in chat](../chat-item-labels.md) (Open items, Links,
+  Loaded history only).
+- **Upstream:** not proposed yet: there is no upstream issue or pull request,
+  and `chat-item-labels`, which it extends, is not upstream either.
+
+## open-items-panel
+
+The Open items panel behind the session header's button, its badge and the
+chat's label chips read the session's stored open items, kept live by
+`session.open_items.changed`, instead of only the loaded chat text. A stored
+item's label in the chat is only its anchor: the store alone decides its
+state, and an expanded row shows its stored thread. A label the chat has but
+the store does not is listed as "chat only". People with edit access close
+(one tap, or with a resolution), reopen and retopic stored items from the
+panel, and import the chat's own labels into the store.
+
+- **Turn on:** on by default on a server with `open-items-store`
+  (`/v1/info` `open_items`); without it the panel reads the chat as before.
+- **Docs:** [Open items](../open-items.md) (In the web UI, HTTP API),
+  [Item labels in chat](../chat-item-labels.md) (Loaded history only).
+- **Upstream:** not proposed yet; it follows
+  https://github.com/omnigent-ai/omnigent/issues/14639, like the store.
+
+## open-items-store
+
+Open items (the questions, risks, findings, follow-ups and pinned links an agent raises) become
+records of their session, in the `open_items` side store, with labels such as `Q7` that the server
+allocates. Each item is a thread: the agent creates it with `sys_open_items_raise` (the only way to
+create one) and writes it once in chat, where the label only points at it; the user's comments and
+the agent's replies (`reply` on `sys_open_items_update`) and the resolution are stored on it. Agents
+with the tools get one instruction for them in place of the text-label one. People read items
+through `/v1/sessions/{id}/open-items` and may reply, close, reopen or retopic. Every write
+publishes `session.open_items.changed`. Codex-native sessions run the three tools without an
+approval prompt. The web does not read the store yet: label chips and the Open items bar still
+follow the chat text.
+
+- **Turn on:** on by default; an agent opts out with `tool_groups.open_items: false`.
+- **Docs:** [Open items](../open-items.md).
+- **Upstream:** not proposed yet; it follows https://github.com/omnigent-ai/omnigent/issues/14639.
+
+## open-items-toggle
+
+A server-wide switch for open items and the item labels under them: the
+`open_items` release feature, on by default. Turned off, agents get no item
+guidance at all (neither the stored-items instruction nor the text-label one)
+and no `sys_open_items_*` tools, the server serves no open-items routes, and
+the web shows labels as plain text with no Open items button, bar, chips,
+cards or comment drafts. Stored items are kept, so turning it back on
+restores everything. Meant for trying another way to track a session's
+items without these instructions in every prompt.
+
+- **Turn on:** on by default. **Turn off:** `OMNIGENT_FEATURES=-open_items`
+  on the server, then restart it (a host or a CLI launch with the same
+  setting drops the tools and guidance too).
+- **Docs:** [Open items](../open-items.md#turning-open-items-off),
+  [Item labels in chat](../chat-item-labels.md).
+- **Upstream:** not proposed: it switches off series that are not upstream.
+
+## open-items-unread
+
+Shows when the agent has answered in an item's thread and you have not read
+it yet. The server keeps, per person and item, when they last saw the thread
+(own replies count). While any item has a newer agent reply, the header's
+open-items count turns blue (an empty blue dot when nothing is open).
+The Open items panel leads with those items under **New replies** (dot, bold
+title), offers a **New** chip and **Mark all read**, and their chat chips
+get a corner dot. Expanding the row or opening the card marks it read, with
+a **New** rule over its new replies until it folds or closes.
+
+- **Turn on:** on by default with `open-items-answers` and
+  `open-items-filters`, on a server that stores open items.
+- **Docs:** [Open items](../open-items.md) (New replies; HTTP API).
+- **Upstream:** not proposed yet; it follows
+  https://github.com/omnigent-ai/omnigent/issues/14639, like the store.
+
+## open-items-unread-sidebar
+
+Shows, from the session list, which sessions have agent replies on open
+items you have not read. A sidebar row with such items carries a small blue
+dot after its title (how many in its tooltip), left off the open session's
+row, and opens the session on its chat like any row; the collapsed
+sidebar's button (the phone's menu button) has a blue dot while any other
+session has some. The server keeps
+each item's last agent reply time in plain beside its (maybe encrypted)
+replies, records a person's own replies as reads, and counts per session in
+SQL: `GET /v1/open-items/unread` and `open_items_unread` frames on
+`WS /v1/sessions/updates`.
+
+- **Turn on:** on by default with `open-items-unread`, on a server that
+  stores open items.
+- **Docs:** [Open items](../open-items.md) (New replies in the sidebar;
+  HTTP API).
+- **Upstream:** not proposed yet; it follows
+  https://github.com/omnigent-ai/omnigent/issues/14639, like the store.
+
+## palette-new-chat-in-project
+
+Typing in the ⌘K command palette lists a "New chat in <project>" row for every
+project; choosing one opens the new-session composer with that project's
+defaults (`/?project=<name>`). Both palettes list the rows: the classic one and
+the QuickPick one (`quick_pick_palette`).
+
+- **Turn on:** on by default; the rows appear once you type in ⌘K.
+- **Docs:** [Composer](../../feature-map/composer.md) (`palette-new-chat-in-project`).
+- **Upstream:** proposed from `feat/palette-new-chat-in-project`,
+  [#11394](https://github.com/omnigent-ai/omnigent/pull/11394) (draft, written
+  before the QuickPick palette existed); its issue
+  [#4409](https://github.com/omnigent-ai/omnigent/issues/4409) was closed by the
+  stale bot. Upstream's draft
+  [#14806](https://github.com/omnigent-ai/omnigent/pull/14806) (not ours) adds
+  "New session in <name>" to QuickPick for the project in view only, as a
+  registry command under **Project**. The two do not share code: this series
+  lists every project, only while typing, in its own group, and touches none of
+  the files that draft adds. If it merges, leave the project in view to its row
+  (skip that project here) and take its `newSessionInProjectPath` in place of
+  `newChatInProjectPath`.
+
+## pi-managed-model-match
+
+A Pi model picked in New Chat for a sandbox is kept after launch when the
+launched Pi lists the same `system.ai.` model under another provider name
+(`omnigent-mlflow/system.ai.X` picked, `databricks-gemini/system.ai.X`
+reported). Before, the launch check found no exact row, said the model
+"isn't available in this sandbox" and reset the pick. The composer label and
+the session's model picker resolve the pick to the same live row, so the
+picker checks that row instead of adding the picked id as a "(current)" row.
+
+- **Turn on:** on by default.
+- **Docs:** none (a fix; the picker behaves as documented).
+- **Upstream:** not proposed; fork issue [#66](https://github.com/Desidero/omnigent/issues/66) (this is its first fix only).
+
+## pr-refresh-main-checkout
+
+A session started in a repository's main checkout (not a worktree) keeps
+looking for pull requests at every turn end, so one opened after its first,
+empty refresh shows up without anyone opening the Pull Requests panel.
+
+- **Turn on:** on by default.
+- **Docs:** none (fix).
+- **Upstream:** carried from another contributor's open pull request, https://github.com/omnigent-ai/omnigent/pull/14515 (closes https://github.com/omnigent-ai/omnigent/issues/12844); drop the series once it merges.
+
+## pr-watch
+
+A session watches its pull requests: while it is idle, the server wakes it with
+one message about failed checks, comments and reviews from the repository's
+owners, members and collaborators, and merge conflicts, until each PR is green,
+merged or closed. Chosen from **Watch PRs** in the composer bar (all of the
+session's PRs, or single ones) or **Watch until green** in the Pull Requests
+panel. Upstream's new pull request page (`pull_requests_v2`) has no
+**Watch until green** switch yet; the composer's **Watch PRs** works with it.
+
+- **Turn on:** `OMNIGENT_FEATURES=pr_watch` on the server (off by default). `OMNIGENT_PR_WATCH_INTERVAL_S` (90, at least 15) and `OMNIGENT_PR_WATCH_MAX_WAKES` (10, at most 50) tune it.
+- **Docs:** [PR watch](../../feature-map/pr-watch.md).
+- **Upstream:** not proposed upstream yet. Upstream has the turn-end PR refresh, owner-only PR changes (https://github.com/omnigent-ai/omnigent/pull/14896), trigger automations and timers (https://github.com/omnigent-ai/omnigent/pull/14760); none of them tells a session about its own PRs.
+
+## queue-combine
+
+When two or more adjacent queued messages can merge, the queue strip offers
+**Combine** (one message: texts joined by a blank line, attachments kept) and,
+where rows can be steered, **Send all** (combine, then steer the queue). Side
+chats have the same actions.
+
+- **Turn on:** on by default.
+- **Docs:** [Queue and steer design](../QUEUE_STEER_DESIGN.md) ("Queue-wide actions") and [Composer](../../feature-map/composer.md) (`queue-combine`).
+- **Upstream:** not proposed upstream yet.
+
+## relay-drain-before-wait
+
+A terminal's program-status relay exits with its terminal on macOS instead
+of staying behind forever. When the terminal closed, the relay stopped
+reading the inner PTY, SIGKILLed its child and waited for it without a
+limit. A child that writes through a reopened `/dev/tty` (as libuv- and
+Bun-based CLIs such as Claude Code do) cannot finish exiting on macOS while
+its tty output is unread and the PTY master is open, so the relay and its
+child waited on each other and each pair kept a PTY and both processes until
+reboot ([#14232](https://github.com/omnigent-ai/omnigent/issues/14232)). The
+relay now drains the PTY during its 2 s grace period, closes it after the
+SIGKILL and before waiting, and waits at most 2 s. The bounded wait follows
+[#14233](https://github.com/omnigent-ai/omnigent/pull/14233), which adds only
+that and so still holds the PTY open on macOS.
+
+- **Turn on:** on by default.
+- **Docs:** none (fix).
+- **Upstream:** proposed from `fix/relay-drain-and-close-before-wait` (pull request not opened yet); issue [#14232](https://github.com/omnigent-ai/omnigent/issues/14232); related pull request [#14233](https://github.com/omnigent-ai/omnigent/pull/14233).
+
+## routing-honors-explicit
+
+With sub-agent routing on, a model or agent a session names for a sub-agent
+wins over Smart Routing, so a Claude Code coordinator can start a Codex
+reviewer, or a sub-agent on a model it needs. A spawn that names only an
+agent still gets its model from Smart Routing, within that agent's harness.
+The server setting `routing.explicit_model: route` keeps the old behaviour,
+where Smart Routing replaces a named model and spawns stay in the session's
+model family.
+
+- **Turn on:** on by default (`routing.explicit_model: honor`); set
+  `routing.explicit_model: route` in the server config's `routing:` block to
+  turn it off.
+- **Docs:** [Composer](../../feature-map/composer.md) (`route-sub-agents`) and
+  `model_requested` in the [API reference](../../omnigent/server/API.md).
+- **Upstream:** not proposed yet; builds on the switch tracked by issue
+  [#14897](https://github.com/omnigent-ai/omnigent/issues/14897).
+
+## sandbox-catalog-smart-routing
+
+New Chat offers Smart Routing and **Route sub-agents** with a sandbox whose
+provider lists models (`default_models`) but has no bound inference profile.
+Before, it treated that advisory catalog like a bound profile: Smart Routing
+was hidden and Route sub-agents said "Not available with a bound inference
+profile", although the server refuses routing only for a bound profile.
+
+- **Turn on:** on by default.
+- **Docs:** none (a fix; the menus behave as documented).
+- **Upstream:** not proposed; fork issue [#67](https://github.com/Desidero/omnigent/issues/67).
+
+## sandbox-connection-gate
+
+On a server whose sandbox provider launches each sandbox as the signed-in user
+(the Databricks provider), the New session host menu shows that provider
+disabled until the user has connected the account, with a row under it that
+opens Settings → Sandbox Integrations, and Start is blocked with the same
+reason while that sandbox is the pick. Before, the option was offered to
+everyone and the refusal arrived only after Start. The server's refusal is
+unchanged; the gate is a hint in one picker.
+
+- **Turn on:** on by default wherever a launchable provider declares an owner
+  connection; nothing to configure.
+- **Docs:** `sandbox-connection-gate` in the
+  [composer feature map](../../feature-map/composer.md); "Sandbox" in the
+  [Databricks Apps deploy guide](../../deploy/databricks/README.md).
+- **Upstream:** not proposed, no contribution branch. No open upstream issue or
+  pull request covers it (searched 2026-11-26); the nearest,
+  [#11160](https://github.com/omnigent-ai/omnigent/issues/11160) (drop the
+  Sandbox proxy bearer), is about something else.
+
+## session-history-paging
+
+Agents can list sessions by recent activity, and page through a session's
+whole history, forward from the start or from a saved cursor.
+
+- **Turn on:** on by default; new optional arguments on `sys_session_list`
+  (`updated_after`, `order_by`) and `sys_session_get_history`, and
+  `updated_after` on `GET /v1/sessions`.
+- **Docs:** [Agent YAML spec](../AGENT_YAML_SPEC.md) (session read tools) and
+  `omnigent/server/API.md` (List Sessions).
+- **Upstream:** not proposed yet: the feature request is not opened and there
+  is no pull request. It is prepared on `feat/session-history-paging`.
+
+## session-labels-ui
+
+View and edit a session's labels in the web UI, delete labels through the API
+(a `null` value), and give projects default labels for the sessions created in
+them; a `null` label on create leaves that project default off.
+
+- **Turn on:** on by default; the Labels section of the session info popover,
+  Project settings → **Default labels**, and the new-session composer's **+**
+  menu → Labels.
+- **Docs:** [Sessions](../../feature-map/sessions.md) (`labels`) and
+  `omnigent/server/API.md` (Create From Existing Agent, Bind Session Runner).
+- **Upstream:** proposed from `feat/session-labels-api` and
+  `feat/session-labels-ui`.
+
+## session-telemetry
+
+Every span of a turn carries session metadata (title, labels, project, agent,
+git branch and remote, workspace, host name), and the agent span records the
+model and reasoning effort the turn asked for and ran with, falling back to
+the session's and the agent's configured model when the harness reports none.
+
+- **Turn on:** with telemetry on (`OMNIGENT_TELEMETRY_ENABLED`); the session
+  title also needs `OMNIGENT_OTEL_CAPTURE_CONTENT`.
+- **Docs:** `designs/OBSERVABILITY.md` (Model and effort attributes, Session
+  attributes) and [Databricks](../databricks.md) (Which model and effort a
+  turn ran with).
+- **Upstream:** proposed from `feat/turn-model-effort` and, stacked on it,
+  `feat/session-telemetry`.
+
+## side-schemas
+
+Infrastructure for other series, nothing a user sees: a feature outside the
+main Alembic chain can keep its own tables as a side store, with its own
+revisions and version table, in the schema `omx_<name>` on PostgreSQL and
+CockroachDB and as `<name>_<table>` tables on SQLite and MySQL. The store
+migrates itself on first use, after the main bootstrap, and deleting a
+conversation tells each registered store which conversations went. No series
+uses it yet; it adds no tables of its own.
+
+- **Turn on:** nothing to turn on; a series registers a store.
+- **Docs:** [side stores](../extending/side_schemas.md).
+- **Upstream:** not proposed; upstream adds tables through its own chain.
+
+## sidebar-updated-filter
+
+A sidebar filter for sessions updated recently (**Updated**: 24 hours, 3, 7
+or 30 days), with a chip beside the filter button while it is on.
+
+- **Turn on:** on by default; choose a window under **Updated** in the
+  sidebar's filter menu. Saved per device.
+- **Docs:** [Sessions](../../feature-map/sessions.md) (`updated-filter`).
+- **Upstream:** not proposed yet; no pull request or pushed branch. Upstream's
+  filters behind `sidebar_saved_views` are not wired into the sidebar yet and
+  have no update-time field.
+
+## space-store-sql
+
+Spaces can be kept in the server's own database instead of a directory, so they
+survive where the database is the only durable storage: a Databricks App's local
+disk is lost on restart or redeploy. The store is the `spaces` side store (schema
+`omx_spaces` on PostgreSQL), apart from the main migration chain; files are rows
+keyed by directory and name, a file's JSON is cut into pieces under the 16 KiB
+column limit, and the cross-process lock is a PostgreSQL advisory lock (a lock
+file on SQLite); other databases are refused. A Databricks App uses it by
+default; Docker and `omnigent server` keep the file store unless the config opts in.
+
+- **Turn on:** `space_store: database` in the server config, with `spaces` in
+  `OMNIGENT_FEATURES`; on Databricks Apps only the flag (a `space_location` or
+  `space_store: files` there keeps files on local disk).
+- **Docs:** [Spaces: database store](../../designs/SPACES.md#database-store),
+  [Databricks Apps: Storage](../../deploy/databricks/README.md#storage),
+  [Docker: Spaces](../../deploy/docker/README.md#spaces).
+- **Upstream:** not proposed; it needs `side-schemas`, which upstream doesn't have.
+
+## spawn-names-aliases
+
+Agents that start other sessions can pass the inputs they would naturally
+try. `sys_session_create` takes a built-in agent's name in `agent_id` (exact,
+then case-insensitive); an ambiguous or unknown name comes back with
+`candidates` and their ids, so a retry needs no `sys_agent_list`. Claude
+workers accept Claude Code's family aliases (`opus`, `sonnet[1m]`) as a
+`sys_session_send` model. The `model` description of `sys_session_create`
+points to `sys_list_models`, which now says it serves create as well as send.
+
+- **Turn on:** on by default.
+- **Docs:** `feature-map/session-orchestration.md` (`create`), and the tool descriptions.
+- **Upstream:** proposed from `feat/spawn-accepts-names-and-aliases` (pull request not opened yet).
+
+## subagent-only-routing
+
+A Claude Code or Codex session keeps the model you picked and lets Smart
+Routing choose the model of each sub-agent it starts. Before, the CLI's own
+sub-agents (Claude Code's `Agent`/`Task`, Codex's `spawn_agent`) were routed
+only on a session launched on Smart Routing, which also routes the session's
+own model.
+
+- **Turn on:** needs Smart Routing on the server (without it the row is hidden). In the new-session composer,
+  pick a Claude Code or Codex model and check **Route sub-agents** at the top of
+  the model menu, beside Smart Routing, or create the session with
+  `subagent_routing_override: "on"`. The same row in the session's model menu
+  turns it off and on; while it is on, the composer chip and the session header
+  say **sub-agents routed**. The gate is installed
+  by the host when the session launches, so hosts need this build; a session
+  created without the option routes child sessions only if its switch is
+  turned on later. Refused on a session with a bound inference profile.
+- **Docs:** [Composer](../../feature-map/composer.md) (`route-sub-agents`) and
+  `subagent_routing_override` in the [API reference](../../omnigent/server/API.md).
+- **Upstream:** not upstream yet; tracked by issue [#14897](https://github.com/omnigent-ai/omnigent/issues/14897).
+
+## subscription-accounts
+
+Several Claude or Codex subscription accounts on one host: pick the account a
+new session runs on, give a project a default account, switch a running Claude
+session to another account, keep Claude token accounts that share one
+`~/.claude`, and let agents start a child session on another account.
+
+- **Turn on:** add entries to `providers:` in `~/.omnigent/config.yaml` with
+  `config_dir` (own login) or `token_ref` (shared login), or run
+  `omnigent setup` and add another account. The **Account** menu appears once
+  a harness has more than one provider.
+- **Docs:** [Model providers](../providers.md); the menu in
+  [Composer](../../feature-map/composer.md) (`account`) and child accounts in
+  [Native harnesses](../../feature-map/native-harnesses.md) (`child-account`).
+- **Upstream:** not proposed yet: carried here while the design is discussed on
+  upstream issue [#503](https://github.com/omnigent-ai/omnigent/issues/503) (open). The contribution branch is
+  `feat/subscription-accounts`; no pull request is open from it.
+
+## telemetry-attribution
+
+Exported spans carry the runner (`omnigent.runner.id`), the host
+(`omnigent.host.id`, a resource attribute) and, when you opt in, the acting
+user (`enduser.id`).
+
+- **Turn on:** with telemetry on (`OMNIGENT_TELEMETRY_ENABLED`), runner and
+  host need nothing more; set `OMNIGENT_OTEL_CAPTURE_USER=true` for the user.
+- **Docs:** `designs/OBSERVABILITY.md` (Configuration: the variable table and
+  actor attribution) and [Databricks](../databricks.md) (Reference: env var
+  summary).
+- **Upstream:** proposed from `feat/span-attribution`.
+
+## tolerate-retired-preferences
+
+A stored shared preference of a kind this build doesn't know, such as one a
+parked or newer series saved, no longer makes every read of that user's
+preferences fail with a 500. Reads skip it and log the kind once; the row
+stays stored for a build that knows it, and writing an unknown kind is still
+refused.
+
+- **Turn on:** on by default.
+- **Docs:** none (fix).
+- **Upstream:** not proposed upstream yet.
+
+## transcript-hold-position
+
+Scrolled up in a transcript, you keep your place while rows above you change
+height: a reply still streaming, a tool group settling, an image loading,
+rows measured as you scroll back. The transcript holds the row you are
+reading itself instead of leaving it to the virtual list's own correction,
+which skips rows crossing the top of the view, skips upward scrolls and, on
+an iPhone, waits until the touch has ended.
+
+- **Turn on:** on by default.
+- **Docs:** none (fix).
+- **Upstream:** proposed from `fix/transcript-hold-position`.
