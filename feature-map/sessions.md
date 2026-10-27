@@ -613,7 +613,7 @@ the header menu), and each place is a separate entry point.
   composer; sending returns to that board with the new session selected.
 - `canvas-session-health`: an opened Canvas session receives host health and
   live updates even before it appears in the loaded sidebar pages.
-- `view-options`: the one filter menu, on the Projects header, with Grouping
+- `view-options`: the one filter menu, in the toolbar above the session list, with Grouping
   (Default / Status / Harness / Created / Updated), Owner (Me / Others checkboxes), Archived as a separate on/off row, Ordering
   (Updated / Created / Custom) and Property visibility (Harness / Project / Updated / Environment / Repo /
   Branch) submenus, saved per device. Property visibility → Project names a row's project (its emoji, else a
@@ -653,10 +653,9 @@ the header menu), and each place is a separate entry point.
   with its label available to screen readers. Branch also resolves the workspace's
   checked-out branch when none was recorded at session creation, without hovering.
   All groupings replace
-  Projects, Shared and Sessions with titled groups; the first group's header takes
-  the Projects header's place. Select sessions sits beside the filter and selects every list below it at once. Behind
+  Projects, Shared and Sessions with titled groups. Select sessions sits beside the filter and selects every list below it at once. Behind
   the `sidebar_grouping_ui` release flag, on by default; with
-  `OMNIGENT_FEATURES=-sidebar_grouping_ui`, the Sessions header keeps Owner and Archived controls and the tooltip keeps its plain layout.
+  `OMNIGENT_FEATURES=-sidebar_grouping_ui`, the filter offers Owner and Archived only and the tooltip keeps its plain layout.
 - `mobile-drawer-swipe`: on phone layouts, swiping left on the open sidebar
   drawer or the dimmed chat strip beside it drags the drawer shut. In docked
   wide-mobile layouts, the gesture can also start within 24px on the content
@@ -1237,21 +1236,27 @@ the search control focuses it. The page is also available in mobile browsers.
 **Archived view:** turn on Archived in the sidebar filter menu to show archived sessions in the sidebar. This is separate from the
 searchable list in Settings.
 
-**Sidebar filter menu:** with `sidebar_grouping_ui` on (the default), the funnel on the
-Projects header holds Grouping, Owner, Ordering, Property visibility and a separate Archived switch. In
-Status, Harness, Created or Updated grouping, Projects is hidden and the funnel sits in the same spot on the
-first group's header. The Select sessions button sits beside it and selects
-project, Shared and Sessions rows together; the Sessions header keeps only New
-session. Owner defaults to Me; Others shows shared projects and sessions, and selecting both lists all accessible work. Owned folders keep their own management actions; shared projects are read-only links. Hovering a row opens
-its tooltip; the repo and PR rows load from the session's GitHub info only once
-the tooltip opens, and fall back to the PR the server stored for the session
-when the live lookup has none, with its age once that state is over five
-minutes old. Its repo, PR number and branch link to their pages on the code host:
-the branch only as an open PR's head in the source repository its host names (a fork
-PR's fork), and a button beside it copies its name; see
-`sidebar-flyout-link-click` in `pull-request-conversations.md` for the PR link's
-click. With the flag off, the funnel sits on the Sessions header and
-offers Owner and Archived only.
+**Sidebar filter menu:** the funnel and Select sessions sit in a toolbar row
+above the scrolling session list, labelled with the current Owner choice (and
+Archived when it is on), so they stay in view however far the list scrolls;
+while selecting, the bulk-action bar takes the row under them. With
+`sidebar_grouping_ui` on (the default), the funnel holds Grouping, Owner,
+Ordering, Property visibility and a separate Archived switch. In Status,
+Harness, Created or Updated grouping, Projects is hidden. Select sessions
+selects project, Shared and Sessions rows together; the Sessions header keeps
+only New session. Owner defaults to Me; Others shows shared projects and
+sessions, and selecting both lists all accessible work. Owned folders keep
+their own management actions; shared projects are read-only links. Hovering a
+row opens its tooltip; the repo and PR rows load from the session's GitHub info
+only once the tooltip opens, and fall back to the PR the server stored for the
+session when the live lookup has none, with its age once that state is over
+five minutes old. Its repo, PR number and branch link to their pages on the
+code host: the branch only as an open PR's head in the source repository its
+host names (a fork PR's fork), and a button beside it copies its name; see
+`sidebar-flyout-link-click` in `pull-request-conversations.md` for the PR
+link's click. With the flag off, the funnel offers Owner and Archived only and
+Select sessions covers the flat list; the Projects menu selects folder
+sessions instead.
 
 **Offline pull requests:** link PRs to a session, then stop its host. Open the
 Pull Requests tab from the Workspace rail or composer (desktop and mobile).
