@@ -1827,7 +1827,8 @@ describe("narrow session action panel", () => {
     const link = screen.getByRole("link", { name: "My Session" });
     const row = within(link.closest("li")!);
     const badge = row.getByRole("img", { name: "Shared with others" });
-    act(() => screen.getByRole("button", { name: "Filter sessions" }).focus());
+    // The filter sits in the list toolbar; New session is the last stop before the rows.
+    act(() => screen.getByTestId("sessions-new-session").focus());
     await settle(user.tab());
     expect(link).toHaveFocus();
     expect(row.getByTestId("quick-pin-conversation")).toHaveClass(
