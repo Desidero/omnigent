@@ -264,6 +264,7 @@ import {
   GROUPING_LABELS,
   ORDERING_LABELS,
   SHOW_LABELS,
+  SIDEBAR_FILTERS,
   sidebarFilters,
   sidebarViewChoices,
   sidebarViewCommands,
@@ -958,6 +959,8 @@ function SidebarImpl({
 
   const lastSelectedIdRef = useRef<string | null>(null);
   const getVisibleIdsRef = useRef<() => string[]>(() => []);
+  // Where the session list portals its toolbar, above the scrolling list.
+  const [listToolbarSlot, setListToolbarSlot] = useState<HTMLDivElement | null>(null);
 
   const toggleSelected = useCallback((id: string, shiftKey?: boolean) => {
     setSelectedIds((prev) => {
@@ -1820,6 +1823,7 @@ function SidebarImpl({
               )}
             </div>
 
+            <div ref={setListToolbarSlot} className="shrink-0" />
             <div className="relative flex min-h-0 flex-1 flex-col">
               <div
                 aria-hidden="true"
@@ -1871,6 +1875,7 @@ function SidebarImpl({
                     onDeselectAll={deselectAll}
                     onExitSelectionMode={exitSelectionMode}
                     getVisibleIdsRef={getVisibleIdsRef}
+                    toolbarSlot={listToolbarSlot}
                   />
                 ) : (
                   <p role="status" className="px-2 py-1 text-muted-foreground text-sm">
@@ -2502,6 +2507,9 @@ interface ConversationListProps {
   onDeselectAll: () => void;
   onExitSelectionMode: () => void;
   getVisibleIdsRef: RefObject<() => string[]>;
+  /** Element above the scrolling list that receives the list toolbar (Select,
+      the filter menu and the bulk-action bar), so it never scrolls away. */
+  toolbarSlot: HTMLElement | null;
 }
 
 const ignoreChatStore = () => () => {};
@@ -2545,6 +2553,7 @@ function ConversationList({
   onDeselectAll,
   onExitSelectionMode,
   getVisibleIdsRef,
+  toolbarSlot,
 }: ConversationListProps) {
   const grids = useGridSessions();
   const nestedDrafts = useNestedSessionDrafts();
@@ -3925,16 +3934,23 @@ function ConversationList({
   );
   usePublishProjectOrdering(publishedOrdering);
 
-  const sessionsBulkBar =
-    sessionsSelecting && !unifiedSelection ? (
-      <BulkActionBar
-        selectedIds={selectedIds}
-        allConversations={displayPagination.rows}
-        onDeselectAll={onDeselectAll}
-        onExit={onExitSelectionMode}
-        onProjectAssigned={expandProject}
-      />
-    ) : undefined;
+  // One bar for whichever scope is selecting; a unified selection spans the
+  // project folders and the flat lists.
+  const bulkBar = selectionMode ? (
+    <BulkActionBar
+      selectedIds={selectedIds}
+      allConversations={
+        !projectsSelecting
+          ? displayPagination.rows
+          : unifiedSelection
+            ? [...projectSessionPool, ...displayPagination.rows]
+            : projectSessionPool
+      }
+      onDeselectAll={onDeselectAll}
+      onExit={onExitSelectionMode}
+      onProjectAssigned={expandProject}
+    />
+  ) : undefined;
   // The filter stays reachable while bulk-selecting; switching scope just exits
   // selection. Only the "select" entry point hides, being already active.
   // Memoized, as is the header below: the list re-renders on every row update (a
@@ -3963,7 +3979,6 @@ function ConversationList({
     ),
     [onEnterSelectionMode],
   );
-  // A unified selection puts "Select sessions" on the Projects header instead.
   const sessionsHeaderActions = useMemo(
     () =>
       !selectionMode ? (
@@ -3996,16 +4011,9 @@ function ConversationList({
               New session
             </TooltipContent>
           </Tooltip>
-          {selectEntry.sessionsHeaderButton && selectSessionsButton}
         </div>
       ) : undefined,
-    [
-      selectionMode,
-      onActiveTabChange,
-      onRowClick,
-      selectEntry.sessionsHeaderButton,
-      selectSessionsButton,
-    ],
+    [selectionMode, onActiveTabChange, onRowClick],
   );
   const sessionsFilterMenu = (
     <SessionFilterMenu
@@ -4041,6 +4049,21 @@ function ConversationList({
     activeDrag?.canMoveProject &&
     activeDrag.project !== null &&
     sections.sessions.length === 0;
+  // The list-wide controls sit above the scrolling list (portalled into
+  // `toolbarSlot`), so the filter, Select and a selection's bulk actions stay
+  // in view however far the list is scrolled.
+  const listToolbar = (
+    <div data-testid="sidebar-list-toolbar" className="flex flex-col pt-2 pr-4 pl-2">
+      <div className="flex min-h-7 items-center gap-0.5 pl-2 max-md:pl-4">
+        <span className="sidebar-compact-text min-w-0 flex-1 truncate text-muted-foreground">
+          {SIDEBAR_FILTERS.find((filter) => filter.value === activeTab)?.label}
+        </span>
+        {!selectionMode && selectSessionsButton}
+        {sessionsFilterMenu}
+      </div>
+      {bulkBar}
+    </div>
+  );
   return (
     <SidebarRowDataProvider
       projectNamesById={projectNamesById}
@@ -4159,6 +4182,7 @@ function ConversationList({
         }}
       >
         {activeDrag && <GridDropTargets sessionId={activeDrag.id} />}
+        {toolbarSlot && createPortal(listToolbar, toolbarSlot)}
         {(activeDrag?.canDetachNest || showProjectRemoval) &&
           removalTargetContainer &&
           createPortal(
@@ -4228,48 +4252,28 @@ function ConversationList({
                       </PinOrderContext.Provider>
                     </PinDropZone>
                   )}
-                  {/* Projects: one collapsible folder per project. With sidebar_grouping_ui on
-              it holds the one filter menu; Shared and grouped views hide it, and the
-              first list section takes its place. */}
+                  {/* Projects: one collapsible folder per project. Shared and grouped
+              views hide it. */}
                   {!grouped && !showShared && (
                     <SectionGroup
                       title="Projects"
                       collapsed={effectiveCollapsedSections.includes("Projects")}
                       onToggleCollapsed={() => effectiveToggleSectionCollapsed("Projects")}
-                      persistentHeaderAction={groupingUi ? sessionsFilterMenu : undefined}
-                      afterHeader={
-                        projectsSelecting ? (
-                          <BulkActionBar
-                            selectedIds={selectedIds}
-                            allConversations={
-                              unifiedSelection
-                                ? [...projectSessionPool, ...displayPagination.rows]
-                                : projectSessionPool
-                            }
-                            onDeselectAll={onDeselectAll}
-                            onExit={onExitSelectionMode}
-                            onProjectAssigned={expandProject}
-                          />
-                        ) : undefined
-                      }
                       headerAction={
                         !selectionMode ? (
-                          <>
-                            <ProjectHeaderActions
-                              hostId={defaultProjectHostId}
-                              hosts={hosts}
-                              hostsLoading={hostsLoading}
-                              menuShown={projectControls.menuShown}
-                              sortChoices={projectControls.sort}
-                              onSortChange={changeProjectSort}
-                              expansion={projectControls.expansion}
-                              onExpansion={runProjectExpansion}
-                              selectProjectSessions={selectEntry.projectMenuItem}
-                              onProjectCreated={expandProject}
-                              onEnterSelectionMode={() => onEnterSelectionMode("projects")}
-                            />
-                            {selectEntry.projectsHeaderButton && selectSessionsButton}
-                          </>
+                          <ProjectHeaderActions
+                            hostId={defaultProjectHostId}
+                            hosts={hosts}
+                            hostsLoading={hostsLoading}
+                            menuShown={projectControls.menuShown}
+                            sortChoices={projectControls.sort}
+                            onSortChange={changeProjectSort}
+                            expansion={projectControls.expansion}
+                            onExpansion={runProjectExpansion}
+                            selectProjectSessions={selectEntry.projectMenuItem}
+                            onProjectCreated={expandProject}
+                            onEnterSelectionMode={() => onEnterSelectionMode("projects")}
+                          />
                         ) : undefined
                       }
                     >
@@ -4347,7 +4351,7 @@ function ConversationList({
                     </SectionGroup>
                   )}
                   {/* Other owners' sessions, above the viewer's own. On the Shared
-                    filter it's the only list, so it takes the list controls. */}
+                    filter it's the only list, so it takes the header actions. */}
                   {(sections.shared.length > 0 || sharedListOnly) && (
                     <ConversationSection
                       title="Shared with me"
@@ -4358,9 +4362,7 @@ function ConversationList({
                       footer={sharedListOnly ? sessionStatus : undefined}
                       collapsed={effectiveCollapsedSections.includes("Shared")}
                       onToggleCollapsed={() => effectiveToggleSectionCollapsed("Shared")}
-                      afterHeader={sharedListOnly ? sessionsBulkBar : undefined}
                       headerAction={sharedListOnly ? sessionsHeaderActions : undefined}
-                      persistentHeaderAction={sharedListOnly ? sessionsFilterMenu : undefined}
                       headerStatus={sharedListOnly ? importStatus : undefined}
                       {...sessionRowProps}
                     />
@@ -4403,10 +4405,8 @@ function ConversationList({
                               }
                               collapsed={effectiveCollapsedSections.includes(group.title)}
                               onToggleCollapsed={() => effectiveToggleSectionCollapsed(group.title)}
-                              afterHeader={index === 0 ? sessionsBulkBar : undefined}
                               headerAction={index === 0 ? sessionsHeaderActions : undefined}
                               headerStatus={index === 0 ? importStatus : undefined}
-                              persistentHeaderAction={index === 0 ? sessionsFilterMenu : undefined}
                               reorderGroup={reorderable ? group.title : undefined}
                               {...sessionRowProps}
                             />
@@ -4420,12 +4420,8 @@ function ConversationList({
                           footer={sessionStatus}
                           collapsed={effectiveCollapsedSections.includes("Chats")}
                           onToggleCollapsed={() => effectiveToggleSectionCollapsed("Chats")}
-                          afterHeader={sessionsBulkBar}
                           headerAction={sessionsHeaderActions}
                           headerStatus={importStatus}
-                          persistentHeaderAction={
-                            groupingUi && !grouped ? undefined : sessionsFilterMenu
-                          }
                           reorderGroup={reorderable ? "Sessions" : undefined}
                           {...sessionRowProps}
                         />
