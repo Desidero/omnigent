@@ -104,6 +104,8 @@ def test_bundle_opts_into_the_inbox_tools_only() -> None:
     assert groups.pop("user_inbox") is True
     # Spaces stay on as a group for older runners' sake; a policy denies their tools instead.
     assert groups.pop("spaces") is True
+    # Likewise the link-rule tool, which the no_link_rules policy denies.
+    assert groups.pop("link_rules") is True
     assert not any(groups.values()), groups
     raw = yaml.safe_load(_BUNDLE.joinpath("config.yaml").read_text())
     assert set(raw["tool_groups"]) <= _GROUPS_RELEASED_RUNNERS_ACCEPT
