@@ -32,7 +32,10 @@ from omnigent.errors import ErrorCode, OmnigentError, restart_on_stale_cursor
 from omnigent.llms.context_window import fetch_model_pricing_with_provider
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.policies.base import Policy
-from omnigent.policies.builtins.safety import SCHEDULED_TASK_APPROVAL_TOOLS
+from omnigent.policies.builtins.safety import (
+    LINK_RULE_APPROVAL_TOOLS,
+    SCHEDULED_TASK_APPROVAL_TOOLS,
+)
 from omnigent.policies.function import resolve_function_policy
 from omnigent.policies.registry import function_policy_handler_allowed
 from omnigent.policies.schema import (
@@ -115,10 +118,21 @@ _CHECK_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
     ),
 )
 
+# Chat link rules run in every viewer's browser: each change asks first.
+_ASK_ON_LINK_RULE_CHANGE_SPEC = FunctionPolicySpec(
+    name="__ask_on_link_rule_change",
+    on=None,
+    function=FunctionRef(
+        path="omnigent.policies.builtins.safety.ask_on_link_rule_change",
+        arguments=None,
+    ),
+)
+
 # Appended after the session, agent, and admin policies (see _required_approval_specs).
 _REQUIRED_APPROVAL_SPECS: tuple[FunctionPolicySpec, ...] = (
     _ASK_ON_ADD_POLICY_SPEC,
     _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC,
+    _ASK_ON_LINK_RULE_CHANGE_SPEC,
 )
 
 
@@ -128,9 +142,9 @@ def _required_approval_specs(
     """
     The approval guards appended to *conversation*'s engine.
 
-    Adding a policy always asks. A session whose harness doesn't ask a person, in a
-    mode that skips approval, in an automatic mode, or in Pi, gets the scheduled-task
-    check instead of the review, so malformed changes are still refused.
+    Adding a policy and changing a link rule always ask. A session whose harness doesn't
+    ask a person, in a mode that skips approval, in an automatic mode, or in Pi, gets
+    the scheduled-task check instead of the review, so malformed changes are still refused.
 
     :param conversation: The refreshed conversation row, or ``None`` when there is none.
     :param harness: The harness the session runs, e.g. ``"claude-native"``.
@@ -139,7 +153,11 @@ def _required_approval_specs(
     from omnigent.server.scheduled.harness_settings import session_skips_scheduled_task_review
 
     if conversation is not None and session_skips_scheduled_task_review(conversation, harness):
-        return (_ASK_ON_ADD_POLICY_SPEC, _CHECK_SCHEDULED_TASK_CHANGE_SPEC)
+        return (
+            _ASK_ON_ADD_POLICY_SPEC,
+            _CHECK_SCHEDULED_TASK_CHANGE_SPEC,
+            _ASK_ON_LINK_RULE_CHANGE_SPEC,
+        )
     return _REQUIRED_APPROVAL_SPECS
 
 
@@ -511,10 +529,12 @@ def any_policies_apply(
         ``evaluate()`` would unconditionally return ALLOW/UNSPECIFIED.
     """
     # The engine appends the approval guards (_required_approval_specs), so their
-    # TOOL_CALL events must always reach it: never fast-path sys_add_policy
-    # or the scheduled-task mutation tools.
+    # TOOL_CALL events must always reach it: never fast-path sys_add_policy,
+    # the scheduled-task mutation tools or the link-rule tool.
     if phase == Phase.TOOL_CALL and (
-        tool_name == "sys_add_policy" or tool_name in SCHEDULED_TASK_APPROVAL_TOOLS
+        tool_name == "sys_add_policy"
+        or tool_name in SCHEDULED_TASK_APPROVAL_TOOLS
+        or tool_name in LINK_RULE_APPROVAL_TOOLS
     ):
         return True
     if spec.guardrails and spec.guardrails.policies:
