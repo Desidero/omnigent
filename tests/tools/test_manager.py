@@ -117,6 +117,9 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         # them unless the server offers the Inbox. Schema-only; runner-dispatched.
         "sys_user_inbox_post",
         "sys_user_inbox_list",
+        # The chat link-rule tool is auto-registered like the
+        # scheduled-task tools; every change asks the user first.
+        "sys_link_rules",
         # Embedded-browser tools are always auto-registered (framework-
         # owned) so any agent can drive the desktop app's browser without
         # the spec opting in. Schema-only; runner-dispatched.
@@ -1852,6 +1855,7 @@ _TOOL_GROUP_MEMBERS: dict[str, frozenset[str]] = {
     ),
     "files": frozenset({"sys_files_upload", "sys_files_list", "sys_files_download"}),
     "spaces": SPACE_TOOL_NAMES,
+    "link_rules": frozenset({"sys_link_rules"}),
 }
 
 
@@ -1894,7 +1898,7 @@ def test_tool_groups_all_false_keeps_the_load_bearing_tools() -> None:
     """
     names = _tool_names(_grouped_spec(**dict.fromkeys(_TOOL_GROUP_MEMBERS, False)))
     gated = frozenset().union(*_TOOL_GROUP_MEMBERS.values())
-    assert len(gated) == 38
+    assert len(gated) == 39
     assert not (gated & names)
     assert {
         "sys_session_list",
