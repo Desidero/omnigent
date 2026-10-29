@@ -115,6 +115,9 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         # them unless the server offers the Inbox. Schema-only; runner-dispatched.
         "sys_user_inbox_post",
         "sys_user_inbox_list",
+        # The chat link-rule tool is auto-registered like the
+        # scheduled-task tools; every change asks the user first.
+        "sys_link_rules",
         # Embedded-browser tools are always auto-registered (framework-
         # owned) so any agent can drive the desktop app's browser without
         # the spec opting in. Schema-only; runner-dispatched.
@@ -1849,6 +1852,7 @@ _TOOL_GROUP_MEMBERS: dict[str, frozenset[str]] = {
     ),
     "files": frozenset({"sys_files_upload", "sys_files_list", "sys_files_download"}),
     "spaces": SPACE_TOOL_NAMES,
+    "link_rules": frozenset({"sys_link_rules"}),
 }
 
 
@@ -1885,13 +1889,13 @@ def test_tool_groups_false_drops_only_that_group(group: str) -> None:
 
 def test_tool_groups_all_false_keeps_the_load_bearing_tools() -> None:
     """
-    With every group off, the 37 gated tools are gone but the session
+    With every group off, the 38 gated tools are gone but the session
     reads, ``sys_session_rename`` and ``sys_cancel_task`` stay: multi-agent
     participation and async handles depend on them, so they have no key.
     """
     names = _tool_names(_grouped_spec(**dict.fromkeys(_TOOL_GROUP_MEMBERS, False)))
     gated = frozenset().union(*_TOOL_GROUP_MEMBERS.values())
-    assert len(gated) == 37
+    assert len(gated) == 38
     assert not (gated & names)
     assert {
         "sys_session_list",
