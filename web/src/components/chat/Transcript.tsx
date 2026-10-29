@@ -57,6 +57,7 @@ import { useUserMessageNav } from "@/hooks/useUserMessageNav";
 import { useQuickPickPaletteEnabled } from "@/shell/screenCommands/useQuickPickPaletteCommands";
 import { ChatTasksPreview, hasTaskPreview } from "@/shell/ChatTasksPreview";
 import { setChatPaneTasksShown, useChatPaneTasksHost } from "@/shell/chatPaneToolbarHost";
+import { LinkRulesScope } from "@/components/chat/LinkRulesScope";
 import {
   RunnerStartingIndicator,
   McpStartupIndicator,
@@ -1709,4 +1710,14 @@ export function VirtualBubbleList({
   );
 }
 
-export const Transcript = memo(TranscriptImpl);
+/** {@link TranscriptImpl}, its references linked by the user's rules for the session. */
+function LinkedTranscript(props: TranscriptProps) {
+  const conversationId = useChatStore((s) => s.conversationId);
+  return (
+    <LinkRulesScope sessionId={conversationId}>
+      <TranscriptImpl {...props} />
+    </LinkRulesScope>
+  );
+}
+
+export const Transcript = memo(LinkedTranscript);
