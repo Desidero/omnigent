@@ -37,6 +37,7 @@ from omnigent.llms.context_window import fetch_model_pricing_with_provider
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.policies.base import Policy
 from omnigent.policies.builtins.safety import (
+    LINK_RULE_APPROVAL_TOOLS,
     PI_NATIVE_NO_ASK_TOOLS,
     SCHEDULED_TASK_APPROVAL_TOOLS,
     ask_on_scheduled_task_change,
@@ -193,10 +194,22 @@ def pi_ask_path_required_policies(tool_name: str) -> tuple[str, ...]:
     return (ASK_BEFORE_PI_BRIDGED_CHANGES_POLICY,)
 
 
+# Chat link rules run in every viewer's browser: each change asks first.
+_ASK_ON_LINK_RULE_CHANGE_SPEC = FunctionPolicySpec(
+    name="__ask_on_link_rule_change",
+    # Tool calls only: a policy that could see tool results makes the MCP proxy parse them.
+    on=[PhaseSelector(Phase.TOOL_CALL)],
+    function=FunctionRef(
+        path="omnigent.policies.builtins.safety.ask_on_link_rule_change",
+        arguments=None,
+    ),
+)
+
 # Appended after the session, agent, and admin policies (see _required_approval_specs).
 _REQUIRED_APPROVAL_SPECS: tuple[FunctionPolicySpec, ...] = (
     _ASK_ON_ADD_POLICY_SPEC,
     _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC,
+    _ASK_ON_LINK_RULE_CHANGE_SPEC,
 )
 
 
@@ -206,10 +219,10 @@ def _required_approval_specs(
     """
     The approval guards appended to *conversation*'s engine.
 
-    Adding a policy always asks. A session whose harness doesn't ask a person, in a
-    mode that skips approval, in an automatic mode, or in Pi without its ``ask`` mode,
-    gets the scheduled-task check instead of the review, so malformed changes are still
-    refused. Native Claude Code and Codex sessions otherwise keep the review for
+    Adding a policy and changing a link rule always ask. A session whose harness doesn't
+    ask a person, in a mode that skips approval, in an automatic mode, or in Pi without
+    its ``ask`` mode, gets the scheduled-task check instead of the review, so malformed
+    changes are still refused. Native Claude Code and Codex sessions otherwise keep the review for
     everything but a reminder. A Pi session in ``ask`` mode also asks, on its native
     tool hook before every tool but a read, and elsewhere before Pi's guarded bridged
     tools: filing on another board, terminal commands and new sessions.
@@ -227,13 +240,29 @@ def _required_approval_specs(
 
     review = scheduled_task_review(conversation, harness) if conversation is not None else "ask"
     if review == "check_sdk_mode":
-        specs = (_ASK_ON_ADD_POLICY_SPEC, _CHECK_SDK_SCHEDULED_TASK_CHANGE_SPEC)
+        specs = (
+            _ASK_ON_ADD_POLICY_SPEC,
+            _CHECK_SDK_SCHEDULED_TASK_CHANGE_SPEC,
+            _ASK_ON_LINK_RULE_CHANGE_SPEC,
+        )
     elif review == "check_updates":
-        specs = (_ASK_ON_ADD_POLICY_SPEC, _CHECK_SCHEDULED_TASK_UPDATES_SPEC)
+        specs = (
+            _ASK_ON_ADD_POLICY_SPEC,
+            _CHECK_SCHEDULED_TASK_UPDATES_SPEC,
+            _ASK_ON_LINK_RULE_CHANGE_SPEC,
+        )
     elif review == "check":
-        specs = (_ASK_ON_ADD_POLICY_SPEC, _CHECK_SCHEDULED_TASK_CHANGE_SPEC)
+        specs = (
+            _ASK_ON_ADD_POLICY_SPEC,
+            _CHECK_SCHEDULED_TASK_CHANGE_SPEC,
+            _ASK_ON_LINK_RULE_CHANGE_SPEC,
+        )
     elif canonicalize_harness(harness) in _UNREVIEWED_REMINDER_HARNESSES:
-        specs = (_ASK_ON_ADD_POLICY_SPEC, _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC)
+        specs = (
+            _ASK_ON_ADD_POLICY_SPEC,
+            _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC,
+            _ASK_ON_LINK_RULE_CHANGE_SPEC,
+        )
     else:
         specs = _REQUIRED_APPROVAL_SPECS
     if session_asks_before_pi_changes(conversation, harness):
@@ -645,6 +674,7 @@ def policy_build_needed(
     # unless configured policies require the full engine.
     if phase == Phase.TOOL_CALL and (
         tool_name == "sys_add_policy"
+        or tool_name in LINK_RULE_APPROVAL_TOOLS
         or (
             tool_name in SCHEDULED_TASK_APPROVAL_TOOLS and tool_name != "sys_scheduled_task_delete"
         )
