@@ -863,8 +863,8 @@ interface MdastNode {
   children?: MdastNode[];
 }
 
-// Text under these nodes is already a link (including
-// file links), code, or raw markup, so no rule rewrites it.
+// Text under these nodes is already a link (including file links), code, or raw
+// markup, so no rule rewrites it.
 const SKIPPED_PARENTS = new Set([
   "link",
   "linkReference",
@@ -974,9 +974,9 @@ function linkify(node: MdastNode, matchers: readonly LinkMatcher[], parked: Park
 }
 
 /**
- * Remark plugin applying link rules to text. It runs after file links have
- * become links, and never touches links, code or raw HTML, except the
- * references the built-in pull request links parked (`parked` says which).
+ * Remark plugin applying link rules to text. It never touches links, code or
+ * raw HTML, except the references the built-in pull request links parked
+ * (`parked` says which).
  */
 export function remarkLinkRules(
   matchers: readonly LinkMatcher[],
