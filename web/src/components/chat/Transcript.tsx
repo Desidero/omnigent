@@ -54,6 +54,7 @@ import { useQuickPickPaletteEnabled } from "@/shell/screenCommands/useQuickPickP
 import { ChatTasksPreview, hasTaskPreview } from "@/shell/ChatTasksPreview";
 import { setChatPaneTasksShown, useChatPaneTasksHost } from "@/shell/chatPaneToolbarHost";
 import { OpenItemsPanel } from "@/components/chat/OpenItemsPanel";
+import { LinkRulesScope } from "@/components/chat/LinkRulesScope";
 import {
   RunnerStartingIndicator,
   McpStartupIndicator,
@@ -796,7 +797,7 @@ function ItemLabelScope({
   return (
     <ItemLabelIndexContext.Provider value={index}>
       <ItemLabelSessionContext.Provider value={sessionId}>
-        {children}
+        <LinkRulesScope sessionId={sessionId}>{children}</LinkRulesScope>
       </ItemLabelSessionContext.Provider>
     </ItemLabelIndexContext.Provider>
   );
