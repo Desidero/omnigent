@@ -48,6 +48,7 @@ import { useTabsSidebar } from "@/shell/useTabsSidebar";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useProactiveAgentSettings } from "@/hooks/useProactiveAgentSettings";
+import { LinkRulesSettingsGroup } from "@/pages/settings/LinkRulesSettingsGroup";
 import {
   ArchiveRestoreIcon,
   AlertTriangleIcon,
@@ -2696,6 +2697,7 @@ function GeneralSection() {
         <SettingsGroup title="Notifications" testId="settings-group-notifications">
           <HoldNotificationsForBackgroundWorkControl />
         </SettingsGroup>
+        <LinkRulesSettingsGroup />
         <SettingsGroup title="Terminal" testId="settings-group-terminal">
           <TerminalClipboardControl />
         </SettingsGroup>
