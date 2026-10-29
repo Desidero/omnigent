@@ -1094,7 +1094,6 @@ function SessionReferenceLink({ href, children }: { href: string; children: Reac
   );
 }
 
-
 /** Routes session references to {@link SessionReferenceLink} and every other link to {@link WorkspaceFileLink}. */
 function ChatMarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
   if (props.href?.startsWith(SESSION_REFERENCE_HREF_PREFIX)) {
