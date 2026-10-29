@@ -41,9 +41,10 @@ import { defaultRemarkPlugins } from "streamdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
-import { unified } from "unified";
+import { type PluggableList, type Processor, unified } from "unified";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
 import { MessageResponse, useIsStreamingText } from "@/components/ai-elements/message";
+import { STREAMDOWN_PLUGINS } from "@/components/ai-elements/streamdown-security";
 import {
   parsePullRequestRefHref,
   pullRequestRefUrl,
@@ -108,6 +109,14 @@ import { getCurrentAuthorId } from "@/lib/identity";
 import { SessionImage } from "@/components/SessionImage";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
 import { relativeTime } from "@/lib/relativeTime";
+import {
+  LinkRuleMatchersContext,
+  SESSION_REFERENCE_HREF_PREFIX,
+  useLinkRulesKey,
+  parseSessionReference,
+  remarkLinkRules,
+  type ParkedReference,
+} from "@/lib/linkRules";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { keyedAttachments } from "@/lib/blocks";
 import { cn } from "@/lib/utils";
@@ -1434,7 +1443,57 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
   );
 }
 
-/** Routes item-label links to {@link ItemLabelChip} and every other link to {@link WorkspaceFileLink}. */
+/**
+ * Reads a message as the link rules do: through the remark plugins that run
+ * before them. Null for text that renders as plain text instead.
+ */
+function linkRulesReader(pluginsBeforeRules: PluggableList): (markdown: string) => unknown {
+  let processor: Processor | undefined;
+  return (markdown) => {
+    if (isPathologicalText(markdown)) return null;
+    // With the math syntax Streamdown parses: references inside math are not text.
+    processor ??= unified()
+      .use(remarkParse)
+      .use([STREAMDOWN_PLUGINS.math.remarkPlugin, ...pluginsBeforeRules]) as unknown as Processor;
+    return processor.runSync(processor.parse(markdown), markdown);
+  };
+}
+
+// A reference the built-in pull request links parked, as the link rules see it.
+const parkedPullRequestRef: ParkedReference = (url) => {
+  const reference = parsePullRequestRefHref(url);
+  if (reference === null) return null;
+  return reference.repo === null ? "bare" : "qualified";
+};
+
+/**
+ * A `session:<id>` or `session:<id>/<message id>` reference: opens that session
+ * in the app, scrolled to the message. Only link-rule providers, which sit
+ * under the router, produce these hrefs; anywhere else the text stays plain.
+ */
+function SessionReferenceLink({ href, children }: { href: string; children: React.ReactNode }) {
+  const linkRulesActive = useContext(LinkRuleMatchersContext).length > 0;
+  const reference = parseSessionReference(href);
+  if (!linkRulesActive || reference === null) return children;
+  const query = reference.messageId
+    ? `?${MESSAGE_QUERY_PARAM}=${encodeURIComponent(reference.messageId)}`
+    : "";
+  return (
+    <Link
+      to={`/c/${encodeURIComponent(reference.sessionId)}${query}`}
+      className={STREAMDOWN_LINK_CLASS}
+      data-streamdown="link"
+      title={reference.messageId ? "Open the message in its session" : "Open the session"}
+    >
+      {children}
+    </Link>
+  );
+}
+
+/**
+ * Routes item-label links to {@link ItemLabelChip}, session references to
+ * {@link SessionReferenceLink}, and every other link to {@link WorkspaceFileLink}.
+ */
 function ChatMarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
   if (props.href?.startsWith(ITEM_LABEL_HREF_PREFIX)) {
     return (
@@ -1442,6 +1501,9 @@ function ChatMarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a"
         {props.children}
       </ItemLabelChip>
     );
+  }
+  if (props.href?.startsWith(SESSION_REFERENCE_HREF_PREFIX)) {
+    return <SessionReferenceLink href={props.href}>{props.children}</SessionReferenceLink>;
   }
   return <MarkdownLink {...props} />;
 }
@@ -1917,7 +1979,11 @@ function remarkHtmlAsText() {
  * `<pre>` wrapper and Shiki highlighting. Overriding `code` here would replace
  * block rendering too, stripping `<pre>` and collapsing whitespace.
  *
- * Item labels (`[Q3]`) become {@link ItemLabelChip}s via `remarkItemLabels`.
+ * Item labels (`[Q3]`) become {@link ItemLabelChip}s via `remarkItemLabels`;
+ * after them, the user's link rules (from {@link LinkRuleMatchersContext})
+ * link the references left in plain text. They also read what the built-in
+ * pull request links parked: `PR #12` and `owner/repo#12` are theirs, and a
+ * bare `#12` no rule matches stays with the built-in links.
  *
  * When `breaks` is set, single newlines render as `<br>` (remark-breaks)
  * instead of collapsing to spaces per CommonMark. Used for user bubbles
@@ -1968,13 +2034,14 @@ export function FilePathAwareMessageResponse({
   }, [leadingCommand, componentOverrides]);
   const [videoRow, setVideoRow] = useState<HTMLElement | null>(null);
   const personMentionMarker = useMemo(() => `${PERSON_MENTION_TITLE_PREFIX}${randomUUID()}:`, []);
+  const linkMatchers = useContext(LinkRuleMatchersContext);
 
   // Extend (don't replace) Streamdown's defaults so remark-gfm survives.
-  const remarkPlugins = useMemo(
-    () => [
+  const pluginsBeforeRules = useMemo(
+    (): PluggableList => [
       ...Object.values(defaultRemarkPlugins),
-      // Before the leading command split: PR and label splitting rebuild text nodes,
-      // which would drop its `kbd` tag, and their new nodes have no source position.
+      // Before the leading command split: PR, label and link-rule splitting rebuild text
+      // nodes, which would drop its `kbd` tag, and their new nodes have no source position.
       ...(linkPullRequestRefs ? [remarkPullRequestRefs] : []),
       ...(mentionForms.length > 0
         ? [
@@ -1987,12 +2054,28 @@ export function FilePathAwareMessageResponse({
         : []),
       ...(literalHtml ? [remarkHtmlAsText] : []),
       remarkItemLabels,
+    ],
+    [literalHtml, linkPullRequestRefs, mentionForms, personMentionMarker],
+  );
+  const readForLinkRules = useMemo(() => linkRulesReader(pluginsBeforeRules), [pluginsBeforeRules]);
+  const remarkPlugins = useMemo(
+    () => [
+      ...pluginsBeforeRules,
+      ...(linkMatchers.length > 0
+        ? [
+            [remarkLinkRules, linkMatchers, parkedPullRequestRef] as [
+              typeof remarkLinkRules,
+              typeof linkMatchers,
+              ParkedReference,
+            ],
+          ]
+        : []),
       ...(leadingCommand !== undefined
         ? [[remarkLeadingCommand, leadingCommand] as [typeof remarkLeadingCommand, string]]
         : []),
       ...(breaks ? [remarkBreaks] : []),
     ],
-    [breaks, literalHtml, linkPullRequestRefs, mentionForms, personMentionMarker, leadingCommand],
+    [breaks, pluginsBeforeRules, linkMatchers, leadingCommand],
   );
   const finalRehypePlugins = useMemo(
     () => [
@@ -2034,6 +2117,12 @@ export function FilePathAwareMessageResponse({
     () => isString && isPathologicalText(throttledText),
     [isString, throttledText],
   );
+  const linkRulesKey = useLinkRulesKey(
+    isString ? normalizedText : null,
+    linkMatchers,
+    readForLinkRules,
+    parkedPullRequestRef,
+  );
   if (pathological) {
     return <PlainTextFallback text={children as string} className={props.className} />;
   }
@@ -2041,9 +2130,10 @@ export function FilePathAwareMessageResponse({
   return (
     <MessageVideoRowContext.Provider value={videoRow}>
       <MessageResponse
-        // Streamdown's memo ignores plugin changes, so a command published after
-        // the first render needs a fresh tree.
-        key={`${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}`}
+        // Streamdown's memo ignores plugin changes: remount when the link rules or the
+        // session's repository arrive after the message rendered, or a command or a
+        // mention form is published after the first render.
+        key={`${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}\n${linkRulesKey}`}
         {...props}
         components={components}
         remarkPlugins={remarkPlugins}
