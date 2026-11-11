@@ -407,7 +407,7 @@ import {
   useExtensionPrimaryNavEntries,
 } from "@/extensions/ExtensionPrimaryNavigation";
 import { useHiddenSidebarNavItems } from "@/lib/sidebarHiddenNavItems";
-import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
+import { PrimaryNavLink, PrimaryNavStrip, type PrimaryNavLayout } from "@/shell/PrimaryNavLink";
 import {
   SPACES_ICON,
   SPACES_PATH,
@@ -415,11 +415,7 @@ import {
   useFullScreenSpaceId,
 } from "@/spaces/ui/SpaceSidebarNav";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
-import {
-  PromotedNavCustomization,
-  PromotedNavItemMenu,
-  type PromotedNavItem,
-} from "./SidebarPromotedNav";
+import { PromotedNavCustomization, type PromotedNavItem } from "./SidebarPromotedNav";
 import { useExtensions } from "@/extensions/ExtensionProvider";
 import { extensionPathParts, resolveExtensionPageFromPath } from "@/extensions/catalog";
 import { type CreatedProject, NewProjectButton } from "./NewProjectButton";
@@ -1002,19 +998,23 @@ function InboxBadge({
   incomplete,
   capped,
   onActiveRow,
+  layout,
 }: {
   count: number;
   incomplete: boolean;
   capped: boolean;
   /** On the active row, whose --sidebar-active wash would double-composite under the badge. */
   onActiveRow: boolean;
+  /** In a cell the badge sits on its corner. */
+  layout: PrimaryNavLayout;
 }) {
   return (
     <span
       title={incomplete ? "Open Inbox to check older automations." : undefined}
       aria-label={inboxBadgeLabel(count, incomplete, capped)}
       className={cn(
-        "ml-auto inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[0.75em] font-medium text-[var(--sidebar-active-foreground)] tabular-nums",
+        layout === "cell" ? "absolute top-1 right-1" : "ml-auto",
+        "inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[0.75em] font-medium text-[var(--sidebar-active-foreground)] tabular-nums",
         onActiveRow ? "bg-transparent" : "bg-[var(--sidebar-active)]",
       )}
     >
@@ -1410,13 +1410,14 @@ function SidebarImpl({
     onNavClick(event);
   });
   // Null with nothing waiting, so a hidden Inbox puts a dot on More only when it has news.
-  const inboxBadge = (onActiveRow: boolean) =>
+  const inboxBadge = (onActiveRow: boolean, layout: PrimaryNavLayout = "row") =>
     inboxCount > 0 || inboxCountIncomplete ? (
       <InboxBadge
         count={inboxCount}
         incomplete={inboxCountIncomplete}
         capped={inboxCountCapped}
         onActiveRow={onActiveRow}
+        layout={layout}
       />
     ) : null;
   // The promoted rows available to this viewer, in sidebar order, for Edit sidebar and More.
@@ -1658,6 +1659,8 @@ function SidebarImpl({
     },
     [],
   );
+  // The phone drawer folds the primary nav into one strip; docked and desktop keep rows.
+  const navLayout: PrimaryNavLayout = mobileLayout && !sideBySide ? "cell" : "row";
   const closeSwipeEnabled = open && mobileLayout && dragProgress == null;
   const openSwipeEnabled = !open && !peek && mobileLayout && dragProgress == null;
   useSidebarSwipeToOpen({
@@ -2047,136 +2050,76 @@ function SidebarImpl({
 
             <div
               className={cn(
-                "flex flex-col gap-px px-2 pt-2 pb-0 max-md:pt-0",
+                "flex flex-col gap-px px-2 pt-2 max-md:pt-0",
+                navLayout === "row" ? "pb-0" : "pb-2",
                 SIDEBAR_ROW_MOBILE_INSET,
               )}
               data-testid="sidebar-primary-nav"
             >
-              {/* "New session" routes to the home composer ("/"), which now owns
-            session creation end-to-end (host/workspace/worktree chips +
-            send). Rendered as a Link so cmd/middle-click opens it in a new
-            tab; onNavClick still closes the sidebar on a plain mobile tap. */}
+              {/* Phone drawer: the core destinations share one strip of cells;
+            Spaces, Canvas, Usage and extension pages stay rows below it. */}
               <PromotedNavCustomization items={promotedNavItems} hidden={hiddenNavItems}>
-                {isNavItemShown("new-session") && (
-                  <PromotedNavItemMenu id="new-session" to="/">
-                    <Button
-                      asChild
-                      className={cn(
-                        // px-2, gap-2 and border-0 align the icon and label with folder rows.
-                        SIDEBAR_ROW,
-                        "group/new-session w-full justify-start border-0 font-normal mobile-touch-target",
-                        SIDEBAR_HOVER_HIGHLIGHT,
-                        isNewChatPage && SIDEBAR_ACTIVE_HIGHLIGHT,
-                      )}
-                      variant="ghost"
-                      data-testid="new-chat-button"
-                    >
-                      <Link
-                        to="/"
-                        componentId="sidebar.new_chat"
-                        aria-keyshortcuts={newSessionAriaShortcut()}
-                        onClick={onNewSessionClick}
-                      >
-                        <MessageCirclePlusIcon
-                          className={cn(
-                            "ui-icon",
-                            isNewChatPage
-                              ? "text-[var(--sidebar-active-foreground)]"
-                              : "text-muted-foreground",
-                          )}
-                        />
-                        New session
-                        <NewSessionShortcutHint />
-                      </Link>
-                    </Button>
-                  </PromotedNavItemMenu>
-                )}
-                {/* Keep Scheduled in the primary nav group with the same row treatment as New session. */}
-                {automationsEnabled && isNavItemShown("automations") && (
-                  <PromotedNavItemMenu id="automations" to="/tasks">
-                    <Button
-                      asChild
-                      className={cn(
-                        // Same shared nav-row construct as "New session" / "Inbox" so
-                        // the active-pill, hover, insets, icon column, and text weight
-                        // all match post-refactor.
-                        SIDEBAR_ROW,
-                        "w-full justify-start border-0 font-normal mobile-touch-target",
-                        SIDEBAR_HOVER_HIGHLIGHT,
-                        isTasksPage && SIDEBAR_ACTIVE_HIGHLIGHT,
-                      )}
-                      variant="ghost"
-                      data-testid="scheduled-tasks-nav"
-                    >
-                      <Link to="/tasks" onClick={onNavClick} componentId="sidebar.tasks">
-                        <ClockIcon
-                          className={cn(
-                            "ui-icon",
-                            isTasksPage
-                              ? "text-[var(--sidebar-active-foreground)]"
-                              : "text-muted-foreground",
-                          )}
-                        />
-                        Automations
-                      </Link>
-                    </Button>
-                  </PromotedNavItemMenu>
-                )}
-                {workflowsPageEnabled && isNavItemShown("workflows") && (
-                  <PromotedNavItemMenu id="workflows" to="/workflows">
-                    <Button
-                      asChild
-                      className={cn(
-                        SIDEBAR_ROW,
-                        "w-full justify-start border-0 font-normal mobile-touch-target",
-                        SIDEBAR_HOVER_HIGHLIGHT,
-                        isWorkflowsPage && SIDEBAR_ACTIVE_HIGHLIGHT,
-                      )}
-                      variant="ghost"
-                      data-testid="workflows-nav"
-                    >
-                      <Link to="/workflows" onClick={onNavClick} componentId="sidebar.workflows">
-                        <WorkflowIcon
-                          className={cn(
-                            "ui-icon",
-                            isWorkflowsPage
-                              ? "text-[var(--sidebar-active-foreground)]"
-                              : "text-muted-foreground",
-                          )}
-                        />
-                        Workflows
-                      </Link>
-                    </Button>
-                  </PromotedNavItemMenu>
-                )}
-                {isNavItemShown("inbox") && (
-                  <PromotedNavItemMenu id="inbox" to="/inbox">
-                    <Button
-                      asChild
-                      variant="ghost"
-                      className={cn(
-                        SIDEBAR_ROW,
-                        "w-full justify-start border-0 font-normal mobile-touch-target",
-                        SIDEBAR_HOVER_HIGHLIGHT,
-                        isInboxPage && SIDEBAR_ACTIVE_HIGHLIGHT,
-                      )}
-                      data-testid="inbox-button"
-                    >
-                      <Link to="/inbox" onClick={onNavClick} componentId="sidebar.inbox">
-                        <InboxIcon
-                          className={cn(
-                            "ui-icon",
-                            isInboxPage
-                              ? "text-[var(--sidebar-active-foreground)]"
-                              : "text-muted-foreground",
-                          )}
-                        />
-                        Inbox
-                        {inboxBadge(isInboxPage)}
-                      </Link>
-                    </Button>
-                  </PromotedNavItemMenu>
-                )}
+                <PrimaryNavStrip layout={navLayout}>
+                  {/* "New session" links to the home composer ("/"), so cmd/middle-click
+              opens a new tab; onNavClick still closes the sidebar on a plain mobile tap. */}
+                  {isNavItemShown("new-session") && (
+                    <PrimaryNavLink
+                      navItemId="new-session"
+                      to="/"
+                      label="New session"
+                      shortLabel="New"
+                      icon={MessageCirclePlusIcon}
+                      active={isNewChatPage}
+                      layout={navLayout}
+                      onClick={onNewSessionClick}
+                      componentId="sidebar.new_chat"
+                      testId="new-chat-button"
+                      ariaKeyShortcuts={newSessionAriaShortcut()}
+                      className="group/new-session"
+                      trailing={navLayout === "row" && <NewSessionShortcutHint />}
+                    />
+                  )}
+                  {automationsEnabled && isNavItemShown("automations") && (
+                    <PrimaryNavLink
+                      navItemId="automations"
+                      to="/tasks"
+                      label="Automations"
+                      icon={ClockIcon}
+                      active={isTasksPage}
+                      layout={navLayout}
+                      onClick={onNavClick}
+                      componentId="sidebar.tasks"
+                      testId="scheduled-tasks-nav"
+                    />
+                  )}
+                  {workflowsPageEnabled && isNavItemShown("workflows") && (
+                    <PrimaryNavLink
+                      navItemId="workflows"
+                      to="/workflows"
+                      label="Workflows"
+                      icon={WorkflowIcon}
+                      active={isWorkflowsPage}
+                      layout={navLayout}
+                      onClick={onNavClick}
+                      componentId="sidebar.workflows"
+                      testId="workflows-nav"
+                    />
+                  )}
+                  {isNavItemShown("inbox") && (
+                    <PrimaryNavLink
+                      navItemId="inbox"
+                      to="/inbox"
+                      label="Inbox"
+                      icon={InboxIcon}
+                      active={isInboxPage}
+                      layout={navLayout}
+                      onClick={onNavClick}
+                      componentId="sidebar.inbox"
+                      testId="inbox-button"
+                      trailing={inboxBadge(isInboxPage, navLayout)}
+                    />
+                  )}
+                </PrimaryNavStrip>
                 <SpaceSidebarNav
                   active={isSpacePage}
                   onNavigate={onNavClick}
@@ -2200,35 +2143,16 @@ function SidebarImpl({
                   hidden={hiddenNavItems}
                 />
                 {usagePageEnabled && isNavItemShown("usage") && (
-                  <PromotedNavItemMenu id="usage" to={navDestinations.usage.to}>
-                    <Button
-                      asChild
-                      variant="ghost"
-                      className={cn(
-                        SIDEBAR_ROW,
-                        "w-full justify-start border-0 font-normal mobile-touch-target",
-                        SIDEBAR_HOVER_HIGHLIGHT,
-                        isUsagePage && SIDEBAR_ACTIVE_HIGHLIGHT,
-                      )}
-                      data-testid="usage-nav"
-                    >
-                      <Link
-                        to={navDestinations.usage.to}
-                        onClick={onNavClick}
-                        componentId="sidebar.usage"
-                      >
-                        <WalletIcon
-                          className={cn(
-                            "ui-icon",
-                            isUsagePage
-                              ? "text-[var(--sidebar-active-foreground)]"
-                              : "text-muted-foreground",
-                          )}
-                        />
-                        Usage
-                      </Link>
-                    </Button>
-                  </PromotedNavItemMenu>
+                  <PrimaryNavLink
+                    navItemId="usage"
+                    to={navDestinations.usage.to}
+                    label="Usage"
+                    icon={WalletIcon}
+                    active={isUsagePage}
+                    onClick={onNavClick}
+                    componentId="sidebar.usage"
+                    testId="usage-nav"
+                  />
                 )}
               </PromotedNavCustomization>
             </div>
