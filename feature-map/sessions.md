@@ -635,6 +635,11 @@ the header menu), and each place is a separate entry point.
   a third of its width, or after a quick flick, closes it; a shorter drag springs
   back. List scrolling, row taps, long-press reordering and horizontal scrollers
   keep their own touch handling.
+- `mobile-primary-nav-strip`: on phone layouts, the drawer shows New session,
+  Automations, Workflows (when its page is on) and Inbox as one strip of
+  equal-width icon-over-label cells under the header instead of stacked rows.
+  Cells are at least 44px tall. Spaces, Canvas, Usage and extension pages stay
+  full-width rows below the strip.
 - `session-overview`: behind the `session_overview` release flag (off by
   default), the desktop chat header shows the session cost as a `$x.xx` chip
   beside the right-panel toggle, styled as selected while the card shows.
@@ -1322,6 +1327,17 @@ On a wide phone (an unfolded foldable, or landscape), the sidebar docks beside
 the chat; drag its right edge by finger or mouse to resize it. Dragging the edge
 on past the minimum width closes it, and it reopens at its earlier width.
 
+**Primary navigation on phones:** at phone width, open the sidebar drawer. New
+(named New session for screen readers), Automations, Workflows and Inbox share
+one strip under the header, in the order of the desktop rows; the current
+page's cell keeps the active highlight and the Inbox count sits on its cell's
+corner. Automations and Workflows appear only where their rows would, so the
+strip has two to four cells. The strip never scrolls; Spaces, Canvas, Usage and extension pages,
+when enabled, are ordinary rows directly below it. Tapping a cell or row opens
+the page and closes the drawer; a modifier-click leaves it open. The strip
+follows the overlay drawer; the desktop layout, and a mobile-layout window wide
+enough to show the sidebar beside the chat, keep the stacked rows.
+
 **Databricks Sandbox and Arclet sessions:** Fork is enabled in the header,
 sidebar menus, and message actions, and offers the same destinations as any
 other session: connected hosts and each offered sandbox provider. Sessions
@@ -1564,6 +1580,10 @@ feature overrides cannot enable unavailable ticket routes.
   These touch-drive the built SPA in desktop Chromium at a phone viewport with
   mocked APIs and a stubbed iOS bridge. Thresholds, multi-touch and long-press
   hand-off are covered in `web/src/hooks/useSidebarSwipeToClose.test.tsx`.
+- **`mobile-primary-nav-strip`:** component coverage only, in
+  `web/src/shell/Sidebar.mobileDrawer.test.tsx` (strip cells with and
+  without Automations and Workflows, Canvas and Usage as rows below the strip, active state, Inbox badge, drawer closing, rows on desktop and
+  side by side) and `web/src/shell/Sidebar.test.tsx` (extension pages as rows).
 - **`archive`:**
   `tests/e2e_ui/sessions/test_sidebar_bulk_actions.py::test_bulk_archive_moves_session_to_archived`,
   `tests/e2e_ui/sessions/test_archived_project_filter.py::test_archived_project_filter_narrows_and_resets`,
