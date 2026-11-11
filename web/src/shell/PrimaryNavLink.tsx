@@ -3,6 +3,7 @@ import { ChevronRightIcon, type LucideIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Link } from "@/lib/routing";
 import { cn } from "@/lib/utils";
+import { MOBILE_GLASS_SURFACE } from "./mobileGlass";
 import { SIDEBAR_ROW } from "./sidebarStyles";
 
 const HOVER_HIGHLIGHT = "hover:bg-muted hover:text-foreground dark:hover:bg-muted/50";
@@ -17,6 +18,32 @@ export interface PrimaryNavLinkDisclosure {
   label: string;
 }
 
+/** Full-width sidebar rows, or the icon-over-label cells of the phone drawer's strip. */
+export type PrimaryNavLayout = "row" | "cell";
+
+// Equal-width cells at least 44px tall.
+const CELL =
+  "h-auto min-h-11 min-w-0 flex-1 basis-0 flex-col gap-1 rounded-xl border-0 px-0.5 py-2.5 font-normal mobile-touch-target";
+
+/** On the phone drawer, wraps the always-on destinations in one strip; elsewhere they stay rows. */
+export function PrimaryNavStrip({
+  layout,
+  children,
+}: {
+  layout: PrimaryNavLayout;
+  children: ReactNode;
+}) {
+  if (layout === "row") return children;
+  return (
+    <div
+      data-testid="sidebar-primary-nav-strip"
+      className={cn("mb-1 flex gap-1 rounded-2xl p-1", MOBILE_GLASS_SURFACE)}
+    >
+      {children}
+    </div>
+  );
+}
+
 export interface PrimaryNavLinkProps {
   to: string;
   label: string;
@@ -29,9 +56,14 @@ export interface PrimaryNavLinkProps {
   /**
    * The chevron that folds the rows under the link. Like a project folder's header, the icon
    * turns into it on desktop hover, it trails the label on touch layouts, and Left and Right
-   * arrows collapse and expand; a click elsewhere on the link still navigates.
+   * arrows collapse and expand; a click elsewhere on the link still navigates. Rows only.
    */
   disclosure?: PrimaryNavLinkDisclosure;
+  layout?: PrimaryNavLayout;
+  /** Visible label in a cell; the accessible name stays `label`. */
+  shortLabel?: string;
+  className?: string;
+  ariaKeyShortcuts?: string;
 }
 
 export function PrimaryNavLink({
@@ -43,8 +75,15 @@ export function PrimaryNavLink({
   testId,
   onClick,
   trailing,
-  disclosure,
+  disclosure: disclosureProp,
+  layout = "row",
+  shortLabel,
+  className,
+  ariaKeyShortcuts,
 }: PrimaryNavLinkProps) {
+  const cell = layout === "cell";
+  const visibleLabel = cell ? (shortLabel ?? label) : label;
+  const disclosure = cell ? undefined : disclosureProp;
   const iconNode = (
     <Icon
       className={cn(
@@ -78,11 +117,13 @@ export function PrimaryNavLink({
       asChild
       variant="ghost"
       className={cn(
-        SIDEBAR_ROW,
-        "w-full justify-start border-0 font-normal mobile-touch-target",
+        cell
+          ? CELL
+          : [SIDEBAR_ROW, "w-full justify-start border-0 font-normal mobile-touch-target"],
         disclosure && "group",
         HOVER_HIGHLIGHT,
         active && ACTIVE_HIGHLIGHT,
+        className,
       )}
       data-testid={testId}
     >
@@ -93,6 +134,8 @@ export function PrimaryNavLink({
         componentId={componentId}
         aria-current={active ? "page" : undefined}
         aria-expanded={disclosure?.expanded}
+        aria-label={visibleLabel === label ? undefined : label}
+        aria-keyshortcuts={ariaKeyShortcuts}
       >
         {disclosure ? (
           <span className="relative flex size-4 shrink-0 items-center justify-center">
@@ -119,7 +162,14 @@ export function PrimaryNavLink({
         ) : (
           iconNode
         )}
-        {label}
+        {cell ? (
+          // 4px under the Appearance interface size (11px at the phone default).
+          <span className="max-w-full truncate text-[calc(var(--text-ui)-4px)] leading-tight tracking-tight">
+            {visibleLabel}
+          </span>
+        ) : (
+          label
+        )}
         {disclosure && (
           <span
             data-section-toggle
