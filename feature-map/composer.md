@@ -485,6 +485,14 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   beside New session (no space session yet), Reply keeps full screen and adds
   the quote to the message the **Create session** menu shows, after any text
   the viewer already has there.
+- `mobile-project-chip`: on phones the new-session composer's controls under
+  "Start a new session in" lead with a project chip naming the selected project
+  (with its icon) or "No project". Its menu lists No project, then every
+  project, with no search field; picking one sets `?project=<name>` and its
+  defaults prefill the composer, and No project removes only that parameter.
+  The draft text and attachments stay. Desktop names the project in the
+  heading instead and has no chip; Add nested agent and a project home's
+  composer have none either.
 
 ## How to get to it (user POV)
 
@@ -675,6 +683,9 @@ and opens the composer with its prompt`).
 - As the project owner with Factory and beta storage enabled, open **Project
   settings** and use **Slack channels · Beta** to page, link and unlink. Confirm
   changes save immediately and a channel-claim conflict preserves every field.
+- On a phone, type a draft, then tap the **No project** chip under "Start a new
+  session in" and pick a project. The chip shows its name, the composer takes
+  its defaults, and the draft stays. Pick **No project** to switch back.
 - Attach files or type `/` before the first send.
 - For a managed sandbox, submit a prompt and close the browser once the session
   URL appears, while provisioning is still in progress. Reopen that URL after
@@ -1346,6 +1357,11 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   the move, Escape closing the popover and its controls staying in the Open
   session menu, and `web/src/spaces/host/spaceSession.test.ts` and
   `SpaceFrame.test.tsx` the Reply paths.
+- **`mobile-project-chip`:** no browser-level coverage;
+  `web/src/shell/NewChatLandingScreen.mobileChrome.test.tsx` (project chip)
+  covers the label, the menu rows and which one is checked, setting and clearing `?project=`, and its
+  absence on desktop. Prefill after the switch is the `project-session-defaults`
+  path.
 
 ## Gotchas
 
