@@ -696,6 +696,31 @@ def smart_routing_spawn_note(harness: str) -> str:
     )
 
 
+def subagent_routing_spawn_note(harness: str) -> str:
+    """
+    Build the launch-time note for a session that routes only its sub-agents.
+
+    Such a session keeps the model the user picked, and its spawns stay in its
+    own model family, so no spawn is ever redirected to another harness. The
+    note says who picks the sub-agents' models and names the Omnigent tools
+    that start a child session, spelled as *harness* advertises them.
+
+    :param harness: Harness being launched, e.g. ``"claude-native"``.
+    :returns: Instructions to append to the session's system prompt.
+    """
+    create = mcp_tool_name(_SPAWN_TOOL, harness)
+    agent_list = mcp_tool_name(_AGENT_LIST_TOOL, harness)
+    return (
+        "Databricks Smart Routing is enabled for the sub-agents of this session: this "
+        "session keeps its own model, and Smart Routing chooses the model of each "
+        "sub-agent it starts, whether through your built-in spawn tool "
+        f"(Agent/Task/spawn_agent) or as an Omnigent child session with {create}. A "
+        "model you name for a sub-agent may be replaced by Smart Routing's pick. "
+        "Sub-agents stay in your own model family; use "
+        f"{agent_list} for the agent id. {_mcp_discovery_note(harness)}"
+    )
+
+
 def redirect_reason(
     harness: str,
     model: str,
