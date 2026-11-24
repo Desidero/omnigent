@@ -1,5 +1,6 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import type { ComponentProps } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -43,9 +44,15 @@ afterEach(() => {
   settingsRenders.count = 0;
 });
 
+// The picker reads the session snapshot for its sub-agent routing row.
+const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+const withQueryClient = ({ children }: { children: ReactNode }) => (
+  <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+);
+
 /** The open session's picker, as ChatPage's composer renders it, with `quick_pick_palette` on. */
 function renderOpenSessionPicker(paletteSettingsSource?: string) {
-  return render(openSessionPicker(paletteSettingsSource));
+  return render(openSessionPicker(paletteSettingsSource), { wrapper: withQueryClient });
 }
 
 function openSessionPicker(paletteSettingsSource?: string) {
@@ -165,6 +172,7 @@ it("shows and changes the given session, not the active conversation", async () 
         disabled={false}
       />
     </TooltipProvider>,
+    { wrapper: withQueryClient },
   );
   const openMenu = () => {
     fireEvent.keyDown(screen.getByTestId("composer-config-gear"), { key: "ArrowDown" });
