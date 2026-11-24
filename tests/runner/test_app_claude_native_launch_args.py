@@ -734,6 +734,33 @@ def test_routed_spawn_launch_args_gate_is_off_without_auto_harness() -> None:
     assert allowed == _ROUTED_SPAWN_ALLOWED_TOOLS
 
 
+@pytest.mark.parametrize("subagent_only", [True, False])
+def test_subagent_only_launch_gets_its_own_note_and_the_preapprovals(
+    subagent_only: bool,
+) -> None:
+    """Sub-agent routing on a picked model: the pre-approvals and a note saying
+    the session keeps its model; with the switch off, neither."""
+    from omnigent.inner.hook_scripts.subagent_router import (
+        smart_routing_spawn_note,
+        subagent_routing_spawn_note,
+    )
+
+    note, allowed = _routed_spawn_launch_args(False, subagent_only=subagent_only)
+    if not subagent_only:
+        assert (note, allowed) == (None, ())
+        return
+    assert note == subagent_routing_spawn_note("claude-native")
+    assert note != smart_routing_spawn_note("claude-native")
+    assert "keeps its own model" in note
+    assert "mcp__omnigent__sys_session_create" in note
+    assert "mcp__omnigent__sys_agent_list" in note
+    assert allowed == _ROUTED_SPAWN_ALLOWED_TOOLS
+    # An auto-harness session keeps upstream's note.
+    assert _routed_spawn_launch_args(True, subagent_only=True)[0] == smart_routing_spawn_note(
+        "claude-native"
+    )
+
+
 @pytest.mark.parametrize(
     ("args", "expected"),
     [

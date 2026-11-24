@@ -129,6 +129,42 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   independently of the project form. Conflicts and other failures retain the
   current list and form draft; unavailable or older servers make no Slack-link
   request.
+- `route-sub-agents`: on a server with Smart Routing, a Claude Code or Codex
+  session can keep the model picked for it and let Smart Routing choose the
+  model of each sub-agent it starts. Both model menus show **Route sub-agents**
+  at their top level, beside Smart Routing, as a checkbox with no explanation
+  under it, since its label and the trigger's note say what it does. In the
+  new-session composer it is usable beside a picked Claude Code or Codex model;
+  checking it creates the session with `subagent_routing_override: "on"` and
+  nothing else of Smart Routing, so the session's own model, effort and first
+  message are not routed. In the session the same row turns routing of later
+  spawns off and on. While it is on, the model menu's trigger (the composer chip,
+  and the session header on a phone, where a small network icon marks it) adds
+  **sub-agents routed**, and its tooltip a "Sub-agents: Routed by Smart Routing"
+  row. Spawns stay in the session's own model family, and a Claude Code spawn
+  takes a routed model only when the session has an alias for it, otherwise it
+  keeps the model it asked for. A session created with it is told in its
+  instructions that it keeps its own model while Smart Routing picks its
+  sub-agents', and it may call `sys_session_create`, `sys_agent_list`,
+  `sys_session_send` and `sys_read_inbox` without a permission prompt, as an
+  auto-harness Smart Routing session may. The row is hidden on a server without
+  Smart Routing. Where the server has it but the row can't be used, it stays in
+  place, unchecked and disabled, and says why under its label: an
+  inference profile is bound, the harness can't route its sub-agents (only
+  Claude Code and Codex can, from the new-session composer), Smart Routing can't
+  serve the harness on the selected host, Smart Routing already picks every
+  model (it is the session's model choice), or the session started without it
+  (the gate that routes the CLI's own sub-agents is installed at launch). It is
+  also hidden on a sub-agent session. If a session's switch is turned on
+  later through the API, the row says **Child sessions only**: Omnigent child
+  sessions are routed, the CLI's own sub-agents are not. Hosts need a build with
+  this option for the gate; an older host routes child sessions only. The API
+  refuses the switch on a sandbox with a bound inference profile
+  (`web/src/components/composer/SubagentRoutingItem.test.tsx`,
+  `web/src/components/composer/SessionHarnessPicker.test.tsx`,
+  `web/src/components/CostRoutingControl.test.tsx`,
+  `tests/runner/test_subagent_router_launch.py`,
+  `tests/runner/test_app_claude_native_launch_args.py`).
 - `config-cycle-hotkeys`: Ctrl+Alt+M cycles models and Ctrl+Alt+E cycles effort
   in both composers (Ctrl on every platform). The relevant menu briefly opens
   with the selected choice highlighted, preserving draft and input focus. In an

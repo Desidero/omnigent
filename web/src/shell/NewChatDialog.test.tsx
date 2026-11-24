@@ -11774,6 +11774,87 @@ describe("NewChatLandingScreen smart routing", () => {
     expect(body.reasoning_effort).toBeUndefined();
   });
 
+  // "Route sub-agents" keeps the model picked here for the session itself and
+  // lets the router pick only the models of the sub-agents it starts.
+  it.each([
+    ["Claude Code", "a1", "Opus 4.8", true],
+    // The Codex default row is its own pick and pins nothing.
+    ["Codex", "a2", "GPT-5.5", false],
+  ] as const)(
+    "sends subagent_routing_override 'on' beside a picked %s model",
+    async (_label, agentId, model, pinsModel) => {
+      authenticatedFetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => ({ id: "conv_subagent_routed" }),
+      } as unknown as Response);
+      renderLanding({ smart_routing_enabled: true });
+      await waitFor(() =>
+        expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("repo"),
+      );
+      openAgentModels(agentId);
+      pickPrimaryOption("model", model);
+      const row = screen.getByRole("menuitemcheckbox", { name: "Route sub-agents" });
+      // The row sits in the top-level menu, beside Smart Routing, not in the harness's submenu.
+      expect(
+        within(
+          screen
+            .getByTestId("new-chat-landing-agent-models")
+            .closest<HTMLElement>('[role="menu"]')!,
+        ).queryByRole("menuitemcheckbox", { name: "Route sub-agents" }),
+      ).toBeNull();
+      expect(row).toHaveAccessibleDescription("");
+      fireEvent.click(row);
+      expect(row).toHaveAttribute("aria-checked", "true");
+      closePrimaryPicker();
+      // The trigger says so.
+      expect(screen.getByTestId("new-chat-landing-agent-effort-value").textContent).toContain(
+        "sub-agents routed",
+      );
+
+      const { body } = await submitAndReadBody("refactor the auth module");
+      expect(body.agent_id).toBe(agentId);
+      expect(body.subagent_routing_override).toBe("on");
+      // The session's own model is the user's pick, never the router's.
+      expect(body.model_override !== undefined).toBe(pinsModel);
+      expect(body.cost_control_mode_override).toBeUndefined();
+      expect(body.smart_routing_message).toBeUndefined();
+      expect(body.harness_override).not.toBe("auto");
+    },
+  );
+
+  it("offers Route sub-agents only beside a model the user picks", async () => {
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_routed" }),
+    } as unknown as Response);
+    renderLanding({ smart_routing_enabled: true });
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("repo"),
+    );
+    openAgentModels("a1");
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Route sub-agents" }));
+    // Smart Routing routes the session and its sub-agents, so the row says so and is off.
+    pickPrimaryOption("model", "Smart Routing");
+    const row = screen.getByRole("menuitemcheckbox", { name: "Route sub-agents" });
+    expect(row).toHaveAttribute("aria-disabled", "true");
+    expect(row).toHaveAttribute("aria-checked", "false");
+    expect(row).toHaveAccessibleDescription(
+      "Smart Routing already picks every model here, sub-agents included.",
+    );
+    closePrimaryPicker();
+
+    const { body } = await submitAndReadBody();
+    expect(body.cost_control_mode_override).toBe("on");
+    expect(body.subagent_routing_override).toBeUndefined();
+  });
+
+  it("shows no Route sub-agents row on a server without Smart Routing", () => {
+    renderLanding({ smart_routing_enabled: false });
+    openAgentModels("a1");
+    expect(screen.getByTestId("new-chat-landing-agent-models")).toBeInTheDocument();
+    expect(screen.queryByRole("menuitemcheckbox", { name: "Route sub-agents" })).toBeNull();
+  });
+
   // The prompt rides along on a PINNED native create too, so the server routes
   // the model before the pane launches. Routing after the fact means holding
   // the first prompt inside the harness and replaying it, which the user sees
@@ -12153,8 +12234,11 @@ describe("NewChatLandingScreen Smart Routing harness row", () => {
     const heading = screen.getByText("Harnesses");
     expect(row.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(row).not.toHaveAttribute("data-disabled");
-    expect(row.nextElementSibling).toHaveAttribute("role", "separator");
-    expect(row.nextElementSibling?.nextElementSibling).toBe(heading);
+    // Route sub-agents shares the group, right under Smart Routing.
+    const subagents = row.nextElementSibling;
+    expect(subagents).toHaveAttribute("data-testid", "new-chat-landing-agent-subagent-routing");
+    expect(subagents?.nextElementSibling).toHaveAttribute("role", "separator");
+    expect(subagents?.nextElementSibling?.nextElementSibling).toBe(heading);
   });
 
   it.each([false, true])(
