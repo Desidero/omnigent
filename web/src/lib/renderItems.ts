@@ -98,6 +98,10 @@ export type RenderItem =
       explicitlyCancelled?: boolean;
       startedAt: number | null;
       duration: number | undefined;
+      /** Id of the persisted result item, when the output came from one. */
+      resultItemId?: string;
+      /** Stored output length when `output` is only a lean history page's preview. */
+      truncatedOutputLength?: number;
     }
   | {
       kind: "native_tool";
@@ -2092,6 +2096,11 @@ function toolItem(
     startedAt,
     duration,
     ...(result?.cancelled === true ? { explicitlyCancelled: true } : {}),
+    // Primitives only, so an unchanged tool stays shallow-equal across rebuilds.
+    ...(result?.ctx.itemId ? { resultItemId: result.ctx.itemId } : {}),
+    ...(result?.truncatedOutputLength !== undefined
+      ? { truncatedOutputLength: result.truncatedOutputLength }
+      : {}),
   };
 }
 
