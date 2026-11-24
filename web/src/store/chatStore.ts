@@ -1628,8 +1628,23 @@ export interface ChatActions {
    *
    * No-ops when `hasMoreHistory` is false, `loadingMoreHistory` is true,
    * or there is no active conversation / oldest-item cursor yet.
+   * `beforeLanding`, when given, is awaited between fetching the page and
+   * prepending it (the history loader holds a page while a touch scroll is
+   * moving); the page is dropped if its window or cursor moved meanwhile.
    */
-  loadMoreHistory: (sessionId?: string) => Promise<void>;
+  loadMoreHistory: (
+    sessionId?: string,
+    options?: { beforeLanding?: () => Promise<void> },
+  ) => Promise<void>;
+  /**
+   * Fetch older pages ahead of the window top without prepending them, so the
+   * `loadMoreHistory` calls that follow land them from memory. Keeps `pages`
+   * (default `HISTORY_PREFETCH_PAGES`) fetched ahead, a page still landing
+   * included; each cursor is fetched once, so a repeat call is a no-op.
+   */
+  prefetchMoreHistory: (sessionId?: string, options?: { pages?: number }) => void;
+  /** Whether the next older page has been fetched ahead and can land from memory. */
+  olderHistoryPageReady: (sessionId?: string) => boolean;
   /** Flash a bubble briefly; rapid calls reschedule so the latest target wins. */
   flashUserMessage: (itemId: string) => void;
   /** Queue an "@"-mention chip into the active composer from outside it. */
@@ -1703,6 +1718,135 @@ conversationRegistry.subscribeDisposed((id) => {
   // A stop for a conversation no longer on hand could only reach a turn it can't see.
   cancelPendingInterrupt(id);
 });
+
+/** Older pages a seeking scroll keeps fetched ahead of the window top, a page still landing included. */
+export const HISTORY_PREFETCH_PAGES = 2;
+
+type OlderHistoryPage = { generation: number; page: Promise<SessionItemsPage>; ready: boolean };
+
+// Older pages fetched ahead per conversation, keyed by the cursor each was
+// fetched for and the history window (generation) it belongs to. A page is
+// taken by the `loadMoreHistory` that lands it; `prefetchMoreHistory` walks the
+// chain from the window top, so each cursor goes on the wire once.
+const olderHistoryPages = new Map<string, Map<string, OlderHistoryPage>>();
+// The prefetch walk running per conversation, so repeated asks share it.
+const olderHistoryWalks = new Map<string, { cursor: string; generation: number; pages: number }>();
+// When a prefetch of a cursor last failed, per conversation: the loader asks on
+// every scroll event, so a failing cursor waits before a prefetch tries it again.
+const olderHistoryFailures = new Map<string, Map<string, number>>();
+/** How long a prefetch leaves a cursor alone after its fetch failed; the reader's own request does not wait. */
+const HISTORY_PREFETCH_RETRY_MS = 5_000;
+conversationRegistry.subscribeDisposed((id) => {
+  olderHistoryPages.delete(id);
+  olderHistoryWalks.delete(id);
+  olderHistoryFailures.delete(id);
+});
+
+function fetchOlderHistoryPage(conversationId: string, cursor: string): Promise<SessionItemsPage> {
+  return fetchSessionItemsPage(conversationId, {
+    olderThan: cursor,
+    limit: OLDER_HISTORY_PAGE_ITEMS,
+  });
+}
+
+/** The page above `cursor` in this window: the one already fetched, else a new fetch. */
+function olderHistoryPage(
+  conversationId: string,
+  cursor: string,
+  generation: number,
+): OlderHistoryPage {
+  const pages = olderHistoryPagesOf(conversationId);
+  // Pages of an earlier window are cursor-relative to it: never reuse them.
+  for (const [key, entry] of pages) if (entry.generation !== generation) pages.delete(key);
+  const existing = pages.get(cursor);
+  if (existing) return existing;
+  const entry: OlderHistoryPage = {
+    generation,
+    page: fetchOlderHistoryPage(conversationId, cursor),
+    ready: false,
+  };
+  pages.set(cursor, entry);
+  // A failed fetch is forgotten: the next ask for this cursor fetches it again.
+  entry.page.then(
+    () => {
+      entry.ready = true;
+    },
+    () => {
+      if (pages.get(cursor) === entry) pages.delete(cursor);
+    },
+  );
+  return entry;
+}
+
+/** The conversation's fetched pages; a conversation released and opened again gets a new map. */
+function olderHistoryPagesOf(conversationId: string): Map<string, OlderHistoryPage> {
+  let pages = olderHistoryPages.get(conversationId);
+  if (!pages) {
+    pages = new Map();
+    olderHistoryPages.set(conversationId, pages);
+  }
+  return pages;
+}
+
+/** Forget a page once it has landed or no longer fits, unless another page has taken its place. */
+function dropOlderHistoryPage(conversationId: string, cursor: string, entry: OlderHistoryPage): void {
+  const pages = olderHistoryPages.get(conversationId);
+  if (pages?.get(cursor) === entry) pages.delete(cursor);
+}
+
+/** Remember that a prefetch of `cursor` failed just now, forgetting failures old enough to retry. */
+function noteOlderHistoryFailure(conversationId: string, cursor: string): void {
+  const now = Date.now();
+  let failures = olderHistoryFailures.get(conversationId);
+  if (!failures) {
+    failures = new Map();
+    olderHistoryFailures.set(conversationId, failures);
+  }
+  for (const [key, failedAt] of failures) {
+    if (now - failedAt >= HISTORY_PREFETCH_RETRY_MS) failures.delete(key);
+  }
+  failures.set(cursor, now);
+}
+
+/** Fetch up to `count` pages above `cursor`, each once its cursor is known. */
+async function walkOlderHistory(
+  conversationId: string,
+  cursor: string,
+  generation: number,
+  count: number,
+): Promise<void> {
+  const walk = { cursor, generation, pages: count };
+  olderHistoryWalks.set(conversationId, walk);
+  const pages = olderHistoryPagesOf(conversationId);
+  // Released (and maybe opened again) since this walk began: leave the new one alone.
+  const released = () => olderHistoryPages.get(conversationId) !== pages;
+  try {
+    let next = cursor;
+    for (let fetched = 0; fetched < count; fetched++) {
+      const failedAt = olderHistoryFailures.get(conversationId)?.get(next);
+      if (failedAt !== undefined && Date.now() - failedAt < HISTORY_PREFETCH_RETRY_MS) return;
+      let page: SessionItemsPage;
+      try {
+        page = await olderHistoryPage(conversationId, next, generation).page;
+      } catch {
+        // Forgotten in `olderHistoryPage`; the reader's own request reports a failure.
+        if (released()) return;
+        if (setterForState(conversationId)?.historyGeneration !== generation) return;
+        noteOlderHistoryFailure(conversationId, next);
+        return;
+      }
+      olderHistoryFailures.get(conversationId)?.delete(next);
+      const current = setterForState(conversationId);
+      if (!current || isConversationDisposed(conversationId) || released()) return;
+      if (current.historyGeneration !== generation || !page.hasMore || page.items.length === 0) {
+        return;
+      }
+      next = page.items[0]!.id;
+    }
+  } finally {
+    if (olderHistoryWalks.get(conversationId) === walk) olderHistoryWalks.delete(conversationId);
+  }
+}
 
 // Reconnects share a binding; only one usage request may hydrate it at a time.
 const sessionUsageHydrations = new WeakSet<AbortController>();
@@ -4995,7 +5139,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     }
   },
 
-  loadMoreHistory: async (sessionId) => {
+  loadMoreHistory: async (sessionId, options) => {
     const conversationId = sessionId ?? get().conversationId;
     const conversation = sessionId ? conversationRegistry.peek(sessionId)?.getState() : get();
     if (!conversation) return;
@@ -5018,12 +5162,32 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       isConversationDisposed(conversationId) ||
       (setterForState(conversationId)?.historyGeneration ?? historyGeneration) !==
         historyGeneration;
+    // Shared with a prefetch walk, which can fetch the page above this one meanwhile.
+    let olderPage = olderHistoryPage(conversationId, oldestItemId, historyGeneration);
     try {
-      const { items, hasMore } = await fetchSessionItemsPage(conversationId, {
-        olderThan: oldestItemId,
-        limit: OLDER_HISTORY_PAGE_ITEMS,
-      });
+      let page: SessionItemsPage;
+      try {
+        page = await olderPage.page;
+      } catch {
+        if (stale()) return;
+        // One retry of its own (the failed fetch is forgotten): the request may
+        // have joined a prefetch, and one dropped request should not end scroll-up.
+        olderPage = olderHistoryPage(conversationId, oldestItemId, historyGeneration);
+        page = await olderPage.page;
+      }
+      const { items, hasMore } = page;
       if (stale()) return;
+      if (options?.beforeLanding) {
+        await options.beforeLanding();
+        if (stale()) return;
+        // The page is cursor-relative: it lands only on the window top it was fetched from.
+        if (setterForState(conversationId)?.oldestItemId !== oldestItemId) {
+          dropOlderHistoryPage(conversationId, oldestItemId, olderPage);
+          pageSet({ loadingMoreHistory: false });
+          return;
+        }
+      }
+      dropOlderHistoryPage(conversationId, oldestItemId, olderPage);
       const newBlocks = itemsToBlocks(items);
       pageSet((state) => {
         // Rebind hydration resets the cursor to the fresh window's top while
@@ -5055,6 +5219,32 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // would otherwise re-trigger the scroll listener on every scroll event.
       pageSet({ loadingMoreHistory: false, hasMoreHistory: false });
     }
+  },
+
+  prefetchMoreHistory: (sessionId, options) => {
+    const conversationId = sessionId ?? get().conversationId;
+    const conversation = sessionId ? conversationRegistry.peek(sessionId)?.getState() : get();
+    if (!conversation || !conversationId) return;
+    const { oldestItemId, hasMoreHistory, historyGeneration } = conversation;
+    if (!oldestItemId || !hasMoreHistory) return;
+    const pages = options?.pages ?? HISTORY_PREFETCH_PAGES;
+    const walk = olderHistoryWalks.get(conversationId);
+    if (
+      walk?.cursor === oldestItemId &&
+      walk.generation === historyGeneration &&
+      walk.pages >= pages
+    ) {
+      return;
+    }
+    void walkOlderHistory(conversationId, oldestItemId, historyGeneration, pages);
+  },
+
+  olderHistoryPageReady: (sessionId) => {
+    const conversationId = sessionId ?? get().conversationId;
+    const conversation = sessionId ? conversationRegistry.peek(sessionId)?.getState() : get();
+    if (!conversation || !conversationId || !conversation.oldestItemId) return false;
+    const entry = olderHistoryPages.get(conversationId)?.get(conversation.oldestItemId);
+    return entry?.ready === true && entry.generation === conversation.historyGeneration;
   },
 }));
 

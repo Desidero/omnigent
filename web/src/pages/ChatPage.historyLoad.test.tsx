@@ -1,7 +1,12 @@
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { Profiler, useEffect, useState } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { UserMessageBlock } from "@/lib/blocks";
+import {
+  HISTORY_OPEN_PREFETCH_DELAY_MS,
+  SEEK_ITEMS_PER_GESTURE,
+} from "@/components/chat/chatBubbleParts";
+import { OLDER_HISTORY_PAGE_ITEMS } from "@/lib/sessionsApi";
 import { TRANSCRIPT_SCROLLBAR_DRAG_EVENT } from "@/pages/TranscriptScrollbar";
 import { useChatStore } from "@/store/chatStore";
 import { TranscriptFollow } from "@/components/chat/transcriptFollow";
@@ -20,6 +25,8 @@ vi.mock("@/components/chat/transcriptFollow", async (importOriginal) => {
 });
 
 const originalLoadMoreHistory = useChatStore.getState().loadMoreHistory;
+const originalPrefetchMoreHistory = useChatStore.getState().prefetchMoreHistory;
+const originalOlderHistoryPageReady = useChatStore.getState().olderHistoryPageReady;
 
 function userBlock(id: string, text = id): UserMessageBlock {
   return {
@@ -93,12 +100,19 @@ describe("HistoryAutoLoader", () => {
       loadingMoreHistory: false,
       oldestItemId: "item_2",
       historyGeneration: 0,
+      // A seeking gesture also prefetches; keep that off the network here.
+      prefetchMoreHistory: vi.fn(),
+      olderHistoryPageReady: vi.fn(() => false),
     });
   });
 
   afterEach(() => {
     cleanup();
-    useChatStore.setState({ loadMoreHistory: originalLoadMoreHistory });
+    useChatStore.setState({
+      loadMoreHistory: originalLoadMoreHistory,
+      prefetchMoreHistory: originalPrefetchMoreHistory,
+      olderHistoryPageReady: originalOlderHistoryPageReady,
+    });
     vi.unstubAllGlobals();
     vi.useRealTimers();
   });
@@ -585,6 +599,35 @@ describe("HistoryAutoLoader", () => {
     expect(loadMoreHistory.mock.calls.length).toBeLessThanOrEqual(31);
   });
 
+  it("does not carry a gesture into a conversation switched to with the same generation", () => {
+    const loadMoreHistory = vi.fn(async () => {
+      useChatStore.setState({ loadingMoreHistory: true });
+    });
+    useChatStore.setState({ hasMoreHistory: true, loadMoreHistory });
+    const scrollRoot = document.createElement("div");
+    const metrics = { scrollTop: 500, scrollHeight: 1000 };
+    setScrollMetrics(scrollRoot, metrics);
+    transcriptScroll.el = scrollRoot;
+
+    render(<HistoryAutoLoader rowCount={1} />);
+    fireEvent.wheel(scrollRoot, { deltaY: -120 });
+    metrics.scrollTop = 100;
+    fireEvent.scroll(scrollRoot);
+    expect(loadMoreHistory).toHaveBeenCalledTimes(1);
+
+    // A warm switch keeps each conversation's own generation: both are 0 here.
+    act(() => {
+      useChatStore.setState({
+        conversationId: "session-2",
+        hasMoreHistory: true,
+        loadingMoreHistory: false,
+        oldestItemId: "other_5",
+      });
+    });
+    fireEvent.scroll(scrollRoot);
+    expect(loadMoreHistory).toHaveBeenCalledTimes(1);
+  });
+
   it("opens a new window with a fresh gesture budget", () => {
     const loadMoreHistory = vi.fn(async () => {
       useChatStore.setState({ loadingMoreHistory: true });
@@ -715,14 +758,174 @@ describe("HistoryAutoLoader", () => {
       stalled = loadMoreHistory.mock.calls.length === before;
     }
     expect(stalled).toBe(true);
-    expect(loadMoreHistory.mock.calls.length).toBeLessThanOrEqual(31);
-    expect(loadMoreHistory.mock.calls.length).toBeGreaterThan(10);
+    // The gesture's first page is free; the item budget bounds the chained ones.
+    const chainedPages = Math.ceil(SEEK_ITEMS_PER_GESTURE / OLDER_HISTORY_PAGE_ITEMS);
+    expect(loadMoreHistory.mock.calls.length).toBe(chainedPages + 1);
 
     // The next flick, after a quiet gap, is a new gesture and continues from there.
     now += 1000;
     fireEvent.wheel(scrollRoot, { deltaY: -120 });
     nowSpy.mockRestore();
-    expect(loadMoreHistory.mock.calls.length).toBe(32);
+    expect(loadMoreHistory.mock.calls.length).toBe(chainedPages + 2);
+  });
+
+  it("prefetches the page a finger-armed request is waiting to land", () => {
+    // The landing waits for the pane to settle (see the hold tests); the page
+    // itself need not — by the time the pane is still it is in memory.
+    let now = 1000;
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => now);
+    const loadMoreHistory = vi.fn(async () => {
+      useChatStore.setState({ loadingMoreHistory: true });
+    });
+    const prefetchMoreHistory = vi.fn();
+    useChatStore.setState({
+      hasMoreHistory: true,
+      oldestItemId: "item_50",
+      loadMoreHistory,
+      prefetchMoreHistory,
+    });
+    const scrollRoot = document.createElement("div");
+    setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 400, clientHeight: 800 });
+    transcriptScroll.el = scrollRoot;
+
+    render(<HistoryAutoLoader rowCount={1} />);
+    // The open alone asks for nothing.
+    expect(prefetchMoreHistory).not.toHaveBeenCalled();
+
+    fireEvent.touchStart(scrollRoot, { touches: [{ clientY: 300 }] });
+    fireEvent.scroll(scrollRoot);
+    fireEvent.touchMove(scrollRoot, { touches: [{ clientY: 360 }] });
+    // Still moving: the landing is held, but the page is already on the wire.
+    expect(prefetchMoreHistory).toHaveBeenCalled();
+    expect(loadMoreHistory).not.toHaveBeenCalled();
+
+    now += 200;
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(loadMoreHistory).toHaveBeenCalledTimes(1);
+
+    // The page lands with the pane still near the top: the one after it is
+    // fetched ahead of the gesture's next page.
+    prefetchMoreHistory.mockClear();
+    act(() => {
+      useChatStore.setState({ loadingMoreHistory: false, oldestItemId: "item_40" });
+    });
+    expect(prefetchMoreHistory).toHaveBeenCalled();
+    nowSpy.mockRestore();
+  });
+
+  it("prefetches only for a gesture that asked for older history", () => {
+    const loadMoreHistory = vi.fn(async () => {});
+    const prefetchMoreHistory = vi.fn();
+    useChatStore.setState({ hasMoreHistory: true, loadMoreHistory, prefetchMoreHistory });
+    const scrollRoot = document.createElement("div");
+    const metrics = { scrollTop: 300, scrollHeight: 4000, clientHeight: 800 };
+    setScrollMetrics(scrollRoot, metrics);
+    transcriptScroll.el = scrollRoot;
+
+    render(<HistoryAutoLoader rowCount={1} />);
+    // The pane moving near the top on its own is not a request.
+    fireEvent.scroll(scrollRoot);
+    expect(prefetchMoreHistory).not.toHaveBeenCalled();
+
+    // A wheel-up inside the threshold asks: the page is fetched and landed.
+    fireEvent.wheel(scrollRoot, { deltaY: -120 });
+    expect(prefetchMoreHistory).toHaveBeenCalledTimes(1);
+    expect(loadMoreHistory).toHaveBeenCalledTimes(1);
+
+    // Wheeling back down withdraws: later movement near the top prefetches nothing.
+    prefetchMoreHistory.mockClear();
+    fireEvent.wheel(scrollRoot, { deltaY: 120 });
+    metrics.scrollTop = 200;
+    fireEvent.scroll(scrollRoot);
+    expect(prefetchMoreHistory).not.toHaveBeenCalled();
+  });
+
+  it("starts the prefetch farther from the top than a page lands", () => {
+    const loadMoreHistory = vi.fn(async () => {});
+    const prefetchMoreHistory = vi.fn();
+    useChatStore.setState({ hasMoreHistory: true, loadMoreHistory, prefetchMoreHistory });
+    const scrollRoot = document.createElement("div");
+    const metrics = { scrollTop: 9000, scrollHeight: 20000, clientHeight: 1000 };
+    setScrollMetrics(scrollRoot, metrics);
+    transcriptScroll.el = scrollRoot;
+
+    render(<HistoryAutoLoader rowCount={1} />);
+    fireEvent.wheel(scrollRoot, { deltaY: -120 });
+    // Six viewports from the top: too far for either.
+    metrics.scrollTop = 6000;
+    fireEvent.scroll(scrollRoot);
+    expect(prefetchMoreHistory).not.toHaveBeenCalled();
+
+    // Four viewports: the pages go on the wire, nothing lands yet.
+    metrics.scrollTop = 4000;
+    fireEvent.scroll(scrollRoot);
+    expect(prefetchMoreHistory).toHaveBeenCalled();
+    expect(loadMoreHistory).not.toHaveBeenCalled();
+
+    // Two viewports: the page lands.
+    metrics.scrollTop = 2000;
+    fireEvent.scroll(scrollRoot);
+    expect(loadMoreHistory).toHaveBeenCalledTimes(1);
+  });
+
+  it("prefetches one page a moment after a short window opens", () => {
+    const loadMoreHistory = vi.fn(async () => {});
+    const prefetchMoreHistory = vi.fn();
+    useChatStore.setState({ hasMoreHistory: true, loadMoreHistory, prefetchMoreHistory });
+    const scrollRoot = document.createElement("div");
+    // The reader opens at the end, under three viewports of history.
+    setScrollMetrics(scrollRoot, { scrollTop: 2400, scrollHeight: 3200, clientHeight: 800 });
+    transcriptScroll.el = scrollRoot;
+
+    render(<HistoryAutoLoader rowCount={1} />);
+    act(() => {
+      vi.advanceTimersByTime(HISTORY_OPEN_PREFETCH_DELAY_MS - 1);
+    });
+    expect(prefetchMoreHistory).not.toHaveBeenCalled();
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(prefetchMoreHistory).toHaveBeenCalledTimes(1);
+    expect(prefetchMoreHistory).toHaveBeenCalledWith(undefined, { pages: 1 });
+    // Nothing lands on its own.
+    act(() => {
+      vi.advanceTimersByTime(10 * HISTORY_OPEN_PREFETCH_DELAY_MS);
+    });
+    expect(prefetchMoreHistory).toHaveBeenCalledTimes(1);
+    expect(loadMoreHistory).not.toHaveBeenCalled();
+  });
+
+  it("does not prefetch on open when the window reaches far above the reader", () => {
+    const prefetchMoreHistory = vi.fn();
+    useChatStore.setState({ hasMoreHistory: true, prefetchMoreHistory });
+    const scrollRoot = document.createElement("div");
+    setScrollMetrics(scrollRoot, { scrollTop: 9000, scrollHeight: 9800, clientHeight: 800 });
+    transcriptScroll.el = scrollRoot;
+
+    render(<HistoryAutoLoader rowCount={1} />);
+    act(() => {
+      vi.advanceTimersByTime(2 * HISTORY_OPEN_PREFETCH_DELAY_MS);
+    });
+    expect(prefetchMoreHistory).not.toHaveBeenCalled();
+  });
+
+  it("does not prefetch on open for a conversation left before the delay", () => {
+    const prefetchMoreHistory = vi.fn();
+    useChatStore.setState({ hasMoreHistory: true, prefetchMoreHistory });
+    const scrollRoot = document.createElement("div");
+    setScrollMetrics(scrollRoot, { scrollTop: 400, scrollHeight: 1200, clientHeight: 800 });
+    transcriptScroll.el = scrollRoot;
+
+    render(<HistoryAutoLoader rowCount={1} />);
+    act(() => {
+      useChatStore.setState({ conversationId: "session-2", hasMoreHistory: false });
+    });
+    act(() => {
+      vi.advanceTimersByTime(2 * HISTORY_OPEN_PREFETCH_DELAY_MS);
+    });
+    expect(prefetchMoreHistory).not.toHaveBeenCalled();
   });
 
   it("ignores a wheel-down, which is not a request for older history", () => {
@@ -813,8 +1016,11 @@ describe("HistoryAutoLoader", () => {
     expect(loadMoreHistory).toHaveBeenCalledTimes(1);
 
     // Page after page folds into the turn already on screen and shows the
-    // reader nothing; each settle asks for the next.
-    for (const cursor of ["item_49", "item_48", "item_47", "item_46", "item_45"]) {
+    // reader nothing; each settle asks for the next. Stop one page short of
+    // the gesture's budget so the row, not the budget, ends the seek.
+    const chainedPages = Math.ceil(SEEK_ITEMS_PER_GESTURE / OLDER_HISTORY_PAGE_ITEMS);
+    const cursors = Array.from({ length: chainedPages - 1 }, (_, index) => `item_${49 - index}`);
+    for (const cursor of cursors) {
       const before = loadMoreHistory.mock.calls.length;
       act(() => {
         useChatStore.setState({ loadingMoreHistory: false, oldestItemId: cursor });
@@ -829,7 +1035,7 @@ describe("HistoryAutoLoader", () => {
     // standalone, the store notification renders on its own, so the row first.
     rerender(<HistoryAutoLoader rowCount={2} />);
     act(() => {
-      useChatStore.setState({ loadingMoreHistory: false, oldestItemId: "item_44" });
+      useChatStore.setState({ loadingMoreHistory: false, oldestItemId: "item_10" });
     });
     expect(loadMoreHistory).toHaveBeenCalledTimes(before);
   });
@@ -912,6 +1118,214 @@ describe("HistoryAutoLoader", () => {
     expect(loadMoreHistory).toHaveBeenCalledTimes(1);
   });
 
+  /**
+   * A `loadMoreHistory` whose page arrives when the test says, then waits for
+   * the loader's landing gate like the store's does.
+   */
+  function heldPageLoad() {
+    let arrive!: () => void;
+    const arrived = new Promise<void>((resolve) => {
+      arrive = resolve;
+    });
+    const landed = vi.fn();
+    const loadMoreHistory = vi.fn(
+      async (_sessionId?: string, options?: { beforeLanding?: () => Promise<void> }) => {
+        useChatStore.setState({ loadingMoreHistory: true });
+        await arrived;
+        await options?.beforeLanding?.();
+        landed();
+      },
+    );
+    return {
+      loadMoreHistory,
+      landed,
+      arrive: async () => {
+        arrive();
+        await act(async () => {});
+      },
+    };
+  }
+
+  /** A pane near the top, with the loader on it and the clock under the test's control. */
+  function touchPane(load: ReturnType<typeof heldPageLoad>) {
+    const clock = { now: 1000 };
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => clock.now);
+    onTestFinished(() => nowSpy.mockRestore());
+    useChatStore.setState({
+      hasMoreHistory: true,
+      oldestItemId: "item_50",
+      loadMoreHistory: load.loadMoreHistory,
+    });
+    const el = document.createElement("div");
+    // Attached, so touch events reach the document as they do in the app.
+    document.body.append(el);
+    onTestFinished(() => el.remove());
+    const metrics = { scrollTop: 100, scrollHeight: 4000, clientHeight: 800 };
+    setScrollMetrics(el, metrics);
+    transcriptScroll.el = el;
+    render(<HistoryAutoLoader rowCount={1} />);
+    const pass = async (ms: number) => {
+      clock.now += ms;
+      await act(async () => {
+        vi.advanceTimersByTime(ms);
+      });
+    };
+    // A finger drag up that comes to rest asks for the page.
+    fireEvent.touchStart(el, { touches: [{ clientY: 300 }] });
+    fireEvent.scroll(el);
+    fireEvent.touchMove(el, { touches: [{ clientY: 360 }] });
+    fireEvent.touchEnd(el, { touches: [] });
+    return { el, metrics, clock, pass };
+  }
+
+  it("holds a page that arrives during a second fling until the pane settles", async () => {
+    const load = heldPageLoad();
+    const pane = touchPane(load);
+    await pane.pass(200);
+    expect(load.loadMoreHistory).toHaveBeenCalledTimes(1);
+
+    // The reader flicks again before the page arrives.
+    fireEvent.touchStart(pane.el, { touches: [{ clientY: 300 }] });
+    fireEvent.touchMove(pane.el, { touches: [{ clientY: 420 }] });
+    fireEvent.scroll(pane.el);
+    await load.arrive();
+    expect(load.landed).not.toHaveBeenCalled();
+
+    // Finger up, momentum still carrying the pane.
+    fireEvent.touchEnd(pane.el, { touches: [] });
+    for (let tick = 0; tick < 5; tick++) {
+      await pane.pass(40);
+      fireEvent.scroll(pane.el);
+    }
+    expect(load.landed).not.toHaveBeenCalled();
+
+    // Quiet for the settle window: the page lands.
+    await pane.pass(200);
+    expect(load.landed).toHaveBeenCalledTimes(1);
+  });
+
+  it("holds a fetched page while a finger rests on the pane", async () => {
+    const load = heldPageLoad();
+    const pane = touchPane(load);
+    await pane.pass(200);
+    fireEvent.touchStart(pane.el, { touches: [{ clientY: 300 }] });
+    await load.arrive();
+    await pane.pass(2_000);
+    expect(load.landed).not.toHaveBeenCalled();
+
+    // The pane has been still all along: lifting the finger lands it at once.
+    fireEvent.touchEnd(pane.el, { touches: [] });
+    await act(async () => {});
+    expect(load.landed).toHaveBeenCalledTimes(1);
+  });
+
+  it("holds a fetched page while the pane bounces past the top", async () => {
+    const load = heldPageLoad();
+    const pane = touchPane(load);
+    await pane.pass(200);
+    pane.metrics.scrollTop = -40;
+    fireEvent.scroll(pane.el);
+    await load.arrive();
+    await pane.pass(500);
+    expect(load.landed).not.toHaveBeenCalled();
+
+    // The bounce ends back at the top: the page lands once that settles.
+    pane.metrics.scrollTop = 0;
+    fireEvent.scroll(pane.el);
+    expect(load.landed).not.toHaveBeenCalled();
+    await pane.pass(200);
+    expect(load.landed).toHaveBeenCalledTimes(1);
+  });
+
+  it("lands a held page once the pane rests a fraction of a pixel past its end", async () => {
+    const load = heldPageLoad();
+    const pane = touchPane(load);
+    await pane.pass(200);
+    // Settled, with the fractional offset a zoomed page reports at its end.
+    pane.metrics.scrollTop = 3200.4;
+    fireEvent.scroll(pane.el);
+    await load.arrive();
+    await pane.pass(200);
+    expect(load.landed).toHaveBeenCalledTimes(1);
+  });
+
+  it("lands a held page when the last finger lifts outside the pane", async () => {
+    const load = heldPageLoad();
+    const pane = touchPane(load);
+    await pane.pass(200);
+    fireEvent.touchStart(pane.el, { touches: [{ clientY: 300 }] });
+    await load.arrive();
+    // The pane's finger lifts while another rests elsewhere, then that one lifts.
+    fireEvent.touchEnd(pane.el, { touches: [{ clientY: 50 }] });
+    expect(load.landed).not.toHaveBeenCalled();
+    fireEvent.touchEnd(document.body, { touches: [] });
+    await act(async () => {});
+    expect(load.landed).toHaveBeenCalledTimes(1);
+  });
+
+  it("lands a held page when the finger lifts from a node the page removed", async () => {
+    const load = heldPageLoad();
+    const pane = touchPane(load);
+    await pane.pass(200);
+    // The finger rests on a node that a streaming update then replaces.
+    const target = document.createElement("span");
+    pane.el.append(target);
+    fireEvent.touchStart(target, { touches: [{ clientY: 300 }] });
+    await load.arrive();
+    target.remove();
+    // A detached node's touchend never reaches the document.
+    fireEvent.touchEnd(target, { touches: [] });
+    await act(async () => {});
+    expect(load.landed).toHaveBeenCalledTimes(1);
+  });
+
+  it("lands a held page when a first finger lifts last from a node the page removed", async () => {
+    const load = heldPageLoad();
+    const pane = touchPane(load);
+    await pane.pass(200);
+    const target = document.createElement("span");
+    pane.el.append(target);
+    fireEvent.touchStart(target, { touches: [{ clientY: 300 }] });
+    fireEvent.touchStart(pane.el, { touches: [{ clientY: 300 }, { clientY: 350 }] });
+    await load.arrive();
+    target.remove();
+    fireEvent.touchEnd(pane.el, { touches: [{ clientY: 300 }] });
+    fireEvent.touchEnd(target, { touches: [] });
+    await act(async () => {});
+    expect(load.landed).toHaveBeenCalledTimes(1);
+  });
+
+  it("lands a held page once a new touch starts, when the last one's end was lost", async () => {
+    const load = heldPageLoad();
+    const pane = touchPane(load);
+    await pane.pass(200);
+    fireEvent.touchStart(pane.el, { touches: [{ clientY: 300 }] });
+    await load.arrive();
+    await pane.pass(500);
+    expect(load.landed).not.toHaveBeenCalled();
+    // No touchend ever came; a lone finger landing elsewhere means the earlier one lifted.
+    fireEvent.touchStart(document.body, { touches: [{ clientY: 50 }] });
+    await act(async () => {});
+    expect(load.landed).toHaveBeenCalledTimes(1);
+  });
+
+  it("lands a wheel-armed page as soon as it arrives", async () => {
+    const load = heldPageLoad();
+    useChatStore.setState({
+      hasMoreHistory: true,
+      oldestItemId: "item_50",
+      loadMoreHistory: load.loadMoreHistory,
+    });
+    const el = document.createElement("div");
+    setScrollMetrics(el, { scrollTop: 100, scrollHeight: 4000, clientHeight: 800 });
+    transcriptScroll.el = el;
+    render(<HistoryAutoLoader rowCount={1} />);
+    fireEvent.wheel(el, { deltaY: -120 });
+    fireEvent.scroll(el);
+    await load.arrive();
+    expect(load.landed).toHaveBeenCalledTimes(1);
+  });
+
   it("seeks from a touch drag and stops at the first new row", () => {
     const loadMoreHistory = vi.fn(async () => {
       useChatStore.setState({ loadingMoreHistory: true });
@@ -945,6 +1359,112 @@ describe("HistoryAutoLoader", () => {
     expect(loadMoreHistory).toHaveBeenCalledTimes(2);
   });
 
+  it("lands a page already in memory while a touch seek rests near the top", async () => {
+    // A phone fling only gains runway at rest: once a page lands there, the next
+    // one fetched ahead lands too, so the next fling does not hit the top again.
+    const loadMoreHistory = vi.fn(async () => {
+      useChatStore.setState({ loadingMoreHistory: true });
+    });
+    const olderHistoryPageReady = vi.fn(() => true);
+    useChatStore.setState({
+      hasMoreHistory: true,
+      oldestItemId: "item_50",
+      loadMoreHistory,
+      olderHistoryPageReady,
+    });
+    const scrollRoot = document.createElement("div");
+    const metrics = { scrollTop: 0, scrollHeight: 4000, clientHeight: 800 };
+    setScrollMetrics(scrollRoot, metrics);
+    transcriptScroll.el = scrollRoot;
+
+    const { rerender } = render(<HistoryAutoLoader rowCount={1} />);
+    fingerDragUpAndSettle(scrollRoot);
+    expect(loadMoreHistory).toHaveBeenCalledTimes(1);
+
+    // The page adds a row and the hold puts the reader one viewport below the new top.
+    rerender(<HistoryAutoLoader rowCount={2} />);
+    await act(async () => {
+      metrics.scrollTop = 800;
+      useChatStore.setState({ loadingMoreHistory: false, oldestItemId: "item_40" });
+    });
+    expect(loadMoreHistory).toHaveBeenCalledTimes(2);
+
+    // Five viewports of runway above: enough, the seek ends.
+    rerender(<HistoryAutoLoader rowCount={3} />);
+    await act(async () => {
+      metrics.scrollTop = 4000;
+      useChatStore.setState({ loadingMoreHistory: false, oldestItemId: "item_30" });
+    });
+    expect(loadMoreHistory).toHaveBeenCalledTimes(2);
+  });
+
+  it("ends a touch top-up whose page folds away instead of paging on", async () => {
+    const loadMoreHistory = vi.fn(async () => {
+      useChatStore.setState({ loadingMoreHistory: true });
+    });
+    const olderHistoryPageReady = vi.fn(() => true);
+    useChatStore.setState({
+      hasMoreHistory: true,
+      oldestItemId: "item_50",
+      loadMoreHistory,
+      olderHistoryPageReady,
+    });
+    const scrollRoot = document.createElement("div");
+    setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 4000, clientHeight: 800 });
+    transcriptScroll.el = scrollRoot;
+
+    const { rerender } = render(<HistoryAutoLoader rowCount={1} />);
+    fingerDragUpAndSettle(scrollRoot);
+    rerender(<HistoryAutoLoader rowCount={2} />);
+    await act(async () => {
+      useChatStore.setState({ loadingMoreHistory: false, oldestItemId: "item_40" });
+    });
+    expect(loadMoreHistory).toHaveBeenCalledTimes(2);
+
+    // The topped-up page folds into a row on screen and the next is still on the
+    // wire: the top-up does not turn into a network seek.
+    olderHistoryPageReady.mockReturnValue(false);
+    await act(async () => {
+      useChatStore.setState({ loadingMoreHistory: false, oldestItemId: "item_30" });
+    });
+    expect(loadMoreHistory).toHaveBeenCalledTimes(2);
+  });
+
+  it("tops up a touch seek only from memory, and never for a wheel", async () => {
+    const loadMoreHistory = vi.fn(async () => {
+      useChatStore.setState({ loadingMoreHistory: true });
+    });
+    const olderHistoryPageReady = vi.fn(() => false);
+    useChatStore.setState({
+      hasMoreHistory: true,
+      oldestItemId: "item_50",
+      loadMoreHistory,
+      olderHistoryPageReady,
+    });
+    const scrollRoot = document.createElement("div");
+    setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 4000, clientHeight: 800 });
+    transcriptScroll.el = scrollRoot;
+
+    const { rerender } = render(<HistoryAutoLoader rowCount={1} />);
+    fingerDragUpAndSettle(scrollRoot);
+    rerender(<HistoryAutoLoader rowCount={2} />);
+    // Not fetched yet: no top-up, which would show the loading row.
+    await act(async () => {
+      useChatStore.setState({ loadingMoreHistory: false, oldestItemId: "item_40" });
+    });
+    expect(loadMoreHistory).toHaveBeenCalledTimes(1);
+
+    // A wheel lands each page as soon as it is in range; it needs no runway.
+    olderHistoryPageReady.mockReturnValue(true);
+    fireEvent.wheel(scrollRoot, { deltaY: -120 });
+    expect(loadMoreHistory).toHaveBeenCalledTimes(2);
+    rerender(<HistoryAutoLoader rowCount={3} />);
+    await act(async () => {
+      useChatStore.setState({ loadingMoreHistory: false, oldestItemId: "item_30" });
+    });
+    expect(loadMoreHistory).toHaveBeenCalledTimes(2);
+  });
+
   it("gives a touch drag the same page budget as a flick when nothing new appears", () => {
     // A phone reader on a giant folded turn: the drag keeps paging until
     // something new shows, bounded like a wheel flick — not two pages that all
@@ -971,8 +1491,8 @@ describe("HistoryAutoLoader", () => {
       stalled = loadMoreHistory.mock.calls.length === before;
     }
     expect(stalled).toBe(true);
-    expect(loadMoreHistory.mock.calls.length).toBeGreaterThan(10);
-    expect(loadMoreHistory.mock.calls.length).toBeLessThanOrEqual(31);
+    const chainedPages = Math.ceil(SEEK_ITEMS_PER_GESTURE / OLDER_HISTORY_PAGE_ITEMS);
+    expect(loadMoreHistory.mock.calls.length).toBe(chainedPages + 1);
   });
 
   it("resumes seeking on the reader's next gesture", () => {
