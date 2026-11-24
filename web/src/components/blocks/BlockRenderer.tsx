@@ -1019,6 +1019,8 @@ function renderItem(
           state={item.state}
           startedAt={item.startedAt}
           duration={item.duration}
+          resultItemId={item.resultItemId}
+          truncatedOutputLength={item.truncatedOutputLength}
         />
       );
     }
