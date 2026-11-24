@@ -110,7 +110,12 @@ import { forkFromResponseAvailability, userMessageLinkId } from "./messageAction
 import { getCurrentAuthorId, getCurrentUserId } from "@/lib/identity";
 import { TERMINAL_PROMPT_BLOCKED_ON } from "@/lib/events";
 import { QueryClientContext } from "@tanstack/react-query";
-import { ApiError, continueFailedTurn, retrySession } from "@/lib/sessionsApi";
+import {
+  ApiError,
+  continueFailedTurn,
+  OLDER_HISTORY_PAGE_ITEMS,
+  retrySession,
+} from "@/lib/sessionsApi";
 import {
   isRateLimitedBubbleId,
   isRateLimitHeld,
@@ -2149,6 +2154,26 @@ function historyLoadThreshold(el: HTMLElement): number {
   return Math.max(HISTORY_LOAD_TOP_MIN_PX, el.clientHeight * HISTORY_LOAD_TOP_VIEWPORTS);
 }
 
+/**
+ * How far from the top a seeking gesture starts fetching pages ahead: twice the
+ * landing distance, so a fast fling finds its pages in memory once it is close
+ * enough to land them.
+ */
+const HISTORY_PREFETCH_TOP_VIEWPORTS = 5;
+const HISTORY_PREFETCH_TOP_MIN_PX = 2400;
+
+function historyPrefetchThreshold(el: HTMLElement): number {
+  return Math.max(HISTORY_PREFETCH_TOP_MIN_PX, el.clientHeight * HISTORY_PREFETCH_TOP_VIEWPORTS);
+}
+
+/**
+ * How long after a conversation's window opens its next older page is fetched
+ * ahead, when that window ends within the prefetch distance above the reader:
+ * the first fling up then finds it in memory. Switching on within this time
+ * fetches nothing.
+ */
+export const HISTORY_OPEN_PREFETCH_DELAY_MS = 1000;
+
 /** Finger travel before a touch drag counts as "show me what's above". */
 const TOUCH_DRAG_SLOP_PX = 8;
 
@@ -2159,12 +2184,13 @@ const TOUCH_DRAG_SLOP_PX = 8;
 const WHEEL_GESTURE_QUIET_MS = 300;
 
 /**
- * Pages one gesture — a wheel flick, a finger drag, a key, a scrollbar drag —
- * may chain beyond its first while every page folds into a turn already on
- * screen. One enormous turn would otherwise let a single gesture page in the
- * whole transcript with the reader's hands off.
+ * Items one gesture — a wheel flick, a finger drag, a key, a scrollbar drag —
+ * may chain beyond its first page while every page folds into a turn already
+ * on screen. One enormous turn would otherwise let a single gesture page in
+ * the whole transcript with the reader's hands off.
  */
-const SEEK_PAGES_PER_GESTURE = 30;
+export const SEEK_ITEMS_PER_GESTURE = 1200;
+const SEEK_PAGES_PER_GESTURE = Math.ceil(SEEK_ITEMS_PER_GESTURE / OLDER_HISTORY_PAGE_ITEMS);
 
 /**
  * Quiet time after the last scroll event before a touch-armed page may land.
@@ -2203,11 +2229,13 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
 }) {
   const contextScrollEl = useTranscriptScroll()?.el ?? null;
   const historyGeneration = useChatStore((s) => s.historyGeneration);
+  // Each conversation keeps its own generation, so a switch can leave it unchanged.
+  const conversationId = useChatStore((s) => s.conversationId);
   const loadingMoreHistory = useChatStore((s) => s.loadingMoreHistory);
   // A successful page updates this cursor in the same store transaction that
   // prepends its items and clears loadingMoreHistory.
   const oldestItemId = useChatStore((s) => s.oldestItemId);
-  const generationRef = useRef(historyGeneration);
+  const generationRef = useRef({ conversationId, historyGeneration });
   const [scrollRevision, setScrollRevision] = useState(0);
   const handledScrollRevisionRef = useRef(scrollRevision);
   const oldestItemIdRef = useRef(oldestItemId);
@@ -2242,6 +2270,35 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
   // later one — chained or from a further tick of the same gesture — spends
   // the budget, even after a page that added a row ended the seek.
   const gestureFetchedRef = useRef(false);
+  // Whether the gesture in hand is still asking for older history. While it
+  // is, the next page is fetched as soon as the pane comes within the load
+  // threshold, so the landing — which may wait for the pane to settle, or for
+  // the reader's next tick — comes from memory rather than the network.
+  const prefetchArmedRef = useRef(false);
+  // A finger is on the pane, or has been since the pane last came to rest: a
+  // fetched page waits for it to settle before it lands (see whenPaneSettled).
+  const touchingRef = useRef(false);
+  const touchScrollRef = useRef(false);
+  const whenPaneSettledRef = useRef<() => Promise<void>>(() => Promise.resolve());
+  // A page landed from memory to lengthen a touch seek's runway is in flight;
+  // its landing may top up again, never start a network seek.
+  const runwayTopUpRef = useRef(false);
+
+  // An opened window that ends close above the reader: fetch its next page a
+  // moment after it opens, so the first fling up finds it in memory. It only
+  // fetches; nothing lands without the reader asking.
+  useEffect(() => {
+    const el = scrollElement ?? contextScrollEl;
+    if (!el) return;
+    const timer = setTimeout(() => {
+      const state = useChatStore.getState();
+      if (state.conversationId !== conversationId) return;
+      if (state.historyGeneration !== historyGeneration || !state.hasMoreHistory) return;
+      if (el.scrollTop >= historyPrefetchThreshold(el)) return;
+      state.prefetchMoreHistory(undefined, { pages: 1 });
+    }, HISTORY_OPEN_PREFETCH_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [contextScrollEl, scrollElement, conversationId, historyGeneration]);
 
   // Position across a prepend is held by the transcript (VirtualBubbleList), not
   // by this component. Writing scrollTop here instead used to interrupt the
@@ -2249,11 +2306,51 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
   useLayoutEffect(() => {
     const el = scrollElement ?? contextScrollEl;
     if (!el) return;
+    // A fetched page lands only once a touch scroll has settled: no finger on
+    // the pane, no momentum (no scroll event for the settle window), no rubber
+    // band past either end. Landing writes the scroll offset to hold the
+    // reader's place, and on a phone that stops a fling dead or snaps a bounce.
+    let landings: (() => void)[] = [];
+    let landingTimer: ReturnType<typeof setTimeout> | null = null;
+    const paneMoving = () => {
+      if (touchingRef.current) return true;
+      // A pixel of slack: scrollTop is fractional, the bound is not.
+      if (el.scrollTop < -1 || el.scrollTop > Math.max(0, el.scrollHeight - el.clientHeight) + 1) {
+        return true;
+      }
+      if (!touchScrollRef.current) return false;
+      if (performance.now() - lastScrollAtRef.current < TOUCH_SETTLE_MS) return true;
+      touchScrollRef.current = false;
+      return false;
+    };
+    const releaseLandings = () => {
+      if (landings.length === 0) return;
+      if (landingTimer !== null) clearTimeout(landingTimer);
+      landingTimer = null;
+      if (paneMoving()) {
+        // Scroll events and the finger lifting re-check; this covers the quiet end.
+        if (!touchingRef.current) {
+          const wait = TOUCH_SETTLE_MS - (performance.now() - lastScrollAtRef.current);
+          landingTimer = setTimeout(releaseLandings, Math.max(16, wait));
+        }
+        return;
+      }
+      const ready = landings;
+      landings = [];
+      for (const land of ready) land();
+    };
+    whenPaneSettledRef.current = () =>
+      new Promise<void>((resolve) => {
+        landings.push(resolve);
+        releaseLandings();
+      });
     const noteUpwardGesture = (seekPages: number, viaTouch = false) => {
       touchArmedRef.current = viaTouch;
       scrolledUpRef.current = true;
+      prefetchArmedRef.current = true;
       // A fresh gesture seeks from what is on screen now, with a fresh budget.
       seekBaseRowsRef.current = null;
+      runwayTopUpRef.current = false;
       seekPagesLeftRef.current = seekPages;
       gestureFetchedRef.current = false;
       setScrollRevision((revision) => revision + 1);
@@ -2262,7 +2359,9 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
     // lands, but nothing chains after it.
     const noteDownwardGesture = () => {
       scrolledUpRef.current = false;
+      prefetchArmedRef.current = false;
       seekBaseRowsRef.current = null;
+      runwayTopUpRef.current = false;
     };
     // Scroll movement alone is never intent: the virtualizer, the follow pin,
     // and the transcript's own hold all move scrollTop while a page settles. It
@@ -2270,6 +2369,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
     const handleScroll = () => {
       lastScrollAtRef.current = performance.now();
       setScrollRevision((revision) => revision + 1);
+      releaseLandings();
     };
     // One upward tick of a wheel, a scrollbar drag, or a repeating key. The
     // first after a quiet gap is a fresh gesture; later ticks keep the request
@@ -2284,6 +2384,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
         return;
       }
       scrolledUpRef.current = true;
+      prefetchArmedRef.current = true;
       setScrollRevision((revision) => revision + 1);
     };
     // The transcript draws its own scrollbar; a thumb drag reports its direction
@@ -2297,15 +2398,40 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
       if (event.deltaY > 0) noteDownwardGesture();
       else if (event.deltaY < 0) noteUpwardTick();
     };
+    // Lift: re-evaluate at once, so a drag that stopped still fetches without
+    // waiting for another scroll event.
+    const endTouch = () => {
+      for (const release of releaseTouchTargets) release();
+      releaseTouchTargets = [];
+      if (!touchingRef.current) return;
+      touchingRef.current = false;
+      setScrollRevision((revision) => revision + 1);
+      releaseLandings();
+    };
+    // On the document: the last finger to lift may have started outside the pane.
+    const handleTouchEnd = (event: TouchEvent) => {
+      if (event.touches.length === 0) endTouch();
+    };
+    // A node removed mid-touch (a streaming row re-rendered) still gets its touchend,
+    // but the document no longer does: listen on each finger's node until the last lifts.
+    let releaseTouchTargets: (() => void)[] = [];
     const handleTouchStart = (event: TouchEvent) => {
+      touchingRef.current = true;
+      touchScrollRef.current = true;
       touchStartYRef.current = event.touches[0]?.clientY ?? null;
       touchLastYRef.current = touchStartYRef.current;
       touchGestureSpentRef.current = false;
+      const target = event.target;
+      target?.addEventListener("touchend", handleTouchEnd as EventListener, { passive: true });
+      target?.addEventListener("touchcancel", handleTouchEnd as EventListener, { passive: true });
+      releaseTouchTargets.push(() => {
+        target?.removeEventListener("touchend", handleTouchEnd as EventListener);
+        target?.removeEventListener("touchcancel", handleTouchEnd as EventListener);
+      });
     };
-    // Lift: re-evaluate at once, so a drag that stopped still fetches without
-    // waiting for another scroll event.
-    const handleTouchEnd = () => {
-      setScrollRevision((revision) => revision + 1);
+    // A lone finger landing anywhere means every earlier one has lifted, ends lost or not.
+    const handleAnyTouchStart = (event: TouchEvent) => {
+      if (event.touches.length === 1) endTouch();
     };
     const handleTouchMove = (event: TouchEvent) => {
       const start = touchStartYRef.current;
@@ -2353,10 +2479,11 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
     const doc = el.ownerDocument;
     el.addEventListener("scroll", handleScroll, { passive: true });
     el.addEventListener("wheel", handleWheel, { passive: true });
+    doc.addEventListener("touchstart", handleAnyTouchStart, { capture: true, passive: true });
     el.addEventListener("touchstart", handleTouchStart, { passive: true });
     el.addEventListener("touchmove", handleTouchMove, { passive: true });
-    el.addEventListener("touchend", handleTouchEnd, { passive: true });
-    el.addEventListener("touchcancel", handleTouchEnd, { passive: true });
+    doc.addEventListener("touchend", handleTouchEnd, { capture: true, passive: true });
+    doc.addEventListener("touchcancel", handleTouchEnd, { capture: true, passive: true });
     el.addEventListener(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, handleScrollbarDrag);
     doc.addEventListener("pointerdown", handlePointerDown, { passive: true });
     doc.addEventListener("focusin", handleFocusIn);
@@ -2364,11 +2491,21 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
     return () => {
       el.removeEventListener("scroll", handleScroll);
       el.removeEventListener("wheel", handleWheel);
+      doc.removeEventListener("touchstart", handleAnyTouchStart, { capture: true });
       el.removeEventListener("touchstart", handleTouchStart);
       el.removeEventListener("touchmove", handleTouchMove);
-      el.removeEventListener("touchend", handleTouchEnd);
-      el.removeEventListener("touchcancel", handleTouchEnd);
+      for (const release of releaseTouchTargets) release();
+      releaseTouchTargets = [];
+      doc.removeEventListener("touchend", handleTouchEnd, { capture: true });
+      doc.removeEventListener("touchcancel", handleTouchEnd, { capture: true });
       if (settleTimerRef.current !== null) clearTimeout(settleTimerRef.current);
+      // The pane is going away: let held pages land (or drop, if stale) rather than hang.
+      if (landingTimer !== null) clearTimeout(landingTimer);
+      for (const land of landings) land();
+      landings = [];
+      touchingRef.current = false;
+      touchScrollRef.current = false;
+      whenPaneSettledRef.current = () => Promise.resolve();
       el.removeEventListener(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, handleScrollbarDrag);
       doc.removeEventListener("pointerdown", handlePointerDown);
       doc.removeEventListener("focusin", handleFocusIn);
@@ -2382,7 +2519,9 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
     const el = scrollElement ?? contextScrollEl;
     if (!el) return;
 
-    const generationChanged = generationRef.current !== historyGeneration;
+    const generationChanged =
+      generationRef.current.historyGeneration !== historyGeneration ||
+      generationRef.current.conversationId !== conversationId;
     const itemsChanged = !generationChanged && oldestItemIdRef.current !== oldestItemId;
     const scrollPositionChanged =
       !generationChanged && handledScrollRevisionRef.current !== scrollRevision;
@@ -2390,25 +2529,60 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
     handledScrollRevisionRef.current = scrollRevision;
 
     if (generationChanged) {
-      generationRef.current = historyGeneration;
+      generationRef.current = { conversationId, historyGeneration };
       // A new window is a new open: require a fresh gesture, with a fresh budget.
       scrolledUpRef.current = false;
+      prefetchArmedRef.current = false;
       seekBaseRowsRef.current = null;
+      runwayTopUpRef.current = false;
       seekPagesLeftRef.current = SEEK_PAGES_PER_GESTURE;
       gestureFetchedRef.current = false;
       lastUpwardTickAtRef.current = Number.NEGATIVE_INFINITY;
     }
 
+    // A phone fling cannot run into a page that lands under it: landing waits for
+    // the pane to rest, and the scroll range only grows then. So once a touch
+    // seek's page has landed at rest, the next page fetched ahead lands too while
+    // less than the prefetch distance sits above the reader, and the next fling
+    // runs longer before it reaches the top. Only from memory, never past the
+    // gesture's budget. Deferred to a microtask, after the transcript's hold has
+    // put the reader below the page that just landed.
+    const topUpTouchRunway = () => {
+      const openWindow = generationRef.current;
+      queueMicrotask(() => {
+        if (generationRef.current !== openWindow || !prefetchArmedRef.current) return;
+        const state = useChatStore.getState();
+        if (state.loadingMoreHistory || !state.hasMoreHistory || !state.olderHistoryPageReady()) {
+          return;
+        }
+        if (el.scrollTop >= historyPrefetchThreshold(el) || seekPagesLeftRef.current <= 0) return;
+        seekPagesLeftRef.current -= 1;
+        runwayTopUpRef.current = true;
+        void state.loadMoreHistory(undefined, { beforeLanding: whenPaneSettledRef.current });
+      });
+    };
+    const canTopUp = () =>
+      touchArmedRef.current && prefetchArmedRef.current && seekPagesLeftRef.current > 0;
+
     const state = useChatStore.getState();
-    if (
-      !state.oldestItemId ||
-      !state.hasMoreHistory ||
-      state.loadingMoreHistory ||
-      !(itemsChanged || scrollPositionChanged)
-    ) {
+    if (!state.oldestItemId || !state.hasMoreHistory || !(itemsChanged || scrollPositionChanged)) {
       return;
     }
+    // A topped-up page landed: only another page in memory may follow it.
+    if (itemsChanged && runwayTopUpRef.current) {
+      runwayTopUpRef.current = false;
+      if (prefetchArmedRef.current && el.scrollTop < historyPrefetchThreshold(el)) {
+        state.prefetchMoreHistory();
+      }
+      if (canTopUp()) topUpTouchRunway();
+      return;
+    }
+    if (el.scrollTop >= historyPrefetchThreshold(el)) return;
+    // The gesture is still seeking and the pane is nearing the top: get the
+    // next pages on the wire now, ahead of the landing decided below.
+    if (prefetchArmedRef.current) state.prefetchMoreHistory();
     if (el.scrollTop >= historyLoadThreshold(el)) return;
+    if (state.loadingMoreHistory) return;
     // A finger-armed request waits while the pane is still moving, so the page
     // cannot land mid-fling. A pane that has been still for the settle window
     // fetches at once — a slow drag that stopped at the top has no momentum to
@@ -2438,7 +2612,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
       }
       gestureFetchedRef.current = true;
       seekBaseRowsRef.current ??= rowCount;
-      void state.loadMoreHistory();
+      void state.loadMoreHistory(undefined, { beforeLanding: whenPaneSettledRef.current });
       return;
     }
     // No open request: a settled page chains only while the gesture is still
@@ -2446,12 +2620,14 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
     if (!itemsChanged || seekBaseRowsRef.current === null) return;
     if (rowCount > seekBaseRowsRef.current || seekPagesLeftRef.current <= 0) {
       seekBaseRowsRef.current = null;
+      if (canTopUp()) topUpTouchRunway();
       return;
     }
     seekPagesLeftRef.current -= 1;
-    void state.loadMoreHistory();
+    void state.loadMoreHistory(undefined, { beforeLanding: whenPaneSettledRef.current });
   }, [
     contextScrollEl,
+    conversationId,
     historyGeneration,
     loadingMoreHistory,
     oldestItemId,
