@@ -10401,7 +10401,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     await loop;
   });
 
-  it.each([5, 100])(
+  it.each([5, INITIAL_WINDOW_ITEMS])(
     "retains hidden item ids after a reconnect gap of %i items",
     async (gapLength) => {
       const preGap = Array.from({ length: 30 }, (_, index) => gapUser("pre_hidden", index));
@@ -10571,9 +10571,9 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     await drainAsync();
     expect(sinks).toHaveLength(1);
 
-    // 100 gap items: 4 backfill pages (80) can't reach the rendered
-    // transcript, so reconcile must fall back to a fresh window.
-    const gap = Array.from({ length: 100 }, (_, i) => gapUser("gap", i));
+    // A window's worth of gap items: 4 backfill pages (80) can't reach the
+    // rendered transcript, so reconcile must fall back to a fresh window.
+    const gap = Array.from({ length: INITIAL_WINDOW_ITEMS }, (_, i) => gapUser("gap", i));
     seedSessionItems("conv_bigap", [...preGap, ...gap]);
     sinks[0]!.error();
     await drainAsync();
@@ -10622,7 +10622,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     { path: "direct terminal history", gapLength: 100, submission: {}, clears: false },
     {
       path: "an input before the fresh history window",
-      gapLength: 101,
+      gapLength: INITIAL_WINDOW_ITEMS + 1,
       submission: { pending_id: "pending_shell" },
       clears: false,
       shellFirst: true,
@@ -10752,7 +10752,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
 
   it.each([
     { path: "ordinary backfill", gapLength: 5, refreshesWindow: false },
-    { path: "the fresh-window fallback", gapLength: 100, refreshesWindow: true },
+    { path: "the fresh-window fallback", gapLength: INITIAL_WINDOW_ITEMS, refreshesWindow: true },
   ])(
     "clears the open turn's compaction spinner when reconnect recovers through $path",
     async ({ gapLength, refreshesWindow }) => {
@@ -10984,7 +10984,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
 
     // A drop mid-turn: the reconnect reconciles, and parks on its first
     // deferred backfill page.
-    const gap = Array.from({ length: 100 }, (_, i) => gapUser("sgap", i));
+    const gap = Array.from({ length: INITIAL_WINDOW_ITEMS }, (_, i) => gapUser("sgap", i));
     seedSessionItems("conv_stale", [...preGap, ...gap]);
     sinks[0]!.error();
     await drainAsync();
@@ -11003,7 +11003,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     expect(useChatStore.getState().blocks).toEqual([]);
     // ...and conv_stale picked up the items it missed during the gap, so
     // returning to it shows a current transcript rather than one frozen at the
-    // moment the stream dropped. The 100-item gap exceeds the backfill cap, so
+    // moment the stream dropped. A window-sized gap exceeds the backfill cap, so
     // the window is replaced wholesale rather than extended — what matters is
     // that it now ends at the newest item, not at the pre-gap tail.
     const staleIds = getStale().blocks.map((b) => b.ctx.itemId);
