@@ -178,6 +178,8 @@ let client: QueryClient;
 const fetchMock = vi.fn();
 let sessionSnapshots: Map<string, ConversationItem[]>;
 let sessionItems: Map<string, ConversationItem[]>;
+// Full items the per-item route serves, keyed by `${sessionId}/${itemId}`.
+let sessionFullItems: Map<string, ConversationItem>;
 let sessionPendingElicitations: Map<string, Record<string, unknown>[]>;
 let sessionPendingInputs: Map<
   string,
@@ -226,6 +228,14 @@ function defaultFetchHandler(input: RequestInfo | URL, init?: RequestInit): Resp
   // the matched session id below.
   const path = url.split("?")[0]!;
   if (url.match(/\/v1\/sessions\/[^/]+\/stream$/)) return streamResponse();
+  // GET /v1/sessions/{id}/items/{item_id} → one full item from the seeded set.
+  const itemMatch = url.match(/^\/v1\/sessions\/([^/]+)\/items\/([^/?]+)$/);
+  if (itemMatch) {
+    const full = sessionFullItems.get(`${itemMatch[1]}/${itemMatch[2]}`);
+    return full === undefined
+      ? mockResponse({ error: { message: "Item not found" } }, { ok: false, status: 404 })
+      : mockResponse(full);
+  }
   const itemsMatch = url.match(/^\/v1\/sessions\/([^/]+)\/items(?:\?.*)?$/);
   if (itemsMatch) {
     const sessionId = itemsMatch[1]!;
@@ -444,6 +454,7 @@ beforeEach(() => {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   sessionSnapshots = new Map();
   sessionItems = new Map();
+  sessionFullItems = new Map();
   sessionPendingElicitations = new Map();
   sessionPendingInputs = new Map();
   sessionCostControlOverrides = new Map();
@@ -599,6 +610,7 @@ export {
   seedSessionItems,
   seedSessionSnapshot,
   sessionCostControlOverrides,
+  sessionFullItems,
   sessionLabels,
   sessionMcpStartup,
   sessionPendingInputs,
