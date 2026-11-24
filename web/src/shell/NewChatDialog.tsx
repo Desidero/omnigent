@@ -78,6 +78,13 @@ import {
 import { useComposerConfigCycleHotkeys } from "@/hooks/useComposerConfigCycleHotkeys";
 import { buildFusionSections } from "@/components/composer/fusionSections";
 import {
+  SUBAGENT_ROUTING_SUMMARY_ROW,
+  SUBAGENT_ROUTING_UNAVAILABLE,
+  SubagentRoutingBadge,
+  SubagentRoutingRow,
+  withSubagentRoutingChip,
+} from "@/components/composer/SubagentRoutingItem";
+import {
   compactModelTriggerLabel,
   effortChoiceHint,
   effortChoiceLabel,
@@ -1394,6 +1401,8 @@ export function AgentHarnessPicker({
   autoHarnessAvailable = false,
   autoHarnessActive = false,
   onSelectAutoHarness,
+  subagentRoutingRow = null,
+  subagentsRouted = false,
   openNonce = 0,
   shortcutKeys,
   cyclePreview,
@@ -1480,6 +1489,10 @@ export function AgentHarnessPicker({
    *  would look selected at once. */
   autoHarnessActive?: boolean;
   onSelectAutoHarness?: () => void;
+  /** The "Route sub-agents" row, shown beside Smart Routing; omitted → no row. */
+  subagentRoutingRow?: ReactNode;
+  /** Whether the pick routes its sub-agents, which the trigger then says. */
+  subagentsRouted?: boolean;
   /** Bump to open the menu imperatively (the landing's model-picker hotkey). */
   openNonce?: number;
   /** The chord that opens this picker, for callers that bind one (the landing). */
@@ -1554,6 +1567,7 @@ export function AgentHarnessPicker({
   const triggerAccessibleName = [
     hasAgents ? agentLabel : "No agents",
     selectedUnavailable ? "unavailable" : triggerAccessibleDetails,
+    subagentsRouted && !selectedUnavailable ? "sub-agents routed" : "",
   ]
     .filter(Boolean)
     .join(", ");
@@ -1561,9 +1575,13 @@ export function AgentHarnessPicker({
     ? agentLabel
     : visibleModelText ||
       (triggerModel === undefined ? (hasAgents ? agentLabel : "No agents") : "");
-  const triggerSecondaryText = triggerSdk
+  const triggerDetailText = triggerSdk
     ? compactModelTriggerLabel(triggerSdk.value)
     : visibleEffortText;
+  const triggerSecondaryText =
+    subagentsRouted && !selectedUnavailable
+      ? withSubagentRoutingChip(triggerDetailText)
+      : triggerDetailText;
   const previewOnly = loading && !interactiveWhileLoading;
   const cachedPreview = previewOnly ? readNewChatPickerCache(cacheKey) : null;
   const visibleCachedPreview =
@@ -2082,6 +2100,12 @@ export function AgentHarnessPicker({
       ) : curated ? (
         // One flat list: the agents this deployment offers, in its order.
         <div data-testid="new-chat-landing-curated">
+          {subagentRoutingRow != null && (
+            <>
+              {subagentRoutingRow}
+              <DropdownMenuSeparator />
+            </>
+          )}
           {visibleCuratedEntries?.length === 0 ? (
             <div
               data-testid="new-chat-landing-no-agents"
@@ -2136,6 +2160,13 @@ export function AgentHarnessPicker({
                   Harness + model
                 </span>
               </DropdownMenuItem>
+              {subagentRoutingRow}
+              <DropdownMenuSeparator />
+            </>
+          )}
+          {!autoHarnessAvailable && subagentRoutingRow != null && (
+            <>
+              {subagentRoutingRow}
               <DropdownMenuSeparator />
             </>
           )}
@@ -3451,6 +3482,9 @@ function NewChatLandingContent({
     _setCostControlMode(mode);
     if (mode === "on") _setPickedModel("");
   }, []);
+  // "Route sub-agents": Smart Routing picks the model of each sub-agent the
+  // session starts, while the session keeps the model picked here.
+  const [routeSubagents, setRouteSubagents] = useState(false);
   // Controls the working-directory popover so picking a directory closes it.
   const [workspacePopoverOpen, setWorkspacePopoverOpen] = useState(false);
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false);
@@ -5115,6 +5149,32 @@ function NewChatLandingContent({
       !homeProjectSaved &&
       (!pickerLoading || pickerInteractiveWhileLoading),
   );
+  // Offered beside a picked model: with Smart Routing on, sub-agents route anyway.
+  const subagentRoutingOffered = smartRoutingEligible && !routingOn;
+  // The top-level "Route sub-agents" row: usable exactly when a create would send
+  // it, otherwise disabled with the reason; hidden on a server without Smart Routing.
+  const subagentRoutingUnavailableReason = !smartRoutingEnabled
+    ? undefined
+    : routingOn || smartRoutingHarnessSelected || pickedHarness === AUTO_HARNESS_ID
+      ? SUBAGENT_ROUTING_UNAVAILABLE.routed
+      : !SMART_ROUTING_ARMS.some((harness) => harness === selectedNativeHarness)
+        ? SUBAGENT_ROUTING_UNAVAILABLE.newChatHarness
+        : sandboxHasModelCatalog
+          ? SUBAGENT_ROUTING_UNAVAILABLE.inferenceProfile
+          : !smartRoutingEligible
+            ? SUBAGENT_ROUTING_UNAVAILABLE.host
+            : null;
+  const subagentsRouted = subagentRoutingUnavailableReason === null && routeSubagents;
+  const subagentRoutingRow =
+    subagentRoutingUnavailableReason === undefined ? null : (
+      <SubagentRoutingRow
+        checked={routeSubagents}
+        disabled={creating}
+        unavailableReason={subagentRoutingUnavailableReason}
+        onCheckedChange={setRouteSubagents}
+        testId="new-chat-landing-agent-subagent-routing"
+      />
+    );
   const selectedConfigContent =
     selectedAgent && isEntryConfigurable(selectedAgent) ? (
       <>
@@ -7286,6 +7346,9 @@ function NewChatLandingContent({
         model: normalizedModelOverride,
         effort: normalizedReasoningEffort,
       } = launchModelSettings(agent);
+      // Sub-agent routing on a session whose own model is the one picked here.
+      const subagentRoutingOverride =
+        subagentRoutingOffered && routeSubagents && !routingOwnsModel ? "on" : undefined;
       // A pinned native pane routes its MODEL at create too: the terminal
       // launches with the session row and its turns start in the TUI, so
       // routing after the fact means blocking the first prompt and replaying
@@ -7488,6 +7551,7 @@ function NewChatLandingContent({
                   ? null
                   : (selectedNativeHarness ?? pickedHarness ?? null),
                 costControlModeOverride: costControlOverride ?? null,
+                ...(subagentRoutingOverride ? { subagentRoutingOverride } : {}),
                 boundAgentId: effectiveAgentId,
                 // Name (not just id) so the in-session temp composer can evaluate
                 // routing eligibility (isCostRoutingSession needs a bound agent).
@@ -7610,6 +7674,7 @@ function NewChatLandingContent({
           model_override: normalizedModelOverride ?? undefined,
           reasoning_effort: normalizedReasoningEffort ?? undefined,
           cost_control_mode_override: costControlOverride,
+          subagent_routing_override: subagentRoutingOverride,
           // Top-level Smart Routing sends the same "auto" sentinel the bundle
           // path does; the server tells them apart by the bound agent being a
           // native wrapper, and routes at create time (the terminal launches
@@ -9330,32 +9395,40 @@ function NewChatLandingContent({
                           }
                           triggerTooltipRows={
                             !smartRoutingHarnessSelected && harnessTriggerDetails.length > 0
-                              ? harnessTriggerTooltipRows
+                              ? subagentsRouted
+                                ? [...harnessTriggerTooltipRows, SUBAGENT_ROUTING_SUMMARY_ROW]
+                                : harnessTriggerTooltipRows
                               : undefined
                           }
                           triggerDetails={harnessTriggerDetails}
                           modelCatalogAvailability={modelCatalogAvailability}
                           triggerIcon={
                             selectedAgent ? (
-                              <span
-                                className={cn(
-                                  "flex shrink-0 items-center justify-center",
-                                  isMobileViewport ? "size-5" : "size-4",
+                              <>
+                                <span
+                                  className={cn(
+                                    "flex shrink-0 items-center justify-center",
+                                    isMobileViewport ? "size-5" : "size-4",
+                                  )}
+                                  data-testid="new-chat-landing-agent-icon"
+                                >
+                                  {smartRoutingHarnessSelected ? (
+                                    <WandSparklesIcon
+                                      className={isMobileViewport ? "size-5" : "size-4"}
+                                      aria-hidden="true"
+                                    />
+                                  ) : (
+                                    <ComposerAgentIcon
+                                      agent={selectedAgent}
+                                      className={isMobileViewport ? "size-5" : undefined}
+                                    />
+                                  )}
+                                </span>
+                                {/* The header shows no text, so routed sub-agents show here. */}
+                                {subagentsRouted && isMobileViewport && (
+                                  <SubagentRoutingBadge testId="new-chat-landing-subagent-routing-badge" />
                                 )}
-                                data-testid="new-chat-landing-agent-icon"
-                              >
-                                {smartRoutingHarnessSelected ? (
-                                  <WandSparklesIcon
-                                    className={isMobileViewport ? "size-5" : "size-4"}
-                                    aria-hidden="true"
-                                  />
-                                ) : (
-                                  <ComposerAgentIcon
-                                    agent={selectedAgent}
-                                    className={isMobileViewport ? "size-5" : undefined}
-                                  />
-                                )}
-                              </span>
+                              </>
                             ) : null
                           }
                           selectedConfigContent={selectedConfigContent}
@@ -9364,6 +9437,8 @@ function NewChatLandingContent({
                           autoHarnessAvailable={smartRoutingHarnessAvailable}
                           autoHarnessActive={smartRoutingHarnessSelected}
                           onSelectAutoHarness={handleSelectSmartRoutingHarness}
+                          subagentRoutingRow={subagentRoutingRow}
+                          subagentsRouted={subagentsRouted}
                           contentClassName={COMPOSER_HARNESS_MENU_SIZE}
                           triggerClassName="text-ui leading-5"
                         />
