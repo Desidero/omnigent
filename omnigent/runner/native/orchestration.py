@@ -809,6 +809,10 @@ class _CodexNativeLaunchConfig:
         still has work to do. False on a session something already routed —
         a web create that pinned the model before the pane launched — so the
         ``UserPromptSubmit`` hook is never registered and no prompt is held.
+    :param subagent_routing: ``True`` when the session was created with
+        sub-agent routing on while keeping the model the user picked. It gets
+        the spawn-routing endpoint, the extended catalog a routed spawn may
+        need and a routed-spawn note, and no turn routing.
     :param reasoning_effort: Persisted per-session effort, e.g. ``"ultra"``,
         pinned into the private ``config.toml`` at launch so the thread (and
         the TUI footer) start at it instead of the shared config's default.
@@ -833,6 +837,7 @@ class _CodexNativeLaunchConfig:
     auto_harness: bool = False
     routing_enabled: bool = False
     turn_routing: bool = False
+    subagent_routing: bool = False
     reasoning_effort: str | None = None
     bridge_id: str | None = None
     #: The session is a child whose replies its parent receives, so one-time user
@@ -912,6 +917,25 @@ class _NativeRouterLaunch(NamedTuple):
     router: SubagentRouter | None
 
 
+def _codex_routed_spawn_note(launch_config: _CodexNativeLaunchConfig) -> str | None:
+    """Pick the routed-spawn note for a codex launch's developer instructions.
+
+    :param launch_config: The resolved launch configuration.
+    :returns: The auto-harness note, the note for a session that routes only
+        its sub-agents, or ``None`` for every other launch.
+    """
+    from omnigent.inner.hook_scripts.subagent_router import (
+        smart_routing_spawn_note,
+        subagent_routing_spawn_note,
+    )
+
+    if launch_config.auto_harness:
+        return smart_routing_spawn_note("codex-native")
+    if launch_config.subagent_routing and not launch_config.routing_enabled:
+        return subagent_routing_spawn_note("codex-native")
+    return None
+
+
 def _start_subagent_router_for_native_session(
     session_id: str,
     *,
@@ -920,6 +944,7 @@ def _start_subagent_router_for_native_session(
     server_client: httpx.AsyncClient | None,
     routing_enabled: bool,
     auto_harness: bool,
+    subagent_routing: bool = False,
 ) -> _NativeRouterLaunch:
     """Start the subagent-routing endpoint for a native session.
 
@@ -927,9 +952,10 @@ def _start_subagent_router_for_native_session(
     launch, so the endpoint has to be live (and advertised in the bridge
     dir the hooks read) before the CLI starts.
 
-    Installed for Smart Routing sessions only, on both families: a plain
-    session launches like a plain one, with no loopback server, no bearer
-    token on disk and no spawn hook on its argv. On the codex family the
+    Installed for Smart Routing sessions and for sessions created with
+    sub-agent routing on, on both families: a plain session launches like a
+    plain one, with no loopback server, no bearer token on disk and no spawn
+    hook on its argv. On the codex family the
     advertisement additionally turns on a generated ``hooks.json`` and the
     routed-spawn tool pre-approvals — which is why a pinned Smart Routing
     codex session needs it too: without them its spawn tools are neither
@@ -948,6 +974,8 @@ def _start_subagent_router_for_native_session(
     :param auto_harness: Whether Smart Routing also owns this session's
         harness, so its spawns may cross families. Not required for the
         endpoint; it decides what the router may offer.
+    :param subagent_routing: Whether the session was created with sub-agent
+        routing on. Enough for the endpoint without ``routing_enabled``.
     :returns: The advertisement directory to point hooks at (``None`` when
         the endpoint could not start) paired with the router handle.
     """
@@ -964,6 +992,7 @@ def _start_subagent_router_for_native_session(
         routing_class=SessionRoutingClass(
             routing_enabled=routing_enabled,
             auto_harness=auto_harness,
+            subagent_routing=subagent_routing,
         ),
     )
     return _NativeRouterLaunch(bridge_dir if router is not None else None, router)
@@ -1676,6 +1705,7 @@ async def _codex_native_launch_config(
         auto_harness=routing_class.auto_harness,
         routing_enabled=routing_class.routing_enabled,
         turn_routing=routing_class.turn_routing,
+        subagent_routing=routing_class.subagent_routing,
         reasoning_effort=reasoning_effort,
         bridge_id=bridge_id,
         has_parent=bool(snapshot.get("parent_session_id")),
@@ -6111,13 +6141,10 @@ async def _auto_create_codex_terminal(
     # the same "a denied spawn is an approved re-route" framing. Routed through
     # ``developer_instructions`` (whose sidecar base keeps a resume reversible),
     # never by editing config.toml here.
-    # Passed only for auto-harness sessions so a pinned or plain codex launch
-    # keeps main's kwargs exactly.
-    _codex_routing_note: str | None = None
-    if launch_config.auto_harness:
-        from omnigent.inner.hook_scripts.subagent_router import smart_routing_spawn_note
-
-        _codex_routing_note = smart_routing_spawn_note("codex-native")
+    # Passed only for auto-harness sessions, and in its own wording for one
+    # that routes only its sub-agents, so a pinned or plain codex launch keeps
+    # main's kwargs exactly.
+    _codex_routing_note = _codex_routed_spawn_note(launch_config)
     # Decided before the instructions are composed, since the offer goes into them.
     _codex_memory_overrides, _codex_memory_import = await _codex_own_memory_launch(
         agent_spec, server_client, offer=not launch_config.has_parent
@@ -6182,6 +6209,7 @@ async def _auto_create_codex_terminal(
         server_client=server_client,
         routing_enabled=launch_config.routing_enabled,
         auto_harness=launch_config.auto_harness,
+        subagent_routing=launch_config.subagent_routing,
     )
     if _codex_router_dir is not None:
         from omnigent.runner.subagent_routing import router_env
@@ -6191,7 +6219,10 @@ async def _auto_create_codex_terminal(
     # (GLM), which its own client-side validation then refuses — so a Smart
     # Routing session (pinned or auto) gets the extended catalog. A plain
     # session keeps codex's bundled catalog and never pays the probe.
-    app_server.env.update(codex_extended_catalog_env(launch_config.routing_enabled))
+    # A sub-agent-only session's routed spawn can land on such an arm too.
+    app_server.env.update(
+        codex_extended_catalog_env(launch_config.routing_enabled or launch_config.subagent_routing)
+    )
     app_server.env.update(resource_registry.client_surface_env(session_id))
     # First-message model routing. Advertised in the same bridge dir the
     # ``UserPromptSubmit`` hook is pointed at (so the hook needs no env of
@@ -9431,7 +9462,7 @@ _ROUTED_SPAWN_ALLOWED_TOOLS: tuple[str, ...] = (
 
 
 def _routed_spawn_launch_args(
-    auto_harness: bool, *, router_started: bool = True
+    auto_harness: bool, *, router_started: bool = True, subagent_only: bool = False
 ) -> tuple[str | None, tuple[str, ...]]:
     """
     Resolve the routed-spawn additions to a Claude terminal's argv.
@@ -9442,15 +9473,25 @@ def _routed_spawn_launch_args(
         nothing would honour the note or need the pre-approvals. Instructing
         Claude to hand its spawns to a router that is not there would only
         make it argue with a hook that never answers.
+    :param subagent_only: ``True`` for a session that keeps the model the user
+        picked and routes only its sub-agents. It gets the same pre-approvals
+        and a note worded for it.
     :returns: ``(append_system_prompt, allowed_tools)`` for
         :func:`augment_claude_args`. ``(None, ())`` leaves the argv exactly as
         a pinned session's, which is the point of the gate.
     """
-    if not auto_harness or not router_started:
+    if not router_started:
         return None, ()
-    from omnigent.inner.hook_scripts.subagent_router import smart_routing_spawn_note
+    from omnigent.inner.hook_scripts.subagent_router import (
+        smart_routing_spawn_note,
+        subagent_routing_spawn_note,
+    )
 
-    return smart_routing_spawn_note("claude-native"), _ROUTED_SPAWN_ALLOWED_TOOLS
+    if auto_harness:
+        return smart_routing_spawn_note("claude-native"), _ROUTED_SPAWN_ALLOWED_TOOLS
+    if subagent_only:
+        return subagent_routing_spawn_note("claude-native"), _ROUTED_SPAWN_ALLOWED_TOOLS
+    return None, ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -9474,8 +9515,9 @@ class _ClaudeSessionLaunchMetadata:
     routing_enabled: bool = False
     #: Session started in Smart Routing's auto-harness mode, so the router may
     #: place its subagents on the counterpart harness family. Only these
-    #: sessions get the routed-spawn system-prompt note and tool pre-approval;
-    #: a pinned session's argv stays byte-identical.
+    #: sessions (and sub-agent-only ones, see ``subagent_routing``) get the
+    #: routed-spawn system-prompt note and tool pre-approval; a pinned
+    #: session's argv stays byte-identical.
     auto_harness: bool = False
     #: The first-message routing hook still has work to do. False once the
     #: session carries a routing decision — a web create routes the model
@@ -9486,6 +9528,10 @@ class _ClaudeSessionLaunchMetadata:
     has_parent: bool = False
     #: A side chat resumes its parent's transcript, which is reference context only.
     side_chat: bool = False
+    #: Created with sub-agent routing on while keeping the model the user
+    #: picked: the launch adds the spawn gate, the routed-spawn note and tool
+    #: pre-approvals, and none of the model pins.
+    subagent_routing: bool = False
 
 
 def _claude_launch_metadata_from_envelope(
@@ -9510,6 +9556,7 @@ def _claude_launch_metadata_from_envelope(
         routing_enabled=routing_class.routing_enabled,
         auto_harness=routing_class.auto_harness,
         turn_routing=routing_class.turn_routing,
+        subagent_routing=routing_class.subagent_routing,
         reasoning_effort=snapshot.reasoning_effort,
         model_override=snapshot.model_override,
         terminal_launch_args=_factory_launch_args(snapshot.model_dump(), "claude-native"),
@@ -9571,6 +9618,7 @@ async def _load_legacy_claude_launch_metadata(
         routing_enabled=routing_class.routing_enabled,
         auto_harness=routing_class.auto_harness,
         turn_routing=routing_class.turn_routing,
+        subagent_routing=routing_class.subagent_routing,
         reasoning_effort=effort if isinstance(effort, str) and effort else None,
         model_override=(
             model_override if isinstance(model_override, str) and model_override else None
@@ -10434,10 +10482,11 @@ async def _auto_create_claude_terminal(
     # ``api_key_helper`` (ucode) registers Claude's gateway token command.
     # Gate natively spawned subagents (the Task/Agent tool): start the loopback
     # endpoint in the bridge dir the PreToolUse hook already discovers. Smart
-    # Routing sessions only — a plain session would otherwise carry a loopback
-    # server, a bearer token on disk and a hook subprocess on every spawn for a
-    # verdict the server never routes. Claude routes spawns whether or not the
-    # harness is auto-picked, so ``auto_harness`` is not required here.
+    # Routing and sub-agent-routing sessions only — a plain session would
+    # otherwise carry a loopback server, a bearer token on disk and a hook
+    # subprocess on every spawn for a verdict the server never routes. Claude
+    # routes spawns whether or not the harness is auto-picked, so
+    # ``auto_harness`` is not required here.
     subagent_router_dir, _subagent_router = _start_subagent_router_for_native_session(
         session_id,
         bridge_dir=bridge_dir,
@@ -10445,6 +10494,7 @@ async def _auto_create_claude_terminal(
         server_client=server_client,
         routing_enabled=launch_metadata.routing_enabled,
         auto_harness=launch_metadata.auto_harness,
+        subagent_routing=launch_metadata.subagent_routing,
     )
     # First-message model routing. Advertised in the same bridge dir the
     # ``UserPromptSubmit`` hook is pointed at (so the hook needs no env of its
@@ -10462,11 +10512,14 @@ async def _auto_create_claude_terminal(
     # default readiness probe waits on a codex bridge thread.
     # Only an auto-harness session's spawns can be re-routed across harness
     # families, so only it needs the routed-spawn note and the pre-approval for
-    # the three Omnigent tools that carry out the re-route. A pinned session's
-    # argv must stay byte-identical.
+    # the three Omnigent tools that carry out the re-route. A session routing
+    # only its sub-agents gets both too, the note worded for it, so its child
+    # sessions start without a prompt. A pinned session's argv must stay
+    # byte-identical.
     routed_spawn_note, routed_spawn_tools = _routed_spawn_launch_args(
         launch_metadata.auto_harness,
         router_started=subagent_router_dir is not None,
+        subagent_only=launch_metadata.subagent_routing and not launch_metadata.routing_enabled,
     )
     if bundle_dir is None:
         from omnigent.runner.journal_tools import server_workflows_enabled
