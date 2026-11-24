@@ -41,6 +41,7 @@ import {
   seedSession,
   seedSessionItems,
   seedSessionSnapshot,
+  sessionFullItems,
   sessionLabels,
   sessionPendingInputs,
   sse,
@@ -1686,6 +1687,77 @@ describe("chatStore — switchTo", () => {
     );
     expect(itemFetches).toHaveLength(1);
     expect(String(itemFetches[0]![0])).toContain("order=desc");
+  });
+
+  it("hydrates history with tool-output previews and loads a result in full on demand", async () => {
+    const fullOutput = "line\n".repeat(2000);
+    const call: ConversationItem = {
+      id: "fc_1",
+      response_id: "resp_1",
+      type: "function_call",
+      status: "completed",
+      name: "Read",
+      arguments: JSON.stringify({ file_path: "/big.txt" }),
+      call_id: "c1",
+    };
+    const fullResult: ConversationItem = {
+      id: "fco_1",
+      response_id: "resp_1",
+      type: "function_call_output",
+      status: "completed",
+      call_id: "c1",
+      output: fullOutput,
+    };
+    const preview: ConversationItem = {
+      ...fullResult,
+      output: fullOutput.slice(0, 400),
+      output_truncated: true,
+      output_length: fullOutput.length,
+    };
+    seedSessionSnapshot("conv_lean", [userMessage("resp_1", "read it"), call, preview]);
+    seedSessionItems("conv_lean", [userMessage("resp_1", "read it"), call, preview]);
+    sessionFullItems.set("conv_lean/fco_1", fullResult);
+
+    await useChatStore.getState().switchTo("conv_lean");
+
+    // The open asked for lean items: tool rows render collapsed, so the
+    // bytes of every result would be paid for nothing.
+    const historyFetches = fetchMock.mock.calls
+      .map(([u]) => String(u))
+      .filter((u) => u.startsWith("/v1/sessions/conv_lean/items?"));
+    expect(historyFetches).toHaveLength(1);
+    expect(historyFetches[0]).toContain("tool_output=preview");
+    const resultBlock = () =>
+      useChatStore
+        .getState()
+        .blocks.find((b) => b.type === "tool_result" && b.ctx.itemId === "fco_1");
+    expect(resultBlock()).toMatchObject({
+      output: fullOutput.slice(0, 400),
+      truncatedOutputLength: fullOutput.length,
+    });
+
+    // Two cards expanding the same result share one request.
+    await Promise.all([
+      useChatStore.getState().loadToolOutput("fco_1"),
+      useChatStore.getState().loadToolOutput("fco_1"),
+    ]);
+    const itemFetches = () =>
+      fetchMock.mock.calls.filter(([u]) => String(u) === "/v1/sessions/conv_lean/items/fco_1");
+    expect(itemFetches()).toHaveLength(1);
+    expect(resultBlock()).toMatchObject({ output: fullOutput });
+    expect(resultBlock()).not.toHaveProperty("truncatedOutputLength");
+    // Loaded once is loaded: a later expand costs nothing.
+    await useChatStore.getState().loadToolOutput("fco_1");
+    expect(itemFetches()).toHaveLength(1);
+    // Scroll-up pages ask for previews too.
+    useChatStore.setState({ hasMoreHistory: true, oldestItemId: "fco_1" });
+    await useChatStore.getState().loadMoreHistory();
+    expect(
+      fetchMock.mock.calls
+        .map(([u]) => String(u))
+        .filter((u) => u.includes("/items?") && u.includes("after=fco_1"))
+        .every((u) => u.includes("tool_output=preview")),
+    ).toBe(true);
   });
 
   it.each([false, true])(
