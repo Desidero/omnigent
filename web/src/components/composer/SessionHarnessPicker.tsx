@@ -27,6 +27,14 @@ import {
 } from "@/components/composer/composerSectionSettings";
 import { useComposerConfigCycleHotkeys } from "@/hooks/useComposerConfigCycleHotkeys";
 import { buildFusionSections } from "@/components/composer/fusionSections";
+import {
+  SUBAGENT_ROUTING_SUMMARY_ROW,
+  SubagentRoutingBadge,
+  SubagentRoutingItem,
+  subagentRoutingShown,
+  useSessionSubagentRouting,
+  withSubagentRoutingChip,
+} from "@/components/composer/SubagentRoutingItem";
 import { fusionOption, isFusionModelUid } from "@/lib/devinFusion";
 import {
   compactModelTriggerLabel,
@@ -205,6 +213,10 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
       : compactModelTriggerLabel(
           modelSummary ?? nativeAgent?.displayName ?? harnessLabel ?? "Session",
         );
+  const subagentRouting = useSessionSubagentRouting(sessionId, conversationId);
+  const subagentsRouted = subagentRoutingShown(subagentRouting);
+  const triggerSecondary = subagentsRouted ? withSubagentRoutingChip(effortLabel) : effortLabel;
+  const tooltipRows = subagentsRouted ? [...summary, SUBAGENT_ROUTING_SUMMARY_ROW] : summary;
   const availableEfforts =
     modelPickerKind === "codex"
       ? codexEffortLevelsForModel(codexModelOptions, pickerSelectedModel)
@@ -539,12 +551,18 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
         appearance,
         label: "Configure session",
         model: label,
-        effort: effortLabel ?? undefined,
+        effort: triggerSecondary ?? undefined,
         icon: (
-          <ComposerAgentIcon
-            agent={iconAgent}
-            className={appearance === "header" ? "size-5" : undefined}
-          />
+          <>
+            <ComposerAgentIcon
+              agent={iconAgent}
+              className={appearance === "header" ? "size-5" : undefined}
+            />
+            {/* The header shows no text, so a routed session's sub-agents show here. */}
+            {subagentsRouted && appearance === "header" && (
+              <SubagentRoutingBadge testId="composer-subagent-routing-badge" />
+            )}
+          </>
         ),
         disabled: busy || !configurable,
         "aria-disabled": disabled || busy || !configurable,
@@ -558,7 +576,7 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
       }}
       tooltip={
         <>
-          <ComposerConfigTooltipRows rows={summary} />
+          <ComposerConfigTooltipRows rows={tooltipRows} />
           {modelPickerShortcutEnabled && (
             <span className="flex items-center gap-2 pt-1 text-muted-foreground">
               Open model picker
@@ -570,6 +588,18 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
       tooltipTestId="composer-config-gear-tooltip"
       testId="composer-agent-menu"
     >
+      {!(isMobile && configOpen) && subagentRouting.kind !== "hidden" && (
+        <>
+          <SubagentRoutingItem
+            state={subagentRouting}
+            disabled={busy || pendingModelChange !== null}
+            onChange={(mode) =>
+              void apply(() => useChatStore.getState().setSubagentRouting(mode, ...target))
+            }
+          />
+          <DropdownMenuSeparator />
+        </>
+      )}
       {isMobile && configOpen ? (
         <HarnessPickerConfigPage
           backTestId="composer-agent-config-back"
