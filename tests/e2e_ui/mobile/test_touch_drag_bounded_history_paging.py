@@ -30,18 +30,20 @@ from tests.e2e_ui.conftest import seed_committed_items
 # viewport, matching the report's surface.
 _VIEWPORT = {"width": 390, "height": 844}
 
-# Older real text turns above the window — many 20-item history pages remain.
-_OLD_TURNS = 30
+# Older real text turns above the window: 2,000 items, more history pages than
+# one gesture may request, so a runaway pager would exceed the bound below.
+_OLD_TURNS = 1000
 # Tool calls per giant settled turn. Two such turns (~1000 items) mirror the
 # reported lengthy Otto session whose recent history is one huge tool chain.
 _CALLS_PER_BIG_TURN = 250
 
 # One drag keeps paging while every page folds into the giant turn already on
 # screen and stops at the first page that shows something new — bounded by the
-# loader's per-gesture budget (a first page plus 30 chained) so it can never
-# run through the whole transcript. The buggy build chained ~47 pages from one
-# drag and kept going after a new row had appeared.
-_MAX_PAGES_PER_GESTURE = 31
+# loader's per-gesture budget (a first page plus 1200 items chained: four
+# 300-item pages) and the two pages it keeps fetched ahead, so it can never run
+# through the whole transcript. The buggy build chained ~47 pages from one drag
+# and kept going after a new row had appeared.
+_MAX_PAGES_PER_GESTURE = 7
 
 # Paging is considered settled once no new /items request lands for this long.
 _SETTLE_SECONDS = 3.0
@@ -209,11 +211,14 @@ def test_one_touch_drag_loads_bounded_history(
         # The newest assistant summary hydrates into view.
         expect(page.get_by_text("FINAL SUMMARY 1", exact=False)).to_be_visible(timeout=30_000)
 
-        # Hands off: the open fetches its whole window in exactly one request
-        # and nothing more happens while the reader hasn't touched anything.
+        # Hands off: the open fetches its whole window in one request, plus at
+        # most the next older page fetched ahead once it has stayed put (it
+        # lands nothing), and nothing more while the reader hasn't touched it.
         page.wait_for_timeout(3_000)
         urls = page.evaluate("window.__itemsUrls")
-        assert len(urls) == 1, urls
+        assert 1 <= len(urls) <= 2, urls
+        page.wait_for_timeout(1_000)
+        assert page.evaluate("window.__itemsUrls.length") == len(urls)
 
         # One small downward finger drag — the reader peeking at what's above.
         page.evaluate(_TOUCH_DRAG)
@@ -241,10 +246,15 @@ def test_one_touch_drag_loads_bounded_history(
             f"first page that shows something new or at its budget"
         )
         # And it paged far enough to show the reader something new: the newest
-        # giant turn alone is ~20 pages of folded tool calls above the opening
+        # giant turn alone is hundreds of folded tool-call items above the opening
         # window, and the drag must carry through them to the turn before it.
         expect(page.get_by_text("FINAL SUMMARY 0", exact=False)).to_be_attached()
         # And the loading row must not still be churning after the settle.
-        expect(page.get_by_text("Loading earlier messages", exact=False)).to_have_count(0)
+        # Older history remains, so the loading row's slot may stay mounted with
+        # its label hidden; only a shown label (or the screen-reader status)
+        # means a page is still loading.
+        expect(
+            page.get_by_text("Loading earlier messages", exact=False).filter(visible=True)
+        ).to_have_count(0)
     finally:
         context.close()
