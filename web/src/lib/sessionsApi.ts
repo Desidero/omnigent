@@ -1852,20 +1852,22 @@ export async function exportSessionTranscript(sessionId: string): Promise<string
  * single, larger page instead, and older history is fetched only when they
  * actually scroll up.
  *
- * Sized to cover the previous prompt for a normal turn without the walk this
- * replaces; a tool-heavy turn can still run longer, and reaching further back
- * is then the reader's scroll, not a background fetch.
+ * Sized to cover several turns, tool-heavy ones included: history pages carry
+ * tool outputs as previews, so 300 items are typically 50 KB gzipped (rarely
+ * past 100 KB), and only the rows in view mount whatever the page's size.
+ * Reaching further back is then the reader's scroll, not a background fetch.
  */
-export const INITIAL_WINDOW_ITEMS = 100;
+export const INITIAL_WINDOW_ITEMS = 300;
 
 /**
  * Items per scroll-up page (`loadMoreHistory`): the same as opening a session.
  * Pages are sequential round trips, and a tool-heavy turn folds hundreds of
- * items into one row, so small pages leave the reader waiting at the top.
- * Past this size, a full scroll-back gets only a little faster, while each
- * page's download and wait keep growing.
+ * items into one row, so small pages leave the reader waiting at the top; on a
+ * phone every page that runs out under a fling is a stop at the top. With
+ * previewed tool outputs a 300-item page stays small (see above); past this
+ * size each page's parse and first render grow for little fewer stops.
  */
-export const OLDER_HISTORY_PAGE_ITEMS = 100;
+export const OLDER_HISTORY_PAGE_ITEMS = 300;
 
 /**
  * Flatten a `GET /v1/sessions/{id}` item into the flat

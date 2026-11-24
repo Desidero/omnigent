@@ -1852,6 +1852,380 @@ describe("chatStore — switchTo", () => {
     ]);
   });
 
+  it("reads history 300 items at a time, on open and per older page", async () => {
+    const items = Array.from({ length: 700 }, (_, idx) =>
+      userMessage(`ps_${idx.toString().padStart(4, "0")}`, `ps ${idx}`),
+    );
+    seedSession("conv_ps", items);
+    await useChatStore.getState().switchTo("conv_ps");
+    await useChatStore.getState().loadMoreHistory();
+    const limits = fetchMock.mock.calls
+      .map(([u]) => String(u))
+      .filter((u) => /\/v1\/sessions\/conv_ps\/items\?/.test(u))
+      .map((u) => new URL(u, "http://x").searchParams.get("limit"));
+    expect(limits).toEqual(["300", "300"]);
+    expect(useChatStore.getState().blocks).toHaveLength(600);
+  });
+
+  it("keeps two older pages fetched ahead and lands each from memory", async () => {
+    const total = INITIAL_WINDOW_ITEMS + 2 * OLDER_HISTORY_PAGE_ITEMS + 5;
+    const items = Array.from({ length: total }, (_, idx) =>
+      userMessage(`pf_${idx.toString().padStart(4, "0")}`, `pf ${idx}`),
+    );
+    seedSession("conv_pf", items);
+    await useChatStore.getState().switchTo("conv_pf");
+    const windowIds = useChatStore.getState().blocks.map((b) => b.ctx.itemId);
+    const olderPageRequests = () =>
+      fetchMock.mock.calls.filter(([u]) =>
+        /\/v1\/sessions\/conv_pf\/items\?.*after=/.test(String(u)),
+      );
+
+    // The loader asks on every re-evaluation; each cursor goes on the wire once,
+    // and the page after the next one follows as soon as its cursor is known.
+    expect(useChatStore.getState().olderHistoryPageReady()).toBe(false);
+    useChatStore.getState().prefetchMoreHistory();
+    useChatStore.getState().prefetchMoreHistory();
+    await vi.waitFor(() => expect(olderPageRequests()).toHaveLength(2));
+    await tick();
+    expect(olderPageRequests()).toHaveLength(2);
+    expect(useChatStore.getState().olderHistoryPageReady()).toBe(true);
+    // A prefetch is not a prepend: nothing lands and no loading row shows.
+    expect(useChatStore.getState().blocks).toHaveLength(INITIAL_WINDOW_ITEMS);
+    expect(useChatStore.getState().loadingMoreHistory).toBe(false);
+
+    await useChatStore.getState().loadMoreHistory();
+    await useChatStore.getState().loadMoreHistory();
+    expect(olderPageRequests()).toHaveLength(2);
+    expect(useChatStore.getState().blocks.map((b) => b.ctx.itemId)).toEqual([
+      ...items.slice(5, 5 + 2 * OLDER_HISTORY_PAGE_ITEMS).map((item) => item.id),
+      ...windowIds,
+    ]);
+    expect(useChatStore.getState().hasMoreHistory).toBe(true);
+    expect(useChatStore.getState().olderHistoryPageReady()).toBe(false);
+
+    // The cursor moved on, so the next prefetch is a new page.
+    useChatStore.getState().prefetchMoreHistory();
+    await vi.waitFor(() => expect(olderPageRequests()).toHaveLength(3));
+  });
+
+  it("prefetches only the page beyond one that is still landing", async () => {
+    const total = INITIAL_WINDOW_ITEMS + 2 * OLDER_HISTORY_PAGE_ITEMS;
+    const items = Array.from({ length: total }, (_, idx) =>
+      userMessage(`pfb_${idx.toString().padStart(4, "0")}`, `pfb ${idx}`),
+    );
+    seedSession("conv_pfb", items);
+    await useChatStore.getState().switchTo("conv_pfb");
+    const olderPageRequests = () =>
+      fetchMock.mock.calls.filter(([u]) =>
+        /\/v1\/sessions\/conv_pfb\/items\?.*after=/.test(String(u)),
+      );
+    let letLand!: () => void;
+    const beforeLanding = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          letLand = resolve;
+        }),
+    );
+
+    const page = useChatStore.getState().loadMoreHistory(undefined, { beforeLanding });
+    await vi.waitFor(() => expect(beforeLanding).toHaveBeenCalled());
+    // The page waiting to land counts as one of the two ahead: only the next goes out.
+    useChatStore.getState().prefetchMoreHistory();
+    await vi.waitFor(() => expect(olderPageRequests()).toHaveLength(2));
+    await tick();
+    expect(olderPageRequests()).toHaveLength(2);
+
+    letLand();
+    await page;
+    await useChatStore.getState().loadMoreHistory();
+    expect(olderPageRequests()).toHaveLength(2);
+    expect(useChatStore.getState().blocks).toHaveLength(total);
+    expect(useChatStore.getState().hasMoreHistory).toBe(false);
+  });
+
+  it("prefetches a single page when asked for one", async () => {
+    const total = INITIAL_WINDOW_ITEMS + 2 * OLDER_HISTORY_PAGE_ITEMS;
+    const items = Array.from({ length: total }, (_, idx) =>
+      userMessage(`pf1_${idx.toString().padStart(4, "0")}`, `pf1 ${idx}`),
+    );
+    seedSession("conv_pf1", items);
+    await useChatStore.getState().switchTo("conv_pf1");
+    const olderPageRequests = () =>
+      fetchMock.mock.calls.filter(([u]) =>
+        /\/v1\/sessions\/conv_pf1\/items\?.*after=/.test(String(u)),
+      );
+
+    useChatStore.getState().prefetchMoreHistory(undefined, { pages: 1 });
+    await vi.waitFor(() => expect(useChatStore.getState().olderHistoryPageReady()).toBe(true));
+    await tick();
+    expect(olderPageRequests()).toHaveLength(1);
+  });
+
+  it("leaves a cursor whose prefetch failed alone until the reader asks for it", async () => {
+    const total = INITIAL_WINDOW_ITEMS + OLDER_HISTORY_PAGE_ITEMS;
+    const items = Array.from({ length: total }, (_, idx) =>
+      userMessage(`pfr_${idx.toString().padStart(4, "0")}`, `pfr ${idx}`),
+    );
+    seedSession("conv_pfr", items);
+    await useChatStore.getState().switchTo("conv_pfr");
+    const olderPageRequests = () =>
+      fetchMock.mock.calls.filter(([u]) =>
+        /\/v1\/sessions\/conv_pfr\/items\?.*after=/.test(String(u)),
+      );
+    let failing = true;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (/\/v1\/sessions\/conv_pfr\/items\?.*after=/.test(url) && failing) {
+        return Promise.reject(new TypeError("network down"));
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    useChatStore.getState().prefetchMoreHistory();
+    await vi.waitFor(() => expect(olderPageRequests()).toHaveLength(1));
+    await tick();
+    // Every scroll event asks again; a failing cursor is not hammered.
+    for (let ask = 0; ask < 5; ask++) useChatStore.getState().prefetchMoreHistory();
+    await tick();
+    expect(olderPageRequests()).toHaveLength(1);
+
+    // The reader's own request still fetches it at once.
+    failing = false;
+    await useChatStore.getState().loadMoreHistory();
+    expect(olderPageRequests()).toHaveLength(2);
+    expect(useChatStore.getState().blocks).toHaveLength(total);
+  });
+
+  it("starts afresh for a conversation released and opened again mid-prefetch", async () => {
+    const total = INITIAL_WINDOW_ITEMS + 2 * OLDER_HISTORY_PAGE_ITEMS;
+    const items = Array.from({ length: total }, (_, idx) =>
+      userMessage(`pfd_${idx.toString().padStart(4, "0")}`, `pfd ${idx}`),
+    );
+    seedSession("conv_pfd", items);
+    seedSession("conv_pfd_other", []);
+    await useChatStore.getState().switchTo("conv_pfd");
+    const olderPageRequests = () =>
+      fetchMock.mock.calls.filter(([u]) =>
+        /\/v1\/sessions\/conv_pfd\/items\?.*after=/.test(String(u)),
+      );
+    const held: (() => void)[] = [];
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (/\/v1\/sessions\/conv_pfd\/items\?.*after=/.test(url) && held.length === 0) {
+        return new Promise<Response>((resolve) => {
+          held.push(() => resolve(defaultFetchHandler(input, init)));
+        });
+      }
+      return defaultFetchHandler(input, init);
+    });
+    useChatStore.getState().prefetchMoreHistory();
+    await vi.waitFor(() => expect(held).toHaveLength(1));
+
+    await useChatStore.getState().switchTo("conv_pfd_other");
+    releaseConversation("conv_pfd");
+    await useChatStore.getState().switchTo("conv_pfd");
+    // The released conversation's walk neither blocks nor feeds the new one.
+    useChatStore.getState().prefetchMoreHistory();
+    await vi.waitFor(() => expect(olderPageRequests()).toHaveLength(3));
+    held[0]!();
+    await tick();
+    await tick();
+    expect(olderPageRequests()).toHaveLength(3);
+    await useChatStore.getState().loadMoreHistory();
+    await useChatStore.getState().loadMoreHistory();
+    expect(olderPageRequests()).toHaveLength(3);
+    expect(useChatStore.getState().blocks).toHaveLength(total);
+  });
+
+  it("refetches an older page whose prefetch failed when the reader asks for it", async () => {
+    const total = INITIAL_WINDOW_ITEMS + OLDER_HISTORY_PAGE_ITEMS;
+    const items = Array.from({ length: total }, (_, idx) =>
+      userMessage(`pff_${idx.toString().padStart(4, "0")}`, `pff ${idx}`),
+    );
+    seedSession("conv_pff", items);
+    await useChatStore.getState().switchTo("conv_pff");
+    const windowIds = useChatStore.getState().blocks.map((b) => b.ctx.itemId);
+
+    let failed = false;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (/\/v1\/sessions\/conv_pff\/items\?.*after=/.test(url) && !failed) {
+        failed = true;
+        return Promise.reject(new TypeError("network down"));
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    useChatStore.getState().prefetchMoreHistory();
+    await vi.waitFor(() => expect(failed).toBe(true));
+    // The rejection settles within the task it arrives in; let that task end.
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    // A failed prefetch is silent: scroll-up stays armed rather than disabled.
+    expect(useChatStore.getState().hasMoreHistory).toBe(true);
+
+    await useChatStore.getState().loadMoreHistory();
+    expect(useChatStore.getState().blocks.map((b) => b.ctx.itemId)).toEqual([
+      ...items.slice(0, OLDER_HISTORY_PAGE_ITEMS).map((item) => item.id),
+      ...windowIds,
+    ]);
+    expect(useChatStore.getState().hasMoreHistory).toBe(false);
+  });
+
+  it("lands an older page on its own retry when the prefetch it joined fails", async () => {
+    const total = INITIAL_WINDOW_ITEMS + OLDER_HISTORY_PAGE_ITEMS;
+    const items = Array.from({ length: total }, (_, idx) =>
+      userMessage(`pfj_${idx.toString().padStart(4, "0")}`, `pfj ${idx}`),
+    );
+    seedSession("conv_pfj", items);
+    await useChatStore.getState().switchTo("conv_pfj");
+    const olderPageRequests = () =>
+      fetchMock.mock.calls.filter(([u]) =>
+        /\/v1\/sessions\/conv_pfj\/items\?.*after=/.test(String(u)),
+      );
+    let failPrefetch: (() => void) | null = null;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (/\/v1\/sessions\/conv_pfj\/items\?.*after=/.test(url) && failPrefetch === null) {
+        return new Promise<Response>((_resolve, reject) => {
+          failPrefetch = () => reject(new TypeError("network down"));
+        });
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    useChatStore.getState().prefetchMoreHistory();
+    await vi.waitFor(() => expect(failPrefetch).not.toBeNull());
+    // The reader's request joins the prefetch in flight, which then drops.
+    const page = useChatStore.getState().loadMoreHistory();
+    failPrefetch!();
+    await page;
+    expect(olderPageRequests()).toHaveLength(2);
+    expect(useChatStore.getState().blocks).toHaveLength(total);
+    expect(useChatStore.getState().loadingMoreHistory).toBe(false);
+  });
+
+  it("stops scroll-up for the window only once its own retry of a page fails too", async () => {
+    const total = INITIAL_WINDOW_ITEMS + OLDER_HISTORY_PAGE_ITEMS;
+    const items = Array.from({ length: total }, (_, idx) =>
+      userMessage(`pfg_${idx.toString().padStart(4, "0")}`, `pfg ${idx}`),
+    );
+    seedSession("conv_pfg", items);
+    await useChatStore.getState().switchTo("conv_pfg");
+    const olderPageRequests = () =>
+      fetchMock.mock.calls.filter(([u]) =>
+        /\/v1\/sessions\/conv_pfg\/items\?.*after=/.test(String(u)),
+      );
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (/\/v1\/sessions\/conv_pfg\/items\?.*after=/.test(url)) {
+        return Promise.reject(new TypeError("network down"));
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    await useChatStore.getState().loadMoreHistory();
+    expect(olderPageRequests()).toHaveLength(2);
+    expect(useChatStore.getState().hasMoreHistory).toBe(false);
+    expect(useChatStore.getState().loadingMoreHistory).toBe(false);
+  });
+
+  it("does not prefetch while a page is in flight or once history is exhausted", async () => {
+    const total = INITIAL_WINDOW_ITEMS + OLDER_HISTORY_PAGE_ITEMS;
+    const items = Array.from({ length: total }, (_, idx) =>
+      userMessage(`pfx_${idx.toString().padStart(4, "0")}`, `pfx ${idx}`),
+    );
+    seedSession("conv_pfx", items);
+    await useChatStore.getState().switchTo("conv_pfx");
+    const olderPageRequests = () =>
+      fetchMock.mock.calls.filter(([u]) =>
+        /\/v1\/sessions\/conv_pfx\/items\?.*after=/.test(String(u)),
+      );
+
+    let releasePage: (() => void) | null = null;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (/\/v1\/sessions\/conv_pfx\/items\?.*after=/.test(url) && releasePage === null) {
+        return new Promise<Response>((resolve) => {
+          releasePage = () => resolve(defaultFetchHandler(input, init));
+        });
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    const page = useChatStore.getState().loadMoreHistory();
+    await vi.waitFor(() => expect(releasePage).not.toBeNull());
+    // The page in flight is the one a prefetch would fetch.
+    useChatStore.getState().prefetchMoreHistory();
+    await Promise.resolve();
+    expect(olderPageRequests()).toHaveLength(1);
+
+    releasePage!();
+    await page;
+    expect(useChatStore.getState().hasMoreHistory).toBe(false);
+    useChatStore.getState().prefetchMoreHistory();
+    await Promise.resolve();
+    expect(olderPageRequests()).toHaveLength(1);
+  });
+
+  it("lands a fetched page only once beforeLanding lets it, on the window top it came from", async () => {
+    const total = INITIAL_WINDOW_ITEMS + 2 * OLDER_HISTORY_PAGE_ITEMS;
+    const items = Array.from({ length: total }, (_, idx) =>
+      userMessage(`pfl_${idx.toString().padStart(4, "0")}`, `pfl ${idx}`),
+    );
+    seedSession("conv_pfl", items);
+    await useChatStore.getState().switchTo("conv_pfl");
+    const windowIds = useChatStore.getState().blocks.map((b) => b.ctx.itemId);
+    let letLand!: () => void;
+    const beforeLanding = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          letLand = resolve;
+        }),
+    );
+
+    const page = useChatStore.getState().loadMoreHistory(undefined, { beforeLanding });
+    await vi.waitFor(() => expect(beforeLanding).toHaveBeenCalled());
+    // Fetched, not landed: the loading state holds the slot for it.
+    expect(useChatStore.getState().blocks.map((b) => b.ctx.itemId)).toEqual(windowIds);
+    expect(useChatStore.getState().loadingMoreHistory).toBe(true);
+    letLand();
+    await page;
+    expect(useChatStore.getState().blocks).toHaveLength(
+      INITIAL_WINDOW_ITEMS + OLDER_HISTORY_PAGE_ITEMS,
+    );
+    const landedIds = useChatStore.getState().blocks.map((b) => b.ctx.itemId);
+
+    // The window top moves while the next page waits: that page no longer fits and is dropped.
+    const next = useChatStore.getState().loadMoreHistory(undefined, { beforeLanding });
+    await vi.waitFor(() => expect(beforeLanding).toHaveBeenCalledTimes(2));
+    useChatStore.setState({ oldestItemId: windowIds[0]! });
+    letLand();
+    await next;
+    expect(useChatStore.getState().blocks.map((b) => b.ctx.itemId)).toEqual(landedIds);
+    expect(useChatStore.getState().loadingMoreHistory).toBe(false);
+  });
+
+  it("does not land a page prefetched for an earlier history window", async () => {
+    const total = INITIAL_WINDOW_ITEMS + OLDER_HISTORY_PAGE_ITEMS;
+    const items = Array.from({ length: total }, (_, idx) =>
+      userMessage(`pfg_${idx.toString().padStart(4, "0")}`, `pfg ${idx}`),
+    );
+    seedSession("conv_pfg", items);
+    await useChatStore.getState().switchTo("conv_pfg");
+    const olderPageRequests = () =>
+      fetchMock.mock.calls.filter(([u]) =>
+        /\/v1\/sessions\/conv_pfg\/items\?.*after=/.test(String(u)),
+      );
+    useChatStore.getState().prefetchMoreHistory();
+    await vi.waitFor(() => expect(olderPageRequests()).toHaveLength(1));
+    // The window is rebuilt with the same top (a reconnect re-hydrate): a new generation.
+    useChatStore.setState({ historyGeneration: useChatStore.getState().historyGeneration + 1 });
+    await useChatStore.getState().loadMoreHistory();
+    expect(olderPageRequests()).toHaveLength(2);
+  });
+
   it("keeps each conversation's own effort across a warm A→B→A switch", async () => {
     // `sessionReasoningEffort` is a single app-global sticky pick, so it cannot answer
     // "what is THIS conversation at" once a warm switch skips hydration: cold
