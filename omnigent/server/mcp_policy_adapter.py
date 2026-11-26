@@ -231,8 +231,8 @@ class McpPolicyAdapter:
             return request.app.state.factory.tool_schemas()
         backend = gateway_backend(request.app.state.mcp_registry, request.app.state)
         tools = await backend.list_tools(context.service, context.credential_user)
-        allowed = context.service.allowed_tool_names(context.config.tools)
-        return [t.model_dump(by_alias=True, exclude_none=True) for t in tools if t.name in allowed]
+        matches = context.service.tool_matcher(context.config.tools)
+        return [t.model_dump(by_alias=True, exclude_none=True) for t in tools if matches(t.name)]
 
     async def call_tool(
         self,
