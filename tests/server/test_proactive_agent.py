@@ -108,7 +108,8 @@ def test_bundle_opts_into_the_inbox_tools_only() -> None:
     assert groups.pop("link_rules") is True
     assert not any(groups.values()), groups
     raw = yaml.safe_load(_BUNDLE.joinpath("config.yaml").read_text())
-    assert set(raw["tool_groups"]) <= _GROUPS_RELEASED_RUNNERS_ACCEPT
+    # `open_items: false` keeps the agent on text-label guidance; a policy can't do that.
+    assert set(raw["tool_groups"]) - {"open_items"} <= _GROUPS_RELEASED_RUNNERS_ACCEPT
 
 
 @pytest.mark.parametrize("tool", sorted(SPACE_TOOL_NAMES))
