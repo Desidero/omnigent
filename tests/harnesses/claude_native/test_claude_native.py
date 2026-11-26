@@ -48,6 +48,7 @@ from omnigent.runtime import tool_result_replay as trc
 from omnigent.runtime import workflow
 from omnigent.runtime.prompt import (
     ITEM_LABEL_INSTRUCTION,
+    OPEN_ITEMS_INSTRUCTION,
     SIDE_REFERENCE_ONLY_INSTRUCTIONS,
     WORKSPACE_IMAGE_INSTRUCTION,
 )
@@ -2195,7 +2196,7 @@ def test_run_with_local_server_threads_raw_instructions_to_prepare_terminal_fres
     assert (
         "Claude Code is running in the session terminal" in launch_kwargs["append_system_prompt"]
     )
-    assert launch_kwargs["append_system_prompt"].endswith(f"\n\n{ITEM_LABEL_INSTRUCTION}")
+    assert launch_kwargs["append_system_prompt"].endswith(f"\n\n{OPEN_ITEMS_INSTRUCTION}")
 
 
 def test_run_with_local_server_threads_raw_instructions_to_prepare_terminal_cold_resume(
@@ -2283,7 +2284,7 @@ def test_run_with_local_server_threads_raw_instructions_to_prepare_terminal_cold
     assert (
         "Claude Code is running in the session terminal" in launch_kwargs["append_system_prompt"]
     )
-    assert launch_kwargs["append_system_prompt"].endswith(f"\n\n{ITEM_LABEL_INSTRUCTION}")
+    assert launch_kwargs["append_system_prompt"].endswith(f"\n\n{OPEN_ITEMS_INSTRUCTION}")
 
 
 def test_local_resume_does_not_print_redundant_resume_hint(
@@ -7461,7 +7462,9 @@ def test_wrapper_spec_startup_instructions_resolves_prompt(tmp_path: Path) -> No
     result = claude_native._wrapper_spec_startup_instructions(spec_path)
     assert result is not None
     assert "Claude Code is running in the session terminal" in result
-    assert result.endswith(f"{WORKSPACE_IMAGE_INSTRUCTION}\n\n{ITEM_LABEL_INSTRUCTION}")
+    assert result.endswith(
+        f"{WORKSPACE_IMAGE_INSTRUCTION}\n\n{OPEN_ITEMS_INSTRUCTION}"
+    )
 
 
 def test_wrapper_spec_startup_instructions_degrades_on_malformed_spec(tmp_path: Path) -> None:
