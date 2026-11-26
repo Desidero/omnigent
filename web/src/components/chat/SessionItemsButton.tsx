@@ -8,6 +8,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useSheetAboveKeyboard } from "@/hooks/useSheetAboveKeyboard";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { useItemCommentRequest } from "@/lib/itemCommentDrafts";
 import { ItemLabelIndexContext, ItemLabelSessionContext } from "@/lib/itemLabels";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
@@ -107,6 +108,11 @@ export function SessionItemsButton({
   useEffect(() => {
     if (jumpTarget) setOpen(false);
   }, [jumpTarget]);
+  // So does taking a comment to the composer (the card's paperclip).
+  const commentRequest = useItemCommentRequest(useContext(ItemLabelSessionContext));
+  useEffect(() => {
+    if (commentRequest) setOpen(false);
+  }, [commentRequest]);
   if (trackedItems(index).length === 0 && links.length === 0) return null;
 
   const trigger = (
