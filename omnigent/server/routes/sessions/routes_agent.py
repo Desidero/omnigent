@@ -43,6 +43,7 @@ from omnigent.memory_availability import (
     MEMORY_SEARCH_HEADER,
 )
 from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
+from omnigent.open_items_availability import OPEN_ITEMS_HEADER
 from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER, POLICY_MODULES_HEADER
 from omnigent.runner.identity import (
     AGENT_DOWNLOAD_TOOL_HEADER,
@@ -76,6 +77,7 @@ from omnigent.server.bundles import (
 )
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.open_items import open_store as open_items_store
 from omnigent.server.permissions import (
     check_session_access,
     session_memory_owner_id,
@@ -234,6 +236,9 @@ def register_agent_routes(
     # callers to coordinate. It runs in a worker thread, so keep replacements
     # one at a time, as they were on the event loop.
     replace_lock = asyncio.Lock()
+    # Open (and migrate) the open items store at startup, so a bundle download's
+    # check below finds it open and takes no connection of its own.
+    open_items_store(conversation_store)
 
     @router.get("/sessions/{session_id}/agent")
     async def get_session_agent(
@@ -580,6 +585,10 @@ def register_agent_routes(
             and memory_search_available is not None
             and memory_search_available()
             else "0"
+        )
+        # The runner keeps the open items tools only when this server stores them.
+        selection_headers[OPEN_ITEMS_HEADER] = (
+            "1" if open_items_store(conversation_store) is not None else "0"
         )
         return Response(
             content=bundle_bytes,
