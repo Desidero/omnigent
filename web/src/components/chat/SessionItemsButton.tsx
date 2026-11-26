@@ -21,6 +21,15 @@ import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
 
 const PANEL_NAME = "Open items and links";
 
+/**
+ * Focus the opened panel itself rather than its first control, the search
+ * field: on a phone a focused field raises the keyboard over the list.
+ */
+function focusPanel(event: Event) {
+  event.preventDefault();
+  (event.currentTarget as HTMLElement).focus();
+}
+
 function LinkRow({ link, sessionId }: { link: SessionLink; sessionId: string | null }) {
   const target = useLinkTarget(link.href);
   return (
@@ -154,6 +163,7 @@ export function SessionItemsButton({
           aria-describedby={undefined}
           className="top-auto bottom-0 max-h-[80dvh] max-w-full translate-y-0 gap-2 overflow-y-auto rounded-b-none px-2 pt-4 pb-[calc(1rem+var(--omnigent-safe-bottom,0px))] sm:max-w-full"
           style={{ top: "auto" }}
+          onOpenAutoFocus={focusPanel}
         >
           <DialogTitle className="px-3">{PANEL_NAME}</DialogTitle>
           <SessionItemsPanel links={links} />
@@ -175,6 +185,7 @@ export function SessionItemsButton({
         aria-label={PANEL_NAME}
         data-testid="session-items-panel"
         className="menu-surface max-h-[var(--radix-popover-content-available-height)] w-96 max-w-[calc(100vw-1rem)] gap-1 overflow-y-auto rounded-[12px] p-1.5 ring-0"
+        onOpenAutoFocus={focusPanel}
       >
         <SessionItemsPanel links={links} />
       </PopoverContent>
