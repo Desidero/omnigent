@@ -71,6 +71,7 @@ from omnigent.db.enum_codecs import (
     encode_session_live_status,
 )
 from omnigent.db.query_context import query_name_scope
+from omnigent.db.side_schemas import delete_conversation_rows as delete_side_store_rows
 from omnigent.db.utils import (
     SchemaPolicy,
     _supports_fts5,
@@ -8411,6 +8412,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 "Deleted conversation %s but failed to clean up its remaining rows",
                 conversation_id,
             )
+        # Side stores hold rows by conversation id; their failures stay theirs.
+        delete_side_store_rows(self._engine, subtree_ids)
         if deleted_conversations:
             from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 
