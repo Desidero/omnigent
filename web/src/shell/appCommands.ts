@@ -26,6 +26,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { canBootstrapQuickPick, writeUiFeatureOverride } from "@/lib/uiFeatureOverrides";
 import { useSettingsRoute } from "@/shell/settingsNav";
 import { settingsSearchCommand } from "@/shell/settingsSearch/settingsSearchCommand";
+import { startNewSession } from "@/store/newSessionProjectPrompt";
 
 export interface ActionCommand {
   id: string;
@@ -72,7 +73,7 @@ export function useAppCommands({
         label: "New chat",
         icon: SquarePenIcon,
         keywords: ["compose", "start", "new session"],
-        run: () => navigate("/"),
+        run: () => startNewSession(navigate),
         shortcut: newSessionShortcutKeys(),
       },
       {
