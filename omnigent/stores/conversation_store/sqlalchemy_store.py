@@ -74,6 +74,9 @@ from omnigent.db.enum_codecs import (
     encode_session_live_status,
 )
 from omnigent.db.query_context import query_name_scope
+from omnigent.db.side_schemas import ConversationFork
+from omnigent.db.side_schemas import copy_forked_conversation_rows as copy_side_store_rows
+from omnigent.db.side_schemas import delete_conversation_rows as delete_side_store_rows
 from omnigent.db.utils import (
     SchemaPolicy,
     _supports_fts5,
@@ -8731,6 +8734,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             # truncated fork what was written by its last copied item. A side chat
             # is about the session, not a continuation, so it starts with none, as
             # does a fork whose caller leaves the journal behind.
+            # Side stores take over the source's working state on the same terms.
+            copies_state = copy_journal and side_chat_parent_id is None
             copy_journal = copy_journal and copy_items and side_chat_parent_id is None
             journal_through: list[str] | None = [] if cutoff_position is not None else None
             remapped_journal_data: dict[int, str] = {}
@@ -9185,6 +9190,19 @@ class SqlAlchemyConversationStore(ConversationStore):
             "insert_fork_metadata",
             insert_metadata,
         )
+        if prepared_item_rows:
+            # Side stores hold rows by conversation id; their failures stay theirs.
+            copy_side_store_rows(
+                self._engine,
+                ConversationFork(
+                    source_id=source_conversation_id,
+                    fork_id=new_conv_id,
+                    through=(
+                        max(row["created_at"] for row in prepared_item_rows) if truncated else None
+                    ),
+                    copies_state=copies_state,
+                ),
+            )
 
         return _to_conversation(new_conv, fork_meta, fork_labels)
 
@@ -9585,6 +9603,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     "Deleted conversation %s but failed to clean up its remaining rows",
                     conversation_id,
                 )
+            # Side stores hold rows by conversation id; their failures stay theirs.
+            delete_side_store_rows(self._engine, subtree_ids)
             return deleted_conversations
 
         from omnigent.inner._subprocess_lifecycle import await_cleanup_task
