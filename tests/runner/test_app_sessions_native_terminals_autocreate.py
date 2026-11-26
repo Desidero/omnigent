@@ -83,6 +83,7 @@ from omnigent.runner.resource_registry import (
 from omnigent.runner.session_init_protocol import RunnerSessionInitEnvelope
 from omnigent.runtime.prompt import (
     ITEM_LABEL_INSTRUCTION,
+    OPEN_ITEMS_INSTRUCTION,
     SIDE_REFERENCE_ONLY_INSTRUCTIONS,
     WORKSPACE_IMAGE_INSTRUCTION,
 )
@@ -185,8 +186,10 @@ def _load_claude_invocation_settings(args: list[str]) -> dict[str, Any]:
     return json.loads(settings_path.read_text(encoding="utf-8"))
 
 
-# What a native launch with no author text appends to the system prompt.
-_STARTUP_GUIDANCE = f"{WORKSPACE_IMAGE_INSTRUCTION}\n\n{ITEM_LABEL_INSTRUCTION}"
+# What a native launch with no author text appends to the system prompt; a
+# launch without a spec has no open_items tool group, so items stay text labels.
+_NO_SPEC_GUIDANCE = f"{WORKSPACE_IMAGE_INSTRUCTION}\n\n{ITEM_LABEL_INSTRUCTION}"
+_STARTUP_GUIDANCE = f"{WORKSPACE_IMAGE_INSTRUCTION}\n\n{OPEN_ITEMS_INSTRUCTION}"
 
 
 def test_read_relay_policy_config_returns_coords_from_tool_relay_json(
@@ -438,6 +441,8 @@ async def test_auto_create_pi_terminal_launches_required_terminal(
         f"{instructions}\n\n{_STARTUP_GUIDANCE}"
         if instruction_spec in {"raw", "resolved", "resolved-replace"}
         else _STARTUP_GUIDANCE
+        if instruction_spec != "missing"
+        else _NO_SPEC_GUIDANCE
     )
     if memory_guidance is not None:
         expected = f"{expected}\n\n{memory_guidance}"
@@ -1577,6 +1582,9 @@ async def test_devin_image_guidance_leaves_the_rule_for_authored_sessions(
         expected = (
             f"{authored}\n\n{_STARTUP_GUIDANCE}"
             if session_id == "fallback-session"
+            # A live workspace rule carries the author text; the preamble gets no spec.
+            else _NO_SPEC_GUIDANCE
+            if session_id == "authored-session"
             else _STARTUP_GUIDANCE
         )
         if session_instructions:
@@ -2654,7 +2662,7 @@ async def test_auto_create_claude_terminal_passes_startup_instructions(
     args = captured["spec"].args
     assert _fresh_claude_startup_prompt(args) == (
         "Be a concise, careful coding assistant.\n\n"
-        f"{WORKSPACE_IMAGE_INSTRUCTION}\n\n{ITEM_LABEL_INSTRUCTION}"
+        f"{WORKSPACE_IMAGE_INSTRUCTION}\n\n{OPEN_ITEMS_INSTRUCTION}"
     )
 
 
@@ -3985,9 +3993,9 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
     if resumed:
         assert "--append-system-prompt" not in launched_args
         assert "--append-system-prompt-file" not in launched_args
-        assert startup_context.read_text(encoding="utf-8") == _STARTUP_GUIDANCE
+        assert startup_context.read_text(encoding="utf-8") == _NO_SPEC_GUIDANCE
     else:
-        assert _fresh_claude_startup_prompt(launched_args) == _STARTUP_GUIDANCE
+        assert _fresh_claude_startup_prompt(launched_args) == _NO_SPEC_GUIDANCE
         assert not startup_context.exists()
 
     permission_mode_index = launched_args.index("--permission-mode")
@@ -7425,7 +7433,7 @@ async def test_auto_create_claude_terminal_registers_permission_hook(
     # early no longer cascades into "no server running" (#540).
     assert spec.keep_alive_after_exit is True
     args = spec.args
-    assert _fresh_claude_startup_prompt(args) == _STARTUP_GUIDANCE
+    assert _fresh_claude_startup_prompt(args) == _NO_SPEC_GUIDANCE
     settings = _load_claude_invocation_settings(args)
     assert "PermissionRequest" in settings["hooks"]
     permission_hook = settings["hooks"]["PermissionRequest"][0]["hooks"][0]
@@ -7660,7 +7668,7 @@ async def test_a_routed_claude_native_launch_keeps_the_spawn_gate_and_the_pin(
     )
     # A pinned session's spawns stay on the claude family, so it gets neither
     # the routed-spawn note nor the pre-approvals the cross-family hop needs.
-    assert _fresh_claude_startup_prompt(spec.args) == _STARTUP_GUIDANCE
+    assert _fresh_claude_startup_prompt(spec.args) == _NO_SPEC_GUIDANCE
 
 
 async def test_a_subagent_only_claude_native_launch_gates_spawns_and_keeps_its_model(
@@ -7739,7 +7747,7 @@ async def test_an_auto_harness_launch_without_a_cost_control_stamp_is_still_rout
     assert spec.env["ANTHROPIC_CUSTOM_MODEL_OPTION"] == "databricks-claude-opus-4-7[1m]"
     # And the auto-harness extras, which only make sense alongside the router.
     startup_prompt = _fresh_claude_startup_prompt(spec.args)
-    assert startup_prompt.startswith(f"{_STARTUP_GUIDANCE}\n\n")
+    assert startup_prompt.startswith(f"{_NO_SPEC_GUIDANCE}\n\n")
     assert "mcp__omnigent__sys_session_create" in startup_prompt
     allowed = spec.args[spec.args.index("--allowedTools") + 1]
     assert "mcp__omnigent__sys_session_create" in allowed
