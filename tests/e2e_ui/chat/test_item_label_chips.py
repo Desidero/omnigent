@@ -5,7 +5,7 @@ them by label in a later status update. Clicking the later chip must preview
 the defining item's own block, not the whole message, without scrolling the
 transcript; "Show in conversation" then jumps to the defining message. Closing
 an item (``~~[Q2]~~``) strikes its chips, the popover shows how it was closed,
-and the pinned Open items panel lists only what is still open. Comments drafted
+and the header's Open items panel lists only what is still open. Comments drafted
 on several items go out as one message and rebuild each item's thread.
 """
 
