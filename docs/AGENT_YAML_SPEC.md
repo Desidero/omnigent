@@ -1428,7 +1428,8 @@ defaults off; enable it with `OMNIGENT_FEATURES=spaces` on the server.
 The `open_items` group keeps the session's questions, risks, findings,
 follow-ups and pinned links with labels the server allocates (see
 [Open items](open-items.md)); the runner drops it when the server does not
-store open items.
+store open items, and turning it off gives the agent the text-label instruction
+instead of the one for these tools.
 Disabling `browser` also
 drops the embedded-browser guidance from the composed system prompt, and
 disabling `journal` also drops the `/workflow` and `/save-workflow` skills (see
