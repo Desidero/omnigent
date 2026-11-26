@@ -421,6 +421,7 @@ import { extensionPathParts, resolveExtensionPageFromPath } from "@/extensions/c
 import { type CreatedProject, NewProjectButton } from "./NewProjectButton";
 import { SessionImportStatus } from "./SessionImportStatus";
 import { useSessionImportStore } from "@/store/sessionImport";
+import { askForProjectOnNewSessionClick } from "@/store/newSessionProjectPrompt";
 import { useSettingsRoute, useTrackSettingsReturn } from "./settingsNav";
 import { SettingsSidebar } from "./settingsSearch/SettingsSidebar";
 import {
@@ -1408,6 +1409,7 @@ function SidebarImpl({
     if (activeTab === "shared" || activeTab === "archived") showMine();
     else exitSelectionMode();
     onNavClick(event);
+    askForProjectOnNewSessionClick(event);
   });
   // Null with nothing waiting, so a hidden Inbox puts a dot on More only when it has news.
   const inboxBadge = (onActiveRow: boolean, layout: PrimaryNavLayout = "row") =>
@@ -4695,6 +4697,7 @@ function ConversationList({
                     event.stopPropagation();
                     onShowMine();
                     onRowClick(event);
+                    askForProjectOnNewSessionClick(event);
                   }}
                 >
                   <MessageCirclePlusIcon className="size-3.5" />
