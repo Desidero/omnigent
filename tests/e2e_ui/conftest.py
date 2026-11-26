@@ -221,6 +221,16 @@ def switch_markdown_view_mode(page: Page, file_viewer: Locator, mode: str) -> No
     page.get_by_role("menuitem", name=mode, exact=True).click()
 
 
+# Turns off the "Start a new session in…" project picker, which otherwise
+# opens in front of the composer whenever the shared server holds a project.
+# Install it with ``page.add_init_script`` before ``page.goto`` in any test that
+# starts a session through the New session link, button, or hotkey and expects
+# the plain composer; the picker's own test leaves it out.
+DISABLE_NEW_CHAT_PROJECT_PROMPT_SCRIPT = (
+    'window.localStorage.setItem("omnigent:new-chat-project-prompt", "false");'
+)
+
+
 # Populated by live_server for fixtures that need the server PID or runner ID.
 _server_state: dict[str, object] = ServerState()
 
