@@ -381,6 +381,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Ctrl+N, an open pick list that steps on Ctrl-N keeps it. In the Windows and
   Linux desktop app the menu's New Session accelerator yields Ctrl+N while a
   pick list has focus, and takes it otherwise.
+- `palette-new-chat-in-project`: typing in the ⌘K command palette lists a
+  "New chat in <project>" row per project, in the classic palette and with
+  `quick_pick_palette` on; every typed word must match, so `project`,
+  `new omni` and `omni` all find it. Choosing a row opens the new-session
+  composer with that project's defaults. The rows are hidden while the query is
+  empty and absent from the sessions-only switcher.
 - `queue-and-steer`: messages sent while the agent is busy wait in a queue and
   can be steered into the running turn. Mod+Enter inverts Always steer for one
   message: with it on, the draft waits in the queue until the turn ends; with it
@@ -656,6 +662,9 @@ and opens the composer with its prompt`).
 - With the browser app focused, press ⌘+Shift+O (macOS) or
   Ctrl+Shift+O (Windows/Linux) to open and focus a clean new-session
   composer.
+- Press ⌘/Ctrl+K, type part of a project's name (or `project`), and pick
+  **New chat in <project>** to open the new-session composer with that
+  project's host, workspace and agent prefilled.
 - Hover the model/effort pill to see the tooltip.
 - Hover the host chip to see the selected host or sandbox and its connection.
 - Pick a harness, then open its configuration for model, effort (Codex, Claude,
@@ -1359,6 +1368,11 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   (`tests/e2e_ui/conftest.py`) first.
 - **`new-session-hotkey`:**
   `tests/e2e_ui/sessions/test_new_session_hotkey.py::test_new_session_hotkey_from_focused_composer`
+- **`palette-new-chat-in-project`:** component coverage in
+  `web/src/shell/CommandPalette.test.tsx` (`new chat in project`), which
+  `CommandPalette.quickPick.test.tsx` also runs against the QuickPick palette.
+  Manually: ⌘K, type part of a project name, press Enter on the row, and check
+  the composer shows that project's host, workspace and agent.
 - **`import-bundle`:** no browser-level coverage; the web unit tests for the
   Create custom agent and new-session dialogs cover it. Manually: open the agent
   picker's custom agents, then Create custom agent → Import bundle, and pick a
