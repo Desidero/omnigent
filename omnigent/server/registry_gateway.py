@@ -42,9 +42,9 @@ async def registry_tools(
             definitions = await gateway_backend(registry, request.app.state).list_tools(
                 service, user
             )
-            allowed = service.allowed_tool_names(config.tools)
+            allowed = service.tool_matcher(config.tools)
             for tool in definitions:
-                if tool.name in allowed:
+                if allowed(tool.name):
                     tools.append(
                         {
                             **tool.model_dump(by_alias=True, exclude_none=True),
@@ -75,7 +75,7 @@ async def execute_registry_tool(
             raise ConnectionError("Tool is not enabled for this session")
         user = registry_user({"run_as": credential_user} if credential_user else None)
         service = registry.service(config.name, user)
-        if tool not in service.tools:
+        if not service.allows_tool(tool):
             raise ConnectionError("Tool is not allowed by the MCP registry")
         result = await gateway_backend(registry, request.app.state).call_tool(
             service, user, tool, arguments
