@@ -96,8 +96,8 @@ you or the agent write them.
 To answer several items at once, reply to each in its card and send the
 replies together, like comments on a document:
 
-1. Click an item's chip (in a message, in the Open items bar, or the label in
-   its own defining message). Its card ends with a **Reply to Q2…** box that
+1. Click an item's chip (in a message, in the Open items panel, or the label
+   in its own defining message). Its card ends with a **Reply to Q2…** box that
    stays at the bottom of the card while the card scrolls. A mouse click (or
    the keyboard) that opens the card, or pins a hover preview, puts the
    cursor in the box; a tap leaves it alone, so on a phone the keyboard stays
@@ -110,8 +110,9 @@ replies together, like comments on a document:
    with your next message**, with **Edit** (back into the box) and **Delete**
    (with Undo). Enter adds a line.
 3. To attach files, paste, or tag files and sessions in a comment, use the
-   paperclip beside **Reply**: the card closes and the composer switches to
-   comment mode for that item. A card there names the item, and whatever you
+   paperclip beside **Reply**: the card closes (and the Open items panel, if
+   the card was opened from it) and the composer switches to comment mode for
+   that item. A card there names the item, and whatever you
    had typed is set aside until you save. Enter or the check button saves the
    comment as a draft; in comment mode Enter never sends.
 4. Drafts collect in **Comment drafts**, a one-line tray above the composer
