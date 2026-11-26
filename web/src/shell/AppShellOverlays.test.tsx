@@ -28,6 +28,11 @@ vi.mock("./openSession", () => ({
     <div data-testid="open-session-publisher" data-session={sessionId ?? ""} />
   ),
 }));
+vi.mock("./NewSessionProjectPrompt", () => ({
+  NewSessionProjectPrompt: ({ paletteOpen }: { paletteOpen: boolean }) => (
+    <div data-testid="new-session-project-prompt" data-palette-open={String(paletteOpen)} />
+  ),
+}));
 
 afterEach(cleanup);
 // Which flagged modules this case imported. Each case loads the shell and these mocks afresh,
@@ -114,6 +119,18 @@ describe("AppShellOverlays recent sessions switcher", () => {
     async (_state, features, enabled) => {
       const { getByTestId } = await renderOverlays(features);
       expect(getByTestId("recent-sessions-switcher").dataset.enabled).toBe(enabled);
+    },
+  );
+});
+
+describe("AppShellOverlays new-session project prompt", () => {
+  it.each([false, true])(
+    "mounts the prompt beside the palette (quick_pick_palette: %s)",
+    async (quickPick) => {
+      const { findByTestId } = await renderOverlays({ quick_pick_palette: quickPick });
+      const prompt = await findByTestId("new-session-project-prompt");
+      // The prompt and the palette replace each other, so it follows the palette's state.
+      expect(prompt.dataset.paletteOpen).toBe("true");
     },
   );
 });
