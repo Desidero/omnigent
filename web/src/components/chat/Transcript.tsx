@@ -2,6 +2,7 @@ import {
   memo,
   startTransition,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -40,7 +41,7 @@ import { FloatingBannerStack, StreamBudgetBanner } from "@/components/StreamBudg
 import { useSessionTasks } from "@/hooks/useSessionTasks";
 import { FactorySessionIdentity } from "@/projectHome/FactorySessionIdentity";
 import { useStoredOpenItems } from "@/hooks/useStoredOpenItems";
-import { mergeStoredOpenItems } from "@/lib/openItems";
+import { mergeStoredOpenItems, withStoredLinks } from "@/lib/openItems";
 import { useSearchParams } from "@/lib/routing";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
 import { onFindOpened } from "@/lib/nativeBridge";
@@ -826,7 +827,11 @@ function TranscriptSessionItems({
   bubbles: readonly Bubble[];
   index: ItemLabelIndex;
 }) {
-  const links = useMemo(() => collectBubbleSessionLinks(bubbles, index), [bubbles, index]);
+  const stored = useStoredOpenItems(useContext(ItemLabelSessionContext));
+  const links = useMemo(
+    () => withStoredLinks(collectBubbleSessionLinks(bubbles, index), stored),
+    [bubbles, index, stored],
+  );
   return <SessionItemsButton host={host} links={links} />;
 }
 
