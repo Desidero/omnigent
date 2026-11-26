@@ -59,6 +59,8 @@ import {
   useFactoryCardPins,
 } from "@/components/blocks/FactoryCardPins";
 import { showsUncommittedBelowReply } from "@/lib/factoryCardPins";
+import { useStoredOpenItems } from "@/hooks/useStoredOpenItems";
+import { mergeStoredOpenItems } from "@/lib/openItems";
 import { useSearchParams } from "@/lib/routing";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
 import { onFindOpened } from "@/lib/nativeBridge";
@@ -879,8 +881,11 @@ function ItemLabelScope({
   sessionId: string | null;
   children: React.ReactNode;
 }) {
+  // Where the server stores open items, a stored label takes its state from the store.
+  const stored = useStoredOpenItems(sessionId);
+  const merged = useMemo(() => mergeStoredOpenItems(index, stored), [index, stored]);
   return (
-    <ItemLabelIndexContext.Provider value={index}>
+    <ItemLabelIndexContext.Provider value={merged}>
       <ItemLabelSessionContext.Provider value={sessionId}>
         {children}
       </ItemLabelSessionContext.Provider>
