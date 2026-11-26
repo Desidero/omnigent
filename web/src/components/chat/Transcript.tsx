@@ -52,6 +52,8 @@ import { useMessageDeepLink } from "@/hooks/useMessageDeepLink";
 import { useMessageNavHotkeys } from "@/hooks/useMessageNavHotkeys";
 import { useUserMessageNav } from "@/hooks/useUserMessageNav";
 import { useQuickPickPaletteEnabled } from "@/shell/screenCommands/useQuickPickPaletteCommands";
+import { SessionItemsButton } from "@/components/chat/SessionItemsButton";
+import { useSessionItemsHeaderHost } from "@/shell/SessionItemsHeaderSlot";
 import { ChatTasksPreview, hasTaskPreview } from "@/shell/ChatTasksPreview";
 import { setChatPaneTasksShown, useChatPaneTasksHost } from "@/shell/chatPaneToolbarHost";
 import { OpenItemsPanel } from "@/components/chat/OpenItemsPanel";
@@ -474,6 +476,8 @@ function TranscriptImpl({
     return () => window.removeEventListener("keydown", handler);
   }, [nav, registryMessageSteps]);
 
+  // With a session header, open items live behind its button instead of a pinned bar.
+  const itemsHeaderHost = useSessionItemsHeaderHost(display.conversationId);
   const showWorkingIndicator =
     !sandboxFailed && shouldShowWorkingIndicator(display.showsWorking, display.bubbles);
   const itemLabelIndex = useMemo(
@@ -486,7 +490,7 @@ function TranscriptImpl({
     if (display.conversationId) publishItemLabelIndex(display.conversationId, itemLabelIndex);
   }, [display.conversationId, itemLabelIndex]);
   const hasOpenItems = itemLabelIndex.enabled && itemLabelIndex.items.size > 0;
-  const hasPinnedBanner = display.hasTasks || hasOpenItems;
+  const hasPinnedBanner = display.hasTasks || (hasOpenItems && !itemsHeaderHost);
   return (
     <TaskMarkersProvider value={taskMarkers}>
       <ItemLabelScope index={itemLabelIndex} sessionId={display.conversationId ?? null}>
@@ -506,13 +510,19 @@ function TranscriptImpl({
               className="mt-14 md:mt-12"
             />
           ))}
-        {/* The first pinned row clears the header; chat-tasks-preview adds the
-      native shells' safe-area shift (index.css). */}
-        <OpenItemsPanel
-          className={
-            display.hasTasks && !tasksToolbarHost ? undefined : "chat-tasks-preview mt-14 md:mt-12"
-          }
-        />
+        {itemsHeaderHost ? (
+          <SessionItemsButton host={itemsHeaderHost} />
+        ) : (
+          // The first pinned row clears the header; chat-tasks-preview adds the
+          // native shells' safe-area shift (index.css).
+          <OpenItemsPanel
+            className={
+              display.hasTasks && !tasksToolbarHost
+                ? undefined
+                : "chat-tasks-preview mt-14 md:mt-12"
+            }
+          />
+        )}
         {/* Wrapper div gives us a ref to scope the SelectionPopup to the
       conversation area without requiring Conversation to forward refs. */}
         <div
