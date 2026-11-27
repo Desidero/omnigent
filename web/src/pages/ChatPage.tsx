@@ -5645,6 +5645,9 @@ function ComposerImpl(
           drafts={commentMode.unsentDrafts}
           editingDraftId={commentTarget?.draftId ?? null}
           composingLabel={composingCommentLabel}
+          composingCloses={commentTarget?.closes ?? false}
+          closableLabels={commentMode.closableLabels}
+          onToggleClose={commentMode.toggleItemClose}
           onEdit={commentMode.editDraft}
           onDelete={commentMode.deleteDraft}
           onDiscardAll={commentMode.discardAll}
@@ -5931,6 +5934,10 @@ function ComposerImpl(
                   item={commentMode.item}
                   excerpt={commentMode.excerpt}
                   editing={commentTarget.draftId !== null}
+                  closes={commentTarget.closes}
+                  {...(commentMode.closableLabels.has(commentTarget.label)
+                    ? { onClosesChange: commentMode.setTargetCloses }
+                    : {})}
                   onLeave={commentMode.leaveCommentMode}
                 />
               )}
