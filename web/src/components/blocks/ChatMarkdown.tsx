@@ -73,7 +73,7 @@ import { useThrottledValue } from "@/hooks/useThrottledValue";
 import { withBasePath } from "@/lib/basePath";
 import { copyText } from "@/lib/clipboard";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
-import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
+import { followLinkWithPopupFallback, parseHttpUrl } from "@/lib/openLinkInApp";
 import {
   ITEM_LABEL_HREF_PREFIX,
   ItemLabelIndexContext,
@@ -95,6 +95,7 @@ import {
 import { ItemReplyBox, type ItemReplyBoxHandle } from "@/components/chat/ItemReplyBox";
 import { getCurrentAuthorId } from "@/lib/identity";
 import { SessionImage } from "@/components/SessionImage";
+import { Button } from "@/components/ui/button";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
 import { relativeTime } from "@/lib/relativeTime";
 import {
@@ -107,6 +108,16 @@ import {
 } from "@/lib/linkRules";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { keyedAttachments } from "@/lib/blocks";
+import { StoredItemThread } from "@/components/chat/StoredItemThread";
+import { getCachedServerInfo } from "@/lib/capabilities";
+import {
+  chatItemImport,
+  importChatItems,
+  refreshStoredOpenItems,
+  storedItemOf,
+  type StoredOpenItem,
+} from "@/lib/openItems";
+import { useQueryClient } from "@tanstack/react-query";
 import { cn } from "@/lib/utils";
 import { parseMentionPillTitle } from "@/lib/mentionPills";
 import {
@@ -1127,10 +1138,107 @@ export function ItemLabelDefinition({ item }: { item: ItemLabelEntry }) {
   );
 }
 
+const threadMarkdown = (text: string) => (
+  <FilePathAwareMessageResponse>{text}</FilePathAwareMessageResponse>
+);
+
+function describeRaised(item: StoredOpenItem): string {
+  const age = relativeTime(item.created_at * 1000);
+  const when = age === "now" ? "just now" : `${age} ago`;
+  return `Raised ${when}${item.raised_by ? ` for ${item.raised_by}` : ""}`;
+}
+
+/** A link from the store, opened the way the Links list opens its rows. */
+function StoredItemLink({ href, children }: { href: string; children: React.ReactNode }) {
+  const sessionId = useContext(ItemLabelSessionContext);
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="break-all text-link hover:underline"
+      onClick={(event) => followLinkWithPopupFallback(event, href, sessionId ?? undefined)}
+    >
+      {children}
+    </a>
+  );
+}
+
+/** A stored item as the store holds it: its title, its link, its detail and its links. */
+function StoredItemSummary({ item, messageId }: { item: StoredOpenItem; messageId: string }) {
+  const url = item.url ? parseHttpUrl(item.url) : null;
+  const title = item.title.trim();
+  const detail = item.detail.trim();
+  return (
+    <div className="flex flex-col gap-1.5" data-testid="stored-item-summary">
+      {title && !(url && /^https?:\/\//i.test(title)) && <p className="font-medium">{title}</p>}
+      {url && <StoredItemLink href={url.href}>{url.href}</StoredItemLink>}
+      {detail && detail !== title && (
+        <ItemLabelMessageContext.Provider value={messageId}>
+          <FilePathAwareMessageResponse>{detail}</FilePathAwareMessageResponse>
+        </ItemLabelMessageContext.Provider>
+      )}
+      {item.links.length > 0 && (
+        <ul className="flex flex-col gap-0.5">
+          {item.links.map((link) => (
+            <li key={link.url}>
+              <StoredItemLink href={link.url}>{link.label ?? link.url}</StoredItemLink>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 /**
- * The block that defined an item, the comments sent on it (with the agent's
- * reply to each), and how it was closed; then this browser's pending replies
- * and a box to write one, kept at the bottom of the card as it scrolls.
+ * Stores a label written only in chat, under its own label, when a person
+ * asks; nothing is recorded from the chat on its own.
+ */
+function RecordChatItem({ item, sessionId }: { item: ItemLabelEntry; sessionId: string }) {
+  const queryClient = useQueryClient();
+  const [recording, setRecording] = useState(false);
+  const record = async () => {
+    const entry = chatItemImport(item, new Set());
+    if (!entry) return;
+    setRecording(true);
+    try {
+      const [result] = await importChatItems(sessionId, [entry]);
+      showToast(
+        result && "item" in result
+          ? `Recorded ${item.label} as an open item`
+          : `${item.label} couldn't be recorded: ${result?.error.message ?? "refused"}`,
+      );
+      refreshStoredOpenItems(queryClient, sessionId);
+    } catch (error) {
+      showToast(`${item.label} couldn't be recorded: ${(error as Error).message}`);
+    } finally {
+      setRecording(false);
+    }
+  };
+  return (
+    <div className="flex items-center justify-between gap-3 border-t border-border pt-2 text-xs text-muted-foreground">
+      <span>Only in the chat: not an open item yet.</span>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        disabled={recording}
+        onClick={() => void record()}
+      >
+        Record
+      </Button>
+    </div>
+  );
+}
+
+/**
+ * A stored item leads with the store's record (title, link, detail, links),
+ * then its replies and resolution, each once, then the chat block it came up
+ * in, folded. A label only in the chat shows its defining block, the comments
+ * sent on it (with the agent's reply to each) and how the chat closed it.
+ * Then this browser's pending replies and a box to write one, kept at the
+ * bottom of the card as it scrolls.
  */
 function ItemLabelPreview({
   item,
@@ -1143,6 +1251,7 @@ function ItemLabelPreview({
   focusReply?: boolean;
 }) {
   const { label, source, closedBy, comments } = item;
+  const stored = storedItemOf(item);
   // Only mounted inside a transcript, which always sits under a router.
   const [, setSearchParams] = useSearchParams();
   const sessionId = useContext(ItemLabelSessionContext);
@@ -1181,7 +1290,7 @@ function ItemLabelPreview({
       <div className={POPOVER_META_CLASS}>
         <span>
           <span className="font-mono font-medium text-foreground">{label}</span>
-          {` · ${describeSource(source)}`}
+          {` · ${stored ? describeRaised(stored) : describeSource(source)}`}
         </span>
         <button
           type="button"
@@ -1191,8 +1300,25 @@ function ItemLabelPreview({
           Show in conversation
         </button>
       </div>
-      <ItemLabelDefinition item={item} />
-      {comments.length > 0 && (
+      {stored ? (
+        <StoredItemSummary item={stored} messageId={source.messageId} />
+      ) : (
+        <ItemLabelDefinition item={item} />
+      )}
+      {stored && (stored.replies.length > 0 || stored.status === "closed") && (
+        <section aria-label="Thread" className={POPOVER_SECTION_CLASS}>
+          <StoredItemThread item={stored} messageId={source.messageId} markdown={threadMarkdown} />
+        </section>
+      )}
+      {stored && (
+        <details data-testid="item-chat-context" className={POPOVER_SECTION_CLASS}>
+          <summary className="cursor-pointer text-xs text-muted-foreground">
+            {`In the conversation · ${describeSource(source)}`}
+          </summary>
+          <ItemLabelDefinition item={item} />
+        </details>
+      )}
+      {!stored && comments.length > 0 && (
         <section aria-label="Comments" className={POPOVER_SECTION_CLASS}>
           <div className="text-xs font-medium text-muted-foreground">
             Comments ({comments.length})
@@ -1233,7 +1359,14 @@ function ItemLabelPreview({
           )}
         </section>
       )}
-      {closedBy && (
+      {!stored &&
+        canComment &&
+        sessionId !== null &&
+        getCachedServerInfo()?.open_items === true &&
+        chatItemImport(item, new Set()) !== null && (
+          <RecordChatItem item={item} sessionId={sessionId} />
+        )}
+      {!stored && closedBy && (
         <div className={cn(POPOVER_SECTION_CLASS, "gap-1")}>
           <div className={POPOVER_META_CLASS}>
             <span>{`Closed · ${describeSource(closedBy)}`}</span>
