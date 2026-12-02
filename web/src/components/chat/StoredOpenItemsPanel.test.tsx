@@ -15,6 +15,7 @@ vi.mock(import("@/lib/identity"), async (importOriginal) => ({
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import {
+  getItemCommentState,
   registerItemCommentComposer,
   resetItemCommentDraftsForTests,
   saveItemCommentDraft,
@@ -279,7 +280,7 @@ describe("the Open items panel on a server that stores them", () => {
     expect(within(panel).queryByText("chat only")).toBeNull();
   });
 
-  it("starts a comment on a stored item from its details, closing the panel", () => {
+  it("replies to a stored item in its details, and takes a reply to the composer", () => {
     const unregister = registerItemCommentComposer("conv_1");
     let request: ReturnType<typeof useItemCommentRequest> = null;
     function RequestProbe() {
@@ -290,22 +291,29 @@ describe("the Open items panel on a server that stores them", () => {
     renderPanel(["Nothing labelled."], [storedItem("Q7", { title: "Cache rows?" })]);
     const panel = openPanel();
     fireEvent.click(within(panel).getByRole("button", { name: "Item Q7" }));
-    fireEvent.click(within(panel).getByRole("button", { name: "Comment" }));
+    expect(within(panel).queryByRole("button", { name: "Comment" })).toBeNull();
+    const box = within(panel).getByRole("textbox", { name: "Reply to Q7" });
+    expect(document.activeElement).not.toBe(box);
+
+    fireEvent.change(box, { target: { value: "Per user." } });
+    expect(getItemCommentState("conv_1").drafts).toMatchObject([
+      { label: "Q7", title: "Cache rows?", text: "Per user." },
+    ]);
+    fireEvent.click(within(panel).getByRole("button", { name: "Reply" }));
+    expect(within(panel).getByTestId("item-comment-draft").textContent).toContain("Per user.");
+
+    fireEvent.click(
+      within(panel).getByRole("button", { name: "Write in the composer, to attach files" }),
+    );
     expect(request).toMatchObject({ label: "Q7", title: "Cache rows?" });
-    expect(request).not.toHaveProperty("closes");
     expect(screen.queryByTestId("session-items-panel")).toBeNull();
     unregister();
     resetItemCommentDraftsForTests();
+    localStorage.clear();
   });
 
   it("offers Comment and close on a stored item that is not closed, and marks closing rows", () => {
     const unregister = registerItemCommentComposer("conv_1");
-    let request: ReturnType<typeof useItemCommentRequest> = null;
-    function RequestProbe() {
-      request = useItemCommentRequest("conv_1");
-      return null;
-    }
-    render(<RequestProbe />);
     saveItemCommentDraft("conv_1", {
       id: "d1",
       label: "Q8",
@@ -330,11 +338,25 @@ describe("the Open items panel on a server that stores them", () => {
         .find((element) => element.dataset.label === label)!;
     expect(within(row("Q8")).getByText("closes when sent")).toBeTruthy();
     expect(within(row("Q7")).queryByText("closes when sent")).toBeNull();
+
+    // Offered once there is a reply to send, and a new reply follows the choice.
     fireEvent.click(within(panel).getByRole("button", { name: "Item Q7" }));
-    fireEvent.click(within(panel).getByRole("button", { name: "Comment and close" }));
-    expect(request).toMatchObject({ label: "Q7", title: "Cache rows?", closes: true });
+    expect(within(panel).queryByRole("button", { name: "Comment and close" })).toBeNull();
+    const box = within(panel).getByRole("textbox", { name: "Reply to Q7" });
+    fireEvent.change(box, { target: { value: "Per user." } });
+    const toggle = within(panel).getByRole("button", { name: "Comment and close" });
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    expect(within(row("Q7")).getByText("closes when sent")).toBeTruthy();
+    fireEvent.click(within(panel).getByRole("button", { name: "Reply" }));
+    fireEvent.change(box, { target: { value: "And capped." } });
+    const q7 = getItemCommentState("conv_1").drafts.filter((draft) => draft.label === "Q7");
+    expect(q7.map((draft) => draft.closes)).toEqual([true, true]);
+
     unregister();
     resetItemCommentDraftsForTests();
+    localStorage.clear();
   });
 
   it("offers no changes to a viewer without edit access", () => {
