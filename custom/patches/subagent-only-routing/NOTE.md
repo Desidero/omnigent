@@ -1,7 +1,7 @@
 # subagent-only-routing
 
 Needs: none
-Covers: 083156be28a7cb78
+Covers: eaea5e874f42521b
 
 A Claude Code or Codex session keeps the model you picked and lets Smart
 Routing choose the model of each sub-agent it starts. Before, the CLI's own
@@ -29,7 +29,7 @@ own model.
 - Launches read the label, not the switch; the switch is read per spawn, so turning it off and on applies to the next sub-agent, and a native session created without the option that is switched on later routes its Omnigent child sessions only.
 - Spawns stay in the session's model family, and `sys_agent_list` offers such a session only agents of that family.
 - Turning the switch on, at create or by `PATCH`, fails with 400 `invalid_input` on a session with a bound inference profile.
-- Both model menus show **Route sub-agents** at their top level, beside Smart Routing, with a one-line explanation; nothing about it is in a harness's submenu. The new-session composer lets it be checked only where a create would send it (Smart Routing on the server, a picked Claude Code or Codex model, Smart Routing not picking the model); the session's row says **Child sessions only** when the launch installed no gate.
+- Both model menus show **Route sub-agents** at their top level, beside Smart Routing, with no explanation under its label (only a reason when disabled, or the child-sessions note); nothing about it is in a harness's submenu. The new-session composer lets it be checked only where a create would send it (Smart Routing on the server, a picked Claude Code or Codex model, Smart Routing not picking the model); the session's row says **Child sessions only** when the launch installed no gate.
 - The row is hidden on a server without Smart Routing and on a sub-agent session. Elsewhere, where it can't be used it is disabled and unchecked and says why (a bound inference profile, a harness that can't route its sub-agents, no Smart Routing source on the host, Smart Routing already picking every model, a session started without it).
 - While the switch is on, the model menu's trigger adds "sub-agents routed" (and a network icon on the phone header) and its tooltip a Sub-agents row. All of this is presentation: what a create sends and what the switch does are unchanged.
 
