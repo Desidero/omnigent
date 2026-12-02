@@ -19,6 +19,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from omnigent.errors import OmnigentError
@@ -216,20 +217,29 @@ def _build_app_from_config(
     return build_app(resolved).app
 
 
-def test_build_app_passes_configured_policy_and_debug_router_modules(
-    _entrypoint_env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    from omnigent.runtime import get_caps
+@pytest.fixture
+def create_app_kwargs(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    """Record the keyword arguments ``build_app`` passes to the real ``create_app``."""
     from omnigent.server import app as server_app
 
-    create_app_kwargs: dict[str, object] = {}
+    recorded: dict[str, object] = {}
     real_create_app = server_app.create_app
 
     def _recording_create_app(**kwargs: object) -> FastAPI:
-        create_app_kwargs.update(kwargs)
+        recorded.update(kwargs)
         return real_create_app(**kwargs)
 
     monkeypatch.setattr(server_app, "create_app", _recording_create_app)
+    return recorded
+
+
+def test_build_app_passes_configured_policy_and_debug_router_modules(
+    _entrypoint_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    create_app_kwargs: dict[str, object],
+) -> None:
+    from omnigent.runtime import get_caps
 
     app = _build_app_from_config(
         monkeypatch,
@@ -246,6 +256,55 @@ def test_build_app_passes_configured_policy_and_debug_router_modules(
     assert "/__runner_lifecycle/state/{runner_id}" in {
         route.path for route in iter_effective_routes(app.routes)
     }
+
+
+@pytest.mark.parametrize("authority_id", [None, "deployment-preferences"])
+def test_build_app_wires_inbox_and_preference_stores(
+    _entrypoint_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    create_app_kwargs: dict[str, object],
+    authority_id: str | None,
+) -> None:
+    from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
+    from omnigent.stores.preference_store.sqlalchemy_store import SqlAlchemyPreferenceStore
+    from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
+
+    # Pin the default features and the no-login single-user posture the endpoint calls rely on.
+    monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    monkeypatch.delenv("OMNIGENT_AUTH_PROVIDER", raising=False)
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
+    config = "{}\n"
+    if authority_id is not None:
+        config = f"shared_preferences_authority_id: {authority_id}\n"
+    app = _build_app_from_config(monkeypatch, tmp_path, config)
+
+    assert isinstance(create_app_kwargs["inbox_item_store"], SqlAlchemyInboxItemStore)
+    assert isinstance(
+        create_app_kwargs["proactive_agent_settings_store"], ProactiveAgentSettingsStore
+    )
+    # Call the endpoints, so the check holds however FastAPI lays out included routers.
+    client = TestClient(app)
+    assert client.get("/v1/info").json()["inbox_items_available"] is True
+    inbox = client.get("/v1/inbox/items")
+    assert inbox.status_code == 200, inbox.text
+    assert inbox.json()["data"] == []
+    preference_store = create_app_kwargs["preference_store"]
+    preferences = client.get("/v1/preferences/shared")
+    if authority_id is None:
+        assert preference_store is None
+        assert preferences.status_code == 404
+    else:
+        assert isinstance(preference_store, SqlAlchemyPreferenceStore)
+        assert preference_store.identity(None).authority_id == authority_id
+        assert preferences.status_code == 200, preferences.text
+
+
+def test_build_app_rejects_invalid_preference_authority(
+    _entrypoint_env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    with pytest.raises(ValueError, match="Invalid shared_preferences_authority_id"):
+        _build_app_from_config(monkeypatch, tmp_path, 'shared_preferences_authority_id: " "\n')
 
 
 def test_build_app_wires_both_routing_backends(
