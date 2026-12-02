@@ -14,6 +14,7 @@ import re
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.harness_availability import CODEX_CANONICAL_HARNESSES
 from omnigent.harness_plugins import model_env_keys
+from omnigent.models.claude_model_vocabulary import CLAUDE_MODEL_ALIASES
 
 # Generous-but-safe upper bound; real ids ("databricks-claude-opus-4-8",
 # "us.anthropic.claude-sonnet-4-6") stay well under it.
@@ -153,7 +154,8 @@ def model_family_mismatch(harness: str, model: str) -> str | None:
     Return a rejection reason when *model*'s family cannot run on *harness*.
 
     Family is detected by vendor token: Claude ids contain ``"claude"``
-    (``databricks-claude-opus-4-8``); codex-compatible ids name gpt,
+    (``databricks-claude-opus-4-8``) or are a Claude Code family alias
+    (``opus``, ``sonnet[1m]``); codex-compatible ids name gpt,
     codex, glm, or kimi (``databricks-gpt-5-4``, ``system.ai.glm-5-2``).
     Single-vendor harnesses reject the other family and ids whose family
     cannot be determined — failing loud at dispatch beats an opaque
@@ -171,14 +173,16 @@ def model_family_mismatch(harness: str, model: str) -> str | None:
     """
     canon = canonicalize_harness(harness)
     lower = model.lower()
-    is_claude = "claude" in lower
+    # Claude Code's family aliases (``opus``, ``sonnet[1m]``) resolve to its own ids.
+    is_claude = "claude" in lower or lower.partition("[")[0] in CLAUDE_MODEL_ALIASES
     # Antigravity's reject-list stays the narrow GPT/codex rule: GLM and Kimi
     # ids carry no Gemini-native verdict, so they are not newly excluded here.
     is_gpt = "gpt" in lower or "codex" in lower
     if canon in _CLAUDE_FAMILY_HARNESSES and not is_claude:
         return (
             f"harness {canon!r} only runs Claude models (id containing "
-            f"'claude'); got {model!r}. Use the codex worker for GPT / GLM / "
+            f"'claude', or an alias such as 'opus'); got {model!r}. Use the "
+            "codex worker for GPT / GLM / "
             "Kimi models or the pi / openai-agents worker for any other "
             "gateway model."
         )
