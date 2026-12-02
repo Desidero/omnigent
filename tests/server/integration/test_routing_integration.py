@@ -8,7 +8,10 @@ fail-mode knob, and the decision cache.
 
 from __future__ import annotations
 
+import dataclasses
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -19,12 +22,13 @@ import pytest
 from omnigent.runner import subagent_routing
 from omnigent.runner.subagent_routing import (
     AUTO_HARNESS_LABEL_KEY,
+    REQUESTED_MODEL_LABEL_KEY,
     ROUTING_DECISION_LABEL_KEY,
 )
 from omnigent.server.routes._sessions import orchestration as orchestration_module
 from omnigent.server.routes._sessions.common import get_server_host_registry
 from omnigent.server.schemas import SessionEventInput
-from omnigent.server.smart_routing import RoutingResult
+from omnigent.server.smart_routing import RoutingResult, RoutingSettings
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests.server.helpers import (
     FakeCaps,
@@ -43,6 +47,39 @@ GLM_SERVABLE = "system.ai.glm-5-2"
 _GATEWAY_HOST_ID = "bb22cc33dd44ee55ff66778899001122"
 
 pytestmark = pytest.mark.asyncio
+
+# ``routing.explicit_model: route``: Smart Routing replaces a named model.
+ROUTE_EXPLICIT = RoutingSettings(explicit_model="route")
+
+
+@contextmanager
+def _server_explicit_model(policy: str) -> Iterator[None]:
+    """Run the in-process server's create path under ``routing.explicit_model``.
+
+    :param policy: ``"honor"`` or ``"route"``.
+    """
+    from omnigent.runtime import get_caps
+
+    caps = get_caps()
+    before = caps.routing_settings
+    caps.routing_settings = dataclasses.replace(before, explicit_model=policy)
+    try:
+        yield
+    finally:
+        caps.routing_settings = before
+
+
+@contextmanager
+def _routing_explicit_model(policy: str) -> Iterator[None]:
+    """Read ``routing.explicit_model`` as *policy* whatever caps a test patches in.
+
+    :param policy: ``"honor"`` or ``"route"``.
+    """
+    with patch(
+        "omnigent.server.smart_routing.explicit_model_honored",
+        new=lambda caps=None: policy == "honor",
+    ):
+        yield
 
 
 async def _parent_and_child(
@@ -111,7 +148,8 @@ async def test_router_overrides_llm_supplied_child_model(
     caps = FakeCaps(
         routing_client=FakeRoutingClient(
             RoutingResult(model=ROUTED_MODEL, rationale="deep refactor", harness="claude_code")
-        )
+        ),
+        routing_settings=ROUTE_EXPLICIT,
     )
     body = SessionEventInput(
         type="message",
@@ -1223,11 +1261,26 @@ async def test_pinned_parent_cannot_create_a_child_in_another_family(
     parent_id = await _pinned_parent(
         client, agent_name="family-gate-pinned-parent", harness="codex"
     )
-    child = await _create_child(
-        client, parent_id, agent_name="family-gate-claude-child", harness="claude-sdk"
-    )
+    with _server_explicit_model("route"):
+        child = await _create_child(
+            client, parent_id, agent_name="family-gate-claude-child", harness="claude-sdk"
+        )
     assert child.status_code == 400, child.text
     assert "model family" in child.text
+
+
+async def test_pinned_parent_may_create_a_child_in_another_family_under_honor(
+    client: httpx.AsyncClient,
+) -> None:
+    """Under ``honor`` the agent a spawn names is an explicit harness, and wins."""
+    parent_id = await _pinned_parent(
+        client, agent_name="family-gate-honor-parent", harness="codex"
+    )
+    with _server_explicit_model("honor"):
+        child = await _create_child(
+            client, parent_id, agent_name="family-gate-honor-claude-child", harness="claude-sdk"
+        )
+    assert child.status_code == 201, child.text
 
 
 async def test_pinned_parent_still_creates_children_in_its_own_family(
@@ -1281,6 +1334,303 @@ async def test_plain_parent_may_create_a_child_in_another_family(
         client, parent_id, agent_name="family-gate-plain-claude-child", harness="claude-sdk"
     )
     assert child.status_code == 201, child.text
+
+
+# ── 10. ``routing.explicit_model``: a named model wins under honor ──
+
+
+async def _routing_parent_with_child(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    *,
+    agent_name: str,
+    child_body: dict[str, Any],
+) -> tuple[Any, SqlAlchemyConversationStore]:
+    """Create a routing parent and a child through the real create path.
+
+    :param client: Test HTTP client.
+    :param db_uri: Database URI for a direct store handle.
+    :param agent_name: Agent name to register.
+    :param child_body: Extra child-create fields, e.g. ``{"model_override": ...}``.
+    :returns: The child conversation row and the store it lives in.
+    """
+    agent = await create_test_agent(client, name=agent_name)
+    parent = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "cost_control_mode_override": "on"},
+    )
+    assert parent.status_code == 201, parent.text
+    child = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "parent_session_id": parent.json()["id"], **child_body},
+    )
+    assert child.status_code == 201, child.text
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    row = conv_store.get_conversation(child.json()["id"])
+    assert row is not None
+    return row, conv_store
+
+
+async def _forward_child_turn(
+    child: Any,  # type: ignore[explicit-any]
+    conv_store: SqlAlchemyConversationStore,
+    *,
+    explicit_model: str,
+) -> None:
+    """Forward one message into an SDK child with the router picking ``ROUTED_MODEL``."""
+    caps = FakeCaps(
+        routing_client=FakeRoutingClient(
+            RoutingResult(model=ROUTED_MODEL, rationale="deep refactor", harness="claude_code")
+        ),
+        routing_settings=RoutingSettings(explicit_model=explicit_model),
+    )
+    body = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": "refactor auth"}]},
+    )
+    with patch("omnigent.runtime._globals._caps", new=caps):
+        async with echo_runner_client() as runner_client:
+            await orchestration_module._forward_event_to_runner(
+                child.id, child, body, conv_store, runner_client
+            )
+
+
+@pytest.mark.parametrize("explicit_model", ["honor", "route"])
+async def test_a_named_child_model_wins_only_under_honor(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    explicit_model: str,
+) -> None:
+    """A ``sys_session_create`` model is a request: under ``honor`` the child keeps it.
+
+    The router is still asked once, so the record says what it would have
+    picked; under ``route`` its pick replaces the request, as upstream does.
+    """
+    child, conv_store = await _routing_parent_with_child(
+        client,
+        db_uri,
+        agent_name=f"explicit-model-{explicit_model}",
+        child_body={"model_override": LLM_PICKED_MODEL},
+    )
+    # Stamped at create whatever the setting, so the record outlives a change.
+    assert child.labels.get(REQUESTED_MODEL_LABEL_KEY) == LLM_PICKED_MODEL
+
+    await _forward_child_turn(child, conv_store, explicit_model=explicit_model)
+
+    refreshed = conv_store.get_conversation(child.id)
+    assert refreshed is not None
+    decisions = _routing_decisions(conv_store, child.id)
+    assert len(decisions) == 1
+    data = decisions[0].data
+    assert data.model == ROUTED_MODEL
+    assert data.attempted_override == LLM_PICKED_MODEL
+    if explicit_model == "honor":
+        assert refreshed.model_override == LLM_PICKED_MODEL
+        assert data.applied is False
+        assert "honored as requested" in data.rationale
+    else:
+        assert refreshed.model_override == ROUTED_MODEL
+        assert data.applied is True
+    # Route-once either way: a follow-up message does not ask again.
+    assert refreshed.labels.get(ROUTING_DECISION_LABEL_KEY) == data.decision_id
+
+
+async def test_an_inherited_child_model_is_still_routed_under_honor(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """``sys_session_send`` marks a parent model it copied as not requested."""
+    child, conv_store = await _routing_parent_with_child(
+        client,
+        db_uri,
+        agent_name="explicit-model-inherited",
+        child_body={"model_override": LLM_PICKED_MODEL, "model_requested": False},
+    )
+    assert REQUESTED_MODEL_LABEL_KEY not in child.labels
+
+    await _forward_child_turn(child, conv_store, explicit_model="honor")
+
+    refreshed = conv_store.get_conversation(child.id)
+    assert refreshed is not None
+    assert refreshed.model_override == ROUTED_MODEL
+    data = _routing_decisions(conv_store, child.id)[0].data
+    assert data.applied is True
+    # An inherited model was never asked for, so it is no override attempt.
+    assert data.attempted_override is None
+
+
+async def test_a_client_cannot_seed_the_requested_model_label(
+    client: httpx.AsyncClient,
+) -> None:
+    agent = await create_test_agent(client, name="explicit-model-forged-label")
+    resp = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "labels": {REQUESTED_MODEL_LABEL_KEY: GPT_MODEL}},
+    )
+    assert resp.status_code == 400, resp.text
+
+
+@pytest.mark.parametrize("explicit_model", ["honor", "route"])
+async def test_an_auto_parents_child_keeps_a_named_model_only_under_honor(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    explicit_model: str,
+) -> None:
+    """An auto parent's spawn is forced to the auto sentinel unless it named a model."""
+    agent = await create_test_agent(
+        client,
+        name=f"explicit-model-auto-{explicit_model}",
+        executor={"type": "omnigent", "config": {"harness": "codex"}},
+    )
+    parent = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "cost_control_mode_override": "on",
+            "harness_override": "auto",
+        },
+    )
+    assert parent.status_code == 201, parent.text
+    with _server_explicit_model(explicit_model):
+        child = await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent["id"],
+                "parent_session_id": parent.json()["id"],
+                "model_override": GPT_MODEL,
+            },
+        )
+    assert child.status_code == 201, child.text
+    row = SqlAlchemyConversationStore(db_uri).get_conversation(child.json()["id"])
+    assert row is not None
+    if explicit_model == "honor":
+        assert row.harness_override != "auto"
+        assert row.model_override == GPT_MODEL
+        assert row.labels.get(REQUESTED_MODEL_LABEL_KEY) == GPT_MODEL
+    else:
+        assert row.harness_override == "auto"
+        assert row.model_override is None
+
+
+@pytest.mark.parametrize("explicit_model", ["honor", "route"])
+async def test_an_auto_parents_child_on_another_agent_keeps_its_harness_only_under_honor(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    explicit_model: str,
+) -> None:
+    """Picking another agent with its own harness is an explicit harness.
+
+    Under ``honor`` the child keeps that harness, and its model is still left
+    to Smart Routing; under ``route`` it is moved to the auto sentinel.
+    """
+    agent = await create_test_agent(
+        client,
+        name=f"explicit-harness-auto-{explicit_model}",
+        executor={"type": "omnigent", "config": {"harness": "codex"}},
+    )
+    other = await create_test_agent(
+        client,
+        name=f"explicit-harness-other-{explicit_model}",
+        executor={"type": "omnigent", "config": {"harness": "claude-sdk"}},
+    )
+    parent = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "cost_control_mode_override": "on",
+            "harness_override": "auto",
+        },
+    )
+    assert parent.status_code == 201, parent.text
+    with _server_explicit_model(explicit_model):
+        child = await client.post(
+            "/v1/sessions",
+            json={"agent_id": other["id"], "parent_session_id": parent.json()["id"]},
+        )
+    assert child.status_code == 201, child.text
+    row = SqlAlchemyConversationStore(db_uri).get_conversation(child.json()["id"])
+    assert row is not None
+    assert row.model_override is None
+    assert REQUESTED_MODEL_LABEL_KEY not in row.labels
+    assert (row.harness_override == "auto") is (explicit_model == "route")
+
+
+async def test_a_pinned_parents_cross_family_pane_is_routed_in_its_own_harness_under_honor(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """Under ``honor`` a codex parent may start a claude pane that named no model.
+
+    Smart Routing then picks the pane's model from the pane's own harness.
+    """
+    _parent_id, child, conv_store = await _parent_with_native_child_pane(
+        client,
+        db_uri,
+        agent_name="explicit-model-cross-family-pane",
+        parent_harness="codex",
+        auto=False,
+    )
+    routing_client = FakeRoutingClient(
+        RoutingResult(model=ROUTED_MODEL, rationale="escalate", harness="claude_code")
+    )
+
+    data, forwarded = await _dispatch_native_turn(
+        child, conv_store, model=ROUTED_MODEL, routing_client=routing_client
+    )
+
+    assert len(routing_client.calls) == 1
+    assert set(routing_client.offered[0]) == {"claude-native"}
+    assert data.applied is True
+    assert data.model == ROUTED_MODEL
+    assert [f.get("model_override") for f in forwarded] == [ROUTED_MODEL]
+
+
+@pytest.mark.parametrize("explicit_model", ["honor", "route"])
+async def test_a_native_pane_keeps_its_named_model_only_under_honor(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    explicit_model: str,
+) -> None:
+    """A pane whose creator named its model runs it under ``honor``.
+
+    Its first message still asks the router, for the record; later messages
+    are not routed at all.
+    """
+    child, conv_store = await _native_child(
+        client, db_uri, agent_name=f"explicit-model-pane-{explicit_model}"
+    )
+    conv_store.update_conversation(child.id, model_override=LLM_PICKED_MODEL)
+    conv_store.set_labels(child.id, {REQUESTED_MODEL_LABEL_KEY: LLM_PICKED_MODEL})
+    child = conv_store.get_conversation(child.id)
+    assert child is not None
+    routing_client = FakeRoutingClient(
+        RoutingResult(model=ROUTED_MODEL, rationale="escalate", harness="claude_code")
+    )
+
+    with _routing_explicit_model(explicit_model):
+        data, forwarded = await _dispatch_native_turn(
+            child, conv_store, model=ROUTED_MODEL, routing_client=routing_client
+        )
+
+    assert len(routing_client.calls) == 1
+    refreshed = conv_store.get_conversation(child.id)
+    assert refreshed is not None
+    assert data.model == ROUTED_MODEL
+    if explicit_model == "route":
+        assert data.applied is True
+        assert refreshed.model_override == ROUTED_MODEL
+        return
+    assert data.applied is False
+    assert data.attempted_override == LLM_PICKED_MODEL
+    assert "honored as requested" in data.rationale
+    assert refreshed.model_override == LLM_PICKED_MODEL
+    assert [f.get("model_override") for f in forwarded] == [None]
+
+    with _routing_explicit_model(explicit_model):
+        await _dispatch_native_turn(
+            refreshed, conv_store, model=ROUTED_MODEL, routing_client=routing_client
+        )
+    assert len(routing_client.calls) == 1
 
 
 # ── 8. Truthful record on a claude-native turn ─────────────────────
@@ -1638,9 +1988,10 @@ async def test_a_pinned_parents_child_pane_is_never_routed_onto_another_family(
         RoutingResult(model=ROUTED_MODEL, rationale="escalate", harness="claude_code")
     )
 
-    data, forwarded = await _dispatch_native_turn(
-        child, conv_store, model=ROUTED_MODEL, routing_client=routing_client
-    )
+    with _routing_explicit_model("route"):
+        data, forwarded = await _dispatch_native_turn(
+            child, conv_store, model=ROUTED_MODEL, routing_client=routing_client
+        )
 
     # The router is never even asked: this pane has no candidate the parent's
     # family can serve.

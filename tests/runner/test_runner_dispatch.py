@@ -16635,6 +16635,62 @@ async def test_routing_flip_rebuilds_advertised_tools_without_dropping_mcp(monke
 
 
 @pytest.mark.asyncio
+async def test_the_explicit_model_setting_comes_only_from_an_init_envelope(monkeypatch):
+    """A runner reads ``routing.explicit_model`` as ``route`` until an envelope says.
+
+    An older server sends no envelope and never honors a named model; an
+    ID-only init after an envelope keeps what the envelope said.
+    """
+    from omnigent.entities import Conversation
+    from omnigent.runner import app as runner_app
+    from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+    from omnigent.runtime import _globals
+    from omnigent.runtime.caps import RuntimeCaps
+    from omnigent.server.smart_routing import explicit_model_honored
+
+    monkeypatch.setattr(_globals, "_caps", RuntimeCaps())
+    monkeypatch.setattr(runner_app, "_server_explicit_model_known", False)
+    sid = "conv_explicit_model"
+    spec = AgentSpec(spec_version=1, name="explicit")
+
+    async def resolver(agent_id, session_id=None):
+        return spec
+
+    app = create_runner_app(
+        process_manager=cast(
+            HarnessProcessManager,
+            _FakeProcessManager(_RecordingHarnessClient(_INSTRUCTION_WARN_CHUNKS)),
+        ),
+        spec_resolver=resolver,
+        server_client=NullServerClient(),
+    )
+    conv = Conversation(
+        id=sid,
+        agent_id="ag_explicit",
+        runner_id="runner_test",
+        created_at=0,
+        updated_at=0,
+        root_conversation_id=sid,
+    )
+    id_only = {"session_id": sid, "agent_id": "ag_explicit", "sub_agent_name": None}
+    # Built first: the server's caps are this process's defaults, so it says honor.
+    envelope = build_runner_session_init_payload(conv, server_version="t")
+    async with _runner_test_client(app) as http:
+        assert explicit_model_honored()  # The caps default, before any init.
+        response = await http.post("/v1/sessions", json=id_only)
+        assert response.status_code in (200, 201), response.text
+        assert not explicit_model_honored()
+
+        response = await http.post("/v1/sessions", json=envelope)
+        assert response.status_code in (200, 201), response.text
+        assert explicit_model_honored()
+
+        response = await http.post("/v1/sessions", json=id_only)
+        assert response.status_code in (200, 201), response.text
+        assert explicit_model_honored()
+
+
+@pytest.mark.asyncio
 async def test_routing_flip_during_another_sessions_mcp_discovery_keeps_both_sessions_tools(
     monkeypatch,
 ):

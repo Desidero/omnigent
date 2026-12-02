@@ -932,7 +932,9 @@ def _codex_routed_spawn_note(launch_config: _CodexNativeLaunchConfig) -> str | N
     if launch_config.auto_harness:
         return smart_routing_spawn_note("codex-native")
     if launch_config.subagent_routing and not launch_config.routing_enabled:
-        return subagent_routing_spawn_note("codex-native")
+        from omnigent.server.smart_routing import explicit_model_honored
+
+        return subagent_routing_spawn_note("codex-native", honor_explicit=explicit_model_honored())
     return None
 
 
@@ -9490,7 +9492,12 @@ def _routed_spawn_launch_args(
     if auto_harness:
         return smart_routing_spawn_note("claude-native"), _ROUTED_SPAWN_ALLOWED_TOOLS
     if subagent_only:
-        return subagent_routing_spawn_note("claude-native"), _ROUTED_SPAWN_ALLOWED_TOOLS
+        from omnigent.server.smart_routing import explicit_model_honored
+
+        return (
+            subagent_routing_spawn_note("claude-native", honor_explicit=explicit_model_honored()),
+            _ROUTED_SPAWN_ALLOWED_TOOLS,
+        )
     return None, ()
 
 

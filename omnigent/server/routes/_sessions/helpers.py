@@ -12158,6 +12158,16 @@ def _reject_server_reserved_label_seed(
             code=ErrorCode.INVALID_INPUT,
         )
 
+    from omnigent.runner.subagent_routing import REQUESTED_MODEL_LABEL_KEY
+
+    # Lets a child's model win over Smart Routing, so only a create names it.
+    if REQUESTED_MODEL_LABEL_KEY in labels:
+        raise OmnigentError(
+            f"label {REQUESTED_MODEL_LABEL_KEY!r} is server-internal; set "
+            "model_requested at session creation instead",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
     if WORKTREE_ROOT_LABEL_KEY in labels:
         raise OmnigentError(
             f"label {WORKTREE_ROOT_LABEL_KEY!r} is server-internal and cannot be set by clients",

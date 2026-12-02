@@ -111,6 +111,7 @@ from omnigent.runner.mcp_execution_registry import (
 from omnigent.runner.routing import RunnerRouter, routing_host_id
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runner.subagent_routing import (
+    REQUESTED_MODEL_LABEL_KEY,
     ROUTING_DECISION_LABEL_KEY,
     SUBAGENT_ONLY_HOOK_HARNESSES,
     SUBAGENT_ROUTING_LABEL_KEY,
@@ -8576,16 +8577,20 @@ def _pinned_spawn_family(parent: Conversation | None) -> str | None:
     Only a Smart Routing parent on a PINNED harness confines them — its
     spawns are routed inside its own family. An auto-harness parent hands
     the family choice to the router, and a parent that routes no spawns at
-    all confines nothing.
+    all confines nothing. Nor does any parent under
+    ``routing.explicit_model: honor``: the agent a spawn names is an explicit
+    harness, and its model is then routed within that harness.
 
     :param parent: The parent session's row, or ``None`` for a top-level
         create (nothing to stay in family with).
     :returns: ``"claude"`` / ``"gpt"`` / ``"pi"``, or ``None`` when the
         parent's spawns may land in any family.
     """
+    from omnigent.server.smart_routing import explicit_model_honored
+
     if parent is None or not subagent_routing_enabled(parent.subagent_routing_override):
         return None
-    if auto_harness_session(parent):
+    if auto_harness_session(parent) or explicit_model_honored():
         return None
     return harness_family(_resolve_harness(parent))
 
@@ -8644,9 +8649,12 @@ def _out_of_family_spawn_notice(
         session (nothing to stay in family with).
     :param harness: The child's resolved harness, e.g. ``"claude-native"``.
     :returns: The rationale for the declined decision, or ``None`` when the
-        spawn may be routed.
+        spawn may be routed — always under ``routing.explicit_model: honor``,
+        where a cross-family child is routed within its own harness.
     """
-    if parent is None or auto_harness_session(conv, parent):
+    from omnigent.server.smart_routing import explicit_model_honored
+
+    if parent is None or auto_harness_session(conv, parent) or explicit_model_honored():
         return None
     parent_harness = _resolve_harness(parent)
     parent_family = harness_family(parent_harness)
@@ -8657,6 +8665,91 @@ def _out_of_family_spawn_notice(
         f"Not routed: a {parent_harness} session's spawns stay in its own model "
         f"family, and this sub-agent runs on {harness}."
     )
+
+
+def _names_another_agents_harness(
+    parent: Conversation, agent: Agent, agent_cache: AgentCache | None
+) -> bool:
+    """Whether a child create picked another agent than its parent's, with its own harness.
+
+    Picking such an agent is an explicit harness, which
+    ``routing.explicit_model: honor`` lets win over an auto parent's routing.
+
+    :param parent: The parent session's row.
+    :param agent: The agent the child is created from.
+    :param agent_cache: Cache for loading the agent's parsed spec.
+    :returns: ``True`` when the agent differs from the parent's and resolves to
+        a harness of a known model family.
+    """
+    if agent.id == parent.agent_id:
+        return False
+    return harness_family(_create_resolved_harness(agent, None, agent_cache)) is not None
+
+
+def _requested_child_model(body: Any) -> str | None:
+    """Return the model a child create names on purpose, if any.
+
+    :param body: The session-create body. ``model_requested`` says whether its
+        ``model_override`` was asked for (``sys_session_send`` marks an
+        inherited parent model ``False``); when absent, a child without a
+        ``sub_agent_name`` (``sys_session_create``) counts as asking.
+    :returns: The requested ``model_override`` of a child create, else ``None``.
+    """
+    model = getattr(body, "model_override", None)
+    if getattr(body, "parent_session_id", None) is None or not model:
+        return None
+    requested = getattr(body, "model_requested", None)
+    if requested is None:
+        requested = getattr(body, "sub_agent_name", None) is None
+    return model if requested else None
+
+
+def _honored_child_request(conv: Conversation) -> str | None:
+    """Return the model a child's creator asked for, when it wins over routing.
+
+    :param conv: The session being routed.
+    :returns: The :data:`REQUESTED_MODEL_LABEL_KEY` model of a child session
+        under ``routing.explicit_model: honor``, else ``None``. An inherited
+        parent model is never stamped, so it is still routed.
+    """
+    from omnigent.server.smart_routing import explicit_model_honored
+
+    if conv.parent_conversation_id is None or not explicit_model_honored():
+        return None
+    return conv.labels.get(REQUESTED_MODEL_LABEL_KEY) or None
+
+
+def _request_wins(requested: str | None, routed: str | None) -> bool:
+    """Report whether an honored request keeps a child off the router's pick.
+
+    :param requested: From :func:`_honored_child_request`.
+    :param routed: The router's pick, or ``None`` when it gave none.
+    :returns: ``True`` when both are set and name different arms.
+    """
+    from omnigent.server.smart_routing import _bare_id
+
+    return requested is not None and routed is not None and _bare_id(requested) != _bare_id(routed)
+
+
+def _honored_request_verdict(
+    requested: str, routed: str, verdict: dict[str, Any]
+) -> dict[str, Any]:
+    """Record on a verdict that the child runs the model its creator asked for.
+
+    :param requested: The model the creator named.
+    :param routed: The model the router would have picked.
+    :param verdict: Router verdict about to be recorded as a chip.
+    :returns: The verdict with ``applied`` cleared and the request noted.
+    """
+    rationale = verdict.get("rationale")
+    note = (
+        f"Requested {requested}; honored as requested — Smart Routing would have picked {routed}."
+    )
+    return {
+        **verdict,
+        "applied": False,
+        "rationale": f"{rationale} {note}" if isinstance(rationale, str) and rationale else note,
+    }
 
 
 def _publish_routed_model(session_id: str, model: str) -> None:
@@ -9039,7 +9132,16 @@ async def _forward_event_to_runner(
     # The model the orchestrator's ``sys_session_send`` asked for, captured
     # before routing overwrites it: when the router picks something else the
     # attempt is recorded on the decision instead of silently vanishing.
-    _attempted_override = effective_runner_override
+    # Under ``routing.explicit_model: honor`` only a model the creator named
+    # counts, and it wins over the router's pick.
+    from omnigent.server.smart_routing import explicit_model_honored
+
+    _honored_request = _honored_child_request(conv)
+    _attempted_override = (
+        _honored_request
+        if conv.parent_conversation_id is not None and explicit_model_honored()
+        else effective_runner_override
+    )
     # A child that already carries a routing decision is done: its harness and
     # model were chosen on its first message and must not move again. Without
     # this the child clause below (which deliberately routes past an
@@ -9119,13 +9221,16 @@ async def _forward_event_to_runner(
                     gateway_backed=_child_backed,
                     allow_static_fallback=_child_backed,
                 )
-                if _routed_model is not None:
+                # A model the creator named wins under ``honor``: the child
+                # keeps it and its harness, and the pick is only recorded.
+                _child_request_wins = _request_wins(_honored_request, _routed_model)
+                if _routed_model is not None and not _child_request_wins:
                     effective_runner_override = _routed_model
                 try:
                     _child_updates: dict[str, Any] = {}
-                    if _routed_model is not None:
+                    if _routed_model is not None and not _child_request_wins:
                         _child_updates["model_override"] = _routed_model
-                    if _routed_harness is not None:
+                    if _routed_harness is not None and not _child_request_wins:
                         _child_updates["harness_override"] = _routed_harness
                     if _child_updates:
                         await asyncio.to_thread(
@@ -9154,6 +9259,10 @@ async def _forward_event_to_runner(
                     # so nothing above can pin or publish the placeholder.
                     _routed_model, _verdict = _unavailable_routing_card(_route_err)
                     _route_failed = True
+                if _child_request_wins and _honored_request is not None and _verdict is not None:
+                    _verdict = _honored_request_verdict(
+                        _honored_request, _routed_model or "", _verdict
+                    )
             else:
                 # Top-level sessions: model-only routing (harness already fixed by spec).
                 from omnigent.server.smart_routing import route_turn_or_decline
@@ -9956,8 +10065,17 @@ async def _dispatch_session_event_to_runner_impl(
         # pane cannot take must not become ``model_override``, which would
         # disable routing for every later turn and misattribute usage.
         _native_applied_model: str | None = None
-        if _native_routing_enabled and (
-            conv.model_override is None or conv.parent_conversation_id is not None
+        # A model the child's creator named wins under ``honor``: its first
+        # message still asks the router so the record shows what it would have
+        # picked, and later messages are not routed at all.
+        _native_honored_request = _honored_child_request(conv)
+        _native_request_wins = False
+        if (
+            _native_routing_enabled
+            and (conv.model_override is None or conv.parent_conversation_id is not None)
+            and not (
+                _native_honored_request is not None and ROUTING_DECISION_LABEL_KEY in conv.labels
+            )
         ):
             from omnigent.server.smart_routing import route_turn_or_decline
 
@@ -10004,7 +10122,14 @@ async def _dispatch_session_event_to_runner_impl(
                         _native_route_err
                     )
                     _native_route_failed = True
-                if _native_routed_model is not None and not _native_route_failed:
+                _native_request_wins = not _native_route_failed and _request_wins(
+                    _native_honored_request, _native_routed_model
+                )
+                if (
+                    _native_routed_model is not None
+                    and not _native_route_failed
+                    and not _native_request_wins
+                ):
                     # A pane that already took a routed turn can only be moved
                     # by ``/model``, so the pick must be in its vocabulary —
                     # true of every top-level turn (the pane is up before
@@ -10110,7 +10235,14 @@ async def _dispatch_session_event_to_runner_impl(
         # terminal so the live SSE stream delivers the user bubble
         # (echoed back by the CLI) before the chip.
         if _native_routed_model is not None and _native_verdict is not None:
-            if _native_applied_model is None and not _native_route_failed:
+            # Recorded only when an honored request differs from the pick.
+            _native_attempted: str | None = None
+            if _native_request_wins and _native_honored_request is not None:
+                _native_verdict = _honored_request_verdict(
+                    _native_honored_request, _native_routed_model, _native_verdict
+                )
+                _native_attempted = _native_honored_request
+            elif _native_applied_model is None and not _native_route_failed:
                 _native_verdict = _unapplied_routed_verdict(_native_routed_model, _native_verdict)
             _native_decision_id = await _emit_server_routing_decision(
                 session_id,
@@ -10119,6 +10251,7 @@ async def _dispatch_session_event_to_runner_impl(
                 _native_verdict,
                 scope=_native_scope,
                 harness=_resolve_harness(conv),
+                attempted_override=_native_attempted,
             )
             if not _native_route_failed:
                 # The label is the route-once gate, so a failed call must not
@@ -10137,6 +10270,7 @@ async def _dispatch_session_event_to_runner_impl(
                     scope=_native_scope,
                     harness=_resolve_harness(conv),
                     decision_id=_native_decision_id,
+                    attempted_override=_native_attempted,
                 )
         return _SessionEventDispatchResult(item_id=None, pending_id=pending_id)
     if startup_input is not None and not await startup_input.claim(conversation_store, session_id):
@@ -13921,12 +14055,28 @@ async def _create_session_from_existing_agent(
     # applied codex verdict while running pi, and a ``claude-native`` worker
     # lost its terminal labels (skipped for forced-auto children below). Those
     # children route in their own family instead.
+    #
+    # Under ``routing.explicit_model: honor`` neither is a spawn that NAMED its
+    # model, or another agent than its parent's with a harness of its own: it
+    # keeps that model and the harness its agent runs.
     _force_auto_for_child = False
+    _child_requested_model = _requested_child_model(body)
     if body.parent_session_id is not None:
+        from omnigent.server.smart_routing import explicit_model_honored
+
         if (
             _parent_for_routing is not None
             and subagent_routing_enabled(_parent_for_routing.subagent_routing_override)
             and auto_harness_session(_parent_for_routing)
+            and not (
+                explicit_model_honored()
+                and (
+                    _child_requested_model is not None
+                    or await asyncio.to_thread(
+                        _names_another_agents_harness, _parent_for_routing, agent, agent_cache
+                    )
+                )
+            )
             and not await asyncio.to_thread(_spawn_pins_its_harness, body, agent, agent_cache)
         ):
             try:
@@ -14531,6 +14681,15 @@ async def _create_session_from_existing_agent(
         in SUBAGENT_ONLY_HOOK_HARNESSES
     ):
         initial_labels[SUBAGENT_ROUTING_LABEL_KEY] = "1"
+    # A child's model named by its creator, as opposed to one inherited from
+    # its parent: what ``routing.explicit_model: honor`` lets win over routing.
+    if (
+        _child_requested_model is not None
+        and model_override is not None
+        and not _native_smart_routing
+        and _fixed_routed_model is None
+    ):
+        initial_labels[REQUESTED_MODEL_LABEL_KEY] = model_override
     # A managed create's chosen sandbox host id is born with the row: the caller
     # routes the session by it until the host binds, and a sidebar list read
     # racing the create must never return the row without it.

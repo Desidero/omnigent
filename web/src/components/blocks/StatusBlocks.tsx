@@ -1119,10 +1119,18 @@ export function RoutingDecisionCard({
         {attemptedShort ? (
           // The spawn named its own model and the router picked another — the
           // substitution is the whole point of the row, so it shows at a glance.
+          // Not applied means the ask was honored, so it is not struck out.
           <span
-            className="ml-auto shrink-0 whitespace-nowrap font-mono text-[10px] text-muted-foreground line-through"
+            className={cn(
+              "ml-auto shrink-0 whitespace-nowrap font-mono text-[10px] text-muted-foreground",
+              applied && "line-through",
+            )}
             data-testid="routing-decision-attempted-override"
-            title="The spawn asked for this model; Smart Routing picked the one on the right."
+            title={
+              applied
+                ? "The spawn asked for this model; Smart Routing picked the one on the right."
+                : "The spawn asked for this model and runs on it; Smart Routing would have picked the one on the right."
+            }
           >
             {attemptedShort}
           </span>
