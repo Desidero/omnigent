@@ -68,3 +68,34 @@ def test_envelope_from_an_older_server_defaults_to_unavailable() -> None:
     envelope = parse_runner_session_init_envelope(payload)
     assert envelope is not None
     assert envelope.smart_routing_available is False
+
+
+@pytest.mark.parametrize("policy", ["honor", "route"])
+def test_the_servers_explicit_model_setting_reaches_the_runner(
+    monkeypatch: pytest.MonkeyPatch, policy: str
+) -> None:
+    """The runner words its routed-spawn note and agent listing by the server's setting."""
+    from omnigent.runtime import set_remote_explicit_model
+    from omnigent.server.smart_routing import RoutingSettings, explicit_model_honored
+
+    monkeypatch.setattr(
+        _globals, "_caps", RuntimeCaps(routing_settings=RoutingSettings(explicit_model=policy))
+    )
+    payload = build_runner_session_init_payload(_conversation(), server_version="0.0.0-test")
+    envelope = parse_runner_session_init_envelope(payload)
+    assert envelope is not None
+    assert envelope.routing_explicit_model == policy
+
+    # A runner process starts on the defaults and takes the server's answer.
+    monkeypatch.setattr(_globals, "_caps", RuntimeCaps())
+    set_remote_explicit_model(envelope.routing_explicit_model)
+    assert explicit_model_honored() is (policy == "honor")
+
+
+def test_an_older_servers_envelope_never_honors_a_named_model() -> None:
+    """A server predating the setting replaces named models, so the runner says so."""
+    payload = build_runner_session_init_payload(_conversation(), server_version="0.0.0-test")
+    del payload[SESSION_INIT_PAYLOAD_KEY]["routing_explicit_model"]
+    envelope = parse_runner_session_init_envelope(payload)
+    assert envelope is not None
+    assert envelope.routing_explicit_model == "route"
