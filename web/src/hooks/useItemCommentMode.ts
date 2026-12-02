@@ -32,6 +32,7 @@ import {
   getItemCommentState,
   getPublishedItemLabelIndex,
   markItemCommentsSubmitted,
+  newItemCommentDraftId,
   ownsItemCommentSubmission,
   registerItemCommentComposer,
   restoreItemCommentSubmission,
@@ -98,8 +99,6 @@ interface UseItemCommentModeOptions {
 }
 
 export interface SubmitCommentsOptions {
-  /** Whether the typed message goes along as the General section (default true). */
-  withMessage?: boolean;
   /** Text sent after the typed message in the General section. */
   appendGeneral?: string;
   /** Queue the message behind the running turn even with Always steer on. */
@@ -183,10 +182,6 @@ function renamed(file: File, name: string): File {
   return new File([file], name, { type: file.type, lastModified: file.lastModified });
 }
 
-function newDraftId(): string {
-  return `draft-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-}
-
 /** The text after an item's title in its defining block, for the collapsed header card. */
 function itemExcerpt(entry: ItemLabelEntry | null, label: string): string {
   return entry ? itemLabelTitleParts(entry.source.text, label).rest : "";
@@ -211,6 +206,11 @@ export function useItemCommentMode({
   const targetRef = useRef(target);
   targetRef.current = target;
   const submittingRef = useRef(false);
+  // What a send being prepared takes (attachments read, threads written), fixed
+  // when it started so typing meanwhile can't change what Send shows.
+  const [submitting, setSubmitting] = useState<{ count: number; withMessage: boolean } | null>(
+    null,
+  );
   const io = useRef({ read, write, focus, expandMentions, send });
   io.current = { read, write, focus, expandMentions, send };
 
@@ -242,7 +242,7 @@ export function useItemCommentMode({
       : undefined;
     if (isEmpty(content)) return false;
     saveItemCommentDraft(sessionId, {
-      id: existing?.id ?? newDraftId(),
+      id: existing?.id ?? newItemCommentDraftId(),
       label: current.label,
       title: current.title,
       text: content.text,
@@ -401,20 +401,19 @@ export function useItemCommentMode({
   /**
    * Sends every unsent draft as one message; resolves whether it sent one.
    * The typed message goes along as the General section, with `appendGeneral`
-   * after it, unless `withMessage` is false, which leaves it where it is.
+   * after it.
    */
   const submitComments = useCallback(
     async (options: SubmitCommentsOptions = {}) => {
-      const { withMessage = true, appendGeneral = "", queue = false } = options;
+      const { appendGeneral = "", queue = false } = options;
       if (sessionId === null || submittingRef.current) return false;
       submittingRef.current = true;
       try {
         const inComment = targetRef.current !== null;
         if (inComment) commitComment();
         const typed = inComment ? (setAsideRef.current ?? EMPTY_CONTENT) : io.current.read();
-        const general: ComposerContent = !withMessage
-          ? EMPTY_CONTENT
-          : appendGeneral.trim() === ""
+        const general: ComposerContent =
+          appendGeneral.trim() === ""
             ? typed
             : {
                 ...typed,
@@ -429,6 +428,7 @@ export function useItemCommentMode({
           order,
         );
         if (drafts.length === 0) return false;
+        setSubmitting({ count: drafts.length, withMessage: !isEmpty(general) });
         const { files: draftFiles, missing } = await loadDraftFiles(drafts);
         const names = uniqueItemCommentFilenames([
           ...drafts.map((draft, at) => ({
@@ -475,7 +475,7 @@ export function useItemCommentMode({
           ...general.files.map((file, i) => renamed(file, generalNames[i])),
         ];
         const submission: ItemCommentSubmission = {
-          id: newDraftId(),
+          id: newItemCommentDraftId(),
           text: message,
           ...(general.text.trim() !== ""
             ? {
@@ -497,8 +497,7 @@ export function useItemCommentMode({
         setAsideRef.current = null;
         setTarget(null);
         targetRef.current = null;
-        // A message kept out of the send stays in the composer.
-        if (withMessage || inComment) io.current.write(withMessage ? EMPTY_CONTENT : typed);
+        io.current.write(EMPTY_CONTENT);
         if (missing > 0)
           toast.error("Some draft attachments were no longer available and were left out.");
         const sendFiles = files.length > 0 ? files : undefined;
@@ -507,6 +506,7 @@ export function useItemCommentMode({
         return true;
       } finally {
         submittingRef.current = false;
+        setSubmitting(null);
       }
     },
     [sessionId, commitComment, setAsideRef],
@@ -597,6 +597,8 @@ export function useItemCommentMode({
     item,
     excerpt: target ? itemExcerpt(item, target.label) : "",
     unsentDrafts,
+    /** The send of the drafts being prepared, as it was when it started. */
+    submitting,
     sendingElsewhere,
     startComment,
     saveComment,
