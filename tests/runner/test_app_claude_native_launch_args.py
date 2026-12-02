@@ -744,12 +744,15 @@ def test_subagent_only_launch_gets_its_own_note_and_the_preapprovals(
         smart_routing_spawn_note,
         subagent_routing_spawn_note,
     )
+    from omnigent.server.smart_routing import explicit_model_honored
 
     note, allowed = _routed_spawn_launch_args(False, subagent_only=subagent_only)
     if not subagent_only:
         assert (note, allowed) == (None, ())
         return
-    assert note == subagent_routing_spawn_note("claude-native")
+    assert note == subagent_routing_spawn_note(
+        "claude-native", honor_explicit=explicit_model_honored()
+    )
     assert note != smart_routing_spawn_note("claude-native")
     assert "keeps its own model" in note
     assert "mcp__omnigent__sys_session_create" in note
@@ -759,6 +762,34 @@ def test_subagent_only_launch_gets_its_own_note_and_the_preapprovals(
     assert _routed_spawn_launch_args(True, subagent_only=True)[0] == smart_routing_spawn_note(
         "claude-native"
     )
+
+
+@pytest.mark.parametrize("explicit_model", ["honor", "route"])
+def test_the_subagent_only_note_follows_the_servers_explicit_model_setting(
+    explicit_model: str,
+) -> None:
+    """The note says what becomes of a named model, as the attached server decides it."""
+    from omnigent.runtime import set_remote_explicit_model
+    from omnigent.server.smart_routing import routing_settings
+
+    before = routing_settings().explicit_model
+    set_remote_explicit_model(explicit_model)
+    try:
+        note, _allowed = _routed_spawn_launch_args(False, subagent_only=True)
+    finally:
+        set_remote_explicit_model(before)
+    assert note is not None
+    if explicit_model == "honor":
+        assert "Leave `model` out to let Smart Routing choose" in note
+        assert "it will be used" in note
+        assert "agent of another model family" in note
+        assert "within that agent's harness unless you name one" in note
+        assert "may be replaced" not in note
+        assert "stay in your own model family" not in note
+    else:
+        assert "may be replaced by Smart Routing's pick" in note
+        assert "Sub-agents stay in your own model family" in note
+        assert "it will be used" not in note
 
 
 @pytest.mark.parametrize(
