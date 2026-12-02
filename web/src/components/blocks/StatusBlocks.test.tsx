@@ -1293,6 +1293,22 @@ describe("routing decision — harness / scope / raw pick", () => {
     }
   });
 
+  // Under routing.explicit_model: honor the ask runs and the pick is only advisory.
+  it("card: an honored ask (not applied) is shown without strike-through", () => {
+    render(
+      <RoutingDecisionCard
+        model="databricks-claude-sonnet-5"
+        applied={false}
+        rationale="Spawn requested databricks-claude-opus-4-8; honored as requested."
+        routing={{ attemptedOverride: "databricks-claude-opus-4-8" }}
+      />,
+    );
+    const span = screen.getByTestId("routing-decision-attempted-override");
+    expect(span).toHaveTextContent("opus");
+    expect(span.className).not.toContain("line-through");
+    expect(span.title).toContain("runs on it");
+  });
+
   it("card: the attempted override takes ml-auto ahead of the raw pick", () => {
     render(
       <RoutingDecisionCard
