@@ -427,6 +427,29 @@ class OwnerCredentialMissingError(click.ClickException, _sandbox_types.SandboxEr
     """
 
 
+class NoOwnerModels(Exception):
+    """Raised by :meth:`SandboxHostLauncher.owner_model_options` when the owner's
+    listing answered and no model it offers can run the harness.
+
+    :param message: User-facing reason, shown verbatim; no URLs, identifiers or
+        credential details.
+    """
+
+
+class OwnerHarnessCatalogUnavailable(Exception):
+    """Raised by :meth:`SandboxHostLauncher.owner_model_options` when the owner's
+    workspace serves the harness but this server cannot build its rows, because
+    the harness's own model catalog (e.g. Codex's ``model/list``) is missing here.
+
+    :param served_models: The workspace's served model ids for the harness, for
+        a client that checks rows it saved earlier against them.
+    """
+
+    def __init__(self, served_models: list[str] | tuple[str, ...]) -> None:
+        super().__init__("The harness's own model catalog is unavailable on this server.")
+        self.served_models = tuple(served_models)
+
+
 @dataclass
 class RemoteCommandResult:
     """
@@ -992,6 +1015,9 @@ class SandboxHostLauncher(SandboxLifecycle):
     manages_profiles: ClassVar[bool] = False
     """Own profile discovery, permissions, and configuration; mirror in registry metadata."""
 
+    lists_owner_models: ClassVar[bool] = False
+    """Whether :meth:`owner_model_options` lists the owner's models before a host exists."""
+
     supports_sandbox_profile_lookup: ClassVar[bool] = False
     """Whether sandbox-scoped discovery returns the durable assigned revision."""
 
@@ -1093,6 +1119,29 @@ class SandboxHostLauncher(SandboxLifecycle):
             bearer or the sandbox is not running.
         """
         del sandbox_id
+        return None
+
+    def owner_model_options(self, harness: str) -> list[dict[str, object]] | None:
+        """
+        The models the host's owner can run on *harness* in this provider's sandboxes.
+
+        Only consulted when :attr:`lists_owner_models` is set, on a launcher
+        bound to the owner (:meth:`bind_owner_credential`), from a worker
+        thread, before any sandbox exists. Each row's ``id`` must be the value
+        the harness's own picker reports once a session runs there, so a pick
+        made before launch needs no translation. The server caches answers and
+        bounds how long it waits; see :mod:`omnigent.server.sandbox_model_catalog`.
+
+        :param harness: The harness, e.g. ``"pi-native"``.
+        :returns: Picker rows (``id``, ``model``, ``displayName``) in picker
+            order, or ``None`` when the provider lists nothing for the harness
+            (the default).
+        :raises NoOwnerModels: When the listing answered and no model can run
+            the harness.
+        :raises OwnerHarnessCatalogUnavailable: When the owner's workspace
+            serves the harness but its rows cannot be built on this server.
+        """
+        del harness
         return None
 
     def host_online_failure_hint(self, sandbox_id: str) -> str | None:

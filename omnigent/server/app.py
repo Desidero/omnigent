@@ -3446,7 +3446,11 @@ def create_app(
             and getattr(app.state, f"{_provider.name}_store", None) is not None
         }
         if _owner_credentials:
-            sandbox_config = _dc_replace(sandbox_config, owner_credentials=_owner_credentials)
+            from omnigent.server.sandbox_model_catalog import bind_owner_model_catalogs
+
+            sandbox_config = bind_owner_model_catalogs(
+                _dc_replace(sandbox_config, owner_credentials=_owner_credentials)
+            )
         if "daytona" in sandbox_config.launchable_providers():
             sandbox_config = _dc_replace(
                 sandbox_config,
