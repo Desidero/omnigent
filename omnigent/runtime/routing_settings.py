@@ -31,6 +31,13 @@ DEFAULT_ROUTER_NAME = "task_v1"
 _MODEL_ROUTE_PREFIX = "system.ai."
 MODEL_ID_PREFIXES: tuple[str, ...] = ("databricks-", _MODEL_ROUTE_PREFIX)
 
+#: ``routing.explicit_model`` values. Under ``honor`` (the default) a model or
+#: harness a spawn names explicitly wins over Smart Routing, which still picks
+#: the model of a spawn that names none; ``route`` lets Smart Routing replace it.
+EXPLICIT_MODEL_HONOR = "honor"
+EXPLICIT_MODEL_ROUTE = "route"
+EXPLICIT_MODEL_POLICIES = (EXPLICIT_MODEL_HONOR, EXPLICIT_MODEL_ROUTE)
+
 
 @dataclass(frozen=True)
 class RoutingSettings:
@@ -68,6 +75,9 @@ class RoutingSettings:
         :data:`~omnigent.util.reasoning_effort.DEFAULT_MODEL_EFFORT_CAPS`. The
         provider ladders themselves are not configurable — they are the wire
         APIs' own vocabularies, not a deployment fact.
+    :param explicit_model: What happens to a model or harness a spawn names
+        while sub-agent routing is on: :data:`EXPLICIT_MODEL_HONOR` runs it as
+        asked, :data:`EXPLICIT_MODEL_ROUTE` lets Smart Routing replace it.
     """
 
     router_name: str = DEFAULT_ROUTER_NAME
@@ -77,3 +87,4 @@ class RoutingSettings:
     servable_aliases: Mapping[str, str] | None = None
     current_generation_models: Mapping[str, Sequence[str]] | None = None
     model_effort_caps: ModelEffortCaps | None = None
+    explicit_model: str = EXPLICIT_MODEL_HONOR
