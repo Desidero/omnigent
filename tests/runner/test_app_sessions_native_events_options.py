@@ -2188,6 +2188,52 @@ async def test_events_managed_glm_switch_confirms_the_terminal_model(
     assert response.status_code == 204, response.text
 
 
+@pytest.mark.parametrize(
+    ("default_id", "expected"),
+    [
+        ("system.ai.claude-opus-5-5[1m]", "system.ai.claude-opus-5-5[1m]"),
+        (None, "system.ai.claude-opus-5-5"),
+    ],
+    ids=["family-default-row", "newest-plain-row"],
+)
+async def test_events_model_change_resolves_a_family_alias_like_the_launch(
+    monkeypatch: pytest.MonkeyPatch, default_id: str | None, expected: str
+) -> None:
+    """A switch to ``opus`` on a catalog of served ids types the row the launch picks.
+
+    The pane's picker lists only served ids, so ``/model opus`` would run the
+    pane's own alias resolution rather than the model the launch chose for it.
+    """
+    served = [
+        "system.ai.claude-opus-4-8",
+        "system.ai.claude-opus-5-5[1m]",
+        "system.ai.claude-opus-5-5",
+        "system.ai.claude-sonnet-5-5",
+    ]
+    rows: list[dict[str, object]] = [
+        {"id": value, "model": value, **({"isDefault": True} if value == default_id else {})}
+        for value in served
+    ]
+
+    async def _skip_terminal_creation(**_kwargs: Any) -> None:
+        pass
+
+    monkeypatch.setattr(
+        "omnigent.runner.native.orchestration._auto_create_claude_terminal",
+        _skip_terminal_creation,
+    )
+    resp = await _post_model_change_with_status_sequence(
+        monkeypatch,
+        ["system.ai.claude-sonnet-5-5", "system.ai.claude-opus-5-5"],
+        model="opus",
+        picker_values=tuple(served),
+        stored_catalog_rows=rows,
+        model_env={"ANTHROPIC_DEFAULT_OPUS_MODEL": "system.ai.claude-opus-4-8"},
+        expected_command=f"/model {expected}",
+    )
+    assert resp.status_code == 204, resp.text
+
+
 async def test_bound_claude_switch_preserves_private_model_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

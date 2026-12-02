@@ -8145,6 +8145,103 @@ async def test_auto_create_claude_terminal_launch_gate_folds_a_gateway_namespace
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("pick", "pins", "expected_launch"),
+    [
+        ("opus", {}, "system.ai.claude-opus-5-5[1m]"),
+        ("sonnet", {}, "system.ai.claude-sonnet-5-5"),
+        (
+            "sonnet",
+            {"ANTHROPIC_DEFAULT_SONNET_MODEL": "system.ai.claude-sonnet-4-6"},
+            "system.ai.claude-sonnet-4-6",
+        ),
+    ],
+    ids=["default-row", "newest-plain", "env-pin"],
+)
+async def test_auto_create_claude_terminal_launch_gate_resolves_a_family_alias(
+    pick: str,
+    pins: dict[str, str],
+    expected_launch: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """
+    A family alias launches its family's row on a catalog of served ids.
+
+    A gateway catalog lists only served ids, while New Chat's built-in picker
+    sends Claude Code's aliases. The alias names its family's default row, else
+    the row the launch env pins it to, else the newest plain spelling; the pick
+    survives the launch instead of being reset to Default.
+    """
+    from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
+
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder",
+        _no_op_forwarder,
+    )
+    catalog = [
+        {"id": "system.ai.claude-opus-4-8", "model": "system.ai.claude-opus-4-8"},
+        {
+            "id": "system.ai.claude-opus-5-5[1m]",
+            "model": "system.ai.claude-opus-5-5[1m]",
+            "isDefault": True,
+        },
+        {"id": "system.ai.claude-sonnet-4-6", "model": "system.ai.claude-sonnet-4-6"},
+        {"id": "system.ai.claude-sonnet-5-5[1m]", "model": "system.ai.claude-sonnet-5-5[1m]"},
+        {"id": "system.ai.claude-sonnet-5-5", "model": "system.ai.claude-sonnet-5-5"},
+        {"id": "system.ai.gpt-5-6", "model": "system.ai.gpt-5-6"},
+    ]
+
+    async def _catalog(config: object) -> list[dict[str, object]]:
+        del config
+        return catalog
+
+    monkeypatch.setattr("omnigent.harnesses.claude_native.main.claude_launch_catalog", _catalog)
+
+    captured: dict[str, Any] = {}
+    patches: list[dict[str, Any]] = []
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH":
+            patches.append(json.loads(request.content))
+        return httpx.Response(200, json={"model_override": pick, "labels": {}})
+
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server",
+        transport=httpx.MockTransport(_handle_request),
+    )
+    config = ClaudeNativeUcodeConfig(
+        env={"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic", **pins},
+        api_key_helper="printf %s sk-gateway",
+        model="system.ai.claude-opus-5-5[1m]",
+    )
+
+    async def _resolve() -> ClaudeNativeUcodeConfig | None:
+        return config
+
+    with caplog.at_level(logging.INFO):
+        await _auto_create_claude_terminal(
+            "1a2b3c4d5e6f47899a0b1c2d3e4f5061",
+            _RecordingClaudeRegistry(captured),
+            lambda _sid, _evt: None,
+            server_client=fake_client,
+            resolve_launch_config=_resolve,
+        )
+    assert f"onto the catalog spelling {expected_launch!r}" in caplog.text
+    args = captured["spec"].args
+    # The launch may still add the 1M marker the model supports.
+    assert args[args.index("--model") + 1].removesuffix("[1m]") == expected_launch.removesuffix(
+        "[1m]"
+    )
+    assert [body for body in patches if "model_override" in body] == []
+    await fake_client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("pick", "expected_model", "reset_pick"),
     [
         ("claude-opus-4-8", "system.ai.claude-opus-5-5[1m]", True),

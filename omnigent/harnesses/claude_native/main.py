@@ -582,6 +582,41 @@ def claude_catalog_serves_model(
     )
 
 
+def claude_catalog_alias_row(
+    rows: list[dict[str, object]],
+    model: str,
+    claude_config: ClaudeNativeUcodeConfig | None,
+) -> Mapping[str, object] | None:
+    """The row a bare family alias names on a catalog that lists no row for it.
+
+    A gateway catalog lists served ids, not Claude Code's aliases, so a picker
+    alias such as ``opus`` would otherwise miss every row. The launch and a live
+    ``/model`` switch both resolve through here, so an alias means one model.
+    See :func:`~omnigent.models.claude_model_vocabulary.catalog_row_for_alias`.
+
+    :param rows: Catalog rows, e.g. ``[{"id": "system.ai.claude-opus-5"}]``.
+    :param model: The pick, e.g. ``"opus"``.
+    :param claude_config: The resolved launch config, whose env may pin the alias.
+    :returns: The row, or ``None`` when no row has the family.
+    """
+    from omnigent.models.claude_model_vocabulary import alias_pins, catalog_row_for_alias
+
+    pins = alias_pins(claude_config.env if claude_config is not None else {})
+    return catalog_row_for_alias(rows, model, pinned_model=pins.get(model.strip().lower()))
+
+
+def claude_catalog_alias_spelling(
+    rows: list[dict[str, object]],
+    model: str,
+    claude_config: ClaudeNativeUcodeConfig | None,
+) -> str | None:
+    """The launch spelling (wire model, else id) of :func:`claude_catalog_alias_row`."""
+    row = claude_catalog_alias_row(rows, model, claude_config)
+    if row is None:
+        return None
+    return str(row.get("model") or row.get("id") or "").strip() or None
+
+
 def claude_catalog_launch_spelling(
     rows: list[dict[str, object]],
     model: str,
