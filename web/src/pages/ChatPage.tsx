@@ -3753,10 +3753,6 @@ function ComposerImpl(
   // A new comment being written goes out with the drafts if they're sent first.
   const composingCommentLabel =
     commentTarget && !commentTarget.draftId && hasDraft ? commentTarget.label : null;
-  const generalContent = commentTarget ? commentSetAsideRef.current : null;
-  const hasGeneralMessage = commentTarget
-    ? (generalContent?.text.trim() ?? "") !== "" || (generalContent?.files.length ?? 0) > 0
-    : hasDraft;
   const showCommentTray =
     commentMode.unsentDrafts.length > 0 || commentMode.sendingElsewhere.length > 0;
   const commentSendDisabledReason =
@@ -4602,21 +4598,20 @@ function ComposerImpl(
   };
 
   /**
-   * Sends the unsent comment drafts as one message. Outside comment mode the
-   * typed message and any file review comments go along as its General
-   * section, unless `withMessage` is false, which leaves them in the composer.
+   * Sends the unsent comment drafts as one message, with the typed message and
+   * any file review comments as its General section.
    */
-  const sendCommentDrafts = (withMessage = true, queue = false): Promise<void> => {
+  const sendCommentDrafts = (queue = false): Promise<void> => {
     setCommandError(null);
     const hasAuthoredText =
       !!draft.text.trim() || draft.quotes.some((quote) => quote.before.trim());
     const reviewContext =
-      withMessage && !commentTarget && localReviewComments.length > 0
+      localReviewComments.length > 0
         ? formatLocalReviewComments(localReviewComments, { includeInstruction: !hasAuthoredText })
         : "";
     const reviewSessionId = conversationId;
     return commentMode
-      .submitComments({ withMessage, appendGeneral: reviewContext, ...(queue ? { queue } : {}) })
+      .submitComments({ appendGeneral: reviewContext, ...(queue ? { queue } : {}) })
       .then((sent) => {
         if (sent && reviewContext && reviewSessionId) clearLocalReviewContexts(reviewSessionId);
       });
@@ -4624,16 +4619,14 @@ function ComposerImpl(
 
   /**
    * Sends what the composer holds. Outside comment mode the unsent comment
-   * drafts go along as one comment message unless `withCommentDrafts` is
-   * false; that send resolves the returned promise once it's queued.
+   * drafts go along as one comment message; that send resolves the returned
+   * promise once it's queued.
    */
   const submit = ({
     resetNativeInputSession = false,
     queue = false,
-    withCommentDrafts = true,
   }: {
     resetNativeInputSession?: boolean;
-    withCommentDrafts?: boolean;
   } & ComposerSendOptions = {}): Promise<void> | void => {
     // The /btw overlay locks the composer — never send while it's open.
     if (composerLockedByBtw) return;
@@ -4643,7 +4636,7 @@ function ComposerImpl(
       return;
     }
     const trimmed = fullText.trim();
-    const withDrafts = withCommentDrafts && sendCarriesCommentDrafts;
+    const withDrafts = sendCarriesCommentDrafts;
     // Allow send if there's text, attached files, "@"-tagged paths, or comment drafts.
     if (
       (!trimmed &&
@@ -4691,7 +4684,7 @@ function ComposerImpl(
 
     if (withDrafts) {
       setMention(null);
-      return sendCommentDrafts(true, queue);
+      return sendCommentDrafts(queue);
     }
 
     // Generic `/side <question>` forks server-side on the source's host and seeds the child's
@@ -5305,15 +5298,6 @@ function ComposerImpl(
           drafts={commentMode.unsentDrafts}
           editingDraftId={commentTarget?.draftId ?? null}
           composingLabel={composingCommentLabel}
-          withMessage={hasGeneralMessage}
-          sendDisabledReason={commentSendDisabledReason}
-          onSend={() => void sendCommentDrafts()}
-          {...(!commentTarget && hasDraft
-            ? {
-                onSendCommentsOnly: () => void sendCommentDrafts(false),
-                onSendMessageOnly: () => void submit({ withCommentDrafts: false }),
-              }
-            : {})}
           onEdit={commentMode.editDraft}
           onDelete={commentMode.deleteDraft}
           onDiscardAll={commentMode.discardAll}
