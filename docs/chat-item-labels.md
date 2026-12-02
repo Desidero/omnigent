@@ -59,33 +59,39 @@ you or the agent write them.
 
 ## Comment on items
 
-To answer several items at once, comment on each and send the comments
-together, like reviewing a document:
+To answer several items at once, reply to each in its card and send the
+replies together, like comments on a document:
 
 1. Click an item's chip (in a message, in the Open items bar, or the label in
-   its own defining message) and choose **Comment** in its popover.
-2. The composer switches to comment mode for that item: a card names it, and
-   whatever you had typed is set aside until you save. Attachments, paste,
-   @-mentions of files and sessions, and dictation work as usual; a draft keeps
-   its tags.
-3. Press Enter or the check button to save the comment to **Comment drafts**,
-   a tray above the composer. Drafts can be edited or deleted (with Undo), and
-   the tray can be collapsed to one line. In comment mode, Enter always saves;
-   it never sends.
-4. Send as usual: outside comment mode, Enter or the composer's send button
-   (which then reads **Send N comments + message**) sends every draft, with
-   anything you typed as the General section, as one message. With nothing
-   typed it sends just the drafts. The tray's own **Send N comments** button
-   does the same, also from comment mode. It queues like any message while the
-   agent is busy, and a failed or cancelled send puts the drafts back.
+   its own defining message). Its card ends with a **Reply to Q2…** box that
+   stays at the bottom of the card while the card scrolls. A mouse click (or
+   the keyboard) that opens the card, or pins a hover preview, puts the
+   cursor in the box; a tap leaves it alone, so on a phone the keyboard stays
+   down until you tap the box, and the card keeps the box in view above the
+   keyboard. A hover preview never moves focus.
+2. Type the reply. It is saved as you type, as a comment draft on that item,
+   so closing the card (Escape, or a tap outside) keeps it. **Reply** (or
+   Ctrl/⌘+Enter) finishes it and closes the card, with focus back on the
+   chip. Opened again, the card lists it under the item as pending, **sent
+   with your next message**, with **Edit** (back into the box) and **Delete**
+   (with Undo). Enter adds a line.
+3. To attach files, paste, or tag files and sessions in a comment, use the
+   paperclip beside **Reply**: the card closes and the composer switches to
+   comment mode for that item. A card there names the item, and whatever you
+   had typed is set aside until you save. Enter or the check button saves the
+   comment as a draft; in comment mode Enter never sends.
+4. Drafts collect in **Comment drafts**, a one-line tray above the composer
+   that says they go with your next message; expanded, it lists them with
+   edit (in the composer) and delete. The tray has no send button of its own.
+5. Send as usual: Enter or the composer's send button (which then reads
+   **Send N comments + message**) sends every draft, with anything you typed
+   as the General section, as one message. With nothing typed it sends just
+   the drafts. It queues like any message while the agent is busy, and a
+   failed or cancelled send puts the drafts back.
 
 A slash command or skill (including `/btw` and `/side`) or a `!` shell input
-always goes on its own and leaves the drafts in the tray. To send only one
-part, open the **⋯** menu beside the tray's send button (shown once you have
-typed something): **Send comments only** leaves what you typed in the
-composer, and **Send message only** sends what you typed and keeps the drafts.
-File review comments attached to the composer go in the General section, after
-the typed message.
+always goes on its own and leaves the drafts in the tray. File review comments
+attached to the composer go in the General section, after the typed message.
 
 The message is plain markdown that the agent is instructed to answer item by
 item:
