@@ -1052,6 +1052,14 @@ def task_v1_claude_arms() -> tuple[str, ...]:
     return tuple(menus.get("cc", _TASK_V1_CLAUDE_ARMS))
 
 
+#: ``routing.explicit_model`` values. Under ``honor`` (the default) a model or
+#: harness a spawn names explicitly wins over Smart Routing, which still picks
+#: the model of a spawn that names none; ``route`` lets Smart Routing replace it.
+EXPLICIT_MODEL_HONOR = "honor"
+EXPLICIT_MODEL_ROUTE = "route"
+EXPLICIT_MODEL_POLICIES = (EXPLICIT_MODEL_HONOR, EXPLICIT_MODEL_ROUTE)
+
+
 @dataclass(frozen=True)
 class RoutingSettings:
     """Deployment routing knobs, parsed from the server ``routing:`` block.
@@ -1085,6 +1093,9 @@ class RoutingSettings:
         :data:`~omnigent.util.reasoning_effort.DEFAULT_MODEL_EFFORT_CAPS`. The
         provider ladders themselves are not configurable — they are the wire
         APIs' own vocabularies, not a deployment fact.
+    :param explicit_model: What happens to a model or harness a spawn names
+        while sub-agent routing is on: :data:`EXPLICIT_MODEL_HONOR` runs it as
+        asked, :data:`EXPLICIT_MODEL_ROUTE` lets Smart Routing replace it.
     """
 
     router_name: str = DEFAULT_ROUTER_NAME
@@ -1094,6 +1105,7 @@ class RoutingSettings:
     servable_aliases: Mapping[str, str] | None = None
     current_generation_models: Mapping[str, Sequence[str]] | None = None
     model_effort_caps: ModelEffortCaps | None = None
+    explicit_model: str = EXPLICIT_MODEL_HONOR
 
 
 def _string_list(raw: Any) -> tuple[str, ...] | None:  # type: ignore[explicit-any]  # parsed YAML
@@ -1702,6 +1714,17 @@ def routing_settings(caps: Any = None) -> RoutingSettings:  # type: ignore[expli
         caps = _caps
     settings = getattr(caps, "routing_settings", None) if caps is not None else None
     return settings if isinstance(settings, RoutingSettings) else RoutingSettings()
+
+
+def explicit_model_honored(caps: Any = None) -> bool:  # type: ignore[explicit-any]
+    """Whether a spawn's explicitly named model or harness wins over Smart Routing.
+
+    :param caps: A :class:`~omnigent.runtime.caps.RuntimeCaps` to read from.
+        ``None`` reads the process-global caps; a runner's carry its server's
+        setting from the session-init envelope.
+    :returns: ``True`` under ``routing.explicit_model: honor`` (the default).
+    """
+    return routing_settings(caps).explicit_model == EXPLICIT_MODEL_HONOR
 
 
 def routing_last_error(client: Any) -> str | None:  # type: ignore[explicit-any]

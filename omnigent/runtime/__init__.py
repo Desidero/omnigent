@@ -401,6 +401,21 @@ def set_remote_routing_available(available: bool) -> None:
     get_caps().remote_routing_available = available
 
 
+def set_remote_explicit_model(policy: str) -> None:
+    """Record the attached server's ``routing.explicit_model`` in this runner's caps.
+
+    The runner's routed-spawn note and agent listing read it through
+    :func:`omnigent.server.smart_routing.explicit_model_honored`, like the
+    server's own routing paths.
+
+    :param policy: ``"honor"`` or ``"route"``, from the session-init envelope.
+    """
+    import dataclasses
+
+    caps = get_caps()
+    caps.routing_settings = dataclasses.replace(caps.routing_settings, explicit_model=policy)
+
+
 def routing_stamp() -> bool:
     """Whether this process can route, read the same way by every tool surface.
 

@@ -151,6 +151,8 @@ async def test_child_inherits_parent_model_override(
         },
     )
     assert bodies[0]["model_override"] == "databricks-claude-sonnet-4-6"
+    # Inherited, not asked for, so sub-agent routing still picks the model.
+    assert bodies[0]["model_requested"] is False
 
 
 @pytest.mark.asyncio
@@ -201,6 +203,8 @@ async def test_explicit_dispatch_model_wins_over_parent_selection(
         explicit_model="databricks-claude-haiku-4-5",
     )
     assert bodies[0]["model_override"] == "databricks-claude-haiku-4-5"
+    # Asked for by name, which ``routing.explicit_model: honor`` lets win.
+    assert bodies[0]["model_requested"] is True
 
 
 @pytest.mark.asyncio
