@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from omnigent.models.claude_model_vocabulary import (
+    catalog_row_for_alias,
     claude_model_alias,
     claude_model_command_arg,
     model_id_with_1m_marker,
@@ -458,3 +459,36 @@ def test_command_arg_prefers_the_picker_over_an_unrelated_pin() -> None:
 def test_command_arg_keeps_failing_loud_when_the_picker_is_unknown() -> None:
     """No picker rows recorded yet leaves today's pinning-only answer."""
     assert claude_model_command_arg("system.ai.glm-5-3", _PINNED_ENV, picker_values=()) is None
+
+
+_SERVED_CATALOG = [
+    {"id": "system.ai.claude-opus-4-8", "model": "system.ai.claude-opus-4-8"},
+    {"id": "system.ai.claude-opus-5-5[1m]", "model": "system.ai.claude-opus-5-5[1m]"},
+    {"id": "system.ai.claude-opus-5-5", "model": "system.ai.claude-opus-5-5"},
+    {"id": "system.ai.claude-sonnet-5-5[1m]", "model": "system.ai.claude-sonnet-5-5[1m]"},
+    {"id": "system.ai.gpt-5-6", "model": "system.ai.gpt-5-6"},
+]
+
+
+def test_catalog_row_for_alias_prefers_the_family_default_row() -> None:
+    rows = [*_SERVED_CATALOG[:1], {**_SERVED_CATALOG[1], "isDefault": True}, *_SERVED_CATALOG[2:]]
+    row = catalog_row_for_alias(rows, "opus", pinned_model="system.ai.claude-opus-4-8")
+    assert row is not None and row["id"] == "system.ai.claude-opus-5-5[1m]"
+
+
+def test_catalog_row_for_alias_takes_the_pinned_row_without_a_family_default() -> None:
+    row = catalog_row_for_alias(_SERVED_CATALOG, "OPUS", pinned_model="claude-opus-4-8")
+    assert row is not None and row["id"] == "system.ai.claude-opus-4-8"
+
+
+def test_catalog_row_for_alias_falls_back_to_the_newest_plain_spelling() -> None:
+    row = catalog_row_for_alias(_SERVED_CATALOG, "opus")
+    assert row is not None and row["id"] == "system.ai.claude-opus-5-5"
+    only_long_context = catalog_row_for_alias(_SERVED_CATALOG, "sonnet")
+    assert only_long_context is not None
+    assert only_long_context["id"] == "system.ai.claude-sonnet-5-5[1m]"
+
+
+@pytest.mark.parametrize("pick", ["haiku", "gpt-5-6", "opus[1m]", "sonnet_5", ""])
+def test_catalog_row_for_alias_names_nothing_outside_a_listed_bare_family(pick: str) -> None:
+    assert catalog_row_for_alias(_SERVED_CATALOG, pick) is None
