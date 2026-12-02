@@ -15,7 +15,15 @@
 import type React from "react";
 import { useInRouterContext } from "react-router-dom";
 import { Link, useSearchParams } from "@/lib/routing";
-import { cloneElement, createContext, useContext, useMemo, useState } from "react";
+import {
+  cloneElement,
+  createContext,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 import {
   BotIcon,
@@ -24,7 +32,6 @@ import {
   FolderIcon,
   GitPullRequestIcon,
   MessageSquareIcon,
-  MessageSquarePlusIcon,
   PaperclipIcon,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -60,7 +67,8 @@ import {
 } from "@/components/ui/context-menu";
 import { VideoPlayer, type VideoPlayerProps } from "@/components/VideoPlayer";
 import { isRemoteVideoUrl, isVideoFile } from "@/lib/video";
-import { useHoverPopover } from "@/hooks/useHoverPopover";
+import { canHoverPreview, useHoverPopover } from "@/hooks/useHoverPopover";
+import { usePopoverAboveKeyboard } from "@/hooks/usePopoverAboveKeyboard";
 import { useThrottledValue } from "@/hooks/useThrottledValue";
 import { withBasePath } from "@/lib/basePath";
 import { copyText } from "@/lib/clipboard";
@@ -80,15 +88,13 @@ import {
 } from "@/lib/itemLabels";
 import { itemCommentTitle } from "@/lib/itemComments";
 import {
-  requestItemComment,
   useCanCommentOnItems,
   useItemCommentDraftCounts,
   useItemCommentState,
 } from "@/lib/itemCommentDrafts";
-import { deleteItemCommentDraftWithUndo } from "@/components/chat/itemCommentActions";
+import { ItemReplyBox, type ItemReplyBoxHandle } from "@/components/chat/ItemReplyBox";
 import { getCurrentAuthorId } from "@/lib/identity";
 import { SessionImage } from "@/components/SessionImage";
-import { Button } from "@/components/ui/button";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
 import { relativeTime } from "@/lib/relativeTime";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -1104,6 +1110,8 @@ function ItemCommentAttachments({ files }: { files: readonly ItemLabelFile[] }) 
 const POPOVER_SECTION_CLASS = "flex flex-col gap-2 border-t border-border pt-2";
 const POPOVER_META_CLASS = "flex items-center justify-between gap-3 text-xs text-muted-foreground";
 const POPOVER_ACTION_CLASS = "shrink-0 text-link hover:underline";
+// The reply box stays at the bottom of a card that scrolls, over what passes under it.
+const REPLY_SECTION_CLASS = "sticky bottom-0 z-10 -mb-2 bg-popover pb-2";
 
 /** The block that defines an item, rendered as in its message (or the whole message). */
 export function ItemLabelDefinition({ item }: { item: ItemLabelEntry }) {
@@ -1119,9 +1127,19 @@ export function ItemLabelDefinition({ item }: { item: ItemLabelEntry }) {
 
 /**
  * The block that defined an item, the comments sent on it (with the agent's
- * reply to each), this browser's unsent drafts, and how it was closed.
+ * reply to each), and how it was closed; then this browser's pending replies
+ * and a box to write one, kept at the bottom of the card as it scrolls.
  */
-function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: () => void }) {
+function ItemLabelPreview({
+  item,
+  onClose,
+  focusReply = false,
+}: {
+  item: ItemLabelEntry;
+  onClose: () => void;
+  /** Move to the reply box, for a card opened by a click where no on-screen keyboard rises. */
+  focusReply?: boolean;
+}) {
   const { label, source, closedBy, comments } = item;
   // Only mounted inside a transcript, which always sits under a router.
   const [, setSearchParams] = useSearchParams();
@@ -1141,24 +1159,21 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
       return next;
     });
   };
-  const startComment = (draftId?: string) => {
-    if (sessionId === null || !canComment) return;
-    onClose();
-    requestItemComment(sessionId, {
-      label,
-      title: itemCommentTitle(source.text, label),
-      ...(draftId ? { draftId } : {}),
-    });
-  };
+  const replyBox = useRef<ItemReplyBoxHandle>(null);
+  useEffect(() => {
+    // Before the popover's own autofocus, which then leaves focus here.
+    if (focusReply) replyBox.current?.focus({ preventScroll: true });
+  }, [focusReply]);
   return (
     <div
       className="flex flex-col gap-2"
       onKeyDown={(event) => {
-        // "C" starts a comment, unless a field inside the popover has focus.
+        // "C" moves to the reply box, unless a field inside the popover has focus.
         if (event.key !== "c" || event.metaKey || event.ctrlKey || event.altKey) return;
         if ((event.target as HTMLElement).closest("input, textarea, [contenteditable]")) return;
+        if (replyBox.current === null) return;
         event.preventDefault();
-        startComment();
+        replyBox.current.focus();
       }}
     >
       <div className={POPOVER_META_CLASS}>
@@ -1216,47 +1231,6 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
           )}
         </section>
       )}
-      {itemDrafts.map((draft) => (
-        <section
-          key={draft.id}
-          aria-label="Comment draft"
-          data-testid="item-comment-draft"
-          className={cn(POPOVER_SECTION_CLASS, "gap-1")}
-        >
-          <div className={POPOVER_META_CLASS}>
-            <span className="flex items-center gap-1.5">
-              <span aria-hidden="true" className="size-1.5 rounded-full bg-warning" />
-              {draft.submissionId ? "Draft · sending" : "Draft · not sent"}
-            </span>
-            {!draft.submissionId && sessionId !== null && (
-              <span className="flex shrink-0 items-center gap-3">
-                {canComment && (
-                  <button
-                    type="button"
-                    className={POPOVER_ACTION_CLASS}
-                    onClick={() => startComment(draft.id)}
-                  >
-                    Edit
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className={POPOVER_ACTION_CLASS}
-                  onClick={() => deleteItemCommentDraftWithUndo(sessionId, draft.id)}
-                >
-                  Delete
-                </button>
-              </span>
-            )}
-          </div>
-          <p className="line-clamp-3 text-sm whitespace-pre-wrap">{draft.text}</p>
-          {draft.files.length > 0 && (
-            <ItemCommentAttachments
-              files={draft.files.map((file) => ({ filename: file.name, image: false }))}
-            />
-          )}
-        </section>
-      ))}
       {closedBy && (
         <div className={cn(POPOVER_SECTION_CLASS, "gap-1")}>
           <div className={POPOVER_META_CLASS}>
@@ -1276,19 +1250,18 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
           )}
         </div>
       )}
-      {canComment && (
-        <div className="flex justify-end border-t border-border pt-2">
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            aria-keyshortcuts="C"
-            onClick={() => startComment()}
-          >
-            <MessageSquarePlusIcon className="size-4" aria-hidden="true" />
-            Comment
-          </Button>
-        </div>
+      {sessionId !== null && (canComment || itemDrafts.length > 0) && (
+        <section aria-label="Reply" className={cn(POPOVER_SECTION_CLASS, REPLY_SECTION_CLASS)}>
+          <ItemReplyBox
+            ref={replyBox}
+            sessionId={sessionId}
+            label={label}
+            title={itemCommentTitle(source.text, label)}
+            canReply={canComment}
+            onOpenInComposer={onClose}
+            onDone={onClose}
+          />
+        </section>
       )}
     </div>
   );
@@ -1307,18 +1280,47 @@ export function ItemLabelPopover({
   openOnHover?: boolean;
   children: React.ReactElement;
 }) {
-  const { open, onOpenChange, triggerProps, contentProps } = useHoverPopover(openOnHover);
+  const { open, pinned, onOpenChange, triggerProps, contentProps } = useHoverPopover(openOnHover);
+  // A click (or key) that opens or pins the card moves to its reply box,
+  // unless it came from touch or a pen, where a keyboard would cover the card.
+  const pointerType = useRef<React.PointerEvent["pointerType"] | null>(null);
+  const [replyOnClick, setReplyOnClick] = useState(false);
+  useEffect(() => {
+    if (!open) setReplyOnClick(false);
+  }, [open]);
+  // A phone keyboard would otherwise cover the card's reply box.
+  const aboveKeyboard = usePopoverAboveKeyboard(open);
   return (
     <Popover open={open} onOpenChange={onOpenChange}>
-      <PopoverTrigger asChild {...triggerProps}>
+      <PopoverTrigger
+        asChild
+        {...triggerProps}
+        onPointerDown={(event: React.PointerEvent) => {
+          pointerType.current = event.pointerType;
+        }}
+        onClick={(event: React.MouseEvent) => {
+          setReplyOnClick(
+            !pinned && canHoverPreview({ pointerType: pointerType.current ?? "mouse" }),
+          );
+          pointerType.current = null;
+          triggerProps.onClick(event);
+        }}
+      >
         {children}
       </PopoverTrigger>
       <PopoverContent
         align="start"
-        className="max-h-[min(28rem,60vh)] w-[min(36rem,calc(100vw-2rem))] overflow-y-auto"
+        className="max-h-[min(28rem,60vh,var(--popover-visible-height,100vh))] w-[min(36rem,calc(100vw-2rem))] overflow-y-auto"
+        style={aboveKeyboard.style}
+        collisionPadding={aboveKeyboard.collisionPadding}
         {...contentProps}
       >
-        <ItemLabelPreview item={item} onClose={() => onOpenChange(false)} />
+        <span ref={aboveKeyboard.markerRef} hidden />
+        <ItemLabelPreview
+          item={item}
+          focusReply={pinned && replyOnClick}
+          onClose={() => onOpenChange(false)}
+        />
       </PopoverContent>
     </Popover>
   );
@@ -1326,7 +1328,7 @@ export function ItemLabelPopover({
 
 /**
  * Renders an item label as a chip whose popover previews the defining block,
- * the item's comments and a Comment button. In the message that defines it,
+ * the item's comments and a box to reply. In the message that defines it,
  * the chip keeps the plain badge look. Chips are struck through once the item
  * is closed, show an amber dot while it has unsent drafts and a count of sent
  * comments. Until the transcript uses labels, or for a label with no loaded
