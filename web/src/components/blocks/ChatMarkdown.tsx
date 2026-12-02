@@ -93,6 +93,7 @@ import {
   useItemCommentState,
 } from "@/lib/itemCommentDrafts";
 import { ItemReplyBox, type ItemReplyBoxHandle } from "@/components/chat/ItemReplyBox";
+import { ItemReplyCloseToggle } from "@/components/chat/ItemReplyCloseToggle";
 import { getCurrentAuthorId } from "@/lib/identity";
 import { SessionImage } from "@/components/SessionImage";
 import { Button } from "@/components/ui/button";
@@ -1243,8 +1244,8 @@ function RecordChatItem({ item, sessionId }: { item: ItemLabelEntry; sessionId: 
  * then its replies and resolution, each once, then the chat block it came up
  * in, folded. A label only in the chat shows its defining block, the comments
  * sent on it (with the agent's reply to each) and how the chat closed it.
- * Then this browser's pending replies and a box to write one, kept at the
- * bottom of the card as it scrolls.
+ * This browser's pending replies and a box to write one come last, so they
+ * can stay at the bottom of the card as it scrolls.
  */
 function ItemLabelPreview({
   item,
@@ -1281,6 +1282,21 @@ function ItemLabelPreview({
     // Before the popover's own autofocus, which then leaves focus here.
     if (focusReply) replyBox.current?.focus({ preventScroll: true });
   }, [focusReply]);
+  // Last in the card: a section above an expanded excerpt would scroll out of view.
+  const reply = sessionId !== null && (canComment || itemDrafts.length > 0) && (
+    <section aria-label="Reply" className={cn(POPOVER_SECTION_CLASS, REPLY_SECTION_CLASS)}>
+      <ItemReplyBox
+        ref={replyBox}
+        sessionId={sessionId}
+        label={label}
+        title={itemCommentTitle(source.text, label)}
+        canReply={canComment}
+        onOpenInComposer={onClose}
+        onDone={onClose}
+        actions={<ItemReplyCloseToggle sessionId={sessionId} label={label} />}
+      />
+    </section>
+  );
   return (
     <div
       className="flex flex-col gap-2"
@@ -1391,19 +1407,7 @@ function ItemLabelPreview({
           )}
         </div>
       )}
-      {sessionId !== null && (canComment || itemDrafts.length > 0) && (
-        <section aria-label="Reply" className={cn(POPOVER_SECTION_CLASS, REPLY_SECTION_CLASS)}>
-          <ItemReplyBox
-            ref={replyBox}
-            sessionId={sessionId}
-            label={label}
-            title={itemCommentTitle(source.text, label)}
-            canReply={canComment}
-            onOpenInComposer={onClose}
-            onDone={onClose}
-          />
-        </section>
-      )}
+      {reply}
     </div>
   );
 }
