@@ -16,8 +16,9 @@ A new server setting, `routing.explicit_model`, decides it:
   A native spawn's own `model` (Claude Code's Agent/Task, Codex's
   spawn_agent) runs as asked when it is one of the spawn harness's
   candidates. A child session whose creator named its model keeps it;
-  an auto-harness parent's child that named one is not moved to the auto
-  sentinel. A child of another model family may be created, and listed
+  an auto-harness parent's child that named one, or that picked another
+  agent than the parent's with a harness of its own, is not moved to the
+  auto sentinel. A child of another model family may be created, and listed
   by sys_agent_list; when it names no model, Smart Routing picks one
   within its own harness. The router is still asked once per spawn, so
   the routing_decision records its pick as not applied beside the
@@ -34,7 +35,7 @@ server-owned label `omnigent.routing.requested_model`, which the routing
 paths read, so an inherited parent model is still routed.
 
 The runner learns the setting from the session-init envelope (an older
-server reads as `route`), and words the routed-spawn note of a session
+server, or no envelope yet, reads as `route`), and words the routed-spawn note of a session
 that routes only its sub-agents for it: under `honor`, leave `model` out
 to let Smart Routing choose, name one only when needed and it will be
 used, and agents of another family may be started, their model chosen by
@@ -50,15 +51,15 @@ Signed-off-by: Desidero <desidero@gmail.com>
  feature-map/composer.md                       |  22 +-
  omnigent/cli.py                               |  14 +
  .../inner/hook_scripts/subagent_router.py     |  31 +-
- omnigent/runner/app.py                        |   7 +-
+ omnigent/runner/app.py                        |  17 +-
  omnigent/runner/native/orchestration.py       |  11 +-
  omnigent/runner/session_init_protocol.py      |   7 +
  omnigent/runner/subagent_routing.py           |  72 +++-
  omnigent/runner/tool_dispatch.py              |   9 +-
  omnigent/runtime/__init__.py                  |  15 +
  omnigent/server/API.md                        |  34 +-
- omnigent/server/routes/_sessions/helpers.py   |   9 +
- .../server/routes/_sessions/orchestration.py  | 155 ++++++++-
+ omnigent/server/routes/_sessions/helpers.py   |  10 +
+ .../server/routes/_sessions/orchestration.py  | 183 ++++++++-
  omnigent/server/schemas.py                    |   6 +
  omnigent/server/smart_routing.py              |  23 ++
  openapi.json                                  |  24 ++
@@ -66,14 +67,15 @@ Signed-off-by: Desidero <desidero@gmail.com>
  .../test_app_claude_native_launch_args.py     |  33 +-
  ...pp_sessions_native_terminals_autocreate.py |   6 +-
  .../runner/test_codex_native_launch_config.py |   5 +-
+ tests/runner/test_runner_dispatch.py          |  56 +++
  .../runner/test_session_init_smart_routing.py |  31 ++
  .../runner/test_subagent_model_inheritance.py |   4 +
- .../integration/test_routing_integration.py   | 324 +++++++++++++++++-
+ .../integration/test_routing_integration.py   | 367 +++++++++++++++++-
  tests/server/test_smart_routing.py            |   6 +
  tests/server/test_subagent_routing.py         |  53 ++-
  .../components/blocks/StatusBlocks.test.tsx   |  16 +
  web/src/components/blocks/StatusBlocks.tsx    |  12 +-
- 26 files changed, 888 insertions(+), 69 deletions(-)
+ 27 files changed, 1025 insertions(+), 70 deletions(-)
 
 diff --git a/feature-map/composer.md b/feature-map/composer.md
 index 248d2812c1c72292769ab614cf139e96d1760244..3e2d30272331734e9c0dc90a97c4c060ab0c3509 100644
@@ -206,7 +208,7 @@ index ec23b70beb50898859feef3c0ef1b58b5bee946a..9c2d6c473da5a847d08eba7193ab19ed
  
  
 diff --git a/omnigent/runner/app.py b/omnigent/runner/app.py
-index 99e4daec68353299180cc96b65ab0cbfd449b239..7329a2ff2083043fa32f56df85b4242b2e65203e 100644
+index 99e4daec68353299180cc96b65ab0cbfd449b239..ca63917ea2b91d8cc8e5c87b40be65677c9a9bb8 100644
 --- a/omnigent/runner/app.py
 +++ b/omnigent/runner/app.py
 @@ -222,7 +222,11 @@ from omnigent.runner.subagent_work import (
@@ -222,11 +224,37 @@ index 99e4daec68353299180cc96b65ab0cbfd449b239..7329a2ff2083043fa32f56df85b4242b
  from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
  from omnigent.runtime.prompt import (
      build_instructions,
-@@ -2873,6 +2877,7 @@ def create_runner_app(
-         global _server_accepts_input_only_failures
+@@ -494,6 +498,9 @@ _server_version: str | None = None
+ _server_accepts_inferred_status = False
+ # Whether the current server supports input-only settlement; cleared on reconnect.
+ _server_accepts_input_only_failures = False
++# Whether an init envelope has told this runner its server's
++# ``routing.explicit_model``. Until one has, the runner reads it as ``route``.
++_server_explicit_model_known = False
+ # Queued on a session's event stream to make an open stream deliver its held
+ # input-only reports; never sent.
+ _INPUT_REPORTS_READY: dict[str, object] = {"type": "runner.input_reports_ready"}
+@@ -2855,6 +2862,10 @@ def create_runner_app(
+ 
+     async def _load_legacy_session_init_context() -> _SessionInitContext:
+         await _get_server_version(server_client)
++        # A server too old to send the envelope never honors a named model; an
++        # ID-only init after an envelope keeps what that envelope said.
++        if not _server_explicit_model_known:
++            set_remote_explicit_model("route")
+         return _SessionInitContext(envelope=None)
+ 
+     def _load_envelope_session_init_context(
+@@ -2870,9 +2881,11 @@ def create_runner_app(
+         validate_runner_inference_config(envelope.snapshot.inference_config)
+ 
+         global _server_version, _server_accepts_inferred_status
+-        global _server_accepts_input_only_failures
++        global _server_accepts_input_only_failures, _server_explicit_model_known
          _server_version = envelope.server_version
          set_remote_routing_available(envelope.smart_routing_available)
 +        set_remote_explicit_model(envelope.routing_explicit_model)
++        _server_explicit_model_known = True
          _server_accepts_inferred_status = envelope.accepts_inferred_status
          _server_accepts_input_only_failures = envelope.accepts_input_only_failures
          if _server_accepts_input_only_failures:
@@ -556,13 +584,13 @@ index a59f8acba84a1fdfc9df2ba7a6429ed6a4238f0c..2506f62bd494952342729c1a72486280
    external_session_id (string, optional)
      Runtime-native session id this conversation wraps (e.g. Claude
 diff --git a/omnigent/server/routes/_sessions/helpers.py b/omnigent/server/routes/_sessions/helpers.py
-index e2115a2c90f017949c0e80f25190a7584ef0b0d4..32129a1d1e09808651bc48c2fc95906784822842 100644
+index e2115a2c90f017949c0e80f25190a7584ef0b0d4..30a658e4a24cd9b58224cec6364ef83dc4242708 100644
 --- a/omnigent/server/routes/_sessions/helpers.py
 +++ b/omnigent/server/routes/_sessions/helpers.py
-@@ -11785,6 +11785,15 @@ def _reject_server_reserved_label_seed(
-             f"label {_TURN_ACTOR_LABEL!r} is server-internal and cannot be set by clients",
+@@ -11775,6 +11775,16 @@ def _reject_server_reserved_label_seed(
              code=ErrorCode.INVALID_INPUT,
          )
+ 
 +    from omnigent.runner.subagent_routing import REQUESTED_MODEL_LABEL_KEY
 +
 +    # Lets a child's model win over Smart Routing, so only a create names it.
@@ -572,11 +600,12 @@ index e2115a2c90f017949c0e80f25190a7584ef0b0d4..32129a1d1e09808651bc48c2fc959067
 +            "model_requested at session creation instead",
 +            code=ErrorCode.INVALID_INPUT,
 +        )
-     # The browser-tool mode is fixed at creation: from the app's header, or the
-     # label a continuation copies from its source.
-     from omnigent.tools.browser_agent_tools import BROWSER_AGENT_TOOLS_CREATION_LABEL_KEYS
++
+     if WORKTREE_ROOT_LABEL_KEY in labels:
+         raise OmnigentError(
+             f"label {WORKTREE_ROOT_LABEL_KEY!r} is server-internal and cannot be set by clients",
 diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
-index d180e5d91fdda19ffb4713e429074ef67058e987..2d101cf6bbf1b56c336cdabcc1830c3dfd3f2f8d 100644
+index d180e5d91fdda19ffb4713e429074ef67058e987..2e029c486cdd70f21f2d86416136a0c2855e12b5 100644
 --- a/omnigent/server/routes/_sessions/orchestration.py
 +++ b/omnigent/server/routes/_sessions/orchestration.py
 @@ -108,6 +108,7 @@ from omnigent.runner.mcp_execution_registry import (
@@ -625,10 +654,29 @@ index d180e5d91fdda19ffb4713e429074ef67058e987..2d101cf6bbf1b56c336cdabcc1830c3d
          return None
      parent_harness = _resolve_harness(parent)
      parent_family = harness_family(parent_harness)
-@@ -8220,6 +8228,72 @@ def _out_of_family_spawn_notice(
+@@ -8220,6 +8228,91 @@ def _out_of_family_spawn_notice(
      )
  
  
++def _names_another_agents_harness(
++    parent: Conversation, agent: Agent, agent_cache: AgentCache | None
++) -> bool:
++    """Whether a child create picked another agent than its parent's, with its own harness.
++
++    Picking such an agent is an explicit harness, which
++    ``routing.explicit_model: honor`` lets win over an auto parent's routing.
++
++    :param parent: The parent session's row.
++    :param agent: The agent the child is created from.
++    :param agent_cache: Cache for loading the agent's parsed spec.
++    :returns: ``True`` when the agent differs from the parent's and resolves to
++        a harness of a known model family.
++    """
++    if agent.id == parent.agent_id:
++        return False
++    return harness_family(_create_resolved_harness(agent, None, agent_cache)) is not None
++
++
 +def _requested_child_model(body: Any) -> str | None:
 +    """Return the model a child create names on purpose, if any.
 +
@@ -698,7 +746,7 @@ index d180e5d91fdda19ffb4713e429074ef67058e987..2d101cf6bbf1b56c336cdabcc1830c3d
  def _publish_routed_model(session_id: str, model: str) -> None:
      """
      Publish a ``session.model`` SSE for a router-selected model.
-@@ -8598,7 +8672,16 @@ async def _forward_event_to_runner(
+@@ -8598,7 +8691,16 @@ async def _forward_event_to_runner(
      # The model the orchestrator's ``sys_session_send`` asked for, captured
      # before routing overwrites it: when the router picks something else the
      # attempt is recorded on the decision instead of silently vanishing.
@@ -716,7 +764,7 @@ index d180e5d91fdda19ffb4713e429074ef67058e987..2d101cf6bbf1b56c336cdabcc1830c3d
      # A child that already carries a routing decision is done: its harness and
      # model were chosen on its first message and must not move again. Without
      # this the child clause below (which deliberately routes past an
-@@ -8678,13 +8761,16 @@ async def _forward_event_to_runner(
+@@ -8678,13 +8780,16 @@ async def _forward_event_to_runner(
                      gateway_backed=_child_backed,
                      allow_static_fallback=_child_backed,
                  )
@@ -736,7 +784,7 @@ index d180e5d91fdda19ffb4713e429074ef67058e987..2d101cf6bbf1b56c336cdabcc1830c3d
                          _child_updates["harness_override"] = _routed_harness
                      if _child_updates:
                          await asyncio.to_thread(
-@@ -8713,6 +8799,10 @@ async def _forward_event_to_runner(
+@@ -8713,6 +8818,10 @@ async def _forward_event_to_runner(
                      # so nothing above can pin or publish the placeholder.
                      _routed_model, _verdict = _unavailable_routing_card(_route_err)
                      _route_failed = True
@@ -747,7 +795,7 @@ index d180e5d91fdda19ffb4713e429074ef67058e987..2d101cf6bbf1b56c336cdabcc1830c3d
              else:
                  # Top-level sessions: model-only routing (harness already fixed by spec).
                  from omnigent.server.smart_routing import route_turn_or_decline
-@@ -9501,8 +9591,17 @@ async def _dispatch_session_event_to_runner_impl(
+@@ -9501,8 +9610,17 @@ async def _dispatch_session_event_to_runner_impl(
          # pane cannot take must not become ``model_override``, which would
          # disable routing for every later turn and misattribute usage.
          _native_applied_model: str | None = None
@@ -767,7 +815,7 @@ index d180e5d91fdda19ffb4713e429074ef67058e987..2d101cf6bbf1b56c336cdabcc1830c3d
          ):
              from omnigent.server.smart_routing import route_turn_or_decline
  
-@@ -9549,7 +9648,14 @@ async def _dispatch_session_event_to_runner_impl(
+@@ -9549,7 +9667,14 @@ async def _dispatch_session_event_to_runner_impl(
                          _native_route_err
                      )
                      _native_route_failed = True
@@ -783,7 +831,7 @@ index d180e5d91fdda19ffb4713e429074ef67058e987..2d101cf6bbf1b56c336cdabcc1830c3d
                      # A pane that already took a routed turn can only be moved
                      # by ``/model``, so the pick must be in its vocabulary —
                      # true of every top-level turn (the pane is up before
-@@ -9636,7 +9742,14 @@ async def _dispatch_session_event_to_runner_impl(
+@@ -9636,7 +9761,14 @@ async def _dispatch_session_event_to_runner_impl(
          # terminal so the live SSE stream delivers the user bubble
          # (echoed back by the CLI) before the chip.
          if _native_routed_model is not None and _native_verdict is not None:
@@ -799,7 +847,7 @@ index d180e5d91fdda19ffb4713e429074ef67058e987..2d101cf6bbf1b56c336cdabcc1830c3d
                  _native_verdict = _unapplied_routed_verdict(_native_routed_model, _native_verdict)
              _native_decision_id = await _emit_server_routing_decision(
                  session_id,
-@@ -9645,6 +9758,7 @@ async def _dispatch_session_event_to_runner_impl(
+@@ -9645,6 +9777,7 @@ async def _dispatch_session_event_to_runner_impl(
                  _native_verdict,
                  scope=_native_scope,
                  harness=_resolve_harness(conv),
@@ -807,7 +855,7 @@ index d180e5d91fdda19ffb4713e429074ef67058e987..2d101cf6bbf1b56c336cdabcc1830c3d
              )
              if not _native_route_failed:
                  # The label is the route-once gate, so a failed call must not
-@@ -9663,6 +9777,7 @@ async def _dispatch_session_event_to_runner_impl(
+@@ -9663,6 +9796,7 @@ async def _dispatch_session_event_to_runner_impl(
                      scope=_native_scope,
                      harness=_resolve_harness(conv),
                      decision_id=_native_decision_id,
@@ -815,13 +863,14 @@ index d180e5d91fdda19ffb4713e429074ef67058e987..2d101cf6bbf1b56c336cdabcc1830c3d
                  )
          return _SessionEventDispatchResult(item_id=None, pending_id=pending_id)
      if startup_input is not None and not await startup_input.claim(conversation_store, session_id):
-@@ -13219,9 +13334,15 @@ async def _create_session_from_existing_agent(
+@@ -13219,9 +13353,16 @@ async def _create_session_from_existing_agent(
      # applied codex verdict while running pi, and a ``claude-native`` worker
      # lost its terminal labels (skipped for forced-auto children below). Those
      # children route in their own family instead.
 +    #
 +    # Under ``routing.explicit_model: honor`` neither is a spawn that NAMED its
-+    # model: it keeps that model and the harness its agent runs.
++    # model, or another agent than its parent's with a harness of its own: it
++    # keeps that model and the harness its agent runs.
      _force_auto_for_child = False
      _parent_for_routing: Conversation | None = None
 +    _child_requested_model = _requested_child_model(body)
@@ -831,15 +880,23 @@ index d180e5d91fdda19ffb4713e429074ef67058e987..2d101cf6bbf1b56c336cdabcc1830c3d
          _parent_for_routing = await asyncio.to_thread(
              conversation_store.get_conversation, body.parent_session_id
          )
-@@ -13229,6 +13350,7 @@ async def _create_session_from_existing_agent(
+@@ -13229,6 +13370,15 @@ async def _create_session_from_existing_agent(
              _parent_for_routing is not None
              and subagent_routing_enabled(_parent_for_routing.subagent_routing_override)
              and auto_harness_session(_parent_for_routing)
-+            and not (_child_requested_model is not None and explicit_model_honored())
++            and not (
++                explicit_model_honored()
++                and (
++                    _child_requested_model is not None
++                    or await asyncio.to_thread(
++                        _names_another_agents_harness, _parent_for_routing, agent, agent_cache
++                    )
++                )
++            )
              and not await asyncio.to_thread(_spawn_pins_its_harness, body, agent, agent_cache)
          ):
              try:
-@@ -13751,6 +13873,15 @@ async def _create_session_from_existing_agent(
+@@ -13751,6 +13901,15 @@ async def _create_session_from_existing_agent(
          in SUBAGENT_ONLY_HOOK_HARNESSES
      ):
          initial_labels[SUBAGENT_ROUTING_LABEL_KEY] = "1"
@@ -1133,6 +1190,73 @@ index 2407d082e39d54e68703c391308a78175937281d..3a04e1012877bc8475b98eca340ddbe5
      )
  
  
+diff --git a/tests/runner/test_runner_dispatch.py b/tests/runner/test_runner_dispatch.py
+index de77281981de66b5871397944f5d20b74518daa4..97e65bbd9291e7e906c7474ac4f4b6d38f63406c 100644
+--- a/tests/runner/test_runner_dispatch.py
++++ b/tests/runner/test_runner_dispatch.py
+@@ -15887,6 +15887,62 @@ async def test_routing_flip_rebuilds_advertised_tools_without_dropping_mcp(monke
+     assert len(discoveries) > discoveries_before_flip
+ 
+ 
++@pytest.mark.asyncio
++async def test_the_explicit_model_setting_comes_only_from_an_init_envelope(monkeypatch):
++    """A runner reads ``routing.explicit_model`` as ``route`` until an envelope says.
++
++    An older server sends no envelope and never honors a named model; an
++    ID-only init after an envelope keeps what the envelope said.
++    """
++    from omnigent.entities import Conversation
++    from omnigent.runner import app as runner_app
++    from omnigent.runner.session_init_protocol import build_runner_session_init_payload
++    from omnigent.runtime import _globals
++    from omnigent.runtime.caps import RuntimeCaps
++    from omnigent.server.smart_routing import explicit_model_honored
++
++    monkeypatch.setattr(_globals, "_caps", RuntimeCaps())
++    monkeypatch.setattr(runner_app, "_server_explicit_model_known", False)
++    sid = "conv_explicit_model"
++    spec = AgentSpec(spec_version=1, name="explicit")
++
++    async def resolver(agent_id, session_id=None):
++        return spec
++
++    app = create_runner_app(
++        process_manager=cast(
++            HarnessProcessManager,
++            _FakeProcessManager(_RecordingHarnessClient(_INSTRUCTION_WARN_CHUNKS)),
++        ),
++        spec_resolver=resolver,
++        server_client=NullServerClient(),
++    )
++    conv = Conversation(
++        id=sid,
++        agent_id="ag_explicit",
++        runner_id="runner_test",
++        created_at=0,
++        updated_at=0,
++        root_conversation_id=sid,
++    )
++    id_only = {"session_id": sid, "agent_id": "ag_explicit", "sub_agent_name": None}
++    # Built first: the server's caps are this process's defaults, so it says honor.
++    envelope = build_runner_session_init_payload(conv, server_version="t")
++    async with _runner_test_client(app) as http:
++        assert explicit_model_honored()  # The caps default, before any init.
++        response = await http.post("/v1/sessions", json=id_only)
++        assert response.status_code in (200, 201), response.text
++        assert not explicit_model_honored()
++
++        response = await http.post("/v1/sessions", json=envelope)
++        assert response.status_code in (200, 201), response.text
++        assert explicit_model_honored()
++
++        response = await http.post("/v1/sessions", json=id_only)
++        assert response.status_code in (200, 201), response.text
++        assert explicit_model_honored()
++
++
+ @pytest.mark.asyncio
+ async def test_routing_flip_during_another_sessions_mcp_discovery_keeps_both_sessions_tools(
+     monkeypatch,
 diff --git a/tests/runner/test_session_init_smart_routing.py b/tests/runner/test_session_init_smart_routing.py
 index aec08704f4112e35d3a71e6da4919bb7cae224dc..72aff4c350ec879dad49a05be1606744f5439778 100644
 --- a/tests/runner/test_session_init_smart_routing.py
@@ -1195,7 +1319,7 @@ index 4ec2532502bd86c3172df85442a0acf29151604f..92062c7d181cc71fb4eb5e2e6602b867
  
  @pytest.mark.asyncio
 diff --git a/tests/server/integration/test_routing_integration.py b/tests/server/integration/test_routing_integration.py
-index 8600cadcf2f23ae1d6be55ec481ece6ca7e6343f..d043fae13a7037e2e34f1b5a7f4316248a31e4b2 100644
+index 8600cadcf2f23ae1d6be55ec481ece6ca7e6343f..24528076473516f2f1f2b698db1b627888d59a77 100644
 --- a/tests/server/integration/test_routing_integration.py
 +++ b/tests/server/integration/test_routing_integration.py
 @@ -8,7 +8,10 @@ fail-mode knob, and the decision cache.
@@ -1224,7 +1348,7 @@ index 8600cadcf2f23ae1d6be55ec481ece6ca7e6343f..d043fae13a7037e2e34f1b5a7f431624
  from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
  from tests.server.helpers import (
      FakeCaps,
-@@ -44,6 +48,26 @@ _GATEWAY_HOST_ID = "bb22cc33dd44ee55ff66778899001122"
+@@ -44,6 +48,39 @@ _GATEWAY_HOST_ID = "bb22cc33dd44ee55ff66778899001122"
  
  pytestmark = pytest.mark.asyncio
  
@@ -1248,10 +1372,23 @@ index 8600cadcf2f23ae1d6be55ec481ece6ca7e6343f..d043fae13a7037e2e34f1b5a7f431624
 +    finally:
 +        caps.routing_settings = before
 +
++
++@contextmanager
++def _routing_explicit_model(policy: str) -> Iterator[None]:
++    """Read ``routing.explicit_model`` as *policy* whatever caps a test patches in.
++
++    :param policy: ``"honor"`` or ``"route"``.
++    """
++    with patch(
++        "omnigent.server.smart_routing.explicit_model_honored",
++        new=lambda caps=None: policy == "honor",
++    ):
++        yield
++
  
  async def _parent_and_child(
      client: httpx.AsyncClient,
-@@ -111,7 +135,8 @@ async def test_router_overrides_llm_supplied_child_model(
+@@ -111,7 +148,8 @@ async def test_router_overrides_llm_supplied_child_model(
      caps = FakeCaps(
          routing_client=FakeRoutingClient(
              RoutingResult(model=ROUTED_MODEL, rationale="deep refactor", harness="claude_code")
@@ -1261,7 +1398,7 @@ index 8600cadcf2f23ae1d6be55ec481ece6ca7e6343f..d043fae13a7037e2e34f1b5a7f431624
      )
      body = SessionEventInput(
          type="message",
-@@ -1223,13 +1248,28 @@ async def test_pinned_parent_cannot_create_a_child_in_another_family(
+@@ -1223,13 +1261,28 @@ async def test_pinned_parent_cannot_create_a_child_in_another_family(
      parent_id = await _pinned_parent(
          client, agent_name="family-gate-pinned-parent", harness="codex"
      )
@@ -1293,61 +1430,10 @@ index 8600cadcf2f23ae1d6be55ec481ece6ca7e6343f..d043fae13a7037e2e34f1b5a7f431624
  async def test_pinned_parent_still_creates_children_in_its_own_family(
      client: httpx.AsyncClient,
  ) -> None:
-@@ -1450,6 +1490,7 @@ async def _dispatch_native_turn(
-     *,
-     model: str,
-     routing_client: Any = None,  # type: ignore[explicit-any]
-+    explicit_model: str = "honor",
- ) -> tuple[Any, list[dict[str, Any]]]:
-     """Send one web message into a native pane with the router returning *model*.
- 
-@@ -1458,6 +1499,7 @@ async def _dispatch_native_turn(
-     :param model: Model the fake router picks for this turn.
-     :param routing_client: Routing-client double to use, so a caller can read
-         back what was offered. ``None`` builds one returning *model*.
-+    :param explicit_model: The server's ``routing.explicit_model``.
-     :returns: The last routing-decision item's data and the forwarded bodies.
-     """
-     forwarded: list[dict[str, Any]] = []
-@@ -1472,7 +1514,8 @@ async def _dispatch_native_turn(
-         if routing_client is not None
-         else FakeRoutingClient(
-             RoutingResult(model=model, rationale="deep refactor", harness="claude_code")
--        )
-+        ),
-+        routing_settings=RoutingSettings(explicit_model=explicit_model),
-     )
-     body = SessionEventInput(
-         type="message",
-@@ -1498,7 +1541,8 @@ async def _dispatch_native_turn(
-                 file_store=None,
-                 artifact_store=None,
-             )
--    return _routing_decisions(conv_store, conv.id)[-1].data, forwarded
-+    decisions = _routing_decisions(conv_store, conv.id)
-+    return (decisions[-1].data if decisions else None), forwarded
+@@ -1283,6 +1336,303 @@ async def test_plain_parent_may_create_a_child_in_another_family(
+     assert child.status_code == 201, child.text
  
  
- async def test_a_childs_second_spawn_cannot_pin_a_model_the_pane_rejects(
-@@ -1639,7 +1683,11 @@ async def test_a_pinned_parents_child_pane_is_never_routed_onto_another_family(
-     )
- 
-     data, forwarded = await _dispatch_native_turn(
--        child, conv_store, model=ROUTED_MODEL, routing_client=routing_client
-+        child,
-+        conv_store,
-+        model=ROUTED_MODEL,
-+        routing_client=routing_client,
-+        explicit_model="route",
-     )
- 
-     # The router is never even asked: this pane has no candidate the parent's
-@@ -2232,3 +2280,263 @@ async def test_an_auto_harness_outage_leaves_the_route_once_label_unclaimed(
-     assert routed is not None
-     assert routed.model_override == GPT_MODEL
-     assert routed.labels.get(ROUTING_DECISION_LABEL_KEY)
-+
-+
 +# ── 10. ``routing.explicit_model``: a named model wins under honor ──
 +
 +
@@ -1524,6 +1610,49 @@ index 8600cadcf2f23ae1d6be55ec481ece6ca7e6343f..d043fae13a7037e2e34f1b5a7f431624
 +        assert row.model_override is None
 +
 +
++@pytest.mark.parametrize("explicit_model", ["honor", "route"])
++async def test_an_auto_parents_child_on_another_agent_keeps_its_harness_only_under_honor(
++    client: httpx.AsyncClient,
++    db_uri: str,
++    explicit_model: str,
++) -> None:
++    """Picking another agent with its own harness is an explicit harness.
++
++    Under ``honor`` the child keeps that harness, and its model is still left
++    to Smart Routing; under ``route`` it is moved to the auto sentinel.
++    """
++    agent = await create_test_agent(
++        client,
++        name=f"explicit-harness-auto-{explicit_model}",
++        executor={"type": "omnigent", "config": {"harness": "codex"}},
++    )
++    other = await create_test_agent(
++        client,
++        name=f"explicit-harness-other-{explicit_model}",
++        executor={"type": "omnigent", "config": {"harness": "claude-sdk"}},
++    )
++    parent = await client.post(
++        "/v1/sessions",
++        json={
++            "agent_id": agent["id"],
++            "cost_control_mode_override": "on",
++            "harness_override": "auto",
++        },
++    )
++    assert parent.status_code == 201, parent.text
++    with _server_explicit_model(explicit_model):
++        child = await client.post(
++            "/v1/sessions",
++            json={"agent_id": other["id"], "parent_session_id": parent.json()["id"]},
++        )
++    assert child.status_code == 201, child.text
++    row = SqlAlchemyConversationStore(db_uri).get_conversation(child.json()["id"])
++    assert row is not None
++    assert row.model_override is None
++    assert REQUESTED_MODEL_LABEL_KEY not in row.labels
++    assert (row.harness_override == "auto") is (explicit_model == "route")
++
++
 +async def test_a_pinned_parents_cross_family_pane_is_routed_in_its_own_harness_under_honor(
 +    client: httpx.AsyncClient,
 +    db_uri: str,
@@ -1576,13 +1705,10 @@ index 8600cadcf2f23ae1d6be55ec481ece6ca7e6343f..d043fae13a7037e2e34f1b5a7f431624
 +        RoutingResult(model=ROUTED_MODEL, rationale="escalate", harness="claude_code")
 +    )
 +
-+    data, forwarded = await _dispatch_native_turn(
-+        child,
-+        conv_store,
-+        model=ROUTED_MODEL,
-+        routing_client=routing_client,
-+        explicit_model=explicit_model,
-+    )
++    with _routing_explicit_model(explicit_model):
++        data, forwarded = await _dispatch_native_turn(
++            child, conv_store, model=ROUTED_MODEL, routing_client=routing_client
++        )
 +
 +    assert len(routing_client.calls) == 1
 +    refreshed = conv_store.get_conversation(child.id)
@@ -1598,14 +1724,30 @@ index 8600cadcf2f23ae1d6be55ec481ece6ca7e6343f..d043fae13a7037e2e34f1b5a7f431624
 +    assert refreshed.model_override == LLM_PICKED_MODEL
 +    assert [f.get("model_override") for f in forwarded] == [None]
 +
-+    await _dispatch_native_turn(
-+        refreshed,
-+        conv_store,
-+        model=ROUTED_MODEL,
-+        routing_client=routing_client,
-+        explicit_model=explicit_model,
-+    )
++    with _routing_explicit_model(explicit_model):
++        await _dispatch_native_turn(
++            refreshed, conv_store, model=ROUTED_MODEL, routing_client=routing_client
++        )
 +    assert len(routing_client.calls) == 1
++
++
+ # ── 8. Truthful record on a claude-native turn ─────────────────────
+ 
+ 
+@@ -1638,9 +1988,10 @@ async def test_a_pinned_parents_child_pane_is_never_routed_onto_another_family(
+         RoutingResult(model=ROUTED_MODEL, rationale="escalate", harness="claude_code")
+     )
+ 
+-    data, forwarded = await _dispatch_native_turn(
+-        child, conv_store, model=ROUTED_MODEL, routing_client=routing_client
+-    )
++    with _routing_explicit_model("route"):
++        data, forwarded = await _dispatch_native_turn(
++            child, conv_store, model=ROUTED_MODEL, routing_client=routing_client
++        )
+ 
+     # The router is never even asked: this pane has no candidate the parent's
+     # family can serve.
 diff --git a/tests/server/test_smart_routing.py b/tests/server/test_smart_routing.py
 index 80413fb32f0739fc795206ecf9ca3556f4000bc0..3745dfc89d439d3d1cb7c6f40aee9c5935f9e043 100644
 --- a/tests/server/test_smart_routing.py
