@@ -359,6 +359,15 @@ the session's next turn, and its host is re-bootstrapped. While a runner is
 connected, the keepalive runs a command in the Sandbox so it does not idle-stop,
 and refreshes the proxy bearer.
 
+**Models in New Chat.** With the account connection configured, `GET /v1/info`
+advertises `default_models` for the `databricks` provider, and New Chat lists
+the models the signed-in user's workspace serves for the selected harness:
+Claude Code, Claude SDK, Codex and Pi. Pi also lists the open models the
+workspace serves (Llama, Qwen, Gemma, DeepSeek and others) and its own chat
+serving endpoints. Listings use the user's own connection and are cached for
+five minutes; a failed listing leaves "Default" selectable. Details:
+[MANAGED_SANDBOX_MODEL_SELECTION.md](../../designs/MANAGED_SANDBOX_MODEL_SELECTION.md#providers-that-list-their-owners-models).
+
 **Cleanup after a user disconnects.** Teardown also acts as the owner, so if the
 owner has disconnected, their Sandbox stays after the session is deleted. With
 the managed-sandbox reaper enabled (`sandbox.reaper.enabled: true`; it is off by
