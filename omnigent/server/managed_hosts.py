@@ -947,8 +947,11 @@ class ManagedSandboxConfig:
     :param default_model_options: Optional, request-scoped provider catalog used
         when no host catalog is available for the selected harness and user.
         Supplies choices without selecting a default or provisioning a host.
-        Raise :class:`NoReachableModels` when no model can serve the harness;
-        the picker then blocks launch instead of offering Default.
+        Return ``None`` for a harness the provider lists nothing for, so it keeps
+        its ordinary picker. Raise :class:`NoReachableModels` when no model can
+        serve the harness; the picker then blocks launch instead of offering
+        Default. A launcher that sets ``lists_owner_models`` gets one from
+        :func:`omnigent.server.sandbox_model_catalog.bind_owner_model_catalogs`.
     :param manages_profiles: Static opt-in copied from plugin metadata. Embedding
         deployments set it explicitly for launchers that require profile selection.
     :param default_profile_id: Profile a new managed session takes when its caller
@@ -974,9 +977,9 @@ class ManagedSandboxConfig:
     host_config: dict[str, object] | None = None
     model_discovery: dict[str, object] = dataclass_field(default_factory=dict)
     git_clone: GitCloneOptions = dataclass_field(default_factory=GitCloneOptions)
-    default_model_options: Callable[[str, str | None], Awaitable[list[dict[str, Any]]]] | None = (
-        None
-    )
+    default_model_options: (
+        Callable[[str, str | None], Awaitable[list[dict[str, Any]] | None]] | None
+    ) = None
     # Request-scoped reference; teardown must not depend on launch authorization.
     profile_selection: dict[str, Any] | None = None
     # Internal continuation permission, scoped to one already-admitted legacy host.
