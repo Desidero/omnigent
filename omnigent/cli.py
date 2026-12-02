@@ -145,6 +145,9 @@ if TYPE_CHECKING:
     from omnigent.server.smart_routing import LLMRoutingClient
     from omnigent.smart_routing_cli import ArmedSession
     from omnigent.spec.types import LLMConfig
+    from omnigent.stores.inbox_item_store import InboxItemStore
+    from omnigent.stores.preference_store import PreferenceStore
+    from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
     from omnigent.update_check import _InstalledWheelInfo
 
 
@@ -1561,6 +1564,67 @@ def _apply_bind_auth_defaults(host: str) -> None:
         _exposure = warn_if_single_user_exposed(host)
         if _exposure:
             click.echo(f"  ⚠ {_exposure}", err=True)
+
+
+@dataclass(frozen=True)
+class _InboxAndPreferenceStores:
+    """The Inbox, proactive-agent and shared-preference stores ``create_app`` takes."""
+
+    inbox_item_store: InboxItemStore
+    proactive_agent_settings_store: ProactiveAgentSettingsStore
+    preference_store: PreferenceStore | None
+
+
+def _parse_shared_preferences_authority_id(value: object) -> str | None:
+    """
+    Validate the server config's ``shared_preferences_authority_id``.
+
+    :param value: The configured value, or ``None`` when it is unset.
+    :returns: The authority id, or ``None`` when it is unset.
+    :raises ValueError: When the value is not a valid preference name.
+    """
+    if value is None:
+        return None
+    from pydantic import TypeAdapter, ValidationError
+
+    from omnigent.preference_sync import Name
+
+    try:
+        return TypeAdapter(Name).validate_python(value)
+    except ValidationError:
+        raise ValueError(
+            "Invalid shared_preferences_authority_id: expected a nonempty string "
+            "of at most 128 characters without surrounding whitespace."
+        ) from None
+
+
+def _build_inbox_and_preference_stores(
+    db_uri: str, authority_id: str | None
+) -> _InboxAndPreferenceStores:
+    """
+    Build the stores behind the Inbox, the proactive agent and shared preferences.
+
+    ``omnigent server`` and the Docker and Databricks Apps entrypoints share this,
+    so a deployment gets the same features as a local server on the same config.
+
+    :param db_uri: The server database.
+    :param authority_id: The parsed ``shared_preferences_authority_id``; the
+        shared-preference store is built only when it is set.
+    :returns: The three stores for ``create_app``.
+    """
+    from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
+    from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
+
+    preference_store = None
+    if authority_id is not None:
+        from omnigent.stores.preference_store.sqlalchemy_store import SqlAlchemyPreferenceStore
+
+        preference_store = SqlAlchemyPreferenceStore(db_uri, authority_id=authority_id)
+    return _InboxAndPreferenceStores(
+        inbox_item_store=SqlAlchemyInboxItemStore(db_uri),
+        proactive_agent_settings_store=ProactiveAgentSettingsStore(db_uri),
+        preference_store=preference_store,
+    )
 
 
 def _create_memory_store(backend: str | None, db_uri: str, memory_config: object) -> Any:  # type: ignore[explicit-any]  # returns MemoryStore (optional deps)
@@ -4993,25 +5057,16 @@ def server(
         SqlAlchemyConversationStore,
     )
     from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
-    from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
     from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
-    from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
     from omnigent.util.tunnel_limits import uvicorn_tunnel_kwargs
 
     cfg = _load_config(config_path)
-    authority_id = cfg.get("shared_preferences_authority_id")
-    if authority_id is not None:
-        from pydantic import TypeAdapter, ValidationError
-
-        from omnigent.preference_sync import Name
-
-        try:
-            authority_id = TypeAdapter(Name).validate_python(authority_id)
-        except ValidationError:
-            raise click.ClickException(
-                "Invalid shared_preferences_authority_id: expected a nonempty string "
-                "of at most 128 characters without surrounding whitespace."
-            ) from None
+    try:
+        authority_id = _parse_shared_preferences_authority_id(
+            cfg.get("shared_preferences_authority_id")
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from None
     server_config: dict[str, Any] | None = cfg
     if config_path is None:
         # Without -c, create_app gets the resolved server config (OMNIGENT_CONFIG
@@ -5054,18 +5109,12 @@ def server(
     file_store = SqlAlchemyFileStore(db_uri)
     conversation_store = SqlAlchemyConversationStore(db_uri, conv_db_uri)
     comment_store = SqlAlchemyCommentStore(db_uri)
-    inbox_item_store = SqlAlchemyInboxItemStore(db_uri)
-    proactive_agent_settings_store = ProactiveAgentSettingsStore(db_uri)
+    inbox_and_preference_stores = _build_inbox_and_preference_stores(db_uri, authority_id)
     policy_store = SqlAlchemyPolicyStore(db_uri)
     permission_store = SqlAlchemyPermissionStore(db_uri)
     scheduled_task_store = SqlAlchemyScheduledTaskStore(db_uri)
     project_store = SqlAlchemyProjectStore(db_uri)
     memory_store = _create_memory_store(memory_backend, db_uri, cfg.get("memory"))
-    preference_store = None
-    if authority_id is not None:
-        from omnigent.stores.preference_store.sqlalchemy_store import SqlAlchemyPreferenceStore
-
-        preference_store = SqlAlchemyPreferenceStore(db_uri, authority_id=authority_id)
     artifact_store = _create_artifact_store(art_loc)
     from omnigent.stores.space_store.local import LocalSpaceStore
 
@@ -5274,8 +5323,8 @@ def server(
         file_store=file_store,
         conversation_store=conversation_store,
         comment_store=comment_store,
-        inbox_item_store=inbox_item_store,
-        proactive_agent_settings_store=proactive_agent_settings_store,
+        inbox_item_store=inbox_and_preference_stores.inbox_item_store,
+        proactive_agent_settings_store=inbox_and_preference_stores.proactive_agent_settings_store,
         policy_store=policy_store,
         artifact_store=artifact_store,
         agent_cache=agent_cache,
@@ -5285,7 +5334,7 @@ def server(
         permission_store=permission_store,
         scheduled_task_store=scheduled_task_store,
         project_store=project_store,
-        preference_store=preference_store,
+        preference_store=inbox_and_preference_stores.preference_store,
         memory_store=memory_store,
         space_store=space_store,
         auth_provider=auth_provider,

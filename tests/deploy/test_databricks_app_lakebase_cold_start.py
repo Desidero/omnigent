@@ -59,9 +59,12 @@ _BOOT_STORE_CLASSES = (
     "omnigent.stores.conversation_store.sqlalchemy_store.SqlAlchemyConversationStore",
     "omnigent.stores.file_store.sqlalchemy_store.SqlAlchemyFileStore",
     "omnigent.stores.host_store.HostStore",
+    "omnigent.stores.inbox_item_store.sqlalchemy_store.SqlAlchemyInboxItemStore",
     "omnigent.stores.memory_store.sqlalchemy_store.SqlAlchemyMemoryStore",
     "omnigent.stores.permission_store.sqlalchemy_store.SqlAlchemyPermissionStore",
     "omnigent.stores.policy_store.sqlalchemy_store.SqlAlchemyPolicyStore",
+    "omnigent.stores.preference_store.sqlalchemy_store.SqlAlchemyPreferenceStore",
+    "omnigent.stores.proactive_agent_settings_store.ProactiveAgentSettingsStore",
     "omnigent.stores.project_store.sqlalchemy_store.SqlAlchemyProjectStore",
     "omnigent.stores.scheduled_task_store.sqlalchemy_store.SqlAlchemyScheduledTaskStore",
 )
