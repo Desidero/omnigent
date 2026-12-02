@@ -390,6 +390,53 @@ def _model_version_key(model: str) -> tuple[tuple[int, str | int], ...]:
     )
 
 
+def catalog_row_for_alias(
+    rows: Iterable[Mapping[str, Any]],
+    alias: str,
+    *,
+    pinned_model: str | None = None,
+) -> Mapping[str, Any] | None:
+    """The catalog row a bare family alias names when no row spells the alias.
+
+    A gateway catalog lists served ids (``system.ai.claude-opus-5[1m]``) rather
+    than Claude Code's aliases, so a pick of ``opus`` names that family's row:
+    the default row, else the row *pinned_model* names, else the newest version,
+    preferring the plain spelling over its ``[1m]`` sibling.
+
+    :param rows: Catalog rows, e.g. ``[{"id": "system.ai.claude-opus-5"}]``.
+    :param alias: The pick, e.g. ``"opus"``; anything but a bare family alias
+        returns ``None``.
+    :param pinned_model: What the launch env pins *alias* to, if anything.
+    :returns: The row, or ``None`` when the catalog has no row of that family.
+    """
+    family = alias.strip().lower()
+    if family not in CLAUDE_MODEL_ALIASES:
+        return None
+    members: list[tuple[str, Mapping[str, Any]]] = []
+    for row in rows:
+        spelling = str(row.get("model") or row.get("id") or "").strip()
+        row_alias = claude_model_alias(spelling, env={}) if spelling else None
+        if row_alias and row_alias.partition("[")[0] == family:
+            members.append((spelling, row))
+    if not members:
+        return None
+    for _, row in members:
+        if row.get("isDefault") is True:
+            return row
+    if pinned_model:
+        pinned = prefix_folded_model_id(pinned_model)
+        for spelling, row in members:
+            if prefix_folded_model_id(spelling) == pinned:
+                return row
+    return max(
+        members,
+        key=lambda member: (
+            _model_version_key(member[0]),
+            not member[0].endswith(LONG_CONTEXT_MARKER),
+        ),
+    )[1]
+
+
 def served_alias_pins(model_ids: Iterable[str]) -> dict[str, str]:
     """Map each family alias to the newest served id of that family.
 
