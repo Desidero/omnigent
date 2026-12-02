@@ -120,8 +120,15 @@ stays current as the agent raises and closes them.
   as closed by a person with the resolution "Closed from the Open items panel";
   expanded, you can write the resolution yourself, **Reopen** a closed item, or
   **Set topic**. The agent sees every change in `sys_open_items_list`.
-- **Comments join the thread:** with [comments on items](chat-item-labels.md#comment-on-items),
-  an expanded item also offers **Comment**. When you send a "Comments on N
+- **Reply in the thread:** with [comments on items](chat-item-labels.md#comment-on-items),
+  a stored item's card and its expanded panel row end with a **Reply to Q7…**
+  box under the thread. What you type there is saved as you go as a comment
+  draft on the item (closing the card or the panel keeps it) and shows under
+  the thread as pending, **sent with your next message**; **Reply** finishes
+  it, and in a card also closes the card (the panel row stays open). The
+  composer's send takes every pending reply along with whatever you typed, or
+  alone when you typed nothing.
+- **Comments join the thread:** when you send a "Comments on N
   items" message, the browser first records each stored item's comments in
   its thread (`POST …/open-items/replies`, named after the message so sending
   it again records nothing new), then sends the message as one turn: an open
@@ -134,17 +141,19 @@ stays current as the agent raises and closes them.
   link item (as a link that opens the way the Links list does), its detail and
   links. Then come its thread from the store (your comments and the agent's
   replies, each once) and how it was closed, the resolution left out when it
-  only repeats the last reply, and last, folded under **In the conversation**,
-  the chat block where its label first appears in the loaded messages.
+  only repeats the last reply, then, folded under **In the conversation**,
+  the chat block where its label first appears in the loaded messages, and
+  last your pending replies and the reply box, which stays at the bottom of
+  the card as it scrolls.
   Replies and closing sentences in the chat text are not read for it.
 - **Record:** a chip of a label written only in the chat (one the server does
   not hold, of a letter it uses) says so and offers **Record** to a person who
   can comment, which stores it under its own label as **Import** does. Nothing
   is recorded from the chat unless someone asks.
-- **Comment and close:** on a stored item that is not closed, the comment's
-  header card offers **Comment and close** (on a phone, **Close**), the
-  tray's ✓ switches it per item, and an expanded panel row offers it next to
-  **Comment**. The item is marked **closes when sent** in the panel and
+- **Comment and close:** on a stored item that is not closed, once it has a
+  reply to send, **Comment and close** (on a phone, **Close**) appears beside
+  **Reply** in its card and its expanded panel row; the composer's comment-mode
+  card offers it too, and the tray's ✓ switches it per item. The item is marked **closes when sent** in the panel and
   **closes** in the tray until the message goes. The message tells the agent
   with a heading ending `(closed by me)`; just before it goes, the comment is
   recorded and the item is closed by you (`PATCH …/open-items`, `closed_by`
