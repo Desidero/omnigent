@@ -141,11 +141,19 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   spawns off and on. While it is on, the model menu's trigger (the composer chip,
   and the session header on a phone, where a small network icon marks it) adds
   **sub-agents routed**, and its tooltip a "Sub-agents: Routed by Smart Routing"
-  row. Spawns stay in the session's own model family, and a Claude Code spawn
-  takes a routed model only when the session has an alias for it, otherwise it
-  keeps the model it asked for. A session created with it is told in its
-  instructions that it keeps its own model while Smart Routing picks its
-  sub-agents', and it may call `sys_session_create`, `sys_agent_list`,
+  row. A Claude Code spawn takes a routed model only when the session has an
+  alias for it, otherwise it keeps the model it asked for. A model or agent the
+  session names for a spawn follows the server config's
+  `routing.explicit_model`: under `honor` (the default) a named model is used
+  and an agent of another model family may be started (`sys_agent_list` lists
+  every family), Smart Routing picking its model within that agent's harness
+  unless one is named; the routing card then shows the pick as advisory beside
+  the honored ask, which is not struck out. Under `route` Smart Routing replaces
+  a named model and spawns stay in the session's own model family. A model a
+  child inherits from its parent is routed either way. A session created with
+  it is told in its instructions that it keeps its own model while Smart
+  Routing picks its sub-agents', worded for the server's setting, and it may
+  call `sys_session_create`, `sys_agent_list`,
   `sys_session_send` and `sys_read_inbox` without a permission prompt, as an
   auto-harness Smart Routing session may. The row is hidden on a server without
   Smart Routing. Where the server has it but the row can't be used, it stays in
@@ -164,7 +172,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   `web/src/components/composer/SessionHarnessPicker.test.tsx`,
   `web/src/components/CostRoutingControl.test.tsx`,
   `tests/runner/test_subagent_router_launch.py`,
-  `tests/runner/test_app_claude_native_launch_args.py`).
+  `tests/runner/test_app_claude_native_launch_args.py`,
+  `tests/server/integration/test_routing_integration.py`,
+  `web/src/components/blocks/StatusBlocks.test.tsx`).
 - `config-cycle-hotkeys`: Ctrl+Alt+M cycles models and Ctrl+Alt+E cycles effort
   in both composers (Ctrl on every platform). The relevant menu briefly opens
   with the selected choice highlighted, preserving draft and input focus. In an

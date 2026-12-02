@@ -7693,13 +7693,15 @@ async def test_a_subagent_only_claude_native_launch_gates_spawns_and_keeps_its_m
         subagent_routing_spawn_note,
     )
     from omnigent.runner.native.orchestration import _ROUTED_SPAWN_ALLOWED_TOOLS
+    from omnigent.server.smart_routing import explicit_model_honored
 
+    note = subagent_routing_spawn_note("claude-native", honor_explicit=explicit_model_honored())
     prompt = spec.args[spec.args.index("--append-system-prompt") + 1]
-    assert subagent_routing_spawn_note("claude-native") in prompt
+    assert note in prompt
     assert smart_routing_spawn_note("claude-native") not in prompt
     allowed = spec.args[spec.args.index("--allowedTools") + 1].split(",")
     assert set(_ROUTED_SPAWN_ALLOWED_TOOLS) <= set(allowed)
-    assert all(subagent_routing_spawn_note("claude-native") not in arg for arg in plain.args)
+    assert all(note not in arg for arg in plain.args)
     assert "--allowedTools" not in plain.args
 
 

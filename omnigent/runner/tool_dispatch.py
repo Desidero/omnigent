@@ -3113,6 +3113,8 @@ async def _execute_subagent_tool(
                 agent_spec=agent_spec,
                 harness=child_harness,
             )
+            # Asked for by name, which Smart Routing may have to honor.
+            create_body["model_requested"] = True
         else:
             # No explicit per-dispatch model: inherit the parent session's
             # selection so the user's chosen model governs the whole session
@@ -3133,6 +3135,7 @@ async def _execute_subagent_tool(
                     agent_spec=agent_spec,
                     harness=child_harness,
                 )
+                create_body["model_requested"] = False
         # A dispatch that names no effort inherits the sub-agent spec's
         # ``executor.reasoning_effort``, so a worker's default is declared
         # once in its config instead of depending on the orchestrator
@@ -7446,6 +7449,9 @@ async def _spawn_family(
     routed session spends the one cached lookup that reads the
     subagent-routing switch.
 
+    Under ``routing.explicit_model: honor`` nothing is confined: an agent
+    named for a spawn is an explicit harness, which wins over Smart Routing.
+
     Best-effort: an unreadable or slow session read fails open to "no
     confinement", because a discovery listing must not block on the
     routing lookup. The child-create gate is the enforcement.
@@ -7463,8 +7469,9 @@ async def _spawn_family(
         session_routing_class,
         subagent_routing_enabled,
     )
+    from omnigent.server.smart_routing import explicit_model_honored
 
-    if conversation_id is None:
+    if conversation_id is None or explicit_model_honored():
         return None
     local = session_routing_class(conversation_id)
     if not (local.routing_enabled or local.subagent_routing) or local.auto_harness:
