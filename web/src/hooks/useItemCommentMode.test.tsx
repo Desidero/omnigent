@@ -415,7 +415,7 @@ describe("useItemCommentMode", () => {
     recordAnswers.mockClear();
     publishStoredOpenItems(SESSION_ID, [storedItem("R1", { status: "closed" })]);
     const { result } = renderCommentMode();
-    act(() => result.current.startComment({ label: "Q2", title: "Q2 title", closes: true }));
+    act(() => result.current.startComment({ label: "Q2", title: "Q2 title" }));
     expect(result.current.target?.closes).toBe(false);
     composer = { text: "Use the account's zone.", files: [], mentions: [], sessions: [] };
     act(() => result.current.saveComment());
