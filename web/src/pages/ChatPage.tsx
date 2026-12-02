@@ -88,6 +88,7 @@ import { DesignOutboxStrip } from "@/components/BrowserPane/designTools/LazyDesi
 import {
   ItemCommentModeHeader,
   ItemCommentTray,
+  ItemReplySendSummary,
   itemCommentSendLabel,
 } from "@/components/composer/ItemCommentTray";
 import { useItemCommentMode, type ComposerContent } from "@/hooks/useItemCommentMode";
@@ -3763,10 +3764,6 @@ function ComposerImpl(
   // A new comment being written goes out with the drafts if they're sent first.
   const composingCommentLabel =
     commentTarget && !commentTarget.draftId && hasDraft ? commentTarget.label : null;
-  const generalContent = commentTarget ? commentSetAsideRef.current : null;
-  const hasGeneralMessage = commentTarget
-    ? (generalContent?.text.trim() ?? "") !== "" || (generalContent?.files.length ?? 0) > 0
-    : hasDraft;
   const showCommentTray =
     commentMode.unsentDrafts.length > 0 || commentMode.sendingElsewhere.length > 0;
   const commentSendDisabledReason =
@@ -3784,15 +3781,25 @@ function ComposerImpl(
     !commentTarget &&
     commentMode.unsentDrafts.length > 0 &&
     !sendsWithoutCommentDrafts(fullText, slashCommandNames);
-  const sendLabel = sendCarriesCommentDrafts
-    ? itemCommentSendLabel(commentMode.unsentDrafts.length, hasDraft)
-    : "Send";
+  // While a send of the drafts is prepared, Send keeps showing what it takes.
+  const preparingCommentSend = commentMode.submitting;
+  const sendLabel = preparingCommentSend
+    ? itemCommentSendLabel(preparingCommentSend.count, preparingCommentSend.withMessage, true)
+    : sendCarriesCommentDrafts
+      ? itemCommentSendLabel(commentMode.unsentDrafts.length, hasDraft)
+      : "Send";
   const showInterruptButton =
     isWorking &&
     ((!hasDraft && !sendCarriesCommentDrafts) ||
       hasPendingElicitation ||
       isTempConvId(conversationId) ||
       hasPendingInitialMessage);
+  // Send shows the replies it takes along; "+" when the typed message goes too.
+  const itemReplyCount = showInterruptButton
+    ? 0
+    : (preparingCommentSend?.count ??
+      (sendCarriesCommentDrafts ? commentMode.unsentDrafts.length : 0));
+  const itemRepliesWithMessage = preparingCommentSend?.withMessage ?? hasDraft;
 
   // Restore the text (and attachments) of a send that failed, so the user can
   // fix and resend instead of retyping. The composer is empty in the normal
@@ -4690,21 +4697,20 @@ function ComposerImpl(
   };
 
   /**
-   * Sends the unsent comment drafts as one message. Outside comment mode the
-   * typed message and any file review comments go along as its General
-   * section, unless `withMessage` is false, which leaves them in the composer.
+   * Sends the unsent comment drafts as one message, with the typed message and
+   * any file review comments as its General section.
    */
-  const sendCommentDrafts = (withMessage = true, queue = false): Promise<void> => {
+  const sendCommentDrafts = (queue = false): Promise<void> => {
     setCommandError(null);
     const hasAuthoredText =
       !!draft.text.trim() || draft.quotes.some((quote) => quote.before.trim());
     const reviewContext =
-      withMessage && !commentTarget && localReviewComments.length > 0
+      localReviewComments.length > 0
         ? formatLocalReviewComments(localReviewComments, { includeInstruction: !hasAuthoredText })
         : "";
     const reviewSessionId = conversationId;
     return commentMode
-      .submitComments({ withMessage, appendGeneral: reviewContext, ...(queue ? { queue } : {}) })
+      .submitComments({ appendGeneral: reviewContext, ...(queue ? { queue } : {}) })
       .then((sent) => {
         if (sent && reviewContext && reviewSessionId) clearLocalReviewContexts(reviewSessionId);
       });
@@ -4712,17 +4718,15 @@ function ComposerImpl(
 
   /**
    * Sends what the composer holds. Outside comment mode the unsent comment
-   * drafts go along as one comment message unless `withCommentDrafts` is
-   * false; that send resolves the returned promise once it's queued.
+   * drafts go along as one comment message; that send resolves the returned
+   * promise once it's queued.
    */
   const submit = ({
     resetNativeInputSession = false,
     queue = false,
-    withCommentDrafts = true,
     command,
   }: {
     resetNativeInputSession?: boolean;
-    withCommentDrafts?: boolean;
     /**
      * Run this slash command instead of the draft, such as one chosen from a
      * menu; only the command path reads it, never the plain-message send.
@@ -4738,7 +4742,7 @@ function ComposerImpl(
     }
     const trimmed = (command ?? fullText).trim();
     // A command chosen from a menu runs on its own, without the comment drafts.
-    const withDrafts = withCommentDrafts && command === undefined && sendCarriesCommentDrafts;
+    const withDrafts = command === undefined && sendCarriesCommentDrafts;
     // Allow send if there's text, attached files, "@"-tagged paths, or comment drafts.
     if (
       (!trimmed &&
@@ -4798,7 +4802,7 @@ function ComposerImpl(
 
     if (withDrafts) {
       setMention(null);
-      return sendCommentDrafts(true, queue);
+      return sendCommentDrafts(queue);
     }
 
     // Generic `/side <question>` forks server-side on the source's host and seeds the child's
@@ -5434,15 +5438,6 @@ function ComposerImpl(
           drafts={commentMode.unsentDrafts}
           editingDraftId={commentTarget?.draftId ?? null}
           composingLabel={composingCommentLabel}
-          withMessage={hasGeneralMessage}
-          sendDisabledReason={commentSendDisabledReason}
-          onSend={() => void sendCommentDrafts()}
-          {...(!commentTarget && hasDraft
-            ? {
-                onSendCommentsOnly: () => void sendCommentDrafts(false),
-                onSendMessageOnly: () => void submit({ withCommentDrafts: false }),
-              }
-            : {})}
           onEdit={commentMode.editDraft}
           onDelete={commentMode.deleteDraft}
           onDiscardAll={commentMode.discardAll}
@@ -5969,6 +5964,15 @@ function ComposerImpl(
                             : (sendDisabledReason ?? sendBlockedReason ?? undefined)
                         }
                         label={showInterruptButton ? "Interrupt" : sendLabel}
+                        busy={itemReplyCount > 0 && preparingCommentSend !== null}
+                        leading={
+                          itemReplyCount > 0 ? (
+                            <ItemReplySendSummary
+                              count={itemReplyCount}
+                              withMessage={itemRepliesWithMessage}
+                            />
+                          ) : undefined
+                        }
                       />
                     </TooltipTrigger>
                     {showInterruptButton ? (
