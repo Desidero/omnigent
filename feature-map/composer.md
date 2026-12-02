@@ -636,6 +636,13 @@ and opens the composer with its prompt`).
   the sandbox's default catalog when `/v1/info` advertises `default_models` (an
   unbound gateway with `sandbox.model_discovery`, or a provider hook): rows under
   the provider's label plus a "Default" row, for native and SDK agents.
+  The `databricks` provider lists the signed-in user's own workspace models
+  this way once Databricks account connections are configured: Claude Code,
+  Claude SDK, Codex and Pi rows (Pi with the workspace's open models, frontier
+  first), only models the harness's in-sandbox picker offers and spelled as it
+  spells them, so a pick stays selected after launch. Covered by `tests/test_databricks_harness_catalog.py`,
+  `tests/server/test_sandbox_model_catalog.py` and the Databricks case in
+  `web/src/hooks/useNewSandboxModelCatalog.test.tsx`.
   A failed listing shows its error and keeps Default launchable; a
   harness the catalog cannot serve keeps its ordinary list. When the provider
   reports `unsupported` (no model can serve the harness), the composer shows
