@@ -1809,6 +1809,11 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
         harness (native CLIs read it as ``--model`` at terminal launch;
         SDK harnesses via the spawn env). Validated server-side against
         a conservative model-id charset. ``None`` = harness default.
+    :param model_requested: Whether a child's ``model_override`` was asked
+        for by name (``True``) or inherited from its parent (``False``).
+        Under ``routing.explicit_model: honor`` only a requested model wins
+        over sub-agent routing. ``None`` counts a model on a child without
+        ``sub_agent_name`` (``sys_session_create``) as requested.
     :param reasoning_effort: Optional per-session reasoning-effort
         override to persist at create time, e.g. ``"high"``. Set by the
         web UI's new-chat model/effort picker (claude-native today) so
@@ -1900,6 +1905,7 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     permission_mode: str | None = Field(default=None, min_length=1, max_length=64)
     automatic_approval: Annotated[bool, Strict()] | None = None
     model_override: str | None = None
+    model_requested: bool | None = None
     reasoning_effort: str | None = None
     cost_control_mode_override: str | None = None
     subagent_routing_override: str | None = None
