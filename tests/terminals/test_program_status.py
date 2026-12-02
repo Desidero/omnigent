@@ -203,13 +203,16 @@ def test_relay_process_failure_cleanup(tmp_path: Path, failure: str) -> None:
 
 @contextlib.contextmanager
 def _start_relay(
-    state_file: Path, command: list[str], stdin: int
+    state_file: Path,
+    command: list[str],
+    stdin: int,
+    wrapper: str = "from omnigent.terminals.program_status import main; main()",
 ) -> Iterator[subprocess.Popen[bytes]]:
     with subprocess.Popen(
         [
             sys.executable,
             "-c",
-            "from omnigent.terminals.program_status import main; main()",
+            wrapper,
             "--state-file",
             str(state_file),
             "--app",
@@ -294,6 +297,98 @@ def test_stop_signal_releases_relay_blocked_on_unread_input(
             assert process.returncode == -expected, output
             with pytest.raises(ProcessLookupError):
                 os.kill(child, 0)
+            assert not state_file.exists()
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def test_relay_drains_exit_output_after_its_terminal_goes_away(tmp_path: Path) -> None:
+    """A child writing on its way out finishes its shutdown after the relay stops forwarding."""
+    state_file = tmp_path / "status.json"
+    ready = tmp_path / "ready"
+    finished = tmp_path / "finished"
+    child_script = (
+        "import os, signal, time\n"
+        "from pathlib import Path\n"
+        "def finish(*_):\n"
+        # More than the PTY buffers hold, so the write blocks until the relay reads it.
+        "    data = b'z' * (1 << 20)\n"
+        "    while data:\n"
+        "        data = data[os.write(1, data) :]\n"
+        f"    Path({str(finished)!r}).touch()\n"
+        "    os._exit(7)\n"
+        "signal.signal(signal.SIGHUP, finish)\n"
+        f"Path({str(ready)!r}).touch()\n"
+        "time.sleep(30)\n"
+    )
+    master, slave = os.openpty()
+    try:
+        with _start_relay(state_file, [sys.executable, "-c", child_script], slave) as process:
+            _wait_for_file(ready, process)
+            assert process.stdout is not None
+            # Like a closed pane: the relay's next forward fails while the child is still writing.
+            process.stdout.close()
+            process.send_signal(signal.SIGHUP)
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pytest.fail("relay stayed alive after its terminal went away")
+        assert finished.exists(), "child was killed before its exit output drained"
+        assert not state_file.exists()
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+@pytest.mark.parametrize("reapable", ["after-master-close", "never"])
+def test_relay_closes_the_pty_before_waiting_for_its_child(tmp_path: Path, reapable: str) -> None:
+    """A child stuck exiting while the PTY master is open cannot keep the relay alive."""
+    state_file = tmp_path / "status.json"
+    ready = tmp_path / "ready"
+    # Model macOS holding an exiting child whose tty output is undrained: the child is
+    # not reapable until the relay closes the PTY master, or ever. Fork, PTY and child are real.
+    held = "True" if reapable == "never" else "masters"
+    wrapper = (
+        "import os, pty, time\n"
+        "from omnigent.terminals.program_status import main\n"
+        "fork, close, waitpid = pty.fork, os.close, os.waitpid\n"
+        "masters = set()\n"
+        "def tracked_fork():\n"
+        "    pid, master = fork()\n"
+        "    if pid:\n"
+        "        masters.add(master)\n"
+        "    return pid, master\n"
+        "def tracked_close(fd):\n"
+        "    masters.discard(fd)\n"
+        "    close(fd)\n"
+        "def held_waitpid(pid, options):\n"
+        f"    if {held}:\n"
+        "        if options & os.WNOHANG:\n"
+        "            return 0, 0\n"
+        "        time.sleep(3600)\n"
+        "    return waitpid(pid, options)\n"
+        "pty.fork, os.close, os.waitpid = tracked_fork, tracked_close, held_waitpid\n"
+        "main()\n"
+    )
+    command = [
+        sys.executable,
+        "-c",
+        f"import time; from pathlib import Path; Path({str(ready)!r}).touch(); time.sleep(30)",
+    ]
+    master, slave = os.openpty()
+    try:
+        with _start_relay(state_file, command, slave, wrapper) as process:
+            _wait_for_file(ready, process)
+            process.send_signal(signal.SIGTERM)
+            try:
+                output, _ = process.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                pytest.fail("relay blocked waiting for a child it could not reap")
+            assert b"Traceback" not in output, output
+            # The child died of SIGTERM; only a child never reaped reports a substitute SIGKILL.
+            expected = signal.SIGTERM if reapable == "after-master-close" else signal.SIGKILL
+            assert process.returncode == -expected, output
             assert not state_file.exists()
     finally:
         os.close(master)
