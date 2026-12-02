@@ -962,7 +962,8 @@ class SysSessionCreateTool(Tool):
     - **By agent id** — an existing agent the caller can see (a
       built-in/template or session-bound entry from ``sys_agent_list``
       — both row kinds carry an ``agent_id`` — or the agent bound to
-      an accessible session via ``sys_agent_get``). Proxies the JSON
+      an accessible session via ``sys_agent_get``). A built-in agent's
+      name is accepted in place of its id. Proxies the JSON
       ``POST /v1/sessions`` create. The direct path for any
       already-registered agent: no bundle download or re-upload.
     - **By config path** — a NEW agent uploaded from local disk: an
@@ -1003,7 +1004,7 @@ class SysSessionCreateTool(Tool):
             "visible session. Two modes — provide "
             "exactly one: agent_id launches an existing agent (any "
             "agent_id from sys_agent_list's builtins or session_agents, "
-            "or from sys_agent_get); config_path uploads a new agent "
+            "or from sys_agent_get, or a built-in agent's name); config_path uploads a new agent "
             "from a local agent config YAML, agent directory, or "
             ".tar.gz bundle in your working directory (e.g. authored "
             "with sys_os_write) and launches it. Always use agent_id "
@@ -1117,7 +1118,9 @@ class SysSessionCreateTool(Tool):
                                 "launch, e.g. 'ag_abc123'. Get it from "
                                 "sys_agent_list (both builtins and "
                                 "session_agents rows carry it) or "
-                                "sys_agent_get (a session's agent). "
+                                "sys_agent_get (a session's agent), or "
+                                "pass a built-in agent's name; an unknown "
+                                "name returns close candidates. "
                                 "Use instead of config_path."
                             ),
                         },
@@ -1164,11 +1167,9 @@ class SysSessionCreateTool(Tool):
                         "model": {
                             "type": "string",
                             "description": (
-                                "Optional provider-configured model id for "
-                                "the child session, e.g. 'provider/model-id' "
-                                "or 'provider-local-model-id'. Sets the harness "
-                                "model at session creation; omit to use the "
-                                "agent's default."
+                                "Optional model id for the new session; omit to "
+                                "use the agent's default. sys_list_models lists "
+                                "the ids you ('self') and your workers can run."
                             ),
                         },
                         "reasoning_effort": {
