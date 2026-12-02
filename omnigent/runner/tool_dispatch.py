@@ -3104,7 +3104,8 @@ async def _execute_subagent_tool(
             if mismatch is not None:
                 return (
                     f"Error: sys_session_send 'model' rejected for sub-agent "
-                    f"{sub_agent_name!r}: {mismatch}"
+                    f"{sub_agent_name!r}: {mismatch} sys_list_models lists the ids "
+                    "each worker can run."
                 )
             # Family guard first (on the requested id, so the error
             # quotes what the caller sent), then mechanical
@@ -3838,6 +3839,137 @@ async def _finalize_created_session(
     return json.dumps(handle)
 
 
+# Agent ids are bare 32-char hex uuids; anything else may be an agent name.
+_AGENT_ID_SHAPE = re.compile(r"[0-9a-f]{32}")
+_AGENT_NAME_LOOKUP_MAX_PAGES = 3
+_AGENT_NAME_MAX_CANDIDATES = 8
+
+
+@dataclass(frozen=True)
+class _AgentNameLookup:
+    """How a ``sys_session_create`` ``agent_id`` value resolved against the agent list.
+
+    :param agent_id: The id to launch, or ``None`` when no single agent matched.
+    :param candidates: ``{agent_id, name, harness}`` rows to offer when no single
+        agent matched: every match when ambiguous, else close names.
+    :param ambiguous: Whether several agents share the requested name.
+    :param incomplete: Whether the agent list was too long to read whole, so
+        no name was matched.
+    """
+
+    agent_id: str | None
+    candidates: list[_JsonObject]
+    ambiguous: bool = False
+    incomplete: bool = False
+
+
+def _agent_candidate(row: _JsonObject) -> _JsonObject:
+    """Project a ``GET /v1/agents`` row to what an agent needs to retry a create."""
+    return {"agent_id": row.get("id"), "name": row.get("name"), "harness": row.get("harness")}
+
+
+def _match_agent_name(requested: str, rows: list[_JsonObject]) -> _AgentNameLookup:
+    """
+    Resolve *requested* as an agent id or name among ``GET /v1/agents`` rows.
+
+    An id wins, then an exact name, then a case-insensitive name. A name that
+    several agents share is ambiguous; no match offers the closest names.
+
+    :param requested: The caller's ``agent_id`` value, e.g. ``"Researcher"``.
+    :param rows: Agent rows carrying ``id``, ``name`` and ``harness``.
+    :returns: The resolved id, or the candidates to offer instead.
+    """
+    import difflib
+
+    if any(row.get("id") == requested for row in rows):
+        return _AgentNameLookup(requested, [])
+    named = [(name, row) for row in rows if isinstance(name := row.get("name"), str)]
+    folded = requested.casefold()
+    for matches in (
+        [row for name, row in named if name == requested],
+        [row for name, row in named if name.casefold() == folded],
+    ):
+        if len({row.get("id") for row in matches}) == 1:
+            return _AgentNameLookup(str(matches[0]["id"]), [])
+        if matches:
+            return _AgentNameLookup(
+                None,
+                [_agent_candidate(row) for row in matches[:_AGENT_NAME_MAX_CANDIDATES]],
+                ambiguous=True,
+            )
+    names = [name.casefold() for name, _ in named]
+    close = set(difflib.get_close_matches(folded, names, n=_AGENT_NAME_MAX_CANDIDATES))
+    close.update(name for name in names if folded in name or name in folded)
+    candidates = [_agent_candidate(row) for name, row in named if name.casefold() in close]
+    return _AgentNameLookup(None, candidates[:_AGENT_NAME_MAX_CANDIDATES])
+
+
+async def _lookup_agent_name(
+    requested: str, server_client: httpx.AsyncClient
+) -> _AgentNameLookup | None:
+    """
+    Resolve a ``sys_session_create`` ``agent_id`` the server didn't find as an id.
+
+    Reads the agents ``sys_agent_list`` reports as ``builtins``. Best-effort:
+    an unreadable list returns ``None`` so the value is sent unchanged. A list
+    longer than the page cap matches nothing, since a later page could hold a
+    better match or a duplicate.
+
+    :param requested: The caller's value, e.g. ``"codex-native-ui"``.
+    :param server_client: HTTP client pointed at the Omnigent server.
+    :returns: The lookup, or ``None`` when the agent list couldn't be read.
+    """
+    rows: list[_JsonObject] = []
+    after: str | None = None
+    for _ in range(_AGENT_NAME_LOOKUP_MAX_PAGES):
+        page = await _agent_list_fetch(
+            "/v1/agents", server_client, after=after, limit=_AGENT_LIST_PAGE_LIMIT
+        )
+        if page.failed:
+            return None
+        rows.extend(page.rows)
+        if not page.has_more or page.next_after is None:
+            return _match_agent_name(requested, rows)
+        after = page.next_after
+    return _AgentNameLookup(None, [], incomplete=True)
+
+
+async def _post_session_create(
+    server_client: httpx.AsyncClient,
+    endpoint: str,
+    body: _JsonObject,
+    headers: dict[str, str],
+    *,
+    placement: str,
+    host_id: str | None,
+) -> httpx.Response:
+    """
+    Send a ``sys_session_create`` JSON create, addressed to its host when placed on one.
+
+    :param server_client: HTTP client pointed at the Omnigent server.
+    :param endpoint: The create route, e.g. ``"/v1/sessions/orchestrated"``.
+    :param body: The JSON create body.
+    :param headers: Request headers, e.g. the orchestration source.
+    :param placement: The requested placement, e.g. ``"managed"``.
+    :param host_id: The host the create is addressed to, if any.
+    :returns: The server's response.
+    """
+    if placement in ("managed", "host"):
+        from omnigent.runner.session_requests import post_on_host
+
+        return await post_on_host(
+            server_client,
+            endpoint,
+            host_id=host_id,
+            json=body,
+            headers=headers,
+            timeout=_SESSION_CREATE_TIMEOUT,
+        )
+    return await server_client.post(
+        endpoint, json=body, headers=headers, timeout=_SESSION_CREATE_TIMEOUT
+    )
+
+
 async def _execute_session_create(
     args: _JsonObject,
     *,
@@ -3853,7 +3985,8 @@ async def _execute_session_create(
     Two modes, split on the provided argument (exactly one required):
 
     - ``agent_id`` — spawn from an existing agent via the JSON
-      ``POST /v1/sessions`` create.
+      ``POST /v1/sessions`` create. A value that isn't shaped like an
+      id and isn't found is looked up as a built-in agent's name.
     - ``config_path`` — upload a NEW agent from local disk (an agent
       config YAML, agent directory, or pre-built ``.tar.gz`` bundle
       inside the caller's working directory) via the multipart
@@ -3870,7 +4003,9 @@ async def _execute_session_create(
     ``conversation_id``) — unlike named-mode send, it does NOT block on
     the child turn.
 
-    Maps a 404 to ``agent_not_found`` and 401/403 to ``access_denied``.
+    Maps a 404 to ``agent_not_found`` (with close ``candidates`` for an
+    unknown name), an ambiguous name to ``agent_ambiguous``, and 401/403 to
+    ``access_denied``.
 
     :param args: Parsed arguments; exactly one of ``agent_id`` /
         ``config_path`` required, ``title`` / ``message`` / ``model`` /
@@ -4022,6 +4157,7 @@ async def _execute_session_create(
         "title": args.get("title"),
     }
     create_requested = False
+    name_lookup: _AgentNameLookup | None = None
     try:
         endpoint = "/v1/sessions" if placement == "child" else "/v1/sessions/orchestrated"
         if placement == "host":
@@ -4131,21 +4267,20 @@ async def _execute_session_create(
         if project_error is not None:
             return project_error
         create_requested = True
-        if placement in ("managed", "host"):
-            from omnigent.runner.session_requests import post_on_host
-
-            resp = await post_on_host(
-                server_client,
-                endpoint,
-                host_id=host_id,
-                json=body,
-                headers=headers,
-                timeout=_SESSION_CREATE_TIMEOUT,
-            )
-        else:
-            resp = await server_client.post(
-                endpoint, json=body, headers=headers, timeout=_SESSION_CREATE_TIMEOUT
-            )
+        resp = await _post_session_create(
+            server_client, endpoint, body, headers, placement=placement, host_id=host_id
+        )
+        # Not found under an id that isn't id-shaped: it may be an agent's name.
+        if resp.status_code == 404 and not _AGENT_ID_SHAPE.fullmatch(str(agent_id)):
+            name_lookup = await _lookup_agent_name(str(agent_id), server_client)
+            if name_lookup is not None and name_lookup.agent_id not in (None, agent_id):
+                agent_id = body["agent_id"] = unconfirmed_creation["agent_id"] = (
+                    name_lookup.agent_id
+                )
+                name_lookup = None
+                resp = await _post_session_create(
+                    server_client, endpoint, body, headers, placement=placement, host_id=host_id
+                )
     except Exception as exc:  # noqa: BLE001
         if placement != "child" and create_requested:
             return json.dumps(unconfirmed_creation)
@@ -4158,15 +4293,31 @@ async def _execute_session_create(
         # Host loss can be reported before persistence or during the later launch.
         if is_wrong_replica(resp) or resp.status_code == 409:
             return json.dumps(unconfirmed_creation)
+    if name_lookup is not None and name_lookup.ambiguous:
+        return json.dumps(
+            {
+                "error": "agent_ambiguous",
+                "agent_id": agent_id,
+                "detail": "Several agents have this name; retry with one candidate's agent_id",
+                "candidates": name_lookup.candidates,
+            }
+        )
+    # No agent has this id or name: offer the closest names to retry with.
+    candidates: _JsonObject = {}
+    if name_lookup is not None and name_lookup.incomplete:
+        candidates["detail"] = "Too many agents to match a name; pass the agent's id"
+    elif name_lookup is not None and name_lookup.agent_id is None:
+        candidates["candidates"] = name_lookup.candidates
     if placement != "child" and resp.status_code in (404, 405):
         return json.dumps(
             {
                 "error": "Independent session creation is unavailable on this server "
                 "or the agent was not found",
+                **candidates,
             }
         )
     if resp.status_code == 404:
-        return json.dumps({"error": "agent_not_found", "agent_id": agent_id})
+        return json.dumps({"error": "agent_not_found", "agent_id": agent_id, **candidates})
     if resp.status_code in (401, 403):
         denied = {"error": "access_denied", "agent_id": agent_id}
         if placement != "child":
