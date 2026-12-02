@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mh-avant <87989871+mh-avant@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 20:06:29 +0000
+Subject: [PATCH] fix(web): match a Pi launch pick on its managed model
+
+New Chat lists Pi models under one provider name and the launched Pi can
+report the same system.ai. model under another, so the sandbox launch check
+reported the pick unavailable and cleared it. For pi-native, after the exact
+match fails, match provider-qualified ids naming the same system.ai. model.
+
+Docs: none (bug fix: a Pi pick the sandbox serves is no longer reset after launch; no setting)
+Signed-off-by: mh-avant <87989871+mh-avant@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../hooks/useSandboxLaunchSelectionCheck.ts   |  4 +--
+ .../hooks/useSandboxSessionCatalog.test.ts    | 25 ++++++++++++++
+ web/src/lib/codexNativeModels.ts              | 33 +++++++++++++++++++
+ 3 files changed, 60 insertions(+), 2 deletions(-)
+
+diff --git a/web/src/hooks/useSandboxLaunchSelectionCheck.ts b/web/src/hooks/useSandboxLaunchSelectionCheck.ts
+index 175d7658eb0708ad419697161abd87f3871547da..83612ee8863dc76c0870714ce6d612f3079e9e33 100644
+--- a/web/src/hooks/useSandboxLaunchSelectionCheck.ts
++++ b/web/src/hooks/useSandboxLaunchSelectionCheck.ts
+@@ -1,7 +1,7 @@
+ import { useEffect } from "react";
+ import { toast } from "sonner";
+ import { nativeEffortOptions } from "@/components/HarnessConfigControls";
+-import { findNativeModelOption } from "@/lib/codexNativeModels";
++import { findHarnessModelOption } from "@/lib/codexNativeModels";
+ import { normalizeEffortLabel } from "@/lib/composerModelLabel";
+ import { isFusionModelUid } from "@/lib/devinFusion";
+ import type { NativeModelOption } from "@/lib/types";
+@@ -21,7 +21,7 @@ export function launchSelectionResets(
+ ): LaunchSelectionResets {
+   if (models.length === 0) return { model: false, effort: false };
+   const resetModel =
+-    !!model && !isFusionModelUid(model) && findNativeModelOption(models, model) === null;
++    !!model && !isFusionModelUid(model) && findHarnessModelOption(harness, models, model) === null;
+   const effortModel = resetModel ? null : model;
+   // Codex-style ladders depend on the running model, which is unknown without a resolvable pick.
+   const ladderDependsOnModel = harness === "codex-native" || harness === "devin-native";
+diff --git a/web/src/hooks/useSandboxSessionCatalog.test.ts b/web/src/hooks/useSandboxSessionCatalog.test.ts
+index 0a4b52bb47f1b243f840a2e64c309195e76a7cee..fef1311e43472590a5b4795811cec1b2b8f247fb 100644
+--- a/web/src/hooks/useSandboxSessionCatalog.test.ts
++++ b/web/src/hooks/useSandboxSessionCatalog.test.ts
+@@ -78,6 +78,31 @@ describe("launchSelectionNotice", () => {
+   });
+ });
+ 
++describe("launchSelectionResets on a Pi catalog", () => {
++  const piModels = [
++    {
++      id: "databricks-gemini/system.ai.gemini-4-neon",
++      model: "databricks-gemini/system.ai.gemini-4-neon",
++    },
++  ];
++
++  it.each([
++    ["pi-native", false],
++    ["codex-native", true],
++  ])("on %s, keeps a pick another provider serves: reset=%s", (harness, resetModel) => {
++    const pick = "omnigent-mlflow/system.ai.gemini-4-neon";
++    expect(launchSelectionResets(harness, piModels, pick, null).model).toBe(resetModel);
++  });
++
++  it.each([
++    ["a managed model the session lacks", "omnigent-mlflow/system.ai.gemini-3-1-pro"],
++    ["an unmanaged model under another provider", "openrouter/gemini-4-neon"],
++  ])("still resets %s", (_label, pick) => {
++    const models = [...piModels, { id: "other/gemini-4-neon", model: "other/gemini-4-neon" }];
++    expect(launchSelectionResets("pi-native", models, pick, null).model).toBe(true);
++  });
++});
++
+ describe("sandbox session catalog hooks", () => {
+   const setModel = vi.fn(async () => {});
+   const setEffort = vi.fn(async () => {});
+diff --git a/web/src/lib/codexNativeModels.ts b/web/src/lib/codexNativeModels.ts
+index ae46b1d770a3f32074f94015313a5f3c1f916baa..3b3ebaffee4100d504cfbbc655831e2924a56419 100644
+--- a/web/src/lib/codexNativeModels.ts
++++ b/web/src/lib/codexNativeModels.ts
+@@ -57,6 +57,39 @@ export function findNativeModelOption(
+   );
+ }
+ 
++/** The ``system.ai.`` model a provider-qualified Pi id names, e.g. ``"system.ai.gemini-4-neon"``. */
++function piManagedModel(model: string | null | undefined): string | null {
++  const slash = model?.indexOf("/") ?? -1;
++  const part = model && slash > 0 ? model.slice(slash + 1) : "";
++  return part.startsWith("system.ai.") ? part : null;
++}
++
++/**
++ * {@link findNativeModelOption}, also matching a Pi pick on a managed model.
++ *
++ * Pi qualifies each model with a provider (``omnigent-mlflow/system.ai.x``), and
++ * another Pi build can serve the same ``system.ai.`` model under another provider.
++ *
++ * @param harness - The session's harness, e.g. ``"pi-native"``.
++ * @param options - Native model options from the session snapshot.
++ * @param model - Candidate model id.
++ * @returns The matching option, or ``null`` when unknown.
++ */
++export function findHarnessModelOption(
++  harness: string | null,
++  options: readonly NativeModelOption[],
++  model: string | null | undefined,
++): NativeModelOption | null {
++  const found = findNativeModelOption(options, model);
++  const target = harness === "pi-native" ? piManagedModel(model?.trim()) : null;
++  if (found !== null || target === null) return found;
++  return (
++    options.find(
++      (option) => piManagedModel(option.id) === target || piManagedModel(option.model) === target,
++    ) ?? null
++  );
++}
++
+ /**
+  * Whether a sticky model id is one Codex advertised for this session.
+  *
