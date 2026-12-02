@@ -21,11 +21,19 @@ because the switch can change mid-session and the gate cannot be added
 afterwards. The switch is still read per spawn, so it turns routing of
 later spawns off and on.
 
-The new-session composer offers "Route sub-agents" under Smart Routing
-when a Claude Code or Codex model is picked, and the session's model
-menu has the same row. A native session created without it, whose switch
-is turned on later through the API, routes its Omnigent child sessions
-only, as before; the row then says so. The family rule is unchanged:
+Both model menus, the new-session composer's and the session's, show
+"Route sub-agents" at their top level beside Smart Routing, with one
+line saying what it does: the session keeps the picked model, and Smart
+Routing picks each sub-agent's. The new-session composer lets it be
+checked beside a picked Claude Code or Codex model. While it is on, the
+menu's trigger (the composer chip, and the session header on a phone)
+adds "sub-agents routed". Where it can't be used the row stays, disabled,
+and gives the reason: Smart Routing off on the server, a bound inference
+profile, a harness that can't route its sub-agents, no Smart Routing
+source for the harness on the host, Smart Routing already picking every
+model, or a session that started without it. A native session created
+without it, whose switch is turned on later through the API, routes its
+Omnigent child sessions only, as before; the row then says so. The family rule is unchanged:
 spawns stay in the session's model family, and sys_agent_list is
 confined accordingly.
 
@@ -38,61 +46,74 @@ Not upstream yet: tracked by issue https://github.com/omnigent-ai/omnigent/issue
 not proposed as a pull request yet. Drop this copy once it merges.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- feature-map/composer.md                       |  20 +++
- omnigent/runner/native/orchestration.py       |  38 ++++--
- omnigent/runner/subagent_routing.py           |  46 +++++--
+ feature-map/composer.md                       |  31 +++
+ omnigent/runner/native/orchestration.py       |  38 +++-
+ omnigent/runner/subagent_routing.py           |  46 +++-
  omnigent/runner/tool_dispatch.py              |   7 +-
- omnigent/server/API.md                        |  29 +++++
- .../server/routes/_sessions/orchestration.py  |  10 ++
+ omnigent/server/API.md                        |  29 +++
+ .../server/routes/_sessions/orchestration.py  |  10 +
  omnigent/server/routes/sandbox_inference.py   |   6 +-
- tests/runner/test_agent_list_spawn_family.py  |  17 +++
- ...pp_sessions_native_terminals_autocreate.py |  46 +++++++
- .../runner/test_codex_native_launch_config.py |  39 ++++++
- tests/runner/test_subagent_router_launch.py   |  76 +++++++++++-
- .../test_native_smart_routing_create.py       |  51 ++++++++
- tests/server/test_sandbox_inference_routes.py |  32 +++++
- .../components/CostRoutingControl.test.tsx    |  58 +++++++++
- web/src/components/CostRoutingControl.tsx     |  36 +++++-
- .../composer/SessionHarnessPicker.tsx         |   9 ++
- .../composer/SubagentRoutingItem.test.tsx     | 114 ++++++++++++++++++
- .../composer/SubagentRoutingItem.tsx          |  74 ++++++++++++
+ tests/runner/test_agent_list_spawn_family.py  |  17 ++
+ ...pp_sessions_native_terminals_autocreate.py |  46 ++++
+ .../runner/test_codex_native_launch_config.py |  39 ++++
+ tests/runner/test_subagent_router_launch.py   |  76 ++++++-
+ .../test_native_smart_routing_create.py       |  51 +++++
+ tests/server/test_sandbox_inference_routes.py |  32 +++
+ .../components/CostRoutingControl.test.tsx    |  58 +++++
+ web/src/components/CostRoutingControl.tsx     |  41 +++-
+ .../composer/SessionHarnessPicker.test.tsx    |  65 +++++-
+ .../composer/SessionHarnessPicker.tsx         |  42 +++-
+ .../composer/SubagentRoutingItem.test.tsx     | 203 ++++++++++++++++++
+ .../composer/SubagentRoutingItem.tsx          | 200 +++++++++++++++++
  web/src/lib/agentLabels.ts                    |   3 +
- web/src/shell/NewChatDialog.test.tsx          |  64 ++++++++++
- web/src/shell/NewChatDialog.tsx               |  23 ++++
- web/src/store/chatStore.test.ts               |  16 +++
- web/src/store/chatStore.ts                    |  14 ++-
- 23 files changed, 801 insertions(+), 27 deletions(-)
+ web/src/shell/NewChatDialog.test.tsx          |  91 +++++++-
+ web/src/shell/NewChatDialog.tsx               | 118 ++++++++--
+ web/src/store/chatStore.test.ts               |  16 ++
+ web/src/store/chatStore.ts                    |  14 +-
+ 24 files changed, 1222 insertions(+), 57 deletions(-)
  create mode 100644 web/src/components/composer/SubagentRoutingItem.test.tsx
  create mode 100644 web/src/components/composer/SubagentRoutingItem.tsx
 
 diff --git a/feature-map/composer.md b/feature-map/composer.md
-index 8300037883f2f2f47c267a9499447230000d4dda..561a11fd99236825db0bbd93d6b46421da615268 100644
+index 8300037883f2f2f47c267a9499447230000d4dda..7b162738241a0a6b374366e567432edec9a2ea93 100644
 --- a/feature-map/composer.md
 +++ b/feature-map/composer.md
-@@ -103,6 +103,26 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
+@@ -103,6 +103,37 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
    (`restrict_to_agent_names`, see `native-harnesses.md`) does not offer, which
    New Chat reports as unavailable until the user picks an offered agent while
    project settings keeps storing it.
 +- `route-sub-agents`: on a server with Smart Routing, a Claude Code or Codex
 +  session can keep the model picked for it and let Smart Routing choose the
-+  model of each sub-agent it starts. In the new-session composer the model menu
-+  shows **Route sub-agents** under Smart Routing while Smart Routing itself is
-+  unchecked; checking it creates the session with
-+  `subagent_routing_override: "on"` and nothing else of Smart Routing, so the
-+  session's own model, effort and first message are not routed. In the session
-+  the same row in the model menu turns routing of later spawns off and on.
-+  Spawns stay in the session's own model family, and a Claude Code spawn takes a
-+  routed model only when the session has an alias for it, otherwise it keeps
-+  the model it asked for. A session created without the option has no row,
-+  because the gate that routes the CLI's own sub-agents is installed at launch.
-+  If its switch is turned on later through the API, the row appears and says
-+  **Child sessions only**: Omnigent child sessions are routed, the CLI's own
-+  sub-agents are not. Hosts need a build with this option for the gate; an older
-+  host routes child sessions only. The row is not offered on a sandbox with a
-+  bound inference profile, where the API refuses the switch
++  model of each sub-agent it starts. Both model menus show **Route sub-agents**
++  at their top level, beside Smart Routing, with one line under it: the session
++  keeps the picked model; Smart Routing picks each sub-agent's. In the
++  new-session composer it is usable beside a picked Claude Code or Codex model;
++  checking it creates the session with `subagent_routing_override: "on"` and
++  nothing else of Smart Routing, so the session's own model, effort and first
++  message are not routed. In the session the same row turns routing of later
++  spawns off and on. While it is on, the model menu's trigger (the composer chip,
++  and the session header on a phone, where a small network icon marks it) adds
++  **sub-agents routed**, and its tooltip a "Sub-agents: Routed by Smart Routing"
++  row. Spawns stay in the session's own model family, and a Claude Code spawn
++  takes a routed model only when the session has an alias for it, otherwise it
++  keeps the model it asked for. When the row can't be used it stays in place,
++  unchecked and disabled, and says why instead of the explanation: Smart Routing
++  is off on the server, an inference profile is bound, the harness can't route
++  its sub-agents (only Claude Code and Codex can, from the new-session composer),
++  Smart Routing can't serve the harness on the selected host, Smart Routing
++  already picks every model (it is the session's model choice), or the session
++  started without it (the gate that routes the CLI's own sub-agents is installed
++  at launch). It is hidden on a sub-agent session, and for a harness that can't
++  route on a server without Smart Routing. If a session's switch is turned on
++  later through the API, the row says **Child sessions only**: Omnigent child
++  sessions are routed, the CLI's own sub-agents are not. Hosts need a build with
++  this option for the gate; an older host routes child sessions only. The API
++  refuses the switch on a sandbox with a bound inference profile
 +  (`web/src/components/composer/SubagentRoutingItem.test.tsx`,
++  `web/src/components/composer/SessionHarnessPicker.test.tsx`,
 +  `web/src/components/CostRoutingControl.test.tsx`,
 +  `tests/runner/test_subagent_router_launch.py`).
  - `config-cycle-hotkeys`: Ctrl+Alt+M cycles models and Ctrl+Alt+E cycles effort
@@ -932,7 +953,7 @@ index 8dfde4b6efbc42ede4475473fc7b3ac750e75d64..a0cf555e516206cc904f571ee867e0d2
    it("collapses Claude ids to their family token", () => {
      expect(shortModelName("databricks-claude-haiku-4-5")).toBe("haiku");
 diff --git a/web/src/components/CostRoutingControl.tsx b/web/src/components/CostRoutingControl.tsx
-index d5fc2c5837eea27f7a959f28a86f452a7ba6fd41..8a8ea76248786b78a0f05484f03740e7d6ccd57c 100644
+index d5fc2c5837eea27f7a959f28a86f452a7ba6fd41..97f2a76cee39e93fb3c856551a1a24993a97ee36 100644
 --- a/web/src/components/CostRoutingControl.tsx
 +++ b/web/src/components/CostRoutingControl.tsx
 @@ -29,6 +29,9 @@ const SUBAGENT_ROUTING_HARNESSES: ReadonlySet<string> = new Set(["claude-native"
@@ -954,7 +975,7 @@ index d5fc2c5837eea27f7a959f28a86f452a7ba6fd41..8a8ea76248786b78a0f05484f03740e7
   * - a plain native session of either family never has it.
   *
   * That last case would present "Smart Routing" as choosable while nothing
-@@ -80,10 +85,39 @@ export function isSubagentRoutingSession(
+@@ -80,10 +85,44 @@ export function isSubagentRoutingSession(
    if (isAutoHarnessSession(session)) return true;
    return (
      SUBAGENT_ROUTING_HARNESSES.has(session?.harness ?? "") &&
@@ -964,6 +985,11 @@ index d5fc2c5837eea27f7a959f28a86f452a7ba6fd41..8a8ea76248786b78a0f05484f03740e7
    );
  }
  
++/** Whether a native harness can route the sub-agents its CLI starts. */
++export function isSubagentRoutingHarness(harness: string | null | undefined): boolean {
++  return SUBAGENT_ROUTING_HARNESSES.has(harness ?? "");
++}
++
 +/** What the sub-agent routing switch reaches on a session. */
 +export type SubagentRoutingReach = "spawns" | "child-sessions";
 +
@@ -995,55 +1021,212 @@ index d5fc2c5837eea27f7a959f28a86f452a7ba6fd41..8a8ea76248786b78a0f05484f03740e7
  // The tier-defining token of Claude model ids ("databricks-claude-haiku-4-5" → "haiku").
  const MODEL_FAMILY_HINTS = ["haiku", "sonnet", "opus"] as const;
  
+diff --git a/web/src/components/composer/SessionHarnessPicker.test.tsx b/web/src/components/composer/SessionHarnessPicker.test.tsx
+index c2a40876bae76ca49bf49ba313ae89c2d46e4c2c..a2cc3b5ca4e15cdfc46a996e4ee6561f2a0d3cdd 100644
+--- a/web/src/components/composer/SessionHarnessPicker.test.tsx
++++ b/web/src/components/composer/SessionHarnessPicker.test.tsx
+@@ -1,5 +1,6 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+-import type { ComponentProps } from "react";
++import type { ComponentProps, ReactNode } from "react";
+ import { afterEach, expect, it, vi } from "vitest";
+ import { TooltipProvider } from "@/components/ui/tooltip";
+ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+@@ -43,9 +44,15 @@ afterEach(() => {
+   settingsRenders.count = 0;
+ });
+ 
++// The picker reads the session snapshot for its sub-agent routing row.
++const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++const withQueryClient = ({ children }: { children: ReactNode }) => (
++  <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
++);
++
+ /** The open session's picker, as ChatPage's composer renders it, with `quick_pick_palette` on. */
+ function renderOpenSessionPicker(paletteSettingsSource?: string) {
+-  return render(openSessionPicker(paletteSettingsSource));
++  return render(openSessionPicker(paletteSettingsSource), { wrapper: withQueryClient });
+ }
+ 
+ function openSessionPicker(paletteSettingsSource?: string) {
+@@ -165,6 +172,7 @@ it("shows and changes the given session, not the active conversation", async ()
+         disabled={false}
+       />
+     </TooltipProvider>,
++    { wrapper: withQueryClient },
+   );
+   const openMenu = () => {
+     fireEvent.keyDown(screen.getByTestId("composer-config-gear"), { key: "ArrowDown" });
+@@ -184,3 +192,56 @@ it("shows and changes the given session, not the active conversation", async ()
+   fireEvent.click(screen.getByTestId("composer-agent-effort-high"));
+   await waitFor(() => expect(setEffort).toHaveBeenCalledWith("high", "cell"));
+ });
++
++it("puts Route sub-agents at the menu's top level and says on the trigger when it is on", async () => {
++  useChatStore.setState({
++    conversationId: "routed",
++    llmModel: "opus",
++    subagentRoutingOverride: "on",
++  });
++  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++  client.setQueryData(["session", "routed"], {
++    id: "routed",
++    agentName: "claude-native-ui",
++    parentSessionId: null,
++    harness: "claude-native",
++    labels: { "omnigent.routing.subagent_routing": "1" },
++  });
++  const setSubagentRouting = vi
++    .spyOn(useChatStore.getState(), "setSubagentRouting")
++    .mockResolvedValue();
++  render(
++    <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, smart_routing_enabled: true }}>
++      <QueryClientProvider client={client}>
++        <TooltipProvider>
++          <SessionHarnessPicker
++            busy={false}
++            busyRef={{ current: false }}
++            setBusy={() => {}}
++            agentName={null}
++            harnessLabel="Claude Code"
++            showModels
++            showEffort={false}
++            effortLevels={[]}
++            modelPickerKind="claude"
++            supportsModelReset={false}
++            codexModelOptions={OPTIONS}
++            modelLabelOptions={OPTIONS}
++            modelLabelHostId={null}
++            costRoutingEligible
++            modelPickWakesSession={false}
++            disabled={false}
++          />
++        </TooltipProvider>
++      </QueryClientProvider>
++    </CapabilitiesProvider>,
++  );
++
++  expect(screen.getByTestId("composer-config-gear")).toHaveTextContent("Opus· sub-agents routed");
++  fireEvent.keyDown(screen.getByTestId("composer-config-gear"), { key: "ArrowDown" });
++  const row = screen.getByRole("menuitemcheckbox", { name: "Route sub-agents" });
++  expect(row).toHaveAttribute("aria-checked", "true");
++  expect(screen.queryByTestId("composer-agent-config-menu")).toBeNull();
++  fireEvent.click(row);
++  await waitFor(() => expect(setSubagentRouting).toHaveBeenCalledWith("off"));
++});
 diff --git a/web/src/components/composer/SessionHarnessPicker.tsx b/web/src/components/composer/SessionHarnessPicker.tsx
-index 39b73f276bb7a29b9b37771c9cd6c966148b5cbe..8208a7893eb4c5e718a9800077f9b8d240213619 100644
+index 39b73f276bb7a29b9b37771c9cd6c966148b5cbe..ff1ff3f278b148e2eacc29ce0a3697c493f4bacf 100644
 --- a/web/src/components/composer/SessionHarnessPicker.tsx
 +++ b/web/src/components/composer/SessionHarnessPicker.tsx
-@@ -27,6 +27,7 @@ import {
+@@ -27,6 +27,14 @@ import {
  } from "@/components/composer/composerSectionSettings";
  import { useComposerConfigCycleHotkeys } from "@/hooks/useComposerConfigCycleHotkeys";
  import { buildFusionSections } from "@/components/composer/fusionSections";
-+import { SubagentRoutingItem } from "@/components/composer/SubagentRoutingItem";
++import {
++  SUBAGENT_ROUTING_SUMMARY_ROW,
++  SubagentRoutingBadge,
++  SubagentRoutingItem,
++  subagentRoutingShown,
++  useSessionSubagentRouting,
++  withSubagentRoutingChip,
++} from "@/components/composer/SubagentRoutingItem";
  import { fusionOption, isFusionModelUid } from "@/lib/devinFusion";
  import {
    compactModelTriggerLabel,
-@@ -506,6 +507,14 @@ export function SessionHarnessPicker({
-           <DropdownMenuSeparator />
-         </>
-       )}
-+      <SubagentRoutingItem
-+        sessionId={sessionId}
-+        conversationId={conversationId}
-+        disabled={busy || pendingModelChange !== null}
-+        onChange={(mode) =>
-+          void apply(() => useChatStore.getState().setSubagentRouting(mode, ...target))
-+        }
-+      />
-       <ComposerConfigSections
-         models={modelSection}
-         efforts={effortSection}
+@@ -202,6 +210,10 @@ export function SessionHarnessPicker({
+       : compactModelTriggerLabel(
+           modelSummary ?? nativeAgent?.displayName ?? harnessLabel ?? "Session",
+         );
++  const subagentRouting = useSessionSubagentRouting(sessionId, conversationId);
++  const subagentsRouted = subagentRoutingShown(subagentRouting);
++  const triggerSecondary = subagentsRouted ? withSubagentRoutingChip(effortLabel) : effortLabel;
++  const tooltipRows = subagentsRouted ? [...summary, SUBAGENT_ROUTING_SUMMARY_ROW] : summary;
+   const availableEfforts =
+     modelPickerKind === "codex"
+       ? codexEffortLevelsForModel(codexModelOptions, pickerSelectedModel)
+@@ -536,12 +548,18 @@ export function SessionHarnessPicker({
+         appearance,
+         label: "Configure session",
+         model: label,
+-        effort: effortLabel ?? undefined,
++        effort: triggerSecondary ?? undefined,
+         icon: (
+-          <ComposerAgentIcon
+-            agent={iconAgent}
+-            className={appearance === "header" ? "size-5" : undefined}
+-          />
++          <>
++            <ComposerAgentIcon
++              agent={iconAgent}
++              className={appearance === "header" ? "size-5" : undefined}
++            />
++            {/* The header shows no text, so a routed session's sub-agents show here. */}
++            {subagentsRouted && appearance === "header" && (
++              <SubagentRoutingBadge testId="composer-subagent-routing-badge" />
++            )}
++          </>
+         ),
+         disabled: busy || !configurable,
+         "aria-disabled": disabled || busy || !configurable,
+@@ -555,7 +573,7 @@ export function SessionHarnessPicker({
+       }}
+       tooltip={
+         <>
+-          <ComposerConfigTooltipRows rows={summary} />
++          <ComposerConfigTooltipRows rows={tooltipRows} />
+           {modelPickerShortcutEnabled && (
+             <span className="flex items-center gap-2 pt-1 text-muted-foreground">
+               Open model picker
+@@ -567,6 +585,18 @@ export function SessionHarnessPicker({
+       tooltipTestId="composer-config-gear-tooltip"
+       testId="composer-agent-menu"
+     >
++      {!(isMobile && configOpen) && subagentRouting.kind !== "hidden" && (
++        <>
++          <SubagentRoutingItem
++            state={subagentRouting}
++            disabled={busy || pendingModelChange !== null}
++            onChange={(mode) =>
++              void apply(() => useChatStore.getState().setSubagentRouting(mode, ...target))
++            }
++          />
++          <DropdownMenuSeparator />
++        </>
++      )}
+       {isMobile && configOpen ? (
+         <HarnessPickerConfigPage
+           backTestId="composer-agent-config-back"
 diff --git a/web/src/components/composer/SubagentRoutingItem.test.tsx b/web/src/components/composer/SubagentRoutingItem.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..481fd07877ef63fd3a4dac4d2720e0f35949fb5a
+index 0000000000000000000000000000000000000000..81ce504ef5f535d8c1e9f7cb3adab2af27af5daf
 --- /dev/null
 +++ b/web/src/components/composer/SubagentRoutingItem.test.tsx
-@@ -0,0 +1,114 @@
-+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-+import { afterEach, expect, it, vi } from "vitest";
+@@ -0,0 +1,203 @@
++import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
++import { afterEach, describe, expect, it, vi } from "vitest";
 +import { SUBAGENT_ROUTING_LABEL_KEY } from "@/components/CostRoutingControl";
 +import { DropdownMenu, DropdownMenuContent } from "@/components/ui/dropdown-menu";
 +import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 +import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 +import type { Session } from "@/lib/types";
 +import { useChatStore } from "@/store/chatStore";
-+import { SubagentRoutingItem } from "./SubagentRoutingItem";
++import {
++  SUBAGENT_ROUTING_DESCRIPTION,
++  SUBAGENT_ROUTING_UNAVAILABLE,
++  SubagentRoutingItem,
++  sessionSubagentRoutingState,
++  useSessionSubagentRouting,
++  withSubagentRoutingChip,
++} from "./SubagentRoutingItem";
 +
-+const sessionRead = vi.hoisted(() => ({ session: null as unknown, reads: 0 }));
++const sessionRead = vi.hoisted(() => ({ session: null as unknown }));
 +vi.mock("@/hooks/useSession", () => ({
-+  useSession: () => {
-+    sessionRead.reads += 1;
-+    return { session: sessionRead.session, isLoading: false, error: null };
-+  },
++  useSession: (conversationId: string | null) => ({
++    session: conversationId === null ? null : sessionRead.session,
++    isLoading: false,
++    error: null,
++  }),
 +}));
 +
 +const initialState = useChatStore.getState();
@@ -1052,13 +1235,20 @@ index 0000000000000000000000000000000000000000..481fd07877ef63fd3a4dac4d2720e0f3
 +  cleanup();
 +  useChatStore.setState(initialState, true);
 +  sessionRead.session = null;
-+  sessionRead.reads = 0;
 +});
 +
 +const ROUTING_SERVER = { ...FALLBACK_SERVER_INFO, smart_routing_enabled: true };
 +
-+function nativeSession(labels: Record<string, string> = {}): Partial<Session> {
-+  return { agentName: "claude-native-ui", parentSessionId: null, harness: "claude-native", labels };
++function nativeSession(
++  labels: Record<string, string> = {},
++  harness = "claude-native",
++): Partial<Session> {
++  return { agentName: "claude-native-ui", parentSessionId: null, harness, labels };
++}
++
++function SessionRow({ onChange }: { onChange: (mode: "on" | "off") => void }) {
++  const state = useSessionSubagentRouting(undefined, "conv_1");
++  return <SubagentRoutingItem state={state} disabled={false} onChange={onChange} />;
 +}
 +
 +function renderItem({
@@ -1073,26 +1263,26 @@ index 0000000000000000000000000000000000000000..481fd07877ef63fd3a4dac4d2720e0f3
 +  onChange?: (mode: "on" | "off") => void;
 +}) {
 +  sessionRead.session = session;
-+  useChatStore.setState({ conversationId: "conv_1", subagentRoutingOverride: override });
-+  return render(
++  useChatStore.setState({ conversationId: "conv_1" });
++  const view = render(
 +    <CapabilitiesProvider info={info}>
 +      <DropdownMenu open>
 +        <DropdownMenuContent>
-+          <SubagentRoutingItem
-+            sessionId={undefined}
-+            conversationId="conv_1"
-+            disabled={false}
-+            onChange={onChange}
-+          />
++          <SessionRow onChange={onChange} />
 +        </DropdownMenuContent>
 +      </DropdownMenu>
 +    </CapabilitiesProvider>,
 +  );
++  // After the bind, which hydrates the switch from the store's own snapshot.
++  act(() => useChatStore.setState({ subagentRoutingOverride: override }));
++  return view;
 +}
 +
 +const item = () => screen.queryByTestId("composer-agent-subagent-routing");
++const description = () =>
++  screen.queryByTestId("composer-agent-subagent-routing-description")?.textContent;
 +
-+it("toggles sub-agent routing on a native session created with it", () => {
++it("toggles sub-agent routing on a native session created with it, and says what it does", () => {
 +  const onChange = vi.fn();
 +  renderItem({
 +    session: nativeSession({ [SUBAGENT_ROUTING_LABEL_KEY]: "1" }),
@@ -1100,9 +1290,10 @@ index 0000000000000000000000000000000000000000..481fd07877ef63fd3a4dac4d2720e0f3
 +    onChange,
 +  });
 +
++  expect(screen.getByRole("menuitemcheckbox", { name: "Route sub-agents" })).toBe(item());
 +  expect(item()?.getAttribute("aria-checked")).toBe("true");
 +  expect(item()?.getAttribute("data-subagent-routing-reach")).toBe("spawns");
-+  expect(item()?.textContent).toBe("Route sub-agents");
++  expect(description()).toBe(SUBAGENT_ROUTING_DESCRIPTION);
 +  fireEvent.click(item()!);
 +  expect(onChange).toHaveBeenCalledWith("off");
 +});
@@ -1122,104 +1313,303 @@ index 0000000000000000000000000000000000000000..481fd07877ef63fd3a4dac4d2720e0f3
 +
 +it("says so when only child sessions are routed", () => {
 +  // A plain native launch has no spawn gate; the switch was turned on later.
-+  renderItem({ session: nativeSession(), override: "on" });
++  expect(sessionSubagentRoutingState(nativeSession() as Session, "on", true)).toEqual({
++    kind: "available",
++    reach: "child-sessions",
++    checked: true,
++  });
++  render(
++    <DropdownMenu open>
++      <DropdownMenuContent>
++        <SubagentRoutingItem
++          state={{ kind: "available", reach: "child-sessions", checked: true }}
++          disabled={false}
++          onChange={() => {}}
++        />
++      </DropdownMenuContent>
++    </DropdownMenu>,
++  );
 +
 +  expect(item()?.getAttribute("data-subagent-routing-reach")).toBe("child-sessions");
-+  expect(item()?.textContent).toContain("Child sessions only");
++  expect(description()).toContain("Child sessions only");
 +});
 +
-+it("offers nothing on a plain native session", () => {
-+  renderItem({ session: nativeSession(), override: null });
-+  expect(item()).toBeNull();
++it("disables the row with the reason on a plain native session", () => {
++  const onChange = vi.fn();
++  renderItem({ session: nativeSession(), override: null, onChange });
++
++  expect(item()?.getAttribute("aria-disabled")).toBe("true");
++  expect(item()?.getAttribute("aria-checked")).toBe("false");
++  expect(description()).toBe(SUBAGENT_ROUTING_UNAVAILABLE.launch);
++  fireEvent.click(item()!);
++  expect(onChange).not.toHaveBeenCalled();
 +});
 +
-+it("reads no session on a server that cannot route", () => {
++it("says Smart Routing is off on a server that cannot route", () => {
 +  renderItem({
 +    session: nativeSession({ [SUBAGENT_ROUTING_LABEL_KEY]: "1" }),
 +    override: "on",
 +    info: FALLBACK_SERVER_INFO,
 +  });
-+  expect(item()).toBeNull();
-+  expect(sessionRead.reads).toBe(0);
++
++  expect(item()?.getAttribute("aria-disabled")).toBe("true");
++  expect(item()?.getAttribute("aria-checked")).toBe("false");
++  expect(description()).toBe(SUBAGENT_ROUTING_UNAVAILABLE.serverOff);
++});
++
++describe("sessionSubagentRoutingState", () => {
++  const routed = { [SUBAGENT_ROUTING_LABEL_KEY]: "1" };
++
++  it("is available where the switch reaches sub-agents", () => {
++    expect(sessionSubagentRoutingState(nativeSession(routed) as Session, "on", true)).toEqual({
++      kind: "available",
++      reach: "spawns",
++      checked: true,
++    });
++    // An SDK session routes the child sessions it creates.
++    expect(
++      sessionSubagentRoutingState(nativeSession({}, "pi") as Session, null, true),
++    ).toMatchObject({ kind: "available", reach: "spawns", checked: false });
++  });
++
++  it("gives the reason it is not", () => {
++    const reason = (session: Partial<Session>, enabled = true) => {
++      const state = sessionSubagentRoutingState(session as Session, null, enabled);
++      return state.kind === "unavailable" ? state.reason : state.kind;
++    };
++    expect(reason(nativeSession(routed), false)).toBe(SUBAGENT_ROUTING_UNAVAILABLE.serverOff);
++    expect(reason({ ...nativeSession(routed), inferenceConfigured: true })).toBe(
++      SUBAGENT_ROUTING_UNAVAILABLE.inferenceProfile,
++    );
++    expect(reason(nativeSession({}, "cursor-native"))).toBe(SUBAGENT_ROUTING_UNAVAILABLE.harness);
++    expect(reason(nativeSession())).toBe(SUBAGENT_ROUTING_UNAVAILABLE.launch);
++  });
++
++  it("is hidden where there is nothing to explain", () => {
++    // A harness that cannot route, on a server that cannot either.
++    expect(
++      sessionSubagentRoutingState(nativeSession({}, "cursor-native") as Session, null, false),
++    ).toEqual({ kind: "hidden" });
++    // A sub-agent session: its parent's switch governs it.
++    expect(
++      sessionSubagentRoutingState(
++        { ...nativeSession(routed), parentSessionId: "conv_parent" } as Session,
++        "on",
++        true,
++      ),
++    ).toEqual({ kind: "hidden" });
++    expect(sessionSubagentRoutingState(null, "on", true)).toEqual({ kind: "hidden" });
++  });
++});
++
++it("appends the routed note to the trigger's secondary text", () => {
++  expect(withSubagentRoutingChip("High")).toBe("High · sub-agents routed");
++  expect(withSubagentRoutingChip("")).toBe("· sub-agents routed");
 +});
 diff --git a/web/src/components/composer/SubagentRoutingItem.tsx b/web/src/components/composer/SubagentRoutingItem.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..4f9c3a7e7fcad1e5b831499c3ffde7f929c46bcd
+index 0000000000000000000000000000000000000000..d2f868fce0620f63b234a60e9ea07a58fdb24946
 --- /dev/null
 +++ b/web/src/components/composer/SubagentRoutingItem.tsx
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,200 @@
++import { useId } from "react";
 +import { NetworkIcon } from "lucide-react";
-+import { subagentRoutingReach } from "@/components/CostRoutingControl";
++import {
++  isCostRoutingSession,
++  isSubagentRoutingHarness,
++  subagentRoutingReach,
++  type SubagentRoutingReach,
++} from "@/components/CostRoutingControl";
 +import { useSessionField } from "@/components/composer/sessionPickerInputs";
-+import { DropdownMenuCheckboxItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu";
++import { DropdownMenuCheckboxItem } from "@/components/ui/dropdown-menu";
 +import { useSession } from "@/hooks/useSession";
 +import { SUBAGENT_ROUTING_LABEL } from "@/lib/agentLabels";
 +import { useServerInfo } from "@/lib/CapabilitiesContext";
++import { isNativeTerminalSession } from "@/lib/nativeCodingAgents";
++import type { Session } from "@/lib/types";
 +
-+interface SubagentRoutingItemProps {
-+  /** Read and change this session instead of the active conversation. */
-+  sessionId: string | undefined;
-+  /** The conversation the picker is showing, or `null` before one exists. */
-+  conversationId: string | null;
-+  disabled: boolean;
-+  /** Persist the switch; the picker runs it under its busy guard. */
-+  onChange: (mode: "on" | "off") => void;
++/** The row's one-line explanation. */
++export const SUBAGENT_ROUTING_DESCRIPTION =
++  "The session keeps the picked model; Smart Routing picks each sub-agent's.";
++
++/** Shown after the model on the model menu's trigger while sub-agents are routed. */
++export const SUBAGENT_ROUTING_CHIP = "sub-agents routed";
++
++/** Tooltip row for the model menu's trigger while sub-agents are routed. */
++export const SUBAGENT_ROUTING_SUMMARY_ROW = {
++  label: "Sub-agents",
++  value: "Routed by Smart Routing",
++} as const;
++
++/** Why the row is disabled. */
++export const SUBAGENT_ROUTING_UNAVAILABLE = {
++  serverOff: "Smart Routing is off on this server.",
++  inferenceProfile: "Not available with a bound inference profile.",
++  harness: "This harness can't route its sub-agents.",
++  newChatHarness: "Only Claude Code and Codex route their sub-agents.",
++  host: "Smart Routing can't route this harness on the selected host.",
++  routed: "Smart Routing already picks every model here, sub-agents included.",
++  launch:
++    "This session started without it. Turn it on when you start a session to route its sub-agents.",
++} as const;
++
++const CHILD_SESSIONS_NOTE =
++  "Child sessions only. This session started without sub-agent routing, so its built-in sub-agents keep their own model.";
++
++/** The trigger's secondary text with the routed note after it, e.g. "High · sub-agents routed". */
++export function withSubagentRoutingChip(secondary: string | null | undefined): string {
++  return secondary ? `${secondary} · ${SUBAGENT_ROUTING_CHIP}` : `· ${SUBAGENT_ROUTING_CHIP}`;
++}
++
++/** What a session's model menu shows for sub-agent routing. */
++export type SubagentRoutingState =
++  | { kind: "hidden" }
++  | { kind: "available"; reach: SubagentRoutingReach; checked: boolean }
++  | { kind: "unavailable"; reason: string };
++
++/** Whether the session's sub-agents are routed now, for its trigger. */
++export function subagentRoutingShown(state: SubagentRoutingState): boolean {
++  return state.kind === "available" && state.checked;
 +}
 +
 +/**
-+ * The session picker's "Route sub-agents" row: Smart Routing picks the model
-+ * of each sub-agent the session starts while the session keeps its own.
-+ * Renders nothing on a server that cannot route or a session with no control.
++ * The sub-agent routing row of a running session's model menu: available,
++ * disabled with the reason, or hidden (no agent, a sub-agent itself, or a
++ * harness that could not route on a server without Smart Routing anyway).
 + */
-+export function SubagentRoutingItem(props: SubagentRoutingItemProps) {
-+  const serverInfo = useServerInfo();
-+  if (serverInfo === "loading" || !serverInfo.smart_routing_enabled) return null;
-+  if (props.conversationId === null) return null;
-+  return <RoutableSubagentRoutingItem {...props} conversationId={props.conversationId} />;
++export function sessionSubagentRoutingState(
++  session:
++    | (NonNullable<Parameters<typeof subagentRoutingReach>[0]> &
++        Pick<Session, "inferenceConfigured">)
++    | null
++    | undefined,
++  override: "on" | "off" | null | undefined,
++  smartRoutingEnabled: boolean,
++): SubagentRoutingState {
++  if (!session || !isCostRoutingSession(session)) return { kind: "hidden" };
++  if (isNativeTerminalSession(session) && !isSubagentRoutingHarness(session.harness))
++    return smartRoutingEnabled
++      ? { kind: "unavailable", reason: SUBAGENT_ROUTING_UNAVAILABLE.harness }
++      : { kind: "hidden" };
++  if (!smartRoutingEnabled)
++    return { kind: "unavailable", reason: SUBAGENT_ROUTING_UNAVAILABLE.serverOff };
++  if (session.inferenceConfigured)
++    return { kind: "unavailable", reason: SUBAGENT_ROUTING_UNAVAILABLE.inferenceProfile };
++  const reach = subagentRoutingReach(session, override);
++  if (reach === null) return { kind: "unavailable", reason: SUBAGENT_ROUTING_UNAVAILABLE.launch };
++  return { kind: "available", reach, checked: override === "on" };
 +}
 +
-+function RoutableSubagentRoutingItem({
-+  sessionId,
-+  conversationId,
-+  disabled,
-+  onChange,
-+}: SubagentRoutingItemProps & { conversationId: string }) {
-+  const { session } = useSession(conversationId);
++/** {@link sessionSubagentRoutingState} for the session a picker shows. */
++export function useSessionSubagentRouting(
++  sessionId: string | undefined,
++  conversationId: string | null,
++): SubagentRoutingState {
++  const serverInfo = useServerInfo();
++  const known = serverInfo !== "loading";
++  const { session } = useSession(known ? conversationId : null);
 +  const override = useSessionField(sessionId, (state) => state.subagentRoutingOverride);
 +  // The store holds the live switch; the snapshot's can trail a toggle.
 +  const costControlModeOverride = useSessionField(
 +    sessionId,
 +    (state) => state.costControlModeOverride,
 +  );
-+  const reach =
-+    session === null
-+      ? null
-+      : subagentRoutingReach({ ...session, costControlModeOverride }, override);
-+  if (reach === null) return null;
++  if (!known || conversationId === null || session === null) return { kind: "hidden" };
++  return sessionSubagentRoutingState(
++    { ...session, costControlModeOverride },
++    override,
++    serverInfo.smart_routing_enabled,
++  );
++}
++
++/**
++ * "Route sub-agents" as a checkbox row with its explanation, or with the reason
++ * it is disabled. The model menus show it at their top level, beside Smart Routing.
++ */
++export function SubagentRoutingRow({
++  checked,
++  disabled = false,
++  unavailableReason = null,
++  note = null,
++  onCheckedChange,
++  testId,
++  reach,
++}: {
++  checked: boolean;
++  disabled?: boolean;
++  /** Shown in place of the explanation; also disables the row. */
++  unavailableReason?: string | null;
++  /** Shown in place of the explanation, e.g. what the switch reaches on this session. */
++  note?: string | null;
++  onCheckedChange: (checked: boolean) => void;
++  testId: string;
++  reach?: SubagentRoutingReach;
++}) {
++  const descriptionId = useId();
++  const unavailable = unavailableReason !== null;
 +  return (
-+    <>
-+      <DropdownMenuCheckboxItem
-+        checked={override === "on"}
-+        disabled={disabled}
-+        onCheckedChange={(checked) => onChange(checked ? "on" : "off")}
-+        onSelect={(event) => event.preventDefault()}
-+        className="items-start"
-+        data-testid="composer-agent-subagent-routing"
-+        data-subagent-routing-reach={reach}
-+      >
-+        <NetworkIcon className="mt-0.5 size-4" aria-hidden="true" />
-+        <span className="flex min-w-0 flex-col">
-+          <span>{SUBAGENT_ROUTING_LABEL}</span>
-+          {reach === "child-sessions" && (
-+            <span className="text-xs whitespace-normal text-muted-foreground">
-+              Child sessions only. This session started without sub-agent routing, so its built-in
-+              sub-agents keep their own model.
-+            </span>
-+          )}
++    <DropdownMenuCheckboxItem
++      checked={checked && !unavailable}
++      disabled={disabled || unavailable}
++      onCheckedChange={onCheckedChange}
++      onSelect={(event) => event.preventDefault()}
++      className="items-start"
++      aria-label={SUBAGENT_ROUTING_LABEL}
++      aria-describedby={descriptionId}
++      data-testid={testId}
++      data-subagent-routing-reach={reach}
++      data-unavailable={unavailable ? "true" : undefined}
++    >
++      <NetworkIcon className="mt-0.5 size-4" aria-hidden="true" />
++      <span className="flex min-w-0 flex-col">
++        <span>{SUBAGENT_ROUTING_LABEL}</span>
++        <span
++          id={descriptionId}
++          className="text-xs whitespace-normal text-muted-foreground"
++          data-testid={`${testId}-description`}
++        >
++          {unavailableReason ?? note ?? SUBAGENT_ROUTING_DESCRIPTION}
 +        </span>
-+      </DropdownMenuCheckboxItem>
-+      <DropdownMenuSeparator />
-+    </>
++      </span>
++    </DropdownMenuCheckboxItem>
++  );
++}
++
++/** Marks a model menu trigger whose session routes its sub-agents, where it shows no text. */
++export function SubagentRoutingBadge({ testId }: { testId: string }) {
++  return (
++    <NetworkIcon
++      className="size-3 shrink-0 text-muted-foreground"
++      aria-hidden="true"
++      data-testid={testId}
++    />
++  );
++}
++
++/** A running session's row, from {@link useSessionSubagentRouting}; nothing when hidden. */
++export function SubagentRoutingItem({
++  state,
++  disabled,
++  onChange,
++}: {
++  state: SubagentRoutingState;
++  disabled: boolean;
++  /** Persist the switch; the picker runs it under its busy guard. */
++  onChange: (mode: "on" | "off") => void;
++}) {
++  if (state.kind === "hidden") return null;
++  return (
++    <SubagentRoutingRow
++      checked={state.kind === "available" && state.checked}
++      disabled={disabled}
++      unavailableReason={state.kind === "unavailable" ? state.reason : null}
++      note={
++        state.kind === "available" && state.reach === "child-sessions" ? CHILD_SESSIONS_NOTE : null
++      }
++      onCheckedChange={(checked) => onChange(checked ? "on" : "off")}
++      testId="composer-agent-subagent-routing"
++      reach={state.kind === "available" ? state.reach : undefined}
++    />
 +  );
 +}
 diff --git a/web/src/lib/agentLabels.ts b/web/src/lib/agentLabels.ts
@@ -1237,10 +1627,10 @@ index 01af66911393a3c0bd58569d0e662d4716e59269..2b5229642909c1597ae928dbf111d708
   * Whether a harness id is one of the fully-auto sentinels, i.e. the router owns
   * the harness pick. Use the individual ids where the two flavors differ.
 diff --git a/web/src/shell/NewChatDialog.test.tsx b/web/src/shell/NewChatDialog.test.tsx
-index ba6428ea75f084c9cc386ba083480e97ef1113c6..ed85ff6a23392bdcb7c350638e9cecbcc88a7fa7 100644
+index ba6428ea75f084c9cc386ba083480e97ef1113c6..4c62f977f1461e227d8cea77d215c29c9aff7868 100644
 --- a/web/src/shell/NewChatDialog.test.tsx
 +++ b/web/src/shell/NewChatDialog.test.tsx
-@@ -11397,6 +11397,70 @@ describe("NewChatLandingScreen smart routing", () => {
+@@ -11397,6 +11397,90 @@ describe("NewChatLandingScreen smart routing", () => {
      expect(body.reasoning_effort).toBeUndefined();
    });
  
@@ -1263,12 +1653,25 @@ index ba6428ea75f084c9cc386ba083480e97ef1113c6..ed85ff6a23392bdcb7c350638e9cecbc
 +      );
 +      openAgentModels(agentId);
 +      pickPrimaryOption("model", model);
-+      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Route sub-agents" }));
-+      expect(screen.getByRole("menuitemcheckbox", { name: "Route sub-agents" })).toHaveAttribute(
-+        "aria-checked",
-+        "true",
++      const row = screen.getByRole("menuitemcheckbox", { name: "Route sub-agents" });
++      // The row sits in the top-level menu, beside Smart Routing, not in the harness's submenu.
++      expect(
++        within(
++          screen
++            .getByTestId("new-chat-landing-agent-models")
++            .closest<HTMLElement>('[role="menu"]')!,
++        ).queryByRole("menuitemcheckbox", { name: "Route sub-agents" }),
++      ).toBeNull();
++      expect(row).toHaveAccessibleDescription(
++        "The session keeps the picked model; Smart Routing picks each sub-agent's.",
 +      );
++      fireEvent.click(row);
++      expect(row).toHaveAttribute("aria-checked", "true");
 +      closePrimaryPicker();
++      // The trigger says so.
++      expect(screen.getByTestId("new-chat-landing-agent-effort-value").textContent).toContain(
++        "sub-agents routed",
++      );
 +
 +      const { body } = await submitAndReadBody("refactor the auth module");
 +      expect(body.agent_id).toBe(agentId);
@@ -1292,9 +1695,14 @@ index ba6428ea75f084c9cc386ba083480e97ef1113c6..ed85ff6a23392bdcb7c350638e9cecbc
 +    );
 +    openAgentModels("a1");
 +    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Route sub-agents" }));
-+    // Smart Routing routes the session and its sub-agents, so the row goes.
++    // Smart Routing routes the session and its sub-agents, so the row says so and is off.
 +    pickPrimaryOption("model", "Smart Routing");
-+    expect(screen.queryByRole("menuitemcheckbox", { name: "Route sub-agents" })).toBeNull();
++    const row = screen.getByRole("menuitemcheckbox", { name: "Route sub-agents" });
++    expect(row).toHaveAttribute("aria-disabled", "true");
++    expect(row).toHaveAttribute("aria-checked", "false");
++    expect(row).toHaveAccessibleDescription(
++      "Smart Routing already picks every model here, sub-agents included.",
++    );
 +    closePrimaryPicker();
 +
 +    const { body } = await submitAndReadBody();
@@ -1302,36 +1710,120 @@ index ba6428ea75f084c9cc386ba083480e97ef1113c6..ed85ff6a23392bdcb7c350638e9cecbc
 +    expect(body.subagent_routing_override).toBeUndefined();
 +  });
 +
-+  it("offers no Route sub-agents on a server that cannot route", () => {
++  it("says Route sub-agents needs Smart Routing on a server that cannot route", () => {
 +    renderLanding({ smart_routing_enabled: false });
 +    openAgentModels("a1");
-+    expect(screen.queryByRole("menuitemcheckbox", { name: "Route sub-agents" })).toBeNull();
++    const row = screen.getByRole("menuitemcheckbox", { name: "Route sub-agents" });
++    expect(row).toHaveAttribute("aria-disabled", "true");
++    expect(row).toHaveAccessibleDescription("Smart Routing is off on this server.");
 +  });
 +
    // The prompt rides along on a PINNED native create too, so the server routes
    // the model before the pane launches. Routing after the fact means holding
    // the first prompt inside the harness and replaying it, which the user sees
+@@ -11776,8 +11860,11 @@ describe("NewChatLandingScreen Smart Routing harness row", () => {
+     const heading = screen.getByText("Harnesses");
+     expect(row.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+     expect(row).not.toHaveAttribute("data-disabled");
+-    expect(row.nextElementSibling).toHaveAttribute("role", "separator");
+-    expect(row.nextElementSibling?.nextElementSibling).toBe(heading);
++    // Route sub-agents shares the group, right under Smart Routing.
++    const subagents = row.nextElementSibling;
++    expect(subagents).toHaveAttribute("data-testid", "new-chat-landing-agent-subagent-routing");
++    expect(subagents?.nextElementSibling).toHaveAttribute("role", "separator");
++    expect(subagents?.nextElementSibling?.nextElementSibling).toBe(heading);
+   });
+ 
+   it.each([false, true])(
 diff --git a/web/src/shell/NewChatDialog.tsx b/web/src/shell/NewChatDialog.tsx
-index 8f747f61b7142bda0f6f3d8981e34d536b41ea34..a50877ecb5201ffb42d3d405ff25eefe729d6397 100644
+index 8f747f61b7142bda0f6f3d8981e34d536b41ea34..414bb19aa5d24c3179a3c63319fb6029a511c016 100644
 --- a/web/src/shell/NewChatDialog.tsx
 +++ b/web/src/shell/NewChatDialog.tsx
-@@ -98,6 +98,7 @@ import {
-   FolderGit2Icon,
-   FolderIcon,
-   FolderOpenIcon,
-+  NetworkIcon,
-   PlusIcon,
-   ShuffleIcon,
-   WandSparklesIcon,
-@@ -283,6 +284,7 @@ import {
-   AUTO_NATIVE_HARNESS_ID,
-   isAutoHarness,
-   SMART_ROUTING_LABEL,
-+  SUBAGENT_ROUTING_LABEL,
-   useBrainHarnessLabels,
- } from "@/lib/agentLabels";
+@@ -58,6 +58,13 @@ import {
+ } from "@/components/composer/ComposerConfigSections";
+ import { useComposerConfigCycleHotkeys } from "@/hooks/useComposerConfigCycleHotkeys";
+ import { buildFusionSections } from "@/components/composer/fusionSections";
++import {
++  SUBAGENT_ROUTING_SUMMARY_ROW,
++  SUBAGENT_ROUTING_UNAVAILABLE,
++  SubagentRoutingBadge,
++  SubagentRoutingRow,
++  withSubagentRoutingChip,
++} from "@/components/composer/SubagentRoutingItem";
  import {
-@@ -3116,6 +3118,9 @@ function NewChatLandingContent({
+   compactModelTriggerLabel,
+   nativeModelTooltip,
+@@ -1278,6 +1285,8 @@ export function AgentHarnessPicker({
+   autoHarnessAvailable = false,
+   autoHarnessActive = false,
+   onSelectAutoHarness,
++  subagentRoutingRow = null,
++  subagentsRouted = false,
+   openNonce = 0,
+   shortcutKeys,
+   cyclePreview,
+@@ -1362,6 +1371,10 @@ export function AgentHarnessPicker({
+    *  would look selected at once. */
+   autoHarnessActive?: boolean;
+   onSelectAutoHarness?: () => void;
++  /** The "Route sub-agents" row, shown beside Smart Routing; omitted → no row. */
++  subagentRoutingRow?: ReactNode;
++  /** Whether the pick routes its sub-agents, which the trigger then says. */
++  subagentsRouted?: boolean;
+   /** Bump to open the menu imperatively (the landing's model-picker hotkey). */
+   openNonce?: number;
+   /** The chord that opens this picker, for callers that bind one (the landing). */
+@@ -1436,6 +1449,7 @@ export function AgentHarnessPicker({
+   const triggerAccessibleName = [
+     hasAgents ? agentLabel : "No agents",
+     selectedUnavailable ? "unavailable" : triggerAccessibleDetails,
++    subagentsRouted && !selectedUnavailable ? "sub-agents routed" : "",
+   ]
+     .filter(Boolean)
+     .join(", ");
+@@ -1443,9 +1457,13 @@ export function AgentHarnessPicker({
+     ? agentLabel
+     : visibleModelText ||
+       (triggerModel === undefined ? (hasAgents ? agentLabel : "No agents") : "");
+-  const triggerSecondaryText = triggerSdk
++  const triggerDetailText = triggerSdk
+     ? compactModelTriggerLabel(triggerSdk.value)
+     : visibleEffortText;
++  const triggerSecondaryText =
++    subagentsRouted && !selectedUnavailable
++      ? withSubagentRoutingChip(triggerDetailText)
++      : triggerDetailText;
+   const previewOnly = loading && !interactiveWhileLoading;
+   const cachedPreview = previewOnly ? readNewChatPickerCache(cacheKey) : null;
+   const visibleCachedPreview =
+@@ -1962,6 +1980,12 @@ export function AgentHarnessPicker({
+       ) : curated ? (
+         // One flat list: the agents this deployment offers, in its order.
+         <div data-testid="new-chat-landing-curated">
++          {subagentRoutingRow != null && (
++            <>
++              {subagentRoutingRow}
++              <DropdownMenuSeparator />
++            </>
++          )}
+           {visibleCuratedEntries?.length === 0 ? (
+             <div
+               data-testid="new-chat-landing-no-agents"
+@@ -2016,6 +2040,13 @@ export function AgentHarnessPicker({
+                   Harness + model
+                 </span>
+               </DropdownMenuItem>
++              {subagentRoutingRow}
++              <DropdownMenuSeparator />
++            </>
++          )}
++          {!autoHarnessAvailable && subagentRoutingRow != null && (
++            <>
++              {subagentRoutingRow}
+               <DropdownMenuSeparator />
+             </>
+           )}
+@@ -3116,6 +3147,9 @@ function NewChatLandingContent({
      _setCostControlMode(mode);
      if (mode === "on") _setPickedModel("");
    }, []);
@@ -1341,34 +1833,43 @@ index 8f747f61b7142bda0f6f3d8981e34d536b41ea34..a50877ecb5201ffb42d3d405ff25eefe
    // Controls the working-directory popover so picking a directory closes it.
    const [workspacePopoverOpen, setWorkspacePopoverOpen] = useState(false);
    const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false);
-@@ -4537,6 +4542,8 @@ function NewChatLandingContent({
+@@ -4537,6 +4571,35 @@ function NewChatLandingContent({
        !creating &&
        (!pickerLoading || pickerInteractiveWhileLoading),
    );
 +  // Offered beside a picked model: with Smart Routing on, sub-agents route anyway.
 +  const subagentRoutingOffered = smartRoutingEligible && !routingOn;
++  // The top-level "Route sub-agents" row: usable exactly when a create would send
++  // it, otherwise disabled with the reason (hidden only where nothing could route).
++  const subagentRoutingUnavailableReason =
++    routingOn || smartRoutingHarnessSelected || pickedHarness === AUTO_HARNESS_ID
++      ? SUBAGENT_ROUTING_UNAVAILABLE.routed
++      : !SMART_ROUTING_ARMS.some((harness) => harness === selectedNativeHarness)
++        ? smartRoutingEnabled
++          ? SUBAGENT_ROUTING_UNAVAILABLE.newChatHarness
++          : undefined
++        : !smartRoutingEnabled
++          ? SUBAGENT_ROUTING_UNAVAILABLE.serverOff
++          : sandboxHasModelCatalog
++            ? SUBAGENT_ROUTING_UNAVAILABLE.inferenceProfile
++            : !smartRoutingEligible
++              ? SUBAGENT_ROUTING_UNAVAILABLE.host
++              : null;
++  const subagentsRouted = subagentRoutingUnavailableReason === null && routeSubagents;
++  const subagentRoutingRow =
++    subagentRoutingUnavailableReason === undefined ? null : (
++      <SubagentRoutingRow
++        checked={routeSubagents}
++        disabled={creating}
++        unavailableReason={subagentRoutingUnavailableReason}
++        onCheckedChange={setRouteSubagents}
++        testId="new-chat-landing-agent-subagent-routing"
++      />
++    );
    const selectedConfigContent =
      selectedAgent && isEntryConfigurable(selectedAgent) ? (
        <>
-@@ -4555,6 +4562,17 @@ function NewChatLandingContent({
-               <WandSparklesIcon className="size-4" aria-hidden="true" />
-               {SMART_ROUTING_LABEL}
-             </DropdownMenuCheckboxItem>
-+            {subagentRoutingOffered && (
-+              <DropdownMenuCheckboxItem
-+                checked={routeSubagents}
-+                onCheckedChange={setRouteSubagents}
-+                onSelect={(event) => event.preventDefault()}
-+                data-testid="new-chat-landing-agent-subagent-routing"
-+              >
-+                <NetworkIcon className="size-4" aria-hidden="true" />
-+                {SUBAGENT_ROUTING_LABEL}
-+              </DropdownMenuCheckboxItem>
-+            )}
-             <DropdownMenuSeparator />
-           </>
-         )}
-@@ -6359,6 +6377,9 @@ function NewChatLandingContent({
+@@ -6359,6 +6422,9 @@ function NewChatLandingContent({
        // sending both would silently disable routing for the whole session. Never
        // pin a model or an effort alongside routing, whatever the UI state says.
        const routingOwnsModel = costControlOverride === "on";
@@ -1378,7 +1879,7 @@ index 8f747f61b7142bda0f6f3d8981e34d536b41ea34..a50877ecb5201ffb42d3d405ff25eefe
        // A pinned native pane routes its MODEL at create too: the terminal
        // launches with the session row and its turns start in the TUI, so
        // routing after the fact means blocking the first prompt and replaying
-@@ -6604,6 +6625,7 @@ function NewChatLandingContent({
+@@ -6604,6 +6670,7 @@ function NewChatLandingContent({
                    ? null
                    : (selectedNativeHarness ?? pickedHarness ?? null),
                  costControlModeOverride: costControlOverride ?? null,
@@ -1386,7 +1887,7 @@ index 8f747f61b7142bda0f6f3d8981e34d536b41ea34..a50877ecb5201ffb42d3d405ff25eefe
                  boundAgentId: effectiveAgentId,
                  // Name (not just id) so the in-session temp composer can evaluate
                  // routing eligibility (isCostRoutingSession needs a bound agent).
-@@ -6714,6 +6736,7 @@ function NewChatLandingContent({
+@@ -6714,6 +6781,7 @@ function NewChatLandingContent({
            model_override: normalizedModelOverride ?? undefined,
            reasoning_effort: normalizedReasoningEffort ?? undefined,
            cost_control_mode_override: costControlOverride,
@@ -1394,6 +1895,75 @@ index 8f747f61b7142bda0f6f3d8981e34d536b41ea34..a50877ecb5201ffb42d3d405ff25eefe
            // Top-level Smart Routing sends the same "auto" sentinel the bundle
            // path does; the server tells them apart by the bound agent being a
            // native wrapper, and routes at create time (the terminal launches
+@@ -8209,32 +8277,40 @@ function NewChatLandingContent({
+                           }
+                           triggerTooltipRows={
+                             !smartRoutingHarnessSelected && harnessTriggerDetails.length > 0
+-                              ? harnessTriggerTooltipRows
++                              ? subagentsRouted
++                                ? [...harnessTriggerTooltipRows, SUBAGENT_ROUTING_SUMMARY_ROW]
++                                : harnessTriggerTooltipRows
+                               : undefined
+                           }
+                           triggerDetails={harnessTriggerDetails}
+                           modelCatalogAvailability={modelCatalogAvailability}
+                           triggerIcon={
+                             selectedAgent ? (
+-                              <span
+-                                className={cn(
+-                                  "flex shrink-0 items-center justify-center",
+-                                  isMobileViewport ? "size-5" : "size-4",
+-                                )}
+-                                data-testid="new-chat-landing-agent-icon"
+-                              >
+-                                {smartRoutingHarnessSelected ? (
+-                                  <WandSparklesIcon
+-                                    className={isMobileViewport ? "size-5" : "size-4"}
+-                                    aria-hidden="true"
+-                                  />
+-                                ) : (
+-                                  <ComposerAgentIcon
+-                                    agent={selectedAgent}
+-                                    className={isMobileViewport ? "size-5" : undefined}
+-                                  />
++                              <>
++                                <span
++                                  className={cn(
++                                    "flex shrink-0 items-center justify-center",
++                                    isMobileViewport ? "size-5" : "size-4",
++                                  )}
++                                  data-testid="new-chat-landing-agent-icon"
++                                >
++                                  {smartRoutingHarnessSelected ? (
++                                    <WandSparklesIcon
++                                      className={isMobileViewport ? "size-5" : "size-4"}
++                                      aria-hidden="true"
++                                    />
++                                  ) : (
++                                    <ComposerAgentIcon
++                                      agent={selectedAgent}
++                                      className={isMobileViewport ? "size-5" : undefined}
++                                    />
++                                  )}
++                                </span>
++                                {/* The header shows no text, so routed sub-agents show here. */}
++                                {subagentsRouted && isMobileViewport && (
++                                  <SubagentRoutingBadge testId="new-chat-landing-subagent-routing-badge" />
+                                 )}
+-                              </span>
++                              </>
+                             ) : null
+                           }
+                           selectedConfigContent={selectedConfigContent}
+@@ -8243,6 +8319,8 @@ function NewChatLandingContent({
+                           autoHarnessAvailable={smartRoutingHarnessAvailable}
+                           autoHarnessActive={smartRoutingHarnessSelected}
+                           onSelectAutoHarness={handleSelectSmartRoutingHarness}
++                          subagentRoutingRow={subagentRoutingRow}
++                          subagentsRouted={subagentsRouted}
+                           contentClassName={COMPOSER_HARNESS_MENU_SIZE}
+                           triggerClassName="text-ui leading-5"
+                         />
 diff --git a/web/src/store/chatStore.test.ts b/web/src/store/chatStore.test.ts
 index ea969c23057bd847f30084027d085431806d2ddd..6fde739f92654534c341f2b48d928c51275a47fd 100644
 --- a/web/src/store/chatStore.test.ts
