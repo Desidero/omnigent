@@ -134,6 +134,9 @@ class TestModelFamilyMismatch:
         [
             ("claude-native", "databricks-claude-sonnet-4-6"),
             ("claude-sdk", "claude-opus-4-8"),
+            # Claude Code resolves its family aliases itself, pins included.
+            ("claude-native", "opus"),
+            ("claude-sdk", "Sonnet[1m]"),
             ("codex-native", "databricks-gpt-5-4"),
             ("codex", "gpt-5.1-codex"),
             # The OpenAI family is matched as a substring, which is the only
@@ -216,6 +219,7 @@ class TestModelFamilyMismatch:
             ("antigravity", "gpt-5.4-mini", "Gemini-native"),
             ("antigravity", "databricks-claude-sonnet-4-6", "Gemini-native"),
             ("antigravity", "claude-opus-4-8", "Gemini-native"),
+            ("antigravity", "opus", "Gemini-native"),
             ("agy", "gpt-5.4-mini", "Gemini-native"),
             ("google-antigravity", "databricks-gpt-5-4", "Gemini-native"),
         ],

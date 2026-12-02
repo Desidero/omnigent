@@ -79,6 +79,10 @@ MCP independent creation.
 - `create`: `sys_session_create` retains child creation by default; `same_host`
   and `managed` placements create independent, initially private sessions,
   except that a shared automation's run shares them (see `scheduled`).
+  `agent_id` also takes a built-in agent's name, matched exactly and then
+  case-insensitively; an ambiguous or unknown name returns `candidates` with
+  their ids. Covered by
+  `tests/runner/test_runner_dispatch.py::test_sys_session_create_accepts_agent_names`.
   An optional `permission_mode` starts the session in a mode of its harness;
   modes that skip approval are refused, and on a server that doesn't advertise
   `session_create_permission_modes` the tool refuses the call before creating anything.
