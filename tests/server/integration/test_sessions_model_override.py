@@ -941,7 +941,14 @@ async def test_smart_routing_overrides_orchestrator_model_for_child_session(
             None,
         )
 
-    with patch("omnigent.server.smart_routing.route_session_harness", _fake_route_session_harness):
+    # ``routing.explicit_model: route``: the router replaces the orchestrator's model.
+    with (
+        patch("omnigent.server.smart_routing.route_session_harness", _fake_route_session_harness),
+        patch(
+            "omnigent.server.smart_routing.explicit_model_honored",
+            new=lambda caps=None: False,
+        ),
+    ):
         agent = await create_test_agent(client)
 
         # Parent session with routing toggle on.
