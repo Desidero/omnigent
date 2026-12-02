@@ -250,13 +250,20 @@ try:
     agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=CACHE_DIR)
 
     from omnigent.cli import (
+        _build_inbox_and_preference_stores,
         _build_routing_backends,
         _parse_native_hook_allow_cache_seconds,
+        _parse_shared_preferences_authority_id,
         parse_routing_settings,
     )
     from omnigent.spec import parse_default_policies, parse_server_llm
 
     cfg = load_server_config()
+    # Inbox, proactive-agent and shared-preference stores, as `omnigent server` builds them.
+    inbox_and_preference_stores = _build_inbox_and_preference_stores(
+        DB_URI,
+        _parse_shared_preferences_authority_id(cfg.get("shared_preferences_authority_id")),
+    )
     server_llm = parse_server_llm(cfg.get("llm"))
     routing_settings = parse_routing_settings(cfg.get("routing"))
     routing_backends = _build_routing_backends(cfg, server_llm, routing_settings)
@@ -338,6 +345,9 @@ try:
         artifact_store=artifact_store,
         agent_cache=agent_cache,
         comment_store=file_comment_store,
+        inbox_item_store=inbox_and_preference_stores.inbox_item_store,
+        proactive_agent_settings_store=inbox_and_preference_stores.proactive_agent_settings_store,
+        preference_store=inbox_and_preference_stores.preference_store,
         permission_store=permission_store,
         policy_store=policy_store,
         project_store=project_store,
