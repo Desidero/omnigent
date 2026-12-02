@@ -1,0 +1,424 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Wed, 2 Dec 2026 01:50:47 +0000
+Subject: [PATCH] fix(deploy): wire the Inbox and preference stores into the
+ Docker and Databricks entrypoints
+
+`omnigent server` passes create_app an Inbox item store, the proactive
+agent's settings store and, when `shared_preferences_authority_id` is
+set, the shared-preference store. The Docker entrypoint and the
+Databricks Apps entrypoint passed none of them, so on those deployments
+`/v1/info` reports `inbox_items_available: false`, agents cannot post to
+the Inbox, the proactive agent stays off, and the shared-preference API
+is never mounted even with the authority id configured.
+
+Build the three stores in one helper next to the CLI's other shared
+startup helpers and call it from all three entrypoints. The authority id
+is validated the same way everywhere; an invalid value fails startup.
+
+Not upstream yet: proposed from fix/databricks-docker-entrypoint-stores; drop this copy once it merges.
+
+Signed-off-by: Desidero <desidero@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ deploy/databricks/src/app.py                  | 10 ++
+ deploy/docker/entrypoint.py                   | 11 +++
+ docs/shared-preferences-api.md                |  9 +-
+ omnigent/cli.py                               | 99 ++++++++++++++-----
+ ...test_databricks_app_lakebase_cold_start.py |  3 +
+ .../test_databricks_app_sandbox_config.py     | 34 +++++++
+ tests/deploy/test_docker_entrypoint_import.py | 61 ++++++++++--
+ 7 files changed, 192 insertions(+), 35 deletions(-)
+
+diff --git a/deploy/databricks/src/app.py b/deploy/databricks/src/app.py
+index 09a5cdcf81b78ce079f09a3e569e546d363c414e..331a0da8b958b94ddb8ecf8a3a65bf9ce7effd7b 100644
+--- a/deploy/databricks/src/app.py
++++ b/deploy/databricks/src/app.py
+@@ -248,13 +248,20 @@ try:
+     agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=CACHE_DIR)
+ 
+     from omnigent.cli import (
++        _build_inbox_and_preference_stores,
+         _build_routing_backends,
+         _parse_native_hook_allow_cache_seconds,
++        _parse_shared_preferences_authority_id,
+         parse_routing_settings,
+     )
+     from omnigent.spec import parse_default_policies, parse_server_llm
+ 
+     cfg = load_server_config()
++    # Inbox, proactive-agent and shared-preference stores, as `omnigent server` builds them.
++    inbox_and_preference_stores = _build_inbox_and_preference_stores(
++        DB_URI,
++        _parse_shared_preferences_authority_id(cfg.get("shared_preferences_authority_id")),
++    )
+     server_llm = parse_server_llm(cfg.get("llm"))
+     routing_settings = parse_routing_settings(cfg.get("routing"))
+     routing_backends = _build_routing_backends(cfg, server_llm, routing_settings)
+@@ -336,6 +343,9 @@ try:
+         artifact_store=artifact_store,
+         agent_cache=agent_cache,
+         comment_store=file_comment_store,
++        inbox_item_store=inbox_and_preference_stores.inbox_item_store,
++        proactive_agent_settings_store=inbox_and_preference_stores.proactive_agent_settings_store,
++        preference_store=inbox_and_preference_stores.preference_store,
+         permission_store=permission_store,
+         policy_store=policy_store,
+         project_store=project_store,
+diff --git a/deploy/docker/entrypoint.py b/deploy/docker/entrypoint.py
+index 44e3d0f84bc3adeafca6f297aaca2ff9bb0fbe12..dca8150abd08a31bcbd4155f05a335c93f86ec33 100644
+--- a/deploy/docker/entrypoint.py
++++ b/deploy/docker/entrypoint.py
+@@ -372,11 +372,19 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
+     # Same routing wiring as `omnigent server`: the external router and the
+     # built-in judge are built as a pair, not as alternatives.
+     from omnigent.cli import (
++        _build_inbox_and_preference_stores,
+         _build_routing_backends,
+         _parse_native_hook_allow_cache_seconds,
++        _parse_shared_preferences_authority_id,
+         parse_routing_settings,
+     )
+ 
++    # Inbox, proactive-agent and shared-preference stores, as `omnigent server` builds them.
++    inbox_and_preference_stores = _build_inbox_and_preference_stores(
++        database_url,
++        _parse_shared_preferences_authority_id(cfg.get("shared_preferences_authority_id")),
++    )
++
+     routing_settings = parse_routing_settings(cfg.get("routing"))
+     routing_backends = _build_routing_backends(cfg, server_llm, routing_settings)
+ 
+@@ -471,6 +479,9 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
+         artifact_store=artifact_store,
+         agent_cache=agent_cache,
+         comment_store=comment_store,
++        inbox_item_store=inbox_and_preference_stores.inbox_item_store,
++        proactive_agent_settings_store=inbox_and_preference_stores.proactive_agent_settings_store,
++        preference_store=inbox_and_preference_stores.preference_store,
+         permission_store=permission_store,
+         policy_store=policy_store,
+         host_store=host_store,
+diff --git a/docs/shared-preferences-api.md b/docs/shared-preferences-api.md
+index 7ff8d69aebf8d623c1664b9736861e10e8266d83..46daa2d3989d952cfd1526f01150d38a28de53ba 100644
+--- a/docs/shared-preferences-api.md
++++ b/docs/shared-preferences-api.md
+@@ -8,10 +8,11 @@ It does not import settings, enable automatic client sync, or change launches.
+ ## Enable an isolated server
+ 
+ In the server configuration file, set `shared_preferences_authority_id` to a
+-stable, nonempty identifier for this deployment. The CLI mounts the API only
+-when that setting is present. Replicas sharing a database must use the same ID;
+-separate deployments must use different IDs. Keep the ID across restarts and
+-URL changes. Existing stored state rejects an inconsistent authority.
++stable, nonempty identifier for this deployment. `omnigent server`, the Docker
++image and the Databricks Apps entrypoint mount the API only when that setting is
++present. Replicas sharing a database must use the same ID; separate deployments
++must use different IDs. Keep the ID across restarts and URL changes. Existing
++stored state rejects an inconsistent authority.
+ 
+ Embedded deployments opt in by passing a `PreferenceStore` to `create_app`.
+ With no auth provider, requests use the reserved `local` user namespace.
+diff --git a/omnigent/cli.py b/omnigent/cli.py
+index 246288debc7ac99296e1d0485a6ef458b583db23..095b056c1a86562db540ce3ebdb7b89c09eced44 100644
+--- a/omnigent/cli.py
++++ b/omnigent/cli.py
+@@ -145,6 +145,9 @@ if TYPE_CHECKING:
+     from omnigent.server.smart_routing import LLMRoutingClient
+     from omnigent.smart_routing_cli import ArmedSession
+     from omnigent.spec.types import LLMConfig
++    from omnigent.stores.inbox_item_store import InboxItemStore
++    from omnigent.stores.preference_store import PreferenceStore
++    from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
+     from omnigent.update_check import _InstalledWheelInfo
+ 
+ 
+@@ -1521,6 +1524,67 @@ def _apply_bind_auth_defaults(host: str) -> None:
+             click.echo(f"  ⚠ {_exposure}", err=True)
+ 
+ 
++@dataclass(frozen=True)
++class _InboxAndPreferenceStores:
++    """The Inbox, proactive-agent and shared-preference stores ``create_app`` takes."""
++
++    inbox_item_store: InboxItemStore
++    proactive_agent_settings_store: ProactiveAgentSettingsStore
++    preference_store: PreferenceStore | None
++
++
++def _parse_shared_preferences_authority_id(value: object) -> str | None:
++    """
++    Validate the server config's ``shared_preferences_authority_id``.
++
++    :param value: The configured value, or ``None`` when it is unset.
++    :returns: The authority id, or ``None`` when it is unset.
++    :raises ValueError: When the value is not a valid preference name.
++    """
++    if value is None:
++        return None
++    from pydantic import TypeAdapter, ValidationError
++
++    from omnigent.preference_sync import Name
++
++    try:
++        return TypeAdapter(Name).validate_python(value)
++    except ValidationError:
++        raise ValueError(
++            "Invalid shared_preferences_authority_id: expected a nonempty string "
++            "of at most 128 characters without surrounding whitespace."
++        ) from None
++
++
++def _build_inbox_and_preference_stores(
++    db_uri: str, authority_id: str | None
++) -> _InboxAndPreferenceStores:
++    """
++    Build the stores behind the Inbox, the proactive agent and shared preferences.
++
++    ``omnigent server`` and the Docker and Databricks Apps entrypoints share this,
++    so a deployment gets the same features as a local server on the same config.
++
++    :param db_uri: The server database.
++    :param authority_id: The parsed ``shared_preferences_authority_id``; the
++        shared-preference store is built only when it is set.
++    :returns: The three stores for ``create_app``.
++    """
++    from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
++    from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
++
++    preference_store = None
++    if authority_id is not None:
++        from omnigent.stores.preference_store.sqlalchemy_store import SqlAlchemyPreferenceStore
++
++        preference_store = SqlAlchemyPreferenceStore(db_uri, authority_id=authority_id)
++    return _InboxAndPreferenceStores(
++        inbox_item_store=SqlAlchemyInboxItemStore(db_uri),
++        proactive_agent_settings_store=ProactiveAgentSettingsStore(db_uri),
++        preference_store=preference_store,
++    )
++
++
+ def _create_memory_store(backend: str | None, db_uri: str, memory_config: object) -> Any:  # type: ignore[explicit-any]  # returns MemoryStore (optional deps)
+     """
+     Create the long-term memory backend.
+@@ -4951,25 +5015,16 @@ def server(
+         SqlAlchemyConversationStore,
+     )
+     from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+-    from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
+     from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
+-    from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
+     from omnigent.util.tunnel_limits import uvicorn_tunnel_kwargs
+ 
+     cfg = _load_config(config_path)
+-    authority_id = cfg.get("shared_preferences_authority_id")
+-    if authority_id is not None:
+-        from pydantic import TypeAdapter, ValidationError
+-
+-        from omnigent.preference_sync import Name
+-
+-        try:
+-            authority_id = TypeAdapter(Name).validate_python(authority_id)
+-        except ValidationError:
+-            raise click.ClickException(
+-                "Invalid shared_preferences_authority_id: expected a nonempty string "
+-                "of at most 128 characters without surrounding whitespace."
+-            ) from None
++    try:
++        authority_id = _parse_shared_preferences_authority_id(
++            cfg.get("shared_preferences_authority_id")
++        )
++    except ValueError as exc:
++        raise click.ClickException(str(exc)) from None
+     server_config: dict[str, Any] | None = cfg
+     if config_path is None:
+         # Without -c, create_app gets the resolved server config (OMNIGENT_CONFIG
+@@ -5012,18 +5067,12 @@ def server(
+     file_store = SqlAlchemyFileStore(db_uri)
+     conversation_store = SqlAlchemyConversationStore(db_uri, conv_db_uri)
+     comment_store = SqlAlchemyCommentStore(db_uri)
+-    inbox_item_store = SqlAlchemyInboxItemStore(db_uri)
+-    proactive_agent_settings_store = ProactiveAgentSettingsStore(db_uri)
++    inbox_and_preference_stores = _build_inbox_and_preference_stores(db_uri, authority_id)
+     policy_store = SqlAlchemyPolicyStore(db_uri)
+     permission_store = SqlAlchemyPermissionStore(db_uri)
+     scheduled_task_store = SqlAlchemyScheduledTaskStore(db_uri)
+     project_store = SqlAlchemyProjectStore(db_uri)
+     memory_store = _create_memory_store(memory_backend, db_uri, cfg.get("memory"))
+-    preference_store = None
+-    if authority_id is not None:
+-        from omnigent.stores.preference_store.sqlalchemy_store import SqlAlchemyPreferenceStore
+-
+-        preference_store = SqlAlchemyPreferenceStore(db_uri, authority_id=authority_id)
+     artifact_store = _create_artifact_store(art_loc)
+ 
+     # Initialize the runtime with store references so workflow code
+@@ -5222,8 +5271,8 @@ def server(
+         file_store=file_store,
+         conversation_store=conversation_store,
+         comment_store=comment_store,
+-        inbox_item_store=inbox_item_store,
+-        proactive_agent_settings_store=proactive_agent_settings_store,
++        inbox_item_store=inbox_and_preference_stores.inbox_item_store,
++        proactive_agent_settings_store=inbox_and_preference_stores.proactive_agent_settings_store,
+         policy_store=policy_store,
+         artifact_store=artifact_store,
+         agent_cache=agent_cache,
+@@ -5233,7 +5282,7 @@ def server(
+         permission_store=permission_store,
+         scheduled_task_store=scheduled_task_store,
+         project_store=project_store,
+-        preference_store=preference_store,
++        preference_store=inbox_and_preference_stores.preference_store,
+         memory_store=memory_store,
+         auth_provider=auth_provider,
+         host_store=host_store,
+diff --git a/tests/deploy/test_databricks_app_lakebase_cold_start.py b/tests/deploy/test_databricks_app_lakebase_cold_start.py
+index 230db268d003940ea5def060d881e1e5d1b96588..37b585c3e6959942d46b82a73192f459af96a7fa 100644
+--- a/tests/deploy/test_databricks_app_lakebase_cold_start.py
++++ b/tests/deploy/test_databricks_app_lakebase_cold_start.py
+@@ -59,9 +59,12 @@ _BOOT_STORE_CLASSES = (
+     "omnigent.stores.conversation_store.sqlalchemy_store.SqlAlchemyConversationStore",
+     "omnigent.stores.file_store.sqlalchemy_store.SqlAlchemyFileStore",
+     "omnigent.stores.host_store.HostStore",
++    "omnigent.stores.inbox_item_store.sqlalchemy_store.SqlAlchemyInboxItemStore",
+     "omnigent.stores.memory_store.sqlalchemy_store.SqlAlchemyMemoryStore",
+     "omnigent.stores.permission_store.sqlalchemy_store.SqlAlchemyPermissionStore",
+     "omnigent.stores.policy_store.sqlalchemy_store.SqlAlchemyPolicyStore",
++    "omnigent.stores.preference_store.sqlalchemy_store.SqlAlchemyPreferenceStore",
++    "omnigent.stores.proactive_agent_settings_store.ProactiveAgentSettingsStore",
+     "omnigent.stores.project_store.sqlalchemy_store.SqlAlchemyProjectStore",
+     "omnigent.stores.scheduled_task_store.sqlalchemy_store.SqlAlchemyScheduledTaskStore",
+ )
+diff --git a/tests/deploy/test_databricks_app_sandbox_config.py b/tests/deploy/test_databricks_app_sandbox_config.py
+index 645484120d008dd748c39baa5e0a34482ee18167..9bb34060bcae0b34d7633374cca03848d06482c8 100644
+--- a/tests/deploy/test_databricks_app_sandbox_config.py
++++ b/tests/deploy/test_databricks_app_sandbox_config.py
+@@ -146,6 +146,40 @@ def test_databricks_account_connection_needs_a_cipher(
+     assert create_app.call_args.kwargs["databricks_store"] is None
+ 
+ 
++@pytest.mark.parametrize("authority_id", [None, "deployment-preferences"])
++def test_inbox_and_preference_stores_reach_create_app(
++    request: pytest.FixtureRequest,
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++    authority_id: str | None,
++) -> None:
++    """The boot wires the Inbox, proactive-agent and preference stores like the CLI."""
++    import omnigent.stores.inbox_item_store.sqlalchemy_store as inbox_module
++    import omnigent.stores.preference_store.sqlalchemy_store as preference_module
++    import omnigent.stores.proactive_agent_settings_store as proactive_module
++
++    exit_codes = request.getfixturevalue("boot_exit_codes")
++    config = None if authority_id is None else {"shared_preferences_authority_id": authority_id}
++    create_app = _boot_with_config(monkeypatch, tmp_path, config)
++
++    assert exit_codes == []
++    db_uri = sys.modules[_APP_MODULE].DB_URI
++    kwargs = create_app.call_args.kwargs
++    inbox_store_class = inbox_module.SqlAlchemyInboxItemStore
++    inbox_store_class.assert_called_once_with(db_uri)
++    assert kwargs["inbox_item_store"] is inbox_store_class.return_value
++    proactive_store_class = proactive_module.ProactiveAgentSettingsStore
++    proactive_store_class.assert_called_once_with(db_uri)
++    assert kwargs["proactive_agent_settings_store"] is proactive_store_class.return_value
++    preference_store_class = preference_module.SqlAlchemyPreferenceStore
++    if authority_id is None:
++        assert kwargs["preference_store"] is None
++        preference_store_class.assert_not_called()
++    else:
++        preference_store_class.assert_called_once_with(db_uri, authority_id=authority_id)
++        assert kwargs["preference_store"] is preference_store_class.return_value
++
++
+ @pytest.mark.parametrize("routing_provider", ["external", "none", "default"])
+ def test_runtime_and_module_configuration_reaches_databricks_boot(
+     request: pytest.FixtureRequest,
+diff --git a/tests/deploy/test_docker_entrypoint_import.py b/tests/deploy/test_docker_entrypoint_import.py
+index 9d1d5a130964121b7dbc0a78ae701fcab4c70981..e4dfaea4d0e956229691c1dd22d07ba92ac3bb8f 100644
+--- a/tests/deploy/test_docker_entrypoint_import.py
++++ b/tests/deploy/test_docker_entrypoint_import.py
+@@ -212,20 +212,29 @@ def _build_app_from_config(
+     return build_app(resolved).app
+ 
+ 
+-def test_build_app_passes_configured_policy_and_debug_router_modules(
+-    _entrypoint_env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+-) -> None:
+-    from omnigent.runtime import get_caps
++@pytest.fixture
++def create_app_kwargs(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
++    """Record the keyword arguments ``build_app`` passes to the real ``create_app``."""
+     from omnigent.server import app as server_app
+ 
+-    create_app_kwargs: dict[str, object] = {}
++    recorded: dict[str, object] = {}
+     real_create_app = server_app.create_app
+ 
+     def _recording_create_app(**kwargs: object) -> FastAPI:
+-        create_app_kwargs.update(kwargs)
++        recorded.update(kwargs)
+         return real_create_app(**kwargs)
+ 
+     monkeypatch.setattr(server_app, "create_app", _recording_create_app)
++    return recorded
++
++
++def test_build_app_passes_configured_policy_and_debug_router_modules(
++    _entrypoint_env: None,
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++    create_app_kwargs: dict[str, object],
++) -> None:
++    from omnigent.runtime import get_caps
+ 
+     app = _build_app_from_config(
+         monkeypatch,
+@@ -242,6 +251,46 @@ def test_build_app_passes_configured_policy_and_debug_router_modules(
+     assert "/__runner_lifecycle/state/{runner_id}" in {route.path for route in app.routes}
+ 
+ 
++@pytest.mark.parametrize("authority_id", [None, "deployment-preferences"])
++def test_build_app_wires_inbox_and_preference_stores(
++    _entrypoint_env: None,
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++    create_app_kwargs: dict[str, object],
++    authority_id: str | None,
++) -> None:
++    from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
++    from omnigent.stores.preference_store.sqlalchemy_store import SqlAlchemyPreferenceStore
++    from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
++
++    config = "{}\n"
++    if authority_id is not None:
++        config = f"shared_preferences_authority_id: {authority_id}\n"
++    app = _build_app_from_config(monkeypatch, tmp_path, config)
++
++    assert isinstance(create_app_kwargs["inbox_item_store"], SqlAlchemyInboxItemStore)
++    assert isinstance(
++        create_app_kwargs["proactive_agent_settings_store"], ProactiveAgentSettingsStore
++    )
++    routes = {route.path for route in app.routes}
++    assert "/v1/inbox/items" in routes
++    preference_store = create_app_kwargs["preference_store"]
++    if authority_id is None:
++        assert preference_store is None
++        assert "/v1/preferences/shared" not in routes
++    else:
++        assert isinstance(preference_store, SqlAlchemyPreferenceStore)
++        assert preference_store.identity(None).authority_id == authority_id
++        assert "/v1/preferences/shared" in routes
++
++
++def test_build_app_rejects_invalid_preference_authority(
++    _entrypoint_env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
++) -> None:
++    with pytest.raises(ValueError, match="Invalid shared_preferences_authority_id"):
++        _build_app_from_config(monkeypatch, tmp_path, 'shared_preferences_authority_id: " "\n')
++
++
+ def test_build_app_wires_both_routing_backends(
+     _entrypoint_env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+ ) -> None:
