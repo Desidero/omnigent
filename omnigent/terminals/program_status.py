@@ -240,6 +240,22 @@ def _write_all(fd: int, data: bytes) -> None:
         data = data[os.write(fd, data) :]
 
 
+def _discard_output(fd: int, timeout: float) -> bool:
+    """Drop PTY output that is ready within ``timeout``; False once the PTY reports EIO or EOF."""
+    import select
+
+    if fd not in select.select([fd], [], [], timeout)[0]:
+        return True
+    try:
+        return bool(os.read(fd, 65536))
+    except BlockingIOError:
+        return True
+    except OSError as exc:
+        if exc.errno != errno.EIO:
+            raise
+        return False
+
+
 def relay(path: Path, app: str, command: list[str]) -> int:
     """Run a command in an inner PTY, answering queries before tmux can answer DA.
 
@@ -375,25 +391,42 @@ def relay(path: Path, app: str, command: list[str]) -> int:
                     stopping_at = time.monotonic()
         _write_all(1, parser.finish())
     finally:
-        # PTY EOF can precede waitpid readiness; allow the child's real exit to arrive.
-        deadline = (stopping_at if stopping_at is not None else time.monotonic()) + 2
-        while exit_status is None and time.monotonic() < deadline:
-            child, result = os.waitpid(pid, os.WNOHANG)
-            if child:
-                exit_status = result
-            else:
-                time.sleep(0.01)
-        if exit_status is None:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(pid, signal.SIGKILL)
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.kill(pid, signal.SIGKILL)
-            _, exit_status = os.waitpid(pid, 0)
-        os.close(master)
-        with contextlib.suppress(OSError, termios.error):
-            termios.tcsetattr(0, termios.TCSANOW, original)
-        with contextlib.suppress(OSError):
-            path.unlink(missing_ok=True)
+        try:
+            # PTY EOF can precede waitpid readiness; allow the child's real exit to arrive.
+            deadline = (stopping_at if stopping_at is not None else time.monotonic()) + 2
+            draining = True
+            while exit_status is None and time.monotonic() < deadline:
+                child, result = os.waitpid(pid, os.WNOHANG)
+                if child:
+                    exit_status = result
+                elif draining:
+                    # Unread output keeps a child blocked writing and, on macOS, exiting.
+                    draining = _discard_output(master, 0.01)
+                else:
+                    time.sleep(0.01)
+            if exit_status is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(pid, signal.SIGKILL)
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(pid, signal.SIGKILL)
+            # macOS holds a killed child in exit while its tty output is undrained
+            # and the master is open, so hang up the PTY before waiting.
+            os.close(master)
+            deadline = time.monotonic() + 2
+            while exit_status is None and time.monotonic() < deadline:
+                child, result = os.waitpid(pid, os.WNOHANG)
+                if child:
+                    exit_status = result
+                else:
+                    time.sleep(0.01)
+            if exit_status is None:
+                # Synthetic: report "killed by SIGKILL" rather than wait on an unreapable child.
+                exit_status = signal.SIGKILL
+        finally:
+            with contextlib.suppress(OSError, termios.error):
+                termios.tcsetattr(0, termios.TCSANOW, original)
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
     return os.waitstatus_to_exitcode(exit_status)
 
 
