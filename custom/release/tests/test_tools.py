@@ -497,5 +497,95 @@ class PublishSet(unittest.TestCase):
             self.assertEqual(git(self.repo, "tag", "-l"), "", (tag, build_set))
 
 
+
+FAKE_DOCKER = """#!/usr/bin/env bash
+echo "$*" >> "$DOCKER_LOG"
+case "$1 $2" in
+  "image ls") cat "$DOCKER_TAGS" ;;
+  "image rm") [[ "$3" != *in-use* ]] ;;
+  "info --format") echo "$DOCKER_ROOT" ;;
+  "buildx build") while [[ $# -gt 0 ]]; do [[ "$1" != --metadata-file ]] || echo '{}' > "$2"; shift; done ;;
+esac
+"""
+
+
+class DockerDiskUse(unittest.TestCase):
+    """prune-docker.sh and build-image.sh's free-space check, against a docker stub that logs its calls."""
+
+    TAGS = ["custom-2026-12-02.1", "custom-2026-11-27.3", "custom-2026-11-27.10", "custom-2026-11-27.2",
+            "custom-2026-12-02.1-core", "custom-2026-11-27.3-core", "custom-2026-11-27.2-core",
+            "build-oss12345678.p1234567", "<none>"]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        (root / "bin").mkdir()
+        (root / "bin" / "docker").write_text(FAKE_DOCKER)
+        (root / "bin" / "docker").chmod(0o755)
+        (root / "tags").write_text("\n".join(self.TAGS) + "\n")
+        self.log = root / "docker.log"
+        self.env = {key: value for key, value in os.environ.items() if key not in ("CUSTOM_MIN_FREE_GB", "IMAGE_NAME")}
+        self.env.update(PATH=f"{root / 'bin'}:{os.environ['PATH']}", DOCKER_LOG=str(self.log),
+                        DOCKER_TAGS=str(root / "tags"), DOCKER_ROOT=str(root))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def calls(self) -> list[str]:
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def prune(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["bash", str(RELEASE / "prune-docker.sh"), "--image", "r/img:custom-2026-12-02.1", *args],
+                              env=self.env, capture_output=True, text=True)
+
+    def test_keeps_the_newest_two_releases_of_each_kind_and_old_cache_goes(self):
+        result = self.prune()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls()
+        self.assertIn("builder prune --force --filter until=72h", calls)
+        removed = sorted(call.split()[-1] for call in calls if call.startswith("image rm"))
+        self.assertEqual(removed, ["r/img:custom-2026-11-27.2", "r/img:custom-2026-11-27.2-core",
+                                   "r/img:custom-2026-11-27.3"])
+
+    def test_dry_run_removes_nothing(self):
+        result = self.prune("--dry-run", "--keep", "1", "--cache-hours", "24")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("would run: docker builder prune --force --filter until=24h", result.stdout)
+        self.assertIn("would run: docker image rm r/img:custom-2026-11-27.10", result.stdout)
+        self.assertEqual([call for call in self.calls() if not call.startswith("image ls")], [])
+
+    def test_an_image_in_use_stays_with_a_warning(self):
+        Path(self.tmp.name, "tags").write_text("custom-2026-12-02.1\ncustom-2026-11-27.1\ncustom-2026-11-26.1-in-use\n")
+        result = self.prune("--keep", "0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("kept r/img:custom-2026-11-26.1-in-use", result.stderr)
+
+    def test_build_image_stops_before_building_when_the_disk_is_short(self):
+        out = Path(self.tmp.name, "out")
+        out.mkdir()
+        (out / "build.env").write_text("IMAGE=r/img:t\n")
+        self.env["CUSTOM_MIN_FREE_GB"] = str(10**9)
+        result = subprocess.run(["bash", str(RELEASE / "build-image.sh"), str(out), "--prune"],
+                                env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("building the server image needs at least", result.stderr)
+        self.assertFalse([call for call in self.calls() if call.startswith(("buildx", "builder", "image"))])
+
+    def test_build_image_prunes_only_when_asked(self):
+        out = Path(self.tmp.name, "out")
+        out.mkdir()
+        (out / "build.env").write_text("\n".join(["IMAGE=r/img:custom-2026-12-02.1", "VERSION=1.0", "CUSTOM_COMMIT=c",
+                                                  "BUILD_ID=b", "OSS_COMMIT=o", "PATCHES_COMMIT=p", "TAG=t"]) + "\n")
+        self.env["CUSTOM_MIN_FREE_GB"] = "0"
+        for args, pruned in (((), False), (("--prune",), True)):
+            self.log.unlink(missing_ok=True)
+            result = subprocess.run(["bash", str(RELEASE / "build-image.sh"), str(out), *args],
+                                    env=self.env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = [call.split()[0] + " " + call.split()[1] for call in self.calls()]
+            self.assertEqual(calls[:2], ["info --format", "buildx build"])
+            self.assertEqual("builder prune" in calls[2:], pruned, calls)
+
+
 if __name__ == "__main__":
     unittest.main()

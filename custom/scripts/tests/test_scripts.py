@@ -148,6 +148,52 @@ class CheckTree(unittest.TestCase):
         self.assertIn("not an ancestor", result.stderr)
 
 
+class FreeSpace(unittest.TestCase):
+    """free-space.sh, and build-custom.sh stopping on it before it writes anything."""
+
+    def check(self, minimum: str | None, *paths: str) -> subprocess.CompletedProcess:
+        env = {key: value for key, value in os.environ.items() if key != "CUSTOM_MIN_FREE_GB"}
+        if minimum is not None:
+            env["CUSTOM_MIN_FREE_GB"] = minimum
+        return subprocess.run([str(SCRIPTS / "free-space.sh"), "--for", "the test", *paths],
+                              env=env, capture_output=True, text=True)
+
+    def test_too_little_space_fails_and_says_how_to_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.check(str(10**9), tmp)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("the test needs at least 1000000000 GB", result.stderr)
+        self.assertIn("CUSTOM_MIN_FREE_GB", result.stderr)
+
+    def test_enough_space_passes_and_a_missing_path_uses_its_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.check("1", str(Path(tmp, "not", "yet")))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_zero_turns_the_check_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.check("0", tmp).returncode, 0)
+
+    def test_the_threshold_must_be_a_whole_number(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.check("lots", tmp)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("whole number", result.stderr)
+
+    def test_build_custom_stops_before_the_worktree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            custom = Path(tmp, "custom")
+            copy_scripts(custom, "build-custom.sh", "free-space.sh", *SERIES_SCRIPTS)
+            (custom / "BASE").write_text("0" * 40 + "\n")
+            tree = Path(tmp, "tree")
+            env = {**GIT_ENV, "CUSTOM_MIN_FREE_GB": str(10**9)}
+            result = subprocess.run([str(custom / "scripts" / "build-custom.sh"), "--repo", tmp, "--worktree", str(tree)],
+                                    env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("building the series needs at least", result.stderr)
+            self.assertFalse(tree.exists())
+
+
 class SeriesFiles(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -454,7 +500,7 @@ class BuildSets(unittest.TestCase):
         run("git", "switch", "-q", "-c", "patches", cwd=self.repo)
         custom = self.repo / "custom"
         copy_scripts(custom, "build-custom.sh", "check.sh", "check-tree.sh", "export.sh", "refresh.sh",
-                     "select-tests.py", *SERIES_SCRIPTS)
+                     "select-tests.py", "free-space.sh", *SERIES_SCRIPTS)
         self.write("custom/BASE", self.base + "\n")
         self.write("custom/sets/small.txt", "# b, and a because b needs it\nb\n")
         self.write("custom/index-intro.md", "# The series\n\nWhat this build holds.\n")

@@ -12,6 +12,9 @@
 # clone, which must equal the install set's commit. Environment:
 #   DRY_RUN=true          print the pushes, tag, image push and release instead
 #   PRERELEASE            true (default) marks the release as a pre-release
+#   PRUNE_DOCKER          true runs build-image.sh --prune after the image push
+#                         (old build cache and older release images; off by
+#                         default and never set in CI)
 #   OMNIGENT_CLONE        the clone that holds the built commits (default: the
 #                         checkout this script is in)
 #   FORK_REPO             the repository to publish to (default Desidero/omnigent)
@@ -113,7 +116,9 @@ else
   if [[ -n "$resume" ]] && digest="$(docker buildx imagetools inspect "$IMAGE" --format '{{.Manifest.Digest}}' 2>/dev/null)"; then
     summary "- image $IMAGE already pushed ($digest)"
   else
-    "$here/release/build-image.sh" "$out" --push --digest-file "$out/digest"
+    image_args=(--push --digest-file "$out/digest")
+    [[ "${PRUNE_DOCKER:-false}" != true ]] || image_args+=(--prune)
+    "$here/release/build-image.sh" "$out" "${image_args[@]}"
     digest="$(cat "$out/digest")"
     summary "- pushed $IMAGE ($digest)"
   fi

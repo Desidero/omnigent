@@ -29,7 +29,7 @@ are dropped from the series.
 | `custom/parked/<series>/` | A series taken out of the build during a [refresh](#refreshing-the-base): its patches and note as they were, the note with a `Base:` line. Not built. |
 | `custom/sets/<name>.txt` | Named [build sets](#named-build-sets): the series one kind of build holds, one per line. Without a set, a build is the whole series. |
 | `custom/proposals/<series>/` | The draft upstream PR description (`PR.md`), a draft issue where useful (`issue.md`), and `evidence/` (screenshots and logs to attach). `_reviews/` and `_watch/` hold review notes and drafts for upstream threads we only follow. |
-| `custom/scripts/` | Build, export, check, refresh and the upstream-workflow switch (below). `serieslib.py` is the one reader of the layout above and holds the build engine; the other scripts go through it. |
+| `custom/scripts/` | Build, export, check, refresh and the upstream-workflow switch (below). `serieslib.py` is the one reader of the layout above and holds the build engine; the other scripts go through it. `free-space.sh` stops builds when the disk is nearly full ([Disk space](release/README.md#disk-space)). |
 | `custom/release/` | Install set, server image, release publishing, host install scripts ([`release/README.md`](release/README.md)). |
 | `custom/tracker.yaml` | Upstream links and relationships per series, for `scripts/tracker.py`. |
 | `.github/workflows/custom-release.yml` | The only workflow of ours. |

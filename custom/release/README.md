@@ -12,6 +12,7 @@ host service.
 | `plan.py` | Picks the release tag and finds the previous release |
 | `notes.py` | Release notes, `custom-docs.md`, the series list for the manifest |
 | `publish.sh` | Pushes the tag and the image, creates the release, then updates `custom` |
+| `prune-docker.sh` | Opt-in cleanup after image builds: old build cache and older release images ([Disk space](#disk-space)) |
 | `install-host.sh` | Installs a release folder's wheels as the `omnigent` uv tool, with the `antigravity` extra when the release pins it ([Extras](#extras)) |
 | `upgrade-host.sh` | Installs a release on a host, applies the service environment, restarts and verifies; `--rollback` |
 | `check-host.sh` | Read-only drift check of a host against its release |
@@ -39,6 +40,42 @@ with the checkout's commit as the patches commit and a `.dirty` build id
 when `custom/BASE`, `custom/patches/`, `custom/glue/` or `custom/release/`
 has uncommitted changes. `/tmp/install-set/release/` is the folder to
 install.
+
+## Disk space
+
+A build writes a few GB per tree, install set and image (a worktree with
+its `node_modules` and web build, the wheels, Docker layers and build
+cache), and repeated builds add up. So `scripts/build-custom.sh`,
+`build.sh` and `build-image.sh` first run `scripts/free-space.sh` on the
+disks they will write to (the clone and worktree, `--out` and `--tree`,
+Docker's data root) and stop with a message when any has less than 20 GB
+free. `CUSTOM_MIN_FREE_GB` sets the threshold in GB, and `0` turns the
+check off:
+
+```bash
+CUSTOM_MIN_FREE_GB=10 custom/release/build.sh --tree /tmp/custom-tree --out /tmp/install-set
+CUSTOM_MIN_FREE_GB=0 custom/scripts/build-custom.sh --worktree /tmp/custom-tree
+```
+
+The workflow sets it to `0`: hosted runners start with less free space
+and are discarded after the run.
+
+Cleanup is opt-in and never runs in CI. `build-image.sh --prune` (or
+`PRUNE_DOCKER=true` for `publish.sh`) runs `prune-docker.sh` after a
+successful build; run it on its own the same way:
+
+```bash
+custom/release/prune-docker.sh --dry-run    # print what it would remove
+custom/release/prune-docker.sh              # build cache unused for 72 h, release images but the newest two
+```
+
+It removes Docker build cache unused for `--cache-hours` (default 72) and
+the local images of releases older than the previous one: tags
+`custom-<date>.<n>` of the image (`--image`, default `$IMAGE_NAME`), the
+newest `--keep` (default 2) kept, the whole series and each build set
+counted on their own. Local `build-*` tags, other images and images a
+container uses stay. Worktrees and install sets are yours to remove
+(`git worktree remove`, `rm -rf` the `--out` folder).
 
 ## Extras
 

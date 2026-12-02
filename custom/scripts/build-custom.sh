@@ -34,6 +34,9 @@
 # GitHub Actions bot), committer date = author date and pinned merge settings,
 # so the same BASE, patch files and selection give the same commit ids here
 # and in CI. Prints the tip commit on the last line.
+#
+# Stops first when the disk holding the clone or the worktree has less than
+# $CUSTOM_MIN_FREE_GB GB free (default 20; 0 turns the check off).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -74,6 +77,9 @@ if [[ -n "$branch" ]] && git -C "$repo" rev-parse --verify --quiet "refs/heads/$
     exit 2
   fi
 fi
+
+# Fail before writing anything when the clone's or the worktree's disk is nearly full.
+"$here/scripts/free-space.sh" --for "building the series" "$repo" ${worktree:+"$worktree"}
 
 base="$(tr -d '[:space:]' < "$here/BASE")"
 if ! git -C "$repo" rev-parse --verify --quiet "$base^{commit}" >/dev/null; then

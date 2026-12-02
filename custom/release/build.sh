@@ -26,6 +26,8 @@
 # Version: <upstream version>+oss<BASE:8>.p<patches commit:7>, e.g.
 # 0.20.0.dev0+oss65be0f24.p0123abc; a set's ends in .<set>, e.g.
 # 0.20.0.dev0+oss65be0f24.p0123abc.fixes. Needs uv, node 22 and pnpm (web UI).
+# Stops before building when the disk holding --out or --tree has less than
+# $CUSTOM_MIN_FREE_GB GB free (default 20; 0 turns the check off).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"  # custom/
@@ -103,6 +105,9 @@ if [[ "$names_only" == 1 ]]; then
   exit 0
 fi
 echo "building $version ($tag) from custom ${custom:0:12}" >&2
+# Wheels and the image context go to --out; the web UI build and its
+# node_modules go into the tree.
+"$here/scripts/free-space.sh" --for "building the install set" "$out" "$tree"
 
 rel="$out/release"
 rm -rf "$rel" "$out/image"
