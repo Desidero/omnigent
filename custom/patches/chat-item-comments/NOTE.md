@@ -1,14 +1,15 @@
 # chat-item-comments
 
 Needs: chat-item-labels
-Covers: 270dc893b8d48716
+Covers: 11ff9a3ab4b9a2f0
 
-Comment on labelled items and send the comments together as one structured
-message the agent answers item by item. The composer's ordinary send takes the
-unsent drafts along with the typed message; commands and `!` shell inputs go
-alone, and the tray's menu sends only the comments or only the message.
+Reply to labelled items in their cards, like comments on a document, and send
+the replies together as one structured message the agent answers item by item.
+A reply typed in an item's card is saved as a comment draft as it is typed and
+shows there as pending; the composer's one send button takes the drafts along
+with the typed message, or alone; commands and `!` shell inputs go alone.
 
-- **Turn on:** on by default; choose **Comment** in an item's popover.
+- **Turn on:** on by default; type in the **Reply** box of an item's card.
 - **Docs:** [Item labels in chat](../chat-item-labels.md) (Comment on items).
 - **Upstream:** not proposed yet: there is no upstream issue or pull request.
   It is prepared on `feat/chat-item-comments`, to go up together with the
@@ -16,9 +17,10 @@ alone, and the tray's menu sends only the comments or only the message.
 
 ## Must hold
 
-- Comment in an item's popover puts the composer in comment mode for that item: what was typed is set aside (a pasted chip's file as an attached file, as in a saved draft), and Enter saves the comment as a draft in the tray and never sends.
-- Outside comment mode the composer's ordinary send, and the tray's send button, send every draft and the typed message (as a `#### General` section) as one user message through the normal send path, so it queues like any message, and Mod+Enter with Always steer on queues it behind the turn. Sections follow the order the items were defined, and comments are numbered only when an item has several.
-- A slash command, skill or `!` shell input goes alone and leaves the drafts in the tray; the tray's menu sends only the comments or only the message.
+- An item's card ends with a reply box that never takes focus on its own; what is typed there is saved as that item's draft as it is typed (closing the card keeps it), Reply or Mod+Enter leaves it pending in the card with Edit and Delete, and the box scrolls into view when focused and as a phone keyboard resizes the viewport.
+- The card's paperclip puts the composer in comment mode for that item (for files, pastes and tags): what was typed is set aside, and Enter saves the comment as a draft in the tray and never sends.
+- Outside comment mode the composer's send, its only send button, sends every draft and the typed message (as a `#### General` section) as one user message through the normal send path, so it queues like any message, and Mod+Enter with Always steer on queues it behind the turn; with nothing typed it sends just the drafts. Sections follow the order the items were defined, and comments are numbered only when an item has several.
+- A slash command, skill or `!` shell input goes alone and leaves the drafts in the tray. The tray has no send button.
 - Sent comments are stored nowhere new: the label index parses them back out of user messages, so `parseItemCommentMessage` must read what `buildItemCommentMessage` writes. A comment heading counts as a mention but leaves the item open or closed as it was.
 - Drafts stay in the browser (localStorage per session, synced between tabs, attachment bytes in IndexedDB). Submitted drafts are kept until the message posts; a cancelled, edited, failed or orphaned send puts them back as drafts.
 - Web only, with no server, protocol or schema change, apart from the reply rule added to the item-label instruction: answer each commented item by its label, and a comment on a closed item does not reopen it.
@@ -30,6 +32,7 @@ alone, and the tray's menu sends only the comments or only the message.
 - `web/src/lib/itemCommentDrafts.ts`: `markItemCommentsSubmitted`, `completeItemCommentSubmission`, `restoreItemCommentSubmission`
 - `web/src/pages/ChatPage.tsx`: `sendsWithoutCommentDrafts`
 - `web/src/components/composer/ItemCommentTray.tsx`: `ItemCommentTray`, `ItemCommentModeHeader`
+- `web/src/components/chat/ItemReplyBox.tsx`: `ItemReplyBox`
 
 ## Tests
 
@@ -37,4 +40,6 @@ alone, and the tray's menu sends only the comments or only the message.
 - `web/src/hooks/useItemCommentMode.test.tsx`
 - `web/src/pages/ChatPage.composer.test.tsx`
 - `web/src/lib/itemCommentDrafts.test.ts`
+- `web/src/components/chat/ItemReplyBox.test.tsx`
+- `web/src/components/blocks/ChatMarkdown.itemLabels.test.tsx`
 - `tests/e2e_ui/chat/test_item_label_chips.py::test_item_comments_submit_together_and_thread_in_popover`

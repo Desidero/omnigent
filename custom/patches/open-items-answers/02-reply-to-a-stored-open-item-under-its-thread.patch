@@ -1,0 +1,536 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Wed, 2 Dec 2026 05:31:57 +0000
+Subject: [PATCH] feat(web): reply to a stored open item under its thread
+
+A stored item's card reads as a thread: the item, then the store's
+replies. With chat-item-comments' reply box, the reply belongs right
+under that thread, before the folded chat excerpt, rather than at the end
+of the card, and the expanded panel row needs the same box instead of
+links that moved to the composer.
+
+The card puts the item's pending replies and the reply box after the
+stored thread. The expanded row in the Open items panel shows them too,
+in place of its Comment and "Comment and close" links (its paperclip still
+takes a comment to the composer). Comment and close sits beside Reply,
+once the item has a reply to send, on a stored item that is not closed; a
+new reply follows the item's choice, as comments in comment mode already
+did. The composer's comment requests no longer carry a close flag, since
+nothing asks for one.
+
+Not upstream yet: it follows the open items store, proposed with it;
+drop this copy once it merges.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ docs/open-items.md                            | 23 +++++---
+ feature-map/open-items.md                     |  5 +-
+ .../blocks/ChatMarkdown.storedItems.test.tsx  | 57 ++++++++++++++++++-
+ web/src/components/blocks/ChatMarkdown.tsx    | 32 ++++++-----
+ web/src/components/chat/ItemReplyBox.tsx      |  9 ++-
+ .../components/chat/ItemReplyCloseToggle.tsx  | 41 +++++++++++++
+ .../chat/StoredOpenItemsPanel.test.tsx        | 44 ++++++++++----
+ .../components/chat/StoredOpenItemsPanel.tsx  | 36 +++++-------
+ web/src/hooks/useItemCommentMode.test.tsx     |  2 +-
+ web/src/hooks/useItemCommentMode.ts           |  8 +--
+ web/src/lib/itemCommentDrafts.ts              |  2 -
+ 11 files changed, 192 insertions(+), 67 deletions(-)
+ create mode 100644 web/src/components/chat/ItemReplyCloseToggle.tsx
+
+diff --git a/docs/open-items.md b/docs/open-items.md
+index 94749c3d8a783ff32cb8018be5255c3e1f0772b6..91f41fdc333714bc50fe7f33349c9dbd1535163d 100644
+--- a/docs/open-items.md
++++ b/docs/open-items.md
+@@ -120,8 +120,14 @@ stays current as the agent raises and closes them.
+   as closed by a person with the resolution "Closed from the Open items panel";
+   expanded, you can write the resolution yourself, **Reopen** a closed item, or
+   **Set topic**. The agent sees every change in `sys_open_items_list`.
+-- **Comments join the thread:** with [comments on items](chat-item-labels.md#comment-on-items),
+-  an expanded item also offers **Comment**. When you send a "Comments on N
++- **Reply in the thread:** with [comments on items](chat-item-labels.md#comment-on-items),
++  a stored item's card and its expanded panel row end with a **Reply to Q7…**
++  box under the thread. What you type there is saved as you go as a comment
++  draft on the item (closing the card or the panel keeps it) and shows under
++  the thread as pending, **sent with your next message**; **Reply** finishes
++  it. The composer's send takes every pending reply along with whatever you
++  typed, or alone when you typed nothing.
++- **Comments join the thread:** when you send a "Comments on N
+   items" message, the browser first records each stored item's comments in
+   its thread (`POST …/open-items/replies`, named after the message so sending
+   it again records nothing new), then sends the message as one turn: an open
+@@ -134,17 +140,18 @@ stays current as the agent raises and closes them.
+   link item (as a link that opens the way the Links list does), its detail and
+   links. Then come its thread from the store (your comments and the agent's
+   replies, each once) and how it was closed, the resolution left out when it
+-  only repeats the last reply, and last, folded under **In the conversation**,
+-  the chat block where its label first appears in the loaded messages.
++  only repeats the last reply, then your pending replies and the reply box,
++  and last, folded under **In the conversation**, the chat block where its
++  label first appears in the loaded messages.
+   Replies and closing sentences in the chat text are not read for it.
+ - **Record:** a chip of a label written only in the chat (one the server does
+   not hold, of a letter it uses) says so and offers **Record** to a person who
+   can comment, which stores it under its own label as **Import** does. Nothing
+   is recorded from the chat unless someone asks.
+-- **Comment and close:** on a stored item that is not closed, the comment's
+-  header card offers **Comment and close** (on a phone, **Close**), the
+-  tray's ✓ switches it per item, and an expanded panel row offers it next to
+-  **Comment**. The item is marked **closes when sent** in the panel and
++- **Comment and close:** on a stored item that is not closed, once it has a
++  reply to send, **Comment and close** (on a phone, **Close**) appears beside
++  **Reply** in its card and its expanded panel row; the composer's comment-mode
++  card offers it too, and the tray's ✓ switches it per item. The item is marked **closes when sent** in the panel and
+   **closes** in the tray until the message goes. The message tells the agent
+   with a heading ending `(closed by me)`; just before it goes, the comment is
+   recorded and the item is closed by you (`PATCH …/open-items`, `closed_by`
+diff --git a/feature-map/open-items.md b/feature-map/open-items.md
+index 4e1904b899fefe0a9ad725d54d25075e8ec5b76b..da64beac1a91f20f46921138a6b6624d8885642c 100644
+--- a/feature-map/open-items.md
++++ b/feature-map/open-items.md
+@@ -16,7 +16,8 @@ A session's agent creates the questions, risks, findings and follow-ups it raise
+ - `items-user-change`: a person with edit access closes (one tap, or with a resolution), reopens and retopics stored items from the panel; the expanded row shows the stored thread.
+ - `items-comment-replies`: sending a "Comments on N items" message first records each stored item's comments in its thread (once per message), so it shows answered; a failed or slow record never holds or changes the message.
+ - `items-card`: a stored item's chip opens a card that leads with the stored item (raised time, title, a link item's URL as a link, detail, links), then the store's thread and resolution, each once, then the chat excerpt folded; a chat-only label's chip shows its chat block and offers **Record**.
+-- `items-comment-close`: **Comment and close**, chosen per item in comment mode (header card, tray ✓, panel row), marks the item's heading `(closed by me)` and, before the message goes, closes it as the user with the comment as its resolution; only on stored items that are not closed.
++- `items-reply-in-card`: a stored item's card and its expanded panel row end with a reply box under the thread; typing saves the item's comment draft as it goes, shown under the thread as pending until the composer's send takes it along; the box never takes focus on its own and stays in view above a phone keyboard.
++- `items-comment-close`: **Comment and close**, chosen per item (beside Reply in the card and the panel row once there is a reply, the comment-mode header card, tray ✓), marks the item's heading `(closed by me)` and, before the message goes, closes it as the user with the comment as its resolution; only on stored items that are not closed.
+ 
+ ## How to get to it (user POV)
+ 
+@@ -33,7 +34,7 @@ Preconditions: a local server and runner from this checkout; any harness.
+ 
+ - Store (labels under concurrency, retries, imported labels, caps, close and reopen, reply threads, list filters, session delete, the migration that drops the retired chat notes table): `tests/stores/test_open_items_store.py`. Set `OMNIGENT_TEST_DB_URI` to run it on PostgreSQL or CockroachDB.
+ - Routes, permissions, the live event, `/v1/info` and the bundle header, and the runner's tool handlers through the real routes: `tests/server/routes/test_open_items_routes.py::test_the_agents_tools_raise_update_and_list_through_the_runner`.
+-- Answers from comments (web): `web/src/lib/openItemAnswers.test.ts`, `web/src/hooks/useItemCommentMode.test.tsx`. Human check: with an open stored item, choose **Comment** on its chip or in its expanded panel row, send the comment; the item moves to **Answered** with your text under it, and the badge drops by one. With **Comment and close** on, the row says **closes when sent** before sending and the item moves to **Closed** with your comment as its resolution after.
++- Answers from comments (web): `web/src/lib/openItemAnswers.test.ts`, `web/src/hooks/useItemCommentMode.test.tsx`; the reply box under the thread: `web/src/components/blocks/ChatMarkdown.storedItems.test.tsx`, `web/src/components/chat/StoredOpenItemsPanel.test.tsx`. Human check: with an open stored item, type a reply in the box under the thread of its chip's card or its expanded panel row, tap **Reply**, close the card, and press the composer's send with nothing typed; the item moves to **Answered** with your text under it, and the badge drops by one. With **Comment and close** on, the row says **closes when sent** before sending and the item moves to **Closed** with your comment as its resolution after. On a phone, opening a card leaves the keyboard down until you tap the box, and the box stays above the keyboard.
+ - Registration, the native relay and an older server: `tests/runner/test_open_items_tool_dispatch.py`, `tests/runner/test_tool_groups_surface.py`, `tests/runner/test_runner_entry.py::test_runner_keeps_open_items_tools_only_when_the_server_stores_them`.
+ - Codex approval: `tests/harnesses/codex_native/app_server/test_session_profiles.py::test_the_open_items_tools_run_without_a_prompt_and_no_other_tool_is_added`.
+ - Instruction text: `tests/runtime/test_prompt.py::test_stored_items_guidance_follows_the_open_items_tool_group`, `::test_stored_items_guidance_names_the_tools_and_never_strikes_labels`.
+diff --git a/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx b/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx
+index 561d15d081ed68b90b3b3764e2f875c5b1b4a9b4..e80f2dfd95dc5923cdb2b2b3349453d23f8f14c7 100644
+--- a/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx
++++ b/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx
+@@ -1,5 +1,6 @@
+ // A stored item's chip previews the stored item and its thread, each reply once,
+-// never sentences found in the chat; a label only in the chat offers Record.
++// never sentences found in the chat, and continues the thread with a reply box;
++// a label only in the chat offers Record.
+ 
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+@@ -7,9 +8,11 @@ import { MemoryRouter } from "react-router-dom";
+ import { afterEach, describe, expect, it, vi } from "vitest";
+ import { buildItemCommentMessage, scanItemLabelSource } from "@/lib/itemComments";
+ import {
++  getItemCommentState,
+   registerItemCommentComposer,
+   resetItemCommentDraftsForTests,
+ } from "@/lib/itemCommentDrafts";
++import { publishStoredOpenItems, resetClosableItemLabelsForTests } from "@/lib/openItemAnswers";
+ import {
+   ItemLabelIndexContext,
+   ItemLabelMessageContext,
+@@ -41,6 +44,8 @@ afterEach(() => {
+   fetchMock.mockReset();
+   toastMock.mockReset();
+   resetItemCommentDraftsForTests();
++  resetClosableItemLabelsForTests();
++  localStorage.clear();
+ });
+ 
+ const DEFINING: ItemLabelSource = {
+@@ -139,11 +144,59 @@ describe("a stored item's chip", () => {
+     );
+     const context = screen.getByTestId("item-chat-context") as HTMLDetailsElement;
+     expect(context.open).toBe(false);
+-    expect(summary.compareDocumentPosition(context) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++    expect(
++      summary.compareDocumentPosition(context) & Node.DOCUMENT_POSITION_FOLLOWING,
++    ).toBeTruthy();
+     expect(context.textContent).toContain("In the conversation · Agent");
+     expect(context.textContent).toContain("for you to read");
+   });
+ 
++  it("continues the thread with a reply box, then the folded chat excerpt", async () => {
++    const unregister = registerItemCommentComposer(SESSION_ID);
++    const stored = storedItem("Q1", {
++      replies: [{ author: "agent", text: "Per user, I think.", at: 1_764_100_200 }],
++    });
++    publishStoredOpenItems(SESSION_ID, [stored]);
++    renderChip("Recap: [Q1].", mergeStoredOpenItems(chatIndex(), [stored]));
++    fireEvent.click(await screen.findByRole("button", { name: /Show item Q1/ }));
++
++    const thread = await screen.findByTestId("open-item-reply");
++    const box = screen.getByRole("textbox", { name: "Reply to Q1" });
++    const context = screen.getByTestId("item-chat-context");
++    expect(thread.compareDocumentPosition(box) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++    expect(box.compareDocumentPosition(context) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++    expect(document.activeElement).not.toBe(box);
++    // Comment and close shows once there is a reply to send.
++    expect(screen.queryByRole("button", { name: "Comment and close" })).toBeNull();
++
++    fireEvent.change(box, { target: { value: "Yes, per user." } });
++    fireEvent.click(screen.getByRole("button", { name: "Comment and close" }));
++    fireEvent.click(screen.getByRole("button", { name: "Reply" }));
++    const pending = screen.getByTestId("item-comment-draft");
++    expect(pending.compareDocumentPosition(box) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++    expect(getItemCommentState(SESSION_ID).drafts).toMatchObject([
++      { label: "Q1", text: "Yes, per user.", closes: true },
++    ]);
++    expect(screen.getByRole("button", { name: "Comment and close" })).toHaveAttribute(
++      "aria-pressed",
++      "true",
++    );
++    unregister();
++  });
++
++  it("offers no Comment and close on a closed stored item", async () => {
++    const unregister = registerItemCommentComposer(SESSION_ID);
++    const stored = storedItem("Q1", { status: "closed", closed_by: "agent", resolution: "Done" });
++    publishStoredOpenItems(SESSION_ID, [stored]);
++    renderChip("Recap: [Q1].", mergeStoredOpenItems(chatIndex(), [stored]));
++    fireEvent.click(await screen.findByRole("button", { name: /Show item Q1/ }));
++    fireEvent.change(await screen.findByRole("textbox", { name: "Reply to Q1" }), {
++      target: { value: "Thanks." },
++    });
++    expect(screen.queryByRole("button", { name: "Comment and close" })).toBeNull();
++    unregister();
++  });
++
+   it("stays open when the chat struck its label but the store keeps it open", async () => {
+     const index = mergeStoredOpenItems(chatIndex(), [storedItem("Q1"), storedItem("R1")]);
+     renderChip("Recap: [Q1].", index);
+diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
+index b9f113908a307cb73b26aaa35cc7da20ac08fb15..72a4afb95c09d42becf98c7083ef7d64af089ead 100644
+--- a/web/src/components/blocks/ChatMarkdown.tsx
++++ b/web/src/components/blocks/ChatMarkdown.tsx
+@@ -80,6 +80,7 @@ import {
+   useItemCommentState,
+ } from "@/lib/itemCommentDrafts";
+ import { ItemReplyBox, type ItemReplyBoxHandle } from "@/components/chat/ItemReplyBox";
++import { ItemReplyCloseToggle } from "@/components/chat/ItemReplyCloseToggle";
+ import { getCurrentAuthorId } from "@/lib/identity";
+ import { SessionImage } from "@/components/SessionImage";
+ import { Button } from "@/components/ui/button";
+@@ -873,7 +874,8 @@ function RecordChatItem({ item, sessionId }: { item: ItemLabelEntry; sessionId:
+  * then its replies and resolution, each once, then the chat block it came up
+  * in, folded. A label only in the chat shows its defining block, the comments
+  * sent on it (with the agent's reply to each) and how the chat closed it.
+- * Then this browser's pending replies and a box to write one.
++ * This browser's pending replies and a box to write one follow a stored
++ * item's thread, or come last.
+  */
+ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: () => void }) {
+   const { label, source, closedBy, comments } = item;
+@@ -897,6 +899,20 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
+     });
+   };
+   const replyBox = useRef<ItemReplyBoxHandle>(null);
++  // A stored item's replies continue its thread; a chat-only label's come last.
++  const reply = sessionId !== null && (canComment || itemDrafts.length > 0) && (
++    <section aria-label="Reply" className={POPOVER_SECTION_CLASS}>
++      <ItemReplyBox
++        ref={replyBox}
++        sessionId={sessionId}
++        label={label}
++        title={itemCommentTitle(source.text, label)}
++        canReply={canComment}
++        onOpenInComposer={onClose}
++        actions={<ItemReplyCloseToggle sessionId={sessionId} label={label} />}
++      />
++    </section>
++  );
+   return (
+     <div
+       className="flex flex-col gap-2"
+@@ -932,6 +948,7 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
+           <StoredItemThread item={stored} messageId={source.messageId} markdown={threadMarkdown} />
+         </section>
+       )}
++      {stored && reply}
+       {stored && (
+         <details data-testid="item-chat-context" className={POPOVER_SECTION_CLASS}>
+           <summary className="cursor-pointer text-xs text-muted-foreground">
+@@ -1007,18 +1024,7 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
+           )}
+         </div>
+       )}
+-      {sessionId !== null && (canComment || itemDrafts.length > 0) && (
+-        <section aria-label="Reply" className={POPOVER_SECTION_CLASS}>
+-          <ItemReplyBox
+-            ref={replyBox}
+-            sessionId={sessionId}
+-            label={label}
+-            title={itemCommentTitle(source.text, label)}
+-            canReply={canComment}
+-            onOpenInComposer={onClose}
+-          />
+-        </section>
+-      )}
++      {!stored && reply}
+     </div>
+   );
+ }
+diff --git a/web/src/components/chat/ItemReplyBox.tsx b/web/src/components/chat/ItemReplyBox.tsx
+index 587e780cd613399a44afc5faa347ff4b17fafd13..2b1a22e2118d5aea12dc1060d0cdb18df48ec94f 100644
+--- a/web/src/components/chat/ItemReplyBox.tsx
++++ b/web/src/components/chat/ItemReplyBox.tsx
+@@ -148,7 +148,14 @@ export const ItemReplyBox = forwardRef<ItemReplyBoxHandle, ItemReplyBoxProps>(fu
+     }
+     const id = editing?.id ?? newItemCommentDraftId();
+     saveItemCommentDraft(sessionId, {
+-      ...(editing ?? { label, title, files: [], createdAt: Date.now() }),
++      // A new reply follows the item's "Comment and close" choice.
++      ...(editing ?? {
++        label,
++        title,
++        files: [],
++        createdAt: Date.now(),
++        ...(itemDrafts.some((d) => !d.submissionId && d.closes) ? { closes: true } : {}),
++      }),
+       id,
+       text: next,
+     });
+diff --git a/web/src/components/chat/ItemReplyCloseToggle.tsx b/web/src/components/chat/ItemReplyCloseToggle.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..0fe076eee626bd6ae26aa670479e0e9016133ade
+--- /dev/null
++++ b/web/src/components/chat/ItemReplyCloseToggle.tsx
+@@ -0,0 +1,41 @@
++import { CircleCheckIcon } from "lucide-react";
++import { useItemCommentState } from "@/lib/itemCommentDrafts";
++import { setItemCommentsClose, useClosableItemLabels } from "@/lib/openItemAnswers";
++import { cn } from "@/lib/utils";
++
++/**
++ * "Comment and close" beside an item card's Reply: whether sending the item's
++ * pending replies also closes it. Offered on a stored item that is not
++ * closed, once it has a reply to send.
++ */
++export function ItemReplyCloseToggle({ sessionId, label }: { sessionId: string; label: string }) {
++  const closable = useClosableItemLabels(sessionId).has(label);
++  const { drafts } = useItemCommentState(sessionId);
++  const unsent = drafts.filter((draft) => draft.label === label && !draft.submissionId);
++  if (!closable || unsent.length === 0) return null;
++  const closes = unsent.some((draft) => draft.closes);
++  return (
++    <button
++      type="button"
++      aria-pressed={closes}
++      aria-label="Comment and close"
++      data-testid="item-reply-close-toggle"
++      title={
++        closes
++          ? `Sending closes ${label} with your reply; tap to only reply`
++          : `Close ${label} with your reply when it is sent`
++      }
++      onClick={() => setItemCommentsClose(sessionId, label, !closes)}
++      className={cn(
++        "flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-xs max-md:min-h-9",
++        closes
++          ? "border-success/40 bg-success/15 font-medium text-success"
++          : "border-border text-muted-foreground hover:text-foreground",
++      )}
++    >
++      <CircleCheckIcon className="size-3.5" aria-hidden="true" />
++      <span className="max-sm:hidden">Comment and close</span>
++      <span className="sm:hidden">Close</span>
++    </button>
++  );
++}
+diff --git a/web/src/components/chat/StoredOpenItemsPanel.test.tsx b/web/src/components/chat/StoredOpenItemsPanel.test.tsx
+index 8facc35862a2336c4c998058739129a2104e3050..b48ec54c5a56b562b964f6f21e3f9817ed6c5279 100644
+--- a/web/src/components/chat/StoredOpenItemsPanel.test.tsx
++++ b/web/src/components/chat/StoredOpenItemsPanel.test.tsx
+@@ -15,6 +15,7 @@ vi.mock(import("@/lib/identity"), async (importOriginal) => ({
+ 
+ import { TooltipProvider } from "@/components/ui/tooltip";
+ import {
++  getItemCommentState,
+   registerItemCommentComposer,
+   resetItemCommentDraftsForTests,
+   saveItemCommentDraft,
+@@ -279,7 +280,7 @@ describe("the Open items panel on a server that stores them", () => {
+     expect(within(panel).queryByText("chat only")).toBeNull();
+   });
+ 
+-  it("starts a comment on a stored item from its details, closing the panel", () => {
++  it("replies to a stored item in its details, and takes a reply to the composer", () => {
+     const unregister = registerItemCommentComposer("conv_1");
+     let request: ReturnType<typeof useItemCommentRequest> = null;
+     function RequestProbe() {
+@@ -290,22 +291,29 @@ describe("the Open items panel on a server that stores them", () => {
+     renderPanel(["Nothing labelled."], [storedItem("Q7", { title: "Cache rows?" })]);
+     const panel = openPanel();
+     fireEvent.click(within(panel).getByRole("button", { name: "Item Q7" }));
+-    fireEvent.click(within(panel).getByRole("button", { name: "Comment" }));
++    expect(within(panel).queryByRole("button", { name: "Comment" })).toBeNull();
++    const box = within(panel).getByRole("textbox", { name: "Reply to Q7" });
++    expect(document.activeElement).not.toBe(box);
++
++    fireEvent.change(box, { target: { value: "Per user." } });
++    expect(getItemCommentState("conv_1").drafts).toMatchObject([
++      { label: "Q7", title: "Cache rows?", text: "Per user." },
++    ]);
++    fireEvent.click(within(panel).getByRole("button", { name: "Reply" }));
++    expect(within(panel).getByTestId("item-comment-draft").textContent).toContain("Per user.");
++
++    fireEvent.click(
++      within(panel).getByRole("button", { name: "Write in the composer, to attach files" }),
++    );
+     expect(request).toMatchObject({ label: "Q7", title: "Cache rows?" });
+-    expect(request).not.toHaveProperty("closes");
+     expect(screen.queryByTestId("session-items-panel")).toBeNull();
+     unregister();
+     resetItemCommentDraftsForTests();
++    localStorage.clear();
+   });
+ 
+   it("offers Comment and close on a stored item that is not closed, and marks closing rows", () => {
+     const unregister = registerItemCommentComposer("conv_1");
+-    let request: ReturnType<typeof useItemCommentRequest> = null;
+-    function RequestProbe() {
+-      request = useItemCommentRequest("conv_1");
+-      return null;
+-    }
+-    render(<RequestProbe />);
+     saveItemCommentDraft("conv_1", {
+       id: "d1",
+       label: "Q8",
+@@ -330,11 +338,25 @@ describe("the Open items panel on a server that stores them", () => {
+         .find((element) => element.dataset.label === label)!;
+     expect(within(row("Q8")).getByText("closes when sent")).toBeTruthy();
+     expect(within(row("Q7")).queryByText("closes when sent")).toBeNull();
++
++    // Offered once there is a reply to send, and a new reply follows the choice.
+     fireEvent.click(within(panel).getByRole("button", { name: "Item Q7" }));
+-    fireEvent.click(within(panel).getByRole("button", { name: "Comment and close" }));
+-    expect(request).toMatchObject({ label: "Q7", title: "Cache rows?", closes: true });
++    expect(within(panel).queryByRole("button", { name: "Comment and close" })).toBeNull();
++    const box = within(panel).getByRole("textbox", { name: "Reply to Q7" });
++    fireEvent.change(box, { target: { value: "Per user." } });
++    const toggle = within(panel).getByRole("button", { name: "Comment and close" });
++    expect(toggle).toHaveAttribute("aria-pressed", "false");
++    fireEvent.click(toggle);
++    expect(toggle).toHaveAttribute("aria-pressed", "true");
++    expect(within(row("Q7")).getByText("closes when sent")).toBeTruthy();
++    fireEvent.click(within(panel).getByRole("button", { name: "Reply" }));
++    fireEvent.change(box, { target: { value: "And capped." } });
++    const q7 = getItemCommentState("conv_1").drafts.filter((draft) => draft.label === "Q7");
++    expect(q7.map((draft) => draft.closes)).toEqual([true, true]);
++
+     unregister();
+     resetItemCommentDraftsForTests();
++    localStorage.clear();
+   });
+ 
+   it("offers no changes to a viewer without edit access", () => {
+diff --git a/web/src/components/chat/StoredOpenItemsPanel.tsx b/web/src/components/chat/StoredOpenItemsPanel.tsx
+index aa70b0f8420ce58d0b2346430d2e772b5a47e7ca..e665c60f808ba01070a2f1f086774a7b6fd72a25 100644
+--- a/web/src/components/chat/StoredOpenItemsPanel.tsx
++++ b/web/src/components/chat/StoredOpenItemsPanel.tsx
+@@ -9,7 +9,9 @@ import { OpenItemsPanel, useDismissedItems } from "@/components/chat/OpenItemsPa
+ import { StoredItemThread } from "@/components/chat/StoredItemThread";
+ import { Button } from "@/components/ui/button";
+ import { useCanEdit } from "@/hooks/usePermissions";
+-import { requestItemComment, useCanCommentOnItems } from "@/lib/itemCommentDrafts";
++import { ItemReplyBox } from "@/components/chat/ItemReplyBox";
++import { ItemReplyCloseToggle } from "@/components/chat/ItemReplyCloseToggle";
++import { useCanCommentOnItems } from "@/lib/itemCommentDrafts";
+ import { useItemCommentClosingLabels } from "@/lib/openItemAnswers";
+ import {
+   useImportChatItems,
+@@ -158,6 +160,16 @@ function RowDetails({
+         <p className="text-muted-foreground">{row.title}</p>
+       )}
+       {item && <StoredItemFacts item={item} messageId={messageId ?? null} />}
++      {canComment && sessionId !== null && (
++        // Replies sent on a stored item are recorded in its thread once they post.
++        <ItemReplyBox
++          sessionId={sessionId}
++          label={row.label}
++          title={row.title}
++          canReply
++          actions={<ItemReplyCloseToggle sessionId={sessionId} label={row.label} />}
++        />
++      )}
+       <div className="flex flex-wrap items-center gap-2">
+         {messageId && (
+           <button
+@@ -174,28 +186,6 @@ function RowDetails({
+             Show in conversation
+           </button>
+         )}
+-        {canComment && sessionId !== null && (
+-          // Comments sent on a stored item are recorded as its answers once they post.
+-          <button
+-            type="button"
+-            className="text-xs text-link hover:underline"
+-            onClick={() => requestItemComment(sessionId, { label: row.label, title: row.title })}
+-          >
+-            Comment
+-          </button>
+-        )}
+-        {canComment && sessionId !== null && item && item.status !== "closed" && (
+-          // Closes the item with the comment once the message posts.
+-          <button
+-            type="button"
+-            className="text-xs text-link hover:underline"
+-            onClick={() =>
+-              requestItemComment(sessionId, { label: row.label, title: row.title, closes: true })
+-            }
+-          >
+-            Comment and close
+-          </button>
+-        )}
+         {item && canEdit && item.status !== "closed" && (
+           <form
+             className="flex min-w-0 flex-1 items-center gap-1"
+diff --git a/web/src/hooks/useItemCommentMode.test.tsx b/web/src/hooks/useItemCommentMode.test.tsx
+index b3d6ac80d77064b53c5c734ccb4569569692b554..05c57ef82a42f2343ca94b25db5a1aa089430e08 100644
+--- a/web/src/hooks/useItemCommentMode.test.tsx
++++ b/web/src/hooks/useItemCommentMode.test.tsx
+@@ -415,7 +415,7 @@ describe("useItemCommentMode", () => {
+     recordAnswers.mockClear();
+     publishStoredOpenItems(SESSION_ID, [storedItem("R1", { status: "closed" })]);
+     const { result } = renderCommentMode();
+-    act(() => result.current.startComment({ label: "Q2", title: "Q2 title", closes: true }));
++    act(() => result.current.startComment({ label: "Q2", title: "Q2 title" }));
+     expect(result.current.target?.closes).toBe(false);
+     composer = { text: "Use the account's zone.", files: [], mentions: [], sessions: [] };
+     act(() => result.current.saveComment());
+diff --git a/web/src/hooks/useItemCommentMode.ts b/web/src/hooks/useItemCommentMode.ts
+index 0c55e24c758ee982d3f709aa258a3229d05431a5..f4cdfb9d0daa7e7fe2e2a658c8a713045720496f 100644
+--- a/web/src/hooks/useItemCommentMode.ts
++++ b/web/src/hooks/useItemCommentMode.ts
+@@ -286,12 +286,12 @@ export function useItemCommentMode({
+             (d) => d.id === next.draftId && !d.submissionId,
+           )
+         : undefined;
++      // Closing is chosen per item: a new comment follows the item's drafts.
+       const closes =
+         closableItemLabels(sessionId).has(next.label) &&
+-        (next.closes ??
+-          getItemCommentState(sessionId).drafts.some(
+-            (d) => d.label === next.label && !d.submissionId && d.closes,
+-          ));
++        getItemCommentState(sessionId).drafts.some(
++          (d) => d.label === next.label && !d.submissionId && d.closes,
++        );
+       const nextTarget = {
+         label: next.label,
+         title: next.title,
+diff --git a/web/src/lib/itemCommentDrafts.ts b/web/src/lib/itemCommentDrafts.ts
+index b322b6bca5f3269e5ce2f5cb0b03299d0f8ed246..29853a0255c431c91c6258f90981795f9473e4b9 100644
+--- a/web/src/lib/itemCommentDrafts.ts
++++ b/web/src/lib/itemCommentDrafts.ts
+@@ -75,8 +75,6 @@ export interface ItemCommentRequest {
+   title: string;
+   /** The draft to edit; a new comment when absent. */
+   draftId?: string;
+-  /** Start the comment as "Comment and close". */
+-  closes?: boolean;
+   nonce: number;
+ }
+ 

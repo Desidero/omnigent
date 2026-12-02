@@ -1,0 +1,1569 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Wed, 2 Dec 2026 05:15:49 +0000
+Subject: [PATCH] feat(web): reply to an item in its card, and send drafts with
+ the one Send
+
+Answering an item meant choosing Comment in its card, which closed the
+card and turned the composer into that comment's editor; the reply was
+written away from the item it answered. Now that a card reads as a
+thread, the reply belongs in it, as in a comment thread on a document.
+
+The card (any item chip's popover) ends with a "Reply to Q2" box. What is
+typed there is saved as the item's comment draft as it is typed, the same
+draft the composer's tray holds, so closing the card (Escape, a tap
+outside) loses nothing. Reply, or Ctrl/Cmd+Enter, finishes it: the card
+lists it under the item as pending, sent with the next message, with Edit
+(back into the box) and Delete. The box never takes focus on its own, uses
+a 16px font on phones so focusing it does not zoom, and scrolls itself
+into view when focused and as a phone keyboard resizes the viewport. A
+paperclip beside Reply still opens the composer's comment mode for the
+item, which is where files, pastes and tags can go on a comment; the
+Comment button and its "C" shortcut are gone ("C" now moves to the box).
+
+The tray above the composer loses its own send button and the menu that
+sent only the comments or only the message. The composer's send already
+sends every draft with the typed message, and with nothing typed it sends
+just the drafts, which is what "only the comments" did. The tray now says
+the drafts go with the next message. The message format ("Comments on N
+items:") and the agent's instruction are unchanged.
+
+Not upstream yet: to be proposed together with chat-item-comments and the
+labelled-items renderer; drop this copy once it merges.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ docs/chat-item-labels.md                      |  48 ++--
+ tests/e2e_ui/chat/test_item_label_chips.py    |  90 +++----
+ .../blocks/ChatMarkdown.itemLabels.test.tsx   |  70 ++++-
+ web/src/components/blocks/ChatMarkdown.tsx    |  92 ++-----
+ web/src/components/chat/ItemReplyBox.test.tsx | 163 ++++++++++++
+ web/src/components/chat/ItemReplyBox.tsx      | 248 ++++++++++++++++++
+ .../composer/ItemCommentTray.test.tsx         |  39 +--
+ .../components/composer/ItemCommentTray.tsx   |  94 +------
+ web/src/hooks/useItemCommentMode.test.tsx     |  34 ---
+ web/src/hooks/useItemCommentMode.ts           |  23 +-
+ web/src/lib/itemCommentDrafts.ts              |   5 +
+ web/src/pages/ChatPage.composer.test.tsx      |  62 +----
+ web/src/pages/ChatPage.tsx                    |  34 +--
+ 13 files changed, 601 insertions(+), 401 deletions(-)
+ create mode 100644 web/src/components/chat/ItemReplyBox.test.tsx
+ create mode 100644 web/src/components/chat/ItemReplyBox.tsx
+
+diff --git a/docs/chat-item-labels.md b/docs/chat-item-labels.md
+index dffbf892fc99a75f9d41490cf57d98ce62a72ea0..eeb5ec4c278d4ef2cf3ce57ff88aa8d164db08ca 100644
+--- a/docs/chat-item-labels.md
++++ b/docs/chat-item-labels.md
+@@ -59,33 +59,35 @@ you or the agent write them.
+ 
+ ## Comment on items
+ 
+-To answer several items at once, comment on each and send the comments
+-together, like reviewing a document:
++To answer several items at once, reply to each in its card and send the
++replies together, like comments on a document:
+ 
+ 1. Click an item's chip (in a message, in the Open items bar, or the label in
+-   its own defining message) and choose **Comment** in its popover.
+-2. The composer switches to comment mode for that item: a card names it, and
+-   whatever you had typed is set aside until you save. Attachments, paste,
+-   @-mentions of files and sessions, and dictation work as usual; a draft keeps
+-   its tags.
+-3. Press Enter or the check button to save the comment to **Comment drafts**,
+-   a tray above the composer. Drafts can be edited or deleted (with Undo), and
+-   the tray can be collapsed to one line. In comment mode, Enter always saves;
+-   it never sends.
+-4. Send as usual: outside comment mode, Enter or the composer's send button
+-   (which then reads **Send N comments + message**) sends every draft, with
+-   anything you typed as the General section, as one message. With nothing
+-   typed it sends just the drafts. The tray's own **Send N comments** button
+-   does the same, also from comment mode. It queues like any message while the
+-   agent is busy, and a failed or cancelled send puts the drafts back.
++   its own defining message). Its card ends with a **Reply to Q2…** box; it
++   never takes focus by itself, so on a phone the keyboard stays down until
++   you tap it, and the card keeps the box in view above the keyboard.
++2. Type the reply. It is saved as you type, as a comment draft on that item,
++   so closing the card (Escape, or a tap outside) keeps it. **Reply** (or
++   Ctrl/⌘+Enter) finishes it: the card lists it under the item as pending,
++   **sent with your next message**, with **Edit** (back into the box) and
++   **Delete** (with Undo). Enter adds a line.
++3. To attach files, paste, or tag files and sessions in a comment, use the
++   paperclip beside **Reply**: the card closes and the composer switches to
++   comment mode for that item. A card there names the item, and whatever you
++   had typed is set aside until you save. Enter or the check button saves the
++   comment as a draft; in comment mode Enter never sends.
++4. Drafts collect in **Comment drafts**, a one-line tray above the composer
++   that says they go with your next message; expanded, it lists them with
++   edit (in the composer) and delete. The tray has no send button of its own.
++5. Send as usual: Enter or the composer's send button (which then reads
++   **Send N comments + message**) sends every draft, with anything you typed
++   as the General section, as one message. With nothing typed it sends just
++   the drafts. It queues like any message while the agent is busy, and a
++   failed or cancelled send puts the drafts back.
+ 
+ A slash command or skill (including `/btw` and `/side`) or a `!` shell input
+-always goes on its own and leaves the drafts in the tray. To send only one
+-part, open the **⋯** menu beside the tray's send button (shown once you have
+-typed something): **Send comments only** leaves what you typed in the
+-composer, and **Send message only** sends what you typed and keeps the drafts.
+-File review comments attached to the composer go in the General section, after
+-the typed message.
++always goes on its own and leaves the drafts in the tray. File review comments
++attached to the composer go in the General section, after the typed message.
+ 
+ The message is plain markdown that the agent is instructed to answer item by
+ item:
+diff --git a/tests/e2e_ui/chat/test_item_label_chips.py b/tests/e2e_ui/chat/test_item_label_chips.py
+index 7769081c819bb117c0b84140f0f3f9d151e9791c..9b57954ee0843f67054c5cb6a125995b51ffeefa 100644
+--- a/tests/e2e_ui/chat/test_item_label_chips.py
++++ b/tests/e2e_ui/chat/test_item_label_chips.py
+@@ -156,12 +156,12 @@ def test_item_comments_submit_together_and_thread_in_popover(
+ ) -> None:
+     """Comments drafted on several items go out as one message and come back from the transcript.
+ 
+-    The user comments on Q2 from a later chip and on R1 from its defining
+-    message (with an attachment), types a general note, and submits. After a
+-    reload the popovers rebuild each item's thread from the transcript: the
+-    comment, its file, and the agent's reply sentence. At phone width the
+-    item's definition, the Save button and the collapsed tray's send button
+-    still fit.
++    The user replies to Q2 in its card, comments on R1 from its defining
++    message in the composer (with an attachment), types a general note, and
++    sends with the composer's send button, the only one. After a reload the
++    popovers rebuild each item's thread from the transcript: the comment, its
++    file, and the agent's reply sentence. At phone width the card's reply box
++    and the composer's send button stay in view.
+     """
+     base_url, session_id = seeded_session
+     run = uuid.uuid4().hex[:8]
+@@ -191,25 +191,24 @@ def test_item_comments_submit_together_and_thread_in_popover(
+     tray = page.get_by_test_id("item-comment-tray")
+     status = page.locator(_ASSISTANT).nth(1)
+ 
+-    # Comment on Q2 from a later mention: its definition stays readable, and
+-    # Enter saves the comment to the drafts tray, which stays collapsed.
++    # Reply to Q2 in its card, from a later mention: the reply is a draft as
++    # it is typed, and Reply leaves it pending in the card.
+     status.get_by_role("button", name="Show item Q2").click()
+-    popover.get_by_role("button", name="Comment").click()
+-    expect(comment_mode).to_contain_text("Q2")
+-    expect(comment_mode).to_contain_text("Soft-deleted rows")
+-    expect(comment_mode.get_by_role("region", name="Q2 text")).to_contain_text("drop them")
+-    composer.fill("Copy them as-is; the audit export needs them.")
+-    composer.press("Enter")
+-    expect(comment_mode).to_have_count(0)
++    reply = popover.get_by_role("textbox", name="Reply to Q2")
++    expect(reply).not_to_be_focused()
++    reply.fill("Copy them as-is; the audit export needs them.")
++    popover.get_by_role("button", name="Reply").click()
++    expect(popover.get_by_test_id("item-comment-draft")).to_contain_text("Copy them as-is")
++    page.keyboard.press("Escape")
+     expect(tray).to_contain_text("1 comment · Q2")
+     expect(tray.get_by_test_id("item-comment-draft-row")).to_have_count(0)
+     expect(status.get_by_role("button", name="Show item Q2, 1 draft")).to_be_visible()
+ 
+-    # Comment on R1 from the message that defines it, with a file attached.
++    # Comment on R1 from the message that defines it, in the composer, to attach a file.
+     notes = tmp_path / "cascade-notes.txt"
+     notes.write_text("sessions.account_id cascades to migrated events\n")
+     page.locator(_ASSISTANT).first.get_by_role("button", name="Show item R1").click()
+-    popover.get_by_role("button", name="Comment").click()
++    popover.get_by_role("button", name="Write in the composer, to attach files").click()
+     expect(comment_mode).to_contain_text("R1")
+     composer.fill("Keep the cascade; deleting an account should remove its events.")
+     page.locator('form.chat-composer-form input[type="file"]').set_input_files(str(notes))
+@@ -218,9 +217,11 @@ def test_item_comments_submit_together_and_thread_in_popover(
+     expect(tray.get_by_test_id("item-comment-draft-row")).to_have_count(2)
+     expect(tray).to_contain_text("Copy them as-is")
+ 
+-    # A message typed alongside goes out as the General section.
++    # A message typed alongside goes out as the General section, with the
++    # composer's send button; the tray has none of its own.
+     composer.fill(f"General note {run}: the audit can resume after this.")
+-    tray.get_by_role("button", name="Send 2 comments + message").click()
++    expect(tray.get_by_role("button", name=re.compile(r"^Send"))).to_have_count(0)
++    page.get_by_role("button", name="Send 2 comments + message").click()
+     _settle(page, 3)
+     review = page.locator(_USER).last
+     expect(review).to_contain_text("Comments on 2 items")
+@@ -243,44 +244,27 @@ def test_item_comments_submit_together_and_thread_in_popover(
+     expect(popover).to_contain_text("I'll leave the cascade in place.")
+     page.keyboard.press("Escape")
+ 
+-    # Phone width: comment from the Open items panel; after a reload the tray
+-    # starts collapsed and its send button names the typed message.
++    # Phone width: reply in Q3's card, whose box stays in view while typing;
++    # after a reload the composer's send button names the draft and the message.
+     page.set_viewport_size({"width": 390, "height": 844})
+     page.goto(f"{base_url}/c/{session_id}")
+     expect(page.locator(_ASSISTANT)).to_have_count(3, timeout=15_000)
+-    page.get_by_test_id("open-items").get_by_role("button", name="Show item Q3").first.click()
+-    popover.get_by_role("button", name="Comment").click()
+-    expect(comment_mode).to_be_in_viewport()
+-    definition = comment_mode.get_by_role("region", name="Q3 text")
+-    expect(definition).to_contain_text("Renaming touches 14 indexes")
+-    assert (definition.bounding_box() or {"height": 999})["height"] <= 844 / 3 + 1
+-    composer.fill("Keep our naming.")
+-    save = page.get_by_role("button", name="Save comment")
+-    expect(save).to_be_in_viewport()
+-    # The save button stays inside the composer on narrow phones.
+-    composer_form = save.locator("xpath=ancestor::form[1]")
+-    for width in (430, 375, 320):
+-        page.set_viewport_size({"width": width, "height": 844})
+-        save_box, form_box = save.bounding_box(), composer_form.bounding_box()
+-        assert save_box is not None and form_box is not None
+-        assert save_box["x"] + save_box["width"] <= form_box["x"] + form_box["width"]
+-        assert form_box["x"] + form_box["width"] <= width
+-    page.set_viewport_size({"width": 390, "height": 844})
+-    save.click()
++    page.locator(_ASSISTANT).first.get_by_role("button", name="Show item Q3").click()
++    reply = popover.get_by_role("textbox", name="Reply to Q3")
++    expect(reply).not_to_be_focused()
++    reply.click()
++    reply.fill("Keep our naming.")
++    expect(reply).to_be_in_viewport()
++    expect(popover.get_by_role("button", name="Reply")).to_be_in_viewport()
++    page.keyboard.press("Escape")
+     page.reload()
+     expect(tray).to_contain_text("1 comment · Q3")
+     expect(tray.get_by_test_id("item-comment-draft-row")).to_have_count(0)
+     composer.fill("One more thing.")
+-    expect(tray.get_by_role("button", name="Send 1 comment + message")).to_be_in_viewport()
+-    # Collapsed or expanded, the send button stays inside the tray on narrow phones.
+-    send = tray.get_by_test_id("submit-item-comments")
+-    for expanded in (False, True):
+-        if expanded:
+-            tray.get_by_role("button", name="Show comment drafts").click()
+-            expect(tray.get_by_role("button", name="Discard all")).to_be_visible()
+-        for width in (430, 375, 320):
+-            page.set_viewport_size({"width": width, "height": 844})
+-            send_box, tray_box = send.bounding_box(), tray.bounding_box()
+-            assert send_box is not None and tray_box is not None
+-            assert send_box["x"] + send_box["width"] <= tray_box["x"] + tray_box["width"]
+-            assert tray_box["x"] + tray_box["width"] <= width
++    send = page.get_by_role("button", name="Send 1 comment + message")
++    expect(send).to_be_in_viewport()
++    for width in (430, 375, 320):
++        page.set_viewport_size({"width": width, "height": 844})
++        send_box = send.bounding_box()
++        assert send_box is not None
++        assert send_box["x"] + send_box["width"] <= width
+diff --git a/web/src/components/blocks/ChatMarkdown.itemLabels.test.tsx b/web/src/components/blocks/ChatMarkdown.itemLabels.test.tsx
+index 8ad97d4751527d12f9685d9549f25af3bacac881..ad441d78a02ca301ec42bc5b8ae53ca5ba386c99 100644
+--- a/web/src/components/blocks/ChatMarkdown.itemLabels.test.tsx
++++ b/web/src/components/blocks/ChatMarkdown.itemLabels.test.tsx
+@@ -1,6 +1,6 @@
+ // Item labels (`[Q2]`) in chat markdown: a chip previews the block that
+-// defined the item (how it was closed, its comments and unsent drafts) and
+-// offers Comment, and a transcript not using labels keeps the text as written.
++// defined the item (how it was closed, its comments and pending replies) with
++// a box to reply, and a transcript not using labels keeps the text as written.
+ 
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+@@ -112,10 +112,11 @@ describe("item labels in chat markdown", () => {
+     expect(screen.getByRole("button", { name: "Show in conversation" })).toBeTruthy();
+   });
+ 
+-  it("offers Comment only while a composer takes comments, and asks it to start one", async () => {
++  it("offers a reply box only while a composer takes comments, without focusing it", async () => {
+     renderMarkdown("Still waiting on [Q2].", "resp_later");
+     fireEvent.click(await screen.findByRole("button", { name: "Show item Q2" }));
+     await screen.findByText(/Should the cache be per-user\?/);
++    expect(screen.queryByRole("textbox", { name: "Reply to Q2" })).toBeNull();
+     expect(screen.queryByRole("button", { name: "Comment" })).toBeNull();
+     fireEvent.keyDown(screen.getByRole("button", { name: "Show in conversation" }), {
+       key: "Escape",
+@@ -125,7 +126,45 @@ describe("item labels in chat markdown", () => {
+     const unregister = registerItemCommentComposer(SESSION_ID);
+     renderMarkdown("Still waiting on [Q2].", "resp_later");
+     fireEvent.click(await screen.findByRole("button", { name: "Show item Q2" }));
+-    fireEvent.click(await screen.findByRole("button", { name: "Comment" }));
++    const box = await screen.findByRole("textbox", { name: "Reply to Q2" });
++    expect(document.activeElement).not.toBe(box);
++    expect(screen.queryByRole("button", { name: "Comment" })).toBeNull();
++    unregister();
++  });
++
++  it("saves a reply typed in the card as the item's draft and shows it pending", async () => {
++    const unregister = registerItemCommentComposer(SESSION_ID);
++    renderMarkdown("Still waiting on [Q2].", "resp_later");
++    fireEvent.click(await screen.findByRole("button", { name: "Show item Q2" }));
++    const box = await screen.findByRole("textbox", { name: "Reply to Q2" });
++
++    fireEvent.change(box, { target: { value: "Per-user, capped at 1 GB." } });
++    expect(getItemCommentState(SESSION_ID).drafts).toMatchObject([
++      { label: "Q2", title: "Should the cache be per-user?", text: "Per-user, capped at 1 GB." },
++    ]);
++    expect(screen.getAllByRole("button", { name: "Show item Q2, 1 draft" }).length).toBeGreaterThan(
++      0,
++    );
++
++    fireEvent.click(screen.getByRole("button", { name: "Reply" }));
++    expect(box).toHaveValue("");
++    const pending = screen.getByTestId("item-comment-draft");
++    expect(pending.textContent).toContain("pending, sent with your next message");
++    expect(pending.textContent).toContain("Per-user, capped at 1 GB.");
++    // Escape closes the card; the reply stays a draft.
++    fireEvent.keyDown(box, { key: "Escape" });
++    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Reply to Q2" })).toBeNull());
++    expect(getItemCommentState(SESSION_ID).drafts).toHaveLength(1);
++    unregister();
++  });
++
++  it("moves to the composer to attach files, closing the card", async () => {
++    const unregister = registerItemCommentComposer(SESSION_ID);
++    renderMarkdown("Still waiting on [Q2].", "resp_later");
++    fireEvent.click(await screen.findByRole("button", { name: "Show item Q2" }));
++    fireEvent.click(
++      await screen.findByRole("button", { name: "Write in the composer, to attach files" }),
++    );
+ 
+     expect(screen.getByTestId("comment-request").textContent).toBe(
+       "Q2|Should the cache be per-user?|",
+@@ -179,13 +218,18 @@ describe("item labels in chat markdown", () => {
+     expect(screen.getByText("Comments (1)")).toBeTruthy();
+ 
+     const draft = screen.getByTestId("item-comment-draft");
+-    expect(draft.textContent).toContain("Draft · not sent");
++    expect(draft.textContent).toContain("pending, sent with your next message");
+     expect(draft.textContent).toContain("Same rule for the archive job.");
+ 
++    // Edit loads the draft into the card's reply box, where it keeps its id.
+     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+-    expect(screen.getByTestId("comment-request").textContent).toBe(
+-      "Q2|Should the cache be per-user?|draft_1",
+-    );
++    const box = screen.getByRole("textbox", { name: "Reply to Q2" });
++    expect(box).toHaveValue("Same rule for the archive job.");
++    expect(screen.queryByTestId("item-comment-draft")).toBeNull();
++    fireEvent.change(box, { target: { value: "Same rule for the archive and export jobs." } });
++    expect(getItemCommentState(SESSION_ID).drafts).toMatchObject([
++      { id: "draft_1", text: "Same rule for the archive and export jobs." },
++    ]);
+     unregister();
+   });
+ 
+@@ -260,17 +304,17 @@ describe("item labels in chat markdown", () => {
+     const chip = await screen.findByRole("button", { name: "Show item Q2" });
+ 
+     fireEvent.pointerEnter(chip, { pointerType: "mouse" });
+-    const comment = await screen.findByRole("button", { name: "Comment" });
++    const reply = await screen.findByRole("textbox", { name: "Reply to Q2" });
+     // Focus stays put, so hovering never pulls it out of the composer.
+-    expect(document.activeElement).not.toBe(comment);
++    expect(document.activeElement).not.toBe(reply);
+     fireEvent.pointerLeave(chip, { pointerType: "mouse" });
+-    const popover = comment.closest<HTMLElement>("[data-slot=popover-content]")!;
++    const popover = reply.closest<HTMLElement>("[data-slot=popover-content]")!;
+     fireEvent.pointerEnter(popover, { pointerType: "mouse" });
+     await wait(300);
+-    expect(screen.getByRole("button", { name: "Comment" })).toBe(comment);
++    expect(screen.getByRole("textbox", { name: "Reply to Q2" })).toBe(reply);
+ 
+     fireEvent.pointerLeave(popover, { pointerType: "mouse" });
+-    await waitFor(() => expect(screen.queryByRole("button", { name: "Comment" })).toBeNull());
++    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Reply to Q2" })).toBeNull());
+     unregister();
+   });
+ 
+diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
+index 94387f70e6b991f7c6aa0fc12830cd80446fc490..e1529df435e5f9e5f1ba6adde3dcb8f6b8091c55 100644
+--- a/web/src/components/blocks/ChatMarkdown.tsx
++++ b/web/src/components/blocks/ChatMarkdown.tsx
+@@ -15,7 +15,7 @@
+ import type React from "react";
+ import { useInRouterContext } from "react-router-dom";
+ import { Link, useSearchParams } from "@/lib/routing";
+-import { useContext, useMemo } from "react";
++import { useContext, useMemo, useRef } from "react";
+ import {
+   BotIcon,
+   CopyIcon,
+@@ -23,7 +23,6 @@ import {
+   FolderIcon,
+   GitPullRequestIcon,
+   MessageSquareIcon,
+-  MessageSquarePlusIcon,
+   PaperclipIcon,
+ } from "lucide-react";
+ import { toast } from "sonner";
+@@ -76,15 +75,13 @@ import {
+ } from "@/lib/itemLabels";
+ import { itemCommentTitle } from "@/lib/itemComments";
+ import {
+-  requestItemComment,
+   useCanCommentOnItems,
+   useItemCommentDraftCounts,
+   useItemCommentState,
+ } from "@/lib/itemCommentDrafts";
+-import { deleteItemCommentDraftWithUndo } from "@/components/chat/itemCommentActions";
++import { ItemReplyBox, type ItemReplyBoxHandle } from "@/components/chat/ItemReplyBox";
+ import { getCurrentAuthorId } from "@/lib/identity";
+ import { SessionImage } from "@/components/SessionImage";
+-import { Button } from "@/components/ui/button";
+ import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
+ import { relativeTime } from "@/lib/relativeTime";
+ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+@@ -768,7 +765,8 @@ export function ItemLabelDefinition({ item }: { item: ItemLabelEntry }) {
+ 
+ /**
+  * The block that defined an item, the comments sent on it (with the agent's
+- * reply to each), this browser's unsent drafts, and how it was closed.
++ * reply to each), and how it was closed; then this browser's pending replies
++ * and a box to write one.
+  */
+ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: () => void }) {
+   const { label, source, closedBy, comments } = item;
+@@ -790,24 +788,17 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
+       return next;
+     });
+   };
+-  const startComment = (draftId?: string) => {
+-    if (sessionId === null || !canComment) return;
+-    onClose();
+-    requestItemComment(sessionId, {
+-      label,
+-      title: itemCommentTitle(source.text, label),
+-      ...(draftId ? { draftId } : {}),
+-    });
+-  };
++  const replyBox = useRef<ItemReplyBoxHandle>(null);
+   return (
+     <div
+       className="flex flex-col gap-2"
+       onKeyDown={(event) => {
+-        // "C" starts a comment, unless a field inside the popover has focus.
++        // "C" moves to the reply box, unless a field inside the popover has focus.
+         if (event.key !== "c" || event.metaKey || event.ctrlKey || event.altKey) return;
+         if ((event.target as HTMLElement).closest("input, textarea, [contenteditable]")) return;
++        if (replyBox.current === null) return;
+         event.preventDefault();
+-        startComment();
++        replyBox.current.focus();
+       }}
+     >
+       <div className={POPOVER_META_CLASS}>
+@@ -865,47 +856,6 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
+           )}
+         </section>
+       )}
+-      {itemDrafts.map((draft) => (
+-        <section
+-          key={draft.id}
+-          aria-label="Comment draft"
+-          data-testid="item-comment-draft"
+-          className={cn(POPOVER_SECTION_CLASS, "gap-1")}
+-        >
+-          <div className={POPOVER_META_CLASS}>
+-            <span className="flex items-center gap-1.5">
+-              <span aria-hidden="true" className="size-1.5 rounded-full bg-warning" />
+-              {draft.submissionId ? "Draft · sending" : "Draft · not sent"}
+-            </span>
+-            {!draft.submissionId && sessionId !== null && (
+-              <span className="flex shrink-0 items-center gap-3">
+-                {canComment && (
+-                  <button
+-                    type="button"
+-                    className={POPOVER_ACTION_CLASS}
+-                    onClick={() => startComment(draft.id)}
+-                  >
+-                    Edit
+-                  </button>
+-                )}
+-                <button
+-                  type="button"
+-                  className={POPOVER_ACTION_CLASS}
+-                  onClick={() => deleteItemCommentDraftWithUndo(sessionId, draft.id)}
+-                >
+-                  Delete
+-                </button>
+-              </span>
+-            )}
+-          </div>
+-          <p className="line-clamp-3 text-sm whitespace-pre-wrap">{draft.text}</p>
+-          {draft.files.length > 0 && (
+-            <ItemCommentAttachments
+-              files={draft.files.map((file) => ({ filename: file.name, image: false }))}
+-            />
+-          )}
+-        </section>
+-      ))}
+       {closedBy && (
+         <div className={cn(POPOVER_SECTION_CLASS, "gap-1")}>
+           <div className={POPOVER_META_CLASS}>
+@@ -925,19 +875,17 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
+           )}
+         </div>
+       )}
+-      {canComment && (
+-        <div className="flex justify-end border-t border-border pt-2">
+-          <Button
+-            type="button"
+-            size="sm"
+-            variant="outline"
+-            aria-keyshortcuts="C"
+-            onClick={() => startComment()}
+-          >
+-            <MessageSquarePlusIcon className="size-4" aria-hidden="true" />
+-            Comment
+-          </Button>
+-        </div>
++      {sessionId !== null && (canComment || itemDrafts.length > 0) && (
++        <section aria-label="Reply" className={POPOVER_SECTION_CLASS}>
++          <ItemReplyBox
++            ref={replyBox}
++            sessionId={sessionId}
++            label={label}
++            title={itemCommentTitle(source.text, label)}
++            canReply={canComment}
++            onOpenInComposer={onClose}
++          />
++        </section>
+       )}
+     </div>
+   );
+@@ -975,7 +923,7 @@ export function ItemLabelPopover({
+ 
+ /**
+  * Renders an item label as a chip whose popover previews the defining block,
+- * the item's comments and a Comment button. In the message that defines it,
++ * the item's comments and a box to reply. In the message that defines it,
+  * the chip keeps the plain badge look. Chips are struck through once the item
+  * is closed, show an amber dot while it has unsent drafts and a count of sent
+  * comments. Until the transcript uses labels, or for a label with no loaded
+diff --git a/web/src/components/chat/ItemReplyBox.test.tsx b/web/src/components/chat/ItemReplyBox.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..072762c141800212c5a913c3e0f057abb37e5987
+--- /dev/null
++++ b/web/src/components/chat/ItemReplyBox.test.tsx
+@@ -0,0 +1,163 @@
++// The item card's reply box: what is typed is the item's comment draft, a
++// finished reply waits in the list as pending, and the box stays in view
++// above a phone keyboard without ever taking focus by itself.
++
++import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import {
++  getItemCommentState,
++  markItemCommentsSubmitted,
++  resetItemCommentDraftsForTests,
++  saveItemCommentDraft,
++} from "@/lib/itemCommentDrafts";
++import { ItemReplyBox } from "./ItemReplyBox";
++
++const SESSION_ID = "conv_reply";
++
++function renderBox(canReply = true) {
++  return render(
++    <ItemReplyBox sessionId={SESSION_ID} label="Q2" title="Cache scope" canReply={canReply} />,
++  );
++}
++
++const box = () => screen.getByRole("textbox", { name: "Reply to Q2" });
++const drafts = () => getItemCommentState(SESSION_ID).drafts;
++
++let scrollIntoView: ReturnType<typeof vi.fn>;
++
++beforeEach(() => {
++  scrollIntoView = vi.fn();
++  Element.prototype.scrollIntoView = scrollIntoView as unknown as Element["scrollIntoView"];
++});
++
++afterEach(() => {
++  cleanup();
++  vi.unstubAllGlobals();
++  resetItemCommentDraftsForTests();
++  localStorage.clear();
++});
++
++describe("ItemReplyBox", () => {
++  it("saves what is typed as the item's draft and drops it when emptied", () => {
++    renderBox();
++    expect(document.activeElement).not.toBe(box());
++
++    fireEvent.change(box(), { target: { value: "Per-user." } });
++    expect(drafts()).toMatchObject([{ label: "Q2", title: "Cache scope", text: "Per-user." }]);
++    const id = drafts()[0].id;
++    fireEvent.change(box(), { target: { value: "Per-user, 1 GB." } });
++    expect(drafts()).toMatchObject([{ id, text: "Per-user, 1 GB." }]);
++    expect(screen.getByText(/Saved as a draft/)).toBeTruthy();
++    // Being written, it is not listed again as pending.
++    expect(screen.queryByTestId("item-comment-draft")).toBeNull();
++
++    fireEvent.change(box(), { target: { value: "  " } });
++    expect(drafts()).toEqual([]);
++  });
++
++  it("finishes a reply with Reply or Mod+Enter, leaving it pending", () => {
++    renderBox();
++    expect(screen.getByRole("button", { name: "Reply" })).toBeDisabled();
++    fireEvent.change(box(), { target: { value: "First." } });
++    fireEvent.click(screen.getByRole("button", { name: "Reply" }));
++    fireEvent.change(box(), { target: { value: "Second." } });
++    fireEvent.keyDown(box(), { key: "Enter", ctrlKey: true });
++
++    expect(box()).toHaveValue("");
++    expect(drafts().map((draft) => draft.text)).toEqual(["First.", "Second."]);
++    const pending = screen.getAllByTestId("item-comment-draft");
++    expect(pending.map((row) => row.textContent)).toEqual([
++      expect.stringContaining("First."),
++      expect.stringContaining("Second."),
++    ]);
++    expect(pending[0].textContent).toContain("You · pending, sent with your next message");
++  });
++
++  it("keeps a plain Enter as a new line", () => {
++    renderBox();
++    fireEvent.change(box(), { target: { value: "One" } });
++    fireEvent.keyDown(box(), { key: "Enter" });
++    expect(box()).toHaveValue("One");
++    expect(screen.queryByTestId("item-comment-draft")).toBeNull();
++  });
++
++  it("starts a new reply once the one being written goes out with a message", () => {
++    renderBox();
++    fireEvent.change(box(), { target: { value: "Ship it." } });
++    const id = drafts()[0].id;
++
++    act(() => markItemCommentsSubmitted(SESSION_ID, [id], { id: "sub_1", text: "…" }));
++
++    expect(box()).toHaveValue("");
++    expect(screen.getByTestId("item-comment-draft").textContent).toContain("You · sending");
++    fireEvent.change(box(), { target: { value: "One more." } });
++    expect(drafts().filter((draft) => !draft.submissionId)).toMatchObject([{ text: "One more." }]);
++    expect(drafts().find((draft) => draft.id === id)?.text).toBe("Ship it.");
++  });
++
++  it("keeps a draft's files when its text is edited or cleared", () => {
++    saveItemCommentDraft(SESSION_ID, {
++      id: "d1",
++      label: "Q2",
++      title: "Cache scope",
++      text: "See the chart.",
++      files: [{ id: "f1", name: "chart.png", type: "image/png", size: 1 }],
++      createdAt: 1,
++    });
++    renderBox();
++    expect(screen.getByTestId("item-comment-draft").textContent).toContain("chart.png");
++
++    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
++    expect(document.activeElement).toBe(box());
++    fireEvent.change(box(), { target: { value: "" } });
++
++    expect(drafts()).toMatchObject([{ id: "d1", text: "", files: [{ name: "chart.png" }] }]);
++  });
++
++  it("shows pending drafts read only, with Delete, where no composer takes comments", () => {
++    saveItemCommentDraft(SESSION_ID, {
++      id: "d1",
++      label: "Q2",
++      title: "Cache scope",
++      text: "Old draft.",
++      files: [],
++      createdAt: 1,
++    });
++    renderBox(false);
++    expect(screen.queryByRole("textbox")).toBeNull();
++    expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
++    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
++    expect(drafts()).toEqual([]);
++  });
++
++  it("scrolls into view when focused and again as a phone keyboard resizes the viewport", () => {
++    const viewport = new EventTarget();
++    vi.stubGlobal("visualViewport", viewport);
++    renderBox();
++    expect(scrollIntoView).not.toHaveBeenCalled();
++
++    act(() => {
++      box().focus();
++    });
++    return new Promise<void>((resolve) => {
++      requestAnimationFrame(() => {
++        expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
++        scrollIntoView.mockClear();
++        viewport.dispatchEvent(new Event("resize"));
++        expect(scrollIntoView).toHaveBeenCalledTimes(1);
++
++        act(() => box().blur());
++        scrollIntoView.mockClear();
++        viewport.dispatchEvent(new Event("resize"));
++        expect(scrollIntoView).not.toHaveBeenCalled();
++        resolve();
++      });
++    });
++  });
++
++  it("uses a 16px font on phones so focusing it does not zoom the page", () => {
++    renderBox();
++    expect(box().className).toContain("text-base");
++    expect(box().className).toContain("md:text-sm");
++  });
++});
+diff --git a/web/src/components/chat/ItemReplyBox.tsx b/web/src/components/chat/ItemReplyBox.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..587e780cd613399a44afc5faa347ff4b17fafd13
+--- /dev/null
++++ b/web/src/components/chat/ItemReplyBox.tsx
+@@ -0,0 +1,248 @@
++// Replying to a labelled item from its card, like a comment thread in a
++// document: what is typed is saved as the item's comment draft as it is
++// typed, shows in the thread as a pending reply, and goes with the next
++// message the composer sends.
++
++import {
++  forwardRef,
++  useEffect,
++  useImperativeHandle,
++  useRef,
++  useState,
++  type ReactNode,
++} from "react";
++import { PaperclipIcon } from "lucide-react";
++import { deleteItemCommentDraftWithUndo } from "@/components/chat/itemCommentActions";
++import { Button } from "@/components/ui/button";
++import {
++  newItemCommentDraftId,
++  removeItemCommentDraft,
++  requestItemComment,
++  saveItemCommentDraft,
++  useItemCommentState,
++  type ItemCommentDraft,
++} from "@/lib/itemCommentDrafts";
++import { cn } from "@/lib/utils";
++
++const META_CLASS = "flex items-center justify-between gap-3 text-xs text-muted-foreground";
++const ACTION_CLASS = "shrink-0 text-link hover:underline max-md:min-h-9";
++
++/** Moves `field` into view now and whenever the visible viewport changes (a phone keyboard). */
++function useKeepInViewWhileFocused(field: HTMLElement | null, focused: boolean): void {
++  useEffect(() => {
++    if (!focused || field === null) return;
++    const reveal = () => field.scrollIntoView?.({ block: "nearest" });
++    const frame = requestAnimationFrame(reveal);
++    const viewport = typeof window === "undefined" ? null : window.visualViewport;
++    viewport?.addEventListener("resize", reveal);
++    return () => {
++      cancelAnimationFrame(frame);
++      viewport?.removeEventListener("resize", reveal);
++    };
++  }, [field, focused]);
++}
++
++function PendingReply({
++  draft,
++  editable,
++  onEdit,
++  onDelete,
++}: {
++  draft: ItemCommentDraft;
++  editable: boolean;
++  onEdit: () => void;
++  onDelete: () => void;
++}) {
++  const sending = draft.submissionId !== undefined;
++  return (
++    <div
++      role="listitem"
++      data-testid="item-comment-draft"
++      className="flex flex-col gap-0.5 border-l-2 border-warning pl-2"
++    >
++      <div className={META_CLASS}>
++        <span>{sending ? "You · sending" : "You · pending, sent with your next message"}</span>
++        {!sending && (
++          <span className="flex shrink-0 items-center gap-3">
++            {editable && (
++              <button type="button" className={ACTION_CLASS} onClick={onEdit}>
++                Edit
++              </button>
++            )}
++            <button type="button" className={ACTION_CLASS} onClick={onDelete}>
++              Delete
++            </button>
++          </span>
++        )}
++      </div>
++      {draft.text.trim() !== "" && (
++        <p className="line-clamp-3 text-sm whitespace-pre-wrap">{draft.text}</p>
++      )}
++      {draft.files.length > 0 && (
++        <span className="flex flex-wrap gap-1.5 text-xs text-muted-foreground">
++          {draft.files.map((file) => (
++            <span key={file.id} className="inline-flex max-w-full items-center gap-1">
++              <PaperclipIcon className="size-3 shrink-0" aria-hidden="true" />
++              <span className="truncate">{file.name}</span>
++            </span>
++          ))}
++        </span>
++      )}
++    </div>
++  );
++}
++
++export interface ItemReplyBoxHandle {
++  focus: () => void;
++}
++
++interface ItemReplyBoxProps {
++  sessionId: string;
++  label: string;
++  /** The item's title, kept on the draft for when the item isn't loaded at send. */
++  title: string;
++  /** Whether a composer takes comments here; without one the drafts show read only. */
++  canReply: boolean;
++  /** Called as the composer takes over a comment (to attach files), e.g. to close the card. */
++  onOpenInComposer?: () => void;
++  /** Controls shown beside Reply, e.g. "Comment and close". */
++  actions?: ReactNode;
++  className?: string;
++}
++
++/**
++ * An item's pending replies (this browser's comment drafts on it) and a box
++ * to write one. Typing saves the draft as it goes, so closing the card keeps
++ * it; Reply (or Mod+Enter) finishes it, leaving it pending in the list. The
++ * box never takes focus on its own, and stays in view above a phone keyboard.
++ */
++export const ItemReplyBox = forwardRef<ItemReplyBoxHandle, ItemReplyBoxProps>(function ItemReplyBox(
++  { sessionId, label, title, canReply, onOpenInComposer, actions, className },
++  ref,
++) {
++  const { drafts } = useItemCommentState(sessionId);
++  const [draftId, setDraftId] = useState<string | null>(null);
++  const [text, setText] = useState("");
++  const [field, setField] = useState<HTMLTextAreaElement | null>(null);
++  const [focused, setFocused] = useState(false);
++  const fieldRef = useRef<HTMLTextAreaElement | null>(null);
++  useImperativeHandle(ref, () => ({ focus: () => fieldRef.current?.focus() }), []);
++  useKeepInViewWhileFocused(field, focused);
++
++  const itemDrafts = drafts.filter((draft) => draft.label === label);
++  const editing = draftId === null ? undefined : itemDrafts.find((d) => d.id === draftId);
++  // The draft went out, or was deleted elsewhere: the box starts a new one.
++  const editingGone = draftId !== null && (editing === undefined || editing.submissionId);
++  useEffect(() => {
++    if (!editingGone) return;
++    setDraftId(null);
++    setText("");
++  }, [editingGone]);
++
++  const write = (next: string) => {
++    setText(next);
++    if (next.trim() === "" && (editing?.files.length ?? 0) === 0) {
++      if (draftId !== null) removeItemCommentDraft(sessionId, draftId);
++      setDraftId(null);
++      return;
++    }
++    const id = editing?.id ?? newItemCommentDraftId();
++    saveItemCommentDraft(sessionId, {
++      ...(editing ?? { label, title, files: [], createdAt: Date.now() }),
++      id,
++      text: next,
++    });
++    setDraftId(id);
++  };
++  const finish = () => {
++    setDraftId(null);
++    setText("");
++  };
++  const edit = (draft: ItemCommentDraft) => {
++    setDraftId(draft.id);
++    setText(draft.text);
++    fieldRef.current?.focus();
++  };
++
++  const pending = itemDrafts.filter((draft) => draft.id !== draftId);
++  return (
++    <div className={cn("flex flex-col gap-2", className)} data-testid="item-reply-box">
++      {pending.length > 0 && (
++        <div
++          role="list"
++          aria-label={`Pending replies on ${label}`}
++          className="flex flex-col gap-1.5"
++        >
++          {pending.map((draft) => (
++            <PendingReply
++              key={draft.id}
++              draft={draft}
++              editable={canReply}
++              onEdit={() => edit(draft)}
++              onDelete={() => deleteItemCommentDraftWithUndo(sessionId, draft.id)}
++            />
++          ))}
++        </div>
++      )}
++      {canReply && (
++        <div className="flex flex-col gap-1.5">
++          <textarea
++            ref={(node) => {
++              fieldRef.current = node;
++              setField(node);
++            }}
++            value={text}
++            rows={2}
++            aria-label={`Reply to ${label}`}
++            placeholder={`Reply to ${label}…`}
++            enterKeyHint="enter"
++            className="field-sizing-content max-h-40 min-h-14 w-full resize-none rounded-md border border-input bg-transparent px-2 py-1.5 text-base outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50 md:text-sm"
++            onChange={(event) => write(event.target.value)}
++            onFocus={() => setFocused(true)}
++            onBlur={() => setFocused(false)}
++            onKeyDown={(event) => {
++              if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey)) return;
++              event.preventDefault();
++              if (text.trim() !== "") finish();
++            }}
++          />
++          <div className="flex flex-wrap items-center justify-end gap-2">
++            <span className="mr-auto text-xs text-muted-foreground">
++              {draftId !== null ? "Saved as a draft · sent with your next message" : ""}
++            </span>
++            {actions}
++            <Button
++              type="button"
++              size="icon-sm"
++              variant="ghost"
++              className="max-md:size-9"
++              aria-label="Write in the composer, to attach files"
++              title="Write in the composer, to attach files"
++              onClick={() => {
++                onOpenInComposer?.();
++                requestItemComment(sessionId, {
++                  label,
++                  title,
++                  ...(draftId !== null ? { draftId } : {}),
++                });
++              }}
++            >
++              <PaperclipIcon className="size-4" aria-hidden="true" />
++            </Button>
++            <Button
++              type="button"
++              size="sm"
++              variant="outline"
++              className="max-md:h-9"
++              disabled={text.trim() === ""}
++              title="Keep it with your drafts; it goes with your next message"
++              onClick={finish}
++            >
++              Reply
++            </Button>
++          </div>
++        </div>
++      )}
++    </div>
++  );
++});
+diff --git a/web/src/components/composer/ItemCommentTray.test.tsx b/web/src/components/composer/ItemCommentTray.test.tsx
+index 149030e2243af5e6ef006f62e0fec4a3309e0fad..a34586da5bc2bcd9742fee7e508aa1c2ddf59377 100644
+--- a/web/src/components/composer/ItemCommentTray.test.tsx
++++ b/web/src/components/composer/ItemCommentTray.test.tsx
+@@ -7,7 +7,6 @@ import {
+   ItemCommentModeHeader,
+   ItemCommentTray,
+   itemCommentSendLabel,
+-  itemCommentSendShortLabel,
+   summarizeItemCommentDrafts,
+ } from "./ItemCommentTray";
+ 
+@@ -37,7 +36,6 @@ function renderTray(overrides: Partial<React.ComponentProps<typeof ItemCommentTr
+   const props = {
+     drafts: DRAFTS,
+     editingDraftId: null,
+-    onSend: vi.fn(),
+     onEdit: vi.fn(),
+     onDelete: vi.fn(),
+     onDiscardAll: vi.fn(),
+@@ -102,33 +100,19 @@ describe("ItemCommentTray", () => {
+     expect(screen.queryAllByTestId("item-comment-draft-row")).toEqual([]);
+   });
+ 
+-  it("sends every comment from one button, collapsed or not", () => {
+-    const props = renderTray();
+-    const send = screen.getByTestId("submit-item-comments");
+-    expect(send).toHaveAccessibleName("Send 3 comments");
+-    // Phones show the short label; each label truncates rather than overflowing.
+-    expect(within(send).getByText("Send 3")).toHaveClass("truncate", "sm:hidden");
+-    expect(within(send).getByText("Send 3 comments")).toHaveClass("truncate", "max-sm:hidden");
+-    expect(send).toHaveClass("min-w-0", "shrink");
+-    expect(send).not.toHaveAttribute("aria-describedby");
+-    fireEvent.click(send);
+-    expect(props.onSend).toHaveBeenCalledTimes(1);
++  it("has no send button of its own and says the drafts go with the next message", () => {
++    renderTray();
++    const tray = screen.getByTestId("item-comment-tray");
++    expect(within(tray).queryByRole("button", { name: /^Send/ })).toBeNull();
++    expect(within(tray).queryByRole("button", { name: "More send options" })).toBeNull();
++    expect(tray.textContent).toContain("3 comments · Q2 ×2 · R1 · sent with your next message");
+     expandTray();
+-    expect(screen.getByRole("button", { name: "Send 3 comments" })).toBeTruthy();
+-  });
+-
+-  it("names the typed message on the send button and describes where it goes", () => {
+-    renderTray({ drafts: [DRAFTS[2]], withMessage: true });
+-    const send = screen.getByRole("button", { name: "Send 1 comment + message" });
+-    expect(send).toHaveAccessibleDescription("The message you typed goes along as a General note.");
++    expect(within(tray).queryByRole("button", { name: /^Send/ })).toBeNull();
+   });
+ 
+-  it("counts a new comment still being written and disables sending with a reason", () => {
+-    renderTray({ composingLabel: "R1", sendDisabledReason: "Waiting for agents…" });
++  it("counts a new comment still being written", () => {
++    renderTray({ composingLabel: "R1" });
+     expect(screen.getByText("4 comments · Q2 ×2 · R1 ×2")).toBeTruthy();
+-    const send = screen.getByRole("button", { name: "Send 4 comments" });
+-    expect(send).toBeDisabled();
+-    expect(send).toHaveAttribute("title", "Waiting for agents…");
+     expandTray();
+     expect(screen.getByRole("list", { name: "Comment drafts" }).textContent).toContain(
+       "R1Writing…",
+@@ -140,7 +124,6 @@ describe("ItemCommentTray", () => {
+     expandTray();
+     fireEvent.click(screen.getByRole("button", { name: "Discard all" }));
+     expect(props.onDiscardAll).not.toHaveBeenCalled();
+-    expect(screen.queryByTestId("submit-item-comments")).toBeNull();
+     fireEvent.click(screen.getByRole("button", { name: "Keep drafts" }));
+     fireEvent.click(screen.getByRole("button", { name: "Discard all" }));
+     fireEvent.click(screen.getByRole("button", { name: "Confirm discard all drafts" }));
+@@ -158,12 +141,10 @@ describe("ItemCommentTray", () => {
+     expect(screen.queryByTestId("item-comment-tray")).toBeNull();
+   });
+ 
+-  it("summarizes drafts by item and labels the send button", () => {
++  it("summarizes drafts by item and names the composer's send button", () => {
+     expect(summarizeItemCommentDrafts([DRAFTS[2]])).toBe("1 comment · R1");
+     expect(itemCommentSendLabel(1, false)).toBe("Send 1 comment");
+     expect(itemCommentSendLabel(3, true)).toBe("Send 3 comments + message");
+-    expect(itemCommentSendShortLabel(1, false)).toBe("Send 1");
+-    expect(itemCommentSendShortLabel(3, true)).toBe("Send 3 + message");
+   });
+ });
+ 
+diff --git a/web/src/components/composer/ItemCommentTray.tsx b/web/src/components/composer/ItemCommentTray.tsx
+index cf344fae712c84464e04e1fcce94036b09951322..59155e026d96533e6342497d72ae6207af46628a 100644
+--- a/web/src/components/composer/ItemCommentTray.tsx
++++ b/web/src/components/composer/ItemCommentTray.tsx
+@@ -1,10 +1,8 @@
+ import { useId, useState } from "react";
+ import {
+-  ArrowUpIcon,
+   CheckIcon,
+   ChevronDownIcon,
+   ChevronUpIcon,
+-  EllipsisIcon,
+   MessageSquareTextIcon,
+   PaperclipIcon,
+   PencilIcon,
+@@ -14,12 +12,6 @@ import {
+ 
+ import { ItemLabelDefinition, itemLabelChipClass } from "@/components/blocks/ChatMarkdown";
+ import { Button } from "@/components/ui/button";
+-import {
+-  DropdownMenu,
+-  DropdownMenuContent,
+-  DropdownMenuItem,
+-  DropdownMenuTrigger,
+-} from "@/components/ui/dropdown-menu";
+ import {
+   ITEM_COMMENT_TRAY_ID,
+   useItemCommentTrayExpanded,
+@@ -52,16 +44,11 @@ export function summarizeItemCommentDrafts(
+   return [plural(labels.length, "comment"), ...parts].join(" · ");
+ }
+ 
+-/** The tray's send button text, e.g. "Send 3 comments + message". */
++/** The composer's send button name while drafts go along, e.g. "Send 3 comments + message". */
+ export function itemCommentSendLabel(commentCount: number, withMessage: boolean): string {
+   return `Send ${plural(commentCount, "comment")}${withMessage ? " + message" : ""}`;
+ }
+ 
+-/** The phone-width send button text, e.g. "Send 3 + message". */
+-export function itemCommentSendShortLabel(commentCount: number, withMessage: boolean): string {
+-  return `Send ${commentCount}${withMessage ? " + message" : ""}`;
+-}
+-
+ function firstLine(text: string): string {
+   return text.split("\n").find((line) => line.trim() !== "") ?? "";
+ }
+@@ -135,15 +122,6 @@ interface ItemCommentTrayProps {
+   editingDraftId: string | null;
+   /** The item of a new comment being written, which sending includes. */
+   composingLabel?: string | null;
+-  /** Whether a typed message goes along as the General section. */
+-  withMessage?: boolean;
+-  /** Why sending is unavailable right now; null when it can send. */
+-  sendDisabledReason?: string | null;
+-  onSend: () => void;
+-  /** Sends the drafts and leaves the typed message; offered with `onSendMessageOnly`. */
+-  onSendCommentsOnly?: () => void;
+-  /** Sends the typed message and leaves the drafts. */
+-  onSendMessageOnly?: () => void;
+   onEdit: (draftId: string) => void;
+   onDelete: (draftId: string) => void;
+   onDiscardAll: () => void;
+@@ -156,18 +134,13 @@ interface ItemCommentTrayProps {
+ 
+ /**
+  * Comment drafts, docked above the composer like the queued-messages strip.
+- * Starts collapsed to one line; its send button, which sends every comment as
+- * one message, shows either way. Renders nothing without drafts.
++ * Starts collapsed to one line. It has no send button of its own: the
++ * composer's send takes every draft along. Renders nothing without drafts.
+  */
+ export function ItemCommentTray({
+   drafts,
+   editingDraftId,
+   composingLabel = null,
+-  withMessage = false,
+-  sendDisabledReason = null,
+-  onSend,
+-  onSendCommentsOnly,
+-  onSendMessageOnly,
+   onEdit,
+   onDelete,
+   onDiscardAll,
+@@ -177,9 +150,7 @@ export function ItemCommentTray({
+ }: ItemCommentTrayProps) {
+   const [expanded, setExpanded] = useItemCommentTrayExpanded();
+   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
+-  const messageNoteId = useId();
+   if (drafts.length === 0 && sendingElsewhere.length === 0) return null;
+-  const commentCount = drafts.length + (composingLabel !== null ? 1 : 0);
+   const showDiscard = expanded && drafts.length > 0;
+ 
+   return (
+@@ -210,6 +181,9 @@ export function ItemCommentTray({
+           ) : (
+             <span className="truncate text-foreground">
+               {summarizeItemCommentDrafts(drafts, composingLabel)}
++              <span className="text-muted-foreground max-sm:hidden">
++                {" · sent with your next message"}
++              </span>
+             </span>
+           )}
+           {expanded ? (
+@@ -258,62 +232,6 @@ export function ItemCommentTray({
+             )}
+           </span>
+         )}
+-        {commentCount > 0 && !(showDiscard && confirmingDiscard) && (
+-          <>
+-            {/* Phones get the short label; either may truncate rather than overflow. */}
+-            <Button
+-              type="button"
+-              size="sm"
+-              data-testid="submit-item-comments"
+-              className="ml-1 h-7 min-w-0 shrink gap-1 px-2 max-md:h-9"
+-              disabled={sendDisabledReason !== null}
+-              title={sendDisabledReason ?? undefined}
+-              aria-label={itemCommentSendLabel(commentCount, withMessage)}
+-              aria-describedby={withMessage ? messageNoteId : undefined}
+-              onClick={onSend}
+-            >
+-              <ArrowUpIcon className="size-3.5" viewBox="4 4 16 16" aria-hidden="true" />
+-              <span className="truncate max-sm:hidden">
+-                {itemCommentSendLabel(commentCount, withMessage)}
+-              </span>
+-              <span className="truncate sm:hidden">
+-                {itemCommentSendShortLabel(commentCount, withMessage)}
+-              </span>
+-            </Button>
+-            {withMessage && (
+-              <span id={messageNoteId} className="sr-only">
+-                The message you typed goes along as a General note.
+-              </span>
+-            )}
+-            {onSendCommentsOnly && onSendMessageOnly && (
+-              <DropdownMenu>
+-                <DropdownMenuTrigger asChild>
+-                  <Button
+-                    type="button"
+-                    variant="ghost"
+-                    size="icon-xs"
+-                    aria-label="More send options"
+-                    title="More send options"
+-                    className={ACTION_BUTTON_CLASS}
+-                    disabled={sendDisabledReason !== null}
+-                  >
+-                    <EllipsisIcon className={ACTION_ICON_CLASS} aria-hidden="true" />
+-                  </Button>
+-                </DropdownMenuTrigger>
+-                <DropdownMenuContent side="top" align="end">
+-                  <DropdownMenuItem onSelect={onSendCommentsOnly}>
+-                    <MessageSquareTextIcon aria-hidden="true" />
+-                    Send comments only
+-                  </DropdownMenuItem>
+-                  <DropdownMenuItem onSelect={onSendMessageOnly}>
+-                    <ArrowUpIcon viewBox="4 4 16 16" aria-hidden="true" />
+-                    Send message only
+-                  </DropdownMenuItem>
+-                </DropdownMenuContent>
+-              </DropdownMenu>
+-            )}
+-          </>
+-        )}
+       </div>
+       {expanded && (
+         <div
+diff --git a/web/src/hooks/useItemCommentMode.test.tsx b/web/src/hooks/useItemCommentMode.test.tsx
+index be214929ccab50a1f1d51a2554b51d7bb9d86779..4e81fb3c6e973bd3eba99ca231aabd3be69bfc3a 100644
+--- a/web/src/hooks/useItemCommentMode.test.tsx
++++ b/web/src/hooks/useItemCommentMode.test.tsx
+@@ -186,40 +186,6 @@ describe("useItemCommentMode", () => {
+     expect(unsent(getItemCommentState(SESSION_ID))).toEqual([]);
+   });
+ 
+-  it("sends only the drafts when asked, leaving the typed message in the composer", async () => {
+-    const { result } = renderCommentMode();
+-    comment(result, "R1", "Batch it.");
+-    const typed: ComposerContent = {
+-      text: "Still deciding.",
+-      files: [new File(["x"], "notes.txt", { type: "text/plain" })],
+-      mentions: [],
+-      sessions: [],
+-    };
+-    composer = typed;
+-
+-    let sent = false;
+-    await act(async () => {
+-      sent = await result.current.submitComments({ withMessage: false });
+-    });
+-
+-    expect(sent).toBe(true);
+-    expect(send).toHaveBeenCalledWith(
+-      buildItemCommentMessage(
+-        [
+-          {
+-            label: "R1",
+-            title: "Backfill locking",
+-            comments: [{ text: "Batch it.", attachments: [] }],
+-          },
+-        ],
+-        null,
+-      ),
+-      undefined,
+-    );
+-    expect(composer).toBe(typed);
+-    expect(getItemCommentState(SESSION_ID).submissions[0]?.general).toBeUndefined();
+-  });
+-
+   it("passes the queue override to the send, and nothing extra without it", async () => {
+     const { result } = renderCommentMode();
+     comment(result, "R1", "Batch it.");
+diff --git a/web/src/hooks/useItemCommentMode.ts b/web/src/hooks/useItemCommentMode.ts
+index b8e8219cfa2d7651c1fcbc06035536103b3d137b..ce5ae97936ccc03f0c4a1320c28445a9f24a9b2c 100644
+--- a/web/src/hooks/useItemCommentMode.ts
++++ b/web/src/hooks/useItemCommentMode.ts
+@@ -32,6 +32,7 @@ import {
+   getItemCommentState,
+   getPublishedItemLabelIndex,
+   markItemCommentsSubmitted,
++  newItemCommentDraftId,
+   ownsItemCommentSubmission,
+   registerItemCommentComposer,
+   restoreItemCommentSubmission,
+@@ -98,8 +99,6 @@ interface UseItemCommentModeOptions {
+ }
+ 
+ export interface SubmitCommentsOptions {
+-  /** Whether the typed message goes along as the General section (default true). */
+-  withMessage?: boolean;
+   /** Text sent after the typed message in the General section. */
+   appendGeneral?: string;
+   /** Queue the message behind the running turn even with Always steer on. */
+@@ -183,10 +182,6 @@ function renamed(file: File, name: string): File {
+   return new File([file], name, { type: file.type, lastModified: file.lastModified });
+ }
+ 
+-function newDraftId(): string {
+-  return `draft-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+-}
+-
+ /** The text after an item's title in its defining block, for the collapsed header card. */
+ function itemExcerpt(entry: ItemLabelEntry | null, label: string): string {
+   return entry ? itemLabelTitleParts(entry.source.text, label).rest : "";
+@@ -242,7 +237,7 @@ export function useItemCommentMode({
+       : undefined;
+     if (isEmpty(content)) return false;
+     saveItemCommentDraft(sessionId, {
+-      id: existing?.id ?? newDraftId(),
++      id: existing?.id ?? newItemCommentDraftId(),
+       label: current.label,
+       title: current.title,
+       text: content.text,
+@@ -401,20 +396,19 @@ export function useItemCommentMode({
+   /**
+    * Sends every unsent draft as one message; resolves whether it sent one.
+    * The typed message goes along as the General section, with `appendGeneral`
+-   * after it, unless `withMessage` is false, which leaves it where it is.
++   * after it.
+    */
+   const submitComments = useCallback(
+     async (options: SubmitCommentsOptions = {}) => {
+-      const { withMessage = true, appendGeneral = "", queue = false } = options;
++      const { appendGeneral = "", queue = false } = options;
+       if (sessionId === null || submittingRef.current) return false;
+       submittingRef.current = true;
+       try {
+         const inComment = targetRef.current !== null;
+         if (inComment) commitComment();
+         const typed = inComment ? (setAsideRef.current ?? EMPTY_CONTENT) : io.current.read();
+-        const general: ComposerContent = !withMessage
+-          ? EMPTY_CONTENT
+-          : appendGeneral.trim() === ""
++        const general: ComposerContent =
++          appendGeneral.trim() === ""
+             ? typed
+             : {
+                 ...typed,
+@@ -475,7 +469,7 @@ export function useItemCommentMode({
+           ...general.files.map((file, i) => renamed(file, generalNames[i])),
+         ];
+         const submission: ItemCommentSubmission = {
+-          id: newDraftId(),
++          id: newItemCommentDraftId(),
+           text: message,
+           ...(general.text.trim() !== ""
+             ? {
+@@ -497,8 +491,7 @@ export function useItemCommentMode({
+         setAsideRef.current = null;
+         setTarget(null);
+         targetRef.current = null;
+-        // A message kept out of the send stays in the composer.
+-        if (withMessage || inComment) io.current.write(withMessage ? EMPTY_CONTENT : typed);
++        io.current.write(EMPTY_CONTENT);
+         if (missing > 0)
+           toast.error("Some draft attachments were no longer available and were left out.");
+         const sendFiles = files.length > 0 ? files : undefined;
+diff --git a/web/src/lib/itemCommentDrafts.ts b/web/src/lib/itemCommentDrafts.ts
+index cb8c75beba844022e351c8847d7507d9063d3caa..15fdf813a5d177b630340373ddc420664716ec3d 100644
+--- a/web/src/lib/itemCommentDrafts.ts
++++ b/web/src/lib/itemCommentDrafts.ts
+@@ -186,6 +186,11 @@ function unusedFileIds(
+   return new Set(candidates.map((file) => file.id).filter((id) => !used.has(id)));
+ }
+ 
++/** A new id for a draft or a submission. */
++export function newItemCommentDraftId(): string {
++  return `draft-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
++}
++
+ /** Saves a draft, replacing the one with the same id in place. */
+ export function saveItemCommentDraft(sessionId: string, draft: ItemCommentDraft): void {
+   const previous = getItemCommentState(sessionId).drafts.find((d) => d.id === draft.id);
+diff --git a/web/src/pages/ChatPage.composer.test.tsx b/web/src/pages/ChatPage.composer.test.tsx
+index ea658ceb910fb34d19d20fca27218fbd8efae251..0feedcbbc37bff31a4988799061d42a6aaaa09e8 100644
+--- a/web/src/pages/ChatPage.composer.test.tsx
++++ b/web/src/pages/ChatPage.composer.test.tsx
+@@ -658,13 +658,13 @@ describe("Composer item comments", () => {
+ 
+     expect(screen.queryByTestId("item-comment-mode")).toBeNull();
+     expect(textarea()).toHaveValue("Half-typed message");
+-    // Saving leaves the tray collapsed, with the send button in its bar.
++    // Saving leaves the tray collapsed; the composer's own send takes the draft.
+     const tray = screen.getByTestId("item-comment-tray");
+     expect(tray.textContent).toContain("1 comment · Q2");
+     expect(screen.queryByTestId("item-comment-draft-row")).toBeNull();
+-    expect(within(tray).getByTestId("submit-item-comments")).toHaveAccessibleName(
+-      "Send 1 comment + message",
+-    );
++    expect(
++      within(screen.getByTestId("composer-action-row")).getByRole("button", { name: /^Send/ }),
++    ).toHaveAccessibleName("Send 1 comment + message");
+     fireEvent.click(within(tray).getByRole("button", { name: "Show comment drafts" }));
+     expect(screen.getByTestId("item-comment-draft-row").textContent).toContain(
+       "Use the account's zone.",
+@@ -699,21 +699,23 @@ describe("Composer item comments", () => {
+     expect(screen.queryByRole("region", { name: "Q2 text" })).toBeNull();
+   });
+ 
+-  it("keeps the action row's send button for messages and names the typed message on the tray's", async () => {
++  it("has one send button, the composer's, which names the drafts and the typed message", async () => {
+     render(<Composer {...composerProps()} />);
+     startComment("R1", "Backfill locking");
+     await screen.findByTestId("item-comment-mode");
+     fireEvent.change(textarea(), { target: { value: "Batch it." } });
+     fireEvent.keyDown(textarea(), { key: "Enter" });
+ 
+-    const send = screen.getByTestId("submit-item-comments");
++    const tray = screen.getByTestId("item-comment-tray");
++    expect(within(tray).queryByRole("button", { name: /^Send/ })).toBeNull();
++    expect(within(tray).queryByRole("button", { name: "More send options" })).toBeNull();
++    expect(screen.getAllByRole("button", { name: /^Send/ })).toHaveLength(1);
++    const send = within(screen.getByTestId("composer-action-row")).getByRole("button", {
++      name: /^Send/,
++    });
+     expect(send).toHaveAccessibleName("Send 1 comment");
+-    expect(
+-      within(screen.getByTestId("composer-action-row")).queryByTestId("submit-item-comments"),
+-    ).toBeNull();
+     fireEvent.change(textarea(), { target: { value: "Thanks." } });
+     expect(send).toHaveAccessibleName("Send 1 comment + message");
+-    expect(send).toHaveAccessibleDescription("The message you typed goes along as a General note.");
+   });
+ 
+   it("leaves comment mode on Escape and keeps what was typed as a draft", async () => {
+@@ -744,7 +746,7 @@ describe("Composer item comments", () => {
+     fireEvent.click(screen.getByRole("button", { name: "Save comment" }));
+     fireEvent.change(textarea(), { target: { value: "Thanks." } });
+ 
+-    fireEvent.click(screen.getByTestId("submit-item-comments"));
++    fireEvent.click(screen.getByRole("button", { name: "Send 1 comment + message" }));
+ 
+     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+     const [text, files] = onSend.mock.calls[0];
+@@ -780,10 +782,6 @@ describe("Composer item comments", () => {
+       getItemCommentState("conv_comments").drafts.filter((d) => !d.submissionId);
+     const composerSend = () =>
+       within(screen.getByTestId("composer-action-row")).getByRole("button", { name: /^Send/ });
+-    const openSendOptions = () =>
+-      fireEvent.pointerDown(screen.getByRole("button", { name: "More send options" }), {
+-        button: 0,
+-      });
+ 
+     it("sends the drafts and the typed message as one comment message on Enter", async () => {
+       const onSend = vi.fn();
+@@ -921,46 +919,12 @@ describe("Composer item comments", () => {
+       },
+     );
+ 
+-    it("sends only the message from the tray's menu and keeps the drafts", async () => {
+-      const onSend = vi.fn();
+-      render(<Composer {...composerProps({ onSend })} />);
+-      saveDraft("d1", "R1", "Batch it.");
+-      fireEvent.change(textarea(), { target: { value: "Thanks." } });
+-
+-      openSendOptions();
+-      fireEvent.click(await screen.findByRole("menuitem", { name: "Send message only" }));
+-
+-      expect(onSend).toHaveBeenCalledTimes(1);
+-      expect(onSend.mock.calls[0][0]).toBe("Thanks.");
+-      expect(textarea()).toHaveValue("");
+-      expect(unsentDrafts().map((d) => d.id)).toEqual(["d1"]);
+-    });
+-
+-    it("sends only the comments from the tray's menu and keeps the typed message", async () => {
+-      const onSend = vi.fn();
+-      render(<Composer {...composerProps({ onSend })} />);
+-      saveDraft("d1", "R1", "Batch it.");
+-      expect(screen.queryByRole("button", { name: "More send options" })).toBeNull();
+-      fireEvent.change(textarea(), { target: { value: "Thanks." } });
+-
+-      openSendOptions();
+-      fireEvent.click(await screen.findByRole("menuitem", { name: "Send comments only" }));
+-
+-      await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+-      expect(onSend.mock.calls[0][0]).toBe(
+-        ["Comments on 1 item:", "#### [R1] R1 title", "Batch it."].join("\n\n"),
+-      );
+-      expect(textarea()).toHaveValue("Thanks.");
+-      expect(unsentDrafts()).toEqual([]);
+-    });
+-
+     it("still saves the comment on Enter in comment mode, sending nothing", async () => {
+       const onSend = vi.fn();
+       render(<Composer {...composerProps({ onSend })} />);
+       saveDraft("d1", "R1", "Batch it.");
+       startComment("Q2", "Report cutoff timezone");
+       await screen.findByTestId("item-comment-mode");
+-      expect(screen.queryByRole("button", { name: "More send options" })).toBeNull();
+       fireEvent.change(textarea(), { target: { value: "Use the account's zone." } });
+ 
+       fireEvent.keyDown(textarea(), { key: "Enter" });
+diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
+index 7a1b93954dc2a948eb6045471930471def0e6285..8e0c81f00735274e4708db1097e7cbf6ad508718 100644
+--- a/web/src/pages/ChatPage.tsx
++++ b/web/src/pages/ChatPage.tsx
+@@ -3402,10 +3402,6 @@ function ComposerImpl(
+   // A new comment being written goes out with the drafts if they're sent first.
+   const composingCommentLabel =
+     commentTarget && !commentTarget.draftId && hasDraft ? commentTarget.label : null;
+-  const generalContent = commentTarget ? commentSetAsideRef.current : null;
+-  const hasGeneralMessage = commentTarget
+-    ? (generalContent?.text.trim() ?? "") !== "" || (generalContent?.files.length ?? 0) > 0
+-    : hasDraft;
+   const showCommentTray =
+     commentMode.unsentDrafts.length > 0 || commentMode.sendingElsewhere.length > 0;
+   const commentSendDisabledReason =
+@@ -4114,21 +4110,20 @@ function ComposerImpl(
+   };
+ 
+   /**
+-   * Sends the unsent comment drafts as one message. Outside comment mode the
+-   * typed message and any file review comments go along as its General
+-   * section, unless `withMessage` is false, which leaves them in the composer.
++   * Sends the unsent comment drafts as one message, with the typed message and
++   * any file review comments as its General section.
+    */
+-  const sendCommentDrafts = (withMessage = true, queue = false): Promise<void> => {
++  const sendCommentDrafts = (queue = false): Promise<void> => {
+     setCommandError(null);
+     const hasAuthoredText =
+       !!draft.text.trim() || draft.quotes.some((quote) => quote.before.trim());
+     const reviewContext =
+-      withMessage && !commentTarget && localReviewComments.length > 0
++      localReviewComments.length > 0
+         ? formatLocalReviewComments(localReviewComments, { includeInstruction: !hasAuthoredText })
+         : "";
+     const reviewSessionId = conversationId;
+     return commentMode
+-      .submitComments({ withMessage, appendGeneral: reviewContext, ...(queue ? { queue } : {}) })
++      .submitComments({ appendGeneral: reviewContext, ...(queue ? { queue } : {}) })
+       .then((sent) => {
+         if (sent && reviewContext && reviewSessionId) clearLocalReviewContexts(reviewSessionId);
+       });
+@@ -4136,16 +4131,14 @@ function ComposerImpl(
+ 
+   /**
+    * Sends what the composer holds. Outside comment mode the unsent comment
+-   * drafts go along as one comment message unless `withCommentDrafts` is
+-   * false; that send resolves the returned promise once it's queued.
++   * drafts go along as one comment message; that send resolves the returned
++   * promise once it's queued.
+    */
+   const submit = ({
+     resetNativeInputSession = false,
+     queue = false,
+-    withCommentDrafts = true,
+   }: {
+     resetNativeInputSession?: boolean;
+-    withCommentDrafts?: boolean;
+   } & ComposerSendOptions = {}): Promise<void> | void => {
+     // The /btw overlay locks the composer — never send while it's open.
+     if (composerLockedByBtw) return;
+@@ -4155,7 +4148,7 @@ function ComposerImpl(
+       return;
+     }
+     const trimmed = fullText.trim();
+-    const withDrafts = withCommentDrafts && sendCarriesCommentDrafts;
++    const withDrafts = sendCarriesCommentDrafts;
+     // Allow send if there's text, attached files, "@"-tagged paths, or comment drafts.
+     if (
+       (!trimmed &&
+@@ -4197,7 +4190,7 @@ function ComposerImpl(
+ 
+     if (withDrafts) {
+       setMention(null);
+-      return sendCommentDrafts(true, queue);
++      return sendCommentDrafts(queue);
+     }
+ 
+     // A generic (non-Codex) side chat forks the conversation and runs it on the
+@@ -4654,15 +4647,6 @@ function ComposerImpl(
+           drafts={commentMode.unsentDrafts}
+           editingDraftId={commentTarget?.draftId ?? null}
+           composingLabel={composingCommentLabel}
+-          withMessage={hasGeneralMessage}
+-          sendDisabledReason={commentSendDisabledReason}
+-          onSend={() => void sendCommentDrafts()}
+-          {...(!commentTarget && hasDraft
+-            ? {
+-                onSendCommentsOnly: () => void sendCommentDrafts(false),
+-                onSendMessageOnly: () => void submit({ withCommentDrafts: false }),
+-              }
+-            : {})}
+           onEdit={commentMode.editDraft}
+           onDelete={commentMode.deleteDraft}
+           onDiscardAll={commentMode.discardAll}
