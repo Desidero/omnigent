@@ -228,7 +228,11 @@ from omnigent.runner.subagent_work import (
     unregister_subagent_work_for_session,
     wrapper_label_from_labels,
 )
-from omnigent.runtime import routing_stamp, set_remote_routing_available
+from omnigent.runtime import (
+    routing_stamp,
+    set_remote_explicit_model,
+    set_remote_routing_available,
+)
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
 from omnigent.runtime.prompt import (
     GATED_COMPOSED_INSTRUCTION_HARNESSES,
@@ -517,6 +521,9 @@ _server_version: str | None = None
 _server_accepts_inferred_status = False
 # Whether the current server supports input-only settlement; cleared on reconnect.
 _server_accepts_input_only_failures = False
+# Whether an init envelope has told this runner its server's
+# ``routing.explicit_model``. Until one has, the runner reads it as ``route``.
+_server_explicit_model_known = False
 # Queued on a session's event stream to make an open stream deliver its held
 # input-only reports; never sent.
 _INPUT_REPORTS_READY: dict[str, object] = {"type": "runner.input_reports_ready"}
@@ -2972,6 +2979,10 @@ def create_runner_app(
 
     async def _load_legacy_session_init_context() -> _SessionInitContext:
         await _get_server_version(server_client)
+        # A server too old to send the envelope never honors a named model; an
+        # ID-only init after an envelope keeps what that envelope said.
+        if not _server_explicit_model_known:
+            set_remote_explicit_model("route")
         return _SessionInitContext(envelope=None)
 
     def _load_envelope_session_init_context(
@@ -2987,9 +2998,11 @@ def create_runner_app(
         validate_runner_inference_config(envelope.snapshot.inference_config)
 
         global _server_version, _server_accepts_inferred_status
-        global _server_accepts_input_only_failures
+        global _server_accepts_input_only_failures, _server_explicit_model_known
         _server_version = envelope.server_version
         set_remote_routing_available(envelope.smart_routing_available)
+        set_remote_explicit_model(envelope.routing_explicit_model)
+        _server_explicit_model_known = True
         _server_accepts_inferred_status = envelope.accepts_inferred_status
         _server_accepts_input_only_failures = envelope.accepts_input_only_failures
         if _server_accepts_input_only_failures:
