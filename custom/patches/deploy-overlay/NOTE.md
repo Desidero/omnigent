@@ -1,7 +1,7 @@
 # deploy-overlay
 
 Needs: none
-Covers: 57c49ec25f2b6235
+Covers: 20eca279913b4ef9
 
 A Databricks Apps deployment keeps its own settings in one untracked YAML file
 instead of hand-editing `databricks.yml`, `deploy.py` and `src/`: the
@@ -21,7 +21,7 @@ app env vars, env vars backed by a secret scope, and files for the app source.
 - `extras` are added to the generated `src/pyproject.toml` beside `databricks` and `tracing`; `files` are copied into `src/` for the deploy and removed when `deploy.py` exits.
 - The overlay is checked before the build starts: an unknown key fails, a variable the target already sets (such as `OMNIGENT_FEATURES`) or a secret-looking name under plain `env` is refused, and a file may not replace anything in `src/` or use a gitignored name.
 - Values are never printed (the log names variables only), and `deploy/databricks/*.local.yml` and `*.generated.yml` are gitignored, so neither is committed or uploaded.
-- TODO(owner): the patch says binding `<target>-overlay` to state created through the base target was not tried against a workspace; confirm an existing deployment is reused, not recreated.
+- Binding `<target>-overlay` reuses the state created through the base target: an existing deployment is reused, not recreated (verified on one deployment, https://github.com/Desidero/omnigent/issues/50).
 
 ## Key code
 

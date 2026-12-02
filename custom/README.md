@@ -400,7 +400,9 @@ Test selection (`scripts/select-tests.py`): for each patch whose content
 changed (by `git patch-id`, so a refresh that only moves line numbers doesn't
 count), the touched test files, plus `tests/**/test_<module>.py` and
 `test_<module>_*.py` for each touched Python module, and for the web UI the
-touched `*.test.ts(x)` files and `vitest related` on the touched sources. A
+touched `*.test.ts(x)` files and `vitest related` on the touched sources. The
+test files a changed patch's series names under `## Tests` in its note run
+too, so a test that no patch touches still guards the series. A
 pull request compares with its base; a release compares with the patches
 commit of the previous `custom/*` tag. A moved `BASE`, no previous release
 (the first one), or `all_tests` selects every patch. Browser, live-server and

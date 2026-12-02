@@ -1,7 +1,7 @@
 # open-items-store
 
 Needs: side-schemas, chat-item-labels
-Covers: e07ed0d619cff5fa
+Covers: 068d3b9280495e34
 
 Open items (the questions, risks, findings, follow-ups and pinned links an agent raises) become
 records of their session, in the `open_items` side store, with labels such as `Q7` that the server
@@ -21,7 +21,7 @@ follow the chat text.
 ## Must hold
 
 - Labels are unique per session: two raises at once never get the same label, a label is never reused for another item, and a retried raise with the same tool call ID returns the labels its first attempt allocated. A raise that names a label is refused; only an import of chat labels (`open-items-panel`) stores one under its own label.
-- The tools only write to their own session: raises and agent updates are accepted only from the session's bound runner (source header and tunnel token), for an agent whose spec keeps the `open_items` group.
+- The tools only write to their own session: raises and agent updates are accepted only from the session's bound runner (source header and tunnel token), for an agent whose spec keeps the `open_items` group; the built-in proactive agent's bundle turns the group off.
 - A server or host without the series keeps text labels working: a runner keeps the tools only when the bundle download carries `X-Omnigent-Open-Items: 1`, and without the tools the agent gets the text-only item-label instruction. Nothing is backfilled.
 - A link pinned without a title is named by a short form of its URL (host and the start of the path), never the whole URL.
 - A reply joins the item's thread once per `ref` (a retried tool call or comment adds nothing) and never closes or reopens the item; the user replying makes an open item answered, the agent replying makes an answered one open. The latest ten replies that fit are kept.
@@ -49,10 +49,10 @@ follow the chat text.
 
 ## Tests
 
-- `tests/stores/test_open_items_store.py`
 - `tests/server/routes/test_open_items_routes.py`
 - `tests/runner/test_open_items_tool_dispatch.py`
 - `tests/runner/test_tool_groups_surface.py`
+- `tests/server/test_proactive_agent.py::test_bundle_opts_into_the_inbox_tools_only`
 - `tests/runner/test_runner_entry.py::test_runner_keeps_open_items_tools_only_when_the_server_stores_them`
 - `tests/runtime/test_prompt.py`
 - `tests/harnesses/codex_native/app_server/test_session_profiles.py::test_the_open_items_tools_run_without_a_prompt_and_no_other_tool_is_added`
