@@ -133,6 +133,29 @@ describe("Codex model-list helpers", () => {
     ]);
   });
 
+  it("resolves a bare Claude family alias onto a catalog of served ids", () => {
+    const served: NativeModelOption[] = [
+      { id: "system.ai.claude-opus-4-8", model: "system.ai.claude-opus-4-8" },
+      { id: "system.ai.claude-opus-5-5[1m]", model: "system.ai.claude-opus-5-5[1m]" },
+      { id: "system.ai.claude-opus-5-5", model: "system.ai.claude-opus-5-5" },
+      { id: "system.ai.claude-sonnet-4-6", model: "system.ai.claude-sonnet-4-6" },
+      { id: "system.ai.gpt-5-6", model: "system.ai.gpt-5-6" },
+    ];
+    // Newest version first, the plain spelling over its [1m] sibling.
+    expect(findNativeModelOption(served, "opus")?.id).toBe("system.ai.claude-opus-5-5");
+    expect(findNativeModelOption(served, "Sonnet")?.id).toBe("system.ai.claude-sonnet-4-6");
+    // The family's default row wins over a newer one.
+    const withDefault = served.map((option) =>
+      option.id === "system.ai.claude-opus-4-8" ? { ...option, isDefault: true } : option,
+    );
+    expect(findNativeModelOption(withDefault, "opus")?.id).toBe("system.ai.claude-opus-4-8");
+    // A family the catalog lacks, or a non-alias, still misses.
+    expect(findNativeModelOption(served, "haiku")).toBeNull();
+    expect(findNativeModelOption(served, "opus[1m]")).toBeNull();
+    // An exact alias row keeps winning.
+    expect(findNativeModelOption([{ id: "opus", model: "x" }, ...served], "opus")?.id).toBe("opus");
+  });
+
   it("does not throw when a native row carries a null model (cursor rows)", () => {
     // Cursor picker rows arrive as { id, displayName } with model === null on
     // the wire (typed model?: string). The fold fallback must null-guard, or
