@@ -287,6 +287,29 @@ async def test_gateway_preview_needs_no_host_or_inference_binding(env: _Env, row
     env.launch.assert_not_called()
 
 
+async def test_gateway_preview_without_a_listing_for_the_harness_stays_unconfigured(env: _Env):
+    """A hook answering ``None`` lists nothing for the harness, so its ordinary picker applies."""
+    from omnigent.server.inference_catalog import SandboxInferenceService
+
+    target = env.app.state.sandbox_config.default
+    target.host_config = None
+    target.default_model_options = AsyncMock(return_value=None)
+    env.app.state.inference_catalog = SandboxInferenceService(env.app.state)
+    response = await env.client.get(
+        "/v1/sandbox-providers/agent_sandbox/harnesses/cursor-native/model-options"
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "configured": False,
+        "models": [],
+        "configuration_revision": None,
+        "provider_label": None,
+        "default_model": None,
+        "status": "unconfigured",
+    }
+    target.default_model_options.assert_awaited_once_with("cursor-native", None)
+
+
 @pytest.mark.parametrize(
     ("reason", "expected_error"),
     [

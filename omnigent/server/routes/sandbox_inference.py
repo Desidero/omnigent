@@ -241,12 +241,15 @@ def create_sandbox_inference_router(
         if ambient is not None:
             return ambient
         if target.default_model_options is not None:
-            result["provider_label"] = "AI Gateway"
             try:
                 rows = await asyncio.wait_for(
                     target.default_model_options(harness, user_id),
                     timeout=_DEFAULT_MODEL_OPTIONS_TIMEOUT_S,
                 )
+                if rows is None:
+                    # The provider lists nothing for this harness: its ordinary picker applies.
+                    return result
+                result["provider_label"] = "AI Gateway"
                 if not all(isinstance(row.get("id"), str) and row["id"] for row in rows):
                     raise ValueError("default_model_options rows must carry a model id")
                 # Advisory rows never carry a default marker; Default stays a separate row.
@@ -255,6 +258,7 @@ def create_sandbox_inference_router(
                 if not models:
                     result["error"] = "The gateway lists no usable models for this harness."
             except NoReachableModels as exc:
+                result["provider_label"] = "AI Gateway"
                 reason = exc.args[0] if len(exc.args) == 1 and isinstance(exc.args[0], str) else ""
                 reason = reason.strip()[:_NO_REACHABLE_MODELS_REASON_MAX_CHARS]
                 _logger.info(
@@ -271,6 +275,7 @@ def create_sandbox_inference_router(
                     "AI Gateway model preview failed for %s/%s", provider, harness, exc_info=True
                 )
                 result.update(
+                    provider_label="AI Gateway",
                     status="unavailable",
                     error="Could not load AI Gateway models. You can use Default.",
                 )

@@ -24,6 +24,7 @@ import click
 
 from omnigent.host.identity import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR, HOST_TOKEN_ENV_VAR
 from omnigent.onboarding.sandboxes.base import (
+    NoOwnerModels,
     OwnerCredentialMissingError,
     RemoteCommandResult,
     RemoteProcess,
@@ -222,6 +223,7 @@ class DatabricksSandboxLauncher(SandboxLauncher):
     provider: ClassVar[str] = "databricks"
     can_resume: ClassVar[bool] = True
     supports_cli_bootstrap: ClassVar[bool] = False
+    lists_owner_models: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -296,6 +298,34 @@ class DatabricksSandboxLauncher(SandboxLauncher):
                 "(Settings → Connections → Databricks), then try again."
             )
         return token, host
+
+    def owner_model_options(self, harness: str) -> list[dict[str, object]] | None:
+        """List the models the owner's workspace serves *harness*, as it launches them.
+
+        Lists with the owner's own connected credential, in the workspace this
+        provider's sandboxes run in, through
+        :func:`omnigent.models.databricks_harness_catalog.databricks_harness_model_options`.
+
+        :param harness: The harness, e.g. ``"pi-native"``.
+        :returns: Picker rows, or ``None`` for a harness with no Databricks listing.
+        :raises OwnerCredentialMissingError: When the owner has not connected
+            Databricks, or connected another workspace.
+        :raises NoOwnerModels: When the workspace serves nothing the harness runs.
+        """
+        from omnigent.harness_aliases import canonicalize_harness
+        from omnigent.models.databricks_harness_catalog import (
+            LISTED_HARNESSES,
+            NoServableModels,
+            databricks_harness_model_options,
+        )
+
+        if (canonicalize_harness(harness) or harness) not in LISTED_HARNESSES:
+            return None
+        token, host = self._resolve_owner()
+        try:
+            return databricks_harness_model_options(harness, host, token)
+        except NoServableModels as exc:
+            raise NoOwnerModels(str(exc)) from exc
 
     def _owner_access_token(self) -> str:
         """The owner's current token, re-resolved at most every 60s (thread-safe)."""
