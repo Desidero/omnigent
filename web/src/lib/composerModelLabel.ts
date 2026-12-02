@@ -6,7 +6,7 @@
 // the harness config controls, and the store can all depend on one source of
 // truth without a circular import.
 
-import { findNativeModelOption } from "@/lib/codexNativeModels";
+import { claudeAliasOption, findNativeModelOption } from "@/lib/codexNativeModels";
 import { fusionModelLabel, isFusionModelUid } from "@/lib/devinFusion";
 import type { NativeModelOption } from "@/lib/types";
 
@@ -66,6 +66,9 @@ export function findModelLabelOption(
   const exact =
     options.find((option) => option.id === raw) ?? options.find((option) => option.model === raw);
   if (exact) return exact;
+  // A bare family alias names one row whatever its context variant, as at launch.
+  const aliasOption = claudeAliasOption(options, raw);
+  if (aliasOption) return aliasOption;
   const extendedContext = raw.toLowerCase().endsWith("[1m]");
   return findNativeModelOption(
     options.filter(
