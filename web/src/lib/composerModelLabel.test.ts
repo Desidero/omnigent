@@ -53,6 +53,25 @@ describe("catalog model labels", () => {
     expect(defaultModelLabel([row])).toBe(`Default (${row.model})`);
   });
 
+  it("labels a bare family alias with the row the launch resolves it to", () => {
+    // An older plain row and a newer default [1m] row: the label must not skip the
+    // [1m] row the launch picks just because the alias carries no marker.
+    const rows: NativeModelOption[] = [
+      {
+        id: "system.ai.claude-opus-4-8",
+        model: "system.ai.claude-opus-4-8",
+        displayName: "Opus 4.8",
+      },
+      {
+        id: "system.ai.claude-opus-5-5[1m]",
+        model: "system.ai.claude-opus-5-5[1m]",
+        displayName: "Opus 5.5 (1M context)",
+        isDefault: true,
+      },
+    ];
+    expect(formatStatusModelLabel("opus", rows)).toBe("Opus 5.5 (1M context)");
+  });
+
   it("uses an alias's display name without guessing a version", () => {
     expect(nativeModelLabel({ id: "opus", displayName: "Opus" })).toBe("Opus");
   });
