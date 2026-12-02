@@ -286,12 +286,12 @@ export function useItemCommentMode({
             (d) => d.id === next.draftId && !d.submissionId,
           )
         : undefined;
+      // Closing is chosen per item: a new comment follows the item's drafts.
       const closes =
         closableItemLabels(sessionId).has(next.label) &&
-        (next.closes ??
-          getItemCommentState(sessionId).drafts.some(
-            (d) => d.label === next.label && !d.submissionId && d.closes,
-          ));
+        getItemCommentState(sessionId).drafts.some(
+          (d) => d.label === next.label && !d.submissionId && d.closes,
+        );
       const nextTarget = {
         label: next.label,
         title: next.title,
