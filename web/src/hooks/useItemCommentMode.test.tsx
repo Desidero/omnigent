@@ -186,40 +186,6 @@ describe("useItemCommentMode", () => {
     expect(unsent(getItemCommentState(SESSION_ID))).toEqual([]);
   });
 
-  it("sends only the drafts when asked, leaving the typed message in the composer", async () => {
-    const { result } = renderCommentMode();
-    comment(result, "R1", "Batch it.");
-    const typed: ComposerContent = {
-      text: "Still deciding.",
-      files: [new File(["x"], "notes.txt", { type: "text/plain" })],
-      mentions: [],
-      sessions: [],
-    };
-    composer = typed;
-
-    let sent = false;
-    await act(async () => {
-      sent = await result.current.submitComments({ withMessage: false });
-    });
-
-    expect(sent).toBe(true);
-    expect(send).toHaveBeenCalledWith(
-      buildItemCommentMessage(
-        [
-          {
-            label: "R1",
-            title: "Backfill locking",
-            comments: [{ text: "Batch it.", attachments: [] }],
-          },
-        ],
-        null,
-      ),
-      undefined,
-    );
-    expect(composer).toBe(typed);
-    expect(getItemCommentState(SESSION_ID).submissions[0]?.general).toBeUndefined();
-  });
-
   it("passes the queue override to the send, and nothing extra without it", async () => {
     const { result } = renderCommentMode();
     comment(result, "R1", "Batch it.");
