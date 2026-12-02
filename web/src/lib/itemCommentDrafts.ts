@@ -186,6 +186,11 @@ function unusedFileIds(
   return new Set(candidates.map((file) => file.id).filter((id) => !used.has(id)));
 }
 
+/** A new id for a draft or a submission. */
+export function newItemCommentDraftId(): string {
+  return `draft-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
 /** Saves a draft, replacing the one with the same id in place. */
 export function saveItemCommentDraft(sessionId: string, draft: ItemCommentDraft): void {
   const previous = getItemCommentState(sessionId).drafts.find((d) => d.id === draft.id);
