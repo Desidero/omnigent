@@ -1,0 +1,471 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mh-avant <87989871+mh-avant@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 20:06:29 +0000
+Subject: [PATCH] fix(web): offer only Claude models to Claude Code in a
+ default-models sandbox
+
+Claude Code's own /model list in a gateway sandbox names every gateway model,
+including GPT, Kimi and GLM, and New Chat reused that saved list ahead of the
+owner listing. Keep only Claude rows (aliases and [1m] variants included) where
+the web reads that catalog: New Chat's saved session catalog, and the session's
+and side chat's model menus after they fall back to host or launch-preview
+rows. Bound inference profiles and non-sandbox hosts keep their catalogs
+unchanged.
+
+Docs: none (bug fix: Claude Code's model menus list only models it can run; no setting)
+Signed-off-by: mh-avant <87989871+mh-avant@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ web/src/components/chat/SideChatSettings.tsx  |  21 ++--
+ .../composer/sessionPickerInputs.test.ts      |  35 +++++-
+ .../composer/sessionPickerInputs.ts           |  21 ++--
+ .../hooks/useNewSandboxModelCatalog.test.tsx  | 115 +++++++++++++++---
+ web/src/hooks/useNewSandboxModelCatalog.ts    |  11 +-
+ web/src/hooks/useSandboxSessionCatalog.ts     |  34 ++++++
+ web/src/lib/codexNativeModels.ts              |  17 +++
+ 7 files changed, 221 insertions(+), 33 deletions(-)
+
+diff --git a/web/src/components/chat/SideChatSettings.tsx b/web/src/components/chat/SideChatSettings.tsx
+index 27025fc1851ee5e17fab3aecb5276f15a91d52fb..5f1fd25c5ca1e89e40997647225dea4bd3f37142 100644
+--- a/web/src/components/chat/SideChatSettings.tsx
++++ b/web/src/components/chat/SideChatSettings.tsx
+@@ -24,6 +24,7 @@ import { useConversationEntryState } from "@/hooks/useConversationEntryState";
+ import { useSession } from "@/hooks/useSession";
+ import { useRunnerHealthRegistration } from "@/hooks/RunnerHealthProvider";
+ import { useHostModelOptions } from "@/hooks/useHosts";
++import { useSandboxClaudeModelOptions } from "@/hooks/useSandboxSessionCatalog";
+ import { useHarnessEffortFamilies } from "@/lib/agentLabels";
+ import {
+   effortAfterModelChange,
+@@ -103,8 +104,8 @@ export function SideChatSettings({
+   const capabilities = nativeSide
+     ? { ...session, labels: { ...session.labels, "omnigent.wrapper": "codex-native-ui" } }
+     : session;
+-  const sessionOptions = catalogs.find((catalog) => catalog?.length) ?? [];
+-  const kind = modelPickerKindForConv(capabilities, sessionOptions);
++  const reportedOptions = catalogs.find((catalog) => catalog?.length) ?? [];
++  const kind = modelPickerKindForConv(capabilities, reportedOptions);
+   const probeHarness =
+     kind === "codex" || kind === "claude" || kind === "devin" ? `${kind}-native` : null;
+   const { data: hostOptions } = useHostModelOptions(
+@@ -113,13 +114,19 @@ export function SideChatSettings({
+     settingsSupported &&
+       !session.inferenceConfigured &&
+       probeHarness !== null &&
+-      sessionOptions.length === 0,
++      reportedOptions.length === 0,
+   );
+   // Share the main composer's host catalog while the session has no model list.
+-  const options =
+-    !session.inferenceConfigured && sessionOptions.length === 0
+-      ? (hostOptions ?? sessionOptions)
+-      : sessionOptions;
++  const effectiveOptions =
++    !session.inferenceConfigured && reportedOptions.length === 0
++      ? (hostOptions ?? reportedOptions)
++      : reportedOptions;
++  const options = useSandboxClaudeModelOptions(
++    effectiveOptions,
++    kind === "claude",
++    session.hostId ?? parent?.hostId,
++    session.inferenceConfigured,
++  );
+   const family = sdkEffortFamilyForHarness(session.harness, families);
+   const reportedModel = state.llmModel ?? session.llmModel ?? null;
+   const model =
+diff --git a/web/src/components/composer/sessionPickerInputs.test.ts b/web/src/components/composer/sessionPickerInputs.test.ts
+index 0edd07fcbee8d69ce0b2ab259f0788f8f72748da..d5578c972399b946cb7591b6ffd32659222bc900 100644
+--- a/web/src/components/composer/sessionPickerInputs.test.ts
++++ b/web/src/components/composer/sessionPickerInputs.test.ts
+@@ -1,5 +1,6 @@
+ import { act, cleanup, renderHook } from "@testing-library/react";
+ import { afterEach, expect, it, vi } from "vitest";
++import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
+ import type * as AgentLabels from "@/lib/agentLabels";
+ import type { NativeModelOption, Session } from "@/lib/types";
+ import { useChatStore } from "@/store/chatStore";
+@@ -11,14 +12,17 @@ import { useSessionPickerInputs } from "./sessionPickerInputs";
+ const hostProbe = vi.hoisted(() => ({
+   options: undefined as NativeModelOption[] | undefined,
+   harness: "",
++  hosts: undefined as { host_id: string; sandbox_provider: string | null }[] | undefined,
+ }));
+ vi.mock("@/hooks/useHosts", () => ({
+-  useHosts: () => ({ data: undefined }),
++  useHosts: () => ({ data: hostProbe.hosts }),
+   useHostModelOptions: (_hostId: string | null, harness: string) => {
+     hostProbe.harness = harness;
+     return { data: hostProbe.options };
+   },
+ }));
++const serverInfo = vi.hoisted(() => ({ value: "loading" as ServerInfo | "loading" }));
++vi.mock("@/lib/CapabilitiesContext", () => ({ useServerInfo: () => serverInfo.value }));
+ vi.mock("@/lib/agentLabels", async (importOriginal) => ({
+   ...(await importOriginal<typeof AgentLabels>()),
+   useHarnessEffortFamilies: () => ({}),
+@@ -38,6 +42,8 @@ afterEach(() => {
+   useChatStore.setState(initialState, true);
+   hostProbe.options = undefined;
+   hostProbe.harness = "";
++  hostProbe.hosts = undefined;
++  serverInfo.value = "loading";
+ });
+ 
+ it("reads a background session's options and model, not the active conversation's", () => {
+@@ -114,3 +120,30 @@ it("prefers the host's probed catalog over the launch preview, unless the sessio
+     useChatStore.getState().codexModelOptions,
+   );
+ });
++
++it("keeps only Claude rows from a default-models sandbox host's fallback catalog", () => {
++  hostProbe.options = [
++    { id: "opus", model: "system.ai.claude-opus-5-5[1m]" },
++    { id: "system.ai.gpt-5-5" },
++    { id: "system.ai.kimi-k3" },
++  ];
++  hostProbe.hosts = [{ host_id: "sandbox-1", sandbox_provider: "modal" }];
++  useChatStore.setState({ conversationId: "active", codexModelOptions: [] });
++  const session = {
++    id: "active",
++    hostId: "sandbox-1",
++    harness: "claude-native",
++    labels: {},
++    agentName: null,
++    parentSessionId: null,
++  } as unknown as Session;
++  serverInfo.value = {
++    ...FALLBACK_SERVER_INFO,
++    sandbox_provider_capabilities: { modal: { default_models: true } },
++  };
++
++  const { result } = renderHook(() => useSessionPickerInputs(undefined, session));
++
++  expect(hostProbe.harness).toBe("claude-native");
++  expect(result.current.codexModelOptions.map((row) => row.id)).toEqual(["opus"]);
++});
+diff --git a/web/src/components/composer/sessionPickerInputs.ts b/web/src/components/composer/sessionPickerInputs.ts
+index 4ec59efb135934f6cb0e159a31ea41f7ecd21fe8..d79aa413b1fc9e7ed345f39fcd4cb58f817df65c 100644
+--- a/web/src/components/composer/sessionPickerInputs.ts
++++ b/web/src/components/composer/sessionPickerInputs.ts
+@@ -3,6 +3,7 @@ import { agentDisplayLabel } from "@/components/AgentInfo";
+ import { isCostRoutingSession } from "@/components/CostRoutingControl";
+ import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
+ import { useHostModelOptions, useHosts } from "@/hooks/useHosts";
++import { useSandboxClaudeModelOptions } from "@/hooks/useSandboxSessionCatalog";
+ import { BRAIN_HARNESS_LABELS, useHarnessEffortFamilies } from "@/lib/agentLabels";
+ import { useServerInfo } from "@/lib/CapabilitiesContext";
+ import type { ServerInfo } from "@/lib/capabilities";
+@@ -212,7 +213,7 @@ export function useSessionPickerInputs(
+   const serverInfo = useServerInfo();
+   const { data: hostRows } = useHosts();
+   const harnessEffortFamilies = useHarnessEffortFamilies();
+-  const sessionModelOptions = useSessionField(sessionId, (state) => state.codexModelOptions);
++  const reportedModelOptions = useSessionField(sessionId, (state) => state.codexModelOptions);
+   const llmModel = useSessionField(sessionId, (state) => state.llmModel);
+   const sessionModelOverride = useSessionField(sessionId, (state) => state.sessionModelOverride);
+   const sessionCapabilities = useMemo(() => capabilitySourceForSession(session), [session]);
+@@ -234,7 +235,7 @@ export function useSessionPickerInputs(
+   const { data: hostProbeOptions } = useHostModelOptions(
+     session?.hostId ?? null,
+     hostProbeHarness ?? "",
+-    !session?.inferenceConfigured && hostProbeHarness !== null && sessionModelOptions.length === 0,
++    !session?.inferenceConfigured && hostProbeHarness !== null && reportedModelOptions.length === 0,
+   );
+   const preLaunchOptions =
+     hostProbeOptions != null && hostProbeOptions.length > 0
+@@ -242,16 +243,22 @@ export function useSessionPickerInputs(
+       : options.launchPreviewOptions;
+   // Keep the store's array reference unless pre-launch rows exist: a fresh []
+   // would re-render every options consumer on each streaming/liveness tick.
+-  const codexModelOptions =
++  const effectiveModelOptions =
+     !session?.inferenceConfigured &&
+-    sessionModelOptions.length === 0 &&
++    reportedModelOptions.length === 0 &&
+     preLaunchOptions != null &&
+     preLaunchOptions.length > 0
+       ? preLaunchOptions
+-      : sessionModelOptions;
++      : reportedModelOptions;
+   const modelsFromLaunchPreview =
+     options.launchPreviewOptions !== undefined &&
+-    codexModelOptions === options.launchPreviewOptions;
++    effectiveModelOptions === options.launchPreviewOptions;
++  const codexModelOptions = useSandboxClaudeModelOptions(
++    effectiveModelOptions,
++    fallbackPickerKind === "claude",
++    session?.hostId,
++    session?.inferenceConfigured,
++  );
+ 
+   const modelPickerKind = modelPickerKindForConv(capabilitySource, codexModelOptions);
+   // Effort ladders key on the model the session is actually on: the reported
+@@ -279,7 +286,7 @@ export function useSessionPickerInputs(
+     effortLevels,
+     showEffort,
+     codexModelOptions,
+-    modelLabelOptions: sessionModelOptions,
++    modelLabelOptions: reportedModelOptions,
+     modelsFromLaunchPreview,
+     inferenceConfigured: session?.inferenceConfigured,
+     inferenceError: session?.inferenceError,
+diff --git a/web/src/hooks/useNewSandboxModelCatalog.test.tsx b/web/src/hooks/useNewSandboxModelCatalog.test.tsx
+index 8dd89bf67dbb04cff4e60156c22b9e0b6a02b96c..75356a4330e8aa23a40cc2d4e9f671ffc6cd7b0d 100644
+--- a/web/src/hooks/useNewSandboxModelCatalog.test.tsx
++++ b/web/src/hooks/useNewSandboxModelCatalog.test.tsx
+@@ -9,6 +9,7 @@ import { authenticatedFetch } from "@/lib/identity";
+ import { sandboxSessionCatalogKey, writeModelCatalogCache } from "@/lib/modelCatalogCache";
+ import { newSandboxModelOptions, useNewSandboxModelCatalog } from "./useNewSandboxModelCatalog";
+ import { launchSelectionResets } from "./useSandboxLaunchSelectionCheck";
++import { useSandboxClaudeModelOptions } from "./useSandboxSessionCatalog";
+ 
+ vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn(), getCurrentUserId: () => "alice" }));
+ const fetchMock = vi.mocked(authenticatedFetch);
+@@ -32,34 +33,48 @@ function preview(overrides: Record<string, unknown> = {}) {
+   };
+ }
+ 
+-function render(capabilities: ProviderCapabilities, sandboxSelected = true) {
++function renderWithProvider<Result>(
++  capabilities: ProviderCapabilities,
++  hook: () => Result,
++  client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
++) {
+   const info: ServerInfo = {
+     ...FALLBACK_SERVER_INFO,
+     managed_sandboxes_enabled: true,
+     sandbox_provider: "modal",
+     sandbox_provider_capabilities: { modal: capabilities },
+   };
+-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+-  return renderHook(
+-    () => useNewSandboxModelCatalog("modal", "claude-native", "ag_1", "alice", sandboxSelected),
+-    {
+-      wrapper: ({ children }: { children: ReactNode }) => (
+-        <QueryClientProvider client={client}>
+-          <CapabilitiesProvider info={info}>{children}</CapabilitiesProvider>
+-        </QueryClientProvider>
+-      ),
+-    },
+-  );
++  return renderHook(hook, {
++    wrapper: ({ children }: { children: ReactNode }) => (
++      <QueryClientProvider client={client}>
++        <CapabilitiesProvider info={info}>{children}</CapabilitiesProvider>
++      </QueryClientProvider>
++    ),
++  });
+ }
+ 
+-function saveSessionCatalog() {
+-  writeModelCatalogCache(
+-    sandboxSessionCatalogKey("modal", "claude-native", "ag_1"),
+-    savedRows,
+-    false,
++function render(capabilities: ProviderCapabilities, sandboxSelected = true) {
++  return renderWithProvider(capabilities, () =>
++    useNewSandboxModelCatalog("modal", "claude-native", "ag_1", "alice", sandboxSelected),
+   );
+ }
+ 
++function saveSessionCatalog(rows: typeof savedRows = savedRows) {
++  writeModelCatalogCache(sandboxSessionCatalogKey("modal", "claude-native", "ag_1"), rows, false);
++}
++
++// Claude Code's own list on a gateway: Claude aliases and every other gateway model.
++const claudeCodeGatewayRows = [
++  { id: "opus", model: "system.ai.claude-opus-5-5[1m]", displayName: "Opus" },
++  { id: "sonnet_5", displayName: "Sonnet 5" },
++  { id: "fable", displayName: "Fable" },
++  { id: "system.ai.claude-haiku-4-5", displayName: "Haiku" },
++  { id: "system.ai.gpt-5-5", displayName: "GPT-5.5" },
++  { id: "system.ai.kimi-k3", displayName: "Kimi K3" },
++  { id: "system.ai.glm-5-2", displayName: "GLM 5.2" },
++];
++const claudeRowIds = ["opus", "sonnet_5", "fable", "system.ai.claude-haiku-4-5"];
++
+ afterEach(() => {
+   cleanup();
+   localStorage.clear();
+@@ -121,6 +136,22 @@ describe("useNewSandboxModelCatalog", () => {
+     expect(result.current.catalog).toEqual(expected);
+   });
+ 
++  it("keeps only Claude models from a saved Claude Code catalog", async () => {
++    saveSessionCatalog(claudeCodeGatewayRows);
++    fetchMock.mockResolvedValue(new Response(JSON.stringify(preview())));
++    const { result } = render({ default_models: true });
++    await waitFor(() => expect(result.current.preview.data).toBeDefined());
++    expect(result.current.catalog?.map((row) => row.id)).toEqual(claudeRowIds);
++  });
++
++  it("falls back to the gateway rows when a saved catalog names no Claude model", async () => {
++    saveSessionCatalog([{ id: "system.ai.gpt-5-5", displayName: "GPT-5.5" }]);
++    fetchMock.mockResolvedValue(new Response(JSON.stringify(preview())));
++    const { result } = render({ default_models: true });
++    await waitFor(() => expect(result.current.preview.data).toBeDefined());
++    expect(result.current.catalog).toEqual(gatewayRows);
++  });
++
+   it.each([
+     { name: "for a provider without a catalog", capabilities: {}, sandboxSelected: true },
+     {
+@@ -271,3 +302,53 @@ describe("newSandboxModelOptions", () => {
+     },
+   );
+ });
++
++describe("useSandboxClaudeModelOptions", () => {
++  function renderOptions(
++    capabilities: ProviderCapabilities,
++    hostSandboxProvider: string | null,
++    { claudeNative = true, inferenceConfigured = false } = {},
++  ) {
++    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++    client.setQueryData(
++      ["hosts", { includeSandbox: true }],
++      [{ host_id: "host_1", sandbox_provider: hostSandboxProvider }],
++    );
++    return renderWithProvider(
++      capabilities,
++      () =>
++        useSandboxClaudeModelOptions(
++          claudeCodeGatewayRows,
++          claudeNative,
++          "host_1",
++          inferenceConfigured,
++        ),
++      client,
++    );
++  }
++
++  it("keeps only Claude models in a default-models sandbox", () => {
++    const { result } = renderOptions({ default_models: true }, "modal");
++    expect(result.current.map((row) => row.id)).toEqual(claudeRowIds);
++  });
++
++  it.each([
++    { name: "a laptop host", capabilities: { default_models: true }, provider: null },
++    { name: "a provider without default models", capabilities: {}, provider: "modal" },
++    {
++      name: "a bound inference profile",
++      capabilities: { default_models: true },
++      provider: "modal",
++      inferenceConfigured: true,
++    },
++    {
++      name: "another harness",
++      capabilities: { default_models: true },
++      provider: "modal",
++      claudeNative: false,
++    },
++  ])("leaves the catalog alone on $name", ({ capabilities, provider, ...flags }) => {
++    const { result } = renderOptions(capabilities, provider, flags);
++    expect(result.current).toBe(claudeCodeGatewayRows);
++  });
++});
+diff --git a/web/src/hooks/useNewSandboxModelCatalog.ts b/web/src/hooks/useNewSandboxModelCatalog.ts
+index ebae4dfba7ace5d42aa13dd726b0012a160e5555..3b2bb9c2efd9de86839ac2eed4f0d1f6472c0937 100644
+--- a/web/src/hooks/useNewSandboxModelCatalog.ts
++++ b/web/src/hooks/useNewSandboxModelCatalog.ts
+@@ -3,6 +3,7 @@ import { previewIsUnsupported, useSandboxModelOptions } from "@/hooks/useSandbox
+ import { useSavedSandboxSessionCatalog } from "@/hooks/useSandboxSessionCatalog";
+ import { useServerInfo } from "@/lib/CapabilitiesContext";
+ import { CLAUDE_NATIVE_MODELS } from "@/lib/claudeNativeModels";
++import { claudeModelOptions } from "@/lib/codexNativeModels";
+ import type { NativeModelOption } from "@/lib/types";
+ 
+ const CLAUDE_BUILT_IN_MODEL_OPTIONS: NativeModelOption[] = CLAUDE_NATIVE_MODELS.map((model) => ({
+@@ -54,8 +55,16 @@ export function useNewSandboxModelCatalog(
+     harness,
+     agentId,
+   );
++  const usableSavedCatalog = useMemo(
++    // Claude Code's own list on a gateway also names models it cannot run.
++    () =>
++      savedCatalog && harness === "claude-native" ? claudeModelOptions(savedCatalog) : savedCatalog,
++    [savedCatalog, harness],
++  );
+   const sessionCatalog =
+-    defaultModelsEnabled && preview.data?.status !== "unsupported" ? savedCatalog : undefined;
++    defaultModelsEnabled && preview.data?.status !== "unsupported" && usableSavedCatalog?.length
++      ? usableSavedCatalog
++      : undefined;
+   const inferenceConfigured = previewEnabled && preview.data?.configured === true;
+   const pending = previewEnabled && preview.data === undefined && preview.isLoading;
+   // Advisory catalogs never block launch; only a provider's certain "unsupported" does.
+diff --git a/web/src/hooks/useSandboxSessionCatalog.ts b/web/src/hooks/useSandboxSessionCatalog.ts
+index a0e655f93e2bca5813a90a4fefddcdf910d9eb76..552178b3fdb02eb7a1c703b994c4758089fa4f75 100644
+--- a/web/src/hooks/useSandboxSessionCatalog.ts
++++ b/web/src/hooks/useSandboxSessionCatalog.ts
+@@ -1,4 +1,7 @@
+ import { useEffect, useMemo, useSyncExternalStore } from "react";
++import { useHosts } from "@/hooks/useHosts";
++import { useServerInfo } from "@/lib/CapabilitiesContext";
++import { claudeModelOptions } from "@/lib/codexNativeModels";
+ import {
+   parseModelCatalogCache,
+   readModelCatalogCacheText,
+@@ -52,3 +55,34 @@ export function useRememberSandboxSessionCatalog(
+     for (const listener of savedCatalogListeners) listener();
+   }, [enabled, key, models]);
+ }
++
++/**
++ * Claude Code's catalog with only Claude models when the session runs in a
++ * default-models sandbox, whose gateway also lists models Claude Code cannot run.
++ *
++ * @param options - The session's reported catalog.
++ * @param claudeNative - Whether the session is a Claude Code session.
++ * @param hostId - The session's host, e.g. a sandbox host id.
++ * @param inferenceConfigured - Whether a bound inference profile owns the catalog.
++ */
++export function useSandboxClaudeModelOptions(
++  options: readonly NativeModelOption[],
++  claudeNative: boolean,
++  hostId: string | null | undefined,
++  inferenceConfigured: boolean | undefined,
++): readonly NativeModelOption[] {
++  const info = useServerInfo();
++  const applies = claudeNative && !inferenceConfigured && !!hostId;
++  const { data: hosts } = useHosts({ includeSandbox: true, enabled: applies });
++  const provider = applies
++    ? hosts?.find((host) => host.host_id === hostId)?.sandbox_provider
++    : null;
++  const defaultModels =
++    !!provider &&
++    info !== "loading" &&
++    info.sandbox_provider_capabilities?.[provider]?.default_models === true;
++  return useMemo(
++    () => (defaultModels ? claudeModelOptions(options) : options),
++    [defaultModels, options],
++  );
++}
+diff --git a/web/src/lib/codexNativeModels.ts b/web/src/lib/codexNativeModels.ts
+index 40be97a90fb9ac4b730f5c73df0180c22e6bb278..da2fe53242c5ead69cca2335ac7e49ed00f7ead6 100644
+--- a/web/src/lib/codexNativeModels.ts
++++ b/web/src/lib/codexNativeModels.ts
+@@ -38,6 +38,23 @@ function claudeFamily(spelling: string): string | null {
+   return CLAUDE_FAMILY_ALIASES.find((alias) => segments.has(alias)) ?? null;
+ }
+ 
++/** Whether a row names a Claude model or alias, e.g. ``sonnet_5`` or ``system.ai.claude-opus-5-5[1m]``. */
++function isClaudeModelOption(option: NativeModelOption): boolean {
++  return [option.id, option.model].some(
++    (spelling) =>
++      spelling != null &&
++      (claudeFamily(spelling) !== null ||
++        comparableModelId(spelling)
++          .split(/[^a-z0-9]+/)
++          .includes("claude")),
++  );
++}
++
++/** The rows of *options* that name a Claude model or alias. */
++export function claudeModelOptions(options: readonly NativeModelOption[]): NativeModelOption[] {
++  return options.filter(isClaudeModelOption);
++}
++
+ /** Natural version order (`4-8` < `5`), mirroring the server's ``_model_version_key``. */
+ function compareModelVersions(left: string, right: string): number {
+   const parts = (spelling: string) =>
