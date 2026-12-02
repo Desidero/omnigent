@@ -748,11 +748,14 @@ export const ComposerSendButton = forwardRef<
     label: string;
     busy?: boolean;
     interrupt?: boolean;
+    /** Shown ahead of the arrow; Send grows to the left and keeps the arrow in place. */
+    leading?: ReactNode;
   }
 >(function ComposerSendButton(
   { label, busy = false, interrupt = false, className, ...props },
   ref,
 ) {
+  const { leading, ...buttonProps } = props;
   return (
     <Button
       ref={ref}
@@ -763,13 +766,17 @@ export const ComposerSendButton = forwardRef<
         "size-8 mobile-touch-target shrink-0 rounded-lg transition-opacity md:size-7",
         !interrupt &&
           "hover:opacity-80 disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100",
+        // Inside the 1px border, so the arrow stays centred where the square had it.
+        leading != null && "w-auto gap-1.5 pr-[7px] pl-[7px] md:w-auto md:pr-[5px]",
         className,
       )}
       aria-label={label}
       aria-busy={busy}
       data-composer-action="send"
-      {...props}
+      data-composer-send-leading={leading != null ? "" : undefined}
+      {...buttonProps}
     >
+      {leading}
       {busy ? (
         <Loader2Icon className="size-4 animate-spin" />
       ) : interrupt ? (
