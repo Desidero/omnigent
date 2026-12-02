@@ -9,7 +9,9 @@ import { OpenItemsPanel, useDismissedItems } from "@/components/chat/OpenItemsPa
 import { StoredItemThread } from "@/components/chat/StoredItemThread";
 import { Button } from "@/components/ui/button";
 import { useCanEdit } from "@/hooks/usePermissions";
-import { requestItemComment, useCanCommentOnItems } from "@/lib/itemCommentDrafts";
+import { ItemReplyBox } from "@/components/chat/ItemReplyBox";
+import { ItemReplyCloseToggle } from "@/components/chat/ItemReplyCloseToggle";
+import { useCanCommentOnItems } from "@/lib/itemCommentDrafts";
 import { useItemCommentClosingLabels } from "@/lib/openItemAnswers";
 import {
   useImportChatItems,
@@ -158,6 +160,16 @@ function RowDetails({
         <p className="text-muted-foreground">{row.title}</p>
       )}
       {item && <StoredItemFacts item={item} messageId={messageId ?? null} />}
+      {canComment && sessionId !== null && (
+        // Replies sent on a stored item are recorded in its thread once they post.
+        <ItemReplyBox
+          sessionId={sessionId}
+          label={row.label}
+          title={row.title}
+          canReply
+          actions={<ItemReplyCloseToggle sessionId={sessionId} label={row.label} />}
+        />
+      )}
       <div className="flex flex-wrap items-center gap-2">
         {messageId && (
           <button
@@ -172,28 +184,6 @@ function RowDetails({
             }
           >
             Show in conversation
-          </button>
-        )}
-        {canComment && sessionId !== null && (
-          // Comments sent on a stored item are recorded as its answers once they post.
-          <button
-            type="button"
-            className="text-xs text-link hover:underline"
-            onClick={() => requestItemComment(sessionId, { label: row.label, title: row.title })}
-          >
-            Comment
-          </button>
-        )}
-        {canComment && sessionId !== null && item && item.status !== "closed" && (
-          // Closes the item with the comment once the message posts.
-          <button
-            type="button"
-            className="text-xs text-link hover:underline"
-            onClick={() =>
-              requestItemComment(sessionId, { label: row.label, title: row.title, closes: true })
-            }
-          >
-            Comment and close
           </button>
         )}
         {item && canEdit && item.status !== "closed" && (
