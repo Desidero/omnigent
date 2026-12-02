@@ -986,13 +986,13 @@ describe("Composer item comments", () => {
 
     expect(screen.queryByTestId("item-comment-mode")).toBeNull();
     expect(textarea()).toHaveValue("Half-typed message");
-    // Saving leaves the tray collapsed, with the send button in its bar.
+    // Saving leaves the tray collapsed; the composer's own send takes the draft.
     const tray = screen.getByTestId("item-comment-tray");
     expect(tray.textContent).toContain("1 comment · Q2");
     expect(screen.queryByTestId("item-comment-draft-row")).toBeNull();
-    expect(within(tray).getByTestId("submit-item-comments")).toHaveAccessibleName(
-      "Send 1 comment + message",
-    );
+    expect(
+      within(screen.getByTestId("composer-action-row")).getByRole("button", { name: /^Send/ }),
+    ).toHaveAccessibleName("Send message and 1 item reply");
     fireEvent.click(within(tray).getByRole("button", { name: "Show comment drafts" }));
     expect(screen.getByTestId("item-comment-draft-row").textContent).toContain(
       "Use the account's zone.",
@@ -1027,21 +1027,23 @@ describe("Composer item comments", () => {
     expect(screen.queryByRole("region", { name: "Q2 text" })).toBeNull();
   });
 
-  it("keeps the action row's send button for messages and names the typed message on the tray's", async () => {
+  it("has one send button, the composer's, which names the drafts and the typed message", async () => {
     render(<Composer {...composerProps()} />);
     startComment("R1", "Backfill locking");
     await screen.findByTestId("item-comment-mode");
     fireEvent.change(textarea(), { target: { value: "Batch it." } });
     fireEvent.keyDown(textarea(), { key: "Enter" });
 
-    const send = screen.getByTestId("submit-item-comments");
-    expect(send).toHaveAccessibleName("Send 1 comment");
-    expect(
-      within(screen.getByTestId("composer-action-row")).queryByTestId("submit-item-comments"),
-    ).toBeNull();
+    const tray = screen.getByTestId("item-comment-tray");
+    expect(within(tray).queryByRole("button", { name: /^Send/ })).toBeNull();
+    expect(within(tray).queryByRole("button", { name: "More send options" })).toBeNull();
+    expect(screen.getAllByRole("button", { name: /^Send/ })).toHaveLength(1);
+    const send = within(screen.getByTestId("composer-action-row")).getByRole("button", {
+      name: /^Send/,
+    });
+    expect(send).toHaveAccessibleName("Send 1 item reply");
     fireEvent.change(textarea(), { target: { value: "Thanks." } });
-    expect(send).toHaveAccessibleName("Send 1 comment + message");
-    expect(send).toHaveAccessibleDescription("The message you typed goes along as a General note.");
+    expect(send).toHaveAccessibleName("Send message and 1 item reply");
   });
 
   it("leaves comment mode on Escape and keeps what was typed as a draft", async () => {
@@ -1072,7 +1074,7 @@ describe("Composer item comments", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save comment" }));
     fireEvent.change(textarea(), { target: { value: "Thanks." } });
 
-    fireEvent.click(screen.getByTestId("submit-item-comments"));
+    fireEvent.click(screen.getByRole("button", { name: "Send message and 1 item reply" }));
 
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
     const [text, files] = onSend.mock.calls[0];
@@ -1108,10 +1110,118 @@ describe("Composer item comments", () => {
       getItemCommentState("conv_comments").drafts.filter((d) => !d.submissionId);
     const composerSend = () =>
       within(screen.getByTestId("composer-action-row")).getByRole("button", { name: /^Send/ });
-    const openSendOptions = () =>
-      fireEvent.pointerDown(screen.getByRole("button", { name: "More send options" }), {
-        button: 0,
+    const replySummary = () => document.querySelector("[data-item-reply-summary]");
+
+    describe("the replies it shows", () => {
+      it("shows nothing extra without drafts", () => {
+        render(<Composer {...composerProps()} />);
+        fireEvent.change(textarea(), { target: { value: "Thanks." } });
+        expect(composerSend()).toHaveAccessibleName("Send");
+        expect(composerSend()).not.toHaveAttribute("data-composer-send-leading");
+        expect(replySummary()).toBeNull();
       });
+
+      it("shows the bookmark and count, with a plus while a message goes too", () => {
+        render(<Composer {...composerProps()} />);
+        saveDraft("d1", "Q2", "Use the account's zone.");
+        saveDraft("d2", "Q2", "Or UTC.");
+        saveDraft("d3", "R1", "Batch it.");
+        const send = composerSend();
+        expect(send).toHaveAccessibleName("Send 3 item replies");
+        expect(send).toBeEnabled();
+        expect(send).toHaveAttribute("data-composer-send-leading");
+        expect(send).toContainElement(replySummary() as HTMLElement);
+        expect(replySummary()).toHaveAttribute("aria-hidden", "true");
+        expect(replySummary()?.textContent).toBe("3");
+
+        fireEvent.change(textarea(), { target: { value: "Go ahead." } });
+        expect(send).toHaveAccessibleName("Send message and 3 item replies");
+        expect(replySummary()?.textContent).toBe("+3");
+
+        fireEvent.change(textarea(), { target: { value: "" } });
+        expect(replySummary()?.textContent).toBe("3");
+        // One button, one focus stop.
+        expect(screen.getAllByRole("button", { name: /item repl/ })).toEqual([send]);
+      });
+
+      it("keeps the count while it prepares the send, then clears it", async () => {
+        const onSend = vi.fn();
+        render(<Composer {...composerProps({ onSend })} />);
+        saveDraft("d1", "R1", "Batch it.");
+        fireEvent.change(textarea(), { target: { value: "Thanks." } });
+
+        fireEvent.click(composerSend());
+
+        const send = within(screen.getByTestId("composer-action-row")).getByRole("button", {
+          name: "Sending message and 1 item reply",
+        });
+        expect(send).toHaveAttribute("aria-busy", "true");
+        expect(replySummary()?.textContent).toBe("+1");
+        await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+        expect(replySummary()).toBeNull();
+        expect(composerSend()).toHaveAttribute("aria-busy", "false");
+      });
+
+      it("keeps showing what the prepared send takes while more is typed", async () => {
+        const onSend = vi.fn();
+        render(<Composer {...composerProps({ onSend })} />);
+        saveDraft("d1", "R1", "Batch it.");
+
+        fireEvent.click(composerSend());
+        fireEvent.change(textarea(), { target: { value: "Typed meanwhile" } });
+
+        expect(
+          within(screen.getByTestId("composer-action-row")).getByRole("button", {
+            name: "Sending 1 item reply",
+          }),
+        ).toHaveAttribute("aria-busy", "true");
+        expect(replySummary()?.textContent).toBe("1");
+        await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+        expect(onSend.mock.calls[0][0]).toBe(
+          ["Comments on 1 item:", "#### [R1] R1 title", "Batch it."].join("\n\n"),
+        );
+      });
+
+      it("caps the count at 99+ and names every reply", () => {
+        render(<Composer {...composerProps()} />);
+        for (let at = 1; at <= 100; at += 1) saveDraft(`d${at}`, "R1", `Reply ${at}`);
+        expect(composerSend()).toHaveAccessibleName("Send 100 item replies");
+        expect(replySummary()?.textContent).toBe("99+");
+      });
+
+      it("shows no count on Save comment", async () => {
+        render(<Composer {...composerProps()} />);
+        saveDraft("d1", "R1", "Batch it.");
+        startComment("Q2", "Report cutoff timezone");
+        await screen.findByTestId("item-comment-mode");
+        fireEvent.change(textarea(), { target: { value: "Use the account's zone." } });
+        expect(
+          within(screen.getByTestId("composer-action-row")).getByRole("button", {
+            name: "Save comment",
+          }),
+        ).toBeInTheDocument();
+        expect(replySummary()).toBeNull();
+      });
+
+      it("shows no count on Interrupt", () => {
+        onTestFinished(() => setComposerState({ pendingUserMessages: [] }));
+        setComposerState({
+          pendingUserMessages: [
+            {
+              tempId: "pend_initial",
+              content: [{ type: "input_text", text: "original task" }],
+              initialDraft: { text: "original task", files: [] },
+            },
+          ],
+        });
+        render(<Composer {...composerProps({ isWorking: true, status: "streaming" })} />);
+        saveDraft("d1", "R1", "Batch it.");
+        fireEvent.change(textarea(), { target: { value: "Thanks." } });
+        expect(screen.getByRole("button", { name: "Interrupt" })).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: /item repl/ })).toBeNull();
+        expect(replySummary()).toBeNull();
+      });
+    });
 
     it("sends the drafts and the typed message as one comment message on Enter", async () => {
       const onSend = vi.fn();
@@ -1119,7 +1229,7 @@ describe("Composer item comments", () => {
       saveDraft("d1", "Q2", "Use the account's zone.");
       saveDraft("d2", "R1", "Batch it.");
       fireEvent.change(textarea(), { target: { value: "Thanks." } });
-      expect(composerSend()).toHaveAccessibleName("Send 2 comments + message");
+      expect(composerSend()).toHaveAccessibleName("Send message and 2 item replies");
 
       fireEvent.keyDown(textarea(), { key: "Enter" });
 
@@ -1147,7 +1257,7 @@ describe("Composer item comments", () => {
       );
       saveDraft("d1", "R1", "Batch it.");
       const send = composerSend();
-      expect(send).toHaveAccessibleName("Send 1 comment");
+      expect(send).toHaveAccessibleName("Send 1 item reply");
       expect(send).toBeEnabled();
 
       fireEvent.click(send);
@@ -1239,6 +1349,7 @@ describe("Composer item comments", () => {
         saveDraft("d1", "R1", "Batch it.");
         fireEvent.change(textarea(), { target: { value: command } });
         expect(composerSend()).toHaveAccessibleName("Send");
+        expect(replySummary()).toBeNull();
 
         fireEvent.keyDown(textarea(), { key: "Enter" });
 
@@ -1249,46 +1360,12 @@ describe("Composer item comments", () => {
       },
     );
 
-    it("sends only the message from the tray's menu and keeps the drafts", async () => {
-      const onSend = vi.fn();
-      render(<Composer {...composerProps({ onSend })} />);
-      saveDraft("d1", "R1", "Batch it.");
-      fireEvent.change(textarea(), { target: { value: "Thanks." } });
-
-      openSendOptions();
-      fireEvent.click(await screen.findByRole("menuitem", { name: "Send message only" }));
-
-      expect(onSend).toHaveBeenCalledTimes(1);
-      expect(onSend.mock.calls[0][0]).toBe("Thanks.");
-      expect(textarea()).toHaveValue("");
-      expect(unsentDrafts().map((d) => d.id)).toEqual(["d1"]);
-    });
-
-    it("sends only the comments from the tray's menu and keeps the typed message", async () => {
-      const onSend = vi.fn();
-      render(<Composer {...composerProps({ onSend })} />);
-      saveDraft("d1", "R1", "Batch it.");
-      expect(screen.queryByRole("button", { name: "More send options" })).toBeNull();
-      fireEvent.change(textarea(), { target: { value: "Thanks." } });
-
-      openSendOptions();
-      fireEvent.click(await screen.findByRole("menuitem", { name: "Send comments only" }));
-
-      await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
-      expect(onSend.mock.calls[0][0]).toBe(
-        ["Comments on 1 item:", "#### [R1] R1 title", "Batch it."].join("\n\n"),
-      );
-      expect(textarea()).toHaveValue("Thanks.");
-      expect(unsentDrafts()).toEqual([]);
-    });
-
     it("still saves the comment on Enter in comment mode, sending nothing", async () => {
       const onSend = vi.fn();
       render(<Composer {...composerProps({ onSend })} />);
       saveDraft("d1", "R1", "Batch it.");
       startComment("Q2", "Report cutoff timezone");
       await screen.findByTestId("item-comment-mode");
-      expect(screen.queryByRole("button", { name: "More send options" })).toBeNull();
       fireEvent.change(textarea(), { target: { value: "Use the account's zone." } });
 
       fireEvent.keyDown(textarea(), { key: "Enter" });
