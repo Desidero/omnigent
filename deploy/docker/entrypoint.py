@@ -372,9 +372,17 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
     # Same routing wiring as `omnigent server`: the external router and the
     # built-in judge are built as a pair, not as alternatives.
     from omnigent.cli import (
+        _build_inbox_and_preference_stores,
         _build_routing_backends,
         _parse_native_hook_allow_cache_seconds,
+        _parse_shared_preferences_authority_id,
         parse_routing_settings,
+    )
+
+    # Inbox, proactive-agent and shared-preference stores, as `omnigent server` builds them.
+    inbox_and_preference_stores = _build_inbox_and_preference_stores(
+        database_url,
+        _parse_shared_preferences_authority_id(cfg.get("shared_preferences_authority_id")),
     )
 
     routing_settings = parse_routing_settings(cfg.get("routing"))
@@ -471,6 +479,9 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
         artifact_store=artifact_store,
         agent_cache=agent_cache,
         comment_store=comment_store,
+        inbox_item_store=inbox_and_preference_stores.inbox_item_store,
+        proactive_agent_settings_store=inbox_and_preference_stores.proactive_agent_settings_store,
+        preference_store=inbox_and_preference_stores.preference_store,
         permission_store=permission_store,
         policy_store=policy_store,
         host_store=host_store,
