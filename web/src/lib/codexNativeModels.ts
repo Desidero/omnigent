@@ -29,11 +29,73 @@ function comparableModelId(model: string | null | undefined): string {
   return bare.replaceAll(".", "-");
 }
 
+/** Claude Code's family aliases, mirroring the server's ``CLAUDE_MODEL_ALIASES``. */
+const CLAUDE_FAMILY_ALIASES: readonly string[] = ["fable", "opus", "sonnet", "haiku"];
+
+/** The Claude family a model id or alias names, e.g. "opus", or null. */
+function claudeFamily(spelling: string): string | null {
+  const segments = new Set(comparableModelId(spelling).split(/[^a-z0-9]+/));
+  return CLAUDE_FAMILY_ALIASES.find((alias) => segments.has(alias)) ?? null;
+}
+
+/** Natural version order (`4-8` < `5`), mirroring the server's ``_model_version_key``. */
+function compareModelVersions(left: string, right: string): number {
+  const parts = (spelling: string) =>
+    comparableModelId(spelling)
+      .split(/(\d+)/)
+      .filter(Boolean)
+      .map((part) => (/^\d+$/.test(part) ? Number(part) : part));
+  const leftParts = parts(left);
+  const rightParts = parts(right);
+  for (let index = 0; index < Math.max(leftParts.length, rightParts.length); index++) {
+    const a = leftParts[index];
+    const b = rightParts[index];
+    if (a === b) continue;
+    if (a === undefined) return -1;
+    if (b === undefined) return 1;
+    // Numbers rank above text, as in the server's tuple key.
+    if (typeof a !== typeof b) return typeof a === "number" ? 1 : -1;
+    return a < b ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * The row a bare Claude family alias ("opus") names on a catalog of served ids.
+ *
+ * Mirrors the server's ``catalog_row_for_alias``: the family's default row,
+ * else its newest version, preferring the plain spelling over its `[1m]` sibling.
+ */
+export function claudeAliasOption(
+  options: readonly NativeModelOption[],
+  alias: string,
+): NativeModelOption | null {
+  const family = alias.toLowerCase();
+  if (!CLAUDE_FAMILY_ALIASES.includes(family)) return null;
+  const members = options.filter((option) => {
+    const spelling = option.model ?? option.id;
+    return spelling != null && claudeFamily(spelling) === family;
+  });
+  const preferred = members.find((option) => option.isDefault === true);
+  if (preferred !== undefined) return preferred;
+  const spelling = (option: NativeModelOption) => option.model ?? option.id;
+  return members.reduce<NativeModelOption | null>((best, option) => {
+    if (best === null) return option;
+    const order = compareModelVersions(spelling(option), spelling(best));
+    const plainOverLongContext =
+      order === 0 &&
+      spelling(best).toLowerCase().endsWith("[1m]") &&
+      !spelling(option).toLowerCase().endsWith("[1m]");
+    return order > 0 || plainOverLongContext ? option : best;
+  }, null);
+}
+
 /**
  * Find a native picker option by its UI alias or provider-facing model id.
  *
  * Falls back to comparing folded spellings so a session bound to a catalog id
- * still resolves to the Codex row naming the same model.
+ * still resolves to the Codex row naming the same model, and lets a bare
+ * Claude family alias name its family's row on a catalog of served ids.
  *
  * @param options - Native model options from the session snapshot.
  * @param model - Candidate model id, e.g. ``"gpt-5.5"``.
@@ -53,7 +115,7 @@ export function findNativeModelOption(
       (option) =>
         (option.id != null && comparableModelId(option.id) === target) ||
         (option.model != null && comparableModelId(option.model) === target),
-    ) ?? null
+    ) ?? claudeAliasOption(options, raw)
   );
 }
 
