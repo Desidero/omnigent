@@ -163,6 +163,40 @@ def test_databricks_account_connection_needs_a_cipher(
     assert create_app.call_args.kwargs["databricks_store"] is None
 
 
+@pytest.mark.parametrize("authority_id", [None, "deployment-preferences"])
+def test_inbox_and_preference_stores_reach_create_app(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    authority_id: str | None,
+) -> None:
+    """The boot wires the Inbox, proactive-agent and preference stores like the CLI."""
+    import omnigent.stores.inbox_item_store.sqlalchemy_store as inbox_module
+    import omnigent.stores.preference_store.sqlalchemy_store as preference_module
+    import omnigent.stores.proactive_agent_settings_store as proactive_module
+
+    exit_codes = request.getfixturevalue("boot_exit_codes")
+    config = None if authority_id is None else {"shared_preferences_authority_id": authority_id}
+    create_app = _boot_with_config(monkeypatch, tmp_path, config)
+
+    assert exit_codes == []
+    db_uri = sys.modules[_APP_MODULE].DB_URI
+    kwargs = create_app.call_args.kwargs
+    inbox_store_class = inbox_module.SqlAlchemyInboxItemStore
+    inbox_store_class.assert_called_once_with(db_uri)
+    assert kwargs["inbox_item_store"] is inbox_store_class.return_value
+    proactive_store_class = proactive_module.ProactiveAgentSettingsStore
+    proactive_store_class.assert_called_once_with(db_uri)
+    assert kwargs["proactive_agent_settings_store"] is proactive_store_class.return_value
+    preference_store_class = preference_module.SqlAlchemyPreferenceStore
+    if authority_id is None:
+        assert kwargs["preference_store"] is None
+        preference_store_class.assert_not_called()
+    else:
+        preference_store_class.assert_called_once_with(db_uri, authority_id=authority_id)
+        assert kwargs["preference_store"] is preference_store_class.return_value
+
+
 @pytest.mark.parametrize("routing_provider", ["external", "none", "default"])
 def test_runtime_and_module_configuration_reaches_databricks_boot(
     request: pytest.FixtureRequest,

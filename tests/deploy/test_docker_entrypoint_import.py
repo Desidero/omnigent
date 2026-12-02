@@ -212,20 +212,29 @@ def _build_app_from_config(
     return build_app(resolved).app
 
 
-def test_build_app_passes_configured_policy_and_debug_router_modules(
-    _entrypoint_env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    from omnigent.runtime import get_caps
+@pytest.fixture
+def create_app_kwargs(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    """Record the keyword arguments ``build_app`` passes to the real ``create_app``."""
     from omnigent.server import app as server_app
 
-    create_app_kwargs: dict[str, object] = {}
+    recorded: dict[str, object] = {}
     real_create_app = server_app.create_app
 
     def _recording_create_app(**kwargs: object) -> FastAPI:
-        create_app_kwargs.update(kwargs)
+        recorded.update(kwargs)
         return real_create_app(**kwargs)
 
     monkeypatch.setattr(server_app, "create_app", _recording_create_app)
+    return recorded
+
+
+def test_build_app_passes_configured_policy_and_debug_router_modules(
+    _entrypoint_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    create_app_kwargs: dict[str, object],
+) -> None:
+    from omnigent.runtime import get_caps
 
     app = _build_app_from_config(
         monkeypatch,
@@ -240,6 +249,46 @@ def test_build_app_passes_configured_policy_and_debug_router_modules(
     cache_seconds = get_caps().native_hook_allow_cache_seconds
     assert cache_seconds is not None and cache_seconds() == 45.0
     assert "/__runner_lifecycle/state/{runner_id}" in {route.path for route in app.routes}
+
+
+@pytest.mark.parametrize("authority_id", [None, "deployment-preferences"])
+def test_build_app_wires_inbox_and_preference_stores(
+    _entrypoint_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    create_app_kwargs: dict[str, object],
+    authority_id: str | None,
+) -> None:
+    from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
+    from omnigent.stores.preference_store.sqlalchemy_store import SqlAlchemyPreferenceStore
+    from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
+
+    config = "{}\n"
+    if authority_id is not None:
+        config = f"shared_preferences_authority_id: {authority_id}\n"
+    app = _build_app_from_config(monkeypatch, tmp_path, config)
+
+    assert isinstance(create_app_kwargs["inbox_item_store"], SqlAlchemyInboxItemStore)
+    assert isinstance(
+        create_app_kwargs["proactive_agent_settings_store"], ProactiveAgentSettingsStore
+    )
+    routes = {route.path for route in app.routes}
+    assert "/v1/inbox/items" in routes
+    preference_store = create_app_kwargs["preference_store"]
+    if authority_id is None:
+        assert preference_store is None
+        assert "/v1/preferences/shared" not in routes
+    else:
+        assert isinstance(preference_store, SqlAlchemyPreferenceStore)
+        assert preference_store.identity(None).authority_id == authority_id
+        assert "/v1/preferences/shared" in routes
+
+
+def test_build_app_rejects_invalid_preference_authority(
+    _entrypoint_env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    with pytest.raises(ValueError, match="Invalid shared_preferences_authority_id"):
+        _build_app_from_config(monkeypatch, tmp_path, 'shared_preferences_authority_id: " "\n')
 
 
 def test_build_app_wires_both_routing_backends(
