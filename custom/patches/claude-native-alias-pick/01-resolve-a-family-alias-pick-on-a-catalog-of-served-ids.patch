@@ -1,0 +1,637 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Wed, 2 Dec 2026 12:45:46 +0000
+Subject: [PATCH] fix(claude-native): resolve a family alias pick on a catalog
+ of served ids
+
+A sandbox whose New Chat picker has no model catalog offers Claude Code's
+built-in aliases (`opus`, `sonnet`, ...), but a gateway-backed session's
+live catalog lists only served ids such as `system.ai.claude-opus-5-5[1m]`.
+No row spells the alias, so the runner's launch gate launched the default
+and reset the pick, and the web launch check reset it too ("opus isn't
+available in this sandbox"), whichever model was picked.
+
+A bare family alias now names its family's row when no row spells it: the
+family's default row, else the row the launch env pins the alias to, else
+the newest version, preferring the plain spelling over its [1m] sibling.
+The launch gate's fold and a live /model switch both resolve through it,
+so the alias means one model for the whole session. The web matcher and
+the composer label mirror the rule (without the env pin, which the browser
+cannot see). Exact and prefix-folded matches still win, and a family the
+catalog lacks still resets.
+
+Not upstream yet: proposed from fix/claude-native-sandbox-alias-pick; drop this copy once it merges.
+
+Docs: none (bug fix: the picker's existing aliases now launch the model they name; no setting)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ omnigent/harnesses/claude_native/main.py      | 35 +++++++
+ omnigent/models/claude_model_vocabulary.py    | 47 +++++++++
+ omnigent/runner/native/orchestration.py       | 12 ++-
+ omnigent/runner/native_controls.py            | 15 +++
+ ...test_app_sessions_native_events_options.py | 46 +++++++++
+ ...pp_sessions_native_terminals_autocreate.py | 97 +++++++++++++++++++
+ tests/test_claude_model_vocabulary.py         | 34 +++++++
+ .../hooks/useSandboxSessionCatalog.test.ts    | 21 ++++
+ web/src/lib/codexNativeModels.ts              | 66 ++++++++++++-
+ web/src/lib/composerModelLabel.test.ts        | 19 ++++
+ web/src/lib/composerModelLabel.ts             |  5 +-
+ web/src/pages/modelPicker.test.ts             | 23 +++++
+ 12 files changed, 413 insertions(+), 7 deletions(-)
+
+diff --git a/omnigent/harnesses/claude_native/main.py b/omnigent/harnesses/claude_native/main.py
+index 77574c25c6e50cbe937b34484c8e6e0dd46618bf..6e962f2d230e64f50623324157d1e0f5a21dead3 100644
+--- a/omnigent/harnesses/claude_native/main.py
++++ b/omnigent/harnesses/claude_native/main.py
+@@ -569,6 +569,41 @@ def claude_catalog_serves_model(
+     )
+ 
+ 
++def claude_catalog_alias_row(
++    rows: list[dict[str, object]],
++    model: str,
++    claude_config: ClaudeNativeUcodeConfig | None,
++) -> Mapping[str, object] | None:
++    """The row a bare family alias names on a catalog that lists no row for it.
++
++    A gateway catalog lists served ids, not Claude Code's aliases, so a picker
++    alias such as ``opus`` would otherwise miss every row. The launch and a live
++    ``/model`` switch both resolve through here, so an alias means one model.
++    See :func:`~omnigent.models.claude_model_vocabulary.catalog_row_for_alias`.
++
++    :param rows: Catalog rows, e.g. ``[{"id": "system.ai.claude-opus-5"}]``.
++    :param model: The pick, e.g. ``"opus"``.
++    :param claude_config: The resolved launch config, whose env may pin the alias.
++    :returns: The row, or ``None`` when no row has the family.
++    """
++    from omnigent.models.claude_model_vocabulary import alias_pins, catalog_row_for_alias
++
++    pins = alias_pins(claude_config.env if claude_config is not None else {})
++    return catalog_row_for_alias(rows, model, pinned_model=pins.get(model.strip().lower()))
++
++
++def claude_catalog_alias_spelling(
++    rows: list[dict[str, object]],
++    model: str,
++    claude_config: ClaudeNativeUcodeConfig | None,
++) -> str | None:
++    """The launch spelling (wire model, else id) of :func:`claude_catalog_alias_row`."""
++    row = claude_catalog_alias_row(rows, model, claude_config)
++    if row is None:
++        return None
++    return str(row.get("model") or row.get("id") or "").strip() or None
++
++
+ def claude_catalog_launch_spelling(
+     rows: list[dict[str, object]],
+     model: str,
+diff --git a/omnigent/models/claude_model_vocabulary.py b/omnigent/models/claude_model_vocabulary.py
+index 14a45643253e4a71914451ee9b6708abcfd8f33a..bcf7cf34e7ed89757126c1b8c926fa204ca0d9cc 100644
+--- a/omnigent/models/claude_model_vocabulary.py
++++ b/omnigent/models/claude_model_vocabulary.py
+@@ -390,6 +390,53 @@ def _model_version_key(model: str) -> tuple[tuple[int, str | int], ...]:
+     )
+ 
+ 
++def catalog_row_for_alias(
++    rows: Iterable[Mapping[str, Any]],
++    alias: str,
++    *,
++    pinned_model: str | None = None,
++) -> Mapping[str, Any] | None:
++    """The catalog row a bare family alias names when no row spells the alias.
++
++    A gateway catalog lists served ids (``system.ai.claude-opus-5[1m]``) rather
++    than Claude Code's aliases, so a pick of ``opus`` names that family's row:
++    the default row, else the row *pinned_model* names, else the newest version,
++    preferring the plain spelling over its ``[1m]`` sibling.
++
++    :param rows: Catalog rows, e.g. ``[{"id": "system.ai.claude-opus-5"}]``.
++    :param alias: The pick, e.g. ``"opus"``; anything but a bare family alias
++        returns ``None``.
++    :param pinned_model: What the launch env pins *alias* to, if anything.
++    :returns: The row, or ``None`` when the catalog has no row of that family.
++    """
++    family = alias.strip().lower()
++    if family not in CLAUDE_MODEL_ALIASES:
++        return None
++    members: list[tuple[str, Mapping[str, Any]]] = []
++    for row in rows:
++        spelling = str(row.get("model") or row.get("id") or "").strip()
++        row_alias = claude_model_alias(spelling, env={}) if spelling else None
++        if row_alias and row_alias.partition("[")[0] == family:
++            members.append((spelling, row))
++    if not members:
++        return None
++    for _, row in members:
++        if row.get("isDefault") is True:
++            return row
++    if pinned_model:
++        pinned = prefix_folded_model_id(pinned_model)
++        for spelling, row in members:
++            if prefix_folded_model_id(spelling) == pinned:
++                return row
++    return max(
++        members,
++        key=lambda member: (
++            _model_version_key(member[0]),
++            not member[0].endswith(LONG_CONTEXT_MARKER),
++        ),
++    )[1]
++
++
+ def served_alias_pins(model_ids: Iterable[str]) -> dict[str, str]:
+     """Map each family alias to the newest served id of that family.
+ 
+diff --git a/omnigent/runner/native/orchestration.py b/omnigent/runner/native/orchestration.py
+index 708f89d80db0153e200a61213770d3a85898b12f..826d68b2235822f36078e73d40931e3bb1255f94 100644
+--- a/omnigent/runner/native/orchestration.py
++++ b/omnigent/runner/native/orchestration.py
+@@ -10057,6 +10057,7 @@ async def _auto_create_claude_terminal(
+     launch_catalog: list[dict[str, object]] | None = None
+     if claude_binding is None and (session_model_override or launch_model is None):
+         from omnigent.harnesses.claude_native.main import (
++            claude_catalog_alias_spelling,
+             claude_catalog_launch_spelling,
+             claude_catalog_serves_model,
+             claude_launch_catalog,
+@@ -10105,10 +10106,13 @@ async def _auto_create_claude_terminal(
+                 """
+                 # The custom picker slot resolves to a provider-configured id
+                 # (e.g. "system.ai.claude-sonnet-5"), so like _serves_pick the
+-                # fold must consult both spellings.
+-                return claude_catalog_launch_spelling(
+-                    rows, pick
+-                ) or claude_catalog_launch_spelling(rows, resolved_request)
++                # fold must consult both spellings. A bare family alias ("opus")
++                # names its family's row on a catalog of served ids.
++                return (
++                    claude_catalog_launch_spelling(rows, pick)
++                    or claude_catalog_launch_spelling(rows, resolved_request)
++                    or claude_catalog_alias_spelling(rows, pick, claude_config)
++                )
+ 
+             folded_spelling = _fold_pick(launch_catalog)
+             # Only rows that are fresh may retire the pick: a stale entry may
+diff --git a/omnigent/runner/native_controls.py b/omnigent/runner/native_controls.py
+index ac33d75ed8e6287c66661ae0ae10fb8f5a68dd8c..079e1c68cbf73ee5f88b14933bc616f54c12eeac 100644
+--- a/omnigent/runner/native_controls.py
++++ b/omnigent/runner/native_controls.py
+@@ -1428,6 +1428,7 @@ def build_native_controls(
+             wait_for_input_ready,
+         )
+         from omnigent.harnesses.claude_native.main import (
++            claude_catalog_alias_row,
+             resolve_claude_native_model_selection,
+             stored_claude_catalog_rows,
+             stored_claude_picker_values,
+@@ -1443,6 +1444,7 @@ def build_native_controls(
+             claude_model_command_arg,
+             normalized_model_id,
+             picker_command_values,
++            picker_value_for_model,
+         )
+ 
+         if model is None or not model.strip():
+@@ -1478,6 +1480,19 @@ def build_native_controls(
+                 picker_values = read_model_picker_values(bridge_dir)
+                 if not picker_values:
+                     picker_values = stored_claude_picker_values(claude_config, stored_rows)
++        if picker_value_for_model(resolved_model, picker_values) is None:
++            # A family alias the picker does not list names the same catalog row
++            # the launch resolved it to, never the pane's own alias resolution.
++            catalog_rows = (
++                cached_options[1]
++                if cached_options is not None
++                else stored_claude_catalog_rows(claude_config)
++            )
++            alias_row = claude_catalog_alias_row(
++                list(catalog_rows or []), resolved_model, claude_config
++            )
++            if alias_row is not None and isinstance(alias_row.get("id"), str):
++                resolved_model = str(alias_row["id"])
+         model_arg = claude_model_command_arg(resolved_model, env, picker_values=picker_values)
+         inference_config = load_runtime_inference_config()
+         bound_model = binding_for_harness(inference_config, "claude-native") is not None
+diff --git a/tests/runner/test_app_sessions_native_events_options.py b/tests/runner/test_app_sessions_native_events_options.py
+index a5d102ff6a90a2a4841db5e43275f702e6ebdee9..1075007eb633725ecd617a437af7a24aef82342b 100644
+--- a/tests/runner/test_app_sessions_native_events_options.py
++++ b/tests/runner/test_app_sessions_native_events_options.py
+@@ -2187,6 +2187,52 @@ async def test_events_managed_glm_switch_confirms_the_terminal_model(
+     assert response.status_code == 204, response.text
+ 
+ 
++@pytest.mark.parametrize(
++    ("default_id", "expected"),
++    [
++        ("system.ai.claude-opus-5-5[1m]", "system.ai.claude-opus-5-5[1m]"),
++        (None, "system.ai.claude-opus-5-5"),
++    ],
++    ids=["family-default-row", "newest-plain-row"],
++)
++async def test_events_model_change_resolves_a_family_alias_like_the_launch(
++    monkeypatch: pytest.MonkeyPatch, default_id: str | None, expected: str
++) -> None:
++    """A switch to ``opus`` on a catalog of served ids types the row the launch picks.
++
++    The pane's picker lists only served ids, so ``/model opus`` would run the
++    pane's own alias resolution rather than the model the launch chose for it.
++    """
++    served = [
++        "system.ai.claude-opus-4-8",
++        "system.ai.claude-opus-5-5[1m]",
++        "system.ai.claude-opus-5-5",
++        "system.ai.claude-sonnet-5-5",
++    ]
++    rows: list[dict[str, object]] = [
++        {"id": value, "model": value, **({"isDefault": True} if value == default_id else {})}
++        for value in served
++    ]
++
++    async def _skip_terminal_creation(**_kwargs: Any) -> None:
++        pass
++
++    monkeypatch.setattr(
++        "omnigent.runner.native.orchestration._auto_create_claude_terminal",
++        _skip_terminal_creation,
++    )
++    resp = await _post_model_change_with_status_sequence(
++        monkeypatch,
++        ["system.ai.claude-sonnet-5-5", "system.ai.claude-opus-5-5"],
++        model="opus",
++        picker_values=tuple(served),
++        stored_catalog_rows=rows,
++        model_env={"ANTHROPIC_DEFAULT_OPUS_MODEL": "system.ai.claude-opus-4-8"},
++        expected_command=f"/model {expected}",
++    )
++    assert resp.status_code == 204, resp.text
++
++
+ async def test_bound_claude_switch_preserves_private_model_id(
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+diff --git a/tests/runner/test_app_sessions_native_terminals_autocreate.py b/tests/runner/test_app_sessions_native_terminals_autocreate.py
+index 9c9ea07dfc0b1055a3efd3e183b96e10b7511bf3..354988f1151ff34cb864d7bc5c7ef85daaf4b1b8 100644
+--- a/tests/runner/test_app_sessions_native_terminals_autocreate.py
++++ b/tests/runner/test_app_sessions_native_terminals_autocreate.py
+@@ -7530,6 +7530,103 @@ async def test_auto_create_claude_terminal_launch_gate_folds_a_gateway_namespace
+     await fake_client.aclose()
+ 
+ 
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    ("pick", "pins", "expected_launch"),
++    [
++        ("opus", {}, "system.ai.claude-opus-5-5[1m]"),
++        ("sonnet", {}, "system.ai.claude-sonnet-5-5"),
++        (
++            "sonnet",
++            {"ANTHROPIC_DEFAULT_SONNET_MODEL": "system.ai.claude-sonnet-4-6"},
++            "system.ai.claude-sonnet-4-6",
++        ),
++    ],
++    ids=["default-row", "newest-plain", "env-pin"],
++)
++async def test_auto_create_claude_terminal_launch_gate_resolves_a_family_alias(
++    pick: str,
++    pins: dict[str, str],
++    expected_launch: str,
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    caplog: pytest.LogCaptureFixture,
++) -> None:
++    """
++    A family alias launches its family's row on a catalog of served ids.
++
++    A gateway catalog lists only served ids, while New Chat's built-in picker
++    sends Claude Code's aliases. The alias names its family's default row, else
++    the row the launch env pins it to, else the newest plain spelling; the pick
++    survives the launch instead of being reset to Default.
++    """
++    from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
++
++    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
++    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
++    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
++    monkeypatch.setattr(
++        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder",
++        _no_op_forwarder,
++    )
++    catalog = [
++        {"id": "system.ai.claude-opus-4-8", "model": "system.ai.claude-opus-4-8"},
++        {
++            "id": "system.ai.claude-opus-5-5[1m]",
++            "model": "system.ai.claude-opus-5-5[1m]",
++            "isDefault": True,
++        },
++        {"id": "system.ai.claude-sonnet-4-6", "model": "system.ai.claude-sonnet-4-6"},
++        {"id": "system.ai.claude-sonnet-5-5[1m]", "model": "system.ai.claude-sonnet-5-5[1m]"},
++        {"id": "system.ai.claude-sonnet-5-5", "model": "system.ai.claude-sonnet-5-5"},
++        {"id": "system.ai.gpt-5-6", "model": "system.ai.gpt-5-6"},
++    ]
++
++    async def _catalog(config: object) -> list[dict[str, object]]:
++        del config
++        return catalog
++
++    monkeypatch.setattr("omnigent.harnesses.claude_native.main.claude_launch_catalog", _catalog)
++
++    captured: dict[str, Any] = {}
++    patches: list[dict[str, Any]] = []
++
++    def _handle_request(request: httpx.Request) -> httpx.Response:
++        if request.method == "PATCH":
++            patches.append(json.loads(request.content))
++        return httpx.Response(200, json={"model_override": pick, "labels": {}})
++
++    fake_client = httpx.AsyncClient(
++        base_url="http://test-server",
++        transport=httpx.MockTransport(_handle_request),
++    )
++    config = ClaudeNativeUcodeConfig(
++        env={"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic", **pins},
++        api_key_helper="printf %s sk-gateway",
++        model="system.ai.claude-opus-5-5[1m]",
++    )
++
++    async def _resolve() -> ClaudeNativeUcodeConfig | None:
++        return config
++
++    with caplog.at_level(logging.INFO):
++        await _auto_create_claude_terminal(
++            "1a2b3c4d5e6f47899a0b1c2d3e4f5061",
++            _RecordingClaudeRegistry(captured),
++            lambda _sid, _evt: None,
++            server_client=fake_client,
++            resolve_launch_config=_resolve,
++        )
++    assert f"onto the catalog spelling {expected_launch!r}" in caplog.text
++    args = captured["spec"].args
++    # The launch may still add the 1M marker the model supports.
++    assert args[args.index("--model") + 1].removesuffix("[1m]") == expected_launch.removesuffix(
++        "[1m]"
++    )
++    assert [body for body in patches if "model_override" in body] == []
++    await fake_client.aclose()
++
++
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize(
+     ("pick", "expected_model", "reset_pick"),
+diff --git a/tests/test_claude_model_vocabulary.py b/tests/test_claude_model_vocabulary.py
+index c9f72e10ea22d2599f19afe5b222213273716134..fae49cdc5da436ea7e04f228b3797de02aaf82a8 100644
+--- a/tests/test_claude_model_vocabulary.py
++++ b/tests/test_claude_model_vocabulary.py
+@@ -3,6 +3,7 @@ from __future__ import annotations
+ import pytest
+ 
+ from omnigent.models.claude_model_vocabulary import (
++    catalog_row_for_alias,
+     claude_model_alias,
+     claude_model_command_arg,
+     model_id_with_1m_marker,
+@@ -458,3 +459,36 @@ def test_command_arg_prefers_the_picker_over_an_unrelated_pin() -> None:
+ def test_command_arg_keeps_failing_loud_when_the_picker_is_unknown() -> None:
+     """No picker rows recorded yet leaves today's pinning-only answer."""
+     assert claude_model_command_arg("system.ai.glm-5-3", _PINNED_ENV, picker_values=()) is None
++
++
++_SERVED_CATALOG = [
++    {"id": "system.ai.claude-opus-4-8", "model": "system.ai.claude-opus-4-8"},
++    {"id": "system.ai.claude-opus-5-5[1m]", "model": "system.ai.claude-opus-5-5[1m]"},
++    {"id": "system.ai.claude-opus-5-5", "model": "system.ai.claude-opus-5-5"},
++    {"id": "system.ai.claude-sonnet-5-5[1m]", "model": "system.ai.claude-sonnet-5-5[1m]"},
++    {"id": "system.ai.gpt-5-6", "model": "system.ai.gpt-5-6"},
++]
++
++
++def test_catalog_row_for_alias_prefers_the_family_default_row() -> None:
++    rows = [*_SERVED_CATALOG[:1], {**_SERVED_CATALOG[1], "isDefault": True}, *_SERVED_CATALOG[2:]]
++    row = catalog_row_for_alias(rows, "opus", pinned_model="system.ai.claude-opus-4-8")
++    assert row is not None and row["id"] == "system.ai.claude-opus-5-5[1m]"
++
++
++def test_catalog_row_for_alias_takes_the_pinned_row_without_a_family_default() -> None:
++    row = catalog_row_for_alias(_SERVED_CATALOG, "OPUS", pinned_model="claude-opus-4-8")
++    assert row is not None and row["id"] == "system.ai.claude-opus-4-8"
++
++
++def test_catalog_row_for_alias_falls_back_to_the_newest_plain_spelling() -> None:
++    row = catalog_row_for_alias(_SERVED_CATALOG, "opus")
++    assert row is not None and row["id"] == "system.ai.claude-opus-5-5"
++    only_long_context = catalog_row_for_alias(_SERVED_CATALOG, "sonnet")
++    assert only_long_context is not None
++    assert only_long_context["id"] == "system.ai.claude-sonnet-5-5[1m]"
++
++
++@pytest.mark.parametrize("pick", ["haiku", "gpt-5-6", "opus[1m]", "sonnet_5", ""])
++def test_catalog_row_for_alias_names_nothing_outside_a_listed_bare_family(pick: str) -> None:
++    assert catalog_row_for_alias(_SERVED_CATALOG, pick) is None
+diff --git a/web/src/hooks/useSandboxSessionCatalog.test.ts b/web/src/hooks/useSandboxSessionCatalog.test.ts
+index 0a4b52bb47f1b243f840a2e64c309195e76a7cee..c88e921d8fe062d4e3aa003e761bcdc0bfa20c4e 100644
+--- a/web/src/hooks/useSandboxSessionCatalog.test.ts
++++ b/web/src/hooks/useSandboxSessionCatalog.test.ts
+@@ -66,6 +66,27 @@ describe("launchSelectionResets", () => {
+   });
+ });
+ 
++describe("launchSelectionResets on a catalog of served ids", () => {
++  // A gateway sandbox lists served ids, while New Chat's built-in picker sends aliases.
++  const served = [
++    { id: "system.ai.claude-opus-4-8", model: "system.ai.claude-opus-4-8" },
++    {
++      id: "system.ai.claude-opus-5-5[1m]",
++      model: "system.ai.claude-opus-5-5[1m]",
++      isDefault: true,
++    },
++    { id: "system.ai.claude-sonnet-5-5", model: "system.ai.claude-sonnet-5-5" },
++  ];
++
++  it.each([
++    ["opus", false],
++    ["sonnet", false],
++    ["haiku", true],
++  ])("keeps a %s pick only when the family is offered", (model, resetModel) => {
++    expect(launchSelectionResets("claude-native", served, model, null).model).toBe(resetModel);
++  });
++});
++
+ describe("launchSelectionNotice", () => {
+   it("names what was replaced", () => {
+     expect(launchSelectionNotice({ model: true, effort: true }, "gpt-5", "minimal")).toBe(
+diff --git a/web/src/lib/codexNativeModels.ts b/web/src/lib/codexNativeModels.ts
+index ae46b1d770a3f32074f94015313a5f3c1f916baa..40be97a90fb9ac4b730f5c73df0180c22e6bb278 100644
+--- a/web/src/lib/codexNativeModels.ts
++++ b/web/src/lib/codexNativeModels.ts
+@@ -29,11 +29,73 @@ function comparableModelId(model: string | null | undefined): string {
+   return bare.replaceAll(".", "-");
+ }
+ 
++/** Claude Code's family aliases, mirroring the server's ``CLAUDE_MODEL_ALIASES``. */
++const CLAUDE_FAMILY_ALIASES: readonly string[] = ["fable", "opus", "sonnet", "haiku"];
++
++/** The Claude family a model id or alias names, e.g. "opus", or null. */
++function claudeFamily(spelling: string): string | null {
++  const segments = new Set(comparableModelId(spelling).split(/[^a-z0-9]+/));
++  return CLAUDE_FAMILY_ALIASES.find((alias) => segments.has(alias)) ?? null;
++}
++
++/** Natural version order (`4-8` < `5`), mirroring the server's ``_model_version_key``. */
++function compareModelVersions(left: string, right: string): number {
++  const parts = (spelling: string) =>
++    comparableModelId(spelling)
++      .split(/(\d+)/)
++      .filter(Boolean)
++      .map((part) => (/^\d+$/.test(part) ? Number(part) : part));
++  const leftParts = parts(left);
++  const rightParts = parts(right);
++  for (let index = 0; index < Math.max(leftParts.length, rightParts.length); index++) {
++    const a = leftParts[index];
++    const b = rightParts[index];
++    if (a === b) continue;
++    if (a === undefined) return -1;
++    if (b === undefined) return 1;
++    // Numbers rank above text, as in the server's tuple key.
++    if (typeof a !== typeof b) return typeof a === "number" ? 1 : -1;
++    return a < b ? -1 : 1;
++  }
++  return 0;
++}
++
++/**
++ * The row a bare Claude family alias ("opus") names on a catalog of served ids.
++ *
++ * Mirrors the server's ``catalog_row_for_alias``: the family's default row,
++ * else its newest version, preferring the plain spelling over its `[1m]` sibling.
++ */
++export function claudeAliasOption(
++  options: readonly NativeModelOption[],
++  alias: string,
++): NativeModelOption | null {
++  const family = alias.toLowerCase();
++  if (!CLAUDE_FAMILY_ALIASES.includes(family)) return null;
++  const members = options.filter((option) => {
++    const spelling = option.model ?? option.id;
++    return spelling != null && claudeFamily(spelling) === family;
++  });
++  const preferred = members.find((option) => option.isDefault === true);
++  if (preferred !== undefined) return preferred;
++  const spelling = (option: NativeModelOption) => option.model ?? option.id;
++  return members.reduce<NativeModelOption | null>((best, option) => {
++    if (best === null) return option;
++    const order = compareModelVersions(spelling(option), spelling(best));
++    const plainOverLongContext =
++      order === 0 &&
++      spelling(best).toLowerCase().endsWith("[1m]") &&
++      !spelling(option).toLowerCase().endsWith("[1m]");
++    return order > 0 || plainOverLongContext ? option : best;
++  }, null);
++}
++
+ /**
+  * Find a native picker option by its UI alias or provider-facing model id.
+  *
+  * Falls back to comparing folded spellings so a session bound to a catalog id
+- * still resolves to the Codex row naming the same model.
++ * still resolves to the Codex row naming the same model, and lets a bare
++ * Claude family alias name its family's row on a catalog of served ids.
+  *
+  * @param options - Native model options from the session snapshot.
+  * @param model - Candidate model id, e.g. ``"gpt-5.5"``.
+@@ -53,7 +115,7 @@ export function findNativeModelOption(
+       (option) =>
+         (option.id != null && comparableModelId(option.id) === target) ||
+         (option.model != null && comparableModelId(option.model) === target),
+-    ) ?? null
++    ) ?? claudeAliasOption(options, raw)
+   );
+ }
+ 
+diff --git a/web/src/lib/composerModelLabel.test.ts b/web/src/lib/composerModelLabel.test.ts
+index 4e6cd2b6a833d76bd81122c270ef2dc72bc93851..623bea89c0820df9d736dbca674e1cb07c484b09 100644
+--- a/web/src/lib/composerModelLabel.test.ts
++++ b/web/src/lib/composerModelLabel.test.ts
+@@ -52,6 +52,25 @@ describe("catalog model labels", () => {
+     expect(defaultModelLabel([row])).toBe(`Default (${row.model})`);
+   });
+ 
++  it("labels a bare family alias with the row the launch resolves it to", () => {
++    // An older plain row and a newer default [1m] row: the label must not skip the
++    // [1m] row the launch picks just because the alias carries no marker.
++    const rows: NativeModelOption[] = [
++      {
++        id: "system.ai.claude-opus-4-8",
++        model: "system.ai.claude-opus-4-8",
++        displayName: "Opus 4.8",
++      },
++      {
++        id: "system.ai.claude-opus-5-5[1m]",
++        model: "system.ai.claude-opus-5-5[1m]",
++        displayName: "Opus 5.5 (1M context)",
++        isDefault: true,
++      },
++    ];
++    expect(formatStatusModelLabel("opus", rows)).toBe("Opus 5.5 (1M context)");
++  });
++
+   it("uses an alias's display name without guessing a version", () => {
+     expect(nativeModelLabel({ id: "opus", displayName: "Opus" })).toBe("Opus");
+   });
+diff --git a/web/src/lib/composerModelLabel.ts b/web/src/lib/composerModelLabel.ts
+index 58bfa5863d5719f8a02402d69bce6bd66dc74fa3..0f674a56ef40155a8e6d2e5745a11c84ee5acec2 100644
+--- a/web/src/lib/composerModelLabel.ts
++++ b/web/src/lib/composerModelLabel.ts
+@@ -6,7 +6,7 @@
+ // the harness config controls, and the store can all depend on one source of
+ // truth without a circular import.
+ 
+-import { findNativeModelOption } from "@/lib/codexNativeModels";
++import { claudeAliasOption, findNativeModelOption } from "@/lib/codexNativeModels";
+ import { fusionModelLabel, isFusionModelUid } from "@/lib/devinFusion";
+ import type { NativeModelOption } from "@/lib/types";
+ 
+@@ -66,6 +66,9 @@ export function findModelLabelOption(
+   const exact =
+     options.find((option) => option.id === raw) ?? options.find((option) => option.model === raw);
+   if (exact) return exact;
++  // A bare family alias names one row whatever its context variant, as at launch.
++  const aliasOption = claudeAliasOption(options, raw);
++  if (aliasOption) return aliasOption;
+   const extendedContext = raw.toLowerCase().endsWith("[1m]");
+   return findNativeModelOption(
+     options.filter(
+diff --git a/web/src/pages/modelPicker.test.ts b/web/src/pages/modelPicker.test.ts
+index a41805cf69c409370cdbe0545d9d60cf038eddfa..0f0034c3b8c8489aaff83ec85185958e7f5e7332 100644
+--- a/web/src/pages/modelPicker.test.ts
++++ b/web/src/pages/modelPicker.test.ts
+@@ -132,6 +132,29 @@ describe("Codex model-list helpers", () => {
+     ]);
+   });
+ 
++  it("resolves a bare Claude family alias onto a catalog of served ids", () => {
++    const served: NativeModelOption[] = [
++      { id: "system.ai.claude-opus-4-8", model: "system.ai.claude-opus-4-8" },
++      { id: "system.ai.claude-opus-5-5[1m]", model: "system.ai.claude-opus-5-5[1m]" },
++      { id: "system.ai.claude-opus-5-5", model: "system.ai.claude-opus-5-5" },
++      { id: "system.ai.claude-sonnet-4-6", model: "system.ai.claude-sonnet-4-6" },
++      { id: "system.ai.gpt-5-6", model: "system.ai.gpt-5-6" },
++    ];
++    // Newest version first, the plain spelling over its [1m] sibling.
++    expect(findNativeModelOption(served, "opus")?.id).toBe("system.ai.claude-opus-5-5");
++    expect(findNativeModelOption(served, "Sonnet")?.id).toBe("system.ai.claude-sonnet-4-6");
++    // The family's default row wins over a newer one.
++    const withDefault = served.map((option) =>
++      option.id === "system.ai.claude-opus-4-8" ? { ...option, isDefault: true } : option,
++    );
++    expect(findNativeModelOption(withDefault, "opus")?.id).toBe("system.ai.claude-opus-4-8");
++    // A family the catalog lacks, or a non-alias, still misses.
++    expect(findNativeModelOption(served, "haiku")).toBeNull();
++    expect(findNativeModelOption(served, "opus[1m]")).toBeNull();
++    // An exact alias row keeps winning.
++    expect(findNativeModelOption([{ id: "opus", model: "x" }, ...served], "opus")?.id).toBe("opus");
++  });
++
+   it("does not throw when a native row carries a null model (cursor rows)", () => {
+     // Cursor picker rows arrive as { id, displayName } with model === null on
+     // the wire (typed model?: string). The fold fallback must null-guard, or
