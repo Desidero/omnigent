@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mh-avant <87989871+mh-avant@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 20:06:29 +0000
+Subject: [PATCH] fix(web): offer Codex's saved sandbox catalog when the server
+ has none
+
+A server without a Codex CLI previews nothing for codex-native, so New Chat
+offered only Default on a default-models sandbox. Use the catalog the agent's
+last sandbox session reported, as New Chat already does when the preview
+lists rows. Default stays selectable.
+
+Docs: none (stopgap fix: Codex's New Chat list reuses the sandbox's own reported catalog; no setting)
+Signed-off-by: mh-avant <87989871+mh-avant@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../hooks/useNewSandboxModelCatalog.test.tsx  | 30 ++++++++++++++++---
+ web/src/hooks/useNewSandboxModelCatalog.ts    | 11 +++++--
+ 2 files changed, 35 insertions(+), 6 deletions(-)
+
+diff --git a/web/src/hooks/useNewSandboxModelCatalog.test.tsx b/web/src/hooks/useNewSandboxModelCatalog.test.tsx
+index 75356a4330e8aa23a40cc2d4e9f671ffc6cd7b0d..50be73c29833c32e3215b6af132fe77b25b823e4 100644
+--- a/web/src/hooks/useNewSandboxModelCatalog.test.tsx
++++ b/web/src/hooks/useNewSandboxModelCatalog.test.tsx
+@@ -53,14 +53,18 @@ function renderWithProvider<Result>(
+   });
+ }
+ 
+-function render(capabilities: ProviderCapabilities, sandboxSelected = true) {
++function render(
++  capabilities: ProviderCapabilities,
++  sandboxSelected = true,
++  harness = "claude-native",
++) {
+   return renderWithProvider(capabilities, () =>
+-    useNewSandboxModelCatalog("modal", "claude-native", "ag_1", "alice", sandboxSelected),
++    useNewSandboxModelCatalog("modal", harness, "ag_1", "alice", sandboxSelected),
+   );
+ }
+ 
+-function saveSessionCatalog(rows: typeof savedRows = savedRows) {
+-  writeModelCatalogCache(sandboxSessionCatalogKey("modal", "claude-native", "ag_1"), rows, false);
++function saveSessionCatalog(rows: typeof savedRows = savedRows, harness = "claude-native") {
++  writeModelCatalogCache(sandboxSessionCatalogKey("modal", harness, "ag_1"), rows, false);
+ }
+ 
+ // Claude Code's own list on a gateway: Claude aliases and every other gateway model.
+@@ -136,6 +140,24 @@ describe("useNewSandboxModelCatalog", () => {
+     expect(result.current.catalog).toEqual(expected);
+   });
+ 
++  it.each([
++    { harness: "codex-native", saved: true, expected: savedRows, enabled: true },
++    { harness: "codex-native", saved: false, expected: undefined, enabled: false },
++    { harness: "pi-native", saved: true, expected: undefined, enabled: false },
++  ])(
++    "given an unconfigured preview, uses a saved $harness catalog (saved: $saved)",
++    async ({ harness, saved, expected, enabled }) => {
++      if (saved) saveSessionCatalog(savedRows, harness);
++      const body = preview({ models: [], status: "unconfigured", provider_label: null });
++      fetchMock.mockResolvedValue(new Response(JSON.stringify(body)));
++      const { result } = render({ default_models: true }, true, harness);
++      await waitFor(() => expect(result.current.preview.data).toEqual(body));
++      expect(result.current.catalog).toEqual(expected);
++      expect(result.current.defaultModelsEnabled).toBe(enabled);
++      expect(result.current.defaultCatalogError).toBeNull();
++    },
++  );
++
+   it("keeps only Claude models from a saved Claude Code catalog", async () => {
+     saveSessionCatalog(claudeCodeGatewayRows);
+     fetchMock.mockResolvedValue(new Response(JSON.stringify(preview())));
+diff --git a/web/src/hooks/useNewSandboxModelCatalog.ts b/web/src/hooks/useNewSandboxModelCatalog.ts
+index 3b2bb9c2efd9de86839ac2eed4f0d1f6472c0937..524b3a56db94186167091e8bd7a8938e23677d81 100644
+--- a/web/src/hooks/useNewSandboxModelCatalog.ts
++++ b/web/src/hooks/useNewSandboxModelCatalog.ts
+@@ -47,14 +47,21 @@ export function useNewSandboxModelCatalog(
+     (capabilities?.inference_models === true || defaultModelsOffered);
+   const previewEnabled = previewsOffered && harness !== null;
+   const preview = useSandboxModelOptions(provider, harness, agentId, user, previewEnabled);
+-  // A harness the default catalog cannot serve keeps its ordinary picker.
+-  const defaultModelsEnabled = defaultModelsOffered && preview.data?.status !== "unconfigured";
+   // The agent's last sandbox session catalog is more accurate than the gateway preview.
+   const savedCatalog = useSavedSandboxSessionCatalog(
+     defaultModelsOffered ? provider : null,
+     harness,
+     agentId,
+   );
++  // A server without a Codex to ask lists nothing for codex-native, but the
++  // sandbox's own Codex reported its catalog to the agent's last session.
++  const savedCodexCatalogOnly =
++    harness === "codex-native" &&
++    preview.data?.status === "unconfigured" &&
++    (savedCatalog?.length ?? 0) > 0;
++  // A harness the default catalog cannot serve keeps its ordinary picker.
++  const defaultModelsEnabled =
++    defaultModelsOffered && (preview.data?.status !== "unconfigured" || savedCodexCatalogOnly);
+   const usableSavedCatalog = useMemo(
+     // Claude Code's own list on a gateway also names models it cannot run.
+     () =>
