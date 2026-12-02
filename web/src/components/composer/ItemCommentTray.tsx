@@ -1,10 +1,8 @@
 import { useId, useState } from "react";
 import {
-  ArrowUpIcon,
   CheckIcon,
   ChevronDownIcon,
   ChevronUpIcon,
-  EllipsisIcon,
   MessageSquareTextIcon,
   PaperclipIcon,
   PencilIcon,
@@ -14,12 +12,6 @@ import {
 
 import { ItemLabelDefinition, itemLabelChipClass } from "@/components/blocks/ChatMarkdown";
 import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import {
   ITEM_COMMENT_TRAY_ID,
   useItemCommentTrayExpanded,
@@ -52,14 +44,9 @@ export function summarizeItemCommentDrafts(
   return [plural(labels.length, "comment"), ...parts].join(" · ");
 }
 
-/** The tray's send button text, e.g. "Send 3 comments + message". */
+/** The composer's send button name while drafts go along, e.g. "Send 3 comments + message". */
 export function itemCommentSendLabel(commentCount: number, withMessage: boolean): string {
   return `Send ${plural(commentCount, "comment")}${withMessage ? " + message" : ""}`;
-}
-
-/** The phone-width send button text, e.g. "Send 3 + message". */
-export function itemCommentSendShortLabel(commentCount: number, withMessage: boolean): string {
-  return `Send ${commentCount}${withMessage ? " + message" : ""}`;
 }
 
 function firstLine(text: string): string {
@@ -135,15 +122,6 @@ interface ItemCommentTrayProps {
   editingDraftId: string | null;
   /** The item of a new comment being written, which sending includes. */
   composingLabel?: string | null;
-  /** Whether a typed message goes along as the General section. */
-  withMessage?: boolean;
-  /** Why sending is unavailable right now; null when it can send. */
-  sendDisabledReason?: string | null;
-  onSend: () => void;
-  /** Sends the drafts and leaves the typed message; offered with `onSendMessageOnly`. */
-  onSendCommentsOnly?: () => void;
-  /** Sends the typed message and leaves the drafts. */
-  onSendMessageOnly?: () => void;
   onEdit: (draftId: string) => void;
   onDelete: (draftId: string) => void;
   onDiscardAll: () => void;
@@ -156,18 +134,13 @@ interface ItemCommentTrayProps {
 
 /**
  * Comment drafts, docked above the composer like the queued-messages strip.
- * Starts collapsed to one line; its send button, which sends every comment as
- * one message, shows either way. Renders nothing without drafts.
+ * Starts collapsed to one line. It has no send button of its own: the
+ * composer's send takes every draft along. Renders nothing without drafts.
  */
 export function ItemCommentTray({
   drafts,
   editingDraftId,
   composingLabel = null,
-  withMessage = false,
-  sendDisabledReason = null,
-  onSend,
-  onSendCommentsOnly,
-  onSendMessageOnly,
   onEdit,
   onDelete,
   onDiscardAll,
@@ -177,9 +150,7 @@ export function ItemCommentTray({
 }: ItemCommentTrayProps) {
   const [expanded, setExpanded] = useItemCommentTrayExpanded();
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
-  const messageNoteId = useId();
   if (drafts.length === 0 && sendingElsewhere.length === 0) return null;
-  const commentCount = drafts.length + (composingLabel !== null ? 1 : 0);
   const showDiscard = expanded && drafts.length > 0;
 
   return (
@@ -210,6 +181,9 @@ export function ItemCommentTray({
           ) : (
             <span className="truncate text-foreground">
               {summarizeItemCommentDrafts(drafts, composingLabel)}
+              <span className="text-muted-foreground max-sm:hidden">
+                {" · sent with your next message"}
+              </span>
             </span>
           )}
           {expanded ? (
@@ -257,62 +231,6 @@ export function ItemCommentTray({
               </button>
             )}
           </span>
-        )}
-        {commentCount > 0 && !(showDiscard && confirmingDiscard) && (
-          <>
-            {/* Phones get the short label; either may truncate rather than overflow. */}
-            <Button
-              type="button"
-              size="sm"
-              data-testid="submit-item-comments"
-              className="ml-1 h-7 min-w-0 shrink gap-1 px-2 max-md:h-9"
-              disabled={sendDisabledReason !== null}
-              title={sendDisabledReason ?? undefined}
-              aria-label={itemCommentSendLabel(commentCount, withMessage)}
-              aria-describedby={withMessage ? messageNoteId : undefined}
-              onClick={onSend}
-            >
-              <ArrowUpIcon className="size-3.5" viewBox="4 4 16 16" aria-hidden="true" />
-              <span className="truncate max-sm:hidden">
-                {itemCommentSendLabel(commentCount, withMessage)}
-              </span>
-              <span className="truncate sm:hidden">
-                {itemCommentSendShortLabel(commentCount, withMessage)}
-              </span>
-            </Button>
-            {withMessage && (
-              <span id={messageNoteId} className="sr-only">
-                The message you typed goes along as a General note.
-              </span>
-            )}
-            {onSendCommentsOnly && onSendMessageOnly && (
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-xs"
-                    aria-label="More send options"
-                    title="More send options"
-                    className={ACTION_BUTTON_CLASS}
-                    disabled={sendDisabledReason !== null}
-                  >
-                    <EllipsisIcon className={ACTION_ICON_CLASS} aria-hidden="true" />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent side="top" align="end">
-                  <DropdownMenuItem onSelect={onSendCommentsOnly}>
-                    <MessageSquareTextIcon aria-hidden="true" />
-                    Send comments only
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={onSendMessageOnly}>
-                    <ArrowUpIcon viewBox="4 4 16 16" aria-hidden="true" />
-                    Send message only
-                  </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
-            )}
-          </>
         )}
       </div>
       {expanded && (
