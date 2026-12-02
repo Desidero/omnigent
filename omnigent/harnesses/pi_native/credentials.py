@@ -49,7 +49,7 @@ from omnigent.harnesses.pi_native.model_scope import ScopableModel, scope_models
 from omnigent.inner._proc import kill_tree, spawn_kwargs
 from omnigent.models import model_catalog
 from omnigent.models.databricks_model_discovery import preferred_served_claude_model
-from omnigent.models.model_metadata import ModelWireAPI
+from omnigent.models.model_metadata import ModelCapability, ModelWireAPI
 from omnigent.models.model_override import normalize_model_for_provider
 from omnigent.models.pi_model_compatibility import (
     SYSTEM_AI_RESPONSES_KEYWORDS,
@@ -648,6 +648,12 @@ def pi_native_model_options(
     rendered = provider.to_models_config()
     default_option = f"{_default_model_provider_id(provider, rendered)}/{provider.model}"
     options: dict[str, dict[str, object]] = {}
+    if provider.databricks_surfaces:
+        from omnigent.models.databricks_model_labels import databricks_model_display_name
+
+        label = databricks_model_display_name
+    else:
+        label = str
     for provider_id, payload in rendered["providers"].items():
         for model in payload["models"]:
             model_id = model["id"]
@@ -655,7 +661,7 @@ def pi_native_model_options(
             options[qualified] = {
                 "id": qualified,
                 "model": qualified,
-                "displayName": model.get("name") or model_id,
+                "displayName": model.get("name") or label(model_id),
                 "isDefault": qualified == default_option,
             }
     return [options[model_id] for model_id in sorted(options)]
@@ -990,49 +996,59 @@ def _clamp_entries_to_output_caps(
         list(pool.map(clamp, targets))
 
 
-def _fetch_pi_model_lists(
+def list_databricks_pi_models(
     workspace_url: str,
     token: str,
+    *,
+    transport: httpx.BaseTransport | None = None,
 ) -> _PiModelLists:
-    """Fetch live model lists from the Unity Catalog model-services API.
+    """List the workspace models Pi can drive, split by the surface that serves them.
 
     Calls ``GET <workspace>/api/2.1/unity-catalog/model-services``, which
     returns ``system.ai.*`` model ids with their supported API types:
 
-    * ``openai/v1/responses`` in supported_api_types → ``openai-responses``
-      provider at the Unity Gateway codex surface.
-    * Chat-capable models without Responses API support → ``openai-completions``
-      provider at the serving-endpoints surface.
     * Claude models → ``anthropic-messages`` provider.
+    * ``openai/v1/responses`` in supported_api_types, or a model whose chat
+      surface omits Pi's finish reason → ``openai-responses`` provider at the
+      Unity Gateway codex surface.
+    * Other chat-capable ``system.ai.*`` models (Llama, Gemma, DeepSeek, ...)
+      → ``openai-completions`` on the MLflow chat surface.
+    * The workspace's own chat serving endpoints (``task`` ``llm/v1/chat``,
+      ready) → ``openai-completions`` at ``/serving-endpoints``, addressed by
+      endpoint name. Listed best-effort: their failure leaves the rest.
 
-    Using this API avoids the ``databricks-*`` → ``system.ai.*`` translation
-    and gives authoritative API capability information per model.
-
-    Falls back to empty lists on any HTTP or auth failure so a network blip
-    never breaks Pi session launch.
+    Models the catalog says cannot call tools are left out (Pi always sends
+    tools), as are models whose replies Pi cannot render.
 
     :param workspace_url: Databricks workspace base URL, e.g.
         ``"https://wkspc.example.com"`` — **no** trailing slash or path.
     :param token: Bearer token for the workspace API.
+    :param transport: Optional httpx transport override for tests.
     :returns: ``(claude_models, gpt_responses_models, completions_models, gemini_models)`` —
-        Pi model entry dicts ready to write into ``models.json``.
+        Pi model entry dicts ready to write into ``models.json``. The last list
+        holds every MLflow-surface model, Gemini included.
+    :raises httpx.HTTPError: When the model-services listing fails.
     """
+    models = model_catalog.fetch_databricks_model_service_entries(
+        workspace_url, token, transport=transport, include_gemini_native=True
+    )
+    listed = {model.id.lower() for model in models}
+    custom_endpoints: list[model_catalog.ModelEntry] = []
     try:
-        models = model_catalog.fetch_databricks_model_service_entries(
-            workspace_url, token, include_gemini_native=True
+        custom_endpoints = [
+            endpoint
+            for endpoint in model_catalog.fetch_databricks_serving_endpoint_entries(
+                workspace_url, token, transport=transport, chat_only=True
+            )
+            # Foundation endpoints are the model services listed above.
+            if not endpoint.id.lower().startswith("system.ai.")
+            and endpoint.id.lower() not in listed
+        ]
+    except Exception as exc:  # noqa: BLE001 - optional; its text names the workspace.
+        _LOGGER.info(
+            "pi-native: could not list the workspace's serving endpoints: %s",
+            type(exc).__name__,
         )
-    except Exception:  # HTTP/network failure → empty
-        _LOGGER.warning(
-            "pi-native: could not fetch Databricks model list; "
-            "Pi will show only the selected model",
-            exc_info=True,
-        )
-        return [], [], [], []
-
-    claude: list[_PiModelEntry] = []
-    gpt_responses: list[_PiModelEntry] = []
-    completions: list[_PiModelEntry] = []
-    gemini: list[_PiModelEntry] = []
 
     # The model-service listing reports availability but no token limits; the
     # MLflow catalog reports limits but not what this workspace serves. Merge
@@ -1049,6 +1065,11 @@ def _fetch_pi_model_lists(
             exc_info=True,
         )
 
+    claude: list[_PiModelEntry] = []
+    gpt_responses: list[_PiModelEntry] = []
+    completions: list[_PiModelEntry] = []
+    gemini: list[_PiModelEntry] = []
+
     for model in models:
         name = model.id
         name_lower = name.lower()
@@ -1060,6 +1081,8 @@ def _fetch_pi_model_lists(
             claude.append(entry)
         elif unsupported_in_pi(name_lower):
             pass  # exclude (e.g. gemini-2-5 thinking models)
+        elif model.metadata.supports(ModelCapability.TOOL_USE) is False:
+            pass  # Pi always sends tools; the endpoint would reject every turn
         elif name_lower.startswith("system.ai.gemini-") and (
             ModelWireAPI.GEMINI_GENERATE_CONTENT in model.metadata.wire_apis
         ):
@@ -1079,6 +1102,91 @@ def _fetch_pi_model_lists(
             gemini.append(entry)
         else:
             completions.append(entry)
+    completions.extend(
+        pi_model_json_entry(endpoint)
+        for endpoint in custom_endpoints
+        if not unsupported_in_pi(endpoint.id.lower())
+    )
+    return claude, gpt_responses, completions, gemini
+
+
+def databricks_pi_model_options(
+    workspace_url: str,
+    token: str,
+    *,
+    transport: httpx.BaseTransport | None = None,
+) -> list[dict[str, object]]:
+    """The Pi picker rows a Databricks workspace offers, before any host exists.
+
+    Uses the listing a Databricks-backed Pi launch renders
+    (:func:`list_databricks_pi_models`), qualified with the same provider ids,
+    so each row's id is exactly the picker value :func:`pi_native_model_options`
+    reports once the session runs. Frontier models come first, then open models
+    grouped by family, newest first.
+
+    :param workspace_url: Databricks workspace base URL.
+    :param token: Bearer token for the workspace API.
+    :param transport: Optional httpx transport override for tests.
+    :returns: Rows like ``{"id": "omnigent-mlflow/system.ai.gemma-3-12b",
+        "model": ..., "displayName": "Gemma 3 12B"}``; empty when the
+        workspace serves nothing Pi can drive.
+    :raises httpx.HTTPError: When the model-services listing fails.
+    """
+    from omnigent.models.databricks_model_labels import (
+        databricks_model_display_name,
+        databricks_model_sort_key,
+    )
+
+    claude, gpt_responses, completions, mlflow = list_databricks_pi_models(
+        workspace_url, token, transport=transport
+    )
+    qualified = {
+        entry["id"]: f"{provider_id}/{entry['id']}"
+        for provider_id, entries in (
+            (_PI_PROVIDER_ID, claude),
+            (_PI_OPENAI_PROVIDER_ID, gpt_responses),
+            (_PI_COMPLETIONS_PROVIDER_ID, completions),
+            (_PI_MLFLOW_PROVIDER_ID, mlflow),
+        )
+        for entry in entries
+    }
+    return [
+        {
+            "id": qualified[model_id],
+            "model": qualified[model_id],
+            "displayName": databricks_model_display_name(model_id),
+        }
+        for model_id in sorted(qualified, key=databricks_model_sort_key)
+    ]
+
+
+def _fetch_pi_model_lists(
+    workspace_url: str,
+    token: str,
+) -> _PiModelLists:
+    """Fetch the live Pi model lists for a launch (:func:`list_databricks_pi_models`).
+
+    Falls back to empty lists on any HTTP or auth failure so a network blip
+    never breaks Pi session launch, and clamps each non-Claude entry's output
+    ceiling to the serving endpoint's real cap.
+
+    :param workspace_url: Databricks workspace base URL, e.g.
+        ``"https://wkspc.example.com"`` — **no** trailing slash or path.
+    :param token: Bearer token for the workspace API.
+    :returns: ``(claude_models, gpt_responses_models, completions_models, gemini_models)`` —
+        Pi model entry dicts ready to write into ``models.json``.
+    """
+    try:
+        claude, gpt_responses, completions, gemini = list_databricks_pi_models(
+            workspace_url, token
+        )
+    except Exception:  # HTTP/network failure → empty
+        _LOGGER.warning(
+            "pi-native: could not fetch Databricks model list; "
+            "Pi will show only the selected model",
+            exc_info=True,
+        )
+        return [], [], [], []
 
     if not claude and not gpt_responses and not completions and not gemini:
         _LOGGER.info(
