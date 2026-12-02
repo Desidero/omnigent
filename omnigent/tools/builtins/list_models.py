@@ -2,7 +2,8 @@
 
 Registers alongside the sub-agent dispatch surface so an orchestrator
 can deterministically learn which models each worker (and it itself)
-can run before passing an ``args.model`` to ``sys_session_send``. The
+can run before passing an ``args.model`` to ``sys_session_send`` or a
+``model`` to ``sys_session_create``. The
 enumeration logic lives in :mod:`omnigent.models.model_catalog`; the runner
 dispatches this tool locally (see ``omnigent/runner/tool_dispatch.py``)
 and the in-process path runs the same enumerator via :meth:`invoke`.
@@ -56,7 +57,8 @@ class SysListModelsTool(Tool):
             "itself, under 'self' — can actually run here, resolved from "
             "each worker's real model provider and filtered to its "
             "harness's model family. Call this BEFORE passing an "
-            "unfamiliar 'args.model' to sys_session_send, when the user "
+            "unfamiliar 'args.model' to sys_session_send or 'model' to "
+            "sys_session_create, when the user "
             "asks which models are available, or to preflight a worker "
             "(source 'none' means dispatches to that worker cannot run "
             "in this deployment). Each entry reports {source, verified, "
