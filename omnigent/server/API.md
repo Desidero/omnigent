@@ -775,9 +775,31 @@ already uploaded or registered an agent. The response is the full
     (Claude Code's `Agent`/`Task`, Codex's `spawn_agent`), a note in its
     instructions saying Smart Routing picks its sub-agents' models, and
     pre-approval of `sys_session_create`, `sys_agent_list`,
-    `sys_session_send` and `sys_read_inbox`. Spawns stay in the session's
-    model family. Fails with 400 `invalid_input` on a session with a bound
-    inference profile.
+    `sys_session_send` and `sys_read_inbox`. What becomes of a model or
+    agent a spawn names follows the server's `routing.explicit_model`
+    (see `model_requested`): under `honor` (the default) a named model is
+    used and an agent of another model family may be started, with its
+    model picked by Smart Routing within that agent's harness; under
+    `route` Smart Routing replaces a named model and spawns stay in the
+    session's model family. Fails with 400 `invalid_input` on a session
+    with a bound inference profile.
+
+  model_requested (boolean or null)
+    On a child create (`parent_session_id` set), whether `model_override`
+    is a model the creator asked for by name (`true`) or one copied from
+    the parent (`false`). `sys_session_send` sets it; `null` counts a
+    child without `sub_agent_name` (a `sys_session_create` spawn) as
+    asking. A requested model is recorded in the server-owned label
+    `omnigent.routing.requested_model`, which clients cannot set. When
+    the parent routes its sub-agents and the server config sets
+    `routing.explicit_model: honor` (the default), that model wins over
+    Smart Routing: the child runs on it, a child of an auto-harness
+    parent is not moved to the auto sentinel, and the child's first
+    message still asks the router so its `routing_decision` records the
+    router's pick with `applied: false` and the request in
+    `attempted_override`. With `routing.explicit_model: route` Smart
+    Routing replaces it, as before. An inherited model is routed either
+    way.
 
   terminal_launch_args (array of strings or null)
     Optional pass-through CLI args for a native terminal wrapper
@@ -1065,8 +1087,10 @@ Request body:
     session's launch installed the routing gate: it was created with
     `subagent_routing_override: "on"` or on Smart Routing. Turning it
     on later for a session created without it routes child sessions
-    only. `"on"` fails with 400 `invalid_input` on a session with a
-    bound inference profile.
+    only. A model a spawn names is honored or replaced per the server's
+    `routing.explicit_model` (see `model_requested` on create). `"on"`
+    fails with 400 `invalid_input` on a session with a bound inference
+    profile.
 
   external_session_id (string, optional)
     Runtime-native session id this conversation wraps (e.g. Claude
