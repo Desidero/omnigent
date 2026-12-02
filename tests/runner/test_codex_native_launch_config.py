@@ -398,9 +398,12 @@ async def test_subagent_only_routing_is_read_from_the_create_label(
     # pre-approvals come with the spawn gate's router advertisement.
     from omnigent.inner.hook_scripts.subagent_router import subagent_routing_spawn_note
     from omnigent.runner.native.orchestration import _codex_routed_spawn_note
+    from omnigent.server.smart_routing import explicit_model_honored
 
     assert _codex_routed_spawn_note(cfg) == (
-        subagent_routing_spawn_note("codex-native") if subagent_routing else None
+        subagent_routing_spawn_note("codex-native", honor_explicit=explicit_model_honored())
+        if subagent_routing
+        else None
     )
 
 
