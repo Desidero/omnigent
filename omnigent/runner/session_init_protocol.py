@@ -119,6 +119,9 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # The revision the server stamps on this session's turns, for the spec this init
     # loads. Left out by older servers; the runner then records none, as before.
     agent_revision: str | None = None
+    # The server's ``routing.explicit_model``, which the runner's routed-spawn
+    # note and agent listing follow. An older server never honors a request.
+    routing_explicit_model: Literal["honor", "route"] = "route"
 
     @field_validator("execution_source", mode="before")
     @classmethod
@@ -252,6 +255,9 @@ def build_runner_session_init_payload(
         from omnigent.server.feature_flags import child_questions_to_parent_stamp
 
         child_questions_to_parent = child_questions_to_parent_stamp()
+    from omnigent.server.smart_routing import routing_settings
+
+    explicit_model = routing_settings().explicit_model
     envelope = RunnerSessionInitEnvelope(
         protocol_version=SESSION_INIT_PROTOCOL_VERSION,
         server_version=server_version,
@@ -270,6 +276,7 @@ def build_runner_session_init_payload(
         chrome_browser_agent_tools=chrome_browser_agent_tools,
         chrome_browser=chrome_browser,
         child_questions_to_parent=child_questions_to_parent,
+        routing_explicit_model="route" if explicit_model == "route" else "honor",
         snapshot=RunnerSessionInitSnapshot(
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,

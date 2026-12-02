@@ -37,6 +37,7 @@ from omnigent.models.model_metadata import ModelCostTier, ModelIntent, ModelWire
 from omnigent.runtime.routing_settings import (
     _MODEL_ROUTE_PREFIX,
     DEFAULT_ROUTER_NAME,
+    EXPLICIT_MODEL_HONOR,
     MODEL_ID_PREFIXES,
     RoutingSettings,
 )
@@ -1659,6 +1660,17 @@ def routing_settings(caps: Any = None) -> RoutingSettings:  # type: ignore[expli
         caps = _caps
     settings = getattr(caps, "routing_settings", None) if caps is not None else None
     return settings if isinstance(settings, RoutingSettings) else RoutingSettings()
+
+
+def explicit_model_honored(caps: Any = None) -> bool:  # type: ignore[explicit-any]
+    """Whether a spawn's explicitly named model or harness wins over Smart Routing.
+
+    :param caps: A :class:`~omnigent.runtime.caps.RuntimeCaps` to read from.
+        ``None`` reads the process-global caps; a runner's carry its server's
+        setting from the session-init envelope.
+    :returns: ``True`` under ``routing.explicit_model: honor`` (the default).
+    """
+    return routing_settings(caps).explicit_model == EXPLICIT_MODEL_HONOR
 
 
 def routing_last_error(client: Any) -> str | None:  # type: ignore[explicit-any]

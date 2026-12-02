@@ -2793,6 +2793,12 @@ _PREFIXES_DEFAULT = "<MODEL_ID_PREFIXES>"
         # An absent key falls back; an EXPLICIT empty list means bare catalog ids.
         ({"router_name": "task_v2"}, {"model_prefixes": _PREFIXES_DEFAULT}),
         ({"model_prefix": []}, {"model_prefixes": ()}),
+        # A named model wins over Smart Routing unless the block says ``route``;
+        # an unknown value keeps the default.
+        (None, {"explicit_model": "honor"}),
+        ({"explicit_model": "route"}, {"explicit_model": "route"}),
+        ({"explicit_model": " Honor "}, {"explicit_model": "honor"}),
+        ({"explicit_model": "always"}, {"explicit_model": "honor"}),
     ],
 )
 def test_parse_routing_settings(

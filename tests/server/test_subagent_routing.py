@@ -58,6 +58,8 @@ GLM_MODEL = "databricks-glm-5-2"
 GLM_SERVABLE = "system.ai.glm-5-2"
 KIMI_MODEL = "system.ai.kimi-k2-6"
 PARENT_MODEL = "system.ai.claude-sonnet-4-6"
+# ``routing.explicit_model: route``: the router's pick wins over an ask.
+ROUTE_EXPLICIT = RoutingSettings(explicit_model="route")
 
 # ── Stubs ───────────────────────────────────────────────────────────
 
@@ -314,15 +316,15 @@ async def test_an_explicit_in_family_ask_is_still_routed(
     """An explicit ask never short-circuits the router.
 
     The spawn names a routable arm, so the old policy honored it without
-    asking. Strict adherence means the router still decides: the ask only
-    words the rationale, and it lands only when the pick agrees.
+    asking. Under ``routing.explicit_model: route`` the router still decides:
+    the ask only words the rationale, and it lands only when the pick agrees.
     """
     client = FakeRoutingClient(RoutingResult(model=picked, rationale="default arm"))
     req = _request(harness="codex-native", prompt=None, requested_model=GLM_SERVABLE)
     decision = await resolve_subagent_route(
         "conv_1",
         req,
-        caps=FakeCaps(routing_client=client),
+        caps=FakeCaps(routing_client=client, routing_settings=ROUTE_EXPLICIT),
         catalog={"self": [GPT_MODEL, GLM_MODEL]},
     )
     assert len(client.calls) == 1
@@ -331,6 +333,49 @@ async def test_an_explicit_in_family_ask_is_still_routed(
     # The router's own rationale stays first and intact.
     assert decision.rationale == f"default arm Spawn requested {GLM_SERVABLE}; {note}."
     assert decision_record(req, decision).attempted_override == recorded_override
+
+
+async def test_an_offered_ask_wins_under_honor() -> None:
+    """Under ``honor`` (the default) an ask the router was offered runs as asked.
+
+    The router is still called, and its pick is recorded as not applied beside
+    the ask, so the transcript shows what it would have chosen.
+    """
+    client = FakeRoutingClient(RoutingResult(model=GPT_MODEL, rationale="default arm"))
+    req = _request(harness="codex-native", prompt=None, requested_model=GLM_SERVABLE)
+    decision = await resolve_subagent_route(
+        "conv_1",
+        req,
+        caps=FakeCaps(routing_client=client),
+        catalog={"self": [GPT_MODEL, GLM_MODEL]},
+    )
+    assert len(client.calls) == 1
+    # ``allow`` leaves the spawn's own ``model`` in place.
+    assert decision.action == "allow"
+    assert decision.model == GPT_MODEL
+    assert decision.rationale == (
+        f"default arm Spawn requested {GLM_SERVABLE}; honored as requested — "
+        f"Smart Routing would have picked {GPT_MODEL}."
+    )
+    record = decision_record(req, decision)
+    assert record.applied is False
+    assert record.model == GPT_MODEL
+    assert record.attempted_override == GLM_SERVABLE
+
+
+async def test_an_ask_the_router_was_not_offered_is_still_routed_under_honor() -> None:
+    """Only an ask on the spawn's own harness candidates can win."""
+    client = FakeRoutingClient(RoutingResult(model=GPT_MODEL, rationale="default arm"))
+    req = _request(harness="codex-native", prompt=None, requested_model=KIMI_MODEL)
+    decision = await resolve_subagent_route(
+        "conv_1",
+        req,
+        caps=FakeCaps(routing_client=client),
+        catalog={"self": [GPT_MODEL, GLM_MODEL]},
+    )
+    assert decision.action == "rewrite"
+    assert decision.model == GPT_MODEL
+    assert "overridden" in decision.rationale
 
 
 async def test_the_router_is_called_even_when_the_spawn_names_a_model() -> None:
@@ -415,7 +460,7 @@ async def test_a_deny_claims_nothing_about_the_ask() -> None:
     decision = await resolve_subagent_route(
         "conv_1",
         _request(requested_model=CLAUDE_MODEL),
-        caps=FakeCaps(routing_client=client),
+        caps=FakeCaps(routing_client=client, routing_settings=ROUTE_EXPLICIT),
     )
     assert decision.action == "deny"
     assert "honored" not in decision.rationale
