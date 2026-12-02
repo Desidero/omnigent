@@ -847,6 +847,12 @@ Cross-harness journeys:
   Known budget models override native Pi's existing adaptive default; unlisted
   models keep that default. Run `tests/e2e/test_pi_native_model_scope_e2e.py`
   for real TUI picker and effort/tool-turn regression checks with a mock provider.
+  On a Databricks workspace, Pi also lists the workspace's own ready
+  `llm/v1/chat` serving endpoints under `omnigent-completions` (addressed by
+  endpoint name at `/serving-endpoints`), and leaves out models the MLflow
+  catalog marks as unable to call tools. Rows from a Databricks workspace show
+  readable names ("Meta Llama 3.3 70B Instruct"). Covered by
+  `tests/test_databricks_harness_catalog.py`.
   These prove process behavior, not browser controls or live serving compatibility.
 - **`model-and-effort`:**
   `tests/e2e_ui/start_session/test_native_picker_cli_parity.py::test_claude_picker_omits_aliases_the_cli_picker_does_not_offer`,
