@@ -37,6 +37,56 @@ polls every 15 seconds, so a harness whose access an admin removes mid-visit can
 be submitted until its next poll, and one whose access is restored can stay
 grayed out until the picker reopens with stale data.
 
+A hook returns `None` for a harness it lists nothing for; the preview then
+reports `unconfigured` and that harness keeps its ordinary picker. A hook that
+would list the harness but cannot build its rows on this server (the
+harness's own catalog, such as Codex's `model/list`, is missing here) raises
+`OwnerHarnessCatalogUnavailable` with the models the owner's workspace serves.
+The preview is still `unconfigured`, and adds
+`reason: "harness_catalog_unavailable"` and those ids as `served_models`, so
+the web can fall back to the catalog a sandbox session of the same agent
+reported, keeping only rows the workspace still serves. An agent with its own
+credentials or profile never reaches the hook and never gets the reason.
+
+#### Providers that list their owner's models
+
+A launcher that acts as the session owner (`owner_credential_provider`) can
+also set `lists_owner_models` and implement `owner_model_options(harness)`.
+When the deployment can resolve that owner's connection, the server makes it
+the provider's `default_model_options`
+(`omnigent/server/sandbox_model_catalog.py`). Each row's `id` must be the
+value the harness's own picker reports once a session runs in that sandbox, so
+a pick made in New Chat survives the launch without aliasing. The server
+caches each owner's answer per harness for 5 minutes, shares one listing among
+concurrent requests, and waits at most 8 seconds (inside the preview route's
+10 and the host picker's 15); past that, or when the listing fails, it serves
+the owner's last rows if it has them (never an expired "no models"), else reports the catalog unavailable
+and "Default" stays launchable. A listing that finishes late still fills the
+cache. `NoOwnerModels` from the launcher becomes `NoReachableModels`.
+
+The `databricks` provider does this with the owner's connected Databricks
+token, in the workspace its sandboxes run in
+(`omnigent/models/databricks_harness_catalog.py`). A user who has not
+connected, or connected another workspace, gets `unavailable`.
+
+| Harness | Rows | Row id | Blocks launch when |
+| --- | --- | --- | --- |
+| Claude native | The model each Claude Code alias (Opus, Sonnet, Haiku) is pinned to: the newest of its family. Fable's alias is opt-in per host, so it is left out | Served id in its launch spelling, `[1m]` where Claude Code serves 1M, e.g. `system.ai.claude-opus-5-5[1m]` | The workspace serves no Claude model |
+| Claude SDK | Every served Claude model | `system.ai.claude-opus-5-5` | Same |
+| Codex native | The rows the server's Codex (the one sandboxes run) reports from `model/list` whose model the workspace serves for `codex/v1/responses`, in Codex's order. No Codex to ask: no rows, and the preview says so (above) | Codex's own row id, e.g. `gpt-5.6-sol` | The workspace serves no Codex model |
+| Pi native | Every chat model Pi can drive: Claude, Responses models, Gemini, the open `system.ai` models (Llama, Qwen, Gemma, DeepSeek, Kimi, GLM, ...) and the workspace's own `llm/v1/chat` serving endpoints. Models the catalog says cannot call tools, and ones Pi cannot render (`gpt-oss`, Gemini 2.5), are left out. Frontier first, then open models by family, newest first | Pi's provider-qualified id, e.g. `omnigent-mlflow/system.ai.gemma-3-12b`, `omnigent-completions/<endpoint>` | Never (an empty listing stays advisory) |
+| Others | None: no route to the workspace without their own configuration | | |
+
+Every row is one the harness's own picker reports once the session runs, so
+the launch check never resets a pick made from the preview. Pi's rows come
+from the listing a Databricks-backed Pi launch renders into `models.json`
+(`list_databricks_pi_models`). Claude Code's picker shows its aliases pinned
+to the workspace's newest model per family, so older generations are not
+offered. Codex's picker lists only Codex's own catalog, so a served model
+Codex does not carry (or carries only for routing, such as GLM) is not
+offered. A preview row may still be missing if the sandbox runs another Codex
+or Claude Code version than the server.
+
 An unbound gateway configured through `sandbox.model_discovery` and
 `sandbox.host_config.providers` also enables this capability. The preview
 endpoint lists that gateway's harness-compatible models with
