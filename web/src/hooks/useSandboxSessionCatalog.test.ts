@@ -66,6 +66,27 @@ describe("launchSelectionResets", () => {
   });
 });
 
+describe("launchSelectionResets on a catalog of served ids", () => {
+  // A gateway sandbox lists served ids, while New Chat's built-in picker sends aliases.
+  const served = [
+    { id: "system.ai.claude-opus-4-8", model: "system.ai.claude-opus-4-8" },
+    {
+      id: "system.ai.claude-opus-5-5[1m]",
+      model: "system.ai.claude-opus-5-5[1m]",
+      isDefault: true,
+    },
+    { id: "system.ai.claude-sonnet-5-5", model: "system.ai.claude-sonnet-5-5" },
+  ];
+
+  it.each([
+    ["opus", false],
+    ["sonnet", false],
+    ["haiku", true],
+  ])("keeps a %s pick only when the family is offered", (model, resetModel) => {
+    expect(launchSelectionResets("claude-native", served, model, null).model).toBe(resetModel);
+  });
+});
+
 describe("launchSelectionNotice", () => {
   it("names what was replaced", () => {
     expect(launchSelectionNotice({ model: true, effort: true }, "gpt-5", "minimal")).toBe(
