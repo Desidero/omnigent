@@ -1,7 +1,7 @@
 # subagent-only-routing
 
 Needs: none
-Covers: 4ea0ab2e6fcaef90
+Covers: 48dd31911540f4fb
 
 A Claude Code or Codex session keeps the model you picked and lets Smart
 Routing choose the model of each sub-agent it starts. Before, the CLI's own
@@ -50,5 +50,5 @@ own model.
 - `tests/runner/test_agent_list_spawn_family.py::test_subagent_only_session_sees_only_its_own_family`
 - `tests/server/test_sandbox_inference_routes.py::test_routing_switches_are_refused_on_a_bound_profile`
 - `web/src/components/composer/SubagentRoutingItem.test.tsx`
-- `web/src/components/composer/SessionHarnessPicker.test.tsx` ("puts Route sub-agents at the menu's top level")
+- `web/src/components/composer/SessionHarnessPicker.test.tsx` (the picker still renders with the row's session read)
 - `web/src/shell/NewChatDialog.test.tsx` ("Route sub-agents", `subagent_routing_override`)
