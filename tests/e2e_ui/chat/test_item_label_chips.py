@@ -156,12 +156,12 @@ def test_item_comments_submit_together_and_thread_in_popover(
 ) -> None:
     """Comments drafted on several items go out as one message and come back from the transcript.
 
-    The user comments on Q2 from a later chip and on R1 from its defining
-    message (with an attachment), types a general note, and submits. After a
-    reload the popovers rebuild each item's thread from the transcript: the
-    comment, its file, and the agent's reply sentence. At phone width the
-    item's definition, the Save button and the collapsed tray's send button
-    still fit.
+    The user replies to Q2 in its card, comments on R1 from its defining
+    message in the composer (with an attachment), types a general note, and
+    sends with the composer's send button, the only one. After a reload the
+    popovers rebuild each item's thread from the transcript: the comment, its
+    file, and the agent's reply sentence. At phone width the card's reply box
+    and the composer's send button stay in view.
     """
     base_url, session_id = seeded_session
     run = uuid.uuid4().hex[:8]
@@ -191,25 +191,28 @@ def test_item_comments_submit_together_and_thread_in_popover(
     tray = page.get_by_test_id("item-comment-tray")
     status = page.locator(_ASSISTANT).nth(1)
 
-    # Comment on Q2 from a later mention: its definition stays readable, and
-    # Enter saves the comment to the drafts tray, which stays collapsed.
+    # Reply to Q2 in its card, from a later mention: a mouse click puts the
+    # cursor in the reply box, the reply is a draft as it is typed, and Reply
+    # closes the card, leaving it pending there.
     status.get_by_role("button", name="Show item Q2").click()
-    popover.get_by_role("button", name="Comment").click()
-    expect(comment_mode).to_contain_text("Q2")
-    expect(comment_mode).to_contain_text("Soft-deleted rows")
-    expect(comment_mode.get_by_role("region", name="Q2 text")).to_contain_text("drop them")
-    composer.fill("Copy them as-is; the audit export needs them.")
-    composer.press("Enter")
-    expect(comment_mode).to_have_count(0)
+    reply = popover.get_by_role("textbox", name="Reply to Q2")
+    expect(reply).to_be_focused()
+    reply.fill("Copy them as-is; the audit export needs them.")
+    popover.get_by_role("button", name="Reply").click()
+    expect(popover).to_have_count(0)
+    expect(status.get_by_role("button", name="Show item Q2, 1 draft")).to_be_focused()
+    status.get_by_role("button", name="Show item Q2, 1 draft").click()
+    expect(popover.get_by_test_id("item-comment-draft")).to_contain_text("Copy them as-is")
+    page.keyboard.press("Escape")
     expect(tray).to_contain_text("1 comment · Q2")
     expect(tray.get_by_test_id("item-comment-draft-row")).to_have_count(0)
     expect(status.get_by_role("button", name="Show item Q2, 1 draft")).to_be_visible()
 
-    # Comment on R1 from the message that defines it, with a file attached.
+    # Comment on R1 from the message that defines it, in the composer, to attach a file.
     notes = tmp_path / "cascade-notes.txt"
     notes.write_text("sessions.account_id cascades to migrated events\n")
     page.locator(_ASSISTANT).first.get_by_role("button", name="Show item R1").click()
-    popover.get_by_role("button", name="Comment").click()
+    popover.get_by_role("button", name="Write in the composer, to attach files").click()
     expect(comment_mode).to_contain_text("R1")
     composer.fill("Keep the cascade; deleting an account should remove its events.")
     page.locator('form.chat-composer-form input[type="file"]').set_input_files(str(notes))
@@ -218,9 +221,11 @@ def test_item_comments_submit_together_and_thread_in_popover(
     expect(tray.get_by_test_id("item-comment-draft-row")).to_have_count(2)
     expect(tray).to_contain_text("Copy them as-is")
 
-    # A message typed alongside goes out as the General section.
+    # A message typed alongside goes out as the General section, with the
+    # composer's send button; the tray has none of its own.
     composer.fill(f"General note {run}: the audit can resume after this.")
-    tray.get_by_role("button", name="Send 2 comments + message").click()
+    expect(tray.get_by_role("button", name=re.compile(r"^Send"))).to_have_count(0)
+    page.get_by_role("button", name="Send 2 comments + message").click()
     _settle(page, 3)
     review = page.locator(_USER).last
     expect(review).to_contain_text("Comments on 2 items")
@@ -243,44 +248,26 @@ def test_item_comments_submit_together_and_thread_in_popover(
     expect(popover).to_contain_text("I'll leave the cascade in place.")
     page.keyboard.press("Escape")
 
-    # Phone width: comment from the Open items panel; after a reload the tray
-    # starts collapsed and its send button names the typed message.
+    # Phone width: reply in Q3's card, whose box stays in view while typing;
+    # after a reload the composer's send button names the draft and the message.
     page.set_viewport_size({"width": 390, "height": 844})
     page.goto(f"{base_url}/c/{session_id}")
     expect(page.locator(_ASSISTANT)).to_have_count(3, timeout=15_000)
-    page.get_by_test_id("open-items").get_by_role("button", name="Show item Q3").first.click()
-    popover.get_by_role("button", name="Comment").click()
-    expect(comment_mode).to_be_in_viewport()
-    definition = comment_mode.get_by_role("region", name="Q3 text")
-    expect(definition).to_contain_text("Renaming touches 14 indexes")
-    assert (definition.bounding_box() or {"height": 999})["height"] <= 844 / 3 + 1
-    composer.fill("Keep our naming.")
-    save = page.get_by_role("button", name="Save comment")
-    expect(save).to_be_in_viewport()
-    # The save button stays inside the composer on narrow phones.
-    composer_form = save.locator("xpath=ancestor::form[1]")
-    for width in (430, 375, 320):
-        page.set_viewport_size({"width": width, "height": 844})
-        save_box, form_box = save.bounding_box(), composer_form.bounding_box()
-        assert save_box is not None and form_box is not None
-        assert save_box["x"] + save_box["width"] <= form_box["x"] + form_box["width"]
-        assert form_box["x"] + form_box["width"] <= width
-    page.set_viewport_size({"width": 390, "height": 844})
-    save.click()
+    page.locator(_ASSISTANT).first.get_by_role("button", name="Show item Q3").click()
+    reply = popover.get_by_role("textbox", name="Reply to Q3")
+    reply.click()
+    reply.fill("Keep our naming.")
+    expect(reply).to_be_in_viewport()
+    expect(popover.get_by_role("button", name="Reply")).to_be_in_viewport()
+    page.keyboard.press("Escape")
     page.reload()
     expect(tray).to_contain_text("1 comment · Q3")
     expect(tray.get_by_test_id("item-comment-draft-row")).to_have_count(0)
     composer.fill("One more thing.")
-    expect(tray.get_by_role("button", name="Send 1 comment + message")).to_be_in_viewport()
-    # Collapsed or expanded, the send button stays inside the tray on narrow phones.
-    send = tray.get_by_test_id("submit-item-comments")
-    for expanded in (False, True):
-        if expanded:
-            tray.get_by_role("button", name="Show comment drafts").click()
-            expect(tray.get_by_role("button", name="Discard all")).to_be_visible()
-        for width in (430, 375, 320):
-            page.set_viewport_size({"width": width, "height": 844})
-            send_box, tray_box = send.bounding_box(), tray.bounding_box()
-            assert send_box is not None and tray_box is not None
-            assert send_box["x"] + send_box["width"] <= tray_box["x"] + tray_box["width"]
-            assert tray_box["x"] + tray_box["width"] <= width
+    send = page.get_by_role("button", name="Send 1 comment + message")
+    expect(send).to_be_in_viewport()
+    for width in (430, 375, 320):
+        page.set_viewport_size({"width": width, "height": 844})
+        send_box = send.bounding_box()
+        assert send_box is not None
+        assert send_box["x"] + send_box["width"] <= width
