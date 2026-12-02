@@ -1728,10 +1728,46 @@ def _fetch_databricks_listing(
     :raises OSError: When the profile resolves no credentials.
     """
     creds = resolve_databricks_workspace(provider.profile)
+    models = fetch_databricks_serving_endpoint_entries(
+        creds.host, creds.token, transport=transport
+    )
+    return ModelListing(
+        source="gateway",
+        verified=True,
+        models=models,
+        note=(
+            "LLM serving endpoints on the Databricks workspace gateway "
+            f"(profile {provider.profile or 'DEFAULT'!r})"
+        ),
+    )
+
+
+def fetch_databricks_serving_endpoint_entries(
+    workspace_url: str,
+    token: str,
+    *,
+    transport: httpx.BaseTransport | None = None,
+    chat_only: bool = False,
+) -> tuple[ModelEntry, ...]:
+    """List a workspace's ready LLM serving endpoints.
+
+    Foundation Model API endpoints (``databricks-<model>``) are spelled as
+    their ``system.ai.<model>`` model services; a workspace's own endpoints
+    keep their names, which is how ``/serving-endpoints`` addresses them.
+
+    :param workspace_url: Databricks workspace base URL.
+    :param token: Workspace bearer token.
+    :param transport: Optional httpx transport override for tests.
+    :param chat_only: Keep only Chat Completions endpoints (``task``
+        ``llm/v1/chat``), leaving out completions-only ones.
+    :returns: One entry per LLM endpoint, in listing order. Embeddings and
+        other non-LLM tasks, and endpoints not ``READY``, are left out.
+    :raises httpx.HTTPError: On transport or HTTP failures.
+    """
     with httpx.Client(transport=transport, timeout=_HTTP_TIMEOUT_S) as client:
         resp = client.get(
-            f"{creds.host}/api/2.0/serving-endpoints",
-            headers={"Authorization": f"Bearer {creds.token}"},
+            f"{workspace_url.rstrip('/')}/api/2.0/serving-endpoints",
+            headers={"Authorization": f"Bearer {token}"},
         )
         resp.raise_for_status()
         payload = resp.json()
@@ -1743,8 +1779,11 @@ def _fetch_databricks_listing(
         name = endpoint.get("name")
         if not isinstance(name, str) or not name:
             continue
-        task = endpoint.get("task")
-        if not _is_llm_endpoint(name, task if isinstance(task, str) else ""):
+        raw_task = endpoint.get("task")
+        task = raw_task if isinstance(raw_task, str) else ""
+        if not _is_llm_endpoint(name, task):
+            continue
+        if chat_only and task and "chat" not in task.lower():
             continue
         state = endpoint.get("state")
         ready = state.get("ready") if isinstance(state, dict) else None
@@ -1755,15 +1794,7 @@ def _fetch_databricks_listing(
         if name.startswith("databricks-"):
             name = f"system.ai.{name.removeprefix('databricks-')}"
         models.append(ModelEntry(id=name, family=model_family_token(name)))
-    return ModelListing(
-        source="gateway",
-        verified=True,
-        models=tuple(models),
-        note=(
-            "LLM serving endpoints on the Databricks workspace gateway "
-            f"(profile {provider.profile or 'DEFAULT'!r})"
-        ),
-    )
+    return tuple(models)
 
 
 def _with_custom_serving_endpoints(
