@@ -8,6 +8,7 @@ import { CLAUDE_NATIVE_MODELS } from "@/lib/claudeNativeModels";
 import { authenticatedFetch } from "@/lib/identity";
 import { sandboxSessionCatalogKey, writeModelCatalogCache } from "@/lib/modelCatalogCache";
 import { newSandboxModelOptions, useNewSandboxModelCatalog } from "./useNewSandboxModelCatalog";
+import { launchSelectionResets } from "./useSandboxLaunchSelectionCheck";
 
 vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn(), getCurrentUserId: () => "alice" }));
 const fetchMock = vi.mocked(authenticatedFetch);
@@ -178,6 +179,73 @@ describe("useNewSandboxModelCatalog", () => {
     const { result } = render(capabilities);
     await waitFor(() => expect(result.current.pending).toBe(false));
     expect(result.current).toMatchObject(expected);
+  });
+});
+
+describe("a Databricks sandbox's preview", () => {
+  // Preview rows as the Databricks provider lists them, and the rows each
+  // harness's own picker reports once the session runs in the sandbox.
+  const cases = [
+    {
+      harness: "claude-native",
+      preview: [
+        { id: "system.ai.claude-opus-5-5[1m]", displayName: "Claude Opus 5.5 (1M context)" },
+        { id: "system.ai.claude-haiku-4-5", displayName: "Claude Haiku 4.5" },
+      ],
+      session: [
+        { id: "opus", model: "system.ai.claude-opus-5-5[1m]", isDefault: true },
+        { id: "haiku", model: "system.ai.claude-haiku-4-5" },
+      ],
+    },
+    {
+      harness: "codex-native",
+      preview: [{ id: "gpt-5.6-sol", model: "gpt-5.6-sol", displayName: "GPT-5.6 Sol" }],
+      session: [{ id: "gpt-5.6-sol", model: "gpt-5.6-sol", isDefault: true }],
+    },
+    {
+      harness: "pi-native",
+      preview: [
+        { id: "omnigent/system.ai.claude-opus-5-5", displayName: "Claude Opus 5.5" },
+        { id: "omnigent-mlflow/system.ai.gemma-3-12b", displayName: "Gemma 3 12B" },
+        { id: "omnigent-completions/team-endpoint", displayName: "team-endpoint" },
+      ],
+      session: [
+        { id: "omnigent/system.ai.claude-opus-5-5", isDefault: true },
+        { id: "omnigent-mlflow/system.ai.gemma-3-12b" },
+        { id: "omnigent-completions/team-endpoint" },
+      ],
+    },
+  ];
+
+  it.each(cases)("offers $harness picks the launched session keeps", async (example) => {
+    const rows = example.preview.map((row) => ({ ...row, model: row.id, isDefault: false }));
+    fetchMock.mockResolvedValue(new Response(JSON.stringify(preview({ models: rows }))));
+    const info: ServerInfo = {
+      ...FALLBACK_SERVER_INFO,
+      managed_sandboxes_enabled: true,
+      sandbox_provider: "databricks",
+      sandbox_provider_capabilities: { databricks: { default_models: true } },
+    };
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { result } = renderHook(
+      () => useNewSandboxModelCatalog("databricks", example.harness, "ag_1", "alice", true),
+      {
+        wrapper: ({ children }: { children: ReactNode }) => (
+          <QueryClientProvider client={client}>
+            <CapabilitiesProvider info={info}>{children}</CapabilitiesProvider>
+          </QueryClientProvider>
+        ),
+      },
+    );
+    await waitFor(() => expect(result.current.catalog).toEqual(rows));
+    const offered = newSandboxModelOptions(example.harness, result.current.catalog, false);
+    expect(offered.map((row) => row.id)).toEqual(example.preview.map((row) => row.id));
+    for (const pick of offered) {
+      expect(launchSelectionResets(example.harness, example.session, pick.id, null)).toEqual({
+        model: false,
+        effort: false,
+      });
+    }
   });
 });
 
