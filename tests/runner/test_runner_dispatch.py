@@ -10311,6 +10311,127 @@ def test_local_agent_bundle_refuses_unsupported_platform(
         tool_dispatch._bundle_local_agent_source(tmp_path, tmp_path / "helper.yaml")
 
 
+_RESEARCHER_ID = "a" * 32
+_CODEX_ID = "b" * 32
+_CODEX_UI_ID = "c" * 32
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "created_with", "error", "candidate_ids"),
+    [
+        ("researcher", ["researcher", _RESEARCHER_ID], None, None),
+        ("Researcher", ["Researcher", _RESEARCHER_ID], None, None),
+        ("CODEX", ["CODEX"], "agent_ambiguous", [_CODEX_ID, _CODEX_UI_ID]),
+        ("codex-ui", ["codex-ui"], "agent_not_found", [_CODEX_ID, _CODEX_UI_ID]),
+        (_RESEARCHER_ID, [_RESEARCHER_ID], None, None),
+    ],
+    ids=["exact-name", "case-insensitive", "ambiguous", "unknown-name", "id"],
+)
+async def test_sys_session_create_accepts_agent_names(
+    requested: str,
+    created_with: list[str],
+    error: str | None,
+    candidate_ids: list[str] | None,
+) -> None:
+    """
+    ``agent_id`` also takes a built-in agent's name: a value the server doesn't
+    find is looked up by name and created once more under the matching id. An
+    ambiguous or unknown name comes back with candidates and their ids, so the
+    caller can retry without a separate ``sys_agent_list``. An id-shaped value
+    is never looked up.
+    """
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    created: list[str] = []
+    listed: list[str] = []
+    agents = [
+        {"id": _RESEARCHER_ID, "name": "researcher", "harness": "claude-native"},
+        {"id": _CODEX_ID, "name": "codex", "harness": "codex"},
+        {"id": _CODEX_UI_ID, "name": "Codex", "harness": "codex-native"},
+    ]
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/agents":
+            listed.append(str(request.url))
+            return httpx.Response(200, json={"data": agents, "has_more": False})
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            agent_id = json.loads(request.content)["agent_id"]
+            created.append(agent_id)
+            if agent_id not in {agent["id"] for agent in agents}:
+                return httpx.Response(404, json={"error": "no agent"})
+            return httpx.Response(201, json={"id": "conv_child", "agent_id": agent_id})
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler), base_url="http://server"
+    ) as server_client:
+        output = await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps({"agent_id": requested}),
+            server_client=server_client,
+            conversation_id="conv_caller",
+        )
+
+    info = json.loads(output)
+    assert created == created_with
+    assert bool(listed) == (requested != _RESEARCHER_ID)
+    assert info.get("error") == error, output
+    if error is None:
+        assert info["conversation_id"] == "conv_child"
+        assert info["agent_id"] == _RESEARCHER_ID
+    else:
+        assert [row["agent_id"] for row in info["candidates"]] == candidate_ids
+
+
+@pytest.mark.asyncio
+async def test_sys_session_create_matches_no_name_in_a_partly_read_agent_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A name is matched only against the whole agent list: when it runs past the
+    page cap, a later page could hold an exact match or a duplicate, so no agent
+    is picked and the caller is told to pass the id.
+    """
+    from omnigent.runner import tool_dispatch
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    monkeypatch.setattr(tool_dispatch, "_AGENT_NAME_LOOKUP_MAX_PAGES", 1)
+    created: list[str] = []
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/agents":
+            # Page one holds a case-insensitive match; the exact one is on page two.
+            return httpx.Response(
+                200,
+                json={
+                    "data": [{"id": _CODEX_ID, "name": "Codex", "harness": "codex"}],
+                    "has_more": True,
+                    "last_id": _CODEX_ID,
+                },
+            )
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            created.append(json.loads(request.content)["agent_id"])
+            return httpx.Response(404, json={"error": "no agent"})
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler), base_url="http://server"
+    ) as server_client:
+        output = await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps({"agent_id": "codex"}),
+            server_client=server_client,
+            conversation_id="conv_caller",
+        )
+
+    info = json.loads(output)
+    assert created == ["codex"]
+    assert info["error"] == "agent_not_found"
+    assert "pass the agent's id" in info["detail"]
+    assert "candidates" not in info
+
+
 def _parse_multipart_create(request: httpx.Request) -> dict[str, Any]:
     """
     Decode a captured multipart ``POST /v1/sessions`` request body.
