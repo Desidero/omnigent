@@ -81,6 +81,7 @@ import {
   useItemCommentState,
 } from "@/lib/itemCommentDrafts";
 import { ItemReplyBox, type ItemReplyBoxHandle } from "@/components/chat/ItemReplyBox";
+import { ItemReplyCloseToggle } from "@/components/chat/ItemReplyCloseToggle";
 import { getCurrentAuthorId } from "@/lib/identity";
 import { SessionImage } from "@/components/SessionImage";
 import { Button } from "@/components/ui/button";
@@ -1161,7 +1162,8 @@ function RecordChatItem({ item, sessionId }: { item: ItemLabelEntry; sessionId: 
  * then its replies and resolution, each once, then the chat block it came up
  * in, folded. A label only in the chat shows its defining block, the comments
  * sent on it (with the agent's reply to each) and how the chat closed it.
- * Then this browser's pending replies and a box to write one.
+ * This browser's pending replies and a box to write one follow a stored
+ * item's thread, or come last.
  */
 function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: () => void }) {
   const { label, source, closedBy, comments } = item;
@@ -1185,6 +1187,20 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
     });
   };
   const replyBox = useRef<ItemReplyBoxHandle>(null);
+  // A stored item's replies continue its thread; a chat-only label's come last.
+  const reply = sessionId !== null && (canComment || itemDrafts.length > 0) && (
+    <section aria-label="Reply" className={POPOVER_SECTION_CLASS}>
+      <ItemReplyBox
+        ref={replyBox}
+        sessionId={sessionId}
+        label={label}
+        title={itemCommentTitle(source.text, label)}
+        canReply={canComment}
+        onOpenInComposer={onClose}
+        actions={<ItemReplyCloseToggle sessionId={sessionId} label={label} />}
+      />
+    </section>
+  );
   return (
     <div
       className="flex flex-col gap-2"
@@ -1220,6 +1236,7 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
           <StoredItemThread item={stored} messageId={source.messageId} markdown={threadMarkdown} />
         </section>
       )}
+      {stored && reply}
       {stored && (
         <details data-testid="item-chat-context" className={POPOVER_SECTION_CLASS}>
           <summary className="cursor-pointer text-xs text-muted-foreground">
@@ -1295,18 +1312,7 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
           )}
         </div>
       )}
-      {sessionId !== null && (canComment || itemDrafts.length > 0) && (
-        <section aria-label="Reply" className={POPOVER_SECTION_CLASS}>
-          <ItemReplyBox
-            ref={replyBox}
-            sessionId={sessionId}
-            label={label}
-            title={itemCommentTitle(source.text, label)}
-            canReply={canComment}
-            onOpenInComposer={onClose}
-          />
-        </section>
-      )}
+      {!stored && reply}
     </div>
   );
 }

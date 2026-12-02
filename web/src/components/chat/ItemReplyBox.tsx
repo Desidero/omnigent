@@ -148,7 +148,14 @@ export const ItemReplyBox = forwardRef<ItemReplyBoxHandle, ItemReplyBoxProps>(fu
     }
     const id = editing?.id ?? newItemCommentDraftId();
     saveItemCommentDraft(sessionId, {
-      ...(editing ?? { label, title, files: [], createdAt: Date.now() }),
+      // A new reply follows the item's "Comment and close" choice.
+      ...(editing ?? {
+        label,
+        title,
+        files: [],
+        createdAt: Date.now(),
+        ...(itemDrafts.some((d) => !d.submissionId && d.closes) ? { closes: true } : {}),
+      }),
       id,
       text: next,
     });
