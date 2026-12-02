@@ -1428,6 +1428,7 @@ def build_native_controls(
             wait_for_input_ready,
         )
         from omnigent.harnesses.claude_native.main import (
+            claude_catalog_alias_row,
             resolve_claude_native_model_selection,
             stored_claude_catalog_rows,
             stored_claude_picker_values,
@@ -1443,6 +1444,7 @@ def build_native_controls(
             claude_model_command_arg,
             normalized_model_id,
             picker_command_values,
+            picker_value_for_model,
         )
 
         if model is None or not model.strip():
@@ -1478,6 +1480,19 @@ def build_native_controls(
                 picker_values = read_model_picker_values(bridge_dir)
                 if not picker_values:
                     picker_values = stored_claude_picker_values(claude_config, stored_rows)
+        if picker_value_for_model(resolved_model, picker_values) is None:
+            # A family alias the picker does not list names the same catalog row
+            # the launch resolved it to, never the pane's own alias resolution.
+            catalog_rows = (
+                cached_options[1]
+                if cached_options is not None
+                else stored_claude_catalog_rows(claude_config)
+            )
+            alias_row = claude_catalog_alias_row(
+                list(catalog_rows or []), resolved_model, claude_config
+            )
+            if alias_row is not None and isinstance(alias_row.get("id"), str):
+                resolved_model = str(alias_row["id"])
         model_arg = claude_model_command_arg(resolved_model, env, picker_values=picker_values)
         inference_config = load_runtime_inference_config()
         bound_model = binding_for_harness(inference_config, "claude-native") is not None
