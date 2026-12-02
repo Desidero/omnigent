@@ -13,9 +13,12 @@ app" section, written against the code at this base:
   which config keys the Apps entry point honours (admins and
   allowed_domains are not passed through);
 - smart routing: why it is off on an app, the `routing:` block that
-  turns it on, who calls the router and what is sent;
+  turns it on (with `router_name: task_v3`, and `routing.router_name` as
+  the way to pin a router version or move ahead), who calls the router and
+  what is sent;
 - the MCP registry, the per-user Databricks connection and its
-  credential store, sharing defaults, that sessions need a host, the
+  credential store (with an upgrade note for an app that reached KMS
+  through its own AWS config and helper script), sharing defaults, that sessions need a host, the
   OTel schema, and deploy practicalities;
 - every `sandbox.databricks` key, and `sandbox.host_config`.
 
@@ -24,7 +27,11 @@ credential option, which is why this series needs both of those series.
 Statements that come from one deployment's experience and cannot be
 checked in this repository (managed MCP URL shapes, the read-only
 catalog failure, the --compute-size resize) are marked as not verified;
-the others the issue marked unverified are left out.
+the others the issue marked unverified are left out. A later run on a
+Databricks App (https://github.com/Desidero/omnigent/issues/50) verified
+that the app's service principal may call the routing API, that routed
+sub-agents run, and that the app's role may create a schema of its own;
+those are stated as verified.
 
 Not upstream yet: not proposed, and there is no contribution branch for
 it. Most of it would apply upstream without the overlay examples.
@@ -32,12 +39,12 @@ it. Most of it would apply upstream without the overlay examples.
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- deploy/databricks/README.md | 203 +++++++++++++++++++++++++++++++++++-
+ deploy/databricks/README.md | 225 +++++++++++++++++++++++++++++++++++-
  docs/databricks.md          |   7 ++
- 2 files changed, 208 insertions(+), 2 deletions(-)
+ 2 files changed, 230 insertions(+), 2 deletions(-)
 
 diff --git a/deploy/databricks/README.md b/deploy/databricks/README.md
-index eda792e494e41494e1fea5e3afc3a27d657a9f44..3d4b8c47da10fb6bb3b4a66b1686690a08a7fe2a 100644
+index ede7c27bd8853f7d87f9598730a025c032bcb3b8..793f978f09dc711bf7118c4197e76d59418d20d3 100644
 --- a/deploy/databricks/README.md
 +++ b/deploy/databricks/README.md
 @@ -261,7 +261,14 @@ Environment variables read by `src/app.py`:
@@ -56,7 +63,7 @@ index eda792e494e41494e1fea5e3afc3a27d657a9f44..3d4b8c47da10fb6bb3b4a66b1686690a
  
  ## Multi-app safety — one bundle, many apps
  
-@@ -391,6 +398,177 @@ and config files named like `server-config.local.yml` beside it, do not show
+@@ -395,6 +402,188 @@ and config files named like `server-config.local.yml` beside it, do not show
  up as uncommitted changes. An `env` value is written into the bundle as it
  is, so the Databricks CLI reads `${...}` inside it as a bundle substitution.
  
@@ -134,8 +141,14 @@ index eda792e494e41494e1fea5e3afc3a27d657a9f44..3d4b8c47da10fb6bb3b4a66b1686690a
 +routing:
 +  provider: external
 +  base_url: https://<workspace-host>/ai-gateway/routing/v1
-+  router_name: task_v1
++  router_name: task_v3
 +```
++
++`router_name` picks the router version. Unset, it is `task_v1`, which picks
++only from a fixed menu of older models; `task_v3` picks among the current
++models offered. The workspace has no API that lists router versions, so set
++`routing.router_name` to pin the version you have tested, or to move ahead
++when a newer one is available.
 +
 +- **Who calls the router.** With no `api_key` or `profile` in the block, the
 +  server authenticates with the ambient Databricks SDK credentials, which on an
@@ -156,8 +169,8 @@ index eda792e494e41494e1fea5e3afc3a27d657a9f44..3d4b8c47da10fb6bb3b4a66b1686690a
 +  the selected host, and both running through the workspace gateway.
 +- **Off.** `routing: {provider: none}` builds neither router.
 +
-+Not verified here: that an app's service principal is allowed to call the
-+routing API in a given workspace, and a routed turn end to end.
++Verified on one deployment: the app's service principal may call the routing
++API, and sub-agents routed through it run end to end.
 +
 +### MCP registry
 +
@@ -225,6 +238,11 @@ index eda792e494e41494e1fea5e3afc3a27d657a9f44..3d4b8c47da10fb6bb3b4a66b1686690a
 +- **Wheels.** `deploy.py` builds its own wheels with the web UI kept outside
 +  them. Wheels built with the web UI inside, as for other install paths, are
 +  over the 10 MB per-file cap and cannot be reused with `--skip-build`.
++- **Schemas of their own.** The app's database resource is
++  `CAN_CONNECT_AND_CREATE`, which gives the app's role `CREATE` on the
++  database, so a feature that keeps its tables in a schema of its own creates
++  it on first use; `grant_sp_perms.py` covers `public` only and is not needed
++  for it. Verified on one deployment.
 +- **`--compute-size`.** `deploy.py` resizes an existing app before
 +  `bundle deploy`, and the bundle itself does not declare a size. One
 +  deployment reports that the resize is logged on every deploy and the app
@@ -234,7 +252,7 @@ index eda792e494e41494e1fea5e3afc3a27d657a9f44..3d4b8c47da10fb6bb3b4a66b1686690a
  ## Server-managed Databricks Sandboxes
  
  The `databricks` sandbox provider runs managed sessions (`host_type: "managed"`, or
-@@ -415,8 +593,19 @@ sandbox:
+@@ -419,8 +608,19 @@ sandbox:
      proxy_bearer: true                 # only behind the Databricks Apps OAuth proxy
      inactivity_timeout_s: 3600         # optional idle stop; resumed on the next turn
      sandbox_id_prefix: omnigent        # optional
@@ -254,7 +272,7 @@ index eda792e494e41494e1fea5e3afc3a27d657a9f44..3d4b8c47da10fb6bb3b4a66b1686690a
  `workspace_host` is the workspace Sandboxes run in; a user connected to any other
  workspace is refused, so their existing Sandboxes are never lost track of. With `proxy_bearer: true`,
  the Sandbox's `omnigent` must include proxy-bearer support, so pin it with a
-@@ -427,12 +616,22 @@ image's built-in copy is older than the server.
+@@ -431,12 +631,22 @@ image's built-in copy is older than the server.
  app integration](https://docs.databricks.com/aws/en/integrations/enable-disable-oauth)
  with the redirect URL `<server_url>/v1/connections/databricks/callback` and the
  scopes `all-apis offline_access` (see
@@ -278,6 +296,24 @@ index eda792e494e41494e1fea5e3afc3a27d657a9f44..3d4b8c47da10fb6bb3b4a66b1686690a
  **Credential store on an App (AWS KMS).** A Databricks App has no AWS identity,
  so the KMS backend cannot find credentials on its own. Create a Unity Catalog
  service credential that wraps an IAM role allowed `kms:Encrypt` and
+@@ -449,6 +659,17 @@ for short-lived AWS credentials and renews them before they expire; no helper
+ script, AWS config file or static key is involved. Details:
+ [CREDENTIAL_STORE.md](../../designs/CREDENTIAL_STORE.md#databricks-identity--kms-unity-catalog-service-credential).
+ 
++**Upgrading from a hand-carried KMS setup.** An app that reached KMS through
++an AWS config file and a helper script it shipped itself moves to
++`OMNIGENT_CREDENTIAL_KMS_UC_SERVICE_CREDENTIAL`: set it, together with the key
++and region it already had, and drop the old files and any variables only they
++used. Nothing renames an earlier setting for you. If the variable is missing,
++the KMS client falls back to boto3's default credential chain, which is empty
++on an App, and connecting an account fails at the first encrypt or decrypt;
++the server logs a warning at startup when a KMS key is set on an App with
++neither the service credential nor static AWS keys. Tokens stored under the
++earlier setup still decrypt as long as the key is the same.
++
+ **Stop and resume.** A Sandbox stopped by its idle timeout is started in place on
+ the session's next turn, and its host is re-bootstrapped. While a runner is
+ connected, the keepalive runs a command in the Sandbox so it does not idle-stop,
 diff --git a/docs/databricks.md b/docs/databricks.md
 index 6037204182930dacca4c028375a82bb509133ebc..b006106c7a4342d7e2e97f2dd0bc5e3c110d9eb3 100644
 --- a/docs/databricks.md

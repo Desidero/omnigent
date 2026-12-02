@@ -40,8 +40,10 @@ parsing, the generated target (built from the real databricks.yml), file
 handling and the wiring through main(). Two things the design leans on
 were read in the CLI's source instead: an `include` glob that matches
 nothing is not an error (process_root_includes.go), and an app's
-`resources` are merged by name (merge_apps.go). Binding the new target
-to state created through the base target is untested.
+`resources` are merged by name (merge_apps.go). Both held on an existing
+Databricks Apps deployment: the overlay target's secret resources merged
+with the base target's, and binding it reused the state created through
+the base target.
 
 Not upstream yet: not proposed, and there is no contribution branch for
 it.
@@ -50,12 +52,12 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
  .gitignore                                    |   7 +
- deploy/databricks/README.md                   |  83 ++-
+ deploy/databricks/README.md                   |  87 ++-
  deploy/databricks/databricks.yml              |  10 +-
  deploy/databricks/deploy.py                   | 367 ++++++++++++-
  docs/databricks.md                            |  10 +-
  .../deploy/test_databricks_deploy_overlay.py  | 497 ++++++++++++++++++
- 6 files changed, 969 insertions(+), 5 deletions(-)
+ 6 files changed, 973 insertions(+), 5 deletions(-)
  create mode 100644 tests/deploy/test_databricks_deploy_overlay.py
 
 diff --git a/.gitignore b/.gitignore
@@ -77,7 +79,7 @@ index 4a6100b7d78c329f80e94137630df0a0b56cee1b..9820a893055fb1b6983a12284bef3fd8
  # Generated demo recordings belong in PR evidence or artifacts, not Git.
  recordings/
 diff --git a/deploy/databricks/README.md b/deploy/databricks/README.md
-index 458620611979898ddb6caf365e5314909a4d4355..4feda0ebe0f4a6b1da1dd33c0e9534650ff33998 100644
+index 458620611979898ddb6caf365e5314909a4d4355..ee9aa851ee0e279efc09dc1d876d9187289db7af 100644
 --- a/deploy/databricks/README.md
 +++ b/deploy/databricks/README.md
 @@ -46,7 +46,8 @@ Runs unchanged from a laptop. Re-runnable; every step is idempotent.
@@ -90,7 +92,7 @@ index 458620611979898ddb6caf365e5314909a4d4355..4feda0ebe0f4a6b1da1dd33c0e953465
  
  ## One-time bootstrap
  
-@@ -312,6 +313,84 @@ uv run python deploy/databricks/deploy.py --no-otel ...
+@@ -312,6 +313,88 @@ uv run python deploy/databricks/deploy.py --no-otel ...
  > deploy warns when `--no-otel` is paired with a target that lacks those
  > overrides, since OTel then stays on.
  
@@ -142,7 +144,11 @@ index 458620611979898ddb6caf365e5314909a4d4355..4feda0ebe0f4a6b1da1dd33c0e953465
 +  `prod-no-otel` with `--no-otel`) with your host, the target's env list
 +  followed by yours, and your secret resources. The deploy then binds, deploys
 +  and runs that target. It keeps the base target's `root_path`, so it works on
-+  the same deployment state. The file is rewritten on every overlay deploy and
++  the same deployment state. Verified on an existing deployment:
++  `databricks bundle validate -t prod-overlay` shows the secret resources
++  merged with the target's own (`postgres`, `artifact_volume`), and the deploy
++  reuses the existing app and its state ("already bound") rather than
++  creating new ones. The file is rewritten on every overlay deploy and
 +  removed by a deploy without one; an overlay with only `extras` or `files`
 +  deploys the selected target as it is.
 +- `files` are copied into `src/` after the dependency files are generated, are
@@ -175,7 +181,7 @@ index 458620611979898ddb6caf365e5314909a4d4355..4feda0ebe0f4a6b1da1dd33c0e953465
  ## Server-managed Databricks Sandboxes
  
  The `databricks` sandbox provider runs managed sessions (`host_type: "managed"`, or
-@@ -395,6 +474,8 @@ reconnects. Otherwise, or to remove it sooner, a workspace admin deletes it by i
+@@ -395,6 +478,8 @@ reconnects. Otherwise, or to remove it sooner, a workspace admin deletes it by i
  | `src/app.py` | The app process. SQLAlchemy `do_connect` token hook + Alembic-on-boot + uvicorn. |
  | `src/app.yaml` | App startup config — command + env-var wiring. |
  | `src/pyproject.toml` / `src/uv.lock` | Regenerated per deploy; not committed (they pin the per-deploy wheel version). |

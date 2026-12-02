@@ -977,6 +977,17 @@ class BuildSets(unittest.TestCase):
         self.assertIn("set small changed", why)
         self.assertEqual(self.selected(tree, "--since", second, "--set", "small")[0], [])
 
+    def test_select_tests_adds_the_tests_a_changed_series_names(self):
+        tree = self.build()
+        note = self.repo / "custom" / "patches" / "c" / "NOTE.md"
+        note.write_text(note.read_text().replace("## Tests\n\n- none (a stub)", "## Tests\n\n- `tests/test_alpha.py::test_it`"))
+        self.commit("c's note names a test of another module")
+        self.assertEqual(self.selected(tree, "--since", self.first)[0], [])
+        patch = self.repo / "custom" / "patches" / "c" / "01-gamma-change.patch"
+        patch.write_text(patch.read_text().replace("+gamma = 2", "+gamma = 3"))
+        self.commit("change c")
+        self.assertEqual(self.selected(tree, "--since", self.first)[0], ["tests/test_alpha.py", "tests/test_gamma.py"])
+
     def commit_set(self, name: str, text: str) -> str:
         self.write(f"custom/sets/{name}.txt", text)
         return self.commit(f"change set {name}")

@@ -1,7 +1,7 @@
 # link-rules
 
 Needs: chat-item-labels
-Covers: 251ea4e855b6687b
+Covers: da006606c64c230c
 
 Short references in chat messages (`BST-2135`, `PR #123`, `!123`,
 `owner/repo#123`, `session:<id>`) render as links, from rules each user sets in
@@ -20,11 +20,9 @@ already links; while any rule is on, the rules take the place of the built-in
   `shared_preferences_authority_id` in the server config. A saved rule of the
   old `github` kind reads as the GitHub `git` rule. Agents use
   `sys_link_rules`, and each change waits for your approval.
-- **Docs:** [Chat link rules](../chat-link-rules.md),
-  [Server API](../../omnigent/server/API.md) (Chat Link Rules),
-  [Shared preference operations](../shared-preferences-api.md),
-  [Agent YAML](../AGENT_YAML_SPEC.md) (`tool_groups.link_rules`) and
-  [Preferences](../../feature-map/preferences.md) (`chat-link-rules`).
+- **Docs:** [Chat link rules](../chat-link-rules.md), [Server API](../../omnigent/server/API.md) (Chat Link Rules),
+  [Shared preference operations](../shared-preferences-api.md), [Agent YAML](../AGENT_YAML_SPEC.md)
+  (`tool_groups.link_rules`) and [Preferences](../../feature-map/preferences.md) (`chat-link-rules`).
 - **Upstream:** not proposed yet: no pull request is open. It is to go up from
   `feat/chat-link-rules`, the git-reference part (issue and pull request
   notation, its instruction) from `feat/git-ref-notation`; the related upstream
@@ -37,7 +35,7 @@ already links; while any rule is on, the rules take the place of the built-in
 - A saved rule of the old `github` kind reads as the GitHub `git` rule and is stored in the new form on the next write; `{"kind": "github"}` is accepted on input until 0.22.0.
 - In the chat, rules link agent and user messages after item labels and file links, never inside links, inline code, code blocks or raw HTML, with every capture percent-encoded. `issue #123`, `PR #123` and the provider's `!123` link only through the `git` rule of the session's repository host; `owner/repo#123` links to GitHub in every session while the GitHub rule is on.
 - No `git` rule links a bare `#123`, on any provider, and none guesses a repository for it: with rules on or off it follows upstream's built-in links, to the one pull request the session links with that number, else text. A `url` rule that matches a bare `#123` still links it, and a qualified reference no rule links stays text while any rule is on.
-- Every `sys_link_rules` `add`, `update` and `remove` waits for the user's approval even when no other policy applies (`__ask_on_link_rule_change`); `list` is not gated, and `tool_groups.link_rules: false` removes the tool.
+- Every `sys_link_rules` `add`, `update` and `remove` waits for the user's approval even when no other policy applies (`__ask_on_link_rule_change`); `list` is not gated, and `tool_groups.link_rules: false` removes the tool; the built-in proactive agent's bundle sets it.
 - Agents are told each enabled rule's syntax in one framework instruction, with the `issue #123` / `PR #123` sentence only when the workspace is a git checkout and no instruction when every rule is off. SDK harnesses get it per turn; native Claude and Codex get it at launch only.
 - Looking up the workspace's remote never holds an SDK turn for long: outside a checkout nothing is looked up, a workspace's first turn waits at most a second, and later turns use the last lookup while one older than a minute is redone in the background.
 
@@ -57,4 +55,5 @@ already links; while any rule is on, the rules take the place of the built-in
 - `tests/runner/test_link_rules_tool_dispatch.py::test_every_change_asks_and_listing_does_not`
 - `tests/runtime/test_prompt.py::test_git_wording_only_in_a_git_checkout`
 - `tests/runner/test_pr_resource.py::test_workspace_git_cache_serves_the_last_remote_while_it_refreshes`
+- `tests/server/test_proactive_agent.py::test_bundle_opts_into_the_inbox_tools_only`
 - `web/src/components/blocks/ChatMarkdown.linkRules.test.tsx` ("chat link rules": where links apply and how git references resolve)

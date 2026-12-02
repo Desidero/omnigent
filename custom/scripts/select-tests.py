@@ -15,7 +15,8 @@ Writes <dir>/pytest.txt (test files), <dir>/vitest-run.txt (web test files)
 and <dir>/vitest-related.txt (web sources for `vitest related`), one path per
 line, relative to the tree (web paths relative to web/). For each touched
 Python module it takes tests/**/test_<module>.py and test_<module>_*.py; a
-touched test file runs itself. Lanes that need a browser, a live server or a
+touched test file runs itself, and so does every test file the NOTE.md of a
+covered patch's series names under '## Tests'. Lanes that need a browser, a live server or a
 benchmark rig are left to upstream's CI.
 """
 
@@ -61,13 +62,30 @@ def set_series(name: str | None) -> set[str] | None:
         sys.exit(f"error: {error}")
 
 
-def in_set(patch: str, only: set[str] | None) -> bool:
-    """Whether a patch file belongs to the series: custom/patches/<series>/NN-<slug>.patch, or a
-    glue patch, custom/glue/<first>+<second>/NN-<slug>.patch, of two of them."""
+def patch_series(patch: str) -> list[str]:
+    """The series of a patch file: custom/patches/<series>/NN-<slug>.patch, or both of a glue
+    patch, custom/glue/<first>+<second>/NN-<slug>.patch."""
     series = Path(patch).parent.name
     if series == "patches":  # the flat layout an older commit has: <series>--<slug>.patch
         series = Path(patch).name.split("--", 1)[0]
-    return only is None or all(name in only for name in series.split("+"))
+    return series.split("+")
+
+
+def in_set(patch: str, only: set[str] | None) -> bool:
+    """Whether a patch file belongs to the series."""
+    return only is None or all(name in only for name in patch_series(patch))
+
+
+def note_tests(names: set[str]) -> set[str]:
+    """The test files that the notes of these series name under '## Tests'."""
+    catalog = serieslib.Catalog(ROOT)
+    return {
+        path
+        for name in sorted(names)
+        if name in catalog.series
+        for path, _tests in catalog.note_claims(name, "Tests")
+        if path
+    }
 
 
 def series_patches(only: set[str] | None = None) -> list[Path]:
@@ -77,13 +95,13 @@ def series_patches(only: set[str] | None = None) -> list[Path]:
     return catalog.files(names) + [patch for glue in catalog.active_glue(names) for patch in glue.patches]
 
 
-def changed_patch_texts(since: str | None, set_name: str | None = None) -> tuple[list[str], str]:
-    """Texts of the patches to cover, and why."""
+def changed_patch_texts(since: str | None, set_name: str | None = None) -> tuple[list[tuple[str, str]], str]:
+    """(path, text) of the patches to cover, and why."""
     only = set_series(set_name)
-    current = series_patches(only)
+    current = [(path.relative_to(TOP).as_posix(), path.read_text()) for path in series_patches(only)]
     scope = f" of set {set_name}" if set_name else ""
     if since is None:
-        return [path.read_text() for path in current], f"all patches{scope}"
+        return current, f"all patches{scope}"
     # git runs in custom/, where a bare pathspec would mean custom/custom/...; anchor at the top.
     paths = [":/custom/BASE", ":/custom/patches/", ":/custom/glue/"]
     set_path = f"custom/sets/{set_name}.txt"
@@ -91,11 +109,11 @@ def changed_patch_texts(since: str | None, set_name: str | None = None) -> tuple
         paths.append(f":/{set_path}")
     names = git("diff", "--name-only", "--no-renames", f"{since}...HEAD", "--", *paths).split()
     if "custom/BASE" in names:
-        return [path.read_text() for path in current], f"BASE moved: all patches{scope}"
+        return current, f"BASE moved: all patches{scope}"
     if set_name and set_path in names:
-        return [path.read_text() for path in current], f"set {set_name} changed: all its patches"
-    old: dict[str, str] = {}
-    new: dict[str, str] = {}
+        return current, f"set {set_name} changed: all its patches"
+    old: dict[str, tuple[str, str]] = {}
+    new: dict[str, tuple[str, str]] = {}
     for path in names:
         if not path.endswith(".patch") or not in_set(path, only):
             continue
@@ -105,14 +123,14 @@ def changed_patch_texts(since: str | None, set_name: str | None = None) -> tuple
         except subprocess.CalledProcessError:
             old_text = ""
         if old_text:
-            old[patch_id(old_text)] = old_text
+            old[patch_id(old_text)] = (path, old_text)
         if new_file.is_file():
-            new[patch_id(new_file.read_text())] = new_file.read_text()
+            new[patch_id(new_file.read_text())] = (path, new_file.read_text())
     # A patch id on both sides is a moved or renumbered file, or one where only
     # blob ids or line numbers changed.
-    texts = [text for key, text in old.items() if key not in new]
-    texts += [text for key, text in new.items() if key not in old]
-    return texts, f"{len(texts)} patch versions{scope} changed since {since}"
+    patches = [patch for key, patch in old.items() if key not in new]
+    patches += [patch for key, patch in new.items() if key not in old]
+    return patches, f"{len(patches)} patch versions{scope} changed since {since}"
 
 
 def python_tests(tree: Path, files: set[str]) -> list[str]:
@@ -171,10 +189,11 @@ def main() -> None:
     tree, out = Path(args.tree), Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
-    texts, why = changed_patch_texts(None if args.all else args.since, args.set_name)
+    patches, why = changed_patch_texts(None if args.all else args.since, args.set_name)
     files: set[str] = set()
-    for text in texts:
+    for _path, text in patches:
         files |= touched_files(text)
+    files |= note_tests({name for path, _text in patches for name in patch_series(path)})
     pytest_files = python_tests(tree, files)
     vitest_run, vitest_related = web_targets(tree, files)
     (out / "pytest.txt").write_text("".join(f"{p}\n" for p in pytest_files))
