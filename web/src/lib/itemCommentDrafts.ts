@@ -75,8 +75,6 @@ export interface ItemCommentRequest {
   title: string;
   /** The draft to edit; a new comment when absent. */
   draftId?: string;
-  /** Start the comment as "Comment and close". */
-  closes?: boolean;
   nonce: number;
 }
 
