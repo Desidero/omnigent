@@ -1,0 +1,564 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Wed, 2 Dec 2026 03:02:27 +0000
+Subject: [PATCH] feat(runner): accept agent names and Claude model aliases
+ when starting sessions
+
+Agents starting another session pass the inputs they would naturally try:
+an agent's name in sys_session_create's agent_id, and a Claude Code alias
+such as "opus" as a model. Today a name is refused as agent_not_found, so
+every create first needs a sys_agent_list round trip, and sys_session_send
+refuses Claude aliases for Claude workers because the id has no "claude"
+in it.
+
+- sys_session_create: when the server doesn't find an agent_id that isn't
+  shaped like an agent id, the runner looks it up among the agents
+  sys_agent_list reports as builtins (exact name, then case-insensitive)
+  and creates once more under the matching id. An ambiguous name returns
+  agent_ambiguous, and an unknown one agent_not_found, each with
+  candidates carrying their ids, so the caller can retry without a
+  listing. Id-shaped values and successful creates are unchanged.
+- The model family guard treats Claude Code's family aliases (opus,
+  sonnet[1m], ...) as Claude models, so Claude workers accept them.
+- sys_session_create's model description now points to sys_list_models
+  instead of placeholder ids, and sys_list_models says it serves create as
+  well as send. A refused sys_session_send model points there too.
+
+Not upstream yet: proposed from feat/spawn-accepts-names-and-aliases; drop this copy once it merges.
+
+Signed-off-by: Desidero <desidero@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ feature-map/session-orchestration.md   |   4 +
+ omnigent/models/model_override.py      |  10 +-
+ omnigent/runner/tool_dispatch.py       | 180 +++++++++++++++++++++++--
+ omnigent/tools/builtins/list_models.py |   6 +-
+ omnigent/tools/builtins/spawn.py       |  17 +--
+ tests/runner/test_runner_dispatch.py   | 121 +++++++++++++++++
+ tests/test_model_override.py           |   4 +
+ 7 files changed, 317 insertions(+), 25 deletions(-)
+
+diff --git a/feature-map/session-orchestration.md b/feature-map/session-orchestration.md
+index 8c42e5e3dcc3032e357ff168c9c1cb4f5a518a2d..17a75c90f39b29e933f80eb094ed1f854bf31857 100644
+--- a/feature-map/session-orchestration.md
++++ b/feature-map/session-orchestration.md
+@@ -79,6 +79,10 @@ MCP independent creation.
+ - `create`: `sys_session_create` retains child creation by default; `same_host`
+   and `managed` placements create independent, initially private sessions,
+   except that a shared automation's run shares them (see `scheduled`).
++  `agent_id` also takes a built-in agent's name, matched exactly and then
++  case-insensitively; an ambiguous or unknown name returns `candidates` with
++  their ids. Covered by
++  `tests/runner/test_runner_dispatch.py::test_sys_session_create_accepts_agent_names`.
+   An optional `permission_mode` starts the session in a mode of its harness;
+   modes that skip approval are refused, and on a server that doesn't advertise
+   `session_create_permission_modes` the tool refuses the call before creating anything.
+diff --git a/omnigent/models/model_override.py b/omnigent/models/model_override.py
+index 31ab182d674f70c02695e25d340677e33e467054..1298dff055eec76dac7242cd08f702f0e4465878 100644
+--- a/omnigent/models/model_override.py
++++ b/omnigent/models/model_override.py
+@@ -14,6 +14,7 @@ import re
+ from omnigent.harness_aliases import canonicalize_harness, is_native_harness
+ from omnigent.harness_availability import CODEX_CANONICAL_HARNESSES
+ from omnigent.harness_plugins import model_env_keys
++from omnigent.models.claude_model_vocabulary import CLAUDE_MODEL_ALIASES
+ 
+ # Generous-but-safe upper bound; real ids ("databricks-claude-opus-4-8",
+ # "us.anthropic.claude-sonnet-4-6") stay well under it.
+@@ -153,7 +154,8 @@ def model_family_mismatch(harness: str, model: str) -> str | None:
+     Return a rejection reason when *model*'s family cannot run on *harness*.
+ 
+     Family is detected by vendor token: Claude ids contain ``"claude"``
+-    (``databricks-claude-opus-4-8``); codex-compatible ids name gpt,
++    (``databricks-claude-opus-4-8``) or are a Claude Code family alias
++    (``opus``, ``sonnet[1m]``); codex-compatible ids name gpt,
+     codex, glm, or kimi (``databricks-gpt-5-4``, ``system.ai.glm-5-2``).
+     Single-vendor harnesses reject the other family and ids whose family
+     cannot be determined — failing loud at dispatch beats an opaque
+@@ -171,14 +173,16 @@ def model_family_mismatch(harness: str, model: str) -> str | None:
+     """
+     canon = canonicalize_harness(harness)
+     lower = model.lower()
+-    is_claude = "claude" in lower
++    # Claude Code's family aliases (``opus``, ``sonnet[1m]``) resolve to its own ids.
++    is_claude = "claude" in lower or lower.partition("[")[0] in CLAUDE_MODEL_ALIASES
+     # Antigravity's reject-list stays the narrow GPT/codex rule: GLM and Kimi
+     # ids carry no Gemini-native verdict, so they are not newly excluded here.
+     is_gpt = "gpt" in lower or "codex" in lower
+     if canon in _CLAUDE_FAMILY_HARNESSES and not is_claude:
+         return (
+             f"harness {canon!r} only runs Claude models (id containing "
+-            f"'claude'); got {model!r}. Use the codex worker for GPT / GLM / "
++            f"'claude', or an alias such as 'opus'); got {model!r}. Use the "
++            "codex worker for GPT / GLM / "
+             "Kimi models or the pi / openai-agents worker for any other "
+             "gateway model."
+         )
+diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
+index ad0b2dcfa898c4499d636e1299857d07f715997e..22344eca3e6a12eb4bc4329a3be28d7740f5229a 100644
+--- a/omnigent/runner/tool_dispatch.py
++++ b/omnigent/runner/tool_dispatch.py
+@@ -3065,7 +3065,8 @@ async def _execute_subagent_tool(
+             if mismatch is not None:
+                 return (
+                     f"Error: sys_session_send 'model' rejected for sub-agent "
+-                    f"{sub_agent_name!r}: {mismatch}"
++                    f"{sub_agent_name!r}: {mismatch} sys_list_models lists the ids "
++                    "each worker can run."
+                 )
+             # Family guard first (on the requested id, so the error
+             # quotes what the caller sent), then mechanical
+@@ -3799,6 +3800,135 @@ async def _finalize_created_session(
+     return json.dumps(handle)
+ 
+ 
++# Agent ids are bare 32-char hex uuids; anything else may be an agent name.
++_AGENT_ID_SHAPE = re.compile(r"[0-9a-f]{32}")
++_AGENT_NAME_LOOKUP_MAX_PAGES = 3
++_AGENT_NAME_MAX_CANDIDATES = 8
++
++
++@dataclass(frozen=True)
++class _AgentNameLookup:
++    """How a ``sys_session_create`` ``agent_id`` value resolved against the agent list.
++
++    :param agent_id: The id to launch, or ``None`` when no single agent matched.
++    :param candidates: ``{agent_id, name, harness}`` rows to offer when no single
++        agent matched: every match when ambiguous, else close names.
++    :param ambiguous: Whether several agents share the requested name.
++    :param incomplete: Whether the agent list was too long to read whole, so
++        no name was matched.
++    """
++
++    agent_id: str | None
++    candidates: list[_JsonObject]
++    ambiguous: bool = False
++    incomplete: bool = False
++
++
++def _agent_candidate(row: _JsonObject) -> _JsonObject:
++    """Project a ``GET /v1/agents`` row to what an agent needs to retry a create."""
++    return {"agent_id": row.get("id"), "name": row.get("name"), "harness": row.get("harness")}
++
++
++def _match_agent_name(requested: str, rows: list[_JsonObject]) -> _AgentNameLookup:
++    """
++    Resolve *requested* as an agent id or name among ``GET /v1/agents`` rows.
++
++    An id wins, then an exact name, then a case-insensitive name. A name that
++    several agents share is ambiguous; no match offers the closest names.
++
++    :param requested: The caller's ``agent_id`` value, e.g. ``"Researcher"``.
++    :param rows: Agent rows carrying ``id``, ``name`` and ``harness``.
++    :returns: The resolved id, or the candidates to offer instead.
++    """
++    import difflib
++
++    if any(row.get("id") == requested for row in rows):
++        return _AgentNameLookup(requested, [])
++    named = [(name, row) for row in rows if isinstance(name := row.get("name"), str)]
++    folded = requested.casefold()
++    for matches in (
++        [row for name, row in named if name == requested],
++        [row for name, row in named if name.casefold() == folded],
++    ):
++        if len({row.get("id") for row in matches}) == 1:
++            return _AgentNameLookup(str(matches[0]["id"]), [])
++        if matches:
++            return _AgentNameLookup(
++                None,
++                [_agent_candidate(row) for row in matches[:_AGENT_NAME_MAX_CANDIDATES]],
++                ambiguous=True,
++            )
++    names = [name.casefold() for name, _ in named]
++    close = set(difflib.get_close_matches(folded, names, n=_AGENT_NAME_MAX_CANDIDATES))
++    close.update(name for name in names if folded in name or name in folded)
++    candidates = [_agent_candidate(row) for name, row in named if name.casefold() in close]
++    return _AgentNameLookup(None, candidates[:_AGENT_NAME_MAX_CANDIDATES])
++
++
++async def _lookup_agent_name(
++    requested: str, server_client: httpx.AsyncClient
++) -> _AgentNameLookup | None:
++    """
++    Resolve a ``sys_session_create`` ``agent_id`` the server didn't find as an id.
++
++    Reads the agents ``sys_agent_list`` reports as ``builtins``. Best-effort:
++    an unreadable list returns ``None`` so the value is sent unchanged. A list
++    longer than the page cap matches nothing, since a later page could hold a
++    better match or a duplicate.
++
++    :param requested: The caller's value, e.g. ``"codex-native-ui"``.
++    :param server_client: HTTP client pointed at the Omnigent server.
++    :returns: The lookup, or ``None`` when the agent list couldn't be read.
++    """
++    rows: list[_JsonObject] = []
++    after: str | None = None
++    for _ in range(_AGENT_NAME_LOOKUP_MAX_PAGES):
++        page = await _agent_list_fetch(
++            "/v1/agents", server_client, after=after, limit=_AGENT_LIST_PAGE_LIMIT
++        )
++        if page.failed:
++            return None
++        rows.extend(page.rows)
++        if not page.has_more or page.next_after is None:
++            return _match_agent_name(requested, rows)
++        after = page.next_after
++    return _AgentNameLookup(None, [], incomplete=True)
++
++
++async def _post_session_create(
++    server_client: httpx.AsyncClient,
++    endpoint: str,
++    body: _JsonObject,
++    headers: dict[str, str],
++    *,
++    placement: str,
++    host_id: str | None,
++) -> httpx.Response:
++    """
++    Send a ``sys_session_create`` JSON create, addressed to its host when placed on one.
++
++    :param server_client: HTTP client pointed at the Omnigent server.
++    :param endpoint: The create route, e.g. ``"/v1/sessions/orchestrated"``.
++    :param body: The JSON create body.
++    :param headers: Request headers, e.g. the orchestration source.
++    :param placement: The requested placement, e.g. ``"managed"``.
++    :param host_id: The host the create is addressed to, if any.
++    :returns: The server's response.
++    """
++    if placement in ("managed", "host"):
++        from omnigent.runner.session_requests import post_on_host
++
++        return await post_on_host(
++            server_client,
++            endpoint,
++            host_id=host_id,
++            json=body,
++            headers=headers,
++            timeout=30.0,
++        )
++    return await server_client.post(endpoint, json=body, headers=headers, timeout=30.0)
++
++
+ async def _execute_session_create(
+     args: _JsonObject,
+     *,
+@@ -3814,7 +3944,8 @@ async def _execute_session_create(
+     Two modes, split on the provided argument (exactly one required):
+ 
+     - ``agent_id`` — spawn from an existing agent via the JSON
+-      ``POST /v1/sessions`` create.
++      ``POST /v1/sessions`` create. A value that isn't shaped like an
++      id and isn't found is looked up as a built-in agent's name.
+     - ``config_path`` — upload a NEW agent from local disk (an agent
+       config YAML, agent directory, or pre-built ``.tar.gz`` bundle
+       inside the caller's working directory) via the multipart
+@@ -3831,7 +3962,9 @@ async def _execute_session_create(
+     ``conversation_id``) — unlike named-mode send, it does NOT block on
+     the child turn.
+ 
+-    Maps a 404 to ``agent_not_found`` and 401/403 to ``access_denied``.
++    Maps a 404 to ``agent_not_found`` (with close ``candidates`` for an
++    unknown name), an ambiguous name to ``agent_ambiguous``, and 401/403 to
++    ``access_denied``.
+ 
+     :param args: Parsed arguments; exactly one of ``agent_id`` /
+         ``config_path`` required, ``title`` / ``message`` / ``model`` /
+@@ -3983,6 +4116,7 @@ async def _execute_session_create(
+         "title": args.get("title"),
+     }
+     create_requested = False
++    name_lookup: _AgentNameLookup | None = None
+     try:
+         endpoint = "/v1/sessions" if placement == "child" else "/v1/sessions/orchestrated"
+         if placement == "host":
+@@ -4092,14 +4226,20 @@ async def _execute_session_create(
+         if project_error is not None:
+             return project_error
+         create_requested = True
+-        if placement in ("managed", "host"):
+-            from omnigent.runner.session_requests import post_on_host
+-
+-            resp = await post_on_host(
+-                server_client, endpoint, host_id=host_id, json=body, headers=headers, timeout=30.0
+-            )
+-        else:
+-            resp = await server_client.post(endpoint, json=body, headers=headers, timeout=30.0)
++        resp = await _post_session_create(
++            server_client, endpoint, body, headers, placement=placement, host_id=host_id
++        )
++        # Not found under an id that isn't id-shaped: it may be an agent's name.
++        if resp.status_code == 404 and not _AGENT_ID_SHAPE.fullmatch(str(agent_id)):
++            name_lookup = await _lookup_agent_name(str(agent_id), server_client)
++            if name_lookup is not None and name_lookup.agent_id not in (None, agent_id):
++                agent_id = body["agent_id"] = unconfirmed_creation["agent_id"] = (
++                    name_lookup.agent_id
++                )
++                name_lookup = None
++                resp = await _post_session_create(
++                    server_client, endpoint, body, headers, placement=placement, host_id=host_id
++                )
+     except Exception as exc:  # noqa: BLE001
+         if placement != "child" and create_requested:
+             return json.dumps(unconfirmed_creation)
+@@ -4112,15 +4252,31 @@ async def _execute_session_create(
+         # Host loss can be reported before persistence or during the later launch.
+         if is_wrong_replica(resp) or resp.status_code == 409:
+             return json.dumps(unconfirmed_creation)
++    if name_lookup is not None and name_lookup.ambiguous:
++        return json.dumps(
++            {
++                "error": "agent_ambiguous",
++                "agent_id": agent_id,
++                "detail": "Several agents have this name; retry with one candidate's agent_id",
++                "candidates": name_lookup.candidates,
++            }
++        )
++    # No agent has this id or name: offer the closest names to retry with.
++    candidates: _JsonObject = {}
++    if name_lookup is not None and name_lookup.incomplete:
++        candidates["detail"] = "Too many agents to match a name; pass the agent's id"
++    elif name_lookup is not None and name_lookup.agent_id is None:
++        candidates["candidates"] = name_lookup.candidates
+     if placement != "child" and resp.status_code in (404, 405):
+         return json.dumps(
+             {
+                 "error": "Independent session creation is unavailable on this server "
+                 "or the agent was not found",
++                **candidates,
+             }
+         )
+     if resp.status_code == 404:
+-        return json.dumps({"error": "agent_not_found", "agent_id": agent_id})
++        return json.dumps({"error": "agent_not_found", "agent_id": agent_id, **candidates})
+     if resp.status_code in (401, 403):
+         denied = {"error": "access_denied", "agent_id": agent_id}
+         if placement != "child":
+diff --git a/omnigent/tools/builtins/list_models.py b/omnigent/tools/builtins/list_models.py
+index 70d9853effe87068e922795042364f0c4200b75f..25b588730664da4e30a48cae70d2ce3f6c61dc07 100644
+--- a/omnigent/tools/builtins/list_models.py
++++ b/omnigent/tools/builtins/list_models.py
+@@ -2,7 +2,8 @@
+ 
+ Registers alongside the sub-agent dispatch surface so an orchestrator
+ can deterministically learn which models each worker (and it itself)
+-can run before passing an ``args.model`` to ``sys_session_send``. The
++can run before passing an ``args.model`` to ``sys_session_send`` or a
++``model`` to ``sys_session_create``. The
+ enumeration logic lives in :mod:`omnigent.models.model_catalog`; the runner
+ dispatches this tool locally (see ``omnigent/runner/tool_dispatch.py``)
+ and the in-process path runs the same enumerator via :meth:`invoke`.
+@@ -56,7 +57,8 @@ class SysListModelsTool(Tool):
+             "itself, under 'self' — can actually run here, resolved from "
+             "each worker's real model provider and filtered to its "
+             "harness's model family. Call this BEFORE passing an "
+-            "unfamiliar 'args.model' to sys_session_send, when the user "
++            "unfamiliar 'args.model' to sys_session_send or 'model' to "
++            "sys_session_create, when the user "
+             "asks which models are available, or to preflight a worker "
+             "(source 'none' means dispatches to that worker cannot run "
+             "in this deployment). Each entry reports {source, verified, "
+diff --git a/omnigent/tools/builtins/spawn.py b/omnigent/tools/builtins/spawn.py
+index 8363b1fa1d6ec04bb9935f45d276b28a169ef471..b90ec7962f0041eab48c47152b8d25e4f11aa1f8 100644
+--- a/omnigent/tools/builtins/spawn.py
++++ b/omnigent/tools/builtins/spawn.py
+@@ -937,7 +937,8 @@ class SysSessionCreateTool(Tool):
+     - **By agent id** — an existing agent the caller can see (a
+       built-in/template or session-bound entry from ``sys_agent_list``
+       — both row kinds carry an ``agent_id`` — or the agent bound to
+-      an accessible session via ``sys_agent_get``). Proxies the JSON
++      an accessible session via ``sys_agent_get``). A built-in agent's
++      name is accepted in place of its id. Proxies the JSON
+       ``POST /v1/sessions`` create. The direct path for any
+       already-registered agent: no bundle download or re-upload.
+     - **By config path** — a NEW agent uploaded from local disk: an
+@@ -978,7 +979,7 @@ class SysSessionCreateTool(Tool):
+             "visible session. Two modes — provide "
+             "exactly one: agent_id launches an existing agent (any "
+             "agent_id from sys_agent_list's builtins or session_agents, "
+-            "or from sys_agent_get); config_path uploads a new agent "
++            "or from sys_agent_get, or a built-in agent's name); config_path uploads a new agent "
+             "from a local agent config YAML, agent directory, or "
+             ".tar.gz bundle in your working directory (e.g. authored "
+             "with sys_os_write) and launches it. Always use agent_id "
+@@ -1092,7 +1093,9 @@ class SysSessionCreateTool(Tool):
+                                 "launch, e.g. 'ag_abc123'. Get it from "
+                                 "sys_agent_list (both builtins and "
+                                 "session_agents rows carry it) or "
+-                                "sys_agent_get (a session's agent). "
++                                "sys_agent_get (a session's agent), or "
++                                "pass a built-in agent's name; an unknown "
++                                "name returns close candidates. "
+                                 "Use instead of config_path."
+                             ),
+                         },
+@@ -1139,11 +1142,9 @@ class SysSessionCreateTool(Tool):
+                         "model": {
+                             "type": "string",
+                             "description": (
+-                                "Optional provider-configured model id for "
+-                                "the child session, e.g. 'provider/model-id' "
+-                                "or 'provider-local-model-id'. Sets the harness "
+-                                "model at session creation; omit to use the "
+-                                "agent's default."
++                                "Optional model id for the new session; omit to "
++                                "use the agent's default. sys_list_models lists "
++                                "the ids you ('self') and your workers can run."
+                             ),
+                         },
+                         "reasoning_effort": {
+diff --git a/tests/runner/test_runner_dispatch.py b/tests/runner/test_runner_dispatch.py
+index de77281981de66b5871397944f5d20b74518daa4..dd5110720cf164b7a68ff0c51e28d75674767a7b 100644
+--- a/tests/runner/test_runner_dispatch.py
++++ b/tests/runner/test_runner_dispatch.py
+@@ -9685,6 +9685,127 @@ async def test_sys_session_create_requires_exactly_one_mode(
+     assert "exactly one of 'agent_id'" in info["error"]
+ 
+ 
++_RESEARCHER_ID = "a" * 32
++_CODEX_ID = "b" * 32
++_CODEX_UI_ID = "c" * 32
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    ("requested", "created_with", "error", "candidate_ids"),
++    [
++        ("researcher", ["researcher", _RESEARCHER_ID], None, None),
++        ("Researcher", ["Researcher", _RESEARCHER_ID], None, None),
++        ("CODEX", ["CODEX"], "agent_ambiguous", [_CODEX_ID, _CODEX_UI_ID]),
++        ("codex-ui", ["codex-ui"], "agent_not_found", [_CODEX_ID, _CODEX_UI_ID]),
++        (_RESEARCHER_ID, [_RESEARCHER_ID], None, None),
++    ],
++    ids=["exact-name", "case-insensitive", "ambiguous", "unknown-name", "id"],
++)
++async def test_sys_session_create_accepts_agent_names(
++    requested: str,
++    created_with: list[str],
++    error: str | None,
++    candidate_ids: list[str] | None,
++) -> None:
++    """
++    ``agent_id`` also takes a built-in agent's name: a value the server doesn't
++    find is looked up by name and created once more under the matching id. An
++    ambiguous or unknown name comes back with candidates and their ids, so the
++    caller can retry without a separate ``sys_agent_list``. An id-shaped value
++    is never looked up.
++    """
++    from omnigent.runner.tool_dispatch import execute_tool
++
++    created: list[str] = []
++    listed: list[str] = []
++    agents = [
++        {"id": _RESEARCHER_ID, "name": "researcher", "harness": "claude-native"},
++        {"id": _CODEX_ID, "name": "codex", "harness": "codex"},
++        {"id": _CODEX_UI_ID, "name": "Codex", "harness": "codex-native"},
++    ]
++
++    async def _server_handler(request: httpx.Request) -> httpx.Response:
++        if request.method == "GET" and request.url.path == "/v1/agents":
++            listed.append(str(request.url))
++            return httpx.Response(200, json={"data": agents, "has_more": False})
++        if request.method == "POST" and request.url.path == "/v1/sessions":
++            agent_id = json.loads(request.content)["agent_id"]
++            created.append(agent_id)
++            if agent_id not in {agent["id"] for agent in agents}:
++                return httpx.Response(404, json={"error": "no agent"})
++            return httpx.Response(201, json={"id": "conv_child", "agent_id": agent_id})
++        return httpx.Response(404, json={"error": str(request.url)})
++
++    async with httpx.AsyncClient(
++        transport=httpx.MockTransport(_server_handler), base_url="http://server"
++    ) as server_client:
++        output = await execute_tool(
++            tool_name="sys_session_create",
++            arguments=json.dumps({"agent_id": requested}),
++            server_client=server_client,
++            conversation_id="conv_caller",
++        )
++
++    info = json.loads(output)
++    assert created == created_with
++    assert bool(listed) == (requested != _RESEARCHER_ID)
++    assert info.get("error") == error, output
++    if error is None:
++        assert info["conversation_id"] == "conv_child"
++        assert info["agent_id"] == _RESEARCHER_ID
++    else:
++        assert [row["agent_id"] for row in info["candidates"]] == candidate_ids
++
++
++@pytest.mark.asyncio
++async def test_sys_session_create_matches_no_name_in_a_partly_read_agent_list(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    """
++    A name is matched only against the whole agent list: when it runs past the
++    page cap, a later page could hold an exact match or a duplicate, so no agent
++    is picked and the caller is told to pass the id.
++    """
++    from omnigent.runner import tool_dispatch
++    from omnigent.runner.tool_dispatch import execute_tool
++
++    monkeypatch.setattr(tool_dispatch, "_AGENT_NAME_LOOKUP_MAX_PAGES", 1)
++    created: list[str] = []
++
++    async def _server_handler(request: httpx.Request) -> httpx.Response:
++        if request.method == "GET" and request.url.path == "/v1/agents":
++            # Page one holds a case-insensitive match; the exact one is on page two.
++            return httpx.Response(
++                200,
++                json={
++                    "data": [{"id": _CODEX_ID, "name": "Codex", "harness": "codex"}],
++                    "has_more": True,
++                    "last_id": _CODEX_ID,
++                },
++            )
++        if request.method == "POST" and request.url.path == "/v1/sessions":
++            created.append(json.loads(request.content)["agent_id"])
++            return httpx.Response(404, json={"error": "no agent"})
++        return httpx.Response(404, json={"error": str(request.url)})
++
++    async with httpx.AsyncClient(
++        transport=httpx.MockTransport(_server_handler), base_url="http://server"
++    ) as server_client:
++        output = await execute_tool(
++            tool_name="sys_session_create",
++            arguments=json.dumps({"agent_id": "codex"}),
++            server_client=server_client,
++            conversation_id="conv_caller",
++        )
++
++    info = json.loads(output)
++    assert created == ["codex"]
++    assert info["error"] == "agent_not_found"
++    assert "pass the agent's id" in info["detail"]
++    assert "candidates" not in info
++
++
+ def _parse_multipart_create(request: httpx.Request) -> dict[str, Any]:
+     """
+     Decode a captured multipart ``POST /v1/sessions`` request body.
+diff --git a/tests/test_model_override.py b/tests/test_model_override.py
+index 975c788144ba001d81ce1e738b3940f84983ed32..276784da533813493f785fbe73e9e160898b3464 100644
+--- a/tests/test_model_override.py
++++ b/tests/test_model_override.py
+@@ -134,6 +134,9 @@ class TestModelFamilyMismatch:
+         [
+             ("claude-native", "databricks-claude-sonnet-4-6"),
+             ("claude-sdk", "claude-opus-4-8"),
++            # Claude Code resolves its family aliases itself, pins included.
++            ("claude-native", "opus"),
++            ("claude-sdk", "Sonnet[1m]"),
+             ("codex-native", "databricks-gpt-5-4"),
+             ("codex", "gpt-5.1-codex"),
+             # The OpenAI family is matched as a substring, which is the only
+@@ -216,6 +219,7 @@ class TestModelFamilyMismatch:
+             ("antigravity", "gpt-5.4-mini", "Gemini-native"),
+             ("antigravity", "databricks-claude-sonnet-4-6", "Gemini-native"),
+             ("antigravity", "claude-opus-4-8", "Gemini-native"),
++            ("antigravity", "opus", "Gemini-native"),
+             ("agy", "gpt-5.4-mini", "Gemini-native"),
+             ("google-antigravity", "databricks-gpt-5-4", "Gemini-native"),
+         ],
