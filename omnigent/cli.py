@@ -284,6 +284,8 @@ def parse_routing_settings(
     """
     from omnigent.server.smart_routing import (
         DEFAULT_ROUTER_NAME,
+        EXPLICIT_MODEL_HONOR,
+        EXPLICIT_MODEL_POLICIES,
         MODEL_ID_PREFIXES,
         RoutingSettings,
         parse_routing_tables,
@@ -294,9 +296,21 @@ def parse_routing_settings(
     router_name = (routing_cfg.get("router_name") or "").strip() or DEFAULT_ROUTER_NAME
     selection_model = (routing_cfg.get("selection_model") or "").strip() or None
     prefixes = _parse_model_prefixes(routing_cfg.get("model_prefix"))
+    explicit_model = routing_cfg.get("explicit_model")
+    explicit_model = explicit_model.strip().lower() if isinstance(explicit_model, str) else ""
+    if explicit_model not in EXPLICIT_MODEL_POLICIES:
+        if explicit_model:
+            logging.getLogger(__name__).warning(
+                "routing.explicit_model %r is not one of %s; using %r",
+                explicit_model,
+                ", ".join(EXPLICIT_MODEL_POLICIES),
+                EXPLICIT_MODEL_HONOR,
+            )
+        explicit_model = EXPLICIT_MODEL_HONOR
     return RoutingSettings(
         router_name=router_name,
         selection_model=selection_model,
+        explicit_model=explicit_model,
         # Only an absent key falls back: ``model_prefix: []`` means bare ids.
         model_prefixes=MODEL_ID_PREFIXES if prefixes is None else tuple(prefixes),
         # The arm menu / alias / effort tables a deployment fronting a different

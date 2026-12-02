@@ -115,6 +115,11 @@ CREATE_ROUTE_PROMPT_LABEL_KEY = "omnigent.routing.create_prompt"
 #: may still move this session's subagents across harness families.
 AUTO_HARNESS_LABEL_KEY = "omnigent.routing.auto_harness"
 
+#: Conversation label holding the model a child session's creator asked for by
+#: name, stamped by the server at create. Inherited models are not stamped, so
+#: ``routing.explicit_model: honor`` can tell a request from an inherited model.
+REQUESTED_MODEL_LABEL_KEY = "omnigent.routing.requested_model"
+
 #: Conversation label marking a native session created with sub-agent routing
 #: on. The spawn gate is installed at launch only, so every launch reads this
 #: durable record instead of the switch, which can change mid-session.
@@ -356,10 +361,10 @@ class SubagentRouteRequest:
     :param parent_model: Model the parent session runs on, e.g.
         ``"databricks-claude-sonnet-4-6"``.
     :param requested_model: Model the spawning agent explicitly asked for
-        in the spawn arguments, if any. Never bypasses the router: the
-        router always decides, the ask is called honored only when the
-        pick names the same arm, and a mismatch is recorded as
-        ``attempted_override``.
+        in the spawn arguments, if any. The router is still asked. Under
+        ``routing.explicit_model: honor`` an ask the router was offered runs
+        as asked; under ``route`` the router's pick wins. Either way an ask
+        that differs from the pick is recorded as ``attempted_override``.
     """
 
     harness: str
@@ -491,9 +496,9 @@ def decision_record(
     # No routed model means the verdict left ``tool_input`` alone, so the spawn
     # runs on whatever it asked for and only then on the inherited model.
     model = decision.model or req.requested_model or req.parent_model or "unrouted"
-    # An explicit ask the router did NOT land is an override attempt worth
-    # recording; an ask it happened to match is just the model, and stays out
-    # of the field.
+    # An explicit ask the router did NOT land is worth recording, whether it
+    # was overridden or honored (``applied`` tells which); an ask it happened
+    # to match is just the model, and stays out of the field.
     attempted = None if _requested_match(req, model) else req.requested_model
     return RoutingDecisionData(
         model=model,
@@ -822,10 +827,11 @@ async def _decide(
         return _unavailable_decision(f"no candidate models for harness {req.harness}")
 
     # An explicit ``requested_model`` never short-circuits this call: the
-    # router's pick is the verdict, and the ask only decides how the rationale
-    # words it. Fail-open still preserves the ask — a router outage returns an
-    # allow with no model, the hook leaves ``tool_input`` untouched, and the
-    # spawn runs on exactly the model it named.
+    # router is asked either way, so the record shows what it would have
+    # picked. Under ``route`` its pick is the verdict; under ``honor`` an ask
+    # it was offered wins. Fail-open still preserves the ask — a router outage
+    # returns an allow with no model, the hook leaves ``tool_input``
+    # untouched, and the spawn runs on exactly the model it named.
     raised: str | None = None
     client: Any = backends.any()  # type: ignore[explicit-any]
     source: str | None = None
@@ -851,7 +857,12 @@ async def _decide(
         )
         return _unavailable_decision(detail)
 
-    return replace(_decision_from_result(req, result, candidates), router_source=source)
+    from omnigent.server.smart_routing import explicit_model_honored
+
+    decision = _decision_from_result(
+        req, result, candidates, honor_request=explicit_model_honored(caps)
+    )
+    return replace(decision, router_source=source)
 
 
 def _requested_match(req: SubagentRouteRequest, model: str | None) -> bool:
@@ -872,28 +883,49 @@ def _requested_match(req: SubagentRouteRequest, model: str | None) -> bool:
     return _bare_id(req.requested_model) == _bare_id(model)
 
 
-def _ask_note(req: SubagentRouteRequest, model: str) -> str:
+def _ask_note(req: SubagentRouteRequest, model: str, *, honored: bool = False) -> str:
     """Say what became of the spawn's explicit model ask.
 
     Appended after the router's own rationale, which stays first and intact.
-    "honored" is only ever claimed on a match — the router strictly decides,
-    so an ask is honored by coincidence, never by carve-out.
 
     :param req: The spawn that was routed.
     :param model: The model the router picked.
+    :param honored: The ask runs as asked although the router picked another
+        arm (``routing.explicit_model: honor``).
     :returns: A sentence to append, or ``""`` when the spawn asked for nothing.
     """
     if not req.requested_model:
         return ""
     if _requested_match(req, model):
         return f" Spawn requested {req.requested_model}; honored — the router picked the same arm."
+    if honored:
+        return (
+            f" Spawn requested {req.requested_model}; honored as requested — "
+            f"Smart Routing would have picked {model}."
+        )
     return f" Spawn requested {req.requested_model}; overridden — the router picked {model}."
+
+
+def _offered_request(req: SubagentRouteRequest, candidates: Mapping[str, list[str]]) -> bool:
+    """Report whether the spawn's explicit ask names an arm offered on its own harness.
+
+    Only the requesting harness's row counts: the spawn runs there if its ask
+    is honored, so an ask matching only the counterpart family's row is not one
+    it can run.
+
+    :param req: The spawn being routed.
+    :param candidates: Harness → models offered to the router.
+    :returns: ``True`` when the ask is one of those models, in any spelling.
+    """
+    return any(_requested_match(req, candidate) for candidate in candidates.get(req.harness, ()))
 
 
 def _decision_from_result(
     req: SubagentRouteRequest,
     result: Any,
     candidates: Mapping[str, list[str]],
+    *,
+    honor_request: bool = False,
 ) -> SubagentRouteDecision:
     model = result.model
     rationale = getattr(result, "rationale", "") or ""
@@ -918,6 +950,16 @@ def _decision_from_result(
     # prefix-only spelling difference is the same arm, not a substitution.
     raw = _opt_str(getattr(result, "raw_model", None))
     raw_model = raw if raw and _bare_id(raw) != _bare_id(model) else None
+    if honor_request and _offered_request(req, candidates) and not _requested_match(req, model):
+        # The ask wins: the spawn is left exactly as it asked, and the record
+        # keeps the router's pick (not applied) beside the ask.
+        return SubagentRouteDecision(
+            action="allow",
+            rationale=(rationale or f"Router selected {model}")
+            + _ask_note(req, model, honored=True),
+            model=model,
+            raw_model=raw_model,
+        )
     offered = {m for models in candidates.values() for m in models}
     if offered and model not in offered:
         # Never let an unoffered pick through: "didn't spawn" beats "wrong model".

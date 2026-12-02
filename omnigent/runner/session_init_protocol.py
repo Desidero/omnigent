@@ -96,6 +96,9 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # The session's provenance from the server's ancestry walk. Left out by older
     # servers and by the builder; the runner reads its absence as "unknown".
     execution_source: str | None = None
+    # The server's ``routing.explicit_model``, which the runner's routed-spawn
+    # note and agent listing follow. An older server never honors a request.
+    routing_explicit_model: Literal["honor", "route"] = "route"
 
     @field_validator("execution_source", mode="before")
     @classmethod
@@ -131,6 +134,9 @@ def build_runner_session_init_payload(
         from omnigent.runtime import routing_stamp
 
         smart_routing_available = routing_stamp()
+    from omnigent.server.smart_routing import routing_settings
+
+    explicit_model = routing_settings().explicit_model
     envelope = RunnerSessionInitEnvelope(
         protocol_version=SESSION_INIT_PROTOCOL_VERSION,
         server_version=server_version,
@@ -145,6 +151,7 @@ def build_runner_session_init_payload(
         accepts_inferred_status=True,
         accepts_input_only_failures=True,
         smart_routing_available=smart_routing_available,
+        routing_explicit_model="route" if explicit_model == "route" else "honor",
         snapshot=RunnerSessionInitSnapshot(
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,
