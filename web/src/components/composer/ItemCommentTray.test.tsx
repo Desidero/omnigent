@@ -7,7 +7,6 @@ import {
   ItemCommentModeHeader,
   ItemCommentTray,
   itemCommentSendLabel,
-  itemCommentSendShortLabel,
   summarizeItemCommentDrafts,
 } from "./ItemCommentTray";
 
@@ -37,7 +36,6 @@ function renderTray(overrides: Partial<React.ComponentProps<typeof ItemCommentTr
   const props = {
     drafts: DRAFTS,
     editingDraftId: null,
-    onSend: vi.fn(),
     onEdit: vi.fn(),
     onDelete: vi.fn(),
     onDiscardAll: vi.fn(),
@@ -102,33 +100,19 @@ describe("ItemCommentTray", () => {
     expect(screen.queryAllByTestId("item-comment-draft-row")).toEqual([]);
   });
 
-  it("sends every comment from one button, collapsed or not", () => {
-    const props = renderTray();
-    const send = screen.getByTestId("submit-item-comments");
-    expect(send).toHaveAccessibleName("Send 3 comments");
-    // Phones show the short label; each label truncates rather than overflowing.
-    expect(within(send).getByText("Send 3")).toHaveClass("truncate", "sm:hidden");
-    expect(within(send).getByText("Send 3 comments")).toHaveClass("truncate", "max-sm:hidden");
-    expect(send).toHaveClass("min-w-0", "shrink");
-    expect(send).not.toHaveAttribute("aria-describedby");
-    fireEvent.click(send);
-    expect(props.onSend).toHaveBeenCalledTimes(1);
+  it("has no send button of its own and says the drafts go with the next message", () => {
+    renderTray();
+    const tray = screen.getByTestId("item-comment-tray");
+    expect(within(tray).queryByRole("button", { name: /^Send/ })).toBeNull();
+    expect(within(tray).queryByRole("button", { name: "More send options" })).toBeNull();
+    expect(tray.textContent).toContain("3 comments · Q2 ×2 · R1 · sent with your next message");
     expandTray();
-    expect(screen.getByRole("button", { name: "Send 3 comments" })).toBeTruthy();
+    expect(within(tray).queryByRole("button", { name: /^Send/ })).toBeNull();
   });
 
-  it("names the typed message on the send button and describes where it goes", () => {
-    renderTray({ drafts: [DRAFTS[2]], withMessage: true });
-    const send = screen.getByRole("button", { name: "Send 1 comment + message" });
-    expect(send).toHaveAccessibleDescription("The message you typed goes along as a General note.");
-  });
-
-  it("counts a new comment still being written and disables sending with a reason", () => {
-    renderTray({ composingLabel: "R1", sendDisabledReason: "Waiting for agents…" });
+  it("counts a new comment still being written", () => {
+    renderTray({ composingLabel: "R1" });
     expect(screen.getByText("4 comments · Q2 ×2 · R1 ×2")).toBeTruthy();
-    const send = screen.getByRole("button", { name: "Send 4 comments" });
-    expect(send).toBeDisabled();
-    expect(send).toHaveAttribute("title", "Waiting for agents…");
     expandTray();
     expect(screen.getByRole("list", { name: "Comment drafts" }).textContent).toContain(
       "R1Writing…",
@@ -140,7 +124,6 @@ describe("ItemCommentTray", () => {
     expandTray();
     fireEvent.click(screen.getByRole("button", { name: "Discard all" }));
     expect(props.onDiscardAll).not.toHaveBeenCalled();
-    expect(screen.queryByTestId("submit-item-comments")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Keep drafts" }));
     fireEvent.click(screen.getByRole("button", { name: "Discard all" }));
     fireEvent.click(screen.getByRole("button", { name: "Confirm discard all drafts" }));
@@ -158,12 +141,10 @@ describe("ItemCommentTray", () => {
     expect(screen.queryByTestId("item-comment-tray")).toBeNull();
   });
 
-  it("summarizes drafts by item and labels the send button", () => {
+  it("summarizes drafts by item and names the composer's send button", () => {
     expect(summarizeItemCommentDrafts([DRAFTS[2]])).toBe("1 comment · R1");
     expect(itemCommentSendLabel(1, false)).toBe("Send 1 comment");
     expect(itemCommentSendLabel(3, true)).toBe("Send 3 comments + message");
-    expect(itemCommentSendShortLabel(1, false)).toBe("Send 1");
-    expect(itemCommentSendShortLabel(3, true)).toBe("Send 3 + message");
   });
 });
 

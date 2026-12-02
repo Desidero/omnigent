@@ -15,7 +15,7 @@
 import type React from "react";
 import { useInRouterContext } from "react-router-dom";
 import { Link, useSearchParams } from "@/lib/routing";
-import { useContext, useMemo } from "react";
+import { useContext, useMemo, useRef } from "react";
 import {
   BotIcon,
   CopyIcon,
@@ -23,7 +23,6 @@ import {
   FolderIcon,
   GitPullRequestIcon,
   MessageSquareIcon,
-  MessageSquarePlusIcon,
   PaperclipIcon,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -76,15 +75,13 @@ import {
 } from "@/lib/itemLabels";
 import { itemCommentTitle } from "@/lib/itemComments";
 import {
-  requestItemComment,
   useCanCommentOnItems,
   useItemCommentDraftCounts,
   useItemCommentState,
 } from "@/lib/itemCommentDrafts";
-import { deleteItemCommentDraftWithUndo } from "@/components/chat/itemCommentActions";
+import { ItemReplyBox, type ItemReplyBoxHandle } from "@/components/chat/ItemReplyBox";
 import { getCurrentAuthorId } from "@/lib/identity";
 import { SessionImage } from "@/components/SessionImage";
-import { Button } from "@/components/ui/button";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
 import { relativeTime } from "@/lib/relativeTime";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -768,7 +765,8 @@ export function ItemLabelDefinition({ item }: { item: ItemLabelEntry }) {
 
 /**
  * The block that defined an item, the comments sent on it (with the agent's
- * reply to each), this browser's unsent drafts, and how it was closed.
+ * reply to each), and how it was closed; then this browser's pending replies
+ * and a box to write one.
  */
 function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: () => void }) {
   const { label, source, closedBy, comments } = item;
@@ -790,24 +788,17 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
       return next;
     });
   };
-  const startComment = (draftId?: string) => {
-    if (sessionId === null || !canComment) return;
-    onClose();
-    requestItemComment(sessionId, {
-      label,
-      title: itemCommentTitle(source.text, label),
-      ...(draftId ? { draftId } : {}),
-    });
-  };
+  const replyBox = useRef<ItemReplyBoxHandle>(null);
   return (
     <div
       className="flex flex-col gap-2"
       onKeyDown={(event) => {
-        // "C" starts a comment, unless a field inside the popover has focus.
+        // "C" moves to the reply box, unless a field inside the popover has focus.
         if (event.key !== "c" || event.metaKey || event.ctrlKey || event.altKey) return;
         if ((event.target as HTMLElement).closest("input, textarea, [contenteditable]")) return;
+        if (replyBox.current === null) return;
         event.preventDefault();
-        startComment();
+        replyBox.current.focus();
       }}
     >
       <div className={POPOVER_META_CLASS}>
@@ -865,47 +856,6 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
           )}
         </section>
       )}
-      {itemDrafts.map((draft) => (
-        <section
-          key={draft.id}
-          aria-label="Comment draft"
-          data-testid="item-comment-draft"
-          className={cn(POPOVER_SECTION_CLASS, "gap-1")}
-        >
-          <div className={POPOVER_META_CLASS}>
-            <span className="flex items-center gap-1.5">
-              <span aria-hidden="true" className="size-1.5 rounded-full bg-warning" />
-              {draft.submissionId ? "Draft · sending" : "Draft · not sent"}
-            </span>
-            {!draft.submissionId && sessionId !== null && (
-              <span className="flex shrink-0 items-center gap-3">
-                {canComment && (
-                  <button
-                    type="button"
-                    className={POPOVER_ACTION_CLASS}
-                    onClick={() => startComment(draft.id)}
-                  >
-                    Edit
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className={POPOVER_ACTION_CLASS}
-                  onClick={() => deleteItemCommentDraftWithUndo(sessionId, draft.id)}
-                >
-                  Delete
-                </button>
-              </span>
-            )}
-          </div>
-          <p className="line-clamp-3 text-sm whitespace-pre-wrap">{draft.text}</p>
-          {draft.files.length > 0 && (
-            <ItemCommentAttachments
-              files={draft.files.map((file) => ({ filename: file.name, image: false }))}
-            />
-          )}
-        </section>
-      ))}
       {closedBy && (
         <div className={cn(POPOVER_SECTION_CLASS, "gap-1")}>
           <div className={POPOVER_META_CLASS}>
@@ -925,19 +875,17 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
           )}
         </div>
       )}
-      {canComment && (
-        <div className="flex justify-end border-t border-border pt-2">
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            aria-keyshortcuts="C"
-            onClick={() => startComment()}
-          >
-            <MessageSquarePlusIcon className="size-4" aria-hidden="true" />
-            Comment
-          </Button>
-        </div>
+      {sessionId !== null && (canComment || itemDrafts.length > 0) && (
+        <section aria-label="Reply" className={POPOVER_SECTION_CLASS}>
+          <ItemReplyBox
+            ref={replyBox}
+            sessionId={sessionId}
+            label={label}
+            title={itemCommentTitle(source.text, label)}
+            canReply={canComment}
+            onOpenInComposer={onClose}
+          />
+        </section>
       )}
     </div>
   );
@@ -975,7 +923,7 @@ export function ItemLabelPopover({
 
 /**
  * Renders an item label as a chip whose popover previews the defining block,
- * the item's comments and a Comment button. In the message that defines it,
+ * the item's comments and a box to reply. In the message that defines it,
  * the chip keeps the plain badge look. Chips are struck through once the item
  * is closed, show an amber dot while it has unsent drafts and a count of sent
  * comments. Until the transcript uses labels, or for a label with no loaded
