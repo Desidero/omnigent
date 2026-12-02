@@ -10,6 +10,11 @@ Auto-harness sessions (the router owns their family) and plain sessions (no
 routing at all) see the whole surface, unchanged. A plain session never even
 reaches the server for the confinement answer: the runner already knows it
 has no routing armed.
+
+The confinement applies under ``routing.explicit_model: route``, which these
+tests set the way a runner learns it, from its server's session-init envelope.
+Under ``honor`` (the default) an agent named for a spawn wins over routing, so
+nothing is confined.
 """
 
 from __future__ import annotations
@@ -29,6 +34,8 @@ from omnigent.runner.subagent_routing import (
     remember_session_routing_class,
 )
 from omnigent.runner.tool_dispatch import execute_tool
+from omnigent.runtime import set_remote_explicit_model
+from omnigent.server.smart_routing import routing_settings
 
 _BUILTINS = [
     {"id": "ag_claude", "name": "claude-code", "harness": "claude-native"},
@@ -43,7 +50,10 @@ _AUTO = SessionRoutingClass(routing_enabled=True, auto_harness=True)
 
 @pytest.fixture(autouse=True)
 def _clean_session_state() -> Iterator[None]:
+    before = routing_settings().explicit_model
+    set_remote_explicit_model("route")
     yield
+    set_remote_explicit_model(before)
     forget_session_routing_class("conv_parent")
     tool_dispatch.forget_spawn_family("conv_parent")
 
@@ -123,6 +133,24 @@ async def test_subagent_only_session_sees_only_its_own_family() -> None:
         seen,
     )
     assert _names(listing) == ["codex", "mystery"]
+
+
+@pytest.mark.asyncio
+async def test_a_pinned_session_sees_every_family_when_explicit_picks_are_honored() -> None:
+    """Under ``honor`` an agent of another family may be started, so it is listed."""
+    set_remote_explicit_model("honor")
+    remember_session_routing_class("conv_parent", SessionRoutingClass(subagent_routing=True))
+    seen: list[str] = []
+    listing = await _agent_list(
+        {
+            "id": "conv_parent",
+            "harness": "codex-native",
+            "subagent_routing_override": "on",
+            "labels": {"omnigent.routing.subagent_routing": "1"},
+        },
+        seen,
+    )
+    assert _names(listing) == ["claude-code", "codex", "pi", "mystery"]
 
 
 @pytest.mark.asyncio
