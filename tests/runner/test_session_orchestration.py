@@ -463,7 +463,9 @@ async def test_independent_creation_does_not_fall_back_on_unsupported_server(pla
             )
         )
     assert "unavailable on this server" in result["error"]
-    assert [r.url.path for r in requests] == ["/v1/sessions/orchestrated"]
+    # A 404 may add a GET looking "worker" up as an agent name; no create falls back.
+    creates = [r.url.path for r in requests if r.method == "POST"]
+    assert creates == ["/v1/sessions/orchestrated"]
 
 
 @pytest.mark.asyncio
