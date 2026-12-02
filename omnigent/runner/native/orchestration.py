@@ -11090,6 +11090,7 @@ async def _auto_create_claude_terminal(
     defer_to_cli_default = False
     if claude_binding is None and (session_model_override or launch_model is None):
         from omnigent.harnesses.claude_native.main import (
+            claude_catalog_alias_spelling,
             claude_catalog_launch_spelling,
             claude_catalog_serves_model,
             claude_launch_catalog,
@@ -11145,10 +11146,13 @@ async def _auto_create_claude_terminal(
                 """
                 # The custom picker slot resolves to a provider-configured id
                 # (e.g. "system.ai.claude-sonnet-5"), so like _serves_pick the
-                # fold must consult both spellings.
-                return claude_catalog_launch_spelling(
-                    rows, pick
-                ) or claude_catalog_launch_spelling(rows, resolved_request)
+                # fold must consult both spellings. A bare family alias ("opus")
+                # names its family's row on a catalog of served ids.
+                return (
+                    claude_catalog_launch_spelling(rows, pick)
+                    or claude_catalog_launch_spelling(rows, resolved_request)
+                    or claude_catalog_alias_spelling(rows, pick, claude_config)
+                )
 
             def _namesake_pick(rows: list[dict[str, object]]) -> str | None:
                 """
