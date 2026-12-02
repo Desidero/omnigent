@@ -1,6 +1,6 @@
 // Item labels (`[Q2]`) in chat markdown: a chip previews the block that
-// defined the item (how it was closed, its comments and unsent drafts) and
-// offers Comment, and a transcript not using labels keeps the text as written.
+// defined the item (how it was closed, its comments and pending replies) with
+// a box to reply, and a transcript not using labels keeps the text as written.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -112,10 +112,11 @@ describe("item labels in chat markdown", () => {
     expect(screen.getByRole("button", { name: "Show in conversation" })).toBeTruthy();
   });
 
-  it("offers Comment only while a composer takes comments, and asks it to start one", async () => {
+  it("offers a reply box only while a composer takes comments, without focusing it", async () => {
     renderMarkdown("Still waiting on [Q2].", "resp_later");
     fireEvent.click(await screen.findByRole("button", { name: "Show item Q2" }));
     await screen.findByText(/Should the cache be per-user\?/);
+    expect(screen.queryByRole("textbox", { name: "Reply to Q2" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Comment" })).toBeNull();
     fireEvent.keyDown(screen.getByRole("button", { name: "Show in conversation" }), {
       key: "Escape",
@@ -125,7 +126,45 @@ describe("item labels in chat markdown", () => {
     const unregister = registerItemCommentComposer(SESSION_ID);
     renderMarkdown("Still waiting on [Q2].", "resp_later");
     fireEvent.click(await screen.findByRole("button", { name: "Show item Q2" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Comment" }));
+    const box = await screen.findByRole("textbox", { name: "Reply to Q2" });
+    expect(document.activeElement).not.toBe(box);
+    expect(screen.queryByRole("button", { name: "Comment" })).toBeNull();
+    unregister();
+  });
+
+  it("saves a reply typed in the card as the item's draft and shows it pending", async () => {
+    const unregister = registerItemCommentComposer(SESSION_ID);
+    renderMarkdown("Still waiting on [Q2].", "resp_later");
+    fireEvent.click(await screen.findByRole("button", { name: "Show item Q2" }));
+    const box = await screen.findByRole("textbox", { name: "Reply to Q2" });
+
+    fireEvent.change(box, { target: { value: "Per-user, capped at 1 GB." } });
+    expect(getItemCommentState(SESSION_ID).drafts).toMatchObject([
+      { label: "Q2", title: "Should the cache be per-user?", text: "Per-user, capped at 1 GB." },
+    ]);
+    expect(screen.getAllByRole("button", { name: "Show item Q2, 1 draft" }).length).toBeGreaterThan(
+      0,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Reply" }));
+    expect(box).toHaveValue("");
+    const pending = screen.getByTestId("item-comment-draft");
+    expect(pending.textContent).toContain("pending, sent with your next message");
+    expect(pending.textContent).toContain("Per-user, capped at 1 GB.");
+    // Escape closes the card; the reply stays a draft.
+    fireEvent.keyDown(box, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Reply to Q2" })).toBeNull());
+    expect(getItemCommentState(SESSION_ID).drafts).toHaveLength(1);
+    unregister();
+  });
+
+  it("moves to the composer to attach files, closing the card", async () => {
+    const unregister = registerItemCommentComposer(SESSION_ID);
+    renderMarkdown("Still waiting on [Q2].", "resp_later");
+    fireEvent.click(await screen.findByRole("button", { name: "Show item Q2" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Write in the composer, to attach files" }),
+    );
 
     expect(screen.getByTestId("comment-request").textContent).toBe(
       "Q2|Should the cache be per-user?|",
@@ -179,13 +218,18 @@ describe("item labels in chat markdown", () => {
     expect(screen.getByText("Comments (1)")).toBeTruthy();
 
     const draft = screen.getByTestId("item-comment-draft");
-    expect(draft.textContent).toContain("Draft · not sent");
+    expect(draft.textContent).toContain("pending, sent with your next message");
     expect(draft.textContent).toContain("Same rule for the archive job.");
 
+    // Edit loads the draft into the card's reply box, where it keeps its id.
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
-    expect(screen.getByTestId("comment-request").textContent).toBe(
-      "Q2|Should the cache be per-user?|draft_1",
-    );
+    const box = screen.getByRole("textbox", { name: "Reply to Q2" });
+    expect(box).toHaveValue("Same rule for the archive job.");
+    expect(screen.queryByTestId("item-comment-draft")).toBeNull();
+    fireEvent.change(box, { target: { value: "Same rule for the archive and export jobs." } });
+    expect(getItemCommentState(SESSION_ID).drafts).toMatchObject([
+      { id: "draft_1", text: "Same rule for the archive and export jobs." },
+    ]);
     unregister();
   });
 
@@ -260,17 +304,17 @@ describe("item labels in chat markdown", () => {
     const chip = await screen.findByRole("button", { name: "Show item Q2" });
 
     fireEvent.pointerEnter(chip, { pointerType: "mouse" });
-    const comment = await screen.findByRole("button", { name: "Comment" });
+    const reply = await screen.findByRole("textbox", { name: "Reply to Q2" });
     // Focus stays put, so hovering never pulls it out of the composer.
-    expect(document.activeElement).not.toBe(comment);
+    expect(document.activeElement).not.toBe(reply);
     fireEvent.pointerLeave(chip, { pointerType: "mouse" });
-    const popover = comment.closest<HTMLElement>("[data-slot=popover-content]")!;
+    const popover = reply.closest<HTMLElement>("[data-slot=popover-content]")!;
     fireEvent.pointerEnter(popover, { pointerType: "mouse" });
     await wait(300);
-    expect(screen.getByRole("button", { name: "Comment" })).toBe(comment);
+    expect(screen.getByRole("textbox", { name: "Reply to Q2" })).toBe(reply);
 
     fireEvent.pointerLeave(popover, { pointerType: "mouse" });
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Comment" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Reply to Q2" })).toBeNull());
     unregister();
   });
 
