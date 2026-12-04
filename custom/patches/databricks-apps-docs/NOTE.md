@@ -1,7 +1,7 @@
 # databricks-apps-docs
 
 Needs: deploy-overlay, kms-uc-service-credential
-Covers: ba40ff35fd3453f0
+Covers: 4869357e82749c09
 
 Documentation only: what a Databricks App needs after the first deploy. How the
 server config and the MCP registry reach the app, which config keys the Apps
@@ -11,6 +11,8 @@ reached KMS through its own AWS config), sharing defaults, that sessions need
 a host, telemetry, and deploy practicalities. The routing example uses
 `router_name: task_v3`. Needs `deploy-overlay` and
 `kms-uc-service-credential`, whose settings it uses.
+It also says how to turn on Factory on an App and why inbound webhooks
+can't be assumed to reach one.
 
 - **Turn on:** nothing to turn on.
 - **Docs:** [Configuring the app](../../deploy/databricks/README.md#configuring-the-app)
@@ -25,6 +27,7 @@ a host, telemetry, and deploy practicalities. The routing example uses
 - Statements that come from one deployment's experience and cannot be checked in this repository (managed MCP URL shapes, the read-only catalog failure, the `--compute-size` resize) stay marked as not verified. Those checked on a running app (the app's service principal calling the routing API with routed sub-agents, the app role creating its own schema) are marked verified, from https://github.com/Desidero/omnigent/issues/50.
 - The routing example sets `router_name: task_v3`, and the text names `routing.router_name` as the way to pin a router version or move ahead; the default it states (`task_v1`) is the base's `DEFAULT_ROUTER_NAME`.
 - The credential-store text has an upgrade note: an app moving from its own AWS config and helper to `OMNIGENT_CREDENTIAL_KMS_UC_SERVICE_CREDENTIAL` must set that variable, and the server warns at startup when it is missing on an App. It names no earlier variable.
+- "Factory and inbound webhooks" turns Factory on with `deploy.py --features factory` (the bundle variable `features`, read as `OMNIGENT_FEATURES`), says its tables come with the migrations the entry point runs at start, that each project owner still turns it on (which creates the Lead), and that a project's Slack channel links are only stored (`omnigent/factory/beta/slack_link.py`). It says third-party webhooks can't be assumed to pass the Apps authentication proxy and points to Socket Mode or polling, as the bundled Slack bot and the automation triggers use. Re-check both against the code when the base moves.
 
 ## Key code
 
