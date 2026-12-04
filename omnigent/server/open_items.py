@@ -24,6 +24,10 @@ Routes, under ``/v1``:
 * ``GET`` and ``POST /sessions/{session_id}/open-items/reads`` read and record
   when the caller last saw each item's thread (read access), so the web marks
   the agent's replies they have not seen. Per person, and announced to no one.
+* ``GET /open-items/unread?session_ids=...`` counts, per session the caller
+  can read, the items with agent replies newer than they last saw. The same
+  counts reach ``WS /v1/sessions/updates`` as ``open_items_unread`` frames
+  (:class:`UnreadFrames`).
 """
 
 from __future__ import annotations
@@ -443,12 +447,13 @@ def create_open_items_router(
         else:
             session = await _session(request, session_id, LEVEL_EDIT)
             actor, user_id = "user", get_user_id(request, auth_provider)
+        reader = (user_id or RESERVED_USER_LOCAL) if actor == "user" else None
         store = _require_store(conversation_store)
         with _item_errors():
             changes = [normalize_change(update) for update in body.updates]
             results = await asyncio.to_thread(
                 lambda: store.change_items(
-                    session.id, changes, actor=actor, ref=body.ref, user_id=user_id
+                    session.id, changes, actor=actor, ref=body.ref, user_id=user_id, reader=reader
                 )
             )
         await _publish(store, session.id, [r.label for r in results if r.item is not None])
@@ -467,7 +472,13 @@ def create_open_items_router(
             if not all(text for _, text in replies):
                 raise OpenItemError("invalid_input", "a reply needs text")
             results = await asyncio.to_thread(
-                lambda: store.record_replies(session.id, replies, user_id=user_id, ref=body.ref)
+                lambda: store.record_replies(
+                    session.id,
+                    replies,
+                    user_id=user_id,
+                    ref=body.ref,
+                    reader=user_id or RESERVED_USER_LOCAL,
+                )
             )
         await _publish(store, session.id, [r.label for r in results if r.item is not None])
         return {"items": _changed_json(results)}
@@ -504,4 +515,82 @@ def create_open_items_router(
             seen = await asyncio.to_thread(store.mark_seen, session.id, reader, wanted)
         return await _seen_reply(store, session.id, reader, seen)
 
+    @router.get("/open-items/unread")
+    async def count_unread_open_items(
+        request: Request,
+        session_ids: list[str] = Query(default=[]),  # noqa: B008
+    ) -> dict[str, Any]:
+        """Per readable session, how many items have agent replies the caller has not read."""
+        store = _require_store(conversation_store)
+        wanted = list(dict.fromkeys(i.strip() for raw in session_ids for i in raw.split(",")))
+        wanted = [session_id for session_id in wanted if session_id]
+        if len(wanted) > UNREAD_SESSIONS_MAX:
+            raise OmnigentError(
+                f"Ask for at most {UNREAD_SESSIONS_MAX} sessions", code=ErrorCode.INVALID_INPUT
+            )
+        user_id = get_user_id(request, auth_provider)
+        readable = await asyncio.to_thread(_readable, permission_store, user_id, wanted)
+        reader = user_id or RESERVED_USER_LOCAL
+        return {"unread": await asyncio.to_thread(store.unread_counts, reader, readable)}
+
     return router
+
+
+# One request or socket tick counts at most this many sessions, as the updates stream watches.
+UNREAD_SESSIONS_MAX = 500
+UNREAD_FRAME = "open_items_unread"
+
+
+def _readable(
+    permission_store: PermissionStore | None, user_id: str | None, session_ids: list[str]
+) -> list[str]:
+    """The ids among *session_ids* the caller may read; all of them without permissions."""
+    from omnigent.server.routes._sessions.helpers import _permission_level_from_grants
+
+    if permission_store is None or not session_ids:
+        return session_ids
+    if user_id is None:
+        return []
+    grants = permission_store.list_for_sessions(session_ids)
+    is_admin = permission_store.is_admin(user_id)
+    return [
+        session_id
+        for session_id in session_ids
+        if _permission_level_from_grants(user_id, grants.get(session_id, []), is_admin) is not None
+    ]
+
+
+class UnreadFrames:
+    """The ``open_items_unread`` frames of one ``WS /v1/sessions/updates`` connection.
+
+    After a snapshot it sends the watched sessions with new replies, if any:
+    a snapshot's sessions have none unless this says so. Later ticks send only
+    the counts that changed, zeros included, so a quiet stream stays quiet.
+    The caller passes sessions it already checked the user can read.
+    """
+
+    def __init__(self, conversation_store: object, user_id: str | None) -> None:
+        self._store = open_store(conversation_store)
+        self._reader = user_id or RESERVED_USER_LOCAL
+        self._sent: dict[str, int] = {}
+
+    async def frame(self, session_ids: Sequence[str], *, full: bool) -> dict[str, Any] | None:
+        """The frame to send for the watched *session_ids*, or ``None`` when nothing changed."""
+        if self._store is None:
+            return None
+        try:
+            counts = await asyncio.to_thread(
+                self._store.unread_counts, self._reader, list(session_ids)[:UNREAD_SESSIONS_MAX]
+            )
+        except Exception:  # The sidebar must keep updating if this count fails.
+            _logger.warning("Could not count unread open items", exc_info=True)
+            return None
+        previous, self._sent = self._sent, counts
+        if full:
+            previous = {}
+        changed = {
+            session_id: count
+            for session_id, count in counts.items()
+            if previous.get(session_id, 0) != count
+        }
+        return {"type": UNREAD_FRAME, "unread": changed} if changed else None
