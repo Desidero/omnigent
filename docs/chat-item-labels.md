@@ -68,7 +68,10 @@ you or the agent write them.
   opening the way a link in chat does. Pinned links come first, in the order
   they were pinned: a link label (`[L1]`, `[L2]`), written by the agent or by
   you, pins the first link in its own block under its bold title, and its chip
-  previews that block like any item. Then come the pages the agent's messages
+  previews that block like any item. Outside that block a link label's chip
+  shows what it points at, `L1 │ PR #84`, and a bare URL it pins shows as the
+  same chip; each row shows its title then the reference or host, as
+  [link rules show links](chat-link-rules.md#how-links-show). Then come the pages the agent's messages
   link to at `https://claude.ai/artifact/…` or `https://claude.ai/code/artifact/…`,
   collected without the agent doing anything: one row per page, newest mention
   first, titled by the newest link text written for it. A link written as a
