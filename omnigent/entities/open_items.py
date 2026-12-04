@@ -462,3 +462,28 @@ def item_to_json(item: OpenItem) -> dict[str, Any]:
             for reply in outcome.get("replies") or []
         ],
     }
+
+
+def seen_with_own_replies(
+    items: Sequence[OpenItem], seen: Mapping[str, int], user_id: str, *, local: bool
+) -> dict[str, int]:
+    """When a person last saw each thread: what they marked, or their own latest reply.
+
+    Replying means the person saw the thread up to then, so only the agent's
+    later replies are new to them.
+
+    :param seen: What :meth:`OpenItemsStore.mark_seen` recorded, by label.
+    :param user_id: The person; their replies carry it as ``by``.
+    :param local: Single-user mode, where a person's reply may carry no ``by``.
+    """
+    merged = dict(seen)
+    for item in items:
+        own = [
+            reply["at"]
+            for reply in item.outcome.get("replies") or []
+            if reply.get("author") == "user"
+            and (reply.get("by") == user_id or (local and reply.get("by") is None))
+        ]
+        if own:
+            merged[item.label] = max(merged.get(item.label, 0), *own)
+    return merged
