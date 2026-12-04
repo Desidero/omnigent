@@ -14,6 +14,7 @@ import {
   type ItemLabelIndex,
   type ItemLabelSource,
 } from "@/lib/itemLabels";
+import { openItemReadsKey } from "@/lib/openItemReads";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { apiErrorFromResponse } from "@/lib/sessionsApi";
 import {
@@ -111,6 +112,8 @@ export function openItemsKey(sessionId: string | undefined) {
 /** Refetch a session's stored items, e.g. after `session.open_items.changed`. */
 export function refreshStoredOpenItems(queryClient: QueryClient, sessionId: string): void {
   void queryClient.invalidateQueries({ queryKey: openItemsKey(sessionId), exact: true });
+  // A new reply of the person's own also moves how far they have seen its thread.
+  void queryClient.invalidateQueries({ queryKey: openItemReadsKey(sessionId), exact: true });
 }
 
 function openItemsUrl(sessionId: string, suffix = ""): string {

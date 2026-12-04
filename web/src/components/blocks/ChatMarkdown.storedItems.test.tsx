@@ -21,7 +21,10 @@ import {
   type ItemLabelIndex,
   type ItemLabelSource,
 } from "@/lib/itemLabels";
-import { mergeStoredOpenItems } from "@/lib/openItems";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import type { ServerInfo } from "@/lib/capabilities";
+import { openItemReadsKey } from "@/lib/openItemReads";
+import { mergeStoredOpenItems, openItemsKey, type StoredOpenItem } from "@/lib/openItems";
 import { storedItem } from "@/test/openItemsFixtures";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 
@@ -115,6 +118,53 @@ describe("a stored item's chip", () => {
     expect(resolution.textContent).toContain("Closed by the agent");
     expect(resolution.textContent).toContain("Per user");
     expect(screen.queryByRole("button", { name: "Record" })).toBeNull();
+  });
+
+  it("highlights the agent's replies the person has not seen and marks the thread read", async () => {
+    const item: StoredOpenItem = storedItem("Q1", {
+      replies: [
+        { author: "user", text: "Why?", at: 1_764_100_100 },
+        { author: "agent", text: "Eviction stays fair per user.", at: 1_764_100_200 },
+      ],
+    });
+    const queryClient = new QueryClient();
+    queryClient.setQueryData(openItemsKey(SESSION_ID), [item]);
+    queryClient.setQueryData(openItemReadsKey(SESSION_ID), { Q1: 1_764_100_100 });
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ seen: { Q1: 1_764_100_200 } })));
+    const index = mergeStoredOpenItems(chatIndex(), [item]);
+    render(
+      <QueryClientProvider client={queryClient}>
+        <CapabilitiesProvider info={{ open_items: true } as ServerInfo}>
+          <MemoryRouter initialEntries={["/c/conv_1"]}>
+            <ItemLabelSessionContext.Provider value={SESSION_ID}>
+              <ItemLabelIndexContext.Provider value={index}>
+                <ItemLabelMessageContext.Provider value="resp_later">
+                  <FilePathAwareMessageResponse>{"Recap: [Q1]."}</FilePathAwareMessageResponse>
+                </ItemLabelMessageContext.Provider>
+              </ItemLabelIndexContext.Provider>
+            </ItemLabelSessionContext.Provider>
+          </MemoryRouter>
+        </CapabilitiesProvider>
+      </QueryClientProvider>,
+    );
+    const chip = await screen.findByRole("button", { name: /Show item Q1.*, new reply$/ });
+    expect(within(chip).getByTestId("item-chip-unread")).toBeTruthy();
+    fireEvent.click(chip);
+
+    const replies = await screen.findAllByTestId("open-item-reply");
+    expect(replies.map((reply) => reply.dataset.new ?? "")).toEqual(["", "true"]);
+    expect(screen.getByTestId("open-item-new-divider")).toBeTruthy();
+    await waitFor(() =>
+      expect(queryClient.getQueryData(openItemReadsKey(SESSION_ID))).toEqual({
+        Q1: 1_764_100_200,
+      }),
+    );
+    expect(within(chip).queryByTestId("item-chip-unread")).toBeNull();
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect([url, JSON.parse(init.body as string)]).toEqual([
+      "/v1/sessions/conv_1/open-items/reads",
+      { seen: [{ label: "Q1", at: 1_764_100_200 }] },
+    ]);
   });
 
   it("leads a link item's card with its title and URL, the chat excerpt folded after", async () => {
