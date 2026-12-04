@@ -40,7 +40,8 @@ const artifactLinks: SessionLinkMatcher = {
 /** In order: the first matcher that knows a link decides its kind. */
 export const SESSION_LINK_MATCHERS: readonly SessionLinkMatcher[] = [artifactLinks];
 
-const matcherFor = (url: URL) =>
+/** The matcher that knows `url`'s page, if any does. */
+export const matcherFor = (url: URL) =>
   SESSION_LINK_MATCHERS.find((matcher) => matcher.pageKey(url) !== null);
 
 /** Kind of a link pinned with a link label. */
@@ -233,7 +234,7 @@ type Pin = Pick<SessionLink, "key" | "href" | "title">;
 const pinsBySource = new WeakMap<ItemLabelSource, Map<string, Pin | null>>();
 
 /** The link a link label pins: the first one in its defining block, titled like an item. */
-function pinnedLink(item: ItemLabelEntry): Pin | null {
+export function pinnedLink(item: ItemLabelEntry): Pin | null {
   const pins = pinsBySource.get(item.source) ?? new Map<string, Pin | null>();
   pinsBySource.set(item.source, pins);
   const cached = pins.get(item.label);
