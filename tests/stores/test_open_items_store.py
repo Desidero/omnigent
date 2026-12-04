@@ -21,6 +21,7 @@ from omnigent.entities.open_items import (
     normalize_change,
     normalize_new_item,
     page_items,
+    seen_with_own_replies,
 )
 from omnigent.stores import open_items_store
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -341,9 +342,55 @@ def test_deleting_a_session_removes_its_items_in_batches(
     kept = _session(conversations)
     for session in (parent, child, kept):
         _raise(store, session, _question(), _question(), {"kind": "risk", "title": "r"})
+        store.mark_seen(session, "bob", {"Q1": 1})
     asyncio.run(conversations.delete_conversation(parent))
     assert store.list_items(parent) == store.list_items(child) == []
+    assert store.seen(parent, "bob") == store.seen(child, "bob") == {}
     assert len(store.list_items(kept)) == 3
+    assert store.seen(kept, "bob") == {"Q1": 1}
+
+
+def test_seen_threads_are_kept_per_person_and_only_move_forward(
+    store: OpenItemsStore,
+    conversations: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _session(conversations)
+    _raise(store, session, _question(), _question(), {"kind": "risk", "title": "r"})
+    monkeypatch.setattr(open_items_store, "now_epoch", lambda: 1_000)
+    # Labels the session lacks are skipped; a time past now is capped at now.
+    assert store.mark_seen(session, "bob", {"Q1": 900, "Q9": 900, "R1": 5_000}) == {
+        "Q1": 900,
+        "R1": 1_000,
+    }
+    # An older time never moves a thread back; a newer one moves it on.
+    assert store.mark_seen(session, "bob", {"Q1": 800, "Q2": 950}) == {
+        "Q1": 900,
+        "Q2": 950,
+        "R1": 1_000,
+    }
+    assert store.seen(session, "bob") == {"Q1": 900, "Q2": 950, "R1": 1_000}
+    assert store.seen(session, "carol") == {}
+    with pytest.raises(OpenItemError):
+        store.mark_seen(session, "bob", {"X1": 1})
+
+
+def test_a_person_s_own_reply_counts_as_seeing_the_thread(
+    store: OpenItemsStore, conversations: SqlAlchemyConversationStore
+) -> None:
+    session = _session(conversations)
+    _raise(store, session, _question(), _question())
+    store.record_replies(session, [("Q1", "Which region?")], user_id="bob")
+    store.record_replies(session, [("Q2", "Mine")], user_id=None)
+    items = store.list_items(session)
+    (bob_reply,) = items[0].outcome["replies"]
+    assert seen_with_own_replies(items, {"Q2": 5}, "bob", local=False) == {
+        "Q1": bob_reply["at"],
+        "Q2": 5,
+    }
+    assert seen_with_own_replies(items, {}, "carol", local=False) == {}
+    # In single-user mode a reply without a person is the caller's.
+    assert set(seen_with_own_replies(items, {}, "local", local=True)) == {"Q2"}
 
 
 def test_lists_filter_page_and_count_in_label_order(
@@ -422,7 +469,7 @@ def test_the_retired_chat_notes_table_is_dropped_and_a_downgrade_restores_it(
 
     side_schemas._migrated.pop(engine, None)
     side_schemas.ensure_side_store(store, engine)
-    assert revision() == "open_items0003"
+    assert revision() == "open_items0004"
     assert "open_items_chat_notes" not in tables()
     with engine.connect() as connection:
         assert connection.execute(text("SELECT next_number FROM open_items_heads")).all() == [(4,)]
@@ -435,4 +482,24 @@ def test_the_retired_chat_notes_table_is_dropped_and_a_downgrade_restores_it(
     assert revision() == "open_items0002" and "open_items_chat_notes" in tables()
     side_schemas._migrated.pop(engine, None)
     side_schemas.ensure_side_store(store, engine)
-    assert revision() == "open_items0003" and "open_items_chat_notes" not in tables()
+    assert revision() == "open_items0004" and "open_items_chat_notes" not in tables()
+
+
+def test_the_reads_table_comes_with_the_store_and_a_downgrade_drops_it(tmp_path: Path) -> None:
+    from alembic import command
+    from sqlalchemy import inspect
+
+    from omnigent.db import side_schemas
+    from omnigent.db.utils import get_or_create_engine
+
+    store = open_items_store.OPEN_ITEMS_SIDE_STORE
+    engine = get_or_create_engine(f"sqlite:///{tmp_path / 'reads.db'}")
+    side_schemas.ensure_side_store(store, engine)
+    assert "open_items_reads" in inspect(engine).get_table_names()
+    config = side_schemas._alembic_config(store)
+    with engine.connect() as connection:
+        config.attributes.update(connection=connection, side_store=store)
+        command.downgrade(config, "open_items0003")
+        connection.commit()
+    assert "open_items_reads" not in inspect(engine).get_table_names()
+    assert "open_items_entries" in inspect(engine).get_table_names()
