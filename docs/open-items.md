@@ -30,7 +30,8 @@ decides whether an item is open. Agents without the tools keep writing
 | `resolution`, `closed_by` | How a closed item ended, and whether the agent or a person closed it. |
 | `replies` | The item's thread, oldest first: each with `author` (`user` or `agent`), `text` (at most 2,000 characters), `at`, and `by` for a person. The latest ten are kept, fewer if they would not fit the item's stored size. |
 
-A session holds at most 500 items. Items are deleted with their session. A fork
+A session holds at most 500 items. Items, and what each person has read of
+them, are deleted with their session. A fork
 or a side chat starts with none, and session export and import leave them out;
 the forked transcript's labels still render as chat labels.
 
@@ -178,6 +179,23 @@ stays current as the agent raises and closes them.
   `user`) with the comment as its resolution, cut to 2,000 characters. If the
   close fails, the item stays open with the comment and a toast says so. A
   close is never read from what a comment says.
+- **New replies:** once you have opened an item's thread or replied to it,
+  a later reply from the agent is new to you until you read it. While any
+  item has one, the header button's open count turns blue (an empty blue
+  dot in its place when nothing is open) and pulses once when a reply
+  arrives; its name and tooltip say how many replies are new. In the panel those items
+  lead under **New replies** (in every grouping), each with a blue dot and a
+  bold title, the heading says how many replies are new, and a **New** chip
+  in the filter row keeps only them. Their chips in the chat carry a blue
+  corner dot. Expanding the row or opening the item's card (a click, not a
+  hover preview) marks it read: a **New** rule sits above its new replies,
+  which stay highlighted (and the row stays under New replies) until you
+  fold it or close the card. **Mark all read** in the panel's heading clears
+  them all. What you have read is kept on the server per person
+  (`…/open-items/reads`), so it follows you to every device and browser;
+  your own replies count as reading the thread up to them. Threads you never
+  opened nor replied to (such as items only someone else commented on) are
+  never marked.
 - **Chat-only items** keep their dismiss button; dismissals are still stored
   as the `omnigent.items_dismissed` session label, which is read for chat-only
   items and never written for stored ones.
@@ -201,9 +219,12 @@ On a server without open items the panel reads the chat alone, exactly as
 | `PATCH /sessions/{id}/open-items` | the session's runner, or a person with edit access | Reply to, close, reopen, retitle, retopic or relink items. |
 | `POST /sessions/{id}/open-items/replies` | edit access | Record a person's replies (a `ref` makes a retry add nothing); an open item becomes answered. |
 | `POST /sessions/{id}/open-items/import` | edit access | Store items written in the chat under their own labels, closed if the chat closed them. |
+| `GET /sessions/{id}/open-items/reads` | read access | When you last saw each item's thread (by label), counting your own replies. |
+| `POST /sessions/{id}/open-items/reads` | read access | Record that you saw threads up to a reply's time; a time only moves forward. |
 
 Each write publishes `session.open_items.changed` on the session's stream with
-the labels written and the open count. `GET /v1/info` reports `open_items: true`
+the labels written and the open count; marking threads read is yours alone and
+publishes nothing. `GET /v1/info` reports `open_items: true`
 when the server stores them. The request and response shapes are in
 [`omnigent/server/API.md`](../omnigent/server/API.md#open-items).
 
