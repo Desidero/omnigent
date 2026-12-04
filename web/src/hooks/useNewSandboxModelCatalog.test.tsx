@@ -32,7 +32,11 @@ function preview(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function render(capabilities: ProviderCapabilities, sandboxSelected = true) {
+function render(
+  capabilities: ProviderCapabilities,
+  sandboxSelected = true,
+  harness = "claude-native",
+) {
   const info: ServerInfo = {
     ...FALLBACK_SERVER_INFO,
     managed_sandboxes_enabled: true,
@@ -41,7 +45,7 @@ function render(capabilities: ProviderCapabilities, sandboxSelected = true) {
   };
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return renderHook(
-    () => useNewSandboxModelCatalog("modal", "claude-native", "ag_1", "alice", sandboxSelected),
+    () => useNewSandboxModelCatalog("modal", harness, "ag_1", "alice", sandboxSelected),
     {
       wrapper: ({ children }: { children: ReactNode }) => (
         <QueryClientProvider client={client}>
@@ -52,12 +56,8 @@ function render(capabilities: ProviderCapabilities, sandboxSelected = true) {
   );
 }
 
-function saveSessionCatalog() {
-  writeModelCatalogCache(
-    sandboxSessionCatalogKey("modal", "claude-native", "ag_1"),
-    savedRows,
-    false,
-  );
+function saveSessionCatalog(rows: typeof savedRows = savedRows, harness = "claude-native") {
+  writeModelCatalogCache(sandboxSessionCatalogKey("modal", harness, "ag_1"), rows, false);
 }
 
 afterEach(() => {
@@ -119,6 +119,46 @@ describe("useNewSandboxModelCatalog", () => {
     const { result } = render(capabilities);
     await waitFor(() => expect(result.current.preview.data).toEqual(body));
     expect(result.current.catalog).toEqual(expected);
+  });
+
+  const codexSaved = [
+    { id: "gpt-5.6-sol", model: "gpt-5.6-sol", displayName: "GPT-5.6 Sol" },
+    { id: "gpt-5.4-mini", model: "gpt-5.4-mini", displayName: "GPT-5.4 Mini" },
+  ];
+  const noCodexHere = {
+    models: [],
+    status: "unconfigured",
+    provider_label: null,
+    reason: "harness_catalog_unavailable",
+    served_models: ["databricks-gpt-5-6-sol", "databricks-gpt-5-5"],
+  };
+  it.each([
+    {
+      name: "the saved rows the workspace still serves",
+      saved: true,
+      body: preview(noCodexHere),
+      expected: [codexSaved[0]],
+    },
+    { name: "nothing without a saved catalog", saved: false, body: preview(noCodexHere) },
+    {
+      name: "nothing when the workspace serves none of the saved rows",
+      saved: true,
+      body: preview({ ...noCodexHere, served_models: ["databricks-gpt-5-5"] }),
+    },
+    {
+      // An agent with its own credentials, or a harness the provider does not list.
+      name: "nothing for an unconfigured preview without that reason",
+      saved: true,
+      body: preview({ models: [], status: "unconfigured", provider_label: null }),
+    },
+  ])("when the server cannot list Codex, offers $name", async ({ saved, body, expected }) => {
+    if (saved) saveSessionCatalog(codexSaved, "codex-native");
+    fetchMock.mockResolvedValue(new Response(JSON.stringify(body)));
+    const { result } = render({ default_models: true }, true, "codex-native");
+    await waitFor(() => expect(result.current.preview.data).toEqual(body));
+    expect(result.current.catalog).toEqual(expected);
+    expect(result.current.defaultModelsEnabled).toBe(expected !== undefined);
+    expect(result.current.defaultCatalogError).toBeNull();
   });
 
   it.each([
