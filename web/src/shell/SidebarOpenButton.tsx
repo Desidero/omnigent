@@ -2,7 +2,9 @@ import { MenuIcon, PanelLeftIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MobileHeaderButton } from "./MobileHeaderButton";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { SidebarButtonDot } from "@/components/chat/OpenItemsUnread";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { useOtherSessionsHaveUnread } from "@/hooks/useOpenItemsUnread";
 
 /** Shared collapsed-sidebar control for page and conversation headers. */
 export function SidebarOpenButton({
@@ -45,7 +47,13 @@ export function SidebarOpenButton({
   }, [isMobile, onOpenSidebar, cancelPeek]);
   useEffect(() => cancelPeek, [cancelPeek]);
 
-  const label = settingsMode ? "Open settings menu" : "Open sidebar";
+  // Another session's agent replied in a thread the viewer hasn't read.
+  const othersUnread = useOtherSessionsHaveUnread() && !settingsMode;
+  const label = settingsMode
+    ? "Open settings menu"
+    : othersUnread
+      ? "Open sidebar (new replies in other sessions)"
+      : "Open sidebar";
   return (
     <Tooltip
       open={tooltipOpen}
@@ -71,11 +79,14 @@ export function SidebarOpenButton({
           onPointerDown={cancelPeek}
           onPointerLeave={cancelPeek}
         >
-          {settingsMode || isMobile ? (
-            <MenuIcon className="size-5" />
-          ) : (
-            <PanelLeftIcon className="size-4" />
-          )}
+          <span className="relative flex">
+            {settingsMode || isMobile ? (
+              <MenuIcon className="size-5" />
+            ) : (
+              <PanelLeftIcon className="size-4" />
+            )}
+            {othersUnread && <SidebarButtonDot />}
+          </span>
         </MobileHeaderButton>
       </TooltipTrigger>
       <TooltipContent side="bottom">{label}</TooltipContent>
