@@ -1,6 +1,6 @@
 // Header split/close controls for the main terminal view (flag-gated, desktop owners).
 
-import type { ReactNode } from "react";
+import { memo, type ReactNode } from "react";
 import { Columns2Icon, Rows2Icon, XIcon } from "lucide-react";
 import { SPLIT_TERMINAL_KEYS } from "@/components/KeyboardShortcut";
 import { Button } from "@/components/ui/button";
@@ -41,7 +41,7 @@ import { resolveDefaultShell, writePreferredShell } from "./preferredShell";
 import { useTerminalFirst } from "./TerminalFirstContext";
 import { updateTerminalSplit, useTerminalSplitPanes } from "./terminalSplitPanesStore";
 
-export function TerminalSplitControls({
+export const TerminalSplitControls = memo(function TerminalSplitControls({
   conversationId,
   permissionLevel = null,
 }: {
@@ -56,14 +56,16 @@ export function TerminalSplitControls({
   const create = useCreateTerminal(conversationId);
   const deleteTerminal = useDeleteTerminal(conversationId);
   const split = useTerminalSplitPanes(conversationId);
-  // The shell a pending close targets, fixed when the dialog opens.
+  // The shells a pending close targets, fixed when the dialog opens.
   const closeShell = useShellCloseRequest<TerminalInfo>(
     conversationId,
     "split_controls_close",
-    // MainTerminalView prunes the pane once the terminal leaves the list.
-    (terminal) => deleteTerminal.mutate(terminal.id),
+    // MainTerminalView prunes each pane once its terminal leaves the list.
+    (closing) => {
+      for (const terminal of eachTerminalOnce(closing)) deleteTerminal.mutate(terminal.id);
+    },
   );
-  const closeTarget = closeShell.pending?.item ?? null;
+  const closing = eachTerminalOnce(closeShell.pending?.items ?? []);
   const agentTerminal = findAgentTerminal(terminals);
   const declaredShells = agent?.terminals ?? [];
   if (
@@ -164,14 +166,20 @@ export function TerminalSplitControls({
         </HeaderTooltip>
       )}
       <CloseShellDialog
-        open={closeTarget !== null}
-        shellLabel={closeTarget && terminalDisplayLabel(closeTarget)}
+        open={closeShell.pending !== null}
+        shellCount={closing.length}
+        shellLabel={closing.length === 1 ? terminalDisplayLabel(closing[0]) : null}
         busy={closeShell.pending?.busy}
         onCancel={closeShell.cancel}
         onConfirm={closeShell.confirm}
       />
     </div>
   );
+});
+
+/** A shell closed twice before its check answered is still one shell to ask about and kill. */
+function eachTerminalOnce(terminals: readonly TerminalInfo[]): TerminalInfo[] {
+  return [...new Map(terminals.map((terminal) => [terminal.id, terminal])).values()];
 }
 
 /** One split direction: a header icon opening the shell-type picker, default first. */
