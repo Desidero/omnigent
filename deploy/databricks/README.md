@@ -564,6 +564,24 @@ The app's entry point starts the server only; sessions run on hosts. Either
 configure managed sandboxes (below), or have each user attach a machine with
 `omnigent host https://<app-url>`.
 
+### Factory and inbound webhooks
+
+**Factory.** Factory is off by default. Add `factory` to `--features` (for
+example `deploy.py --features factory`); it reaches the app as
+`OMNIGENT_FEATURES` through the bundle variable `features`. Its tables come
+with the migrations the entry point runs at start, so there is no separate
+step. The flag only makes Factory available: each project's owner then turns it
+on for that project, which creates the project's Lead, and a project without a
+Lead stays off. Linking a project to Slack channels only stores the link for
+now; nothing is posted to Slack or relayed from it.
+
+**Inbound webhooks.** Every request to an App goes through the Apps
+authentication proxy, so a third party's webhook, such as Slack's Events API,
+cannot be assumed to reach the app. Use a connection the integration opens
+itself, or polling: the bundled Slack bot (`integrations/slack`) uses Socket
+Mode, and the Slack and GitHub automation triggers poll
+([AUTOMATIONS.md](../../docs/AUTOMATIONS.md)).
+
 ### Telemetry
 
 The `prod` target runs the app under `opentelemetry-instrument` and has the
