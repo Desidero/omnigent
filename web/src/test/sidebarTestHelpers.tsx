@@ -84,5 +84,5 @@ export function renderSidebar(
       ? ({ children }) => <RoutingProvider value={props.routing!}>{children}</RoutingProvider>
       : undefined,
   });
-  return { ...view, setOpen: (open: boolean) => view.rerender(tree(open)) };
+  return { ...view, queryClient: qc, setOpen: (open: boolean) => view.rerender(tree(open)) };
 }
