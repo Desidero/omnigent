@@ -130,6 +130,23 @@ def test_exchange_and_refresh_fields() -> None:
     assert rf["grant_type"] == "refresh_token" and rf["refresh_token"] == "rt"
 
 
+@pytest.mark.parametrize(("status", "rejected"), [(400, True), (401, True), (503, False)])
+async def test_a_refused_refresh_is_told_apart_from_other_failures(
+    status: int, rejected: bool
+) -> None:
+    import httpx
+
+    from omnigent.server.databricks_app import DatabricksTokenRejected
+    from omnigent.server.databricks_app_client import DatabricksAppClient
+
+    client = DatabricksAppClient(
+        _config(), transport=httpx.MockTransport(lambda _request: httpx.Response(status))
+    )
+    with pytest.raises(DatabricksAppError) as raised:
+        await client.refresh_token("https://ws.cloud.databricks.com", "rt")
+    assert isinstance(raised.value, DatabricksTokenRejected) is rejected
+
+
 def test_token_set_from_payload() -> None:
     ts = token_set_from_payload(
         {"access_token": "at", "refresh_token": "rt", "expires_in": 3600, "scope": "all-apis"}
