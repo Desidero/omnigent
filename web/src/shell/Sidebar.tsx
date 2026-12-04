@@ -300,6 +300,8 @@ import { consumeProjectRename, useProjectActionStore } from "./projectCommands/p
 import { ProjectRowIcon } from "./ProjectPicker";
 import { EmojiPicker } from "@/components/ProjectIconPicker";
 import { SessionStateBadge } from "@/components/SessionStateBadge";
+import { SidebarUnreadDot } from "@/components/chat/OpenItemsUnread";
+import { useSessionUnreadThreads } from "@/hooks/useOpenItemsUnread";
 import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 import { sessionQueryOptions, useActiveRootSessionId } from "@/hooks/useSession";
 import { stateAsOf } from "@/hooks/useSessionPullRequests";
@@ -7619,6 +7621,9 @@ function ConversationRowImpl({
     isActive,
   );
   const canMarkUnread = !unread;
+  // Items with agent replies the viewer hasn't read: a dot, but not on the
+  // open session's row, whose header already shows them.
+  const unreadThreads = useSessionUnreadThreads(conversation.id);
   // Drafts share the row's trailing indicator slot, but the active session's
   // composer already makes its draft visible. Live session state wins while
   // present; otherwise only an inactive row needs the draft marker.
@@ -7888,6 +7893,7 @@ function ConversationRowImpl({
             <span className="sr-only"> nested {familyMenuCount === 1 ? "agent" : "agents"}</span>
           </span>
         )}
+        <SidebarUnreadDot count={isActive ? 0 : unreadThreads} />
       </div>
       {/* Row 2: the "Show" metadata, each part omitted when it has no value. */}
       <SessionMetaLine
