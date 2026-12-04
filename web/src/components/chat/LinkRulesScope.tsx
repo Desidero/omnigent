@@ -10,6 +10,7 @@ import {
   LinkRuleMatchersContext,
   type SessionGitRepository,
 } from "@/lib/linkRules";
+import { LinkTargetResolverContext, createLinkTargetResolver } from "@/lib/linkTargets";
 
 function originOf(url: string | null | undefined): string | null {
   if (!url) return null;
@@ -68,7 +69,10 @@ function useSessionGitRepository(sessionId: string | null): SessionGitRepository
   }, [serialized]);
 }
 
-/** Compiles the user's link rules for the transcript of `sessionId`. */
+/**
+ * Compiles the user's link rules for the transcript of `sessionId`, and the
+ * same rules in reverse to show the links it carries.
+ */
 export function LinkRulesScope({
   sessionId,
   children,
@@ -82,7 +86,15 @@ export function LinkRulesScope({
     () => compileLinkRules(settings?.rules ?? [], repository),
     [settings, repository],
   );
+  const resolveLinkTarget = useMemo(
+    () => createLinkTargetResolver(settings?.rules ?? [], repository, window.location.origin),
+    [settings, repository],
+  );
   return (
-    <LinkRuleMatchersContext.Provider value={matchers}>{children}</LinkRuleMatchersContext.Provider>
+    <LinkRuleMatchersContext.Provider value={matchers}>
+      <LinkTargetResolverContext.Provider value={resolveLinkTarget}>
+        {children}
+      </LinkTargetResolverContext.Provider>
+    </LinkRuleMatchersContext.Provider>
   );
 }

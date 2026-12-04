@@ -131,15 +131,18 @@ describe("a stored item's chip", () => {
       }),
     ]);
     renderChip("Read the drafts on [L1].", index);
-    fireEvent.click(await screen.findByRole("button", { name: /Show item L1/ }));
+    // A link label's chip names the page it pins.
+    fireEvent.click(await screen.findByRole("button", { name: /Show link L1, Upstream drafts/ }));
 
     const summary = await screen.findByTestId("stored-item-summary");
     expect(summary.textContent).toContain("Upstream drafts");
-    const link = within(summary).getByRole("link", { name: "https://claude.ai/artifact/abc" });
+    expect(summary.textContent).toContain("https://claude.ai/artifact/abc");
+    const link = within(summary).getByRole("link", { name: "Artifact" });
     expect((link as HTMLAnchorElement).href).toBe("https://claude.ai/artifact/abc");
     expect((link as HTMLAnchorElement).target).toBe("_blank");
     // The card's age is when the item was raised in the store.
-    expect(screen.getByText(/L1/, { selector: "span.font-mono" }).parentElement?.textContent).toBe(
+    const labels = screen.getAllByText("L1", { selector: "span.font-mono" });
+    expect(labels.map((label) => label.parentElement?.textContent)).toContain(
       "L1 · Raised 11h ago",
     );
     const context = screen.getByTestId("item-chat-context") as HTMLDetailsElement;
