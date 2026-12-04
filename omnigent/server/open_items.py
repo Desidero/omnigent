@@ -21,6 +21,9 @@ Routes, under ``/v1``:
 * ``POST /sessions/{session_id}/open-items/import`` stores items written in the
   chat under their own labels (edit access), so chat labels written before the
   store, or by an agent without the tools, join the list and are never reused.
+* ``GET`` and ``POST /sessions/{session_id}/open-items/reads`` read and record
+  when the caller last saw each item's thread (read access), so the web marks
+  the agent's replies they have not seen. Per person, and announced to no one.
 """
 
 from __future__ import annotations
@@ -39,6 +42,7 @@ from omnigent.entities import Conversation
 from omnigent.entities.open_items import (
     BATCH_KEY_MAX_CHARS,
     IDEMPOTENCY_KEY_MAX_CHARS,
+    ITEMS_PER_SESSION,
     LIST_PAGE_MAX,
     RAISE_BATCH_MAX,
     REPLY_MAX_CHARS,
@@ -51,6 +55,8 @@ from omnigent.entities.open_items import (
     normalize_new_item,
     normalize_topic_slug,
     page_items,
+    parse_label,
+    seen_with_own_replies,
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import (
@@ -136,6 +142,20 @@ class OpenItemsImportRequest(BaseModel):
 
     items: list[dict[str, Any]] = Field(min_length=1, max_length=RAISE_BATCH_MAX)
     idempotency_key: str = Field(min_length=1, max_length=BATCH_KEY_MAX_CHARS)
+
+
+class OpenItemSeen(BaseModel):
+    """The latest reply of one item's thread a person was shown."""
+
+    label: str = Field(min_length=2, max_length=4)
+    # Epoch seconds: the shown reply's ``at``.
+    at: int = Field(ge=0)
+
+
+class OpenItemsSeenRequest(BaseModel):
+    """Threads a person has seen, e.g. by expanding an item or "Mark all read"."""
+
+    seen: list[OpenItemSeen] = Field(min_length=1, max_length=ITEMS_PER_SESSION)
 
 
 def _require_store(conversation_store: ConversationStore) -> OpenItemsStore:
@@ -451,5 +471,37 @@ def create_open_items_router(
             )
         await _publish(store, session.id, [r.label for r in results if r.item is not None])
         return {"items": _changed_json(results)}
+
+    async def _seen_reply(
+        store: OpenItemsStore, session_id: str, reader: str, seen: dict[str, int]
+    ) -> dict[str, Any]:
+        items = await asyncio.to_thread(store.list_items, session_id)
+        local = reader == RESERVED_USER_LOCAL
+        return {"seen": seen_with_own_replies(items, seen, reader, local=local)}
+
+    @router.get("/sessions/{session_id}/open-items/reads")
+    async def list_open_item_reads(request: Request, session_id: str) -> dict[str, Any]:
+        """When the caller last saw each item's thread; their own replies count."""
+        session = await _session(request, session_id, LEVEL_READ)
+        store = _require_store(conversation_store)
+        reader = get_user_id(request, auth_provider) or RESERVED_USER_LOCAL
+        seen = await asyncio.to_thread(store.seen, session.id, reader)
+        return await _seen_reply(store, session.id, reader, seen)
+
+    @router.post("/sessions/{session_id}/open-items/reads")
+    async def mark_open_items_read(
+        request: Request, session_id: str, body: OpenItemsSeenRequest
+    ) -> dict[str, Any]:
+        """Record threads the caller has seen; read access, and no event."""
+        session = await _session(request, session_id, LEVEL_READ)
+        store = _require_store(conversation_store)
+        reader = get_user_id(request, auth_provider) or RESERVED_USER_LOCAL
+        with _item_errors():
+            wanted: dict[str, int] = {}
+            for entry in body.seen:
+                label = format_label(*parse_label(entry.label))
+                wanted[label] = max(wanted.get(label, 0), entry.at)
+            seen = await asyncio.to_thread(store.mark_seen, session.id, reader, wanted)
+        return await _seen_reply(store, session.id, reader, seen)
 
     return router
