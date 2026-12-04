@@ -15,6 +15,11 @@ export interface SandboxModelOptions {
   /** "unsupported": the provider is certain no model can serve the harness. */
   status: "ready" | "empty" | "unavailable" | "unconfigured" | "unsupported";
   error?: string;
+  /** Why an `unconfigured` preview has no rows: "harness_catalog_unavailable" when
+   *  the workspace serves the harness but the server cannot list its rows. */
+  reason?: string;
+  /** With that reason, the model ids the workspace serves the harness. */
+  served_models?: string[];
 }
 
 // Picker previews are reused for 5 min; the selected agent polls separately.
