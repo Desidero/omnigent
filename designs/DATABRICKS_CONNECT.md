@@ -76,6 +76,15 @@ Refresh: `databricks_identity.resolve_databricks_access_token(user_id)` mirrors
 the workspace token endpoint using the stored refresh token, persist with
 `update_secret`, return a valid token or `None`.
 
+Concurrent requests for one user share one refresh (within a server process):
+the others wait, then re-read the stored connection. A refresh the token
+endpoint refuses (HTTP 400 or 401: the refresh token expired or was revoked)
+is not sent again for a minute. On the sandbox owner path
+(`resolve_databricks_token(..., raise_on_rejected_refresh=True)`) it raises
+`DatabricksReconnectRequired`, so the user is told to reconnect Databricks
+instead of being told to connect it; other callers still get `None`. How long
+a refresh token lasts is the OAuth app integration's refresh token lifetime.
+
 ## Credential broker
 
 `GET /v1/hosts/{host_id}/databricks-credential` (new `routes/host_databricks.py`,
