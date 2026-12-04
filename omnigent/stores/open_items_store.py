@@ -3,7 +3,8 @@
 Items are rows of ``open_items_entries``, keyed by session, kind and number,
 so an item's label is part of its key. ``open_items_heads`` holds one row per
 session and kind with the next number to allocate, plus a session row (kind
-0) counting the session's items. A raise locks the session row, then the
+0) counting the session's items. ``open_items_reads`` holds, per person and
+item, when they last saw its thread. A raise locks the session row, then the
 kind's row, so two raises in one session never get the same label while
 other sessions don't wait. A raise carries an idempotency key per item, so a
 retried raise returns the labels its first attempt allocated.
@@ -16,7 +17,7 @@ and a fork starts with none.
 from __future__ import annotations
 
 import threading
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -146,6 +147,20 @@ class SqlOpenItemHead(OpenItemsBase):
     next_number: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
+class SqlOpenItemRead(OpenItemsBase):
+    """When a person last saw an item's thread: the latest reply they were shown."""
+
+    __tablename__ = "open_items_reads"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    kind: Mapped[int] = mapped_column(SmallInteger, primary_key=True, autoincrement=False)
+    number: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    # Unix epoch seconds; never later than when it was written.
+    seen_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
 def delete_open_items_batch(session: Session, conversation_ids: Sequence[str]) -> bool:
     """Delete deleted sessions' heads and up to :data:`DELETE_BATCH` of their items.
 
@@ -160,6 +175,12 @@ def delete_open_items_batch(session: Session, conversation_ids: Sequence[str]) -
         delete(SqlOpenItemHead).where(
             SqlOpenItemHead.workspace_id == workspace_id,
             SqlOpenItemHead.conversation_id.in_(conversation_ids),
+        )
+    )
+    session.execute(
+        delete(SqlOpenItemRead).where(
+            SqlOpenItemRead.workspace_id == workspace_id,
+            SqlOpenItemRead.conversation_id.in_(conversation_ids),
         )
     )
     keys: list[Any] = []
@@ -276,6 +297,10 @@ def _add_reply(
         row.status = STATUSES["answered"]
     elif author == "agent" and row.status == STATUSES["answered"]:
         row.status = STATUSES["open"]
+
+
+def _seen_labels(rows: Iterable[SqlOpenItemRead]) -> dict[str, int]:
+    return {format_label(KIND_BY_CODE[row.kind], row.number): row.seen_at for row in rows}
 
 
 class OpenItemsStore:
@@ -609,7 +634,79 @@ class OpenItemsStore:
 
         return run_write_transaction(self._writes, "record_open_item_replies", write)
 
+    def mark_seen(
+        self, conversation_id: str, user_id: str, seen: Mapping[str, int]
+    ) -> dict[str, int]:
+        """Record that a person saw items' threads up to the given reply times.
+
+        A time only moves forward and is capped at now; labels the session
+        lacks are skipped.
+
+        :param user_id: The person, ``"local"`` in single-user mode.
+        :param seen: Label to the epoch seconds of the latest reply shown.
+        :returns: Every label the person has seen in the session, with its time.
+        """
+        wanted = {}
+        for label, at in seen.items():
+            kind, number = parse_label(label)
+            wanted[(KINDS[kind][0], number)] = at
+        if not wanted:
+            return self.seen(conversation_id, user_id)
+
+        def write(session: Session) -> dict[str, int]:
+            workspace_id = current_workspace_id()
+            now = now_epoch()
+            present = {
+                (kind, number)
+                for kind, number in session.execute(
+                    select(SqlOpenItem.kind, SqlOpenItem.number).where(
+                        SqlOpenItem.workspace_id == workspace_id,
+                        SqlOpenItem.conversation_id == conversation_id,
+                        tuple_(SqlOpenItem.kind, SqlOpenItem.number).in_(list(wanted)),
+                    )
+                )
+            }
+            rows = {
+                (row.kind, row.number): row
+                for row in self._read_rows(session, conversation_id, user_id)
+            }
+            for kind, number in present:
+                at = min(wanted[(kind, number)], now)
+                row = rows.get((kind, number))
+                if row is None:
+                    row = rows[(kind, number)] = SqlOpenItemRead(
+                        workspace_id=workspace_id,
+                        conversation_id=conversation_id,
+                        user_id=user_id,
+                        kind=kind,
+                        number=number,
+                        seen_at=at,
+                    )
+                    session.add(row)
+                elif row.seen_at < at:
+                    row.seen_at = at
+            return _seen_labels(rows.values())
+
+        return run_write_transaction(self._writes, "mark_open_items_seen", write)
+
     # ── Reads ─────────────────────────────────────────
+
+    @staticmethod
+    def _read_rows(session: Session, conversation_id: str, user_id: str) -> list[SqlOpenItemRead]:
+        return list(
+            session.execute(
+                select(SqlOpenItemRead).where(
+                    SqlOpenItemRead.workspace_id == current_workspace_id(),
+                    SqlOpenItemRead.conversation_id == conversation_id,
+                    SqlOpenItemRead.user_id == user_id,
+                )
+            ).scalars()
+        )
+
+    def seen(self, conversation_id: str, user_id: str) -> dict[str, int]:
+        """When the person last saw each item's thread, by label; unseen items are left out."""
+        with self._reads("list_open_items_seen") as session:
+            return _seen_labels(self._read_rows(session, conversation_id, user_id))
 
     def list_items(self, conversation_id: str) -> list[OpenItem]:
         """Every item of the session in label order; the session cap bounds them."""
