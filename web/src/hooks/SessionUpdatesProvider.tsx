@@ -67,6 +67,7 @@ import {
   listReconcileTargets,
   projectNamesResolver,
 } from "@/lib/listReconcileTargets";
+import { applyUnreadFrame, clearUnreadFor } from "@/lib/openItemsUnread";
 import { resolveModalHost, sessionRoutingHostId } from "@/lib/sessionHost";
 import { sessionVisibility } from "@/lib/sessionVisibility";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
@@ -625,6 +626,9 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           refreshProjects();
           void queryClient.invalidateQueries({ queryKey: ["project-config"] });
           return;
+        case "open_items_unread":
+          applyUnreadFrame(queryClient, frame.unread);
+          return;
         case "access_changed":
           // The server decides whether the session now belongs in Shared.
           reconciler.schedule();
@@ -668,6 +672,11 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           noteStreamPendingState(frame.items);
           syncCommentsFingerprints(frame.items);
           if (frame.type === "snapshot") {
+            // Counts of unread replies follow a snapshot only for sessions that have some.
+            clearUnreadFor(
+              queryClient,
+              frame.items.map((item) => item.id),
+            );
             // A snapshot restates the full watch-set, so fingerprints for
             // sessions outside it are de-watched leftovers — prune them to
             // keep the map bounded. A pruned session that re-enters the

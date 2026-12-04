@@ -1,7 +1,7 @@
 // How unread agent replies on open items look: the header button's badge, an
-// item row's marker, the chat chip's dot, a new reply's highlight and the
-// panel's "New" chip. Kept in one place so the look can change without
-// touching the read-state logic. Blue (`session-active`) is theirs: amber
+// item row's marker, the chat chip's dot, a new reply's highlight, the
+// panel's "New" chip, and the sidebar's row dot and button dot. Kept in one
+// place so the look can change without touching the read-state logic. Blue (`session-active`) is theirs: amber
 // already marks the latest reply's items and drafts, pink the open count.
 
 import { cn } from "@/lib/utils";
@@ -137,3 +137,38 @@ export function UnreadHeadingNote({ count }: { count: number }) {
 }
 
 export const MARK_ALL_READ_LABEL = "Mark all read";
+
+/** "N threads with new replies", as a sidebar row says it. */
+export function threadsWithNewRepliesText(count: number): string {
+  return `${count} ${count === 1 ? "thread" : "threads"} with new replies`;
+}
+
+/**
+ * A sidebar row's dot after the title while some of the session's items have
+ * new agent replies; how many is in its name and tooltip. The size of the
+ * row's unseen-messages dot, in the replies' blue.
+ */
+export function SidebarUnreadDot({ count }: { count: number }) {
+  if (count === 0) return null;
+  const text = threadsWithNewRepliesText(count);
+  return (
+    <span
+      role="img"
+      aria-label={text}
+      title={text}
+      data-testid="session-row-unread"
+      className="ml-1.5 size-1.5 shrink-0 rounded-full bg-session-active"
+    />
+  );
+}
+
+/** The dot on the collapsed sidebar's button while another session has new replies. */
+export function SidebarButtonDot() {
+  return (
+    <span
+      aria-hidden="true"
+      data-testid="sidebar-button-unread"
+      className="absolute -top-1 -right-1 size-2.5 rounded-full bg-session-active ring-2 ring-background"
+    />
+  );
+}
