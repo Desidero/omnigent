@@ -25,9 +25,9 @@ rule before it is stored.
   path or credentials, and a list holds one rule per host. The module also
   picks the rule a session's repository uses (its host, else the provider the
   server resolved), shared with the agent instructions.
-- A rule of the earlier github kind reads as the GitHub git rule and is
-  stored in the new form on the next write; the validator accepts it on input
-  until 0.22.0.
+- A stored rule of the earlier github kind reads as the GitHub git rule and
+  is stored in the new form on the next write; input (PUT /v1/link-rules)
+  refuses it.
 - The rules are the {"kind": "link_rules", "name": "default"} shared
   preference, a JSON array in a string that the preference layer validates
   and stores in a canonical form. null restores the defaults.
@@ -46,10 +46,10 @@ feat/git-ref-notation; drop this copy once they merge.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- docs/chat-link-rules.md                      | 108 +++
+ docs/chat-link-rules.md                      | 109 +++
  docs/shared-preferences-api.md               |  11 +-
  feature-map/preferences.md                   |  11 +
- omnigent/link_rules.py                       | 735 +++++++++++++++++++
+ omnigent/link_rules.py                       | 744 +++++++++++++++++++
  omnigent/preference_sync.py                  |  10 +-
  omnigent/preferences.py                      |  26 +-
  omnigent/server/API.md                       |  44 ++
@@ -58,10 +58,10 @@ Signed-off-by: Desidero <desidero@gmail.com>
  omnigent/server/schemas.py                   |  51 ++
  omnigent/stores/preference_store/__init__.py |  40 +
  openapi.json                                 | 219 ++++++
- tests/server/routes/test_link_rules.py       | 222 ++++++
+ tests/server/routes/test_link_rules.py       | 235 ++++++
  tests/stores/test_preference_store.py        |  29 +-
- tests/test_link_rules.py                     | 356 +++++++++
- 15 files changed, 1994 insertions(+), 13 deletions(-)
+ tests/test_link_rules.py                     | 361 +++++++++
+ 15 files changed, 2022 insertions(+), 13 deletions(-)
  create mode 100644 docs/chat-link-rules.md
  create mode 100644 omnigent/link_rules.py
  create mode 100644 tests/server/routes/test_link_rules.py
@@ -69,10 +69,10 @@ Signed-off-by: Desidero <desidero@gmail.com>
 
 diff --git a/docs/chat-link-rules.md b/docs/chat-link-rules.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..4a48f573ac8a3d1b9a8dc03c826347e490e76e7a
+index 0000000000000000000000000000000000000000..a5a538db945f88705ec601e11f79d40c59749a59
 --- /dev/null
 +++ b/docs/chat-link-rules.md
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,109 @@
 +# Chat link rules
 +
 +Link rules turn short references in chat messages, such as `BST-2135` or
@@ -110,8 +110,9 @@ index 0000000000000000000000000000000000000000..4a48f573ac8a3d1b9a8dc03c826347e4
 +
 +A rule saved with the old `github` kind (before `git` rules) is read as the
 +GitHub `git` rule for `github.com`, and stored in the new form the next time
-+the list is saved. The validator still accepts `{"kind": "github"}` on input,
-+with no `provider` or `host`; that is deprecated and goes in 0.22.0.
++the list is saved. Input no longer takes the old kind: `PUT /v1/link-rules`
++and `sys_link_rules` refuse a `{"kind": "github"}` rule; send a `git` rule with
++`provider` `github` instead.
 +
 +### Patterns
 +
@@ -242,10 +243,10 @@ index d88ae6c34f920f47bc60a089b26616a7d367b30d..b7b264b23736521bb04ff6ee44a6eac6
  resolving conflicts, or continuing with temporary defaults. The API above can
 diff --git a/omnigent/link_rules.py b/omnigent/link_rules.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..de9a44b83da787a34a4b1b51a024583ae98a593d
+index 0000000000000000000000000000000000000000..73766f180d26a5dc0c522391355484e40086f508
 --- /dev/null
 +++ b/omnigent/link_rules.py
-@@ -0,0 +1,735 @@
+@@ -0,0 +1,744 @@
 +"""Chat link rules: short references in chat messages that render as links.
 +
 +Each viewer's browser runs the rules on every message, and agents can write
@@ -290,7 +291,7 @@ index 0000000000000000000000000000000000000000..de9a44b83da787a34a4b1b51a024583a
 +BUILTIN_KINDS = frozenset({LinkRuleKind.GIT, LinkRuleKind.SESSION})
 +# The single-rule kind each list may hold once.
 +SINGLE_KINDS = frozenset({LinkRuleKind.SESSION})
-+# @deprecated The pre-``git`` kind, read as the GitHub ``git`` rule. Remove in 0.22.0.
++# The pre-``git`` kind: a stored rule of it reads as the GitHub ``git`` rule; input refuses it.
 +LEGACY_GITHUB_KIND = "github"
 +
 +
@@ -732,14 +733,14 @@ index 0000000000000000000000000000000000000000..de9a44b83da787a34a4b1b51a024583a
 +    return folded
 +
 +
-+def validate_link_rule(raw: object) -> LinkRule:
++def validate_link_rule(raw: object, *, read_stored: bool = False) -> LinkRule:
 +    """Validate one rule from the wire.
-+
-+    A rule of the old ``github`` kind is read as the GitHub ``git`` rule.
 +
 +    :param raw: A mapping with ``name``, ``kind``, ``pattern``, ``url`` and
 +        ``enabled``, plus ``provider`` and ``host`` for a ``git`` rule; built-in
 +        kinds may omit ``pattern``.
++    :param read_stored: The rule was read from storage, where the old ``github``
++        kind may remain: it is read as the GitHub ``git`` rule. Input refuses it.
 +    :returns: The rule, with its name trimmed and its host lower-cased.
 +    :raises LinkRuleError: Naming the field at fault.
 +    """
@@ -755,6 +756,11 @@ index 0000000000000000000000000000000000000000..de9a44b83da787a34a4b1b51a024583a
 +    if len(name) > MAX_NAME_LENGTH:
 +        raise LinkRuleError(f"name: longer than {MAX_NAME_LENGTH} characters")
 +    legacy_github = raw.get("kind") == LEGACY_GITHUB_KIND
++    if legacy_github and not read_stored:
++        raise LinkRuleError(
++            f"{name}: kind: the old github kind is no longer accepted; "
++            "send a git rule with provider github and host github.com"
++        )
 +    try:
 +        kind = LinkRuleKind.GIT if legacy_github else LinkRuleKind(raw.get("kind"))
 +    except ValueError:
@@ -800,10 +806,11 @@ index 0000000000000000000000000000000000000000..de9a44b83da787a34a4b1b51a024583a
 +    )
 +
 +
-+def validate_link_rules(raw: object) -> tuple[LinkRule, ...]:
++def validate_link_rules(raw: object, *, read_stored: bool = False) -> tuple[LinkRule, ...]:
 +    """Validate a whole rule list.
 +
 +    :param raw: A list of rule mappings.
++    :param read_stored: The list was read from storage (see :func:`validate_link_rule`).
 +    :returns: The rules in order.
 +    :raises LinkRuleError: On a bad rule, too many rules, a repeated name, two
 +        ``git`` rules for one host, or a ``session`` rule listed twice.
@@ -812,7 +819,7 @@ index 0000000000000000000000000000000000000000..de9a44b83da787a34a4b1b51a024583a
 +        raise LinkRuleError("link rules must be a list")
 +    if len(raw) > MAX_RULES:
 +        raise LinkRuleError(f"at most {MAX_RULES} link rules")
-+    rules = tuple(validate_link_rule(entry) for entry in raw)
++    rules = tuple(validate_link_rule(entry, read_stored=read_stored) for entry in raw)
 +    seen: set[str] = set()
 +    singles: set[LinkRuleKind] = set()
 +    hosts: set[str] = set()
@@ -835,6 +842,9 @@ index 0000000000000000000000000000000000000000..de9a44b83da787a34a4b1b51a024583a
 +def parse_link_rules_json(value: str) -> tuple[LinkRule, ...]:
 +    """Parse and validate the stored JSON form.
 +
++    A stored rule of the old ``github`` kind reads as the GitHub ``git`` rule, and
++    is written in the new form the next time the list is saved.
++
 +    :param value: A JSON array of rules, as :func:`encode_link_rules` writes it.
 +    :returns: The rules.
 +    :raises LinkRuleError: If the JSON is malformed or a rule is invalid.
@@ -843,7 +853,7 @@ index 0000000000000000000000000000000000000000..de9a44b83da787a34a4b1b51a024583a
 +        raw = json.loads(value)
 +    except ValueError as exc:
 +        raise LinkRuleError(f"link rules must be a JSON array: {exc}") from None
-+    return validate_link_rules(raw)
++    return validate_link_rules(raw, read_stored=True)
 +
 +
 +def encode_link_rules(rules: Iterable[LinkRule]) -> str:
@@ -1081,10 +1091,10 @@ index 97160f0feb0ee6da8db2511c1e80b34af93b530f..9a56f2fd0528d5b9f6df41287a8d4456
  
      def with_value(self, key: PreferenceKey, value: PreferenceValue) -> PreferenceLayer:
 diff --git a/omnigent/server/API.md b/omnigent/server/API.md
-index c0b34baa3ea5b99f1c3277ecd155fe232c347e17..98417a47555416e55545bf511d902c17cb545631 100644
+index 706c8bacf9df3f73dee5b0840b775f48c72deaa9..f1226f5e53c537ae69e577be0b1ce10b8b06c9ed 100644
 --- a/omnigent/server/API.md
 +++ b/omnigent/server/API.md
-@@ -1726,6 +1726,50 @@ Updated clients preserve later bubbles when that older server's receipt arrives.
+@@ -1775,6 +1775,50 @@ matching decision; it does not prove that the named submission executed.
  
  ---
  
@@ -1125,8 +1135,8 @@ index c0b34baa3ea5b99f1c3277ecd155fe232c347e17..98417a47555416e55545bf511d902c17
 +```
 +
 +`rules` is the whole list; `null` removes the saved rules so the defaults apply.
-+A `{"kind": "github"}` rule is still accepted and stored as the GitHub `git`
-+rule (deprecated; removal in 0.22.0).
++A rule of the old `{"kind": "github"}` form is refused (422); a stored one is
++read as the GitHub `git` rule and saved in the new form by the next write.
 +Returns 422 with the rule and field at fault when a rule fails validation, and
 +409 when `expected_version` is stale or the server has no shared preferences.
 +
@@ -1136,10 +1146,10 @@ index c0b34baa3ea5b99f1c3277ecd155fe232c347e17..98417a47555416e55545bf511d902c17
  
  - `PUT /api/agents/{id}` — update agent (new bundle)
 diff --git a/omnigent/server/app.py b/omnigent/server/app.py
-index 0f35a6461773956926028d49806405cc07e21a20..b66af41276519e5fc0148eb440450bcfbf87cc7b 100644
+index cf2b9aeacf05ad95d9ca10c3f17030256f17e8f1..7fc8beb80b307a6902b2480afec053c8d56e783c 100644
 --- a/omnigent/server/app.py
 +++ b/omnigent/server/app.py
-@@ -147,7 +147,10 @@ from omnigent.server.routes.imports import create_imports_router
+@@ -162,7 +162,10 @@ from omnigent.server.routes.imports import create_imports_router
  from omnigent.server.routes.inbox_items import create_inbox_items_router
  from omnigent.server.routes.memory import create_memory_router
  from omnigent.server.routes.policy_registry import create_policy_registry_router
@@ -1151,7 +1161,7 @@ index 0f35a6461773956926028d49806405cc07e21a20..b66af41276519e5fc0148eb440450bcf
  from omnigent.server.routes.proactive_agent_admin import create_proactive_agent_admin_router
  from omnigent.server.routes.proactive_agent_settings import (
      create_proactive_agent_settings_router,
-@@ -4665,6 +4668,11 @@ def create_app(
+@@ -5064,6 +5067,11 @@ def create_app(
              prefix="/v1",
              tags=["preferences"],
          )
@@ -1332,10 +1342,10 @@ index ddf4951555e57a06bedcc6475d5baac519dadf86..3adf90bd1f5c2617bffe633303e2b2f9
 +
 +    return router
 diff --git a/omnigent/server/schemas.py b/omnigent/server/schemas.py
-index a97af6f035d210cd7d05d26985e51929e1257237..a60ede9345fd1c06a5ec2acf869a0130f3051ba2 100644
+index ba9d32340d8a38ffa5e49b5526801c271a16b74d..98e6fe2668d889edff098b81ac38fbe2b2fb1749 100644
 --- a/omnigent/server/schemas.py
 +++ b/omnigent/server/schemas.py
-@@ -6439,6 +6439,57 @@ class SessionTitleInstructionsResponse(BaseModel):
+@@ -6454,6 +6454,57 @@ class SessionTitleInstructionsResponse(BaseModel):
      max_chars: int
  
  
@@ -1457,10 +1467,10 @@ index 4ed3d82cba790038c63f3f605ccc869aad079dbb..6b31e317e7b82642e953e4aebfc5b8d9
 +            return None
 +        cursor = page.next_cursor
 diff --git a/openapi.json b/openapi.json
-index 006b2f2d8ccb6b9a0688895ce619500cdfb05fe0..e4ff5ba87d0d8e04a2ea003eeaa839436800963d 100644
+index d98d1647c39fe6355470b4acc077eb1088b9fa12..4d51523bde6d4cb4e1be3a30bb13d24c51cadaae 100644
 --- a/openapi.json
 +++ b/openapi.json
-@@ -4691,6 +4691,163 @@
+@@ -4720,6 +4720,163 @@
          "title": "LaunchRunnerRequest",
          "type": "object"
        },
@@ -1624,7 +1634,7 @@ index 006b2f2d8ccb6b9a0688895ce619500cdfb05fe0..e4ff5ba87d0d8e04a2ea003eeaa83943
        "LiveMCPServerStatus": {
          "description": "One MCP server's connection inside a session's running harness.",
          "properties": {
-@@ -20074,6 +20231,68 @@
+@@ -20762,6 +20919,68 @@
          ]
        }
      },
@@ -1695,10 +1705,10 @@ index 006b2f2d8ccb6b9a0688895ce619500cdfb05fe0..e4ff5ba87d0d8e04a2ea003eeaa83943
          "operationId": "gateway_v1_mcp__service_id__post",
 diff --git a/tests/server/routes/test_link_rules.py b/tests/server/routes/test_link_rules.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..48f08ddc771eb202123eaf86d84f2e507fbc1eea
+index 0000000000000000000000000000000000000000..7cd55049a9dbf11f1b074509f6887fa304ab7beb
 --- /dev/null
 +++ b/tests/server/routes/test_link_rules.py
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,235 @@
 +"""``/v1/link-rules``: the caller's chat link rules over shared preferences."""
 +
 +import json
@@ -1899,15 +1909,31 @@ index 0000000000000000000000000000000000000000..48f08ddc771eb202123eaf86d84f2e50
 +        assert refused.status_code == 409
 +
 +
-+async def test_a_rule_of_the_old_github_kind_is_saved_as_the_github_git_rule(client_factory):
-+    """The old kind is still accepted on input and comes back in the new form."""
++async def test_a_rule_of_the_old_github_kind_is_refused_but_read_when_stored(client_factory):
++    """Input refuses the old kind; a stored one reads as the GitHub git rule."""
 +    async with client_factory() as client:
-+        saved = await client.put(
++        refused = await client.put(
 +            "/v1/link-rules",
 +            headers=ALICE,
 +            json={"rules": [{"name": "GitHub", "kind": "github"}], "expected_version": 0},
 +        )
-+        assert saved.status_code == 200, saved.text
++        assert refused.status_code == 422
++        assert "old github kind" in refused.text
++        identity = (await client.get("/v1/preferences/shared", headers=ALICE)).json()["identity"]
++        stored = await client.post(
++            "/v1/preferences/shared/operations",
++            headers=ALICE,
++            json={
++                "protocol_version": 1,
++                "identity": identity,
++                "operation_id": "00000000-0000-4000-8000-000000000002",
++                "installation_id": "web-test",
++                "key": {"kind": "link_rules", "name": "default"},
++                "expected_version": 0,
++                "value": '[{"name":"GitHub","kind":"github","pattern":"","enabled":true}]',
++            },
++        )
++        assert stored.status_code < 300, stored.text
 +        expected = {
 +            "name": "GitHub",
 +            "kind": "git",
@@ -1917,10 +1943,7 @@ index 0000000000000000000000000000000000000000..48f08ddc771eb202123eaf86d84f2e50
 +            "url": None,
 +            "enabled": True,
 +        }
-+        assert saved.json()["rules"] == [expected]
-+        shared = (await client.get("/v1/preferences/shared", headers=ALICE)).json()
-+        [entry] = [item for item in shared["entries"] if item["key"]["kind"] == "link_rules"]
-+        assert '"kind":"git"' in entry["value"] and '"github"' in entry["value"]
++        assert (await client.get("/v1/link-rules", headers=ALICE)).json()["rules"] == [expected]
 diff --git a/tests/stores/test_preference_store.py b/tests/stores/test_preference_store.py
 index 51f8cb60d1bf0cc1b0781ffc6d683f555c7c5804..f3a90812187730fd7ac7d4830fda1cfd56d4a7ca 100644
 --- a/tests/stores/test_preference_store.py
@@ -1967,10 +1990,10 @@ index 51f8cb60d1bf0cc1b0781ffc6d683f555c7c5804..f3a90812187730fd7ac7d4830fda1cfd
 +    assert read_preference_entry(store, missing, user_id="alice") is None
 diff --git a/tests/test_link_rules.py b/tests/test_link_rules.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..047c148ad0b671abf4bdb43e7c3e51657986d852
+index 0000000000000000000000000000000000000000..448decea652fcb4e0585a1dd1e1bfb6b3ef01ea7
 --- /dev/null
 +++ b/tests/test_link_rules.py
-@@ -0,0 +1,356 @@
+@@ -0,0 +1,361 @@
 +"""Chat link rules: the pattern compiler, URL template check and stored form."""
 +
 +import json
@@ -2200,7 +2223,12 @@ index 0000000000000000000000000000000000000000..047c148ad0b671abf4bdb43e7c3e5165
 +        assert display["display_name"] == notation.display_name
 +
 +
-+# ─── The old github kind (accepted on input until 0.22.0) ────
++# ─── The old github kind (read from stored rules only) ────
++
++
++def test_input_refuses_an_old_github_rule():
++    with pytest.raises(LinkRuleError, match="old github kind is no longer accepted"):
++        validate_link_rules([{"name": "GitHub", "kind": "github"}])
 +
 +
 +def test_an_old_github_rule_is_read_as_the_github_git_rule():

@@ -1,14 +1,15 @@
 # pr-watch
 
 Needs: none
-Covers: b19a4904fa7d51ed
+Covers: 97f1d3cebefe41ba
 
 A session watches its pull requests: while it is idle, the server wakes it with
 one message about failed checks, comments and reviews from the repository's
 owners, members and collaborators, and merge conflicts, until each PR is green,
 merged or closed. Chosen from **Watch PRs** in the composer bar (all of the
 session's PRs, or single ones) or **Watch until green** in the Pull Requests
-panel.
+panel. Upstream's new pull request page (`pull_requests_v2`) has no
+**Watch until green** switch yet; the composer's **Watch PRs** works with it.
 
 - **Turn on:** `OMNIGENT_FEATURES=pr_watch` on the server (off by default). `OMNIGENT_PR_WATCH_INTERVAL_S` (90, at least 15) and `OMNIGENT_PR_WATCH_MAX_WAKES` (10, at most 50) tune it.
 - **Docs:** [PR watch](../../feature-map/pr-watch.md).

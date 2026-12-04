@@ -1,7 +1,7 @@
 # claude-sdk-web-tools
 
 Needs: none
-Covers: afc8cfea9604c457
+Covers: 472c0113e5a1888a
 
 claude-sdk agents can use Claude Code's own WebSearch and WebFetch.
 

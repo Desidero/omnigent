@@ -1,7 +1,7 @@
 # databricks-sandbox-model-catalog
 
 Needs: none
-Covers: b2af17f311709c89
+Covers: f75aaee38238b98f
 
 With a Databricks sandbox selected, New Chat lists the models the signed-in
 user's own workspace serves for the chosen harness (Claude Code, Claude SDK,
@@ -25,7 +25,7 @@ is kept after launch instead of being reset to Default.
 - The Databricks launcher lists with the owner's own token, only in its pinned workspace (another workspace is refused), and only for claude-native, claude-sdk, codex-native and pi-native.
 - Every row is one the harness's own picker reports in the sandbox: Claude Code its Opus, Sonnet and Haiku alias pins (`[1m]` launch spelling); Codex only rows of the installed Codex's `model/list` that the workspace serves (no Codex: no listing); Pi the ids its launch renders from `list_databricks_pi_models`.
 - An answered listing with no Claude or Codex model raises `NoReachableModels` for those harnesses; Pi's empty listing stays advisory.
-- Pi lists ready `llm/v1/chat` serving endpoints on `omnigent-completions` and drops models the MLflow catalog says cannot call tools; `gpt-oss` and Gemini 2.5 stay excluded.
+- Pi lists ready `llm/v1/chat` serving endpoints on `omnigent-completions` and drops models the MLflow catalog says cannot call tools; `gpt-oss` and Gemini 2.5 stay excluded. A Gemini model whose listing advertises the Gemini wire keeps upstream's native Gemini route under `omnigent-mlflow` ([#15356](https://github.com/omnigent-ai/omnigent/pull/15356)), so its row id is the same.
 
 ## Key code
 

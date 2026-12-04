@@ -1,7 +1,7 @@
 # transcript-hold-position
 
 Needs: none
-Covers: 3c358f524b126134
+Covers: ab8b07062c1158b5
 
 Scrolled up in a transcript, you keep your place while rows above you change
 height: a reply still streaming, a tool group settling, an image loading,
@@ -20,7 +20,9 @@ an iPhone, waits until the touch has ended.
 - The held row is the first row fully inside the viewport, else the topmost row crossing it (one row taller than the view); when no row from the previous hold intersects the viewport, nothing moves.
 - The hold is the only in-list correction: react-virtual's own per-row scroll adjustment stays off for the whole life of the list, so no height change is counted twice, and content above the list is compensated separately from list-relative offsets.
 - A row that a history page renamed is held by its bottom edge for that page only; a row re-keyed with the same content moves nothing.
-- Unchanged from upstream: follow-tail at the bottom, the lock release and synchronous row measurement when a history page is prepended, the mount-time restore (no hold while it is pinning) and native-find mode.
+- Undelivered copies are not held while any other row is mounted (they can stay at the top across a page); when they were the only rows, they are held only across a page that lands above them, as upstream does.
+- Nothing is held in a switched-to conversation's first commit (the viewport handoff places it) or while the mount-time restore pins, except a history page landing during the restore, which is held in its commit as upstream holds it.
+- Unchanged from upstream: follow-tail at the bottom, the lock release and synchronous row measurement when a history page is prepended, the above-list offset compensation and native-find mode.
 
 ## Key code
 

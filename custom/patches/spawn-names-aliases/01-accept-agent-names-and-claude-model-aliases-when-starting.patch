@@ -31,12 +31,12 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  feature-map/session-orchestration.md   |   4 +
  omnigent/models/model_override.py      |  10 +-
- omnigent/runner/tool_dispatch.py       | 180 +++++++++++++++++++++++--
+ omnigent/runner/tool_dispatch.py       | 189 ++++++++++++++++++++++---
  omnigent/tools/builtins/list_models.py |   6 +-
  omnigent/tools/builtins/spawn.py       |  17 +--
- tests/runner/test_runner_dispatch.py   | 121 +++++++++++++++++
+ tests/runner/test_runner_dispatch.py   | 121 ++++++++++++++++
  tests/test_model_override.py           |   4 +
- 7 files changed, 317 insertions(+), 25 deletions(-)
+ 7 files changed, 319 insertions(+), 32 deletions(-)
 
 diff --git a/feature-map/session-orchestration.md b/feature-map/session-orchestration.md
 index 8c42e5e3dcc3032e357ff168c9c1cb4f5a518a2d..17a75c90f39b29e933f80eb094ed1f854bf31857 100644
@@ -95,10 +95,10 @@ index 31ab182d674f70c02695e25d340677e33e467054..1298dff055eec76dac7242cd08f702f0
              "gateway model."
          )
 diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
-index ad0b2dcfa898c4499d636e1299857d07f715997e..22344eca3e6a12eb4bc4329a3be28d7740f5229a 100644
+index 5d1ff4df2ed7ccf45ed41b95d4ce8c73e5ddef56..649f5446176dd7e326c5a85243ad3e211e2d4dd5 100644
 --- a/omnigent/runner/tool_dispatch.py
 +++ b/omnigent/runner/tool_dispatch.py
-@@ -3065,7 +3065,8 @@ async def _execute_subagent_tool(
+@@ -3098,7 +3098,8 @@ async def _execute_subagent_tool(
              if mismatch is not None:
                  return (
                      f"Error: sys_session_send 'model' rejected for sub-agent "
@@ -108,7 +108,7 @@ index ad0b2dcfa898c4499d636e1299857d07f715997e..22344eca3e6a12eb4bc4329a3be28d77
                  )
              # Family guard first (on the requested id, so the error
              # quotes what the caller sent), then mechanical
-@@ -3799,6 +3800,135 @@ async def _finalize_created_session(
+@@ -3832,6 +3833,137 @@ async def _finalize_created_session(
      return json.dumps(handle)
  
  
@@ -236,15 +236,17 @@ index ad0b2dcfa898c4499d636e1299857d07f715997e..22344eca3e6a12eb4bc4329a3be28d77
 +            host_id=host_id,
 +            json=body,
 +            headers=headers,
-+            timeout=30.0,
++            timeout=_SESSION_CREATE_TIMEOUT,
 +        )
-+    return await server_client.post(endpoint, json=body, headers=headers, timeout=30.0)
++    return await server_client.post(
++        endpoint, json=body, headers=headers, timeout=_SESSION_CREATE_TIMEOUT
++    )
 +
 +
  async def _execute_session_create(
      args: _JsonObject,
      *,
-@@ -3814,7 +3944,8 @@ async def _execute_session_create(
+@@ -3847,7 +3979,8 @@ async def _execute_session_create(
      Two modes, split on the provided argument (exactly one required):
  
      - ``agent_id`` — spawn from an existing agent via the JSON
@@ -254,7 +256,7 @@ index ad0b2dcfa898c4499d636e1299857d07f715997e..22344eca3e6a12eb4bc4329a3be28d77
      - ``config_path`` — upload a NEW agent from local disk (an agent
        config YAML, agent directory, or pre-built ``.tar.gz`` bundle
        inside the caller's working directory) via the multipart
-@@ -3831,7 +3962,9 @@ async def _execute_session_create(
+@@ -3864,7 +3997,9 @@ async def _execute_session_create(
      ``conversation_id``) — unlike named-mode send, it does NOT block on
      the child turn.
  
@@ -265,7 +267,7 @@ index ad0b2dcfa898c4499d636e1299857d07f715997e..22344eca3e6a12eb4bc4329a3be28d77
  
      :param args: Parsed arguments; exactly one of ``agent_id`` /
          ``config_path`` required, ``title`` / ``message`` / ``model`` /
-@@ -3983,6 +4116,7 @@ async def _execute_session_create(
+@@ -4016,6 +4151,7 @@ async def _execute_session_create(
          "title": args.get("title"),
      }
      create_requested = False
@@ -273,7 +275,7 @@ index ad0b2dcfa898c4499d636e1299857d07f715997e..22344eca3e6a12eb4bc4329a3be28d77
      try:
          endpoint = "/v1/sessions" if placement == "child" else "/v1/sessions/orchestrated"
          if placement == "host":
-@@ -4092,14 +4226,20 @@ async def _execute_session_create(
+@@ -4125,21 +4261,20 @@ async def _execute_session_create(
          if project_error is not None:
              return project_error
          create_requested = True
@@ -281,10 +283,17 @@ index ad0b2dcfa898c4499d636e1299857d07f715997e..22344eca3e6a12eb4bc4329a3be28d77
 -            from omnigent.runner.session_requests import post_on_host
 -
 -            resp = await post_on_host(
--                server_client, endpoint, host_id=host_id, json=body, headers=headers, timeout=30.0
+-                server_client,
+-                endpoint,
+-                host_id=host_id,
+-                json=body,
+-                headers=headers,
+-                timeout=_SESSION_CREATE_TIMEOUT,
 -            )
 -        else:
--            resp = await server_client.post(endpoint, json=body, headers=headers, timeout=30.0)
+-            resp = await server_client.post(
+-                endpoint, json=body, headers=headers, timeout=_SESSION_CREATE_TIMEOUT
+-            )
 +        resp = await _post_session_create(
 +            server_client, endpoint, body, headers, placement=placement, host_id=host_id
 +        )
@@ -302,7 +311,7 @@ index ad0b2dcfa898c4499d636e1299857d07f715997e..22344eca3e6a12eb4bc4329a3be28d77
      except Exception as exc:  # noqa: BLE001
          if placement != "child" and create_requested:
              return json.dumps(unconfirmed_creation)
-@@ -4112,15 +4252,31 @@ async def _execute_session_create(
+@@ -4152,15 +4287,31 @@ async def _execute_session_create(
          # Host loss can be reported before persistence or during the later launch.
          if is_wrong_replica(resp) or resp.status_code == 409:
              return json.dumps(unconfirmed_creation)
@@ -360,10 +369,10 @@ index 70d9853effe87068e922795042364f0c4200b75f..25b588730664da4e30a48cae70d2ce3f
              "(source 'none' means dispatches to that worker cannot run "
              "in this deployment). Each entry reports {source, verified, "
 diff --git a/omnigent/tools/builtins/spawn.py b/omnigent/tools/builtins/spawn.py
-index 8363b1fa1d6ec04bb9935f45d276b28a169ef471..b90ec7962f0041eab48c47152b8d25e4f11aa1f8 100644
+index 74aa10b5d1b1dc08de4710c18ff1e8810fd60671..82138fb341ef9470c3c2279bd48dfce4a913e47c 100644
 --- a/omnigent/tools/builtins/spawn.py
 +++ b/omnigent/tools/builtins/spawn.py
-@@ -937,7 +937,8 @@ class SysSessionCreateTool(Tool):
+@@ -938,7 +938,8 @@ class SysSessionCreateTool(Tool):
      - **By agent id** — an existing agent the caller can see (a
        built-in/template or session-bound entry from ``sys_agent_list``
        — both row kinds carry an ``agent_id`` — or the agent bound to
@@ -373,7 +382,7 @@ index 8363b1fa1d6ec04bb9935f45d276b28a169ef471..b90ec7962f0041eab48c47152b8d25e4
        ``POST /v1/sessions`` create. The direct path for any
        already-registered agent: no bundle download or re-upload.
      - **By config path** — a NEW agent uploaded from local disk: an
-@@ -978,7 +979,7 @@ class SysSessionCreateTool(Tool):
+@@ -979,7 +980,7 @@ class SysSessionCreateTool(Tool):
              "visible session. Two modes — provide "
              "exactly one: agent_id launches an existing agent (any "
              "agent_id from sys_agent_list's builtins or session_agents, "
@@ -382,7 +391,7 @@ index 8363b1fa1d6ec04bb9935f45d276b28a169ef471..b90ec7962f0041eab48c47152b8d25e4
              "from a local agent config YAML, agent directory, or "
              ".tar.gz bundle in your working directory (e.g. authored "
              "with sys_os_write) and launches it. Always use agent_id "
-@@ -1092,7 +1093,9 @@ class SysSessionCreateTool(Tool):
+@@ -1093,7 +1094,9 @@ class SysSessionCreateTool(Tool):
                                  "launch, e.g. 'ag_abc123'. Get it from "
                                  "sys_agent_list (both builtins and "
                                  "session_agents rows carry it) or "
@@ -393,7 +402,7 @@ index 8363b1fa1d6ec04bb9935f45d276b28a169ef471..b90ec7962f0041eab48c47152b8d25e4
                                  "Use instead of config_path."
                              ),
                          },
-@@ -1139,11 +1142,9 @@ class SysSessionCreateTool(Tool):
+@@ -1140,11 +1143,9 @@ class SysSessionCreateTool(Tool):
                          "model": {
                              "type": "string",
                              "description": (
@@ -409,11 +418,11 @@ index 8363b1fa1d6ec04bb9935f45d276b28a169ef471..b90ec7962f0041eab48c47152b8d25e4
                          },
                          "reasoning_effort": {
 diff --git a/tests/runner/test_runner_dispatch.py b/tests/runner/test_runner_dispatch.py
-index de77281981de66b5871397944f5d20b74518daa4..dd5110720cf164b7a68ff0c51e28d75674767a7b 100644
+index ea3c0e2ff05aee154b081e70089d66581bc32d27..aab77649059ac90d27b833f585b1be164a522a0c 100644
 --- a/tests/runner/test_runner_dispatch.py
 +++ b/tests/runner/test_runner_dispatch.py
-@@ -9685,6 +9685,127 @@ async def test_sys_session_create_requires_exactly_one_mode(
-     assert "exactly one of 'agent_id'" in info["error"]
+@@ -9915,6 +9915,127 @@ def test_local_agent_bundle_refuses_unsupported_platform(
+         tool_dispatch._bundle_local_agent_source(tmp_path, tmp_path / "helper.yaml")
  
  
 +_RESEARCHER_ID = "a" * 32

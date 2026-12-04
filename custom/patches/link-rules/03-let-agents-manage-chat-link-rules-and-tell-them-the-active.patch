@@ -13,10 +13,12 @@ references in the form the chat links instead of wrapping them in code.
   it read, checks the list with the server's validator and saves it with
   that version, so a concurrent edit from Settings is refused rather than
   overwritten. It is a framework tool group (tool_groups.link_rules) and
-  rides the native relay; the built-in proactive agent turns it off.
+  rides the native relay; the built-in proactive agent denies it by policy,
+  since runners released before the group reject its name in the bundle.
 - Rules run in every viewer's browser, so every add, update and remove asks
   the user first: __ask_on_link_rule_change joins the approval policies
-  every engine carries, and the tool skips the no-policy fast path, like the
+  every engine carries, including sessions that get the scheduled-task check
+  instead of its review, and the tool skips the no-policy fast path, like the
   scheduled-task tools. Listing is not gated.
 - A framework instruction names each enabled rule's syntax (session:<id>,
   ABC-123 for a short form) so agents write them as plain text. When the
@@ -45,52 +47,53 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
  docs/AGENT_YAML_SPEC.md                       |   1 +
- docs/chat-link-rules.md                       |  50 ++++++
+ docs/chat-link-rules.md                       |  50 +++++
  feature-map/preferences.md                    |  19 +-
  omnigent/harnesses/claude_native/main.py      |  16 +-
  omnigent/harnesses/codex_native/main.py       |  18 +-
- omnigent/native/native_terminal.py            |  36 ++++
+ omnigent/native/native_terminal.py            |  37 ++++
  omnigent/policies/builtins/safety.py          |  37 ++++
- .../resources/proactive/bundle/config.yaml    |   1 +
+ .../resources/proactive/bundle/config.yaml    |  11 ++
  omnigent/runner/app.py                        |  56 +++++-
  omnigent/runner/native/orchestration.py       |  29 ++-
- omnigent/runner/pr_resource.py                |  90 ++++++++++
- omnigent/runner/tool_dispatch.py              | 120 +++++++++++++
- omnigent/runtime/policies/builder.py          |  24 ++-
- omnigent/runtime/prompt.py                    |  81 ++++++++-
+ omnigent/runner/pr_resource.py                |  90 +++++++++
+ omnigent/runner/tool_dispatch.py              | 120 ++++++++++++
+ omnigent/runtime/policies/builder.py          |  36 +++-
+ omnigent/runtime/prompt.py                    |  81 +++++++-
  omnigent/spec/types.py                        |   2 +
  omnigent/tools/builtins/link_rules.py         |  98 ++++++++++
  omnigent/tools/builtins/web_fetch.py          |   1 +
  omnigent/tools/manager.py                     |  15 ++
- tests/runner/test_link_rules_tool_dispatch.py | 170 ++++++++++++++++++
+ tests/runner/test_link_rules_tool_dispatch.py | 176 ++++++++++++++++++
  tests/runner/test_pr_resource.py              |  86 +++++++++
- tests/runtime/policies/test_builder.py        |  16 +-
+ tests/runtime/policies/test_builder.py        |  29 ++-
  .../policies/test_builder_session_policies.py |   6 +-
  .../policies/test_yaml_full_roundtrip.py      |   1 +
  tests/runtime/test_prompt.py                  |  96 ++++++++++
+ tests/server/test_proactive_agent.py          |   2 +
  tests/test_native_terminal.py                 |  26 +++
  tests/tools/test_manager.py                   |   8 +-
- 26 files changed, 1079 insertions(+), 24 deletions(-)
+ 27 files changed, 1117 insertions(+), 30 deletions(-)
  create mode 100644 omnigent/tools/builtins/link_rules.py
  create mode 100644 tests/runner/test_link_rules_tool_dispatch.py
 
 diff --git a/docs/AGENT_YAML_SPEC.md b/docs/AGENT_YAML_SPEC.md
-index 755f4648b90a1315553c72174cc664918f600ba7..37bdc38b59caa3c95b0cd6f542a6c0502b1a80ac 100644
+index 0aea5f792732d13f1b18af93272ac42db1110227..e837aa46cf775d67a46651c359da80ae364134c5 100644
 --- a/docs/AGENT_YAML_SPEC.md
 +++ b/docs/AGENT_YAML_SPEC.md
-@@ -1362,6 +1362,7 @@ tool_groups:
-   user_inbox: false       # sys_user_inbox_post / sys_user_inbox_list
+@@ -1363,6 +1363,7 @@ tool_groups:
    memory: false           # memory_search / _get / _list / _write / _delete
    files: true             # sys_files_upload / sys_files_list / sys_files_download (off by default)
+   spaces: false          # sys_space_* (spaces: describe, create, records, actions, comments, revisions)
 +  link_rules: false       # sys_link_rules (chat link rules)
  ```
  
  Every group except `files` defaults to `true`, so omitting the block changes
 diff --git a/docs/chat-link-rules.md b/docs/chat-link-rules.md
-index 740c2e2c99b75f986d01e1c552b5fc9a2e2a4e53..3807cdde392c0dc4511dcb6985d73f45eccb429b 100644
+index 8d442ba1d3b71c8c0c099476cdd2db6bde4168e3..a220a36030126c371361aa4ab08df7d3e6d79473 100644
 --- a/docs/chat-link-rules.md
 +++ b/docs/chat-link-rules.md
-@@ -193,3 +193,53 @@ config); without them the defaults apply and can't be changed.
+@@ -194,3 +194,53 @@ config); without them the defaults apply and can't be changed.
    a version check.
  - The [shared preferences API](shared-preferences-api.md) reads and writes the
    same value, with its conflict handling.
@@ -182,10 +185,10 @@ index f70140c201d0c8c9f7fee0ad116b067b9ba723b3..884111e1468be41986d44d78898264aa
  saving machine overrides, removing a machine override,
  resolving conflicts, or continuing with temporary defaults. The API above can
 diff --git a/omnigent/harnesses/claude_native/main.py b/omnigent/harnesses/claude_native/main.py
-index 77574c25c6e50cbe937b34484c8e6e0dd46618bf..84db37e6cdcd2aeb6ee263ad69b6d2dc1ba4a77d 100644
+index 8a3d0996a135db36cb3f228075bc06be1f39078e..9e886fb9c09931d616bd90d59b7aed4f71508076 100644
 --- a/omnigent/harnesses/claude_native/main.py
 +++ b/omnigent/harnesses/claude_native/main.py
-@@ -26,6 +26,7 @@ import sys
+@@ -27,6 +27,7 @@ import time
  import uuid
  
  from omnigent.llms.adapters._content import redact_binary_payloads
@@ -193,7 +196,7 @@ index 77574c25c6e50cbe937b34484c8e6e0dd46618bf..84db37e6cdcd2aeb6ee263ad69b6d2dc
  from omnigent.runtime.tool_result_replay import (
      blocks_from_parsed_list,
      image_payloads_in_blocks,
-@@ -157,10 +158,14 @@ from omnigent.native.native_terminal import (
+@@ -160,10 +161,14 @@ from omnigent.native.native_terminal import (
  from omnigent.native.native_terminal import (
      bind_session_runner as _bind_session_runner,
  )
@@ -209,7 +212,7 @@ index 77574c25c6e50cbe937b34484c8e6e0dd46618bf..84db37e6cdcd2aeb6ee263ad69b6d2dc
  from omnigent.native.native_terminal import (
      request_with_429_retry as _request_with_429_retry,
  )
-@@ -5421,7 +5426,8 @@ async def _prepare_claude_terminal(
+@@ -5732,7 +5737,8 @@ async def _prepare_claude_terminal(
      :param startup_progress: Optional user-visible progress renderer,
          e.g. a handle from :func:`runner_startup_progress`.
      :param append_system_prompt: Session startup instructions for
@@ -219,7 +222,7 @@ index 77574c25c6e50cbe937b34484c8e6e0dd46618bf..84db37e6cdcd2aeb6ee263ad69b6d2dc
          resume only — the hot-reattach fast path below returns before
          this is used, so it never relaunches or duplicates the flag.
      :returns: Prepared terminal details.
-@@ -5556,6 +5562,12 @@ async def _prepare_claude_terminal(
+@@ -5867,6 +5873,12 @@ async def _prepare_claude_terminal(
              "transcript forward state reset",
              startup_progress=startup_progress,
          )
@@ -233,7 +236,7 @@ index 77574c25c6e50cbe937b34484c8e6e0dd46618bf..84db37e6cdcd2aeb6ee263ad69b6d2dc
          _mark_startup_step(
              startup_profiler,
 diff --git a/omnigent/harnesses/codex_native/main.py b/omnigent/harnesses/codex_native/main.py
-index 74dd42919c5f9705f63790986a60bc5b653e4e87..1fde8772fc208c9291ffb3474a0cbba95bc44ca9 100644
+index a8f308f16f5567a021f1602d3f8d7a87dd86b508..f6c51ce36e8f8fafc888951bd1eca32a08b63da1 100644
 --- a/omnigent/harnesses/codex_native/main.py
 +++ b/omnigent/harnesses/codex_native/main.py
 @@ -103,13 +103,19 @@ from omnigent.native.native_terminal import (
@@ -257,7 +260,7 @@ index 74dd42919c5f9705f63790986a60bc5b653e4e87..1fde8772fc208c9291ffb3474a0cbba9
  from omnigent.runtime.tool_result_replay import sanitize_replayed_image_blocks
  from omnigent.util.http_retry import jittered_retry_delay
  from omnigent.util.json_types import JsonObject as _JsonObject
-@@ -1135,7 +1141,8 @@ async def _prepare_codex_terminal(
+@@ -1165,7 +1171,8 @@ async def _prepare_codex_terminal(
      :param model: Optional model id.
      :param startup_progress: Optional user-visible progress renderer,
          e.g. a handle from :func:`runner_startup_progress`.
@@ -267,7 +270,7 @@ index 74dd42919c5f9705f63790986a60bc5b653e4e87..1fde8772fc208c9291ffb3474a0cbba9
          Codex's private per-session config, applied on fresh launch and
          cold resume only — the reattach branch below returns before this
          is used, so it never relaunches or duplicates the value.
-@@ -1243,7 +1250,12 @@ async def _prepare_codex_terminal(
+@@ -1273,7 +1280,12 @@ async def _prepare_codex_terminal(
              bridge_dir=bridge_dir,
              ap_server_url=base_url,
              ap_auth_headers=headers,
@@ -282,7 +285,7 @@ index 74dd42919c5f9705f63790986a60bc5b653e4e87..1fde8772fc208c9291ffb3474a0cbba9
          )
          app_server.listen_url = codex_ws_url
 diff --git a/omnigent/native/native_terminal.py b/omnigent/native/native_terminal.py
-index dbb220911284746057e30f19b2d6d984c088269e..25b1e936c2963bbdcca3fa92ce7d2bf7be86b1fa 100644
+index dbb220911284746057e30f19b2d6d984c088269e..ad18d232d0c83aa9c03f71527577e36bef14cfd3 100644
 --- a/omnigent/native/native_terminal.py
 +++ b/omnigent/native/native_terminal.py
 @@ -6,11 +6,13 @@ import asyncio
@@ -299,7 +302,7 @@ index dbb220911284746057e30f19b2d6d984c088269e..25b1e936c2963bbdcca3fa92ce7d2bf7
  from omnigent.util.http_retry import bounded_retry_after_seconds
  
  DAEMON_HOST_ONLINE_TIMEOUT_S = 30.0
-@@ -178,6 +180,40 @@ def terminal_attach_url(base_url: str, session_id: str, terminal_id: str) -> str
+@@ -178,6 +180,41 @@ def terminal_attach_url(base_url: str, session_id: str, terminal_id: str) -> str
      return urllib.parse.urlunsplit((scheme, parsed.netloc, path, "", ""))
  
  
@@ -321,7 +324,8 @@ index dbb220911284746057e30f19b2d6d984c088269e..25b1e936c2963bbdcca3fa92ce7d2bf7
 +    if not isinstance(payload, dict):
 +        return ()
 +    try:
-+        return validate_link_rules(payload.get("rules"))
++        # The server's own reading of the stored rules, not new input.
++        return validate_link_rules(payload.get("rules"), read_stored=True)
 +    except LinkRuleError:
 +        return ()
 +
@@ -341,10 +345,10 @@ index dbb220911284746057e30f19b2d6d984c088269e..25b1e936c2963bbdcca3fa92ce7d2bf7
      client: httpx.AsyncClient,
      session_id: str,
 diff --git a/omnigent/policies/builtins/safety.py b/omnigent/policies/builtins/safety.py
-index 00efa6ead9d76f3a1f0b7d27fd43aa8939e1b6bb..cf8dd02500657bf13600fbdb57f9a0e4479badb4 100644
+index 1ab8ad8f456c8f4094e917d384dd1a2ff78e3a0c..67bc4a4b7ab0a5b8f2bf356305e127c68bc27430 100644
 --- a/omnigent/policies/builtins/safety.py
 +++ b/omnigent/policies/builtins/safety.py
-@@ -679,6 +679,43 @@ def ask_on_scheduled_task_change(event: PolicyEvent) -> PolicyResponse:
+@@ -745,6 +745,43 @@ def _scheduled_task_change_verdict(event: PolicyEvent, *, ask: bool) -> PolicyRe
      }
  
  
@@ -389,19 +393,29 @@ index 00efa6ead9d76f3a1f0b7d27fd43aa8939e1b6bb..cf8dd02500657bf13600fbdb57f9a0e4
  
  
 diff --git a/omnigent/resources/proactive/bundle/config.yaml b/omnigent/resources/proactive/bundle/config.yaml
-index 26b11ff6313f7ad4e0a2b42a374c76293d1861bc..a8be4860cccb970b3c392b39144f2ca7a60af337 100644
+index a03a19b80022c81d5042a723567ebc0bd2591d65..be64d5bf8d8183b4958012688d7e8934cefefd71 100644
 --- a/omnigent/resources/proactive/bundle/config.yaml
 +++ b/omnigent/resources/proactive/bundle/config.yaml
-@@ -21,6 +21,7 @@ tool_groups:
-   browser: false
-   scheduled_tasks: false
-   comments: false
-+  link_rules: false
-   policies: false
-   agent_discovery: false
-   projects: false
+@@ -65,6 +65,17 @@ guardrails:
+           reason: The proactive agent does not share or read session files.
+           on_phases: [tool_call]
+           on_tools: [sys_files_upload, sys_files_list, sys_files_download]
++    # Denies the link-rule tool; runners released before `tool_groups.link_rules` reject it.
++    no_link_rules:
++      type: function
++      on: [tool_call]
++      function:
++        path: omnigent.policies.function.make_fixed_action_callable
++        arguments:
++          action: deny
++          reason: The proactive agent does not change chat link rules.
++          on_phases: [tool_call]
++          on_tools: [sys_link_rules]
+     # Denies the space tools; runners released before `tool_groups.spaces` reject it.
+     no_spaces:
+       type: function
 diff --git a/omnigent/runner/app.py b/omnigent/runner/app.py
-index 99e4daec68353299180cc96b65ab0cbfd449b239..580b317ca91d53cd00f7cf3ea750a6952649128b 100644
+index c754bc348a535ac5df1b54168588b21bd0f07b25..ccf64d9de6577e6fbc5116bd3bbb0d1b19f331fa 100644
 --- a/omnigent/runner/app.py
 +++ b/omnigent/runner/app.py
 @@ -34,6 +34,7 @@ if TYPE_CHECKING:
@@ -427,7 +441,7 @@ index 99e4daec68353299180cc96b65ab0cbfd449b239..580b317ca91d53cd00f7cf3ea750a695
  from omnigent.runner import native as _native
  from omnigent.runner import pending_approvals, pr_reports
  from omnigent.runner import subagent_work as _subagent_work
-@@ -227,6 +230,7 @@ from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, No
+@@ -231,6 +234,7 @@ from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, No
  from omnigent.runtime.prompt import (
      build_instructions,
      build_instructions_nullable,
@@ -435,7 +449,7 @@ index 99e4daec68353299180cc96b65ab0cbfd449b239..580b317ca91d53cd00f7cf3ea750a695
      raw_author_instructions,
  )
  from omnigent.scheduled_context import current_scheduled_run, scheduled_run_scope
-@@ -245,6 +249,10 @@ _BRIDGE_NOTIFICATIONS = DedicatedExecutor(max_workers=2, thread_name_prefix="run
+@@ -249,6 +253,10 @@ _BRIDGE_NOTIFICATIONS = DedicatedExecutor(max_workers=2, thread_name_prefix="run
  
  # Allow process termination and forwarder cleanup to finish before DELETE proceeds.
  _SESSION_INIT_CANCEL_TIMEOUT_S = 20.0
@@ -446,7 +460,7 @@ index 99e4daec68353299180cc96b65ab0cbfd449b239..580b317ca91d53cd00f7cf3ea750a695
  
  
  # Pending questions outlive prompt delivery; poll outside the turn watchdog.
-@@ -1559,6 +1567,10 @@ def create_runner_app(
+@@ -1563,6 +1571,10 @@ def create_runner_app(
      # snapshot and updated by ``effort_change``. In-process harnesses learn the
      # effort only from the forwarded turn body, which is built field by field.
      _session_reasoning_effort: dict[str, str] = {}
@@ -457,7 +471,7 @@ index 99e4daec68353299180cc96b65ab0cbfd449b239..580b317ca91d53cd00f7cf3ea750a695
      _session_skills_cache: dict[str, tuple[float, list[SkillSpec], bool]] = {}
      _session_workspace_cache: dict[str, str | None] = {}  # session_id → workspace path
      _session_cursor_model_names: dict[str, dict[str, str]] = {}
-@@ -6354,6 +6366,32 @@ def create_runner_app(
+@@ -6383,6 +6395,32 @@ def create_runner_app(
                  if _turn_message_bodies.get(conv) is msg_body:
                      _turn_message_bodies.pop(conv, None)
  
@@ -490,7 +504,7 @@ index 99e4daec68353299180cc96b65ab0cbfd449b239..580b317ca91d53cd00f7cf3ea750a695
      def _turn_reasoning(conv: str, msg_body: _JsonObject) -> _JsonObject | None:
          """Reasoning block to forward on a turn, or ``None`` when unset.
  
-@@ -6484,15 +6522,20 @@ def create_runner_app(
+@@ -6513,15 +6551,20 @@ def create_runner_app(
              )
              # Gated harnesses use nullable to avoid the fallback literal.
              _authored_bg = raw_author_instructions(cached_spec) is not None
@@ -512,7 +526,7 @@ index 99e4daec68353299180cc96b65ab0cbfd449b239..580b317ca91d53cd00f7cf3ea750a695
                  )
              # Warn once per (conversation, harness, delivery) if the agent has
              # authored instructions but the harness can't deliver them.
-@@ -7276,10 +7319,14 @@ def create_runner_app(
+@@ -7309,10 +7352,14 @@ def create_runner_app(
                      if _instr_spec_ds is not None:
                          _per_req_instr = cast(str | None, body.get("instructions"))
                          _authored_ds = raw_author_instructions(_instr_spec_ds) is not None
@@ -528,7 +542,7 @@ index 99e4daec68353299180cc96b65ab0cbfd449b239..580b317ca91d53cd00f7cf3ea750a695
                              ),
                          )
                          # Gated harnesses get nullable — skip the fallback literal.
-@@ -7291,7 +7338,10 @@ def create_runner_app(
+@@ -7324,7 +7371,10 @@ def create_runner_app(
                              _instr_body = {
                                  **body,
                                  "instructions": build_instructions(
@@ -541,18 +555,18 @@ index 99e4daec68353299180cc96b65ab0cbfd449b239..580b317ca91d53cd00f7cf3ea750a695
                              }
                          if _authored_ds and harness_name:
 diff --git a/omnigent/runner/native/orchestration.py b/omnigent/runner/native/orchestration.py
-index 708f89d80db0153e200a61213770d3a85898b12f..6de62fb7257542885f0747e96686c3c25cb0f214 100644
+index 77379252410c2dd874a648e5b922153f26911e51..ad024c0a3f5579ce17120a00b10364ee4d454515 100644
 --- a/omnigent/runner/native/orchestration.py
 +++ b/omnigent/runner/native/orchestration.py
-@@ -76,6 +76,7 @@ from omnigent.harness_plugins import native_provider_for_key
- from omnigent.host.harness_startup import env_wrapper_chdir, env_wrapper_environment
+@@ -80,6 +80,7 @@ from omnigent.host.harness_startup import (
+ )
  from omnigent.inference_config import ModelNotAllowedError
  from omnigent.inner.terminal import build_terminal_os_env_spec, terminal_pane_environment
 +from omnigent.link_rules import GitWorkspace, LinkRule
  from omnigent.models.model_override import validate_model_override
  from omnigent.native.failure_telemetry import (
      FailureContext,
-@@ -87,6 +88,7 @@ from omnigent.native.native_coding_agents import (
+@@ -91,6 +92,7 @@ from omnigent.native.native_coding_agents import (
      native_coding_agent_for_terminal_name,
  )
  from omnigent.native.native_dispatch import resolve_hook
@@ -560,7 +574,7 @@ index 708f89d80db0153e200a61213770d3a85898b12f..6de62fb7257542885f0747e96686c3c2
  from omnigent.pi_prompt import pi_prompt_args
  from omnigent.process_logging import process_log_reference
  from omnigent.runner.identity import runner_mcp_disabled_servers_active_harnesses
-@@ -6094,6 +6096,8 @@ async def _auto_create_codex_terminal(
+@@ -6129,6 +6131,8 @@ async def _auto_create_codex_terminal(
          _codex_routing_note,
          _codex_memory_import,
          workspace=workspace,
@@ -569,7 +583,7 @@ index 708f89d80db0153e200a61213770d3a85898b12f..6de62fb7257542885f0747e96686c3c2
      )
      # SDK initialization can block on DNS/auth before model discovery times out.
      # Keep it off the runner loop so heartbeats and other sessions can progress.
-@@ -8104,8 +8108,21 @@ def _opencode_session_instructions_from_spec(
+@@ -8157,8 +8161,21 @@ def _opencode_session_instructions_from_spec(
      return build_instructions_nullable(spec, None, [])
  
  
@@ -591,7 +605,7 @@ index 708f89d80db0153e200a61213770d3a85898b12f..6de62fb7257542885f0747e96686c3c2
  ) -> str:
      """Compose native startup instructions without turn-bound framework metadata.
  
-@@ -8115,12 +8132,14 @@ def _native_startup_instructions_from_spec(
+@@ -8168,12 +8185,14 @@ def _native_startup_instructions_from_spec(
  
      :param agent_spec: Agent spec object, or a resolved wrapper carrying a
          ``spec`` attribute. ``None`` means no spec was available.
@@ -606,8 +620,8 @@ index 708f89d80db0153e200a61213770d3a85898b12f..6de62fb7257542885f0747e96686c3c2
 +    return build_native_startup_instructions(spec, link_rules, git_workspace)
  
  
- async def _native_startup_instructions(
-@@ -8129,6 +8148,8 @@ async def _native_startup_instructions(
+ async def _antigravity_startup_agent_spec(
+@@ -8201,6 +8220,8 @@ async def _native_startup_instructions(
      session_id: str,
      *launch_notes: str | None,
      workspace: str | Path | None = None,
@@ -616,7 +630,7 @@ index 708f89d80db0153e200a61213770d3a85898b12f..6de62fb7257542885f0747e96686c3c2
  ) -> str:
      """
      Compose a native harness's startup instructions, including long-term memory.
-@@ -8143,10 +8164,12 @@ async def _native_startup_instructions(
+@@ -8216,10 +8237,12 @@ async def _native_startup_instructions(
      :param launch_notes: Additional framework notes, in order; ``None`` skipped.
      :param workspace: The session's working directory, which names its project
          in the memory guidance.
@@ -629,8 +643,8 @@ index 708f89d80db0153e200a61213770d3a85898b12f..6de62fb7257542885f0747e96686c3c2
 +        _native_startup_instructions_from_spec(agent_spec, link_rules, git_workspace),
          *launch_notes,
          await memory_startup_guidance(server_client, session_id, agent_spec, workspace=workspace),
-     ]
-@@ -10416,6 +10439,8 @@ async def _auto_create_claude_terminal(
+         latest_session_instructions(session_id),
+@@ -10540,6 +10563,8 @@ async def _auto_create_claude_terminal(
              routed_spawn_note,
              claude_memory_import,
              workspace=workspace,
@@ -640,7 +654,7 @@ index 708f89d80db0153e200a61213770d3a85898b12f..6de62fb7257542885f0747e96686c3c2
          allowed_tools=routed_spawn_tools,
          # The route-turn hook is registered only when this session can
 diff --git a/omnigent/runner/pr_resource.py b/omnigent/runner/pr_resource.py
-index 39a93eac859f72ed129cd1e2431674e8c895433d..bec1e60d5f17911b7d87b71c500ba5cabd80c92f 100644
+index ad7a4f64f145b603edbaf294e23c959ac4ff094d..d81ba5633cd0595ef780f0552ce969b280e52fcc 100644
 --- a/omnigent/runner/pr_resource.py
 +++ b/omnigent/runner/pr_resource.py
 @@ -12,6 +12,7 @@ Servers that track a session's PRs vouch for the PR a request targets
@@ -659,15 +673,15 @@ index 39a93eac859f72ed129cd1e2431674e8c895433d..bec1e60d5f17911b7d87b71c500ba5ca
  from threading import Lock
  from typing import Any, ParamSpec, TypeVar
  
-@@ -40,6 +42,7 @@ from omnigent.git_providers import (
-     providers,
-     resolve_remote,
+@@ -42,6 +44,7 @@ from omnigent.git_providers import (
  )
+ from omnigent.host.identity_env import in_managed_sandbox
+ from omnigent.runner import github_review_fields as review_fields
 +from omnigent.link_rules import GitWorkspace
  from omnigent.runner import pr_reports
  from omnigent.runner.git_providers import (
      PR_DIFF_OBJECT,
-@@ -316,6 +319,93 @@ def resolve_provider(
+@@ -319,6 +322,93 @@ def resolve_provider(
      return _resolve(root, _default_pr(session_id, pr_url))
  
  
@@ -762,18 +776,18 @@ index 39a93eac859f72ed129cd1e2431674e8c895433d..bec1e60d5f17911b7d87b71c500ba5ca
      """Return the provider's pull request facet, or ``None`` when it has none."""
      return load_facet(provider_id, "pull_requests") if provider_id else None
 diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
-index ad0b2dcfa898c4499d636e1299857d07f715997e..48f8226b4594e7a7d6334a9b7d6c55a8f1581b53 100644
+index 5d1ff4df2ed7ccf45ed41b95d4ce8c73e5ddef56..7bbb051675958669fe5372ab9992404b437c7fa8 100644
 --- a/omnigent/runner/tool_dispatch.py
 +++ b/omnigent/runner/tool_dispatch.py
-@@ -38,6 +38,7 @@ from datetime import UTC, datetime
+@@ -41,6 +41,7 @@ from datetime import UTC, datetime
  from pathlib import Path
- from typing import TYPE_CHECKING, Protocol, cast
+ from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
  
 +from omnigent.link_rules import LinkRuleError, validate_link_rules
  from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
  from omnigent.util.json_serialization import json_dumps_transport_safe
  from omnigent.util.json_types import JsonObject as _JsonObject
-@@ -491,6 +492,9 @@ _JOURNAL_TOOLS = JOURNAL_TOOL_NAMES
+@@ -508,6 +509,9 @@ _SPACE_TOOLS = SPACE_TOOL_NAMES
  # Priority 5l.2: Owner Inbox — the runner proxies /v1/inbox/items. Registered
  # only for agents that opt into ``tool_groups.user_inbox``.
  _USER_INBOX_TOOLS = frozenset({"sys_user_inbox_post", "sys_user_inbox_list"})
@@ -783,23 +797,23 @@ index ad0b2dcfa898c4499d636e1299857d07f715997e..48f8226b4594e7a7d6334a9b7d6c55a8
  
  # Priority 5l.3: Long-term memory — proxied to the server's /v1/memory routes, which
  # decide whose memory it is. Proxy them only for memory-enabled specs; otherwise
-@@ -563,6 +567,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
-     | _JOURNAL_TOOLS
+@@ -581,6 +585,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
+     | _SPACE_TOOLS
      | _USER_INBOX_TOOLS
      | _MEMORY_TOOLS
 +    | _LINK_RULE_TOOLS
      | _TERMINAL_TOOLS
-     # ``browser_*`` must ride the native relay: the Omnigent desktop app
-     # runs native (claude/codex/pi) sessions, which ignore ``request.tools``
-@@ -1085,6 +1090,7 @@ _ALL_LOCAL_TOOLS = (
-     | _JOURNAL_TOOLS
+     # A timer's wake reaches a native session as a message does, and a saved one
+     # outlives the CLI's own background waits.
+@@ -1107,6 +1112,7 @@ _ALL_LOCAL_TOOLS = (
+     | _SPACE_TOOLS
      | _USER_INBOX_TOOLS
      | _MEMORY_TOOLS
 +    | _LINK_RULE_TOOLS
  )
  _PLACEHOLDER_CWDS = (None, "", ".", "./")
  
-@@ -6099,6 +6105,118 @@ def _with_memory_dates(value: object) -> object:
+@@ -6269,6 +6275,118 @@ def _with_memory_dates(value: object) -> object:
      return converted
  
  
@@ -918,7 +932,7 @@ index ad0b2dcfa898c4499d636e1299857d07f715997e..48f8226b4594e7a7d6334a9b7d6c55a8
  @dataclass
  class _ParsedTitle:
      """
-@@ -8686,6 +8804,8 @@ async def execute_tool(
+@@ -8921,6 +9039,8 @@ async def execute_tool(
                  server_client=server_client,
                  conversation_id=conversation_id,
              )
@@ -928,7 +942,7 @@ index ad0b2dcfa898c4499d636e1299857d07f715997e..48f8226b4594e7a7d6334a9b7d6c55a8
              output = await _execute_browser_tool(
                  tool_name,
 diff --git a/omnigent/runtime/policies/builder.py b/omnigent/runtime/policies/builder.py
-index 215720a11be440b9c2d2015f737eb653da34fae3..52297eb5f9115b3ac408fa8ec5f922faaecbdb0a 100644
+index 6ba16ee0aea9e6db31d6d5cba5f0ac37aff5de21..dcb817b5e1e31f0daea93088316828d16483d3e1 100644
 --- a/omnigent/runtime/policies/builder.py
 +++ b/omnigent/runtime/policies/builder.py
 @@ -32,7 +32,10 @@ from omnigent.errors import ErrorCode, OmnigentError, restart_on_stale_cursor
@@ -943,7 +957,7 @@ index 215720a11be440b9c2d2015f737eb653da34fae3..52297eb5f9115b3ac408fa8ec5f922fa
  from omnigent.policies.function import resolve_function_policy
  from omnigent.policies.registry import function_policy_handler_allowed
  from omnigent.policies.schema import (
-@@ -103,10 +106,21 @@ _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
+@@ -114,10 +117,21 @@ _CHECK_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
      ),
  )
  
@@ -957,18 +971,44 @@ index 215720a11be440b9c2d2015f737eb653da34fae3..52297eb5f9115b3ac408fa8ec5f922fa
 +    ),
 +)
 +
- # Appended to every engine after the session, agent, and admin policies.
+ # Appended after the session, agent, and admin policies (see _required_approval_specs).
  _REQUIRED_APPROVAL_SPECS: tuple[FunctionPolicySpec, ...] = (
      _ASK_ON_ADD_POLICY_SPEC,
      _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC,
 +    _ASK_ON_LINK_RULE_CHANGE_SPEC,
  )
  
- # The policy caches below are pure caches over the DB and are reached from
-@@ -455,10 +469,12 @@ def any_policies_apply(
+ 
+@@ -127,9 +141,9 @@ def _required_approval_specs(
+     """
+     The approval guards appended to *conversation*'s engine.
+ 
+-    Adding a policy always asks. A session whose harness doesn't ask a person, in a
+-    mode that skips approval, in an automatic mode, or in Pi, gets the scheduled-task
+-    check instead of the review, so malformed changes are still refused.
++    Adding a policy and changing a link rule always ask. A session whose harness doesn't
++    ask a person, in a mode that skips approval, in an automatic mode, or in Pi, gets
++    the scheduled-task check instead of the review, so malformed changes are still refused.
+ 
+     :param conversation: The refreshed conversation row, or ``None`` when there is none.
+     :param harness: The harness the session runs, e.g. ``"claude-native"``.
+@@ -138,7 +152,11 @@ def _required_approval_specs(
+     from omnigent.server.scheduled.harness_settings import session_skips_scheduled_task_review
+ 
+     if conversation is not None and session_skips_scheduled_task_review(conversation, harness):
+-        return (_ASK_ON_ADD_POLICY_SPEC, _CHECK_SCHEDULED_TASK_CHANGE_SPEC)
++        return (
++            _ASK_ON_ADD_POLICY_SPEC,
++            _CHECK_SCHEDULED_TASK_CHANGE_SPEC,
++            _ASK_ON_LINK_RULE_CHANGE_SPEC,
++        )
+     return _REQUIRED_APPROVAL_SPECS
+ 
+ 
+@@ -510,10 +528,12 @@ def any_policies_apply(
          ``evaluate()`` would unconditionally return ALLOW/UNSPECIFIED.
      """
-     # The engine unconditionally injects _REQUIRED_APPROVAL_SPECS, so their
+     # The engine appends the approval guards (_required_approval_specs), so their
 -    # TOOL_CALL events must always reach it: never fast-path sys_add_policy
 -    # or the scheduled-task mutation tools.
 +    # TOOL_CALL events must always reach it: never fast-path sys_add_policy,
@@ -982,7 +1022,7 @@ index 215720a11be440b9c2d2015f737eb653da34fae3..52297eb5f9115b3ac408fa8ec5f922fa
          return True
      if spec.guardrails and spec.guardrails.policies:
 diff --git a/omnigent/runtime/prompt.py b/omnigent/runtime/prompt.py
-index a99a3f3a786ea052ba07cf95a9e36ebaab34facd..326510e3ebe333572e3d627be112219335997a72 100644
+index a982fb1c10c259b6a42e3a7ec89705166ad5dd69..331627cee07dd05e9aa8e728c103b6b3bf4ec143 100644
 --- a/omnigent/runtime/prompt.py
 +++ b/omnigent/runtime/prompt.py
 @@ -5,6 +5,7 @@ from __future__ import annotations
@@ -1008,7 +1048,7 @@ index a99a3f3a786ea052ba07cf95a9e36ebaab34facd..326510e3ebe333572e3d627be1122193
  from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
  from omnigent.runtime.tool_result_replay import (
      image_omitted_placeholder,
-@@ -92,6 +101,60 @@ ITEM_LABEL_INSTRUCTION = (
+@@ -101,6 +110,60 @@ ITEM_LABEL_INSTRUCTION = (
  )
  
  
@@ -1069,7 +1109,7 @@ index a99a3f3a786ea052ba07cf95a9e36ebaab34facd..326510e3ebe333572e3d627be1122193
  def _framework_instructions_for(spec: AgentSpec) -> list[str]:
      """
      Framework instructions that apply to every turn of ``spec``.
-@@ -257,17 +320,29 @@ def raw_author_instructions(spec: AgentSpec) -> str | None:
+@@ -266,17 +329,29 @@ def raw_author_instructions(spec: AgentSpec) -> str | None:
      return None
  
  
@@ -1103,21 +1143,21 @@ index a99a3f3a786ea052ba07cf95a9e36ebaab34facd..326510e3ebe333572e3d627be1122193
  
  
 diff --git a/omnigent/spec/types.py b/omnigent/spec/types.py
-index 7e00da39ecbd3b4107e620bef1340e71855f0a95..a92be9bce6051fb5c2cd8e465a58d1a5409948c9 100644
+index 5f3a68eb353da89fe9285e7b53c17f8621ae0ab2..3f0ca6403b1cd042871dcea9b92ab4c5eeff5dac 100644
 --- a/omnigent/spec/types.py
 +++ b/omnigent/spec/types.py
-@@ -913,6 +913,7 @@ class ToolGroupsConfig:
-     :param files: ``sys_files_upload``, ``sys_files_list`` and ``sys_files_download``,
-         which share workspace files through the session's file store. Off by
+@@ -915,6 +915,7 @@ class ToolGroupsConfig:
          default.
+     :param spaces: The ``sys_space_*`` tools (13), which build and run spaces.
+         The runner also drops them unless the server enables the ``spaces`` feature.
 +    :param link_rules: ``sys_link_rules``, for the user's chat link rules.
      """
  
      browser: bool = True
-@@ -925,6 +926,7 @@ class ToolGroupsConfig:
-     user_inbox: bool = True
+@@ -928,6 +929,7 @@ class ToolGroupsConfig:
      memory: bool = True
      files: bool = False
+     spaces: bool = True
 +    link_rules: bool = True
  
  
@@ -1227,30 +1267,30 @@ index 0000000000000000000000000000000000000000..d3fd975990ef9e7e537ec4d09b5cc6dd
 +            },
 +        }
 diff --git a/omnigent/tools/builtins/web_fetch.py b/omnigent/tools/builtins/web_fetch.py
-index f51c46a59068a39cf53cba38f265b00631b5bed0..957100090bc1ff3d7417818d30f62e15d68afadb 100644
+index e9ad93bce803be673ba04cccf34f7bf01cd4d18b..f30a4e948b537a5070b613d35ba8693b1c38f59c 100644
 --- a/omnigent/tools/builtins/web_fetch.py
 +++ b/omnigent/tools/builtins/web_fetch.py
-@@ -257,6 +257,7 @@ def build_researcher_spec(parent_spec: AgentSpec) -> AgentSpec:
-             user_inbox=False,
+@@ -258,6 +258,7 @@ def build_researcher_spec(parent_spec: AgentSpec) -> AgentSpec:
              memory=False,
              files=False,
+             spaces=False,
 +            link_rules=False,
          ),
          os_env=child_os_env,
          instructions=_RESEARCHER_INSTRUCTIONS,
 diff --git a/omnigent/tools/manager.py b/omnigent/tools/manager.py
-index a6a9191fccbf031da95ec4477d9d9706fa8cffa2..b378bebdaacdc4fbdf8570ed6f2b53f380dacaaa 100644
+index 67210691ab676eb0ec3243f278ad5bf231adf8b2..3ae859b478cc685bb8e93589d0f6eb006be3eb9b 100644
 --- a/omnigent/tools/manager.py
 +++ b/omnigent/tools/manager.py
-@@ -206,6 +206,7 @@ class ToolManager:
-         self._register_journal_tools()
+@@ -203,6 +203,7 @@ class ToolManager:
          self._register_user_inbox_tools()
          self._register_memory_tools()
+         self._register_space_tools()
 +        self._register_link_rule_tools()
          self._register_browser_tools()
  
      def _register_policy_tools(self) -> None:
-@@ -291,6 +292,20 @@ class ToolManager:
+@@ -297,6 +298,20 @@ class ToolManager:
          for tool in tools:
              self._tools[tool.name()] = tool
  
@@ -1273,10 +1313,10 @@ index a6a9191fccbf031da95ec4477d9d9706fa8cffa2..b378bebdaacdc4fbdf8570ed6f2b53f3
          Register the async-dispatch builtins when the agent spec
 diff --git a/tests/runner/test_link_rules_tool_dispatch.py b/tests/runner/test_link_rules_tool_dispatch.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..c84dbf4c1eb3e673d6ae148ab73cb030e5c057d0
+index 0000000000000000000000000000000000000000..682cc8dd05b7f6e1c678355d7e354fb0b316c8f7
 --- /dev/null
 +++ b/tests/runner/test_link_rules_tool_dispatch.py
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,176 @@
 +"""``sys_link_rules``: the runner's handler against the real ``/v1/link-rules`` routes,
 +its registration, and the approval it asks for."""
 +
@@ -1357,6 +1397,12 @@ index 0000000000000000000000000000000000000000..c84dbf4c1eb3e673d6ae148ab73cb030
 +        removed = await _call(client, action="remove", name="GitHub")
 +        assert "GitHub" not in [rule["name"] for rule in removed["rules"]]
 +        assert "no rule named" in (await _call(client, action="remove", name="GitHub"))["error"]
++
++
++async def test_the_old_github_kind_is_refused(server_client):
++    async with server_client as client:
++        refused = await _call(client, action="add", name="Old", kind="github")
++        assert "old github kind is no longer accepted" in refused["error"]
 +
 +
 +async def test_add_and_move_a_git_host(server_client):
@@ -1560,10 +1606,10 @@ index caefa75107da8533619048b75785126d24c5e7e1..db92968a215dfbcfb8beb62063fc1459
 +    lookup.released.set()
 +    await _await_remote(cache, repo, _GITLAB)
 diff --git a/tests/runtime/policies/test_builder.py b/tests/runtime/policies/test_builder.py
-index 18c45c26d0a4d58783a3ff2d34d35ab8511a2301..0c8abfc2ac8ad174622879da4f5f2d9453ffcc2d 100644
+index 79e30122115239e83c2964576cada829c3d4d8ea..1a6c4bc149f17cb0d1ed243671fa700f93872da8 100644
 --- a/tests/runtime/policies/test_builder.py
 +++ b/tests/runtime/policies/test_builder.py
-@@ -114,6 +114,7 @@ name: no-guardrails
+@@ -122,6 +122,7 @@ name: no-guardrails
      assert [p.spec.name for p in engine.policies] == [
          "__ask_on_add_policy",
          "__ask_on_scheduled_task_change",
@@ -1571,7 +1617,41 @@ index 18c45c26d0a4d58783a3ff2d34d35ab8511a2301..0c8abfc2ac8ad174622879da4f5f2d94
      ]
      assert engine.label_defs == {}
      assert engine.labels == {}
-@@ -146,6 +147,7 @@ guardrails: {}
+@@ -217,7 +218,11 @@ def test_scheduled_task_review_follows_the_session_mode(
+         conversation_store=conversation_store,
+     )
+     scheduled = "__ask_on_scheduled_task_change" if reviewed else "__check_scheduled_task_change"
+-    assert [p.spec.name for p in engine.policies] == ["__ask_on_add_policy", scheduled]
++    assert [p.spec.name for p in engine.policies] == [
++        "__ask_on_add_policy",
++        scheduled,
++        "__ask_on_link_rule_change",
++    ]
+ 
+ 
+ @pytest.mark.parametrize(("wrapped", "reviewed"), [(True, False), (False, True)])
+@@ -241,7 +246,11 @@ def test_a_wrapper_only_claude_session_follows_its_live_mode(
+         conversation_store=conversation_store,
+     )
+     scheduled = "__ask_on_scheduled_task_change" if reviewed else "__check_scheduled_task_change"
+-    assert [p.spec.name for p in engine.policies] == ["__ask_on_add_policy", scheduled]
++    assert [p.spec.name for p in engine.policies] == [
++        "__ask_on_add_policy",
++        scheduled,
++        "__ask_on_link_rule_change",
++    ]
+ 
+ 
+ def test_a_sub_agent_in_auto_mode_keeps_the_scheduled_task_review(
+@@ -265,6 +274,7 @@ def test_a_sub_agent_in_auto_mode_keeps_the_scheduled_task_review(
+     assert [p.spec.name for p in engine.policies] == [
+         "__ask_on_add_policy",
+         "__ask_on_scheduled_task_change",
++        "__ask_on_link_rule_change",
+     ]
+ 
+ 
+@@ -295,6 +305,7 @@ guardrails: {}
      assert [p.spec.name for p in engine.policies] == [
          "__ask_on_add_policy",
          "__ask_on_scheduled_task_change",
@@ -1579,7 +1659,7 @@ index 18c45c26d0a4d58783a3ff2d34d35ab8511a2301..0c8abfc2ac8ad174622879da4f5f2d94
      ]
      assert engine.label_defs == {}
      assert engine.labels == {}
-@@ -201,6 +203,7 @@ guardrails:
+@@ -350,6 +361,7 @@ guardrails:
          "charlie",
          "__ask_on_add_policy",
          "__ask_on_scheduled_task_change",
@@ -1587,7 +1667,7 @@ index 18c45c26d0a4d58783a3ff2d34d35ab8511a2301..0c8abfc2ac8ad174622879da4f5f2d94
      ]
  
  
-@@ -683,9 +686,10 @@ def test_build_from_programmatic_spec(
+@@ -832,9 +844,10 @@ def test_build_from_programmatic_spec(
      )
      assert engine.ask_timeout == 45
      assert engine.policies[0].spec.name == "taint_web"
@@ -1599,7 +1679,7 @@ index 18c45c26d0a4d58783a3ff2d34d35ab8511a2301..0c8abfc2ac8ad174622879da4f5f2d94
      ]
      assert engine.labels == {"integrity": "1"}
  
-@@ -728,6 +732,7 @@ def test_default_policies_appended_after_agent_policies(
+@@ -877,6 +890,7 @@ def test_default_policies_appended_after_agent_policies(
          "admin_policy",
          "__ask_on_add_policy",
          "__ask_on_scheduled_task_change",
@@ -1607,7 +1687,7 @@ index 18c45c26d0a4d58783a3ff2d34d35ab8511a2301..0c8abfc2ac8ad174622879da4f5f2d94
      ]
  
  
-@@ -753,9 +758,10 @@ def test_default_policies_alone_builds_live_engine(
+@@ -902,9 +916,10 @@ def test_default_policies_alone_builds_live_engine(
          default_policies=[admin_policy],
      )
      assert engine.policies[0].spec.name == "admin_audit"
@@ -1619,7 +1699,7 @@ index 18c45c26d0a4d58783a3ff2d34d35ab8511a2301..0c8abfc2ac8ad174622879da4f5f2d94
      ]
  
  
-@@ -781,7 +787,11 @@ def test_empty_default_policies_preserves_existing_behaviour(
+@@ -930,7 +945,11 @@ def test_empty_default_policies_preserves_existing_behaviour(
          default_policies=[],
      )
      # Only the two hardcoded approval guards.
@@ -1811,6 +1891,19 @@ index 61d849f621bcbf80a84c477df2434c73d0a8d5d8..bce089c01bb0117c4ee353cff69cae9f
  def test_item_label_examples_match_the_chat_label_shape() -> None:
      """Every example label must match the shape web/src/lib/itemLabels.ts renders as a chip."""
      examples = re.findall(r"\[[^\]]*\]", ITEM_LABEL_INSTRUCTION)
+diff --git a/tests/server/test_proactive_agent.py b/tests/server/test_proactive_agent.py
+index 63dde6d98c87bcfd7b6a42b721602758cc16eddc..319421547147e0df36a0fc3132c9900a3fd05eb7 100644
+--- a/tests/server/test_proactive_agent.py
++++ b/tests/server/test_proactive_agent.py
+@@ -104,6 +104,8 @@ def test_bundle_opts_into_the_inbox_tools_only() -> None:
+     assert groups.pop("user_inbox") is True
+     # Spaces stay on as a group for older runners' sake; a policy denies their tools instead.
+     assert groups.pop("spaces") is True
++    # Likewise the link-rule tool, which the no_link_rules policy denies.
++    assert groups.pop("link_rules") is True
+     assert not any(groups.values()), groups
+     raw = yaml.safe_load(_BUNDLE.joinpath("config.yaml").read_text())
+     assert set(raw["tool_groups"]) <= _GROUPS_RELEASED_RUNNERS_ACCEPT
 diff --git a/tests/test_native_terminal.py b/tests/test_native_terminal.py
 index 193c63819c81de8249ce788604b75d4f709a777b..fd60e817645d5fc8ba22bd4248dfbe0366040927 100644
 --- a/tests/test_native_terminal.py
@@ -1846,10 +1939,10 @@ index 193c63819c81de8249ce788604b75d4f709a777b..fd60e817645d5fc8ba22bd4248dfbe03
 +
 +    assert tuple(rule.name for rule in rules) == expected
 diff --git a/tests/tools/test_manager.py b/tests/tools/test_manager.py
-index b1366004b76b667aabe047b879e744db08b7ddf4..18b1645316a8c71b50a5151ac843bb9144932ecc 100644
+index acab65267de947894430c8ccb64307bbfcfe2d9f..4d8763b7fe6ed68f1de4c9c52cae2ae78359102d 100644
 --- a/tests/tools/test_manager.py
 +++ b/tests/tools/test_manager.py
-@@ -110,6 +110,9 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
+@@ -115,6 +115,9 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
          # them unless the server offers the Inbox. Schema-only; runner-dispatched.
          "sys_user_inbox_post",
          "sys_user_inbox_list",
@@ -1859,27 +1952,27 @@ index b1366004b76b667aabe047b879e744db08b7ddf4..18b1645316a8c71b50a5151ac843bb91
          # Embedded-browser tools are always auto-registered (framework-
          # owned) so any agent can drive the desktop app's browser without
          # the spec opting in. Schema-only; runner-dispatched.
-@@ -1835,6 +1838,7 @@ _TOOL_GROUP_MEMBERS: dict[str, frozenset[str]] = {
-         {"sys_project_list", "sys_session_update", "sys_project_update", "sys_session_link_pr"}
+@@ -1849,6 +1852,7 @@ _TOOL_GROUP_MEMBERS: dict[str, frozenset[str]] = {
      ),
      "files": frozenset({"sys_files_upload", "sys_files_list", "sys_files_download"}),
+     "spaces": SPACE_TOOL_NAMES,
 +    "link_rules": frozenset({"sys_link_rules"}),
  }
  
  
-@@ -1871,13 +1875,13 @@ def test_tool_groups_false_drops_only_that_group(group: str) -> None:
+@@ -1885,13 +1889,13 @@ def test_tool_groups_false_drops_only_that_group(group: str) -> None:
  
  def test_tool_groups_all_false_keeps_the_load_bearing_tools() -> None:
      """
--    With every group off, the 24 gated tools are gone but the session
-+    With every group off, the 25 gated tools are gone but the session
+-    With every group off, the 37 gated tools are gone but the session
++    With every group off, the 38 gated tools are gone but the session
      reads, ``sys_session_rename`` and ``sys_cancel_task`` stay: multi-agent
      participation and async handles depend on them, so they have no key.
      """
      names = _tool_names(_grouped_spec(**dict.fromkeys(_TOOL_GROUP_MEMBERS, False)))
      gated = frozenset().union(*_TOOL_GROUP_MEMBERS.values())
--    assert len(gated) == 24
-+    assert len(gated) == 25
+-    assert len(gated) == 37
++    assert len(gated) == 38
      assert not (gated & names)
      assert {
          "sys_session_list",

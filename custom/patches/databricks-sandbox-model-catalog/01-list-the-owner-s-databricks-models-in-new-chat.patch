@@ -45,7 +45,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  designs/MANAGED_SANDBOX_MODEL_SELECTION.md    |  42 +++
  feature-map/composer.md                       |   7 +
  feature-map/native-harnesses.md               |   6 +
- omnigent/harnesses/pi_native/credentials.py   | 164 +++++++--
+ omnigent/harnesses/pi_native/credentials.py   | 166 +++++++--
  omnigent/models/databricks_harness_catalog.py | 178 ++++++++++
  omnigent/models/databricks_model_labels.py    | 157 +++++++++
  omnigent/models/model_catalog.py              |  57 +++-
@@ -59,7 +59,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  tests/server/test_sandbox_model_catalog.py    | 293 ++++++++++++++++
  tests/test_databricks_harness_catalog.py      | 317 ++++++++++++++++++
  .../hooks/useNewSandboxModelCatalog.test.tsx  |  68 ++++
- 18 files changed, 1573 insertions(+), 47 deletions(-)
+ 18 files changed, 1573 insertions(+), 49 deletions(-)
  create mode 100644 omnigent/models/databricks_harness_catalog.py
  create mode 100644 omnigent/models/databricks_model_labels.py
  create mode 100644 omnigent/server/sandbox_model_catalog.py
@@ -140,10 +140,10 @@ index 1abd00904824f107be22c1259993dd1b97cd67e6..bcc18f6166c9158039a4a42080b51738
  `sandbox.host_config.providers` also enables this capability. The preview
  endpoint lists that gateway's harness-compatible models with
 diff --git a/feature-map/composer.md b/feature-map/composer.md
-index 8300037883f2f2f47c267a9499447230000d4dda..c532374cbb64c24a62e5dff3ce54b8c7c7142ccb 100644
+index 28909c749c48d374369c9baaf9eb0f3686b9e75f..b32231dc36fd2331fdbffb1438f82e44f9b8bc01 100644
 --- a/feature-map/composer.md
 +++ b/feature-map/composer.md
-@@ -553,6 +553,13 @@ and opens the composer with its prompt`).
+@@ -630,6 +630,13 @@ and opens the composer with its prompt`).
    the sandbox's default catalog when `/v1/info` advertises `default_models` (an
    unbound gateway with `sandbox.model_discovery`, or a provider hook): rows under
    the provider's label plus a "Default" row, for native and SDK agents.
@@ -158,13 +158,13 @@ index 8300037883f2f2f47c267a9499447230000d4dda..c532374cbb64c24a62e5dff3ce54b8c7
    harness the catalog cannot serve keeps its ordinary list. When the provider
    reports `unsupported` (no model can serve the harness), the composer shows
 diff --git a/feature-map/native-harnesses.md b/feature-map/native-harnesses.md
-index 81fc0294fd49b2fb28699778cdd1d0a5b96df6fd..a512a0bcb1d882cd285edf39d22784236dcf58db 100644
+index 8d38a850b29ad1646c87a0c0f456ee4f739deb31..22680c713604f3ed984fdbcffd46bd600ef0223c 100644
 --- a/feature-map/native-harnesses.md
 +++ b/feature-map/native-harnesses.md
-@@ -847,6 +847,12 @@ Cross-harness journeys:
-   Known budget models override native Pi's existing adaptive default; unlisted
-   models keep that default. Run `tests/e2e/test_pi_native_model_scope_e2e.py`
-   for real TUI picker and effort/tool-turn regression checks with a mock provider.
+@@ -926,6 +926,12 @@ Cross-harness journeys:
+   `omnigent-mlflow`. If discovery is unavailable, workspace and profile providers
+   fall back to native Gemini, or MLflow chat without a native surface; inline chat
+   gateways and inference-bound sessions keep their configured route.
 +  On a Databricks workspace, Pi also lists the workspace's own ready
 +  `llm/v1/chat` serving endpoints under `omnigent-completions` (addressed by
 +  endpoint name at `/serving-endpoints`), and leaves out models the MLflow
@@ -175,7 +175,7 @@ index 81fc0294fd49b2fb28699778cdd1d0a5b96df6fd..a512a0bcb1d882cd285edf39d2278423
  - **`model-and-effort`:**
    `tests/e2e_ui/start_session/test_native_picker_cli_parity.py::test_claude_picker_omits_aliases_the_cli_picker_does_not_offer`,
 diff --git a/omnigent/harnesses/pi_native/credentials.py b/omnigent/harnesses/pi_native/credentials.py
-index bf6fbded0ceb2d7d9404a3a55d0274c87295b7ac..bbc594b950edc3364c86837782b874fb01cc7104 100644
+index 1d7ab57112d709275e443bcf697ff5fece1ee253..1123871e11f0bfdb6c8345945e3c2bdbeddef5ce 100644
 --- a/omnigent/harnesses/pi_native/credentials.py
 +++ b/omnigent/harnesses/pi_native/credentials.py
 @@ -49,7 +49,7 @@ from omnigent.harnesses.pi_native.model_scope import ScopableModel, scope_models
@@ -187,7 +187,7 @@ index bf6fbded0ceb2d7d9404a3a55d0274c87295b7ac..bbc594b950edc3364c86837782b874fb
  from omnigent.models.model_override import normalize_model_for_provider
  from omnigent.models.pi_model_compatibility import (
      SYSTEM_AI_RESPONSES_KEYWORDS,
-@@ -633,6 +633,12 @@ def pi_native_model_options(
+@@ -648,6 +648,12 @@ def pi_native_model_options(
      rendered = provider.to_models_config()
      default_option = f"{_default_model_provider_id(provider, rendered)}/{provider.model}"
      options: dict[str, dict[str, object]] = {}
@@ -200,7 +200,7 @@ index bf6fbded0ceb2d7d9404a3a55d0274c87295b7ac..bbc594b950edc3364c86837782b874fb
      for provider_id, payload in rendered["providers"].items():
          for model in payload["models"]:
              model_id = model["id"]
-@@ -640,7 +646,7 @@ def pi_native_model_options(
+@@ -655,7 +661,7 @@ def pi_native_model_options(
              options[qualified] = {
                  "id": qualified,
                  "model": qualified,
@@ -209,7 +209,7 @@ index bf6fbded0ceb2d7d9404a3a55d0274c87295b7ac..bbc594b950edc3364c86837782b874fb
                  "isDefault": qualified == default_option,
              }
      return [options[model_id] for model_id in sorted(options)]
-@@ -974,47 +980,59 @@ def _clamp_entries_to_output_caps(
+@@ -990,49 +996,59 @@ def _clamp_entries_to_output_caps(
          list(pool.map(clamp, targets))
  
  
@@ -260,12 +260,14 @@ index bf6fbded0ceb2d7d9404a3a55d0274c87295b7ac..bbc594b950edc3364c86837782b874fb
 +    :raises httpx.HTTPError: When the model-services listing fails.
      """
 +    models = model_catalog.fetch_databricks_model_service_entries(
-+        workspace_url, token, transport=transport
++        workspace_url, token, transport=transport, include_gemini_native=True
 +    )
 +    listed = {model.id.lower() for model in models}
 +    custom_endpoints: list[model_catalog.ModelEntry] = []
      try:
--        models = model_catalog.fetch_databricks_model_service_entries(workspace_url, token)
+-        models = model_catalog.fetch_databricks_model_service_entries(
+-            workspace_url, token, include_gemini_native=True
+-        )
 -    except Exception:  # HTTP/network failure → empty
 -        _LOGGER.warning(
 -            "pi-native: could not fetch Databricks model list; "
@@ -294,7 +296,7 @@ index bf6fbded0ceb2d7d9404a3a55d0274c87295b7ac..bbc594b950edc3364c86837782b874fb
  
      # The model-service listing reports availability but no token limits; the
      # MLflow catalog reports limits but not what this workspace serves. Merge
-@@ -1031,6 +1049,11 @@ def _fetch_pi_model_lists(
+@@ -1049,6 +1065,11 @@ def _fetch_pi_model_lists(
              exc_info=True,
          )
  
@@ -306,16 +308,16 @@ index bf6fbded0ceb2d7d9404a3a55d0274c87295b7ac..bbc594b950edc3364c86837782b874fb
      for model in models:
          name = model.id
          name_lower = name.lower()
-@@ -1042,6 +1065,8 @@ def _fetch_pi_model_lists(
+@@ -1060,6 +1081,8 @@ def _fetch_pi_model_lists(
              claude.append(entry)
          elif unsupported_in_pi(name_lower):
              pass  # exclude (e.g. gemini-2-5 thinking models)
 +        elif model.metadata.supports(ModelCapability.TOOL_USE) is False:
 +            pass  # Pi always sends tools; the endpoint would reject every turn
-         elif needs_responses:
-             # Responses API: GPT models that need it + kimi/inkling/qwen3/glm keywords.
-             gpt_responses.append(entry)
-@@ -1051,6 +1076,91 @@ def _fetch_pi_model_lists(
+         elif name_lower.startswith("system.ai.gemini-") and (
+             ModelWireAPI.GEMINI_GENERATE_CONTENT in model.metadata.wire_apis
+         ):
+@@ -1079,6 +1102,91 @@ def _fetch_pi_model_lists(
              gemini.append(entry)
          else:
              completions.append(entry)
@@ -755,7 +757,7 @@ index 0000000000000000000000000000000000000000..9385bf04d701b8bdaabdcf88313daed1
 +    """Order ids for a picker with :func:`databricks_model_sort_key`."""
 +    return sorted(model_ids, key=databricks_model_sort_key)
 diff --git a/omnigent/models/model_catalog.py b/omnigent/models/model_catalog.py
-index aaed85fa1c58ff5b265203da90a2af3ceb1e6709..22682184a376a24efa8165eae9a9e7f7f66dd850 100644
+index adfbc41a20848f64781af29905d80aaa044fec66..2cca0217f7ad0556e722b1f3af2b8459d1c27bb1 100644
 --- a/omnigent/models/model_catalog.py
 +++ b/omnigent/models/model_catalog.py
 @@ -1728,10 +1728,46 @@ def _fetch_databricks_listing(
@@ -952,10 +954,10 @@ index f65bca14a0fa6dc37f97afdd3942860d7714902c..06fcf2064036cbdc820d4831e66a58ac
          """The owner's current token, re-resolved at most every 60s (thread-safe)."""
          with self._owner_lock:
 diff --git a/omnigent/server/app.py b/omnigent/server/app.py
-index 0f35a6461773956926028d49806405cc07e21a20..6abdcf4bd8b8ab66a3ea2fe04e2b0c24d542b796 100644
+index cf2b9aeacf05ad95d9ca10c3f17030256f17e8f1..f18d2b9100a05e5b405cb1a8d339eb61fc16520b 100644
 --- a/omnigent/server/app.py
 +++ b/omnigent/server/app.py
-@@ -2884,7 +2884,11 @@ def create_app(
+@@ -3163,7 +3163,11 @@ def create_app(
              and getattr(app.state, f"{_provider.name}_store", None) is not None
          }
          if _owner_credentials:
@@ -969,10 +971,10 @@ index 0f35a6461773956926028d49806405cc07e21a20..6abdcf4bd8b8ab66a3ea2fe04e2b0c24
      from omnigent.server.host_session_recovery import HostSessionRecoverer
  
 diff --git a/omnigent/server/managed_hosts.py b/omnigent/server/managed_hosts.py
-index 7f6df768a17a2a60fd82810c9adb15b0445c508b..c90a031543b36953bc925f0546f0c51cb7e73b8c 100644
+index bfe7c45ee374853a0def076ad401a314f04a0c7b..f3bbbfa839785d7afbdc9dafd8ebc93708a53c4b 100644
 --- a/omnigent/server/managed_hosts.py
 +++ b/omnigent/server/managed_hosts.py
-@@ -800,8 +800,11 @@ class ManagedSandboxConfig:
+@@ -944,8 +944,11 @@ class ManagedSandboxConfig:
      :param default_model_options: Optional, request-scoped provider catalog used
          when no host catalog is available for the selected harness and user.
          Supplies choices without selecting a default or provisioning a host.
@@ -986,7 +988,7 @@ index 7f6df768a17a2a60fd82810c9adb15b0445c508b..c90a031543b36953bc925f0546f0c51c
      :param manages_profiles: Static opt-in copied from plugin metadata. Embedding
          deployments set it explicitly for launchers that require profile selection.
      :param default_profile_id: Profile a new managed session takes when its caller
-@@ -827,9 +830,9 @@ class ManagedSandboxConfig:
+@@ -971,9 +974,9 @@ class ManagedSandboxConfig:
      host_config: dict[str, object] | None = None
      model_discovery: dict[str, object] = dataclass_field(default_factory=dict)
      git_clone: GitCloneOptions = dataclass_field(default_factory=GitCloneOptions)

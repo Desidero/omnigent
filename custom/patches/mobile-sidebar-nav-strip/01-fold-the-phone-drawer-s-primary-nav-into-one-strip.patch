@@ -35,26 +35,26 @@ Signed-off-by: Desidero <desidero@gmail.com>
  web/src/shell/PrimaryNavLink.tsx            |  55 ++++-
  web/src/shell/Sidebar.mobileDrawer.test.tsx | 162 +++++++++++++
  web/src/shell/Sidebar.test.tsx              |  20 ++
- web/src/shell/Sidebar.tsx                   | 249 +++++++-------------
- 5 files changed, 344 insertions(+), 162 deletions(-)
+ web/src/shell/Sidebar.tsx                   | 253 +++++++-------------
+ 5 files changed, 344 insertions(+), 166 deletions(-)
 
 diff --git a/feature-map/sessions.md b/feature-map/sessions.md
-index 71fe59ba39d4723f010c117372d9e68a1e289bae..8674c94a58d52dd427af1798cfa32d408d5bf478 100644
+index 181663736257d765511d49ea8754632b5d3d7836..3e3cebabb3c131ad9f1f25e85959556cdf7b7427 100644
 --- a/feature-map/sessions.md
 +++ b/feature-map/sessions.md
-@@ -317,6 +317,11 @@ the header menu), and each place is a separate entry point.
+@@ -424,6 +424,11 @@ the header menu), and each place is a separate entry point.
    a third of its width, or after a quick flick, closes it; a shorter drag springs
    back. List scrolling, row taps, long-press reordering and horizontal scrollers
    keep their own touch handling.
 +- `mobile-primary-nav-strip`: on phone layouts, the drawer shows New session,
 +  Automations, Workflows (when its page is on) and Inbox as one strip of
 +  equal-width icon-over-label cells under the header instead of stacked rows.
-+  Cells are at least 44px tall. Canvas, Usage and extension pages stay
++  Cells are at least 44px tall. Spaces, Canvas, Usage and extension pages stay
 +  full-width rows below the strip.
  - `session-overview`: behind the `session_overview` release flag (off by
    default), the desktop chat header shows the session cost as a `$x.xx` chip
    beside the right-panel toggle, styled as selected while the card shows.
-@@ -716,6 +721,17 @@ left edge. Swipe left on the drawer or the dimmed chat strip beside it; past a
+@@ -1010,6 +1015,17 @@ left edge. Swipe left on the drawer or the dimmed chat strip beside it; past a
  third of the drawer's width or after a quick flick it closes on the current
  chat, otherwise it springs back. Settings and desktop widths don't use it.
  
@@ -63,7 +63,7 @@ index 71fe59ba39d4723f010c117372d9e68a1e289bae..8674c94a58d52dd427af1798cfa32d40
 +one strip under the header, in the order of the desktop rows; the current
 +page's cell keeps the active highlight and the Inbox count sits on its cell's
 +corner. Automations and Workflows appear only where their rows would, so the
-+strip has two to four cells. The strip never scrolls; Canvas, Usage and extension pages,
++strip has two to four cells. The strip never scrolls; Spaces, Canvas, Usage and extension pages,
 +when enabled, are ordinary rows directly below it. Tapping a cell or row opens
 +the page and closes the drawer; a modifier-click leaves it open. The strip
 +follows the overlay drawer; the desktop layout, and a mobile-layout window wide
@@ -72,7 +72,7 @@ index 71fe59ba39d4723f010c117372d9e68a1e289bae..8674c94a58d52dd427af1798cfa32d40
  **Databricks Sandbox and Arclet sessions:** Fork is enabled in the header,
  sidebar menus, and message actions, and offers the same destinations as any
  other session: connected hosts and each offered sandbox provider. Sessions
-@@ -937,6 +953,10 @@ plain `uv run pytest`, which starts a private server for the test.
+@@ -1238,6 +1254,10 @@ feature overrides cannot enable unavailable ticket routes.
    These touch-drive the built SPA in desktop Chromium at a phone viewport with
    mocked APIs and a stubbed iOS bridge. Thresholds, multi-touch and long-press
    hand-off are covered in `web/src/hooks/useSidebarSwipeToClose.test.tsx`.
@@ -369,7 +369,7 @@ index 303e35bdb77864f3043fefa1e228abc95d20fc5d..76e471123f21c31628074ebded91172c
 +  });
 +});
 diff --git a/web/src/shell/Sidebar.test.tsx b/web/src/shell/Sidebar.test.tsx
-index e2e94ef947172ec08255f27d51d853c8735cf7bd..59baff5873646a58729dcab0989bfb88b2b93524 100644
+index 3cf907a79439fe5435f9753d8ee709e5217bb4a5..08d7ba5c1581466d1a28c733a62ff2e3c121fd46 100644
 --- a/web/src/shell/Sidebar.test.tsx
 +++ b/web/src/shell/Sidebar.test.tsx
 @@ -1552,6 +1552,26 @@ describe("Sidebar session list", () => {
@@ -400,19 +400,19 @@ index e2e94ef947172ec08255f27d51d853c8735cf7bd..59baff5873646a58729dcab0989bfb88
      mockConversations(THREE_TYPE_CONVERSATIONS);
      renderSidebar(true, "/", undefined, AUTOMATIONS_INFO);
 diff --git a/web/src/shell/Sidebar.tsx b/web/src/shell/Sidebar.tsx
-index e11eaffeb1cac83e1221c962082e7fcf51ef0d47..3be89eaae0c9459ade15052cab91329eacbcff2a 100644
+index feaf4870c3390b9632f401ebb690de0cd59397af..b8ea701699d35ead512659295bd52defd0daaa4f 100644
 --- a/web/src/shell/Sidebar.tsx
 +++ b/web/src/shell/Sidebar.tsx
-@@ -296,7 +296,7 @@ import {
+@@ -343,7 +343,7 @@ import {
    type SidebarViewPreferences,
  } from "@/lib/sidebarViewPreferences";
  import { ExtensionPrimaryNavigation } from "@/extensions/ExtensionPrimaryNavigation";
 -import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
 +import { PrimaryNavLink, PrimaryNavStrip, type PrimaryNavLayout } from "@/shell/PrimaryNavLink";
+ import { SpaceSidebarNav, useFullScreenSpaceId } from "@/spaces/ui/SpaceSidebarNav";
  import { useViewerId } from "@/hooks/useViewerId";
  import { useExtensions } from "@/extensions/ExtensionProvider";
- import { extensionPathParts, resolveExtensionPageFromPath } from "@/extensions/catalog";
-@@ -1113,6 +1113,8 @@ function SidebarImpl({
+@@ -1301,6 +1301,8 @@ function SidebarImpl({
    // A wide phone (unfolded foldable, landscape) docks the open sidebar beside
    // the chat instead of over it.
    const sideBySide = useIsSideBySideSidebarViewport();
@@ -421,7 +421,7 @@ index e11eaffeb1cac83e1221c962082e7fcf51ef0d47..3be89eaae0c9459ade15052cab91329e
    const closeSwipeEnabled = open && mobileLayout && dragProgress == null;
    const openSwipeEnabled = !open && !peek && mobileLayout && dragProgress == null;
    useSidebarSwipeToOpen({
-@@ -1460,153 +1462,96 @@ function SidebarImpl({
+@@ -1651,153 +1653,96 @@ function SidebarImpl({
  
              <div
                className={cn(
@@ -650,10 +650,10 @@ index e11eaffeb1cac83e1221c962082e7fcf51ef0d47..3be89eaae0c9459ade15052cab91329e
 +                  }
 +                />
 +              </PrimaryNavStrip>
+               <SpaceSidebarNav active={isSpacePage} onNavigate={onNavClick} />
                {canvasEnabled && (
                  <PrimaryNavLink
-                   to={canvasDestination.pathname + canvasDestination.search}
-@@ -1623,29 +1568,15 @@ function SidebarImpl({
+@@ -1815,33 +1760,15 @@ function SidebarImpl({
                  onNavigate={onNavClick}
                />
                {usagePageEnabled && (
@@ -668,7 +668,11 @@ index e11eaffeb1cac83e1221c962082e7fcf51ef0d47..3be89eaae0c9459ade15052cab91329e
 -                  )}
 -                  data-testid="usage-nav"
 -                >
--                  <Link to="/usage" onClick={onNavClick} componentId="sidebar.usage">
+-                  <Link
+-                    to={navDestinations.usage.to}
+-                    onClick={onNavClick}
+-                    componentId="sidebar.usage"
+-                  >
 -                    <WalletIcon
 -                      className={cn(
 -                        "ui-icon",
@@ -681,7 +685,7 @@ index e11eaffeb1cac83e1221c962082e7fcf51ef0d47..3be89eaae0c9459ade15052cab91329e
 -                  </Link>
 -                </Button>
 +                <PrimaryNavLink
-+                  to="/usage"
++                  to={navDestinations.usage.to}
 +                  label="Usage"
 +                  icon={WalletIcon}
 +                  active={isUsagePage}
