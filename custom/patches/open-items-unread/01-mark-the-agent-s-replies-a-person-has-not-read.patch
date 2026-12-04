@@ -1,0 +1,2147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Fri, 4 Dec 2026 07:08:42 +0000
+Subject: [PATCH] feat(open-items): mark the agent's replies a person has not
+ read
+
+When an agent answers a comment in an item's thread, nothing says so: the
+header badge keeps counting open items, so the reply goes unnoticed until
+the person happens to expand that item.
+
+The open_items side store now keeps, per person and item, when they last
+saw the thread (open_items_reads, revision open_items0004). It is served by
+GET and POST /v1/sessions/{id}/open-items/reads with read access. A
+person's own reply counts as seeing the thread up to it, and an agent
+reply after that time is unread.
+
+While any item has an unread reply, the header button keeps its open count
+and gains a blue dot on the icon's other corner, which pulses once when a
+reply arrives. The panel lists those items first, under "New replies",
+with a dot and a bold title, adds a "New" filter chip, and offers "Mark all
+read". Their chips in the chat get a corner dot. Expanding a row or opening
+the item's card marks it read; a hover preview does not. A "New" rule then
+sits above the new replies until the row folds or the card closes.
+
+The look lives in OpenItemsUnread.tsx, apart from the read-state logic.
+It uses the session-active blue, because amber already marks the latest
+reply's items and drafts.
+
+Not upstream yet: it follows the open items store, proposed with it;
+drop this copy once it merges.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ docs/open-items.md                            |  25 +++-
+ feature-map/open-items.md                     |   2 +
+ omnigent/entities/open_items.py               |  25 ++++
+ omnigent/server/API.md                        |  27 +++-
+ omnigent/server/open_items.py                 |  52 +++++++
+ .../open_items0004_reads.py                   |  60 ++++++++
+ omnigent/stores/open_items_store.py           | 101 ++++++++++++-
+ tests/server/routes/test_open_items_routes.py |  35 +++++
+ tests/stores/test_open_items_store.py         |  71 ++++++++-
+ .../blocks/ChatMarkdown.storedItems.test.tsx  |  52 ++++++-
+ web/src/components/blocks/ChatMarkdown.tsx    |  41 +++++-
+ .../components/chat/OpenItemsFilterBar.tsx    |  17 ++-
+ web/src/components/chat/OpenItemsUnread.tsx   | 139 ++++++++++++++++++
+ .../components/chat/SessionItemsButton.tsx    |  36 +++--
+ web/src/components/chat/StoredItemThread.tsx  |  49 ++++--
+ .../chat/StoredOpenItemsPanel.test.tsx        |  97 ++++++++++++
+ .../components/chat/StoredOpenItemsPanel.tsx  |  97 ++++++++++--
+ web/src/hooks/useOpenItemReads.test.tsx       |  61 ++++++++
+ web/src/hooks/useOpenItemReads.ts             | 110 ++++++++++++++
+ web/src/lib/openItemFilters.test.ts           |  29 ++++
+ web/src/lib/openItemFilters.ts                |  44 +++++-
+ web/src/lib/openItemReads.test.ts             |  76 ++++++++++
+ web/src/lib/openItemReads.ts                  |  99 +++++++++++++
+ web/src/lib/openItems.ts                      |   3 +
+ 24 files changed, 1285 insertions(+), 63 deletions(-)
+ create mode 100644 omnigent/stores/open_items_migrations/open_items0004_reads.py
+ create mode 100644 web/src/components/chat/OpenItemsUnread.tsx
+ create mode 100644 web/src/hooks/useOpenItemReads.test.tsx
+ create mode 100644 web/src/hooks/useOpenItemReads.ts
+ create mode 100644 web/src/lib/openItemReads.test.ts
+ create mode 100644 web/src/lib/openItemReads.ts
+
+diff --git a/docs/open-items.md b/docs/open-items.md
+index 61f5a9ffd6c050244d70b8c5790926a05a3c9cd6..0d6f05a957d28ecf061fbb2c252c12305bc4b6b3 100644
+--- a/docs/open-items.md
++++ b/docs/open-items.md
+@@ -28,7 +28,8 @@ decides whether an item is open. Agents without the tools keep writing
+ | `resolution`, `closed_by` | How a closed item ended, and whether the agent or a person closed it. |
+ | `replies` | The item's thread, oldest first: each with `author` (`user` or `agent`), `text` (at most 2,000 characters), `at`, and `by` for a person. The latest ten are kept, fewer if they would not fit the item's stored size. |
+ 
+-A session holds at most 500 items. Items are deleted with their session. A fork
++A session holds at most 500 items. Items, and what each person has read of
++them, are deleted with their session. A fork
+ or a side chat starts with none, and session export and import leave them out;
+ the forked transcript's labels still render as chat labels.
+ 
+@@ -173,6 +174,23 @@ stays current as the agent raises and closes them.
+   `user`) with the comment as its resolution, cut to 2,000 characters. If the
+   close fails, the item stays open with the comment and a toast says so. A
+   close is never read from what a comment says.
++- **New replies:** once you have opened an item's thread or replied to it,
++  a later reply from the agent is new to you until you read it. While any
++  item has one, the header button keeps its open count and gains a blue dot
++  on the icon's other corner, which pulses once when a reply arrives; its
++  name and tooltip say how many replies are new. In the panel those items
++  lead under **New replies** (in every grouping), each with a blue dot and a
++  bold title, the heading says how many replies are new, and a **New** chip
++  in the filter row keeps only them. Their chips in the chat carry a blue
++  corner dot. Expanding the row or opening the item's card (a click, not a
++  hover preview) marks it read: a **New** rule sits above its new replies,
++  which stay highlighted (and the row stays under New replies) until you
++  fold it or close the card. **Mark all read** in the panel's heading clears
++  them all. What you have read is kept on the server per person
++  (`…/open-items/reads`), so it follows you to every device and browser;
++  your own replies count as reading the thread up to them. Threads you never
++  opened nor replied to (such as items only someone else commented on) are
++  never marked.
+ - **Chat-only items** keep their dismiss button; dismissals are still stored
+   as the `omnigent.items_dismissed` session label, which is read for chat-only
+   items and never written for stored ones.
+@@ -196,9 +214,12 @@ On a server without open items the panel reads the chat alone, exactly as
+ | `PATCH /sessions/{id}/open-items` | the session's runner, or a person with edit access | Reply to, close, reopen, retitle, retopic or relink items. |
+ | `POST /sessions/{id}/open-items/replies` | edit access | Record a person's replies (a `ref` makes a retry add nothing); an open item becomes answered. |
+ | `POST /sessions/{id}/open-items/import` | edit access | Store items written in the chat under their own labels, closed if the chat closed them. |
++| `GET /sessions/{id}/open-items/reads` | read access | When you last saw each item's thread (by label), counting your own replies. |
++| `POST /sessions/{id}/open-items/reads` | read access | Record that you saw threads up to a reply's time; a time only moves forward. |
+ 
+ Each write publishes `session.open_items.changed` on the session's stream with
+-the labels written and the open count. `GET /v1/info` reports `open_items: true`
++the labels written and the open count; marking threads read is yours alone and
++publishes nothing. `GET /v1/info` reports `open_items: true`
+ when the server stores them. The request and response shapes are in
+ [`omnigent/server/API.md`](../omnigent/server/API.md#open-items).
+ 
+diff --git a/feature-map/open-items.md b/feature-map/open-items.md
+index a6c7cef8906788cfbdf7ca04951955352b1065d9..5bd48efc6a2115bf97437cf74eb13dd2ec0e4df0 100644
+--- a/feature-map/open-items.md
++++ b/feature-map/open-items.md
+@@ -18,6 +18,7 @@ A session's agent creates the questions, risks, findings and follow-ups it raise
+ - `items-comment-replies`: sending a "Comments on N items" message first records each stored item's comments in its thread (once per message), so it shows answered; a failed or slow record never holds or changes the message.
+ - `items-card`: a stored item's chip opens a card that leads with the stored item (raised time, title, a link item's URL as a link, detail, links), then the store's thread and resolution, each once, then the chat excerpt folded; a chat-only label's chip shows its chat block and offers **Record**.
+ - `items-reply-in-card`: a stored item's card and its expanded panel row end with a reply box under the thread; typing saves the item's comment draft as it goes, shown under the thread as pending until the composer's send takes it along; the box never takes focus on its own and stays in view above a phone keyboard.
++- `items-unread`: per person, the server keeps when each item's thread was last seen (`…/open-items/reads`; own replies count); an agent reply after that is unread. The header button keeps its count and gains a blue dot (name and tooltip: N new replies); the panel leads with **New replies** (blue dot, bold title), offers a **New** chip and **Mark all read**, and chat chips get a blue corner dot. Expanding a row or opening the card (not a hover preview) marks it read, with a **New** rule over its new replies until it folds. Threads never opened or replied to are not marked.
+ - `items-comment-close`: **Comment and close**, chosen per item (beside Reply in the card and the panel row once there is a reply, the comment-mode header card, tray ✓), marks the item's heading `(closed by me)` and, before the message goes, closes it as the user with the comment as its resolution; only on stored items that are not closed.
+ 
+ ## How to get to it (user POV)
+@@ -36,6 +37,7 @@ Preconditions: a local server and runner from this checkout; any harness.
+ - Store (labels under concurrency, retries, imported labels, caps, close and reopen, reply threads, list filters, session delete, the migration that drops the retired chat notes table): `tests/stores/test_open_items_store.py`. Set `OMNIGENT_TEST_DB_URI` to run it on PostgreSQL or CockroachDB.
+ - Routes, permissions, the live event, `/v1/info` and the bundle header, and the runner's tool handlers through the real routes: `tests/server/routes/test_open_items_routes.py::test_the_agents_tools_raise_update_and_list_through_the_runner`.
+ - Answers from comments (web): `web/src/lib/openItemAnswers.test.ts`, `web/src/hooks/useItemCommentMode.test.tsx`; the reply box under the thread: `web/src/components/blocks/ChatMarkdown.storedItems.test.tsx`, `web/src/components/chat/StoredOpenItemsPanel.test.tsx`. Human check: with an open stored item, type a reply in the box under the thread of its chip's card or its expanded panel row, tap **Reply**, close the card, and press the composer's send with nothing typed; the item moves to **Answered** with your text under it, and the badge drops by one. With **Comment and close** on, the row says **closes when sent** before sending and the item moves to **Closed** with your comment as its resolution after. On a phone, opening a card leaves the keyboard down until you tap the box, and the box stays above the keyboard.
++- Unread replies: `tests/stores/test_open_items_store.py::test_seen_threads_are_kept_per_person_and_only_move_forward`, `tests/server/routes/test_open_items_routes.py::test_each_reader_marks_threads_seen_and_their_own_replies_count`, `web/src/lib/openItemReads.test.ts`, and the panel and card tests above. Human check: reply to an item, let the agent answer it with `sys_open_items_update`; the bookmark keeps its count and gets a blue dot on its other corner, the panel lists the item under **New replies** with a blue dot, and its chip in the chat has a blue corner dot. Expand it: a **New** rule sits above the answer and the dot goes; fold it and it moves back to its group. Reload on another device or browser: no marker.
+ - Registration, the native relay and an older server: `tests/runner/test_open_items_tool_dispatch.py`, `tests/runner/test_tool_groups_surface.py`, `tests/runner/test_runner_entry.py::test_runner_keeps_open_items_tools_only_when_the_server_stores_them`.
+ - Codex approval: `tests/harnesses/codex_native/app_server/test_session_profiles.py::test_the_open_items_tools_run_without_a_prompt_and_no_other_tool_is_added`.
+ - Instruction text: `tests/runtime/test_prompt.py::test_stored_items_guidance_follows_the_open_items_tool_group`, `::test_stored_items_guidance_names_the_tools_and_never_strikes_labels`.
+diff --git a/omnigent/entities/open_items.py b/omnigent/entities/open_items.py
+index 5d01882b1a66c9b0d8d9449afc13451814d77170..600d0d5bc8f23c6b804f4553750296c1ee4455e8 100644
+--- a/omnigent/entities/open_items.py
++++ b/omnigent/entities/open_items.py
+@@ -462,3 +462,28 @@ def item_to_json(item: OpenItem) -> dict[str, Any]:
+             for reply in outcome.get("replies") or []
+         ],
+     }
++
++
++def seen_with_own_replies(
++    items: Sequence[OpenItem], seen: Mapping[str, int], user_id: str, *, local: bool
++) -> dict[str, int]:
++    """When a person last saw each thread: what they marked, or their own latest reply.
++
++    Replying means the person saw the thread up to then, so only the agent's
++    later replies are new to them.
++
++    :param seen: What :meth:`OpenItemsStore.mark_seen` recorded, by label.
++    :param user_id: The person; their replies carry it as ``by``.
++    :param local: Single-user mode, where a person's reply may carry no ``by``.
++    """
++    merged = dict(seen)
++    for item in items:
++        own = [
++            reply["at"]
++            for reply in item.outcome.get("replies") or []
++            if reply.get("author") == "user"
++            and (reply.get("by") == user_id or (local and reply.get("by") is None))
++        ]
++        if own:
++            merged[item.label] = max(merged.get(item.label, 0), *own)
++    return merged
+diff --git a/omnigent/server/API.md b/omnigent/server/API.md
+index a694fee27d5d1a3bc69b94a4bc58e64d0e50017d..979ba6481ea4d4b33e14fa0f8714191e60d23d64 100644
+--- a/omnigent/server/API.md
++++ b/omnigent/server/API.md
+@@ -1657,8 +1657,31 @@ its `label`; `resolution` stores an item closed (by a person), for one the
+ chat closed. A label already stored gets `label_taken`; a retry with the same
+ `idempotency_key` returns the items its first attempt stored.
+ 
+-Each write publishes `session.open_items.changed` on the session's stream.
+-Deleting a session deletes its items; a fork starts with none.
++```
++GET /v1/sessions/{session_id}/open-items/reads
++
++200 OK — {"seen": {"Q7": 1764100160, "R2": 1764100000}}
++
++POST /v1/sessions/{session_id}/open-items/reads
++
++{"seen": [{"label": "Q7", "at": 1764100160}]}
++
++200 OK — {"seen": {"Q7": 1764100160, "R2": 1764100000}}
++400 — invalid_input: a label this store does not allocate
++```
++
++Read access. The caller's own read state: per item, the epoch seconds of the
++latest reply they were shown. `GET` also counts the caller's own replies (a
++person's reply means they saw the thread up to it); items never seen are left
++out. `POST` records threads seen, up to 500 at once: a time only moves
++forward and is capped at the server's clock, and labels the session lacks are
++skipped. It answers with the whole state, as `GET` does. The web counts an
++item's `agent` replies after its time as unread. Nothing is published: read
++state is per person.
++
++Each write to the items publishes `session.open_items.changed` on the
++session's stream. Deleting a session deletes its items and their read state;
++a fork starts with none.
+ 
+ ### Stream Session
+ 
+diff --git a/omnigent/server/open_items.py b/omnigent/server/open_items.py
+index 250bebcaf8c3a1ea069600b0af0867ceacd10e1e..74f9b5de6f51b04a852426168591c76ff9b61607 100644
+--- a/omnigent/server/open_items.py
++++ b/omnigent/server/open_items.py
+@@ -21,6 +21,9 @@ Routes, under ``/v1``:
+ * ``POST /sessions/{session_id}/open-items/import`` stores items written in the
+   chat under their own labels (edit access), so chat labels written before the
+   store, or by an agent without the tools, join the list and are never reused.
++* ``GET`` and ``POST /sessions/{session_id}/open-items/reads`` read and record
++  when the caller last saw each item's thread (read access), so the web marks
++  the agent's replies they have not seen. Per person, and announced to no one.
+ """
+ 
+ from __future__ import annotations
+@@ -39,6 +42,7 @@ from omnigent.entities import Conversation
+ from omnigent.entities.open_items import (
+     BATCH_KEY_MAX_CHARS,
+     IDEMPOTENCY_KEY_MAX_CHARS,
++    ITEMS_PER_SESSION,
+     LIST_PAGE_MAX,
+     RAISE_BATCH_MAX,
+     REPLY_MAX_CHARS,
+@@ -51,6 +55,8 @@ from omnigent.entities.open_items import (
+     normalize_new_item,
+     normalize_topic_slug,
+     page_items,
++    parse_label,
++    seen_with_own_replies,
+ )
+ from omnigent.errors import ErrorCode, OmnigentError
+ from omnigent.runner.identity import (
+@@ -138,6 +144,20 @@ class OpenItemsImportRequest(BaseModel):
+     idempotency_key: str = Field(min_length=1, max_length=BATCH_KEY_MAX_CHARS)
+ 
+ 
++class OpenItemSeen(BaseModel):
++    """The latest reply of one item's thread a person was shown."""
++
++    label: str = Field(min_length=2, max_length=4)
++    # Epoch seconds: the shown reply's ``at``.
++    at: int = Field(ge=0)
++
++
++class OpenItemsSeenRequest(BaseModel):
++    """Threads a person has seen, e.g. by expanding an item or "Mark all read"."""
++
++    seen: list[OpenItemSeen] = Field(min_length=1, max_length=ITEMS_PER_SESSION)
++
++
+ def _require_store(conversation_store: ConversationStore) -> OpenItemsStore:
+     store = open_store(conversation_store)
+     if store is None:
+@@ -452,4 +472,36 @@ def create_open_items_router(
+         await _publish(store, session.id, [r.label for r in results if r.item is not None])
+         return {"items": _changed_json(results)}
+ 
++    async def _seen_reply(
++        store: OpenItemsStore, session_id: str, reader: str, seen: dict[str, int]
++    ) -> dict[str, Any]:
++        items = await asyncio.to_thread(store.list_items, session_id)
++        local = reader == RESERVED_USER_LOCAL
++        return {"seen": seen_with_own_replies(items, seen, reader, local=local)}
++
++    @router.get("/sessions/{session_id}/open-items/reads")
++    async def list_open_item_reads(request: Request, session_id: str) -> dict[str, Any]:
++        """When the caller last saw each item's thread; their own replies count."""
++        session = await _session(request, session_id, LEVEL_READ)
++        store = _require_store(conversation_store)
++        reader = get_user_id(request, auth_provider) or RESERVED_USER_LOCAL
++        seen = await asyncio.to_thread(store.seen, session.id, reader)
++        return await _seen_reply(store, session.id, reader, seen)
++
++    @router.post("/sessions/{session_id}/open-items/reads")
++    async def mark_open_items_read(
++        request: Request, session_id: str, body: OpenItemsSeenRequest
++    ) -> dict[str, Any]:
++        """Record threads the caller has seen; read access, and no event."""
++        session = await _session(request, session_id, LEVEL_READ)
++        store = _require_store(conversation_store)
++        reader = get_user_id(request, auth_provider) or RESERVED_USER_LOCAL
++        with _item_errors():
++            wanted: dict[str, int] = {}
++            for entry in body.seen:
++                label = format_label(*parse_label(entry.label))
++                wanted[label] = max(wanted.get(label, 0), entry.at)
++            seen = await asyncio.to_thread(store.mark_seen, session.id, reader, wanted)
++        return await _seen_reply(store, session.id, reader, seen)
++
+     return router
+diff --git a/omnigent/stores/open_items_migrations/open_items0004_reads.py b/omnigent/stores/open_items_migrations/open_items0004_reads.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a4f7acb1a48e5b6df96e12ef8faa5dc8110892c
+--- /dev/null
++++ b/omnigent/stores/open_items_migrations/open_items0004_reads.py
+@@ -0,0 +1,60 @@
++"""keep when each person last saw an item's thread
++
++Revision ID: open_items0004
++Revises: open_items0003
++
++One row per person and item, so the web can mark the agent's replies a
++person has not seen yet, on every device they use.
++"""
++
++from __future__ import annotations
++
++import sqlalchemy as sa
++from alembic import op
++
++from omnigent.db.db_models import Uuid16
++from omnigent.db.side_schemas import migration_schema
++
++revision: str = "open_items0004"
++down_revision: str | None = "open_items0003"
++branch_labels: str | None = None
++depends_on: str | None = None
++
++_SQLITE_FAMILY = frozenset({"sqlite", "cloudflare_d1"})
++# SQLite enforces neither declared lengths nor types; these bound what it stores.
++_SQLITE_CHECKS: tuple[tuple[str, str], ...] = (
++    ("length(CAST(user_id AS BLOB)) <= 512", "ck_open_items_reads_user_id_bytes"),
++    ("typeof(seen_at) = 'integer'", "ck_open_items_reads_seen_at_integer"),
++)
++
++
++def _sqlite_checks() -> list[sa.CheckConstraint]:
++    if op.get_bind().dialect.name not in _SQLITE_FAMILY:
++        return []
++    return [sa.CheckConstraint(expr, name=name) for expr, name in _SQLITE_CHECKS]
++
++
++def upgrade() -> None:
++    op.create_table(
++        "open_items_reads",
++        sa.Column("workspace_id", sa.BigInteger(), nullable=False),
++        sa.Column("conversation_id", Uuid16(), nullable=False),
++        sa.Column("user_id", sa.String(128), nullable=False),
++        sa.Column("kind", sa.SmallInteger(), nullable=False),
++        sa.Column("number", sa.Integer(), nullable=False),
++        sa.Column("seen_at", sa.BigInteger(), nullable=False),
++        sa.PrimaryKeyConstraint(
++            "workspace_id",
++            "conversation_id",
++            "user_id",
++            "kind",
++            "number",
++            name="pk_open_items_reads",
++        ),
++        *_sqlite_checks(),
++        schema=migration_schema(),
++    )
++
++
++def downgrade() -> None:
++    op.drop_table("open_items_reads", schema=migration_schema())
+diff --git a/omnigent/stores/open_items_store.py b/omnigent/stores/open_items_store.py
+index 2760c5065653bd05babaaf261b4e24fb82289724..78bc1b87cb47c9dd7d3bf31c87992d3964a4cbb2 100644
+--- a/omnigent/stores/open_items_store.py
++++ b/omnigent/stores/open_items_store.py
+@@ -3,7 +3,8 @@
+ Items are rows of ``open_items_entries``, keyed by session, kind and number,
+ so an item's label is part of its key. ``open_items_heads`` holds one row per
+ session and kind with the next number to allocate, plus a session row (kind
+-0) counting the session's items. A raise locks the session row, then the
++0) counting the session's items. ``open_items_reads`` holds, per person and
++item, when they last saw its thread. A raise locks the session row, then the
+ kind's row, so two raises in one session never get the same label while
+ other sessions don't wait. A raise carries an idempotency key per item, so a
+ retried raise returns the labels its first attempt allocated.
+@@ -16,7 +17,7 @@ and a fork starts with none.
+ from __future__ import annotations
+ 
+ import threading
+-from collections.abc import Sequence
++from collections.abc import Iterable, Mapping, Sequence
+ from dataclasses import dataclass
+ from pathlib import Path
+ from typing import Any
+@@ -146,6 +147,20 @@ class SqlOpenItemHead(OpenItemsBase):
+     next_number: Mapped[int] = mapped_column(Integer, nullable=False)
+ 
+ 
++class SqlOpenItemRead(OpenItemsBase):
++    """When a person last saw an item's thread: the latest reply they were shown."""
++
++    __tablename__ = "open_items_reads"
++
++    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
++    conversation_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
++    user_id: Mapped[str] = mapped_column(String(128), primary_key=True)
++    kind: Mapped[int] = mapped_column(SmallInteger, primary_key=True, autoincrement=False)
++    number: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
++    # Unix epoch seconds; never later than when it was written.
++    seen_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
++
++
+ def delete_open_items_batch(session: Session, conversation_ids: Sequence[str]) -> bool:
+     """Delete deleted sessions' heads and up to :data:`DELETE_BATCH` of their items.
+ 
+@@ -162,6 +177,12 @@ def delete_open_items_batch(session: Session, conversation_ids: Sequence[str]) -
+             SqlOpenItemHead.conversation_id.in_(conversation_ids),
+         )
+     )
++    session.execute(
++        delete(SqlOpenItemRead).where(
++            SqlOpenItemRead.workspace_id == workspace_id,
++            SqlOpenItemRead.conversation_id.in_(conversation_ids),
++        )
++    )
+     keys: list[Any] = []
+     for conversation_id in sorted(set(conversation_ids)):
+         if len(keys) == DELETE_BATCH:
+@@ -278,6 +299,10 @@ def _add_reply(
+         row.status = STATUSES["open"]
+ 
+ 
++def _seen_labels(rows: Iterable[SqlOpenItemRead]) -> dict[str, int]:
++    return {format_label(KIND_BY_CODE[row.kind], row.number): row.seen_at for row in rows}
++
++
+ class OpenItemsStore:
+     """SQLAlchemy-backed store of each session's open items."""
+ 
+@@ -609,8 +634,80 @@ class OpenItemsStore:
+ 
+         return run_write_transaction(self._writes, "record_open_item_replies", write)
+ 
++    def mark_seen(
++        self, conversation_id: str, user_id: str, seen: Mapping[str, int]
++    ) -> dict[str, int]:
++        """Record that a person saw items' threads up to the given reply times.
++
++        A time only moves forward and is capped at now; labels the session
++        lacks are skipped.
++
++        :param user_id: The person, ``"local"`` in single-user mode.
++        :param seen: Label to the epoch seconds of the latest reply shown.
++        :returns: Every label the person has seen in the session, with its time.
++        """
++        wanted = {}
++        for label, at in seen.items():
++            kind, number = parse_label(label)
++            wanted[(KINDS[kind][0], number)] = at
++        if not wanted:
++            return self.seen(conversation_id, user_id)
++
++        def write(session: Session) -> dict[str, int]:
++            workspace_id = current_workspace_id()
++            now = now_epoch()
++            present = {
++                (kind, number)
++                for kind, number in session.execute(
++                    select(SqlOpenItem.kind, SqlOpenItem.number).where(
++                        SqlOpenItem.workspace_id == workspace_id,
++                        SqlOpenItem.conversation_id == conversation_id,
++                        tuple_(SqlOpenItem.kind, SqlOpenItem.number).in_(list(wanted)),
++                    )
++                )
++            }
++            rows = {
++                (row.kind, row.number): row
++                for row in self._read_rows(session, conversation_id, user_id)
++            }
++            for kind, number in present:
++                at = min(wanted[(kind, number)], now)
++                row = rows.get((kind, number))
++                if row is None:
++                    row = rows[(kind, number)] = SqlOpenItemRead(
++                        workspace_id=workspace_id,
++                        conversation_id=conversation_id,
++                        user_id=user_id,
++                        kind=kind,
++                        number=number,
++                        seen_at=at,
++                    )
++                    session.add(row)
++                elif row.seen_at < at:
++                    row.seen_at = at
++            return _seen_labels(rows.values())
++
++        return run_write_transaction(self._writes, "mark_open_items_seen", write)
++
+     # ── Reads ─────────────────────────────────────────
+ 
++    @staticmethod
++    def _read_rows(session: Session, conversation_id: str, user_id: str) -> list[SqlOpenItemRead]:
++        return list(
++            session.execute(
++                select(SqlOpenItemRead).where(
++                    SqlOpenItemRead.workspace_id == current_workspace_id(),
++                    SqlOpenItemRead.conversation_id == conversation_id,
++                    SqlOpenItemRead.user_id == user_id,
++                )
++            ).scalars()
++        )
++
++    def seen(self, conversation_id: str, user_id: str) -> dict[str, int]:
++        """When the person last saw each item's thread, by label; unseen items are left out."""
++        with self._reads("list_open_items_seen") as session:
++            return _seen_labels(self._read_rows(session, conversation_id, user_id))
++
+     def list_items(self, conversation_id: str) -> list[OpenItem]:
+         """Every item of the session in label order; the session cap bounds them."""
+         with self._reads("list_open_items") as session:
+diff --git a/tests/server/routes/test_open_items_routes.py b/tests/server/routes/test_open_items_routes.py
+index 314edf6125d8925416c1e660dc25c9790001df64..a828f490a5cfe225557358f45cbd8dd7b90d3537 100644
+--- a/tests/server/routes/test_open_items_routes.py
++++ b/tests/server/routes/test_open_items_routes.py
+@@ -224,6 +224,41 @@ async def test_viewers_read_editors_close_and_reply_and_others_are_refused(
+     assert [event[1]["labels"] for event in events[-3:]] == [["Q1"], ["Q2"], ["Q2"]]
+ 
+ 
++async def test_each_reader_marks_threads_seen_and_their_own_replies_count(
++    client: httpx.AsyncClient, stores: SimpleNamespace, events: list[Any]
++) -> None:
++    session_id = _session(stores)
++    stores.permissions.grant(BOB, session_id, LEVEL_READ)
++    stores.permissions.grant(CAROL, session_id, LEVEL_EDIT)
++    url = f"/v1/sessions/{session_id}/open-items"
++    await client.post(url, json=_raise_body(_QUESTION, _QUESTION), headers=_runner(session_id))
++    replied = await client.post(
++        f"{url}/replies", json={"replies": [{"label": "Q2", "text": "Link"}]}, headers=_user(CAROL)
++    )
++    carol_at = replied.json()["items"][0]["item"]["replies"][0]["at"]
++    published = len(events)
++
++    # A viewer may mark threads seen; only their own state changes and nothing is announced.
++    marked = await client.post(
++        f"{url}/reads", json={"seen": [{"label": "q1", "at": 5}]}, headers=_user(BOB)
++    )
++    assert marked.status_code == 200, marked.text
++    assert marked.json() == {"seen": {"Q1": 5}}
++    assert len(events) == published
++    assert (await client.get(f"{url}/reads", headers=_user(BOB))).json() == {"seen": {"Q1": 5}}
++    # Carol never marked anything, but replying to Q2 means she saw it then.
++    assert (await client.get(f"{url}/reads", headers=_user(CAROL))).json() == {
++        "seen": {"Q2": carol_at}
++    }
++
++    bad = await client.post(
++        f"{url}/reads", json={"seen": [{"label": "nope", "at": 1}]}, headers=_user(BOB)
++    )
++    assert bad.status_code == 400
++    refused = await client.get(f"{url}/reads", headers=_user(DAVE))
++    assert refused.status_code in (403, 404)
++
++
+ async def test_only_the_sessions_own_runner_raises(
+     client: httpx.AsyncClient, stores: SimpleNamespace
+ ) -> None:
+diff --git a/tests/stores/test_open_items_store.py b/tests/stores/test_open_items_store.py
+index 0dc5ac2050eeff57a811a02ef7b16b9a1404a987..844a7fa7f463421baf2275be915217c7e08aee3a 100644
+--- a/tests/stores/test_open_items_store.py
++++ b/tests/stores/test_open_items_store.py
+@@ -21,6 +21,7 @@ from omnigent.entities.open_items import (
+     normalize_change,
+     normalize_new_item,
+     page_items,
++    seen_with_own_replies,
+ )
+ from omnigent.stores import open_items_store
+ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+@@ -341,9 +342,55 @@ def test_deleting_a_session_removes_its_items_in_batches(
+     kept = _session(conversations)
+     for session in (parent, child, kept):
+         _raise(store, session, _question(), _question(), {"kind": "risk", "title": "r"})
++        store.mark_seen(session, "bob", {"Q1": 1})
+     asyncio.run(conversations.delete_conversation(parent))
+     assert store.list_items(parent) == store.list_items(child) == []
++    assert store.seen(parent, "bob") == store.seen(child, "bob") == {}
+     assert len(store.list_items(kept)) == 3
++    assert store.seen(kept, "bob") == {"Q1": 1}
++
++
++def test_seen_threads_are_kept_per_person_and_only_move_forward(
++    store: OpenItemsStore,
++    conversations: SqlAlchemyConversationStore,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    session = _session(conversations)
++    _raise(store, session, _question(), _question(), {"kind": "risk", "title": "r"})
++    monkeypatch.setattr(open_items_store, "now_epoch", lambda: 1_000)
++    # Labels the session lacks are skipped; a time past now is capped at now.
++    assert store.mark_seen(session, "bob", {"Q1": 900, "Q9": 900, "R1": 5_000}) == {
++        "Q1": 900,
++        "R1": 1_000,
++    }
++    # An older time never moves a thread back; a newer one moves it on.
++    assert store.mark_seen(session, "bob", {"Q1": 800, "Q2": 950}) == {
++        "Q1": 900,
++        "Q2": 950,
++        "R1": 1_000,
++    }
++    assert store.seen(session, "bob") == {"Q1": 900, "Q2": 950, "R1": 1_000}
++    assert store.seen(session, "carol") == {}
++    with pytest.raises(OpenItemError):
++        store.mark_seen(session, "bob", {"X1": 1})
++
++
++def test_a_person_s_own_reply_counts_as_seeing_the_thread(
++    store: OpenItemsStore, conversations: SqlAlchemyConversationStore
++) -> None:
++    session = _session(conversations)
++    _raise(store, session, _question(), _question())
++    store.record_replies(session, [("Q1", "Which region?")], user_id="bob")
++    store.record_replies(session, [("Q2", "Mine")], user_id=None)
++    items = store.list_items(session)
++    (bob_reply,) = items[0].outcome["replies"]
++    assert seen_with_own_replies(items, {"Q2": 5}, "bob", local=False) == {
++        "Q1": bob_reply["at"],
++        "Q2": 5,
++    }
++    assert seen_with_own_replies(items, {}, "carol", local=False) == {}
++    # In single-user mode a reply without a person is the caller's.
++    assert set(seen_with_own_replies(items, {}, "local", local=True)) == {"Q2"}
+ 
+ 
+ def test_lists_filter_page_and_count_in_label_order(
+@@ -422,7 +469,7 @@ def test_the_retired_chat_notes_table_is_dropped_and_a_downgrade_restores_it(
+ 
+     side_schemas._migrated.pop(engine, None)
+     side_schemas.ensure_side_store(store, engine)
+-    assert revision() == "open_items0003"
++    assert revision() == "open_items0004"
+     assert "open_items_chat_notes" not in tables()
+     with engine.connect() as connection:
+         assert connection.execute(text("SELECT next_number FROM open_items_heads")).all() == [(4,)]
+@@ -435,4 +482,24 @@ def test_the_retired_chat_notes_table_is_dropped_and_a_downgrade_restores_it(
+     assert revision() == "open_items0002" and "open_items_chat_notes" in tables()
+     side_schemas._migrated.pop(engine, None)
+     side_schemas.ensure_side_store(store, engine)
+-    assert revision() == "open_items0003" and "open_items_chat_notes" not in tables()
++    assert revision() == "open_items0004" and "open_items_chat_notes" not in tables()
++
++
++def test_the_reads_table_comes_with_the_store_and_a_downgrade_drops_it(tmp_path: Path) -> None:
++    from alembic import command
++    from sqlalchemy import inspect
++
++    from omnigent.db import side_schemas
++    from omnigent.db.utils import get_or_create_engine
++
++    store = open_items_store.OPEN_ITEMS_SIDE_STORE
++    engine = get_or_create_engine(f"sqlite:///{tmp_path / 'reads.db'}")
++    side_schemas.ensure_side_store(store, engine)
++    assert "open_items_reads" in inspect(engine).get_table_names()
++    config = side_schemas._alembic_config(store)
++    with engine.connect() as connection:
++        config.attributes.update(connection=connection, side_store=store)
++        command.downgrade(config, "open_items0003")
++        connection.commit()
++    assert "open_items_reads" not in inspect(engine).get_table_names()
++    assert "open_items_entries" in inspect(engine).get_table_names()
+diff --git a/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx b/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx
+index e80f2dfd95dc5923cdb2b2b3349453d23f8f14c7..c698e66510f9a958cea3ceca85b878aa6fffb5a8 100644
+--- a/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx
++++ b/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx
+@@ -21,7 +21,10 @@ import {
+   type ItemLabelIndex,
+   type ItemLabelSource,
+ } from "@/lib/itemLabels";
+-import { mergeStoredOpenItems } from "@/lib/openItems";
++import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
++import type { ServerInfo } from "@/lib/capabilities";
++import { openItemReadsKey } from "@/lib/openItemReads";
++import { mergeStoredOpenItems, openItemsKey, type StoredOpenItem } from "@/lib/openItems";
+ import { storedItem } from "@/test/openItemsFixtures";
+ import { FilePathAwareMessageResponse } from "./ChatMarkdown";
+ 
+@@ -117,6 +120,53 @@ describe("a stored item's chip", () => {
+     expect(screen.queryByRole("button", { name: "Record" })).toBeNull();
+   });
+ 
++  it("highlights the agent's replies the person has not seen and marks the thread read", async () => {
++    const item: StoredOpenItem = storedItem("Q1", {
++      replies: [
++        { author: "user", text: "Why?", at: 1_764_100_100 },
++        { author: "agent", text: "Eviction stays fair per user.", at: 1_764_100_200 },
++      ],
++    });
++    const queryClient = new QueryClient();
++    queryClient.setQueryData(openItemsKey(SESSION_ID), [item]);
++    queryClient.setQueryData(openItemReadsKey(SESSION_ID), { Q1: 1_764_100_100 });
++    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ seen: { Q1: 1_764_100_200 } })));
++    const index = mergeStoredOpenItems(chatIndex(), [item]);
++    render(
++      <QueryClientProvider client={queryClient}>
++        <CapabilitiesProvider info={{ open_items: true } as ServerInfo}>
++          <MemoryRouter initialEntries={["/c/conv_1"]}>
++            <ItemLabelSessionContext.Provider value={SESSION_ID}>
++              <ItemLabelIndexContext.Provider value={index}>
++                <ItemLabelMessageContext.Provider value="resp_later">
++                  <FilePathAwareMessageResponse>{"Recap: [Q1]."}</FilePathAwareMessageResponse>
++                </ItemLabelMessageContext.Provider>
++              </ItemLabelIndexContext.Provider>
++            </ItemLabelSessionContext.Provider>
++          </MemoryRouter>
++        </CapabilitiesProvider>
++      </QueryClientProvider>,
++    );
++    const chip = await screen.findByRole("button", { name: /Show item Q1.*, new reply$/ });
++    expect(within(chip).getByTestId("item-chip-unread")).toBeTruthy();
++    fireEvent.click(chip);
++
++    const replies = await screen.findAllByTestId("open-item-reply");
++    expect(replies.map((reply) => reply.dataset.new ?? "")).toEqual(["", "true"]);
++    expect(screen.getByTestId("open-item-new-divider")).toBeTruthy();
++    await waitFor(() =>
++      expect(queryClient.getQueryData(openItemReadsKey(SESSION_ID))).toEqual({
++        Q1: 1_764_100_200,
++      }),
++    );
++    expect(within(chip).queryByTestId("item-chip-unread")).toBeNull();
++    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
++    expect([url, JSON.parse(init.body as string)]).toEqual([
++      "/v1/sessions/conv_1/open-items/reads",
++      { seen: [{ label: "Q1", at: 1_764_100_200 }] },
++    ]);
++  });
++
+   it("leads a link item's card with its title and URL, the chat excerpt folded after", async () => {
+     const mention: ItemLabelSource = {
+       messageId: "resp_drafts",
+diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
+index dadbafd691cb7b07c31da7b6fd47b4db610a892b..e8fec432257e2dd55d23533b871c3ca9e1eaee42 100644
+--- a/web/src/components/blocks/ChatMarkdown.tsx
++++ b/web/src/components/blocks/ChatMarkdown.tsx
+@@ -57,6 +57,8 @@ import {
+ import { VideoPlayer, type VideoPlayerProps } from "@/components/VideoPlayer";
+ import { isRemoteVideoUrl, isVideoFile } from "@/lib/video";
+ import { useHoverPopover } from "@/hooks/useHoverPopover";
++import { useOpenItemReads, useSeenThread } from "@/hooks/useOpenItemReads";
++import { unreadAgentReplies } from "@/lib/openItemReads";
+ import { useThrottledValue } from "@/hooks/useThrottledValue";
+ import { withBasePath } from "@/lib/basePath";
+ import { copyText } from "@/lib/clipboard";
+@@ -89,6 +91,7 @@ import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
+ import { relativeTime } from "@/lib/relativeTime";
+ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+ import { keyedAttachments } from "@/lib/blocks";
++import { UnreadChipDot } from "@/components/chat/OpenItemsUnread";
+ import { StoredItemThread } from "@/components/chat/StoredItemThread";
+ import { getCachedServerInfo } from "@/lib/capabilities";
+ import {
+@@ -1050,13 +1053,24 @@ function RecordChatItem({ item, sessionId }: { item: ItemLabelEntry; sessionId:
+  * This browser's pending replies and a box to write one follow a stored
+  * item's thread, or come last.
+  */
+-function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: () => void }) {
++function ItemLabelPreview({
++  item,
++  onClose,
++  pinned = true,
++}: {
++  item: ItemLabelEntry;
++  onClose: () => void;
++  /** Opened on purpose; a hover preview only looks, leaving the item unread. */
++  pinned?: boolean;
++}) {
+   const { label, source, closedBy, comments } = item;
+   const stored = storedItemOf(item);
+   // Only mounted inside a transcript, which always sits under a router.
+   const [, setSearchParams] = useSearchParams();
+   const sessionId = useContext(ItemLabelSessionContext);
+   const canComment = useCanCommentOnItems(sessionId);
++  // Opening a stored item's card shows its thread: that marks it read.
++  const newSince = useSeenThread(sessionId, stored, pinned);
+   const { drafts } = useItemCommentState(sessionId);
+   const itemDrafts = drafts.filter((draft) => draft.label === label);
+   const closing = useMemo(
+@@ -1118,7 +1132,12 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
+       )}
+       {stored && (stored.replies.length > 0 || stored.status === "closed") && (
+         <section aria-label="Thread" className={POPOVER_SECTION_CLASS}>
+-          <StoredItemThread item={stored} messageId={source.messageId} markdown={threadMarkdown} />
++          <StoredItemThread
++            item={stored}
++            messageId={source.messageId}
++            markdown={threadMarkdown}
++            newSince={newSince}
++          />
+         </section>
+       )}
+       {stored && reply}
+@@ -1215,7 +1234,7 @@ export function ItemLabelPopover({
+   openOnHover?: boolean;
+   children: React.ReactElement;
+ }) {
+-  const { open, onOpenChange, triggerProps, contentProps } = useHoverPopover(openOnHover);
++  const { open, pinned, onOpenChange, triggerProps, contentProps } = useHoverPopover(openOnHover);
+   return (
+     <Popover open={open} onOpenChange={onOpenChange}>
+       <PopoverTrigger asChild {...triggerProps}>
+@@ -1226,7 +1245,7 @@ export function ItemLabelPopover({
+         className="max-h-[min(28rem,60vh)] w-[min(36rem,calc(100vw-2rem))] overflow-y-auto"
+         {...contentProps}
+       >
+-        <ItemLabelPreview item={item} onClose={() => onOpenChange(false)} />
++        <ItemLabelPreview item={item} pinned={pinned} onClose={() => onOpenChange(false)} />
+       </PopoverContent>
+     </Popover>
+   );
+@@ -1245,9 +1264,13 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
+   const messageId = useContext(ItemLabelMessageContext);
+   const sessionId = useContext(ItemLabelSessionContext);
+   const draftCounts = useItemCommentDraftCounts(sessionId);
++  const reads = useOpenItemReads(sessionId);
+   const item = index?.enabled ? index.items.get(label) : undefined;
+ 
+   if (!item) return children;
++  const stored = storedItemOf(item);
++  const hasNewReply =
++    stored !== undefined && reads !== null && unreadAgentReplies(stored, reads[label]).length > 0;
+   const closed = item.closedBy !== null;
+   const draftCount = draftCounts.get(label) ?? 0;
+   const commentCount = item.comments.length;
+@@ -1256,17 +1279,19 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
+     <ItemLabelPopover item={item} openOnHover>
+       <button
+         type="button"
+-        aria-label={itemLabelChipName(label, closed, commentCount, draftCount)}
+-        className={
++        aria-label={`${itemLabelChipName(label, closed, commentCount, draftCount)}${hasNewReply ? ", new reply" : ""}`}
++        className={cn(
+           defining
+             ? cn(
+                 ITEM_LABEL_BADGE_CLASS,
+                 "cursor-pointer font-medium transition-colors hover:bg-accent",
+                 closed && ITEM_LABEL_CLOSED_CLASS,
+               )
+-            : itemLabelChipClass(closed)
+-        }
++            : itemLabelChipClass(closed),
++          hasNewReply && "relative",
++        )}
+       >
++        {hasNewReply && <UnreadChipDot />}
+         {label}
+         <ItemLabelChipMarks commentCount={commentCount} draftCount={draftCount} />
+       </button>
+diff --git a/web/src/components/chat/OpenItemsFilterBar.tsx b/web/src/components/chat/OpenItemsFilterBar.tsx
+index 24bf810f60dbebc8347ac396aa49c9a349298ff8..45051b5daa134b47999e754ad82b357db223fc9c 100644
+--- a/web/src/components/chat/OpenItemsFilterBar.tsx
++++ b/web/src/components/chat/OpenItemsFilterBar.tsx
+@@ -1,5 +1,6 @@
+ import type { ReactNode } from "react";
+ import { SearchIcon, XIcon } from "lucide-react";
++import { newFilterChipClass } from "@/components/chat/OpenItemsUnread";
+ import {
+   OPEN_ITEM_STATUS_NAMES,
+   hasOpenItemFilters,
+@@ -21,10 +22,12 @@ const GROUPINGS: { value: OpenItemGrouping; name: string }[] = [
+ function FilterChip({
+   pressed,
+   onClick,
++  className,
+   children,
+ }: {
+   pressed: boolean;
+   onClick: () => void;
++  className?: string;
+   children: ReactNode;
+ }) {
+   return (
+@@ -36,6 +39,7 @@ function FilterChip({
+         pressed
+           ? "border-primary bg-primary text-primary-foreground"
+           : "border-border text-muted-foreground hover:bg-muted hover:text-foreground",
++        className,
+       )}
+       onClick={onClick}
+     >
+@@ -45,8 +49,8 @@ function FilterChip({
+ }
+ 
+ /**
+- * Search, one sideways-scrolling row of chips (status with counts, kind,
+- * topic) and the grouping for the Open items panel. A chip selects its value
++ * Search, one sideways-scrolling row of chips (items with new replies,
++ * status with counts, kind, topic) and the grouping for the Open items panel. A chip selects its value
+  * in its facet; selecting it again clears the facet.
+  */
+ export function OpenItemsFilterBar({
+@@ -109,6 +113,15 @@ export function OpenItemsFilterBar({
+             Clear
+           </button>
+         )}
++        {(filters.unread || (counts.unread ?? 0) > 0) && (
++          <FilterChip
++            pressed={filters.unread}
++            className={newFilterChipClass(filters.unread)}
++            onClick={() => onFiltersChange({ ...filters, unread: !filters.unread })}
++          >
++            {`New ${counts.unread ?? 0}`}
++          </FilterChip>
++        )}
+         {(["open", "answered", "closed"] as OpenItemStatus[]).map((status) => (
+           <FilterChip
+             key={status}
+diff --git a/web/src/components/chat/OpenItemsUnread.tsx b/web/src/components/chat/OpenItemsUnread.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..e4fd489f5d158459648e53f0e418873b83b6e781
+--- /dev/null
++++ b/web/src/components/chat/OpenItemsUnread.tsx
+@@ -0,0 +1,139 @@
++// How unread agent replies on open items look: the header button's dot, an
++// item row's marker, the chat chip's dot, a new reply's highlight and the
++// panel's "New" chip. Kept in one place so the look can change without
++// touching the read-state logic. Blue (`session-active`) is theirs: amber
++// already marks the latest reply's items and drafts, pink the open count.
++
++import { cn } from "@/lib/utils";
++
++/** "N new replies", as the header button's name and tooltip say it. */
++export function newRepliesText(count: number): string {
++  return `${count} new ${count === 1 ? "reply" : "replies"}`;
++}
++
++/**
++ * The open-items button's badges: the open count on the icon's top right, as
++ * always, and while any thread has agent replies the person has not read, a
++ * blue dot on its top left, ringed in the background colour. The dot pulses
++ * once each time the number of new replies grows.
++ */
++export function OpenItemsBadge({
++  openCount,
++  newReplyCount,
++}: {
++  openCount: number;
++  newReplyCount: number;
++}) {
++  return (
++    <>
++      {newReplyCount > 0 && (
++        <span
++          // A new key replays the pulse.
++          key={newReplyCount}
++          data-testid="session-items-unread"
++          aria-hidden="true"
++          className="absolute -top-1.5 -left-1.5 flex size-2.5 rounded-full bg-session-active ring-2 ring-background max-md:size-3"
++        >
++          <span className="absolute inset-0 animate-ping rounded-full bg-session-active/70 [animation-iteration-count:1] motion-reduce:hidden" />
++        </span>
++      )}
++      {openCount > 0 && (
++        <span
++          data-testid="session-items-count"
++          aria-hidden="true"
++          className="absolute -top-1.5 -right-2 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-primary px-0.5 text-[10px] leading-none font-medium text-primary-foreground tabular-nums"
++        >
++          {openCount > 99 ? "99+" : openCount}
++        </span>
++      )}
++    </>
++  );
++}
++
++/** The button's accessible name, which says what the badges show. */
++export function openItemsButtonName(
++  name: string,
++  openCount: number,
++  newReplyCount: number,
++): string {
++  const parts = [
++    ...(openCount > 0 ? [`${openCount} open`] : []),
++    ...(newReplyCount > 0 ? [newRepliesText(newReplyCount)] : []),
++  ];
++  return parts.length > 0 ? `${name} (${parts.join(", ")})` : name;
++}
++
++/** The dot before an item row's title while it has new replies. */
++export function UnreadRowDot() {
++  return (
++    <span data-testid="open-item-unread" className="flex shrink-0 items-center">
++      <span className="size-2 rounded-full bg-session-active" aria-hidden="true" />
++      <span className="sr-only">New reply</span>
++    </span>
++  );
++}
++
++/** Classes for an item row's title while it has new replies. */
++export function unreadRowTitleClass(unread: boolean): string | undefined {
++  return unread ? "font-semibold" : undefined;
++}
++
++/** Classes for a row that is new and expanded. */
++export function unreadRowClass(unread: boolean, expanded: boolean): string | undefined {
++  return unread && expanded ? "rounded-md bg-session-active/[0.06]" : undefined;
++}
++
++/** The corner dot on an item's chip in the chat while it has new replies. */
++export function UnreadChipDot() {
++  return (
++    <span
++      data-testid="item-chip-unread"
++      aria-hidden="true"
++      className="absolute -top-1 -right-1 size-[7px] rounded-full bg-session-active ring-2 ring-background"
++    />
++  );
++}
++
++/** The rule above the first reply that is new since the thread was last read. */
++export function NewRepliesDivider() {
++  return (
++    <div
++      data-testid="open-item-new-divider"
++      className="flex items-center gap-2 text-[11px] font-semibold text-session-active before:h-px before:w-2 before:bg-session-active/55 after:h-px after:flex-1 after:bg-session-active/55"
++    >
++      New
++    </div>
++  );
++}
++
++/** Classes for a thread reply: a new one stands out. */
++export function threadReplyClass(isNew: boolean): string {
++  return cn(
++    "border-l-2 pl-2",
++    isNew ? "rounded-r-md border-session-active bg-session-active/[0.07] py-1" : "border-border",
++  );
++}
++
++/** Classes for a new reply's author name. */
++export function newReplyAuthorClass(isNew: boolean): string | undefined {
++  return isNew ? "font-semibold text-session-active" : undefined;
++}
++
++/** The "New" filter chip's colours. */
++export function newFilterChipClass(pressed: boolean): string {
++  return pressed
++    ? "border-session-active bg-session-active text-background"
++    : "border-session-active/50 text-session-active hover:bg-session-active/10 hover:text-session-active";
++}
++
++/** The "New replies" group heading's colour. */
++export function newRepliesHeadingClass(): string {
++  return "font-semibold text-session-active hover:text-session-active";
++}
++
++/** The panel heading's note, e.g. "2 new replies". */
++export function UnreadHeadingNote({ count }: { count: number }) {
++  return <span className="text-xs font-semibold text-session-active">{newRepliesText(count)}</span>;
++}
++
++export const MARK_ALL_READ_LABEL = "Mark all read";
+diff --git a/web/src/components/chat/SessionItemsButton.tsx b/web/src/components/chat/SessionItemsButton.tsx
+index de25d35eb7afda8ad4be1456535df10f42b51746..df0723ae142701fb92395500f6c02cb306ae278f 100644
+--- a/web/src/components/chat/SessionItemsButton.tsx
++++ b/web/src/components/chat/SessionItemsButton.tsx
+@@ -3,12 +3,22 @@ import { createPortal } from "react-dom";
+ import { BookmarkIcon, ExternalLinkIcon, LinkIcon } from "lucide-react";
+ import { ItemLabelPopover, itemLabelChipClass } from "@/components/blocks/ChatMarkdown";
+ import { trackedItems } from "@/components/chat/OpenItemsPanel";
++import {
++  OpenItemsBadge,
++  newRepliesText,
++  openItemsButtonName,
++} from "@/components/chat/OpenItemsUnread";
+ import { SessionOpenItemsSection } from "@/components/chat/StoredOpenItemsPanel";
+-import { useSessionItemsIndex, useSessionOpenItemCount } from "@/hooks/useStoredOpenItems";
++import {
++  useSessionItemsIndex,
++  useSessionOpenItemCount,
++  useStoredOpenItems,
++} from "@/hooks/useStoredOpenItems";
+ import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
++import { useUnreadOpenItems } from "@/hooks/useOpenItemReads";
+ import { useItemCommentRequest } from "@/lib/itemCommentDrafts";
+ import { ItemLabelIndexContext, ItemLabelSessionContext } from "@/lib/itemLabels";
+ import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
+@@ -96,7 +106,8 @@ function SessionItemsPanel({ links }: { links: readonly SessionLink[] }) {
+ 
+ /**
+  * The session header's button for the transcript's open items and links, with
+- * the open count as a badge: a popover on desktop, a bottom sheet on phones.
++ * the open count as a badge, or how many threads have new agent replies: a
++ * popover on desktop, a bottom sheet on phones.
+  * Rendered by the transcript into `host`, the header's slot. Hidden until the
+  * transcript has an item or a link.
+  */
+@@ -110,6 +121,9 @@ export function SessionItemsButton({
+   const index = useSessionItemsIndex(useContext(ItemLabelIndexContext));
+   const isMobile = useIsMobileViewport();
+   const openCount = useSessionOpenItemCount();
++  const sessionId = useContext(ItemLabelSessionContext);
++  const unread = useUnreadOpenItems(sessionId, useStoredOpenItems(sessionId));
++  const newReplyCount = [...unread.values()].reduce((sum, count) => sum + count, 0);
+   const [open, setOpen] = useState(false);
+   // "Show in conversation" in an item's preview jumps to a message: get out of its way.
+   const [searchParams] = useSearchParams();
+@@ -130,21 +144,13 @@ export function SessionItemsButton({
+       variant="ghost"
+       size="icon-xs"
+       glass={false}
+-      aria-label={openCount > 0 ? `${PANEL_NAME} (${openCount} open)` : PANEL_NAME}
++      aria-label={openItemsButtonName(PANEL_NAME, openCount, newReplyCount)}
+       data-testid="session-items-trigger"
+       className="border-none text-muted-foreground hover:text-foreground"
+     >
+       <span className="relative flex">
+         <BookmarkIcon className="size-4 max-md:size-5" />
+-        {openCount > 0 && (
+-          <span
+-            data-testid="session-items-count"
+-            aria-hidden="true"
+-            className="absolute -top-1.5 -right-2 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-primary px-0.5 text-[10px] leading-none font-medium text-primary-foreground tabular-nums"
+-          >
+-            {openCount > 99 ? "99+" : openCount}
+-          </span>
+-        )}
++        <OpenItemsBadge openCount={openCount} newReplyCount={newReplyCount} />
+       </span>
+     </MobileHeaderButton>
+   );
+@@ -175,7 +181,11 @@ export function SessionItemsButton({
+         <TooltipTrigger asChild>
+           <PopoverTrigger asChild>{trigger}</PopoverTrigger>
+         </TooltipTrigger>
+-        <TooltipContent>Open items &amp; links</TooltipContent>
++        <TooltipContent>
++          {newReplyCount > 0
++            ? `Open items & links · ${newRepliesText(newReplyCount)}`
++            : "Open items & links"}
++        </TooltipContent>
+       </Tooltip>
+       <PopoverContent
+         align="end"
+diff --git a/web/src/components/chat/StoredItemThread.tsx b/web/src/components/chat/StoredItemThread.tsx
+index f5d76414a32a2917ec6d456b166d634ff76f57af..1a50029c050e7d39540b5a4b5286a86c958e7beb 100644
+--- a/web/src/components/chat/StoredItemThread.tsx
++++ b/web/src/components/chat/StoredItemThread.tsx
+@@ -1,5 +1,11 @@
+-import type { ReactNode } from "react";
++import { Fragment, type ReactNode } from "react";
++import {
++  NewRepliesDivider,
++  newReplyAuthorClass,
++  threadReplyClass,
++} from "@/components/chat/OpenItemsUnread";
+ import { ItemLabelMessageContext } from "@/lib/itemLabels";
++import { unreadAgentReplies } from "@/lib/openItemReads";
+ import type { OpenItemReply, StoredOpenItem } from "@/lib/openItems";
+ import { relativeTime } from "@/lib/relativeTime";
+ 
+@@ -16,36 +22,49 @@ function replyAuthor(reply: OpenItemReply): string {
+  * A stored item's thread as the store holds it: each comment and reply once,
+  * in order, then how it was closed. The resolution is left out when it only
+  * repeats the last reply. `messageId` resolves labels inside the text, which
+- * `markdown` renders (the chat's renderer, passed in by its callers).
++ * `markdown` renders (the chat's renderer, passed in by its callers). The
++ * agent's replies after `newSince` (when the person last saw the thread) are
++ * highlighted as new.
+  */
+ export function StoredItemThread({
+   item,
+   messageId,
+   markdown,
++  newSince,
+ }: {
+   item: StoredOpenItem;
+   messageId: string | null;
+   markdown: (text: string) => ReactNode;
++  newSince?: number;
+ }) {
+   const last = item.replies.at(-1)?.text.trim();
++  const newReplies = unreadAgentReplies(item, newSince);
++  const fresh = new Set(newReplies);
+   const resolution = item.resolution?.trim();
+   return (
+     <ItemLabelMessageContext.Provider value={messageId}>
+       {item.replies.length > 0 && (
+         <section aria-label="Thread" className="flex flex-col gap-1.5">
+-          {item.replies.map((reply) => (
+-            <div
+-              key={`${reply.at}:${reply.author}:${reply.text.slice(0, 40)}`}
+-              data-testid="open-item-reply"
+-              data-author={reply.author}
+-              className="border-l-2 border-border pl-2"
+-            >
+-              <div className="text-xs text-muted-foreground">
+-                {`${replyAuthor(reply)} · ${ago(reply.at)}`}
+-              </div>
+-              {markdown(reply.text)}
+-            </div>
+-          ))}
++          {item.replies.map((reply) => {
++            const isNew = fresh.has(reply);
++            return (
++              <Fragment key={`${reply.at}:${reply.author}:${reply.text.slice(0, 40)}`}>
++                {reply === newReplies[0] && <NewRepliesDivider />}
++                <div
++                  data-testid="open-item-reply"
++                  data-author={reply.author}
++                  data-new={isNew || undefined}
++                  className={threadReplyClass(isNew)}
++                >
++                  <div className="text-xs text-muted-foreground">
++                    <span className={newReplyAuthorClass(isNew)}>{replyAuthor(reply)}</span>
++                    {` · ${ago(reply.at)}`}
++                  </div>
++                  {markdown(reply.text)}
++                </div>
++              </Fragment>
++            );
++          })}
+         </section>
+       )}
+       {item.status === "closed" && (
+diff --git a/web/src/components/chat/StoredOpenItemsPanel.test.tsx b/web/src/components/chat/StoredOpenItemsPanel.test.tsx
+index 7931c1f8017c6f9b9d38fdfd995ebec0271c46e4..0504a637b0db1237f9925f76e8169c36b7408e71 100644
+--- a/web/src/components/chat/StoredOpenItemsPanel.test.tsx
++++ b/web/src/components/chat/StoredOpenItemsPanel.test.tsx
+@@ -33,6 +33,7 @@ import {
+   struckItemLabelsIn,
+   type ItemLabelSource,
+ } from "@/lib/itemLabels";
++import { openItemReadsKey, type OpenItemReads } from "@/lib/openItemReads";
+ import { mergeStoredOpenItems, openItemsKey, type StoredOpenItem } from "@/lib/openItems";
+ import { NO_OPEN_ITEM_FILTERS, writeOpenItemsView } from "@/lib/openItemFilters";
+ import { collectSessionLinks } from "@/lib/sessionLinks";
+@@ -73,14 +74,24 @@ function TranscriptItems({ sources }: { sources: ItemLabelSource[] }) {
+   );
+ }
+ 
++// A reader who has seen every thread, unless a test says otherwise.
++const SEEN_EVERYTHING = 2_000_000_000;
++
+ function renderPanel(
+   texts: string[],
+   stored: StoredOpenItem[] | null,
+   labels: Record<string, string> = {},
++  reads?: OpenItemReads,
+ ) {
+   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+   queryClient.setQueryData(["session", "conv_1"], { id: "conv_1", labels });
+   if (stored) queryClient.setQueryData(openItemsKey("conv_1"), stored);
++  if (stored) {
++    queryClient.setQueryData(
++      openItemReadsKey("conv_1"),
++      reads ?? Object.fromEntries(stored.map((item) => [item.label, SEEN_EVERYTHING])),
++    );
++  }
+   const info = (stored ? { open_items: true } : { open_items: false }) as ServerInfo;
+   const sources = texts.map((text, position): ItemLabelSource => ({
+     messageId: `m${position}`,
+@@ -362,6 +373,92 @@ describe("the Open items panel on a server that stores them", () => {
+     localStorage.clear();
+   });
+ 
++  it("adds a new-replies dot beside the count and marks a thread read when it is expanded", async () => {
++    const replies = [
++      { author: "user" as const, text: "Nightly?", at: 1_764_100_100 },
++      { author: "agent" as const, text: "Yes, nightly", at: 1_764_100_200 },
++    ];
++    renderPanel(
++      [ITEMS],
++      [
++        storedItem("Q1", { replies }),
++        storedItem("Q2", { status: "answered", replies: replies.slice(0, 1) }),
++      ],
++      {},
++      { Q1: 1_764_100_100, Q2: 1_764_100_100 },
++    );
++    // The open count stays; a separate dot says a reply is new.
++    expect(badge()).toBe("1");
++    expect(screen.getByTestId("session-items-unread")).toBeTruthy();
++    expect(screen.getByTestId("session-items-trigger").getAttribute("aria-label")).toBe(
++      "Open items and links (1 open, 1 new reply)",
++    );
++    const panel = openPanel();
++    const row = (label: string) =>
++      within(panel)
++        .getAllByTestId("open-item-row")
++        .find((each) => each.dataset.label === label)!;
++    // Q1 heads the panel under New replies, with its dot.
++    expect(within(panel).getByRole("button", { name: "New replies (1)" })).toBeTruthy();
++    expect(rowLabels(panel)[0]).toBe("Q1");
++    expect(within(row("Q1")).getByTestId("open-item-unread")).toBeTruthy();
++    expect(within(row("Q2")).queryByTestId("open-item-unread")).toBeNull();
++
++    fetchMock.mockResolvedValueOnce(
++      new Response(JSON.stringify({ seen: { Q1: 1_764_100_200, Q2: 1_764_100_100 } })),
++    );
++    fireEvent.click(within(panel).getByRole("button", { name: "Item Q1, new reply" }));
++    // The new reply stays highlighted under a New rule while the row is open; the dot goes
++    // at once.
++    const newReplies = within(panel)
++      .getAllByTestId("open-item-reply")
++      .filter((reply) => reply.dataset.new === "true");
++    expect(newReplies.map((reply) => reply.textContent)).toEqual([
++      expect.stringContaining("Yes, nightly"),
++    ]);
++    expect(within(panel).getByTestId("open-item-new-divider")).toBeTruthy();
++    await waitFor(() => expect(screen.queryByTestId("session-items-unread")).toBeNull());
++    expect(within(panel).getByRole("button", { name: "New replies (1)" })).toBeTruthy();
++    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
++    expect([url, init.method, JSON.parse(init.body as string)]).toEqual([
++      "/v1/sessions/conv_1/open-items/reads",
++      "POST",
++      { seen: [{ label: "Q1", at: 1_764_100_200 }] },
++    ]);
++    // Folded, it leaves New replies for its own group.
++    fireEvent.click(within(panel).getByRole("button", { name: "Item Q1, new reply" }));
++    expect(within(panel).queryByRole("button", { name: "New replies (1)" })).toBeNull();
++    expect(within(row("Q1")).queryByTestId("open-item-unread")).toBeNull();
++  });
++
++  it("marks every thread with new replies read at once", async () => {
++    const agentReply = { author: "agent" as const, text: "Done", at: 1_764_100_300 };
++    renderPanel(
++      [ITEMS],
++      [storedItem("Q1", { replies: [agentReply] }), storedItem("Q2", { replies: [agentReply] })],
++      {},
++      { Q1: 1_764_100_000, Q2: 1_764_100_000 },
++    );
++    expect(screen.getByTestId("session-items-trigger").getAttribute("aria-label")).toBe(
++      "Open items and links (2 open, 2 new replies)",
++    );
++    const panel = openPanel();
++    fetchMock.mockResolvedValueOnce(
++      new Response(JSON.stringify({ seen: { Q1: 1_764_100_300, Q2: 1_764_100_300 } })),
++    );
++    fireEvent.click(within(panel).getByRole("button", { name: "Mark all read" }));
++    await waitFor(() => expect(screen.queryByTestId("session-items-unread")).toBeNull());
++    expect(within(panel).queryAllByTestId("open-item-unread")).toEqual([]);
++    expect(
++      JSON.parse((fetchMock.mock.calls[0] as [string, RequestInit])[1].body as string),
++    ).toEqual({
++      seen: [
++        { label: "Q1", at: 1_764_100_300 },
++        { label: "Q2", at: 1_764_100_300 },
++      ],
++    });
++  });
++
+   it("offers no changes to a viewer without edit access", () => {
+     access.canEdit = false;
+     renderPanel([ITEMS, "More on [Q2]."], [storedItem("Q1"), storedItem("Q2")]);
+diff --git a/web/src/components/chat/StoredOpenItemsPanel.tsx b/web/src/components/chat/StoredOpenItemsPanel.tsx
+index bda1ed0e64ce9617b4cfeadee2c550007158f8d5..8401319613ca4725a91cc62c7d6b2d93c2b83f82 100644
+--- a/web/src/components/chat/StoredOpenItemsPanel.tsx
++++ b/web/src/components/chat/StoredOpenItemsPanel.tsx
+@@ -7,8 +7,17 @@ import {
+ } from "@/components/blocks/ChatMarkdown";
+ import { OpenItemsFilterBar } from "@/components/chat/OpenItemsFilterBar";
+ import { OpenItemsPanel, useDismissedItems } from "@/components/chat/OpenItemsPanel";
++import {
++  MARK_ALL_READ_LABEL,
++  UnreadHeadingNote,
++  UnreadRowDot,
++  newRepliesHeadingClass,
++  unreadRowClass,
++  unreadRowTitleClass,
++} from "@/components/chat/OpenItemsUnread";
+ import { StoredItemThread } from "@/components/chat/StoredItemThread";
+ import { Button } from "@/components/ui/button";
++import { useMarkOpenItemsSeen, useSeenThread, useUnreadOpenItems } from "@/hooks/useOpenItemReads";
+ import { useCanEdit } from "@/hooks/usePermissions";
+ import { ItemReplyBox } from "@/components/chat/ItemReplyBox";
+ import { ItemReplyCloseToggle } from "@/components/chat/ItemReplyCloseToggle";
+@@ -26,6 +35,7 @@ import {
+ } from "@/lib/itemLabels";
+ import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
+ import {
++  NEW_REPLIES_GROUP,
+   NO_OPEN_ITEM_FILTERS,
+   filterOpenItemRows,
+   groupOpenItemRows,
+@@ -79,7 +89,15 @@ const threadMarkdown = (text: string) => (
+   <FilePathAwareMessageResponse>{text}</FilePathAwareMessageResponse>
+ );
+ 
+-function StoredItemFacts({ item, messageId }: { item: StoredOpenItem; messageId: string | null }) {
++function StoredItemFacts({
++  item,
++  messageId,
++  newSince,
++}: {
++  item: StoredOpenItem;
++  messageId: string | null;
++  newSince?: number;
++}) {
+   return (
+     <>
+       {item.links.length > 0 && (
+@@ -98,7 +116,12 @@ function StoredItemFacts({ item, messageId }: { item: StoredOpenItem; messageId:
+           ))}
+         </ul>
+       )}
+-      <StoredItemThread item={item} messageId={messageId} markdown={threadMarkdown} />
++      <StoredItemThread
++        item={item}
++        messageId={messageId}
++        markdown={threadMarkdown}
++        newSince={newSince}
++      />
+       <div className="text-xs text-muted-foreground">
+         {`Raised ${ago(item.created_at)}`}
+         {item.raised_by && ` for ${item.raised_by}`}
+@@ -165,6 +188,8 @@ function RowDetails({
+   const [resolution, setResolution] = useState("");
+   const item = row.stored;
+   const messageId = row.entry?.source.messageId;
++  // Expanding a row shows its thread: that marks it read.
++  const newSince = useSeenThread(sessionId, item);
+   return (
+     <div className="flex flex-col gap-2 px-3 pt-1 pb-2 text-sm" data-testid="open-item-details">
+       {row.detail ? (
+@@ -172,7 +197,7 @@ function RowDetails({
+       ) : (
+         <p className="text-muted-foreground">{row.title}</p>
+       )}
+-      {item && <StoredItemFacts item={item} messageId={messageId ?? null} />}
++      {item && <StoredItemFacts item={item} messageId={messageId ?? null} newSince={newSince} />}
+       {canComment && sessionId !== null && (
+         // Replies sent on a stored item are recorded in its thread once they post.
+         <ItemReplyBox
+@@ -253,6 +278,7 @@ function ItemRowView({
+   row,
+   expanded,
+   closing = false,
++  unread = false,
+   onToggle,
+   action,
+   children,
+@@ -261,6 +287,8 @@ function ItemRowView({
+   expanded: boolean;
+   /** A comment draft closes the item when it is sent. */
+   closing?: boolean;
++  /** Has agent replies the person had not read when it was listed or expanded. */
++  unread?: boolean;
+   onToggle: () => void;
+   action?: ReactNode;
+   children?: ReactNode;
+@@ -270,7 +298,11 @@ function ItemRowView({
+     <span className={cn(itemLabelChipClass(closed, row.recent), "shrink-0")}>{row.label}</span>
+   );
+   return (
+-    <li data-testid="open-item-row" data-label={row.label} className="min-w-0">
++    <li
++      data-testid="open-item-row"
++      data-label={row.label}
++      className={cn("min-w-0", unreadRowClass(unread, expanded))}
++    >
+       <div className="flex min-w-0 items-center">
+         {/* The chip previews the item where the chat raised it, as chips in messages do. */}
+         {row.entry?.source.messageId ? (
+@@ -289,11 +321,18 @@ function ItemRowView({
+         <button
+           type="button"
+           aria-expanded={expanded}
+-          aria-label={rowName(row)}
++          aria-label={`${rowName(row)}${unread ? ", new reply" : ""}`}
+           className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left text-ui hover:bg-muted"
+           onClick={onToggle}
+         >
+-          <span className={cn("truncate", closed && "text-muted-foreground line-through")}>
++          {unread && <UnreadRowDot />}
++          <span
++            className={cn(
++              "truncate",
++              closed && "text-muted-foreground line-through",
++              unreadRowTitleClass(unread),
++            )}
++          >
+             {row.title || row.label}
+           </span>
+           {row.status === "answered" && <span className={TAG_CLASS}>answered</span>}
+@@ -342,18 +381,24 @@ function GroupHeading({
+   count,
+   folded,
+   onToggle,
++  className,
+ }: {
+   title: string;
+   count: number;
+   folded: boolean;
+   onToggle: () => void;
++  className?: string;
+ }) {
+   return (
+     <li>
+       <button
+         type="button"
+         aria-expanded={!folded}
+-        className={cn(GROUP_HEADING_CLASS, "flex w-full items-center gap-1 hover:text-foreground")}
++        className={cn(
++          GROUP_HEADING_CLASS,
++          "flex w-full items-center gap-1 hover:text-foreground",
++          className,
++        )}
+         onClick={onToggle}
+       >
+         <ChevronRightIcon
+@@ -386,7 +431,11 @@ export function StoredOpenItemsPanel({
+   const closingLabels = useItemCommentClosingLabels(sessionId);
+   const update = useUpdateStoredOpenItems(sessionId);
+   const importItems = useImportChatItems(sessionId);
++  const unread = useUnreadOpenItems(sessionId, stored);
++  const markSeen = useMarkOpenItemsSeen(sessionId);
+   const [expanded, setExpanded] = useState<string | null>(null);
++  // An expanded new item stays under New replies, highlighted, until it is folded.
++  const [expandedWhileNew, setExpandedWhileNew] = useState<string | null>(null);
+   const [view, setView] = useOpenItemsView(sessionId);
+   const grouping = useOpenItemGrouping();
+   const rows = useMemo(() => openItemRows(index, stored, dismissed), [index, stored, dismissed]);
+@@ -401,6 +450,9 @@ export function StoredOpenItemsPanel({
+   if (rows.length === 0) return null;
+ 
+   const change = (patch: OpenItemUpdate) => update.mutate([patch]);
++  const shownNew = new Set(unread.keys());
++  if (expandedWhileNew !== null && expanded === expandedWhileNew) shownNew.add(expandedWhileNew);
++  const newReplyCount = [...unread.values()].reduce((sum, count) => sum + count, 0);
+   const renderRow = (row: OpenItemRow) => {
+     let action: ReactNode = null;
+     if (row.stored && canEdit && row.status !== "closed") {
+@@ -438,7 +490,12 @@ export function StoredOpenItemsPanel({
+         row={row}
+         expanded={expanded === row.label}
+         closing={closingLabels.has(row.label)}
+-        onToggle={() => setExpanded((open) => (open === row.label ? null : row.label))}
++        unread={shownNew.has(row.label)}
++        onToggle={() => {
++          const opening = expanded !== row.label;
++          setExpanded(opening ? row.label : null);
++          setExpandedWhileNew(opening && unread.has(row.label) ? row.label : null);
++        }}
+         action={action}
+       >
+         <RowDetails row={row} canEdit={canEdit} topics={topics} onUpdate={change} />
+@@ -448,10 +505,15 @@ export function StoredOpenItemsPanel({
+ 
+   const listed = rows.filter((row) => !row.dismissed);
+   const filters = view.filters;
+-  const groups = groupOpenItemRows(filterOpenItemRows(listed, filters), grouping);
++  const groups = groupOpenItemRows(
++    filterOpenItemRows(listed, filters, shownNew),
++    grouping,
++    shownNew,
++  );
+   const dismissedRows = filterOpenItemRows(
+     rows.filter((row) => row.dismissed),
+     filters,
++    shownNew,
+   );
+   if (dismissedRows.length > 0) {
+     groups.push({
+@@ -494,11 +556,25 @@ export function StoredOpenItemsPanel({
+             {importItems.isPending ? "Importing…" : `Import ${imports.length} from chat`}
+           </Button>
+         )}
++        {unread.size > 0 && (
++          <span className={cn("flex items-center gap-1", imports.length === 0 && "ml-auto")}>
++            <UnreadHeadingNote count={newReplyCount} />
++            <Button
++              type="button"
++              size="sm"
++              variant="ghost"
++              className="h-6 px-2 text-xs font-normal"
++              onClick={() => markSeen(stored.filter((item) => unread.has(item.label)))}
++            >
++              {MARK_ALL_READ_LABEL}
++            </Button>
++          </span>
++        )}
+       </div>
+       {(rows.length >= FILTER_BAR_MIN_ROWS || hasOpenItemFilters(filters)) && (
+         <OpenItemsFilterBar
+           filters={filters}
+-          counts={openItemFacetCounts(listed, filters)}
++          counts={openItemFacetCounts(listed, filters, shownNew)}
+           grouping={grouping}
+           onFiltersChange={setFilters}
+           onGroupingChange={writeOpenItemGrouping}
+@@ -526,6 +602,7 @@ export function StoredOpenItemsPanel({
+                 count={group.rows.length}
+                 folded={folded}
+                 onToggle={() => toggleGroup(group.key)}
++                className={group.key === NEW_REPLIES_GROUP ? newRepliesHeadingClass() : undefined}
+               />
+               {!folded && group.rows.map(renderRow)}
+             </Fragment>
+diff --git a/web/src/hooks/useOpenItemReads.test.tsx b/web/src/hooks/useOpenItemReads.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..c15ecce003d7a5d738adb3b3d7eefa8b7bf8c1d9
+--- /dev/null
++++ b/web/src/hooks/useOpenItemReads.test.tsx
+@@ -0,0 +1,61 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { renderHook, waitFor } from "@testing-library/react";
++import type { ReactNode } from "react";
++import { afterEach, describe, expect, it, vi } from "vitest";
++
++const fetchMock = vi.hoisted(() => vi.fn());
++vi.mock(import("@/lib/identity"), async (importOriginal) => ({
++  ...(await importOriginal()),
++  authenticatedFetch: fetchMock,
++}));
++
++import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
++import type { ServerInfo } from "@/lib/capabilities";
++import { openItemReadsKey } from "@/lib/openItemReads";
++import { storedItem } from "@/test/openItemsFixtures";
++import { useSeenThread } from "./useOpenItemReads";
++
++const ITEM = storedItem("Q1", {
++  replies: [
++    { author: "user", text: "Why?", at: 1_764_100_100 },
++    { author: "agent", text: "Because.", at: 1_764_100_200 },
++  ],
++});
++
++function setup() {
++  const queryClient = new QueryClient();
++  queryClient.setQueryData(openItemReadsKey("conv_1"), { Q1: 1_764_100_100 });
++  const wrapper = ({ children }: { children: ReactNode }) => (
++    <QueryClientProvider client={queryClient}>
++      <CapabilitiesProvider info={{ open_items: true } as ServerInfo}>
++        {children}
++      </CapabilitiesProvider>
++    </QueryClientProvider>
++  );
++  return { queryClient, wrapper };
++}
++
++afterEach(() => fetchMock.mockReset());
++
++describe("useSeenThread", () => {
++  it("only looks while the thread is previewed, and marks it once it is opened", async () => {
++    const { queryClient, wrapper } = setup();
++    fetchMock.mockResolvedValue(new Response(JSON.stringify({ seen: { Q1: 1_764_100_200 } })));
++    const { result, rerender } = renderHook(
++      ({ mark }: { mark: boolean }) => useSeenThread("conv_1", ITEM, mark),
++      { wrapper, initialProps: { mark: false } },
++    );
++    // A preview highlights what is new but leaves it unread.
++    await waitFor(() => expect(result.current).toBe(1_764_100_100));
++    expect(fetchMock).not.toHaveBeenCalled();
++    expect(queryClient.getQueryData(openItemReadsKey("conv_1"))).toEqual({ Q1: 1_764_100_100 });
++
++    rerender({ mark: true });
++    await waitFor(() =>
++      expect(queryClient.getQueryData(openItemReadsKey("conv_1"))).toEqual({ Q1: 1_764_100_200 }),
++    );
++    expect(fetchMock).toHaveBeenCalledTimes(1);
++    // The highlight keeps the time from before the thread was opened.
++    expect(result.current).toBe(1_764_100_100);
++  });
++});
+diff --git a/web/src/hooks/useOpenItemReads.ts b/web/src/hooks/useOpenItemReads.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b6a7363c1875fd22260df82ba5a9a7336dfab0f2
+--- /dev/null
++++ b/web/src/hooks/useOpenItemReads.ts
+@@ -0,0 +1,110 @@
++// The signed-in person's read state of a session's stored open items: which
++// items have agent replies they have not seen, and marking threads seen as
++// they open them. Read again with the item list (`refreshStoredOpenItems`) and
++// when the window regains focus, so a thread read on another device clears here.
++
++import { useQuery, useQueryClient } from "@tanstack/react-query";
++import { useCallback, useEffect, useMemo, useState } from "react";
++import { useServerInfo } from "@/lib/CapabilitiesContext";
++import {
++  fetchOpenItemReads,
++  markOpenItemsSeen,
++  mergeReads,
++  openItemReadsKey,
++  threadsToMark,
++  unreadOpenItems,
++  withSeen,
++  type OpenItemReads,
++} from "@/lib/openItemReads";
++import type { StoredOpenItem } from "@/lib/openItems";
++import { isTempConvId } from "@/lib/tempConversationId";
++
++const NO_UNREAD: ReadonlyMap<string, number> = new Map();
++
++/** The person's read state, or null without the store or until it loads. */
++export function useOpenItemReads(rawSessionId: string | null | undefined): OpenItemReads | null {
++  const queryClient = useQueryClient();
++  // `useOpenItemsAvailable` inline: its module imports ChatMarkdown, which imports this one.
++  const info = useServerInfo();
++  const available = info !== "loading" && info.open_items === true;
++  const sessionId = rawSessionId && !isTempConvId(rawSessionId) ? rawSessionId : undefined;
++  const query = useQuery({
++    queryKey: openItemReadsKey(sessionId),
++    // Read state only moves forward: a read never undoes a mark still in flight.
++    queryFn: async () =>
++      mergeReads(
++        queryClient.getQueryData<OpenItemReads>(openItemReadsKey(sessionId)),
++        await fetchOpenItemReads(sessionId!),
++      ),
++    enabled: available && sessionId !== undefined,
++    staleTime: 30_000,
++    refetchOnWindowFocus: true,
++    retry: 1,
++  });
++  return available && sessionId !== undefined && query.data ? query.data : null;
++}
++
++/**
++ * Marks items' threads seen up to their latest reply: at once in this
++ * browser, then on the server. A failed write only warns; the marker comes
++ * back on the next read.
++ */
++export function useMarkOpenItemsSeen(
++  sessionId: string | null | undefined,
++): (items: readonly StoredOpenItem[]) => void {
++  const queryClient = useQueryClient();
++  return useCallback(
++    (items) => {
++      if (!sessionId) return;
++      const key = openItemReadsKey(sessionId);
++      const reads = queryClient.getQueryData<OpenItemReads>(key);
++      if (!reads) return;
++      const seen = threadsToMark(items, reads);
++      if (seen.length === 0) return;
++      queryClient.setQueryData<OpenItemReads>(key, (current) => withSeen(current, seen));
++      markOpenItemsSeen(sessionId, seen).then(
++        (stored) =>
++          queryClient.setQueryData<OpenItemReads>(key, (current) => mergeReads(current, stored)),
++        (error: unknown) => console.warn("Couldn't mark open items read", error),
++      );
++    },
++    [sessionId, queryClient],
++  );
++}
++
++/** `stored` items with agent replies the person has not seen, by label, with counts. */
++export function useUnreadOpenItems(
++  sessionId: string | null | undefined,
++  stored: readonly StoredOpenItem[] | null,
++): ReadonlyMap<string, number> {
++  const reads = useOpenItemReads(sessionId);
++  return useMemo(
++    () => (stored && reads ? unreadOpenItems(stored, reads) : NO_UNREAD),
++    [stored, reads],
++  );
++}
++
++/**
++ * For a shown thread: marks it seen while it is shown and `mark` holds (a
++ * hover preview only looks), and returns when it was last seen before it was
++ * first shown, so the replies after that stay highlighted until it closes.
++ * Undefined for a thread not seen before.
++ */
++export function useSeenThread(
++  sessionId: string | null | undefined,
++  item: StoredOpenItem | null | undefined,
++  mark = true,
++): number | undefined {
++  const reads = useOpenItemReads(sessionId);
++  const markSeen = useMarkOpenItemsSeen(sessionId);
++  const [opened, setOpened] = useState<{ label: string; seenAt: number | undefined } | null>(null);
++  useEffect(() => {
++    if (!item || reads === null) return;
++    // Keep the time from before this mark, so the new replies stay highlighted.
++    setOpened((previous) =>
++      previous?.label === item.label ? previous : { label: item.label, seenAt: reads[item.label] },
++    );
++    if (mark) markSeen([item]);
++  }, [item, reads, mark, markSeen]);
++  return opened && opened.label === item?.label ? opened.seenAt : undefined;
++}
+diff --git a/web/src/lib/openItemFilters.test.ts b/web/src/lib/openItemFilters.test.ts
+index 6d1ca24673d64f0a71dc5f6c7e1b5fdc97acb101..330607867d203e992b21cb431fa40093de405ed5 100644
+--- a/web/src/lib/openItemFilters.test.ts
++++ b/web/src/lib/openItemFilters.test.ts
+@@ -119,6 +119,35 @@ describe("groupOpenItemRows", () => {
+   });
+ });
+ 
++describe("items with new replies", () => {
++  const unread = new Set(["Q2", "R1"]);
++
++  it("lead every grouping under New replies, and leave their usual groups", () => {
++    const grouped = (grouping: "status" | "topic") =>
++      groupOpenItemRows(ROWS, grouping, unread).map((group) => [group.title, labels(group.rows)]);
++    expect(grouped("status")).toEqual([
++      ["New replies", ["Q2", "R1"]],
++      ["In the latest reply", ["T1"]],
++      ["Open", ["Q1", "A4"]],
++    ]);
++    expect(grouped("topic")[0]).toEqual(["New replies", ["Q2", "R1"]]);
++    expect(groupOpenItemRows(ROWS, "status", new Set())[0].title).toBe("In the latest reply");
++  });
++
++  it("are what the New chip keeps and counts, under the other chips", () => {
++    const filters = { ...NO_OPEN_ITEM_FILTERS, unread: true };
++    expect(labels(filterOpenItemRows(ROWS, filters, unread))).toEqual(["Q2", "R1"]);
++    expect(openItemFacetCounts(ROWS, NO_OPEN_ITEM_FILTERS, unread).unread).toBe(2);
++    const closedOnly = { ...NO_OPEN_ITEM_FILTERS, status: "closed" as const };
++    expect(openItemFacetCounts(ROWS, closedOnly, unread).unread).toBe(1);
++    expect(openItemFacetCounts(ROWS, filters, unread).status).toEqual({
++      open: 0,
++      answered: 1,
++      closed: 1,
++    });
++  });
++});
++
+ describe("the panel's view", () => {
+   it("is kept per session until the page reloads", () => {
+     const filters = { ...NO_OPEN_ITEM_FILTERS, query: "cache" };
+diff --git a/web/src/lib/openItemFilters.ts b/web/src/lib/openItemFilters.ts
+index 01a658e333846209a247e9e71925d2047ab72329..8429b356bb9ea714d804bb1aa498d3ec6f05b4b6 100644
+--- a/web/src/lib/openItemFilters.ts
++++ b/web/src/lib/openItemFilters.ts
+@@ -20,6 +20,8 @@ export interface OpenItemFilters {
+   status: OpenItemStatus | null;
+   kind: OpenItemKindFilter | null;
+   topic: string | null;
++  /** Only items with agent replies the person has not read. */
++  unread: boolean;
+ }
+ 
+ export const NO_OPEN_ITEM_FILTERS: OpenItemFilters = {
+@@ -27,8 +29,13 @@ export const NO_OPEN_ITEM_FILTERS: OpenItemFilters = {
+   status: null,
+   kind: null,
+   topic: null,
++  unread: false,
+ };
+ 
++const NO_LABELS: ReadonlySet<string> = new Set();
++/** The key of the group of items with new replies. */
++export const NEW_REPLIES_GROUP = "new";
++
+ export const OPEN_ITEM_STATUS_NAMES: Record<OpenItemStatus, string> = {
+   open: "Open",
+   answered: "Answered",
+@@ -44,7 +51,8 @@ export function hasOpenItemFilters(filters: OpenItemFilters): boolean {
+     filters.query.trim() !== "" ||
+     filters.status !== null ||
+     filters.kind !== null ||
+-    filters.topic !== null
++    filters.topic !== null ||
++    filters.unread
+   );
+ }
+ 
+@@ -60,17 +68,19 @@ export function rowMatchesQuery(row: OpenItemRow, query: string): boolean {
+   return words.every((word) => text.includes(word));
+ }
+ 
+-/** The rows the search and the selected chips keep. */
++/** The rows the search and the selected chips keep; `unread` labels the items with new replies. */
+ export function filterOpenItemRows(
+   rows: readonly OpenItemRow[],
+   filters: OpenItemFilters,
++  unread: ReadonlySet<string> = NO_LABELS,
+ ): OpenItemRow[] {
+   return rows.filter(
+     (row) =>
+       rowMatchesQuery(row, filters.query) &&
+       (filters.status === null || row.status === filters.status) &&
+       (filters.kind === null || rowKind(row) === filters.kind) &&
+-      (filters.topic === null || row.topic === filters.topic),
++      (filters.topic === null || row.topic === filters.topic) &&
++      (!filters.unread || unread.has(row.label)),
+   );
+ }
+ 
+@@ -80,6 +90,8 @@ export interface OpenItemFacetCounts {
+   kinds: { kind: OpenItemKindFilter; count: number }[];
+   /** Topics present, by name. */
+   topics: { topic: string; count: number }[];
++  /** Items with new replies, when the caller says which those are. */
++  unread?: number;
+ }
+ 
+ /**
+@@ -89,9 +101,10 @@ export interface OpenItemFacetCounts {
+ export function openItemFacetCounts(
+   rows: readonly OpenItemRow[],
+   filters: OpenItemFilters,
++  unread?: ReadonlySet<string>,
+ ): OpenItemFacetCounts {
+   const without = (facet: "status" | "kind" | "topic") =>
+-    filterOpenItemRows(rows, { ...filters, [facet]: null });
++    filterOpenItemRows(rows, { ...filters, [facet]: null }, unread);
+   const status: Record<OpenItemStatus, number> = { open: 0, answered: 0, closed: 0 };
+   for (const row of without("status")) status[row.status] += 1;
+   const kindCounts = new Map<OpenItemKindFilter, number>();
+@@ -112,6 +125,11 @@ export function openItemFacetCounts(
+     topics: [...topicCounts]
+       .sort(([left], [right]) => left.localeCompare(right))
+       .map(([topic, count]) => ({ topic, count })),
++    unread: unread
++      ? filterOpenItemRows(rows, { ...filters, unread: false }).filter((row) =>
++          unread.has(row.label),
++        ).length
++      : undefined,
+   };
+ }
+ 
+@@ -131,14 +149,28 @@ function byStatus(rows: OpenItemRow[]): OpenItemRow[] {
+ }
+ 
+ /**
+- * Rows in groups. By status: what the latest reply mentions first, then
++ * Rows in groups, led by the items with new replies (`unread` labels) under
++ * "New replies". By status: what the latest reply mentions first, then
+  * open, answered and closed (folded). By topic or kind: one group each, in
+  * name or label order, open items first within a group.
+  */
+ export function groupOpenItemRows(
+-  rows: readonly OpenItemRow[],
++  allRows: readonly OpenItemRow[],
+   grouping: OpenItemGrouping,
++  unread: ReadonlySet<string> = NO_LABELS,
+ ): OpenItemGroup[] {
++  const fresh = allRows.filter((row) => unread.has(row.label));
++  if (fresh.length === 0) return groupRows(allRows, grouping);
++  return [
++    { key: NEW_REPLIES_GROUP, title: "New replies", rows: fresh, foldedByDefault: false },
++    ...groupRows(
++      allRows.filter((row) => !unread.has(row.label)),
++      grouping,
++    ),
++  ];
++}
++
++function groupRows(rows: readonly OpenItemRow[], grouping: OpenItemGrouping): OpenItemGroup[] {
+   if (grouping === "status") {
+     const recent = rows.filter((row) => row.recent);
+     const rest = rows.filter((row) => !row.recent);
+diff --git a/web/src/lib/openItemReads.test.ts b/web/src/lib/openItemReads.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b2365ffcd11f6dbef56812d2fa88c4eab145c88
+--- /dev/null
++++ b/web/src/lib/openItemReads.test.ts
+@@ -0,0 +1,76 @@
++import { describe, expect, it } from "vitest";
++import { storedItem } from "@/test/openItemsFixtures";
++import {
++  mergeReads,
++  threadsToMark,
++  unreadAgentReplies,
++  unreadOpenItems,
++  withSeen,
++} from "./openItemReads";
++
++const RAISED = 1_764_100_000;
++const user = (at: number) => ({ author: "user" as const, text: "Which region?", at });
++const agent = (at: number) => ({ author: "agent" as const, text: "eu-west-1", at });
++
++describe("unread agent replies", () => {
++  it("are the agent's replies after the thread was last seen, never the person's own", () => {
++    const item = storedItem("Q1", {
++      replies: [user(RAISED + 10), agent(RAISED + 20), user(RAISED + 30), agent(RAISED + 40)],
++    });
++    expect(unreadAgentReplies(item, RAISED + 10).map((reply) => reply.at)).toEqual([
++      RAISED + 20,
++      RAISED + 40,
++    ]);
++    expect(unreadAgentReplies(item, RAISED + 30)).toHaveLength(1);
++    expect(unreadAgentReplies(item, RAISED + 40)).toEqual([]);
++  });
++
++  it("are none on a thread the person never opened nor replied to", () => {
++    const item = storedItem("Q1", { replies: [agent(RAISED + 20)] });
++    expect(unreadAgentReplies(item, undefined)).toEqual([]);
++  });
++
++  it("are counted per item, leaving out items with none", () => {
++    const items = [
++      storedItem("Q1", { replies: [user(RAISED + 1), agent(RAISED + 2), agent(RAISED + 3)] }),
++      storedItem("Q2", { replies: [agent(RAISED + 2)] }),
++      storedItem("R1", { status: "closed", replies: [agent(RAISED + 5)] }),
++    ];
++    const unread = unreadOpenItems(items, { Q1: RAISED + 1, Q2: RAISED + 2, R1: RAISED });
++    // A closed item's last word still counts: the agent may have closed it with an answer.
++    expect([...unread]).toEqual([
++      ["Q1", 2],
++      ["R1", 1],
++    ]);
++  });
++});
++
++describe("marking threads seen", () => {
++  it("marks each thread up to its latest reply, or when it was raised, and skips seen ones", () => {
++    const items = [
++      storedItem("Q1", { replies: [user(RAISED + 1), agent(RAISED + 9)] }),
++      storedItem("Q2"),
++      storedItem("Q3", { replies: [agent(RAISED + 4)] }),
++    ];
++    expect(threadsToMark(items, { Q3: RAISED + 4 })).toEqual([
++      { label: "Q1", at: RAISED + 9 },
++      { label: "Q2", at: RAISED },
++    ]);
++  });
++
++  it("only moves a thread's time forward when records merge", () => {
++    const reads = { Q1: 50, Q2: 10 };
++    expect(
++      withSeen(reads, [
++        { label: "Q1", at: 40 },
++        { label: "Q3", at: 5 },
++      ]),
++    ).toEqual({
++      Q1: 50,
++      Q2: 10,
++      Q3: 5,
++    });
++    expect(mergeReads(undefined, reads)).toEqual(reads);
++    expect(mergeReads(reads, { Q2: 20 })).toEqual({ Q1: 50, Q2: 20 });
++  });
++});
+diff --git a/web/src/lib/openItemReads.ts b/web/src/lib/openItemReads.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..320b603bb519ea877c2f7d435bd12475bc6b3117
+--- /dev/null
++++ b/web/src/lib/openItemReads.ts
+@@ -0,0 +1,99 @@
++// Which of the agent's replies on stored open items the signed-in person has
++// not seen yet. The server keeps, per person and item, when they last saw the
++// item's thread (`/v1/sessions/{id}/open-items/reads`), and counts their own
++// replies as seeing it; this browser only reads and writes that record.
++
++import { authenticatedFetch } from "@/lib/identity";
++import type { OpenItemReply, StoredOpenItem } from "@/lib/openItems";
++import { apiErrorFromResponse } from "@/lib/sessionsApi";
++
++/** When the person last saw each item's thread, by label, in epoch seconds. */
++export type OpenItemReads = Readonly<Record<string, number>>;
++
++/** One thread the person has seen, up to the reply shown at `at`. */
++export interface OpenItemSeen {
++  label: string;
++  at: number;
++}
++
++export function openItemReadsKey(sessionId: string | undefined) {
++  return ["session-open-item-reads", sessionId] as const;
++}
++
++function readsUrl(sessionId: string): string {
++  return `/v1/sessions/${encodeURIComponent(sessionId)}/open-items/reads`;
++}
++
++/**
++ * The agent's replies on `item` the person has not seen. A thread they never
++ * opened nor replied to has none: the marker follows threads they took part in.
++ */
++export function unreadAgentReplies(
++  item: StoredOpenItem,
++  seenAt: number | undefined,
++): OpenItemReply[] {
++  if (seenAt === undefined) return [];
++  return item.replies.filter((reply) => reply.author === "agent" && reply.at > seenAt);
++}
++
++/** Items with unread agent replies, by label, with how many each has. */
++export function unreadOpenItems(
++  items: readonly StoredOpenItem[],
++  reads: OpenItemReads,
++): Map<string, number> {
++  const unread = new Map<string, number>();
++  for (const item of items) {
++    const count = unreadAgentReplies(item, reads[item.label]).length;
++    if (count > 0) unread.set(item.label, count);
++  }
++  return unread;
++}
++
++/** How far a look at `item` sees: its latest reply, or when it was raised. */
++function threadSeenThrough(item: StoredOpenItem): number {
++  return item.replies.reduce((latest, reply) => Math.max(latest, reply.at), item.created_at);
++}
++
++/** What showing `items` records: each thread not yet seen up to its latest reply. */
++export function threadsToMark(
++  items: readonly StoredOpenItem[],
++  reads: OpenItemReads,
++): OpenItemSeen[] {
++  return items.flatMap((item) => {
++    const at = threadSeenThrough(item);
++    const seenAt = reads[item.label];
++    return seenAt !== undefined && seenAt >= at ? [] : [{ label: item.label, at }];
++  });
++}
++
++/** Both records in one; a thread's time only moves forward. */
++export function mergeReads(reads: OpenItemReads | undefined, more: OpenItemReads): OpenItemReads {
++  const merged: Record<string, number> = { ...reads };
++  for (const [label, at] of Object.entries(more)) merged[label] = Math.max(merged[label] ?? 0, at);
++  return merged;
++}
++
++/** `reads` with `seen` added. */
++export function withSeen(reads: OpenItemReads | undefined, seen: readonly OpenItemSeen[]) {
++  return mergeReads(reads, Object.fromEntries(seen.map((entry) => [entry.label, entry.at])));
++}
++
++export async function fetchOpenItemReads(sessionId: string): Promise<OpenItemReads> {
++  const response = await authenticatedFetch(readsUrl(sessionId));
++  if (!response.ok) throw await apiErrorFromResponse(response);
++  return ((await response.json()) as { seen: OpenItemReads }).seen;
++}
++
++/** Record threads the person has seen; returns everything they have seen in the session. */
++export async function markOpenItemsSeen(
++  sessionId: string,
++  seen: readonly OpenItemSeen[],
++): Promise<OpenItemReads> {
++  const response = await authenticatedFetch(readsUrl(sessionId), {
++    method: "POST",
++    headers: { "Content-Type": "application/json" },
++    body: JSON.stringify({ seen }),
++  });
++  if (!response.ok) throw await apiErrorFromResponse(response);
++  return ((await response.json()) as { seen: OpenItemReads }).seen;
++}
+diff --git a/web/src/lib/openItems.ts b/web/src/lib/openItems.ts
+index 5afc8bc302e2610c6ca0183280f8164d4ff20470..5f6e5f64a29fdeda0bbfa35745ea3a17a29801b8 100644
+--- a/web/src/lib/openItems.ts
++++ b/web/src/lib/openItems.ts
+@@ -14,6 +14,7 @@ import {
+   type ItemLabelIndex,
+   type ItemLabelSource,
+ } from "@/lib/itemLabels";
++import { openItemReadsKey } from "@/lib/openItemReads";
+ import { parseHttpUrl } from "@/lib/openLinkInApp";
+ import { apiErrorFromResponse } from "@/lib/sessionsApi";
+ import {
+@@ -111,6 +112,8 @@ export function openItemsKey(sessionId: string | undefined) {
+ /** Refetch a session's stored items, e.g. after `session.open_items.changed`. */
+ export function refreshStoredOpenItems(queryClient: QueryClient, sessionId: string): void {
+   void queryClient.invalidateQueries({ queryKey: openItemsKey(sessionId), exact: true });
++  // A new reply of the person's own also moves how far they have seen its thread.
++  void queryClient.invalidateQueries({ queryKey: openItemReadsKey(sessionId), exact: true });
+ }
+ 
+ function openItemsUrl(sessionId: string, suffix = ""): string {
