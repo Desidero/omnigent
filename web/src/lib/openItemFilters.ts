@@ -20,6 +20,8 @@ export interface OpenItemFilters {
   status: OpenItemStatus | null;
   kind: OpenItemKindFilter | null;
   topic: string | null;
+  /** Only items with agent replies the person has not read. */
+  unread: boolean;
 }
 
 export const NO_OPEN_ITEM_FILTERS: OpenItemFilters = {
@@ -27,7 +29,12 @@ export const NO_OPEN_ITEM_FILTERS: OpenItemFilters = {
   status: null,
   kind: null,
   topic: null,
+  unread: false,
 };
+
+const NO_LABELS: ReadonlySet<string> = new Set();
+/** The key of the group of items with new replies. */
+export const NEW_REPLIES_GROUP = "new";
 
 export const OPEN_ITEM_STATUS_NAMES: Record<OpenItemStatus, string> = {
   open: "Open",
@@ -44,7 +51,8 @@ export function hasOpenItemFilters(filters: OpenItemFilters): boolean {
     filters.query.trim() !== "" ||
     filters.status !== null ||
     filters.kind !== null ||
-    filters.topic !== null
+    filters.topic !== null ||
+    filters.unread
   );
 }
 
@@ -60,17 +68,19 @@ export function rowMatchesQuery(row: OpenItemRow, query: string): boolean {
   return words.every((word) => text.includes(word));
 }
 
-/** The rows the search and the selected chips keep. */
+/** The rows the search and the selected chips keep; `unread` labels the items with new replies. */
 export function filterOpenItemRows(
   rows: readonly OpenItemRow[],
   filters: OpenItemFilters,
+  unread: ReadonlySet<string> = NO_LABELS,
 ): OpenItemRow[] {
   return rows.filter(
     (row) =>
       rowMatchesQuery(row, filters.query) &&
       (filters.status === null || row.status === filters.status) &&
       (filters.kind === null || rowKind(row) === filters.kind) &&
-      (filters.topic === null || row.topic === filters.topic),
+      (filters.topic === null || row.topic === filters.topic) &&
+      (!filters.unread || unread.has(row.label)),
   );
 }
 
@@ -80,6 +90,8 @@ export interface OpenItemFacetCounts {
   kinds: { kind: OpenItemKindFilter; count: number }[];
   /** Topics present, by name. */
   topics: { topic: string; count: number }[];
+  /** Items with new replies, when the caller says which those are. */
+  unread?: number;
 }
 
 /**
@@ -89,9 +101,10 @@ export interface OpenItemFacetCounts {
 export function openItemFacetCounts(
   rows: readonly OpenItemRow[],
   filters: OpenItemFilters,
+  unread?: ReadonlySet<string>,
 ): OpenItemFacetCounts {
   const without = (facet: "status" | "kind" | "topic") =>
-    filterOpenItemRows(rows, { ...filters, [facet]: null });
+    filterOpenItemRows(rows, { ...filters, [facet]: null }, unread);
   const status: Record<OpenItemStatus, number> = { open: 0, answered: 0, closed: 0 };
   for (const row of without("status")) status[row.status] += 1;
   const kindCounts = new Map<OpenItemKindFilter, number>();
@@ -112,6 +125,11 @@ export function openItemFacetCounts(
     topics: [...topicCounts]
       .sort(([left], [right]) => left.localeCompare(right))
       .map(([topic, count]) => ({ topic, count })),
+    unread: unread
+      ? filterOpenItemRows(rows, { ...filters, unread: false }).filter((row) =>
+          unread.has(row.label),
+        ).length
+      : undefined,
   };
 }
 
@@ -131,14 +149,28 @@ function byStatus(rows: OpenItemRow[]): OpenItemRow[] {
 }
 
 /**
- * Rows in groups. By status: what the latest reply mentions first, then
+ * Rows in groups, led by the items with new replies (`unread` labels) under
+ * "New replies". By status: what the latest reply mentions first, then
  * open, answered and closed (folded). By topic or kind: one group each, in
  * name or label order, open items first within a group.
  */
 export function groupOpenItemRows(
-  rows: readonly OpenItemRow[],
+  allRows: readonly OpenItemRow[],
   grouping: OpenItemGrouping,
+  unread: ReadonlySet<string> = NO_LABELS,
 ): OpenItemGroup[] {
+  const fresh = allRows.filter((row) => unread.has(row.label));
+  if (fresh.length === 0) return groupRows(allRows, grouping);
+  return [
+    { key: NEW_REPLIES_GROUP, title: "New replies", rows: fresh, foldedByDefault: false },
+    ...groupRows(
+      allRows.filter((row) => !unread.has(row.label)),
+      grouping,
+    ),
+  ];
+}
+
+function groupRows(rows: readonly OpenItemRow[], grouping: OpenItemGrouping): OpenItemGroup[] {
   if (grouping === "status") {
     const recent = rows.filter((row) => row.recent);
     const rest = rows.filter((row) => !row.recent);
