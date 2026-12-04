@@ -9,6 +9,7 @@ import {
   shouldShowEffortPicker,
   shouldShowModelPicker,
 } from "@/lib/composerCapabilities";
+import { formatStatusModelLabel } from "@/lib/composerModelLabel";
 
 // These pin the composer capability gates (effort levels, model picker, effort
 // picker). Wrapper labels are authoritative; the resolved harness is the fallback
@@ -60,6 +61,21 @@ it.each([
     ).toBe(expected);
   },
 );
+
+it("selects the live Pi row for a pick listed under another provider", () => {
+  const options = [
+    { id: "databricks-gemini/system.ai.gemini-4-neon", displayName: "Gemini 4 Neon" },
+    { id: "databricks-gemini/system.ai.gemini-3-1-pro", displayName: "Gemini 3.1 Pro" },
+  ];
+  const pick = "omnigent-mlflow/system.ai.gemini-4-neon";
+  expect(selectedModelForPicker("pi", options, pick, null)).toBe(options[0].id);
+  expect(formatStatusModelLabel(pick, options)).toBe("Gemini 4 Neon");
+  // Exact ids win, and an id the session doesn't list stays as picked.
+  expect(selectedModelForPicker("pi", options, options[1].id, null)).toBe(options[1].id);
+  expect(selectedModelForPicker("pi", options, "openrouter/gemini-4-neon", null)).toBe(
+    "openrouter/gemini-4-neon",
+  );
+});
 
 it.each([
   { effort: null, expected: null },
