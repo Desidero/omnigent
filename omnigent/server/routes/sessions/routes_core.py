@@ -91,6 +91,7 @@ from omnigent.runtime import (
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
+from omnigent.server import open_items as server_open_items
 from omnigent.server import session_live_state
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
@@ -3758,7 +3759,10 @@ def register_core_routes(
           sessions change, ``{"type": "access_changed", "ids": [...]}``
           when a watched session is newly shared with the user (its row
           may be unchanged, so list membership must be re-read), and
-          ``{"type": "heartbeat"}`` when idle.
+          ``{"type": "heartbeat"}`` when idle. With open items stored,
+          ``{"type": "open_items_unread", "unread": {id: count}}`` gives the
+          number of items with unread agent replies: after a snapshot for
+          the sessions that have any, then for each count that changes.
 
         Optional feature extensions accept additional watch fields. Factory accepts
         ``tickets: [{project_id, ticket_id}]`` (at most ten); omitted preserves it,
@@ -3805,6 +3809,7 @@ def register_core_routes(
         # reader (snapshot on watch) and the ticker (interval deltas) so
         # they never interleave updates to ``last_sent``.
         emit_lock = asyncio.Lock()
+        unread_frames = server_open_items.UnreadFrames(conversation_store, user_id)
 
         async def _send(frame: dict[str, Any]) -> None:
             """
@@ -3869,6 +3874,8 @@ def register_core_routes(
             last_sent.clear()
             last_sent.update(dumps)
             await _send({"type": "snapshot", "items": list(dumps.values())})
+            if unread := await unread_frames.frame(list(dumps), full=True):
+                await _send(unread)
 
         async def _emit_deltas() -> None:
             """Diff the watched ids against the last frame and send only the
@@ -3889,6 +3896,8 @@ def register_core_routes(
                     await _send({"type": "changed", "items": changed})
                 if removed:
                     await _send({"type": "removed", "ids": removed})
+                if unread := await unread_frames.frame(list(current), full=False):
+                    await _send(unread)
             from omnigent.server.routes import sessions as _sf
 
             if time.monotonic() - last_send_monotonic >= _sf._SESSION_UPDATES_HEARTBEAT_INTERVAL_S:
