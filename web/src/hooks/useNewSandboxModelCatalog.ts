@@ -1,8 +1,13 @@
 import { useMemo } from "react";
-import { previewIsUnsupported, useSandboxModelOptions } from "@/hooks/useSandboxModelOptions";
+import {
+  previewIsUnsupported,
+  type SandboxModelOptions,
+  useSandboxModelOptions,
+} from "@/hooks/useSandboxModelOptions";
 import { useSavedSandboxSessionCatalog } from "@/hooks/useSandboxSessionCatalog";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { CLAUDE_NATIVE_MODELS } from "@/lib/claudeNativeModels";
+import { findNativeModelOption } from "@/lib/codexNativeModels";
 import type { NativeModelOption } from "@/lib/types";
 
 const CLAUDE_BUILT_IN_MODEL_OPTIONS: NativeModelOption[] = CLAUDE_NATIVE_MODELS.map((model) => ({
@@ -46,16 +51,26 @@ export function useNewSandboxModelCatalog(
     (capabilities?.inference_models === true || defaultModelsOffered);
   const previewEnabled = previewsOffered && harness !== null;
   const preview = useSandboxModelOptions(provider, harness, agentId, user, previewEnabled);
-  // A harness the default catalog cannot serve keeps its ordinary picker.
-  const defaultModelsEnabled = defaultModelsOffered && preview.data?.status !== "unconfigured";
   // The agent's last sandbox session catalog is more accurate than the gateway preview.
   const savedCatalog = useSavedSandboxSessionCatalog(
     defaultModelsOffered ? provider : null,
     harness,
     agentId,
   );
+  const stillServedCatalog = useMemo(
+    () => savedCatalogStillServed(preview.data, savedCatalog),
+    [preview.data, savedCatalog],
+  );
+  // A harness the default catalog cannot serve keeps its ordinary picker.
+  const defaultModelsEnabled =
+    defaultModelsOffered &&
+    (preview.data?.status !== "unconfigured" || stillServedCatalog !== undefined);
   const sessionCatalog =
-    defaultModelsEnabled && preview.data?.status !== "unsupported" ? savedCatalog : undefined;
+    !defaultModelsEnabled || preview.data?.status === "unsupported"
+      ? undefined
+      : preview.data?.status === "unconfigured"
+        ? stillServedCatalog
+        : savedCatalog;
   const inferenceConfigured = previewEnabled && preview.data?.configured === true;
   const pending = previewEnabled && preview.data === undefined && preview.isLoading;
   // Advisory catalogs never block launch; only a provider's certain "unsupported" does.
@@ -100,6 +115,37 @@ export function useNewSandboxModelCatalog(
     /** Rows to offer; `undefined` when no sandbox catalog applies to the harness. */
     catalog,
   };
+}
+
+/**
+ * The saved session catalog's rows the workspace still serves, when the server
+ * could not list the harness itself (no Codex on the server to ask).
+ *
+ * Only that preview reason qualifies: an `unconfigured` preview without it means
+ * the provider does not list the harness, or the agent brings its own credentials.
+ *
+ * @param preview - The provider's preview for the harness.
+ * @param saved - The agent's saved sandbox session catalog.
+ * @returns The rows to offer, or undefined when none qualify.
+ */
+export function savedCatalogStillServed(
+  preview: SandboxModelOptions | undefined,
+  saved: NativeModelOption[] | undefined,
+): NativeModelOption[] | undefined {
+  if (
+    preview?.status !== "unconfigured" ||
+    preview.reason !== "harness_catalog_unavailable" ||
+    saved === undefined
+  ) {
+    return undefined;
+  }
+  const served = (preview.served_models ?? []).map((id) => ({ id }));
+  const rows = saved.filter(
+    (row) =>
+      findNativeModelOption(served, row.model) !== null ||
+      findNativeModelOption(served, row.id) !== null,
+  );
+  return rows.length > 0 ? rows : undefined;
 }
 
 /**
