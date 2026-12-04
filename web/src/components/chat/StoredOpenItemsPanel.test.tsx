@@ -33,6 +33,7 @@ import {
   struckItemLabelsIn,
   type ItemLabelSource,
 } from "@/lib/itemLabels";
+import { openItemReadsKey, type OpenItemReads } from "@/lib/openItemReads";
 import { mergeStoredOpenItems, openItemsKey, type StoredOpenItem } from "@/lib/openItems";
 import { NO_OPEN_ITEM_FILTERS, writeOpenItemsView } from "@/lib/openItemFilters";
 import { collectSessionLinks } from "@/lib/sessionLinks";
@@ -73,14 +74,24 @@ function TranscriptItems({ sources }: { sources: ItemLabelSource[] }) {
   );
 }
 
+// A reader who has seen every thread, unless a test says otherwise.
+const SEEN_EVERYTHING = 2_000_000_000;
+
 function renderPanel(
   texts: string[],
   stored: StoredOpenItem[] | null,
   labels: Record<string, string> = {},
+  reads?: OpenItemReads,
 ) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   queryClient.setQueryData(["session", "conv_1"], { id: "conv_1", labels });
   if (stored) queryClient.setQueryData(openItemsKey("conv_1"), stored);
+  if (stored) {
+    queryClient.setQueryData(
+      openItemReadsKey("conv_1"),
+      reads ?? Object.fromEntries(stored.map((item) => [item.label, SEEN_EVERYTHING])),
+    );
+  }
   const info = (stored ? { open_items: true } : { open_items: false }) as ServerInfo;
   const sources = texts.map((text, position): ItemLabelSource => ({
     messageId: `m${position}`,
@@ -361,6 +372,92 @@ describe("the Open items panel on a server that stores them", () => {
     unregister();
     resetItemCommentDraftsForTests();
     localStorage.clear();
+  });
+
+  it("adds a new-replies dot beside the count and marks a thread read when it is expanded", async () => {
+    const replies = [
+      { author: "user" as const, text: "Nightly?", at: 1_764_100_100 },
+      { author: "agent" as const, text: "Yes, nightly", at: 1_764_100_200 },
+    ];
+    renderPanel(
+      [ITEMS],
+      [
+        storedItem("Q1", { replies }),
+        storedItem("Q2", { status: "answered", replies: replies.slice(0, 1) }),
+      ],
+      {},
+      { Q1: 1_764_100_100, Q2: 1_764_100_100 },
+    );
+    // The open count stays; a separate dot says a reply is new.
+    expect(badge()).toBe("1");
+    expect(screen.getByTestId("session-items-unread")).toBeTruthy();
+    expect(screen.getByTestId("session-items-trigger").getAttribute("aria-label")).toBe(
+      "Open items and links (1 open, 1 new reply)",
+    );
+    const panel = openPanel();
+    const row = (label: string) =>
+      within(panel)
+        .getAllByTestId("open-item-row")
+        .find((each) => each.dataset.label === label)!;
+    // Q1 heads the panel under New replies, with its dot.
+    expect(within(panel).getByRole("button", { name: "New replies (1)" })).toBeTruthy();
+    expect(rowLabels(panel)[0]).toBe("Q1");
+    expect(within(row("Q1")).getByTestId("open-item-unread")).toBeTruthy();
+    expect(within(row("Q2")).queryByTestId("open-item-unread")).toBeNull();
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ seen: { Q1: 1_764_100_200, Q2: 1_764_100_100 } })),
+    );
+    fireEvent.click(within(panel).getByRole("button", { name: "Item Q1, new reply" }));
+    // The new reply stays highlighted under a New rule while the row is open; the dot goes
+    // at once.
+    const newReplies = within(panel)
+      .getAllByTestId("open-item-reply")
+      .filter((reply) => reply.dataset.new === "true");
+    expect(newReplies.map((reply) => reply.textContent)).toEqual([
+      expect.stringContaining("Yes, nightly"),
+    ]);
+    expect(within(panel).getByTestId("open-item-new-divider")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByTestId("session-items-unread")).toBeNull());
+    expect(within(panel).getByRole("button", { name: "New replies (1)" })).toBeTruthy();
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect([url, init.method, JSON.parse(init.body as string)]).toEqual([
+      "/v1/sessions/conv_1/open-items/reads",
+      "POST",
+      { seen: [{ label: "Q1", at: 1_764_100_200 }] },
+    ]);
+    // Folded, it leaves New replies for its own group.
+    fireEvent.click(within(panel).getByRole("button", { name: "Item Q1, new reply" }));
+    expect(within(panel).queryByRole("button", { name: "New replies (1)" })).toBeNull();
+    expect(within(row("Q1")).queryByTestId("open-item-unread")).toBeNull();
+  });
+
+  it("marks every thread with new replies read at once", async () => {
+    const agentReply = { author: "agent" as const, text: "Done", at: 1_764_100_300 };
+    renderPanel(
+      [ITEMS],
+      [storedItem("Q1", { replies: [agentReply] }), storedItem("Q2", { replies: [agentReply] })],
+      {},
+      { Q1: 1_764_100_000, Q2: 1_764_100_000 },
+    );
+    expect(screen.getByTestId("session-items-trigger").getAttribute("aria-label")).toBe(
+      "Open items and links (2 open, 2 new replies)",
+    );
+    const panel = openPanel();
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ seen: { Q1: 1_764_100_300, Q2: 1_764_100_300 } })),
+    );
+    fireEvent.click(within(panel).getByRole("button", { name: "Mark all read" }));
+    await waitFor(() => expect(screen.queryByTestId("session-items-unread")).toBeNull());
+    expect(within(panel).queryAllByTestId("open-item-unread")).toEqual([]);
+    expect(
+      JSON.parse((fetchMock.mock.calls[0] as [string, RequestInit])[1].body as string),
+    ).toEqual({
+      seen: [
+        { label: "Q1", at: 1_764_100_300 },
+        { label: "Q2", at: 1_764_100_300 },
+      ],
+    });
   });
 
   it("offers no changes to a viewer without edit access", () => {
