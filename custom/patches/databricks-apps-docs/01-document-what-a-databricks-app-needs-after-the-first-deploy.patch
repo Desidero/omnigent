@@ -20,7 +20,13 @@ app" section, written against the code at this base:
   credential store (with an upgrade note for an app that reached KMS
   through its own AWS config and helper script), sharing defaults, that sessions need a host, the
   OTel schema, and deploy practicalities;
-- every `sandbox.databricks` key, and `sandbox.host_config`.
+- every `sandbox.databricks` key, and `sandbox.host_config`;
+- the refresh token lifetime of the account connection (7 days unless
+  the OAuth integration is edited), and a harness setup that works in a
+  Databricks sandbox (no `inference:` binding, the extras, OpenCode and
+  Antigravity, a bootstrap that checks first, curating the picker), marked
+  as one deployment's experience
+  (https://github.com/Desidero/omnigent/issues/70).
 
 Settings are shown through the deployment overlay and the KMS service
 credential option, which is why this series needs both of those series.
@@ -39,12 +45,12 @@ it. Most of it would apply upstream without the overlay examples.
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- deploy/databricks/README.md | 225 +++++++++++++++++++++++++++++++++++-
- docs/databricks.md          |   7 ++
- 2 files changed, 230 insertions(+), 2 deletions(-)
+ deploy/databricks/README.md | 292 +++++++++++++++++++++++++++++++++++-
+ docs/databricks.md          |   7 +
+ 2 files changed, 297 insertions(+), 2 deletions(-)
 
 diff --git a/deploy/databricks/README.md b/deploy/databricks/README.md
-index ede7c27bd8853f7d87f9598730a025c032bcb3b8..793f978f09dc711bf7118c4197e76d59418d20d3 100644
+index ede7c27bd8853f7d87f9598730a025c032bcb3b8..ea32df80de14ad6cd7d22b8513e365e9115f16b5 100644
 --- a/deploy/databricks/README.md
 +++ b/deploy/databricks/README.md
 @@ -261,7 +261,14 @@ Environment variables read by `src/app.py`:
@@ -272,7 +278,7 @@ index ede7c27bd8853f7d87f9598730a025c032bcb3b8..793f978f09dc711bf7118c4197e76d59
  `workspace_host` is the workspace Sandboxes run in; a user connected to any other
  workspace is refused, so their existing Sandboxes are never lost track of. With `proxy_bearer: true`,
  the Sandbox's `omnigent` must include proxy-bearer support, so pin it with a
-@@ -431,12 +631,22 @@ image's built-in copy is older than the server.
+@@ -431,12 +631,29 @@ image's built-in copy is older than the server.
  app integration](https://docs.databricks.com/aws/en/integrations/enable-disable-oauth)
  with the redirect URL `<server_url>/v1/connections/databricks/callback` and the
  scopes `all-apis offline_access` (see
@@ -293,10 +299,17 @@ index ede7c27bd8853f7d87f9598730a025c032bcb3b8..793f978f09dc711bf7118c4197e76d59
 +credential store: without a KMS or Vault key the entry point logs that the
 +connection is configured but disabled.
 +
++**Refresh token lifetime.** The server keeps each user's connection alive with
++the integration's refresh token, and once that expires the user has to connect
++again. Databricks gives a custom OAuth app a refresh token lifetime of 10,080
++minutes (7 days) by default, which means a weekly reconnect; to make it longer,
++edit the integration under **Settings → App connections** in the account
++console.
++
  **Credential store on an App (AWS KMS).** A Databricks App has no AWS identity,
  so the KMS backend cannot find credentials on its own. Create a Unity Catalog
  service credential that wraps an IAM role allowed `kms:Encrypt` and
-@@ -449,6 +659,17 @@ for short-lived AWS credentials and renews them before they expire; no helper
+@@ -449,6 +666,17 @@ for short-lived AWS credentials and renews them before they expire; no helper
  script, AWS config file or static key is involved. Details:
  [CREDENTIAL_STORE.md](../../designs/CREDENTIAL_STORE.md#databricks-identity--kms-unity-catalog-service-credential).
  
@@ -314,6 +327,73 @@ index ede7c27bd8853f7d87f9598730a025c032bcb3b8..793f978f09dc711bf7118c4197e76d59
  **Stop and resume.** A Sandbox stopped by its idle timeout is started in place on
  the session's next turn, and its host is re-bootstrapped. While a runner is
  connected, the keepalive runs a command in the Sandbox so it does not idle-stop,
+@@ -462,6 +690,66 @@ reconnects. Otherwise, or to remove it sooner, a workspace admin deletes it by i
+ (logged as `Creating Databricks Sandbox '<id>'`):
+ `databricks api delete /api/2.0/sandboxes/<id>`.
+ 
++### Harness setup in a Databricks sandbox
++
++What follows comes from one deployment that runs Claude Code, Codex, OpenCode
++and Antigravity in Databricks sandboxes, and is not verified in this
++repository; the sandbox image's contents change outside it.
++
++- **No `inference:` binding.** Leave `sandbox.host_config.inference` out for
++  `provider: databricks`. The image's harness CLIs configure the workspace
++  gateway themselves, so a binding adds nothing, and it costs two things: the
++  server refuses Smart Routing and Route sub-agents for a bound inference
++  profile, and `GET /v1/info` advertises `inference_models` instead of
++  `default_models` for the provider, so New Chat stops listing the user's
++  own models.
++- **Extras in the sandbox.** Antigravity's Databricks route needs
++  `databricks.sdk` in Omnigent's own tool environment. Install the
++  `antigravity` and `databricks` extras, and re-run the install when that
++  import fails, not only when the version differs.
++- **OpenCode.** If the image has no `opencode`, install a 2.0.x release
++  (Omnigent requires `>=2.0.18,<2.1.0`) before the host starts. A 1.x install
++  takes the same binary name. OpenCode also needs the image's gateway setup run
++  for it with the sandbox's token, as the managed launcher does for the
++  harnesses it sets up.
++- **Antigravity.** If the image has no `agy`, install it, and give its
++  Databricks route a profile that holds the sandbox's credentials (`DEFAULT`
++  in the deployment above). A `providers:` entry without `inference:` is not
++  a binding:
++
++  ```yaml
++  host_config:
++    providers:
++      databricks-gemini:
++        kind: databricks
++        profile: DEFAULT
++        native_gemini: true
++        default: gemini
++  ```
++
++- **One bootstrap for all of it.** `bootstrap_command` runs before every host
++  start, so each step checks first. For example:
++
++  ```bash
++  PY="$HOME/.local/share/uv/tools/omnigent/bin/python"
++  if ! { uv tool list 2>/dev/null | grep -qF "omnigent v<server version>" \
++         && "$PY" -c 'import databricks.sdk, google.antigravity' 2>/dev/null; }; then
++    uv tool install --force "omnigent[antigravity,databricks]==<server version>"
++  fi
++  opencode --version 2>/dev/null | grep -q '^2\.0\.' \
++    || npm install -g --prefix "$HOME/.local" @opencode/cli@<2.0.x version>
++  command -v agy >/dev/null 2>&1 || <install agy>
++  ```
++
++  Pin what the bootstrap installs: an unpinned installer fetches whatever is
++  newest each time a sandbox lacks the tool.
++- **Which harnesses New Chat offers.** `OMNIGENT_SEEDED_AGENTS`, a
++  comma-separated list of packaged agent names, hides the other packaged
++  agents and keeps the grouped menu and Smart Routing. The server config's
++  `restrict_to_agent_names` flattens the menu and drops Smart Routing. Neither
++  filters per sandbox provider, and a new sandbox can offer a harness it
++  cannot run, because readiness is known only once its host reports.
++
+ ## Troubleshooting
+ 
+ | Symptom | Cause | Fix |
 diff --git a/docs/databricks.md b/docs/databricks.md
 index 6037204182930dacca4c028375a82bb509133ebc..b006106c7a4342d7e2e97f2dd0bc5e3c110d9eb3 100644
 --- a/docs/databricks.md
