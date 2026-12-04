@@ -3,6 +3,7 @@ import { ChevronRightIcon, MessageSquareDotIcon, XIcon } from "lucide-react";
 import {
   FilePathAwareMessageResponse,
   ItemLabelPopover,
+  StoredLinkTarget,
   itemLabelChipClass,
 } from "@/components/blocks/ChatMarkdown";
 import { OpenItemsPanel, useDismissedItems } from "@/components/chat/OpenItemsPanel";
@@ -72,14 +73,15 @@ function StoredItemFacts({ item, messageId }: { item: StoredOpenItem; messageId:
       {item.links.length > 0 && (
         <ul className="flex flex-col gap-0.5">
           {item.links.map((link) => (
-            <li key={link.url} className="truncate">
+            <li key={link.url} className="min-w-0">
               <a
                 href={link.url}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="text-link hover:underline"
+                title={link.url}
+                className="flex min-w-0 text-link hover:underline"
               >
-                {link.label ?? link.url}
+                <StoredLinkTarget href={link.url} title={link.label} />
               </a>
             </li>
           ))}
