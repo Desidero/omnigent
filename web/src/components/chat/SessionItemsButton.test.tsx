@@ -17,6 +17,11 @@ import {
   type ItemLabelSource,
 } from "@/lib/itemLabels";
 import { requestItemComment } from "@/lib/itemCommentDrafts";
+import {
+  LinkTargetResolverContext,
+  createLinkTargetResolver,
+  type LinkTargetResolver,
+} from "@/lib/linkTargets";
 import { collectSessionLinks } from "@/lib/sessionLinks";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { SessionItemsHeaderSlot, useSessionItemsHeaderHost } from "@/shell/SessionItemsHeaderSlot";
@@ -53,7 +58,12 @@ function TranscriptItems({ sources }: { sources: ItemLabelSource[] }) {
   );
 }
 
-function renderButton(texts: string[], labels: Session["labels"] = {}, header = true) {
+function renderButton(
+  texts: string[],
+  labels: Session["labels"] = {},
+  header = true,
+  resolveLinkTarget: LinkTargetResolver = createLinkTargetResolver([], null),
+) {
   const queryClient = new QueryClient();
   queryClient.setQueryData(["session", "conv_1"], { id: "conv_1", labels });
   const sources = texts.map((text, position): ItemLabelSource => ({
@@ -69,7 +79,9 @@ function renderButton(texts: string[], labels: Session["labels"] = {}, header = 
             {header && <SessionItemsHeaderSlot sessionId="conv_1" />}
           </header>
           <main data-testid="transcript">
-            <TranscriptItems sources={sources} />
+            <LinkTargetResolverContext.Provider value={resolveLinkTarget}>
+              <TranscriptItems sources={sources} />
+            </LinkTargetResolverContext.Provider>
           </main>
         </TooltipProvider>
       </MemoryRouter>
@@ -150,6 +162,47 @@ describe("SessionItemsButton", () => {
       expect(link.rel).toBe("noopener noreferrer");
     }
     expect(within(links).getByRole("button", { name: "Show link L1" })).toBeTruthy();
+  });
+
+  it("shows each link's target the way chips do: icon, title, then the reference or host", () => {
+    const resolver = createLinkTargetResolver(
+      [
+        {
+          name: "GitHub",
+          kind: "git",
+          provider: "github",
+          host: "github.com",
+          pattern: "",
+          url: null,
+          enabled: true,
+        },
+      ],
+      {
+        provider: "github",
+        origin: "https://github.com",
+        repository: "acme/app",
+        pullNumbers: new Set(),
+      },
+    );
+    const pull = "[L2] **Login fix** https://github.com/acme/app/pull/84";
+    const bare = "[L3] https://github.com/other/lib/issues/5";
+    renderButton([PIN, pull, bare, PUBLISHED], {}, true, resolver);
+    const links = within(openPanel()).getByTestId("session-links");
+    const rows = within(links).getAllByTestId("titled-link-target");
+    const kinds = rows.map((row) =>
+      row.querySelector("[data-link-kind]")?.getAttribute("data-link-kind"),
+    );
+    expect(kinds).toEqual(["web", "request", "issue", "artifact"]);
+    expect(rows.map((row) => row.textContent)).toEqual([
+      "Release checklist example.com",
+      "Login fix PR #84",
+      // Untitled: named by its reference, with no tag.
+      "other/lib#5",
+      "Patch catalog Artifact",
+    ]);
+    expect(within(links).getAllByRole("link")[1].getAttribute("title")).toBe(
+      "GitHub · https://github.com/acme/app/pull/84",
+    );
   });
 
   it("says what Links collects while there are none, and omits the tracker without items", () => {
