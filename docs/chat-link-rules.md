@@ -25,7 +25,8 @@ rules, in every open session.
 Rules apply to agent and user messages alike, after item labels (`[Q2]`) and
 file links have been found, and never inside links, inline code, code blocks
 or raw HTML. Where two rules match overlapping text, the match that starts
-first wins, then the rule listed first. A link's tooltip names its rule.
+first wins, then the rule listed first. A link's tooltip names its rule and
+its address.
 A bare `#1234` is not a rule's to link: it stays with Omnigent's built-in
 pull request links, which link it only to a pull request the session already
 links (one on its Pull Requests panel, when exactly one has that number) and
@@ -44,6 +45,39 @@ again.
 
 A message that rendered before the rules or the session's repository loaded
 renders again once they arrive.
+
+### How links show
+
+The rules also work in reverse, to show what a link points at. Wherever the
+chat shows a link, a URL one of your rules would produce is shown as the
+reference the rule links, with an icon for its kind:
+
+| Link | Shows as |
+| --- | --- |
+| A pull or merge request in the session's repository | `PR #84` (GitHub), `!12` (GitLab, Azure DevOps), with a pull request icon |
+| An issue or work item in the session's repository | `issue #7`, or `work item #5` on Azure DevOps, with an issue icon |
+| A pull request or issue elsewhere | `owner/repo#84` (GitHub), `group/project!12` or `group/project#3` (GitLab), `repo!12` (Azure DevOps) |
+| A page a `url` rule links | The reference it was written as, such as `BST-2135`, with a `#` icon |
+| A session (`session` rule) | `session:<first characters of the id>…`, with a message icon |
+| `https://claude.ai/artifact/…` | The page's title, else `Artifact` |
+| Anything else | The page's title, else its host and the start of its path |
+
+Only the `git` rule for the link's host (or the session's rule, on the
+session's own host) and enabled `url` rules are read this way; with a rule off,
+its links show as any other page. A `url` rule is read back only when running
+it forward on the reference gives the same URL, and a raw regex only through
+`{0}`. The tooltip says who serves the page and its full address.
+
+- **In messages**, a link the rules know (whether a rule made it or it was
+  written out) keeps the link colour and gains its kind's icon; written as a
+  bare URL, it shows the reference instead of the address. Other links are
+  left as written.
+- **Link labels** (`[L1]`, see [item labels](chat-item-labels.md#what-the-chat-shows))
+  show as chips with the label as a small tag and the target after it:
+  `L1 │ PR #84`, `L2 │ Release checklist`. A bare URL that an open link label
+  pins shows as that label's chip, except in the message that pins it.
+- **The Links list** and stored link items show the kind's icon, the title,
+  then the reference or the host, unless the title already says it.
 
 ### Git references
 
