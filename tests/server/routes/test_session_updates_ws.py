@@ -1613,3 +1613,36 @@ def test_frames_report_comment_level_only_when_advertised(
         (item,) = changed["items"]  # type: ignore[misc]
         assert item["title"] == "renamed"
         assert item["permission_level"] == expected
+
+
+def test_unread_agent_replies_reach_the_stream_as_counts(
+    app: FastAPI, stores, fast_rescan: None
+) -> None:
+    """A snapshot is followed by the watched sessions' unread counts, and an
+    agent reply to a thread the person has seen pushes the changed count."""
+    from omnigent.entities.open_items import normalize_change, normalize_new_item
+    from omnigent.server.open_items import open_store
+
+    s1 = _seed_session(stores, owner=ALICE, title="items")
+    items = open_store(stores[0])
+    assert items is not None
+    items.raise_items(
+        s1,
+        [normalize_new_item({"kind": "question", "title": "Cache rows?"})],
+        idempotency_key="tool:call",
+        root_conversation_id=s1,
+        user_id=ALICE,
+    )
+    items.mark_seen(s1, ALICE, {"Q1": 0})
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as ws:
+        ws.send_text(json.dumps({"type": "watch", "session_ids": [s1]}))
+        _recv_until(ws, {"snapshot"})
+        items.change_items(
+            s1, [normalize_change({"label": "Q1", "reply": "Copy them"})], actor="agent"
+        )
+        assert _recv_until(ws, {"open_items_unread"}) == {
+            "type": "open_items_unread",
+            "unread": {s1: 1},
+        }
