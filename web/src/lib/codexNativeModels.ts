@@ -109,6 +109,8 @@ export function findNativeModelOption(
   if (!raw) return null;
   const exact = options.find((option) => option.id === raw || option.model === raw);
   if (exact !== undefined) return exact;
+  const managed = managedModelOption(options, raw);
+  if (managed !== null) return managed;
   const target = comparableModelId(raw);
   return (
     options.find(
@@ -116,6 +118,34 @@ export function findNativeModelOption(
         (option.id != null && comparableModelId(option.id) === target) ||
         (option.model != null && comparableModelId(option.model) === target),
     ) ?? claudeAliasOption(options, raw)
+  );
+}
+
+/** The ``system.ai.`` model a provider-qualified id names, e.g. ``"system.ai.gemini-4-neon"``. */
+function managedModelPart(model: string | null | undefined): string | null {
+  const slash = model?.indexOf("/") ?? -1;
+  const part = model && slash > 0 ? model.slice(slash + 1) : "";
+  return part.startsWith("system.ai.") ? part : null;
+}
+
+/**
+ * The row naming the same ``system.ai.`` model under another provider.
+ *
+ * Pi qualifies each model with a provider (``omnigent-mlflow/system.ai.x``), and
+ * a sandbox's own Pi can serve the same model under another provider name
+ * (``databricks-gemini/system.ai.x``). Only ids of that shape match.
+ */
+function managedModelOption(
+  options: readonly NativeModelOption[],
+  model: string,
+): NativeModelOption | null {
+  const target = managedModelPart(model);
+  if (target === null) return null;
+  return (
+    options.find(
+      (option) =>
+        managedModelPart(option.id) === target || managedModelPart(option.model) === target,
+    ) ?? null
   );
 }
 

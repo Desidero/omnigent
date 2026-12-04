@@ -99,6 +99,28 @@ describe("launchSelectionNotice", () => {
   });
 });
 
+describe("launchSelectionResets on a Pi catalog", () => {
+  const piModels = [
+    {
+      id: "databricks-gemini/system.ai.gemini-4-neon",
+      model: "databricks-gemini/system.ai.gemini-4-neon",
+    },
+  ];
+
+  it("keeps a pick the session serves under another provider", () => {
+    const pick = "omnigent-mlflow/system.ai.gemini-4-neon";
+    expect(launchSelectionResets("pi-native", piModels, pick, null).model).toBe(false);
+  });
+
+  it.each([
+    ["a managed model the session lacks", "omnigent-mlflow/system.ai.gemini-3-1-pro"],
+    ["an unmanaged model under another provider", "openrouter/gemini-4-neon"],
+  ])("still resets %s", (_label, pick) => {
+    const models = [...piModels, { id: "other/gemini-4-neon", model: "other/gemini-4-neon" }];
+    expect(launchSelectionResets("pi-native", models, pick, null).model).toBe(true);
+  });
+});
+
 describe("sandbox session catalog hooks", () => {
   const setModel = vi.fn(async () => {});
   const setEffort = vi.fn(async () => {});
