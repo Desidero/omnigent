@@ -261,3 +261,11 @@ def token_set_from_payload(payload: dict) -> DatabricksTokenSet:
 
 class DatabricksAppError(Exception):
     """Raised when a Databricks OAuth interaction fails."""
+
+
+class DatabricksTokenRejected(DatabricksAppError):
+    """The token endpoint refused the grant (HTTP 400 or 401).
+
+    For a refresh this means the refresh token expired or was revoked, so only
+    connecting again helps.
+    """

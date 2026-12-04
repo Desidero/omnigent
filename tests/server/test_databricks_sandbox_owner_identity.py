@@ -26,7 +26,13 @@ from omnigent.onboarding.sandboxes.profiles import ProviderSandboxProfile
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.connections_registry import blocking_owner_resolver, connection_providers
-from omnigent.server.databricks_app import DatabricksConfig, DatabricksTokenSet
+from omnigent.server.databricks_app import (
+    DatabricksAppError,
+    DatabricksConfig,
+    DatabricksTokenRejected,
+    DatabricksTokenSet,
+)
+from omnigent.server.databricks_identity import DatabricksReconnectRequired
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import build_owner_launcher, parse_sandbox_config
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -96,6 +102,66 @@ async def test_owner_resolver_refreshes_a_token_that_would_lapse_before_the_next
     assert broker == {"token": "bob-current", "workspace_host": _WS}
     client.refresh_token.assert_not_awaited()
     assert await asyncio.to_thread(resolve, "carol") is None
+
+
+async def test_a_rejected_refresh_asks_the_owner_to_reconnect(db_uri: str) -> None:
+    store = DatabricksConnectionStore(db_uri, _MemoryCipher())
+    _connect(store, "frank", "stale", ttl_s=60)
+    client = SimpleNamespace(
+        refresh_token=AsyncMock(
+            side_effect=DatabricksTokenRejected("Databricks token endpoint returned 400")
+        )
+    )
+    provider = _databricks_provider()
+    assert provider.owner_identity_resolver is not None
+    resolve = blocking_owner_resolver(provider.owner_identity_resolver, store=store, client=client)
+    launcher = DatabricksSandboxLauncher(workspace_host=_WS)
+    launcher.bind_owner_credential(lambda: resolve("frank"))
+
+    # Concurrent launches share the one rejected refresh, and none says "Connect first".
+    results = await asyncio.gather(
+        *(asyncio.to_thread(launcher._resolve_owner) for _ in range(4)), return_exceptions=True
+    )
+
+    assert all(isinstance(result, DatabricksReconnectRequired) for result in results)
+    assert all("Reconnect Databricks" in str(result) for result in results)
+    assert not any("Connect Databricks first" in str(result) for result in results)
+    client.refresh_token.assert_awaited_once_with(_WS, "refresh-frank")
+    # The broker keeps answering "no credential" rather than raising.
+    assert provider.credential_resolver is not None
+    assert await provider.credential_resolver("frank", store=store, client=client) is None
+
+
+async def test_a_failed_refresh_that_is_not_a_rejection_stays_not_connected(db_uri: str) -> None:
+    store = DatabricksConnectionStore(db_uri, _MemoryCipher())
+    _connect(store, "dave", "stale", ttl_s=60)
+    client = SimpleNamespace(
+        refresh_token=AsyncMock(side_effect=DatabricksAppError("returned 503"))
+    )
+    provider = _databricks_provider()
+    assert provider.owner_identity_resolver is not None
+    resolve = blocking_owner_resolver(provider.owner_identity_resolver, store=store, client=client)
+
+    assert await asyncio.to_thread(resolve, "dave") is None
+
+
+async def test_concurrent_requests_share_one_refresh(db_uri: str) -> None:
+    store = DatabricksConnectionStore(db_uri, _MemoryCipher())
+    _connect(store, "erin", "stale", ttl_s=60)
+
+    async def refresh(_host: str, _refresh_token: str) -> DatabricksTokenSet:
+        await asyncio.sleep(0.2)
+        return DatabricksTokenSet("fresh", "r2", now_epoch() + 3600, None, "all-apis")
+
+    client = SimpleNamespace(refresh_token=AsyncMock(side_effect=refresh))
+    provider = _databricks_provider()
+    assert provider.owner_identity_resolver is not None
+    resolve = blocking_owner_resolver(provider.owner_identity_resolver, store=store, client=client)
+
+    payloads = await asyncio.gather(*(asyncio.to_thread(resolve, "erin") for _ in range(4)))
+
+    assert payloads == [{"token": "fresh", "workspace_host": _WS}] * 4
+    client.refresh_token.assert_awaited_once()
 
 
 def _app(db_uri: str, tmp_path: Path, *, manages_profiles: bool = False, **kwargs: Any) -> FastAPI:
