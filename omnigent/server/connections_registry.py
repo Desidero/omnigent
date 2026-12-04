@@ -77,9 +77,11 @@ def connection_providers() -> list[ConnectionProvider]:
             client_factory=DatabricksAppClient,
             router_factory=create_connections_databricks_router,
             credential_resolver=resolve_databricks_credential,
+            # A rejected refresh tells the sandbox owner to reconnect, not to connect.
             owner_identity_resolver=partial(
                 resolve_databricks_credential,
                 refresh_margin_s=OWNER_IDENTITY_REFRESH_MARGIN_S,
+                raise_on_rejected_refresh=True,
             ),
         ),
     ]
