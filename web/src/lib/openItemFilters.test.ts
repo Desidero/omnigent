@@ -119,6 +119,35 @@ describe("groupOpenItemRows", () => {
   });
 });
 
+describe("items with new replies", () => {
+  const unread = new Set(["Q2", "R1"]);
+
+  it("lead every grouping under New replies, and leave their usual groups", () => {
+    const grouped = (grouping: "status" | "topic") =>
+      groupOpenItemRows(ROWS, grouping, unread).map((group) => [group.title, labels(group.rows)]);
+    expect(grouped("status")).toEqual([
+      ["New replies", ["Q2", "R1"]],
+      ["In the latest reply", ["T1"]],
+      ["Open", ["Q1", "A4"]],
+    ]);
+    expect(grouped("topic")[0]).toEqual(["New replies", ["Q2", "R1"]]);
+    expect(groupOpenItemRows(ROWS, "status", new Set())[0].title).toBe("In the latest reply");
+  });
+
+  it("are what the New chip keeps and counts, under the other chips", () => {
+    const filters = { ...NO_OPEN_ITEM_FILTERS, unread: true };
+    expect(labels(filterOpenItemRows(ROWS, filters, unread))).toEqual(["Q2", "R1"]);
+    expect(openItemFacetCounts(ROWS, NO_OPEN_ITEM_FILTERS, unread).unread).toBe(2);
+    const closedOnly = { ...NO_OPEN_ITEM_FILTERS, status: "closed" as const };
+    expect(openItemFacetCounts(ROWS, closedOnly, unread).unread).toBe(1);
+    expect(openItemFacetCounts(ROWS, filters, unread).status).toEqual({
+      open: 0,
+      answered: 1,
+      closed: 1,
+    });
+  });
+});
+
 describe("the panel's view", () => {
   it("is kept per session until the page reloads", () => {
     const filters = { ...NO_OPEN_ITEM_FILTERS, query: "cache" };
