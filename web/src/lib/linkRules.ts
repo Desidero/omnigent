@@ -573,6 +573,102 @@ export function gitReferenceUrl(
   }
 }
 
+/** A page `gitReferenceUrl` links to, read back from its URL. */
+export interface GitPageReference {
+  kind: "issue" | "request";
+  /** As the URL has it: `owner/repo`, `group/sub/project`, `org/project/repo`, or `org/project` for an Azure work item. */
+  repository: string;
+  number: number;
+}
+
+const GIT_PAGE_PATHS: Readonly<Record<GitProviderId, readonly RegExp[]>> = {
+  github: [/^\/([^/]+\/[^/]+)\/(pull|issues)\/(\d{1,7})(?:\/[^?#]*)?$/],
+  gitlab: [/^\/((?:[^/]+\/){1,4}[^/]+)\/-\/(merge_requests|issues)\/(\d{1,7})(?:\/[^?#]*)?$/],
+  azure_devops: [
+    /^\/([^/]+\/[^/]+\/)_git\/([^/]+)\/(pullrequest)\/(\d{1,7})\/?$/,
+    /^\/([^/]+\/[^/]+)()\/_workitems\/(edit)\/(\d{1,7})\/?$/,
+  ],
+};
+
+function decodePath(path: string): string | null {
+  try {
+    return decodeURIComponent(path);
+  } catch {
+    return null;
+  }
+}
+
+/** The issue or pull request `pathname` names on `provider`: the inverse of {@link gitReferenceUrl}. */
+export function parseGitPagePath(
+  provider: GitProviderId,
+  pathname: string,
+): GitPageReference | null {
+  for (const pattern of GIT_PAGE_PATHS[provider]) {
+    const match = pattern.exec(pathname);
+    if (!match) continue;
+    // Azure splits the repository around `_git`; the others have one group for it.
+    const [repository, page, number] =
+      provider === "azure_devops"
+        ? [`${match[1]}${match[2]}`.replace(/\/$/, ""), match[3], match[4]]
+        : [match[1], match[2], match[3]];
+    const decoded = decodePath(repository);
+    if (decoded === null) return null;
+    const kind = page === "issues" || page === "edit" ? "issue" : "request";
+    return { kind, repository: decoded, number: Number(number) };
+  }
+  return null;
+}
+
+/**
+ * How the chat would write a reference to the git page `url`: the `git` rule
+ * for its host (or the session's, for the session's own host) read in
+ * reverse. In the session's repository `PR #84`, `!12`, `issue #7`; elsewhere
+ * the provider's qualified form, `owner/repo#84` or `group/project!12`. Null
+ * when no enabled rule covers the host or the page is not an issue or pull
+ * request.
+ */
+export function gitReferenceForUrl(
+  url: URL,
+  rules: readonly LinkRule[],
+  session: SessionGitRepository | null,
+): { provider: GitProviderId; page: GitPageReference; text: string } | null {
+  const errors = linkRuleErrors(rules);
+  const valid = rules.filter((_rule, index) => errors[index] === null);
+  const host = hostName(url.host);
+  const sessionHost = session === null ? null : originHost(session.origin);
+  const onSessionHost = sessionHost !== null && hostName(sessionHost) === host;
+  const listed = valid.find((rule) => rule.kind === "git" && hostName(rule.host ?? "") === host);
+  let rule: LinkRule | null = null;
+  if (listed) rule = listed.enabled ? listed : null;
+  else if (onSessionHost) rule = sessionGitRule(valid, session?.provider ?? null, sessionHost);
+  if (rule === null || !isGitProvider(rule.provider)) return null;
+  const provider = rule.provider;
+  const page = parseGitPagePath(provider, url.pathname);
+  if (page === null) return null;
+  const ownRepository = onSessionHost ? (session?.repository.toLowerCase() ?? null) : null;
+  const repository = page.repository.toLowerCase();
+  // An Azure work item belongs to a project, not to one of its repositories.
+  const same =
+    ownRepository !== null &&
+    (repository === ownRepository ||
+      (provider === "azure_devops" &&
+        page.kind === "issue" &&
+        ownRepository.startsWith(`${repository}/`)));
+  const request = page.kind === "request";
+  let text: string;
+  if (same && request) {
+    text = `${GIT_PROVIDERS[provider].requestPrefix === "#" ? "PR #" : "!"}${page.number}`;
+  } else if (same) {
+    text = `${provider === "azure_devops" ? "work item" : "issue"} #${page.number}`;
+  } else if (provider === "azure_devops") {
+    // Azure has no qualified notation: the repository's (or project's) own name.
+    text = `${page.repository.split("/").pop()}${request ? "!" : "#"}${page.number}`;
+  } else {
+    text = `${page.repository}${request ? GIT_PROVIDERS[provider].requestPrefix : "#"}${page.number}`;
+  }
+  return { provider, page, text };
+}
+
 /**
  * Whether a qualified reference outside GitHub's own host belongs to the
  * session's provider: one with the provider's `!` marker does, and GitHub
@@ -731,6 +827,44 @@ export function compileLinkRules(
     }
   });
   return matchers;
+}
+
+/**
+ * A `url` rule read in reverse: the reference a URL its template produces was
+ * written as, e.g. `BST-2135` for `https://jira.example.com/browse/BST-2135`.
+ * A reference is accepted only when the rule, run forward on it, gives back
+ * the same URL. Null for a rule that can't be reversed: not an enabled, valid
+ * `url` rule, or a raw regex whose template does not use `{0}`.
+ */
+export function urlRuleReverser(rule: LinkRule): ((href: string) => string | null) | null {
+  if (rule.kind !== "url" || !rule.enabled || linkRuleError(rule) !== null) return null;
+  const [matcher] = compileLinkRules([rule], null);
+  if (!matcher) return null;
+  const raw =
+    rule.pattern.length >= 2 && rule.pattern.startsWith("/") && rule.pattern.endsWith("/");
+  // split() with a capturing pattern puts each placeholder's name at the odd indexes.
+  const parts = (rule.url ?? "").split(new RegExp(URL_PLACEHOLDER.source));
+  const tokens = parts.filter((_part, index) => index % 2 === 1);
+  if (raw ? !tokens.includes("0") : tokens.length === 0) return null;
+  const template = new RegExp(
+    `^${parts.map((part, index) => (index % 2 === 1 ? "([^/?#&]+?)" : escapeRegex(part))).join("")}$`,
+    "i",
+  );
+  return (href) => {
+    const match = template.exec(href);
+    if (!match) return null;
+    const values = new Map<string, string>();
+    for (const [index, token] of tokens.entries()) {
+      const value = decodePath(match[index + 1]);
+      if (value === null || (values.has(token) && values.get(token) !== value)) return null;
+      values.set(token, value);
+    }
+    const text =
+      values.get("0") ??
+      rule.pattern.replace(SHORT_FORM_TOKEN, (whole, name: string) => values.get(name) ?? whole);
+    const [span] = findLinks(text, [matcher]);
+    return span?.start === 0 && span.end === text.length && span.href === href ? text : null;
+  };
 }
 
 const matcherKeys = new WeakMap<readonly LinkMatcher[], number>();
