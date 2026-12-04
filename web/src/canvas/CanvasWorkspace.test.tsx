@@ -5,6 +5,7 @@ import { MemoryRouter, useLocation, useMatch, useNavigate } from "react-router-d
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AskUserQuestionForm } from "@/components/blocks/AskUserQuestionForm";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { renderWithQueryClient } from "@/test/renderWithQueryClient";
 import { CanvasWorkspace, useCanvasWorkspace } from "./CanvasWorkspace";
 
 let boardReady: Promise<void> | null = null;
@@ -119,7 +120,8 @@ describe("CanvasWorkspace", () => {
     boardReady = new Promise<void>((resolve) => {
       finishLoading = resolve;
     });
-    render(
+    // The app renders the workspace inside its query client; the sidebar button reads from it.
+    renderWithQueryClient(
       <TooltipProvider>
         <MemoryRouter>
           <CanvasWorkspace active onOpenSidebar={onOpenSidebar}>
