@@ -2,6 +2,7 @@ import { useContext, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { BookmarkIcon, ExternalLinkIcon, LinkIcon } from "lucide-react";
 import { ItemLabelPopover, itemLabelChipClass } from "@/components/blocks/ChatMarkdown";
+import { TitledLinkTarget, linkTargetTitle, useLinkTarget } from "@/components/chat/LinkTarget";
 import { trackedItems } from "@/components/chat/OpenItemsPanel";
 import { SessionOpenItemsSection } from "@/components/chat/StoredOpenItemsPanel";
 import { useSessionItemsIndex, useSessionOpenItemCount } from "@/hooks/useStoredOpenItems";
@@ -21,6 +22,7 @@ import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
 const PANEL_NAME = "Open items and links";
 
 function LinkRow({ link, sessionId }: { link: SessionLink; sessionId: string | null }) {
+  const target = useLinkTarget(link.href);
   return (
     <li className="flex min-w-0 items-center">
       {/* A pinned link's label previews where it was pinned, like any item. */}
@@ -39,14 +41,15 @@ function LinkRow({ link, sessionId }: { link: SessionLink; sessionId: string | n
         href={link.href}
         target="_blank"
         rel="noopener noreferrer"
-        title={link.href}
+        title={target ? linkTargetTitle(target) : link.href}
         className="flex min-w-0 flex-1 items-center gap-2 px-3 py-1.5 text-ui hover:bg-muted"
         onClick={(event) => followLinkWithPopupFallback(event, link.href, sessionId ?? undefined)}
       >
-        <span className="truncate">{link.title}</span>
-        <span className="shrink-0 text-xs text-muted-foreground">
-          {new URL(link.href).hostname}
-        </span>
+        {target ? (
+          <TitledLinkTarget target={target} title={link.title} className="flex-1" />
+        ) : (
+          <span className="truncate">{link.title}</span>
+        )}
         <ExternalLinkIcon
           className="ml-auto size-3 shrink-0 text-muted-foreground"
           aria-hidden="true"
