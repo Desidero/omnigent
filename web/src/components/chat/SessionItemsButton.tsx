@@ -20,11 +20,13 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useUnreadOpenItems } from "@/hooks/useOpenItemReads";
+import { useShowUnreadInHeader } from "@/hooks/useOpenItemsUnread";
 import { useItemCommentRequest } from "@/lib/itemCommentDrafts";
 import { ItemLabelIndexContext, ItemLabelSessionContext } from "@/lib/itemLabels";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
-import { useSearchParams } from "@/lib/routing";
+import { NEW_REPLIES_QUERY_VALUE, OPEN_ITEMS_QUERY_PARAM } from "@/lib/openItemsUnread";
+import { useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import type { SessionLink } from "@/lib/sessionLinks";
 import { cn } from "@/lib/utils";
 import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
@@ -127,9 +129,22 @@ export function SessionItemsButton({
   const sessionId = useContext(ItemLabelSessionContext);
   const unread = useUnreadOpenItems(sessionId, useStoredOpenItems(sessionId));
   const newReplyCount = [...unread.values()].reduce((sum, count) => sum + count, 0);
+  // The sidebar row shows this session's count from here while it's open.
+  useShowUnreadInHeader(sessionId, unread.size);
   const [open, setOpen] = useState(false);
   // "Show in conversation" in an item's preview jumps to a message: get out of its way.
   const [searchParams] = useSearchParams();
+  const replaceSearchParams = useReplaceSearchParams();
+  // A sidebar row with new replies opens the session on its panel, where they lead.
+  const landOnNewReplies = searchParams.get(OPEN_ITEMS_QUERY_PARAM) === NEW_REPLIES_QUERY_VALUE;
+  const shown = trackedItems(index).length > 0 || links.length > 0;
+  useEffect(() => {
+    if (!landOnNewReplies || !shown) return;
+    setOpen(true);
+    const rest = new URLSearchParams(searchParams);
+    rest.delete(OPEN_ITEMS_QUERY_PARAM);
+    replaceSearchParams(rest);
+  }, [landOnNewReplies, shown, searchParams, replaceSearchParams]);
   const jumpTarget = searchParams.get(MESSAGE_QUERY_PARAM);
   useEffect(() => {
     if (jumpTarget) setOpen(false);
@@ -139,7 +154,7 @@ export function SessionItemsButton({
   useEffect(() => {
     if (commentRequest) setOpen(false);
   }, [commentRequest]);
-  if (trackedItems(index).length === 0 && links.length === 0) return null;
+  if (!shown) return null;
 
   const trigger = (
     <MobileHeaderButton
