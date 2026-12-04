@@ -1,9 +1,10 @@
 // How unread agent replies on open items look: the header button's dot, an
-// item row's marker, the chat chip's dot, a new reply's highlight and the
-// panel's "New" chip. Kept in one place so the look can change without
+// item row's marker, the chat chip's dot, a new reply's highlight, the
+// panel's "New" chip, and the sidebar's row pill and button dot. Kept in one place so the look can change without
 // touching the read-state logic. Blue (`session-active`) is theirs: amber
 // already marks the latest reply's items and drafts, pink the open count.
 
+import { ReplyIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 /** "N new replies", as the header button's name and tooltip say it. */
@@ -137,3 +138,37 @@ export function UnreadHeadingNote({ count }: { count: number }) {
 }
 
 export const MARK_ALL_READ_LABEL = "Mark all read";
+
+/** "N threads with new replies", as a sidebar row says it. */
+export function threadsWithNewRepliesText(count: number): string {
+  return `${count} ${count === 1 ? "thread" : "threads"} with new replies`;
+}
+
+/** A sidebar row's pill: how many of the session's items have new agent replies. */
+export function SidebarUnreadPill({ count }: { count: number }) {
+  if (count === 0) return null;
+  const text = threadsWithNewRepliesText(count);
+  return (
+    <span
+      role="img"
+      aria-label={text}
+      title={text}
+      data-testid="session-row-unread"
+      className="ml-1.5 inline-flex h-4 shrink-0 items-center gap-0.5 rounded-full bg-session-active px-1.5 text-[10px] leading-none font-semibold text-background tabular-nums"
+    >
+      <ReplyIcon aria-hidden="true" className="size-2.5" />
+      {count > 9 ? "9+" : count}
+    </span>
+  );
+}
+
+/** The dot on the collapsed sidebar's button while another session has new replies. */
+export function SidebarButtonDot() {
+  return (
+    <span
+      aria-hidden="true"
+      data-testid="sidebar-button-unread"
+      className="absolute -top-1 -right-1 size-2.5 rounded-full bg-session-active ring-2 ring-background"
+    />
+  );
+}
