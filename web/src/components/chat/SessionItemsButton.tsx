@@ -21,6 +21,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useSheetAboveKeyboard } from "@/hooks/useSheetAboveKeyboard";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useUnreadOpenItems } from "@/hooks/useOpenItemReads";
+import { useShowUnreadInHeader } from "@/hooks/useOpenItemsUnread";
 import { useItemCommentRequest } from "@/lib/itemCommentDrafts";
 import { ItemLabelIndexContext, ItemLabelSessionContext } from "@/lib/itemLabels";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
@@ -128,6 +129,8 @@ export function SessionItemsButton({
   const sessionId = useContext(ItemLabelSessionContext);
   const unread = useUnreadOpenItems(sessionId, useStoredOpenItems(sessionId));
   const newReplyCount = [...unread.values()].reduce((sum, count) => sum + count, 0);
+  // The sidebar row shows this session's count from here while it's open.
+  useShowUnreadInHeader(sessionId, unread.size);
   const [open, setOpen] = useState(false);
   const aboveKeyboard = useSheetAboveKeyboard(isMobile && open);
   // "Show in conversation" in an item's preview jumps to a message: get out of its way.
