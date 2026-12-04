@@ -29,6 +29,8 @@ local; automatic client sync and shared/machine scope controls remain deferred.
   defaults by `GET`/`PUT /v1/link-rules`, edited in Settings → General → Chat
   links and applied to every chat message. Agents change them with
   `sys_link_rules` after the user approves, and are told the active syntaxes.
+  The same rules, read in reverse, show where links point: `PR #84` with a
+  pull request icon in prose, in link-label chips and in the Links list.
 
 - `configuration-copy`: review, save, show and import model defaults, harness
   selection/arguments and launcher plugin opt-outs; preserve local-only values.
