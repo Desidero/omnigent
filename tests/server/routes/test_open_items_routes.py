@@ -22,6 +22,7 @@ from omnigent.server import open_items as open_items_api
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.spec.types import ToolGroupsConfig
+from omnigent.stores import open_items_store
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -257,6 +258,68 @@ async def test_each_reader_marks_threads_seen_and_their_own_replies_count(
     assert bad.status_code == 400
     refused = await client.get(f"{url}/reads", headers=_user(DAVE))
     assert refused.status_code in (403, 404)
+
+
+async def test_unread_counts_cover_readable_sessions_and_the_updates_frames_say_what_changed(
+    client: httpx.AsyncClient,
+    stores: SimpleNamespace,
+    events: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = iter(range(1_000, 2_000, 10))
+    monkeypatch.setattr(open_items_store, "now_epoch", lambda: next(clock))
+    first, second, hidden = _session(stores), _session(stores), _session(stores)
+    for session_id in (first, second):
+        stores.permissions.grant(BOB, session_id, LEVEL_EDIT)
+    for session_id in (first, second, hidden):
+        url = f"/v1/sessions/{session_id}/open-items"
+        await client.post(url, json=_raise_body(_QUESTION, _QUESTION), headers=_runner(session_id))
+    # Bob replying to Q1 and opening Q2 of the first session are his reads.
+    await client.post(
+        f"/v1/sessions/{first}/open-items/replies",
+        json={"replies": [{"label": "Q1", "text": "Why?"}]},
+        headers=_user(BOB),
+    )
+    await client.post(
+        f"/v1/sessions/{first}/open-items/reads",
+        json={"seen": [{"label": "Q2", "at": 0}]},
+        headers=_user(BOB),
+    )
+    frames = open_items_api.UnreadFrames(stores.conversations, BOB)
+    # A snapshot's sessions have no new replies unless a frame says so.
+    assert await frames.frame([first, second], full=True) is None
+    for session_id in (first, second):
+        await client.patch(
+            f"/v1/sessions/{session_id}/open-items",
+            json={
+                "updates": [{"label": "Q1", "reply": "Because"}, {"label": "Q2", "reply": "So"}]
+            },
+            headers=_runner(session_id),
+        )
+
+    unread = await client.get(
+        f"/v1/open-items/unread?session_ids={first},{second}&session_ids={hidden}",
+        headers=_user(BOB),
+    )
+    assert unread.status_code == 200, unread.text
+    # Bob never looked at the second session's threads, and cannot read the third.
+    assert unread.json() == {"unread": {first: 2, second: 0}}
+    assert (
+        await client.get(f"/v1/open-items/unread?session_ids={hidden}", headers=_user(ALICE))
+    ).json() == {"unread": {hidden: 0}}
+    assert await frames.frame([first, second], full=False) == {
+        "type": "open_items_unread",
+        "unread": {first: 2},
+    }
+    assert await frames.frame([first, second], full=False) is None
+    assert await frames.frame([first, second], full=True) == {
+        "type": "open_items_unread",
+        "unread": {first: 2},
+    }
+    too_many = ",".join(uuid.uuid4().hex for _ in range(open_items_api.UNREAD_SESSIONS_MAX + 1))
+    assert (
+        await client.get(f"/v1/open-items/unread?session_ids={too_many}", headers=_user(BOB))
+    ).status_code == 400
 
 
 async def test_only_the_sessions_own_runner_raises(
