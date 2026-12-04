@@ -15,6 +15,7 @@ import httpx
 from omnigent.server.databricks_app import (
     DatabricksAppError,
     DatabricksConfig,
+    DatabricksTokenRejected,
     DatabricksTokenSet,
     token_set_from_payload,
     token_url,
@@ -82,6 +83,8 @@ class DatabricksAppClient:
                 data=fields,
                 headers={"Accept": "application/json"},
             )
+        if resp.status_code in (400, 401):
+            raise DatabricksTokenRejected(f"Databricks token endpoint returned {resp.status_code}")
         if resp.status_code != 200:
             raise DatabricksAppError(f"Databricks token endpoint returned {resp.status_code}")
         return token_set_from_payload(resp.json())
