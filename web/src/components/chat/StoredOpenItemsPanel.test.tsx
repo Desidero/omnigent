@@ -217,7 +217,8 @@ describe("the Open items panel on a server that stores them", () => {
     expect(details.textContent).toContain("bob@example.com");
     expect(details.textContent).toContain("Closed by the agent");
     expect(details.textContent).toContain("Nightly batches");
-    expect(within(details).getByRole("link", { name: "PR 1" })).toBeTruthy();
+    // Named by its label, then the page's host.
+    expect(within(details).getByRole("link", { name: "PR 1 example.com" })).toBeTruthy();
 
     respondWith([storedItem("Q1", { topic: "cache" })]);
     fireEvent.click(within(details).getByRole("button", { name: "Reopen" }));
