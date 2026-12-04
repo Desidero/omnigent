@@ -42,6 +42,10 @@ export function selectedModelForPicker(
     const model = reportedModel || requestedModel;
     return model ? (findModelLabelOption(options, model)?.id ?? model) : null;
   }
+  // A Pi pick the session lists under another provider name selects that row.
+  if (kind === "pi" && requestedModel) {
+    return findModelLabelOption(options, requestedModel)?.id ?? requestedModel;
+  }
   return requestedModel ?? (kind === "configured" ? reportedModel : null);
 }
 
