@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Fri, 4 Dec 2026 06:57:31 +0000
+Subject: [PATCH] fix(web): match a Pi pick on the managed model another
+ provider serves
+
+New Chat lists Pi models under one provider name, and the Pi a sandbox
+launches can report the same system.ai. model under another
+(omnigent-mlflow/system.ai.x picked, databricks-gemini/system.ai.x served).
+The launch check found no exact row and reset the pick. findNativeModelOption
+now matches provider-qualified system.ai. ids on the model after exact ids,
+so the launch check, the composer label and the picker agree; the Pi picker
+selects that live row instead of adding the picked id as a "(current)" row.
+
+Docs: none (bug fix: a Pi pick the sandbox serves is kept and shown as its live row; no setting)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ .../hooks/useSandboxSessionCatalog.test.ts    | 22 ++++++++++++++
+ web/src/lib/codexNativeModels.ts              | 30 +++++++++++++++++++
+ web/src/lib/composerCapabilities.ts           |  4 +++
+ web/src/pages/ChatPage.capabilities.test.ts   | 16 ++++++++++
+ 4 files changed, 72 insertions(+)
+
+diff --git a/web/src/hooks/useSandboxSessionCatalog.test.ts b/web/src/hooks/useSandboxSessionCatalog.test.ts
+index 0a4b52bb47f1b243f840a2e64c309195e76a7cee..0d8c2a929baab6c64c69c5b3ebba71cce1f43efd 100644
+--- a/web/src/hooks/useSandboxSessionCatalog.test.ts
++++ b/web/src/hooks/useSandboxSessionCatalog.test.ts
+@@ -78,6 +78,28 @@ describe("launchSelectionNotice", () => {
+   });
+ });
+ 
++describe("launchSelectionResets on a Pi catalog", () => {
++  const piModels = [
++    {
++      id: "databricks-gemini/system.ai.gemini-4-neon",
++      model: "databricks-gemini/system.ai.gemini-4-neon",
++    },
++  ];
++
++  it("keeps a pick the session serves under another provider", () => {
++    const pick = "omnigent-mlflow/system.ai.gemini-4-neon";
++    expect(launchSelectionResets("pi-native", piModels, pick, null).model).toBe(false);
++  });
++
++  it.each([
++    ["a managed model the session lacks", "omnigent-mlflow/system.ai.gemini-3-1-pro"],
++    ["an unmanaged model under another provider", "openrouter/gemini-4-neon"],
++  ])("still resets %s", (_label, pick) => {
++    const models = [...piModels, { id: "other/gemini-4-neon", model: "other/gemini-4-neon" }];
++    expect(launchSelectionResets("pi-native", models, pick, null).model).toBe(true);
++  });
++});
++
+ describe("sandbox session catalog hooks", () => {
+   const setModel = vi.fn(async () => {});
+   const setEffort = vi.fn(async () => {});
+diff --git a/web/src/lib/codexNativeModels.ts b/web/src/lib/codexNativeModels.ts
+index ae46b1d770a3f32074f94015313a5f3c1f916baa..886e2b817942120c187ecec3de180a307df1aa1a 100644
+--- a/web/src/lib/codexNativeModels.ts
++++ b/web/src/lib/codexNativeModels.ts
+@@ -47,6 +47,8 @@ export function findNativeModelOption(
+   if (!raw) return null;
+   const exact = options.find((option) => option.id === raw || option.model === raw);
+   if (exact !== undefined) return exact;
++  const managed = managedModelOption(options, raw);
++  if (managed !== null) return managed;
+   const target = comparableModelId(raw);
+   return (
+     options.find(
+@@ -57,6 +59,34 @@ export function findNativeModelOption(
+   );
+ }
+ 
++/** The ``system.ai.`` model a provider-qualified id names, e.g. ``"system.ai.gemini-4-neon"``. */
++function managedModelPart(model: string | null | undefined): string | null {
++  const slash = model?.indexOf("/") ?? -1;
++  const part = model && slash > 0 ? model.slice(slash + 1) : "";
++  return part.startsWith("system.ai.") ? part : null;
++}
++
++/**
++ * The row naming the same ``system.ai.`` model under another provider.
++ *
++ * Pi qualifies each model with a provider (``omnigent-mlflow/system.ai.x``), and
++ * a sandbox's own Pi can serve the same model under another provider name
++ * (``databricks-gemini/system.ai.x``). Only ids of that shape match.
++ */
++function managedModelOption(
++  options: readonly NativeModelOption[],
++  model: string,
++): NativeModelOption | null {
++  const target = managedModelPart(model);
++  if (target === null) return null;
++  return (
++    options.find(
++      (option) =>
++        managedModelPart(option.id) === target || managedModelPart(option.model) === target,
++    ) ?? null
++  );
++}
++
+ /**
+  * Whether a sticky model id is one Codex advertised for this session.
+  *
+diff --git a/web/src/lib/composerCapabilities.ts b/web/src/lib/composerCapabilities.ts
+index 396b3a967f1676c2f69b63786367aaab533c93a4..0d9d390effbbca8b2588298420cbb5a3c035d69e 100644
+--- a/web/src/lib/composerCapabilities.ts
++++ b/web/src/lib/composerCapabilities.ts
+@@ -42,6 +42,10 @@ export function selectedModelForPicker(
+     const model = reportedModel || requestedModel;
+     return model ? (findModelLabelOption(options, model)?.id ?? model) : null;
+   }
++  // A Pi pick the session lists under another provider name selects that row.
++  if (kind === "pi" && requestedModel) {
++    return findModelLabelOption(options, requestedModel)?.id ?? requestedModel;
++  }
+   return requestedModel ?? (kind === "configured" ? reportedModel : null);
+ }
+ 
+diff --git a/web/src/pages/ChatPage.capabilities.test.ts b/web/src/pages/ChatPage.capabilities.test.ts
+index 0b9562d08ba01750a75199ff50de2c6447f84a9f..31629d9cff733215b970963209bf371c9a0b3e2f 100644
+--- a/web/src/pages/ChatPage.capabilities.test.ts
++++ b/web/src/pages/ChatPage.capabilities.test.ts
+@@ -9,6 +9,7 @@ import {
+   shouldShowEffortPicker,
+   shouldShowModelPicker,
+ } from "@/lib/composerCapabilities";
++import { formatStatusModelLabel } from "@/lib/composerModelLabel";
+ 
+ // These pin the composer capability gates (effort levels, model picker, effort
+ // picker). Wrapper labels are authoritative; the resolved harness is the fallback
+@@ -61,6 +62,21 @@ it.each([
+   },
+ );
+ 
++it("selects the live Pi row for a pick listed under another provider", () => {
++  const options = [
++    { id: "databricks-gemini/system.ai.gemini-4-neon", displayName: "Gemini 4 Neon" },
++    { id: "databricks-gemini/system.ai.gemini-3-1-pro", displayName: "Gemini 3.1 Pro" },
++  ];
++  const pick = "omnigent-mlflow/system.ai.gemini-4-neon";
++  expect(selectedModelForPicker("pi", options, pick, null)).toBe(options[0].id);
++  expect(formatStatusModelLabel(pick, options)).toBe("Gemini 4 Neon");
++  // Exact ids win, and an id the session doesn't list stays as picked.
++  expect(selectedModelForPicker("pi", options, options[1].id, null)).toBe(options[1].id);
++  expect(selectedModelForPicker("pi", options, "openrouter/gemini-4-neon", null)).toBe(
++    "openrouter/gemini-4-neon",
++  );
++});
++
+ it.each([
+   { effort: null, expected: null },
+   { effort: "unsupported", expected: null },
