@@ -1,7 +1,7 @@
 # chat-item-labels
 
 Needs: codex-native-mode-instructions, session-labels-ui
-Covers: a2e41027d029f67c
+Covers: 93f5713fc0a322d1
 
 Bracketed labels such as `[Q2]` in chat become chips that preview the item
 they refer to; `~~[Q2]~~` closes it, and an Open items bar lists what is still
@@ -21,7 +21,7 @@ items. Agents get an instruction to label and close items.
 - A struck-through mention (`~~[Q2]~~`) closes the item everywhere; the newest mention decides, so a later plain mention reopens it.
 - The Open items bar lists the open labels, puts the items the latest agent reply mentions first (including one that reply just closed, struck through), and hides while the transcript uses no labels.
 - A dismissed item leaves the bar's chips and open count and can be restored; dismissals are stored on the session as the `omnigent.items_dismissed` label through `PATCH /v1/sessions/{id}`, a `null` value deleting it when none are left (this is what needs session-labels-ui). An item the agent later closes shows as closed.
-- Every agent gets the item-label instruction: SDK harnesses with each turn, native harnesses at launch as part of the stable startup guidance, after the workspace-image guidance. Its example labels match the shape the chat renders. codex-native relies on codex-native-mode-instructions so that guidance does not replace Plan mode's built-in instructions.
+- Every agent gets the item-label instruction: SDK harnesses with each turn, native harnesses at launch as part of the stable startup guidance, after the workspace-image guidance (a resumed Claude conversation gets the same guidance through its SessionStart context). Its example labels match the shape the chat renders. codex-native relies on codex-native-mode-instructions so that guidance does not replace Plan mode's built-in instructions.
 
 ## Key code
 

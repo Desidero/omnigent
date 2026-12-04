@@ -26,7 +26,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
 ---
  web/src/components/blocks/BlockRenderer.tsx |   2 +
  web/src/components/blocks/ToolCard.test.ts  |  89 +++++++++++++
- web/src/components/blocks/ToolCard.tsx      |  90 ++++++++++++-
+ web/src/components/blocks/ToolCard.tsx      |  93 +++++++++++++-
  web/src/lib/blocks.ts                       |   2 +
  web/src/lib/conversationItems.ts            |   5 +
  web/src/lib/itemsToBlocks.test.ts           |  40 ++++++
@@ -35,17 +35,18 @@ Signed-off-by: Desidero <desidero@gmail.com>
  web/src/lib/renderItems.ts                  |  19 ++-
  web/src/lib/sessionsApi.test.ts             | 133 ++++++++++++++++++++
  web/src/lib/sessionsApi.ts                  |  89 ++++++++++++-
- web/src/store/chatStore.test.ts             |  82 ++++++++++++
- web/src/store/chatStore.ts                  |  64 ++++++++--
+ web/src/store/chatStore.navigation.test.ts  |  72 +++++++++++
+ web/src/store/chatStore.testHarness.ts      |  12 ++
+ web/src/store/chatStore.ts                  |  58 ++++++++-
  web/src/store/conversationSnapshot.test.ts  |   2 +-
  web/src/store/conversationSnapshot.ts       |  14 ++-
- 15 files changed, 677 insertions(+), 17 deletions(-)
+ 16 files changed, 677 insertions(+), 16 deletions(-)
 
 diff --git a/web/src/components/blocks/BlockRenderer.tsx b/web/src/components/blocks/BlockRenderer.tsx
-index 3bf89bc43d5ecf9c39713dee70eb58cce9d648d9..2145d38aa93f7160a4ebbaa444c0bc0e814716ad 100644
+index 3cdaefcf8cf4574d076a11dae4120bbc23fd9397..16f60fe4ab7ccf191f284863be253f3f20b6f7f1 100644
 --- a/web/src/components/blocks/BlockRenderer.tsx
 +++ b/web/src/components/blocks/BlockRenderer.tsx
-@@ -1020,6 +1020,8 @@ function renderItem(
+@@ -1021,6 +1021,8 @@ function renderItem(
            state={item.state}
            startedAt={item.startedAt}
            duration={item.duration}
@@ -55,10 +56,10 @@ index 3bf89bc43d5ecf9c39713dee70eb58cce9d648d9..2145d38aa93f7160a4ebbaa444c0bc0e
        );
      }
 diff --git a/web/src/components/blocks/ToolCard.test.ts b/web/src/components/blocks/ToolCard.test.ts
-index c07318f7e2d7ee90cf67cfee2af895a5428a18e4..7361a665fd422dbd448b2b7082a3c129f94e92bf 100644
+index 077613be816b549c402e922bdc10a7b8fa0b73f8..c3c942d62866bd39f2e374d667d879aaf5dbc28c 100644
 --- a/web/src/components/blocks/ToolCard.test.ts
 +++ b/web/src/components/blocks/ToolCard.test.ts
-@@ -10,11 +10,14 @@ import {
+@@ -11,11 +11,14 @@ import {
    readCodeBlockWordWrap,
    writeCodeBlockWordWrap,
  } from "@/lib/codeWrapPreferences";
@@ -73,7 +74,7 @@ index c07318f7e2d7ee90cf67cfee2af895a5428a18e4..7361a665fd422dbd448b2b7082a3c129
  // Tests register the views they exercise here, in place of the real registry.
  const registeredViews = vi.hoisted(() => new Map<string, ToolView>());
  vi.mock("./toolViews", () => ({ toolViewFor: (name: string) => registeredViews.get(name) }));
-@@ -23,6 +26,7 @@ afterEach(() => {
+@@ -24,6 +27,7 @@ afterEach(() => {
    cleanup();
    registeredViews.clear();
    localStorage.removeItem(CODE_BLOCK_WORD_WRAP_STORAGE_KEY);
@@ -81,7 +82,7 @@ index c07318f7e2d7ee90cf67cfee2af895a5428a18e4..7361a665fd422dbd448b2b7082a3c129
  });
  
  // Render helper: ToolCard reads a Tooltip (trigger title) so it needs the
-@@ -349,6 +353,91 @@ describe("ToolCard rendering", () => {
+@@ -458,6 +462,91 @@ describe("ToolCard rendering", () => {
      expect(screen.getByTestId("tool-error-box")).toHaveTextContent("permission denied");
    });
  
@@ -174,19 +175,19 @@ index c07318f7e2d7ee90cf67cfee2af895a5428a18e4..7361a665fd422dbd448b2b7082a3c129
      // WHY: a running tool (input-available, output null) shows the
      // waiting-for-output indicator, not an empty/error panel.
 diff --git a/web/src/components/blocks/ToolCard.tsx b/web/src/components/blocks/ToolCard.tsx
-index fd1bfeb572d5b16f9690c9a4844f2763478a4174..f7556286638fd82656d83acc8c4fff35d4340496 100644
+index 887d02386588ec04e43962ff06316bdc25b10fed..a15877acbce64ecce65f57b90a00fbdb6302f59b 100644
 --- a/web/src/components/blocks/ToolCard.tsx
 +++ b/web/src/components/blocks/ToolCard.tsx
-@@ -4,7 +4,7 @@
- 
- import { ChevronRightIcon, CircleSlashIcon, Loader2Icon, XCircleIcon } from "lucide-react";
+@@ -10,7 +10,7 @@ import {
+   XCircleIcon,
+ } from "lucide-react";
  import type { CSSProperties, ReactNode } from "react";
--import { useEffect, useMemo, useState } from "react";
-+import { useCallback, useEffect, useMemo, useState } from "react";
+-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
++import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
  import {
    CodeBlockActions,
    type CodeColorScheme,
-@@ -12,6 +12,7 @@ import {
+@@ -18,6 +18,7 @@ import {
    CodeBlockContainer,
    CodeBlockContent,
  } from "@/components/ai-elements/code-block";
@@ -194,7 +195,7 @@ index fd1bfeb572d5b16f9690c9a4844f2763478a4174..f7556286638fd82656d83acc8c4fff35
  import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
  import { useTerminalIsDark } from "@/components/theme/useTerminalIsDark";
  import { Badge } from "@/components/ui/badge";
-@@ -45,6 +46,7 @@ import {
+@@ -52,6 +53,7 @@ import {
  } from "@/lib/toolValue";
  import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
  import { useFileViewer, useWorkspacePaths } from "@/shell/FileViewerContext";
@@ -202,7 +203,7 @@ index fd1bfeb572d5b16f9690c9a4844f2763478a4174..f7556286638fd82656d83acc8c4fff35
  import {
    DIFF_TONE_CLASS,
    CodePanel,
-@@ -121,8 +123,17 @@ interface ToolCardProps {
+@@ -145,8 +147,17 @@ interface ToolCardProps {
    startedAt?: number | null;
    /** Completed runtime in seconds. Undefined when historical data lacks timing. */
    duration?: number;
@@ -220,7 +221,7 @@ index fd1bfeb572d5b16f9690c9a4844f2763478a4174..f7556286638fd82656d83acc8c4fff35
  export function ToolCard({
    name,
    nativeToolType,
-@@ -131,6 +142,8 @@ export function ToolCard({
+@@ -155,6 +166,8 @@ export function ToolCard({
    state,
    startedAt,
    duration,
@@ -229,7 +230,7 @@ index fd1bfeb572d5b16f9690c9a4844f2763478a4174..f7556286638fd82656d83acc8c4fff35
  }: ToolCardProps) {
    const view = toolViewFor(name);
    const call = useMemo<ToolCall>(
-@@ -154,8 +167,29 @@ export function ToolCard({
+@@ -184,11 +197,35 @@ export function ToolCard({
        : (resolveChatFilePath(title.filePath, root, home)?.path ?? null);
    const onBodyClick = openFile && linkPath ? () => openFile(linkPath) : undefined;
  
@@ -247,6 +248,7 @@ index fd1bfeb572d5b16f9690c9a4844f2763478a4174..f7556286638fd82656d83acc8c4fff35
 +      () => setOutputLoad("failed"),
 +    );
 +  }, [conversationId, loadToolOutput, resultItemId]);
+   const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen();
 +  const [open, setOpen] = useState(false);
 +  // Also covers a row that is already open when a reconnect swaps a loaded
 +  // result back to its preview. The store shares one request per item.
@@ -255,24 +257,30 @@ index fd1bfeb572d5b16f9690c9a4844f2763478a4174..f7556286638fd82656d83acc8c4fff35
 +  }, [open, isOutputPreview, loadFullOutput]);
 +
    return (
--    <Collapsible defaultOpen={false} className="group not-prose w-full">
-+    <Collapsible defaultOpen={false} onOpenChange={setOpen} className="group not-prose w-full">
+     <Collapsible
+       defaultOpen={false}
+-      onOpenChange={handleOpenChange}
++      onOpenChange={(next) => {
++        handleOpenChange(next);
++        setOpen(next);
++      }}
+       className="group not-prose w-full"
+     >
        <ToolTriggerRow
-         title={title}
-         displayPath={linkPath}
-@@ -169,11 +203,61 @@ export function ToolCard({
-       {/* The whole body, code panels included, sits on the Interface font's caption step. */}
-       <CollapsibleContent className="mt-1 ml-2 space-y-2 border-l pl-3 py-1 text-sm [&_code]:text-sm [&_pre]:text-sm data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in">
-         <DefaultToolBody call={call} duration={displayDuration} view={view} />
-+        {isOutputPreview && output !== null && (
-+          <OutputPreviewNotice
-+            shownChars={output.length}
-+            totalChars={truncatedOutputLength}
-+            loadState={outputLoad}
-+            onRetry={loadFullOutput}
-+          />
-+        )}
-       </CollapsibleContent>
+@@ -209,12 +246,62 @@ export function ToolCard({
+           className="mt-1 ml-2 space-y-2 border-l pl-3 py-1 text-sm [&_code]:text-sm [&_pre]:text-sm data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in"
+         >
+           <DefaultToolBody call={call} duration={displayDuration} view={view} />
++          {isOutputPreview && output !== null && (
++            <OutputPreviewNotice
++              shownChars={output.length}
++              totalChars={truncatedOutputLength}
++              loadState={outputLoad}
++              onRetry={loadFullOutput}
++            />
++          )}
+         </CollapsibleContent>
+       )}
      </Collapsible>
    );
  }
@@ -322,20 +330,20 @@ index fd1bfeb572d5b16f9690c9a4844f2763478a4174..f7556286638fd82656d83acc8c4fff35
  interface ToolCardBodyProps extends ToolBodyProps {
    view: ToolView | undefined;
  }
-@@ -431,6 +515,8 @@ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
-                 state={item.state}
-                 startedAt={item.startedAt}
-                 duration={item.duration}
-+                resultItemId={item.resultItemId}
-+                truncatedOutputLength={item.truncatedOutputLength}
-               />
-             );
-           }
+@@ -495,6 +582,8 @@ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
+                   state={item.state}
+                   startedAt={item.startedAt}
+                   duration={item.duration}
++                  resultItemId={item.resultItemId}
++                  truncatedOutputLength={item.truncatedOutputLength}
+                 />
+               );
+             }
 diff --git a/web/src/lib/blocks.ts b/web/src/lib/blocks.ts
-index 1fa93e29e1df828e911b7b9021e1e03ec20a39cb..01834d1d11559f577d8e28082c82c3328233302f 100644
+index 5f67b8a00ed9ee8e2816b780f0bd4dc47876eec2..f69bedba9f73f892966274bb88ab1ff0183d7b52 100644
 --- a/web/src/lib/blocks.ts
 +++ b/web/src/lib/blocks.ts
-@@ -274,6 +274,8 @@ export interface ToolResultBlock {
+@@ -276,6 +276,8 @@ export interface ToolResultBlock {
    callId: string;
    agentName: string;
    output: string;
@@ -345,10 +353,10 @@ index 1fa93e29e1df828e911b7b9021e1e03ec20a39cb..01834d1d11559f577d8e28082c82c332
  
  /** A provider-native tool output (web_search, mcp, etc.). */
 diff --git a/web/src/lib/conversationItems.ts b/web/src/lib/conversationItems.ts
-index 9d2709d3490c8b166cf1432e7e6ff10a42d44d71..d9677c6706255685315daff8d13755b8e6a2e364 100644
+index de91341a8dddd2ceda660d1bb2b116c934d97710..56ba2ae6434ade81eb38d209017341274745c079 100644
 --- a/web/src/lib/conversationItems.ts
 +++ b/web/src/lib/conversationItems.ts
-@@ -67,7 +67,12 @@ export interface FunctionCallItem extends BaseItem {
+@@ -69,7 +69,12 @@ export interface FunctionCallItem extends BaseItem {
  export interface FunctionCallOutputItem extends BaseItem {
    type: "function_call_output";
    call_id: string;
@@ -362,10 +370,10 @@ index 9d2709d3490c8b166cf1432e7e6ff10a42d44d71..d9677c6706255685315daff8d13755b8
  
  /**
 diff --git a/web/src/lib/itemsToBlocks.test.ts b/web/src/lib/itemsToBlocks.test.ts
-index 034eb82110ea2bbe44ac8bb1c5236e480b4a1627..0757feadd0878f42ee29584296a35248605e3fba 100644
+index 68cad346eeb962d94654beffebab1fb5fba39cb0..5eb608640ece65f1a8d1cc1594e06228222fe009 100644
 --- a/web/src/lib/itemsToBlocks.test.ts
 +++ b/web/src/lib/itemsToBlocks.test.ts
-@@ -540,6 +540,26 @@ describe("itemsToBlocks — tool calls", () => {
+@@ -548,6 +548,26 @@ describe("itemsToBlocks — tool calls", () => {
      expect(result.output).toBe("12:00:00 UTC");
    });
  
@@ -392,7 +400,7 @@ index 034eb82110ea2bbe44ac8bb1c5236e480b4a1627..0757feadd0878f42ee29584296a35248
    it("multiple tool calls in one response_id stay flat (no bubble boundary)", () => {
      const items: ConversationItem[] = [
        userMessage("resp_1", "Read three files"),
-@@ -689,6 +709,26 @@ describe("itemsToBlocks — answered question and plan cards", () => {
+@@ -697,6 +717,26 @@ describe("itemsToBlocks — answered question and plan cards", () => {
      });
    });
  
@@ -420,10 +428,10 @@ index 034eb82110ea2bbe44ac8bb1c5236e480b4a1627..0757feadd0878f42ee29584296a35248
      // No output yet (still parked, or the pair split across history pages):
      // the live snapshot owns the pending card, and a rebuilt one would have
 diff --git a/web/src/lib/itemsToBlocks.ts b/web/src/lib/itemsToBlocks.ts
-index 7f77b0e163656b43450430be45fbd6caa7f2a0a3..a406234396458317659574346ce933a6937b7723 100644
+index ac4a12f3d3a1b9cf037b7c1a0b62b831c593212c..ae9553d4447248fbbabc676dff9f587c1f1369dd 100644
 --- a/web/src/lib/itemsToBlocks.ts
 +++ b/web/src/lib/itemsToBlocks.ts
-@@ -73,6 +73,18 @@ import { readTaskActivity } from "./taskActivity";
+@@ -74,6 +74,18 @@ import { readTaskActivity } from "./taskActivity";
  const ASK_USER_QUESTION_TOOL = "AskUserQuestion";
  const EXIT_PLAN_MODE_TOOL = "ExitPlanMode";
  
@@ -442,7 +450,7 @@ index 7f77b0e163656b43450430be45fbd6caa7f2a0a3..a406234396458317659574346ce933a6
  // Claude Code's ExitPlanMode result opens with this when the user
  // approved; a rejection returns the feedback they typed instead.
  const PLAN_APPROVED_PREFIX = "User has approved your plan";
-@@ -149,7 +161,11 @@ function agentNamesByResponseId(items: ConversationItem[]): Map<string, string |
+@@ -150,7 +162,11 @@ function agentNamesByResponseId(items: ConversationItem[]): Map<string, string |
  function toolOutputsByCallId(items: ConversationItem[]): Map<string, string> {
    const outputs = new Map<string, string>();
    for (const item of items) {
@@ -455,7 +463,7 @@ index 7f77b0e163656b43450430be45fbd6caa7f2a0a3..a406234396458317659574346ce933a6
    }
    return outputs;
  }
-@@ -449,6 +465,9 @@ function functionCallOutputToBlock(item: FunctionCallOutputItem): ToolResultBloc
+@@ -451,6 +467,9 @@ function functionCallOutputToBlock(item: FunctionCallOutputItem): ToolResultBloc
      callId: item.call_id,
      agentName: ctx.agent ?? "",
      output: item.output,
@@ -466,7 +474,7 @@ index 7f77b0e163656b43450430be45fbd6caa7f2a0a3..a406234396458317659574346ce933a6
  }
  
 diff --git a/web/src/lib/renderItems.test.ts b/web/src/lib/renderItems.test.ts
-index 8ec6af2f21ae08a010c018320d868e06c6e26ddb..f03ff99ace6dd15428b4359f8cd2d6b2fb2a2a37 100644
+index ad42d1dbce9e3e261e51bf204a34a2119f72244e..654b1971278cceb8da280d4ee934f4dc308b88c4 100644
 --- a/web/src/lib/renderItems.test.ts
 +++ b/web/src/lib/renderItems.test.ts
 @@ -6,7 +6,13 @@
@@ -526,7 +534,7 @@ index 8ec6af2f21ae08a010c018320d868e06c6e26ddb..f03ff99ace6dd15428b4359f8cd2d6b2
      const active: ActiveResponse = { responseId: "resp_1", state: "streaming", error: null };
      const blocks: AnyBlock[] = [
 diff --git a/web/src/lib/renderItems.ts b/web/src/lib/renderItems.ts
-index 5654dd45bad49af46cd5fb5eee044fd0d9eacf80..21652abdf7494c6406cf2c8aa37e63809ec1ab06 100644
+index 7dbc51d01cf2e1298d367fa9b91be66176c5f5ed..1c507d7282a58f16ce5cb9195cd3f4ebdb90dd39 100644
 --- a/web/src/lib/renderItems.ts
 +++ b/web/src/lib/renderItems.ts
 @@ -96,6 +96,10 @@ export type RenderItem =
@@ -540,7 +548,7 @@ index 5654dd45bad49af46cd5fb5eee044fd0d9eacf80..21652abdf7494c6406cf2c8aa37e6380
      }
    | {
        kind: "native_tool";
-@@ -2016,7 +2020,20 @@ function toolItem(
+@@ -2022,7 +2026,20 @@ function toolItem(
      state = "no-output";
    }
  
@@ -563,7 +571,7 @@ index 5654dd45bad49af46cd5fb5eee044fd0d9eacf80..21652abdf7494c6406cf2c8aa37e6380
  
  /** Same keys, each value strictly equal. */
 diff --git a/web/src/lib/sessionsApi.test.ts b/web/src/lib/sessionsApi.test.ts
-index 507d6b3b4af31589f8ecdedbba788768c2ecce12..d8c984d9680f5b3cde1a9574169b1341abfb6aa0 100644
+index 2b82da3a556ef84924491cd8b3e999e5f09230ea..ab44bdb2bfb4a32f69f08a3f34302568d7418549 100644
 --- a/web/src/lib/sessionsApi.test.ts
 +++ b/web/src/lib/sessionsApi.test.ts
 @@ -18,6 +18,7 @@ import {
@@ -574,7 +582,7 @@ index 507d6b3b4af31589f8ecdedbba788768c2ecce12..d8c984d9680f5b3cde1a9574169b1341
    fetchSessionItemsPage,
    fetchSessionRepositoryBranches,
    forkSession,
-@@ -1969,6 +1970,138 @@ describe("fetchSessionItemsPage", () => {
+@@ -1987,6 +1988,138 @@ describe("fetchSessionItemsPage", () => {
    });
  });
  
@@ -714,7 +722,7 @@ index 507d6b3b4af31589f8ecdedbba788768c2ecce12..d8c984d9680f5b3cde1a9574169b1341
    it("POSTs the event body verbatim and returns {queued, itemId}", async () => {
      fetchMock.mockResolvedValueOnce(mockJsonResponse({ queued: true, item_id: "ci_123" }));
 diff --git a/web/src/lib/sessionsApi.ts b/web/src/lib/sessionsApi.ts
-index 84829bcab4aeb8acbcc66325ab0c50bf7ae05445..82b21f09cac078c69e7bc1ed58b4ece0caf6b570 100644
+index aa1ac15874a7af552d621c96bc3a8e15d365e40f..5c8f6fd703b6ac70aadffa898fdcd063f40ad679 100644
 --- a/web/src/lib/sessionsApi.ts
 +++ b/web/src/lib/sessionsApi.ts
 @@ -11,7 +11,13 @@ import type { SandboxProfile } from "./sandboxProfilesApi";
@@ -732,7 +740,7 @@ index 84829bcab4aeb8acbcc66325ab0c50bf7ae05445..82b21f09cac078c69e7bc1ed58b4ece0
  import type { SideChatModelSettings } from "./sideChat";
  import type { MessageContentBlock } from "./blocks";
  import type { McpServerStartup } from "./events";
-@@ -1716,18 +1722,95 @@ export async function fetchSessionItemsPage(
+@@ -1733,18 +1739,95 @@ export async function fetchSessionItemsPage(
      olderThan,
      limit = SESSION_HISTORY_PAGE_SIZE,
      signal,
@@ -830,43 +838,19 @@ index 84829bcab4aeb8acbcc66325ab0c50bf7ae05445..82b21f09cac078c69e7bc1ed58b4ece0
  }
  
  /**
-diff --git a/web/src/store/chatStore.test.ts b/web/src/store/chatStore.test.ts
-index 6f52834c9c15d264927de7cdce3c113fd0222452..5bcaf4903f65f58a6785d2be79cb5fb6fc95cff3 100644
---- a/web/src/store/chatStore.test.ts
-+++ b/web/src/store/chatStore.test.ts
-@@ -322,6 +322,8 @@ let client: QueryClient;
- const fetchMock = vi.fn();
- let sessionSnapshots: Map<string, ConversationItem[]>;
- let sessionItems: Map<string, ConversationItem[]>;
-+// Full items the per-item route serves, keyed by `${sessionId}/${itemId}`.
-+let sessionFullItems: Map<string, ConversationItem>;
- let sessionPendingElicitations: Map<string, Record<string, unknown>[]>;
- let sessionPendingInputs: Map<
-   string,
-@@ -370,6 +372,14 @@ function defaultFetchHandler(input: RequestInfo | URL, init?: RequestInit): Resp
-   // the matched session id below.
-   const path = url.split("?")[0]!;
-   if (url.match(/\/v1\/sessions\/[^/]+\/stream$/)) return streamResponse();
-+  // GET /v1/sessions/{id}/items/{item_id} → one full item from the seeded set.
-+  const itemMatch = url.match(/^\/v1\/sessions\/([^/]+)\/items\/([^/?]+)$/);
-+  if (itemMatch) {
-+    const full = sessionFullItems.get(`${itemMatch[1]}/${itemMatch[2]}`);
-+    return full === undefined
-+      ? mockResponse({ error: { message: "Item not found" } }, { ok: false, status: 404 })
-+      : mockResponse(full);
-+  }
-   const itemsMatch = url.match(/^\/v1\/sessions\/([^/]+)\/items(?:\?.*)?$/);
-   if (itemsMatch) {
-     const sessionId = itemsMatch[1]!;
-@@ -588,6 +598,7 @@ beforeEach(() => {
-   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-   sessionSnapshots = new Map();
-   sessionItems = new Map();
-+  sessionFullItems = new Map();
-   sessionPendingElicitations = new Map();
-   sessionPendingInputs = new Map();
-   sessionCostControlOverrides = new Map();
-@@ -2270,6 +2281,77 @@ describe("chatStore — switchTo", () => {
+diff --git a/web/src/store/chatStore.navigation.test.ts b/web/src/store/chatStore.navigation.test.ts
+index 4b0833f573c7b3806a958a63efd32ccac3f525f0..2126e987b1447198a817a6182dea60f8eb6797e1 100644
+--- a/web/src/store/chatStore.navigation.test.ts
++++ b/web/src/store/chatStore.navigation.test.ts
+@@ -41,6 +41,7 @@ import {
+   seedSession,
+   seedSessionItems,
+   seedSessionSnapshot,
++  sessionFullItems,
+   sessionLabels,
+   sessionPendingInputs,
+   sse,
+@@ -1688,6 +1689,77 @@ describe("chatStore — switchTo", () => {
      expect(String(itemFetches[0]![0])).toContain("order=desc");
    });
  
@@ -944,25 +928,63 @@ index 6f52834c9c15d264927de7cdce3c113fd0222452..5bcaf4903f65f58a6785d2be79cb5fb6
    it.each([false, true])(
      "loadMoreHistory prepends the correct page (scoped pane: %s)",
      async (scoped) => {
+diff --git a/web/src/store/chatStore.testHarness.ts b/web/src/store/chatStore.testHarness.ts
+index 8df4cd2400da19fd8b73ffc316351b26dcb1c249..cebe9ce49706a7763666e972eb8f247ac06ad0c8 100644
+--- a/web/src/store/chatStore.testHarness.ts
++++ b/web/src/store/chatStore.testHarness.ts
+@@ -178,6 +178,8 @@ let client: QueryClient;
+ const fetchMock = vi.fn();
+ let sessionSnapshots: Map<string, ConversationItem[]>;
+ let sessionItems: Map<string, ConversationItem[]>;
++// Full items the per-item route serves, keyed by `${sessionId}/${itemId}`.
++let sessionFullItems: Map<string, ConversationItem>;
+ let sessionPendingElicitations: Map<string, Record<string, unknown>[]>;
+ let sessionPendingInputs: Map<
+   string,
+@@ -226,6 +228,14 @@ function defaultFetchHandler(input: RequestInfo | URL, init?: RequestInit): Resp
+   // the matched session id below.
+   const path = url.split("?")[0]!;
+   if (url.match(/\/v1\/sessions\/[^/]+\/stream$/)) return streamResponse();
++  // GET /v1/sessions/{id}/items/{item_id} → one full item from the seeded set.
++  const itemMatch = url.match(/^\/v1\/sessions\/([^/]+)\/items\/([^/?]+)$/);
++  if (itemMatch) {
++    const full = sessionFullItems.get(`${itemMatch[1]}/${itemMatch[2]}`);
++    return full === undefined
++      ? mockResponse({ error: { message: "Item not found" } }, { ok: false, status: 404 })
++      : mockResponse(full);
++  }
+   const itemsMatch = url.match(/^\/v1\/sessions\/([^/]+)\/items(?:\?.*)?$/);
+   if (itemsMatch) {
+     const sessionId = itemsMatch[1]!;
+@@ -444,6 +454,7 @@ beforeEach(() => {
+   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+   sessionSnapshots = new Map();
+   sessionItems = new Map();
++  sessionFullItems = new Map();
+   sessionPendingElicitations = new Map();
+   sessionPendingInputs = new Map();
+   sessionCostControlOverrides = new Map();
+@@ -599,6 +610,7 @@ export {
+   seedSessionItems,
+   seedSessionSnapshot,
+   sessionCostControlOverrides,
++  sessionFullItems,
+   sessionLabels,
+   sessionMcpStartup,
+   sessionPendingInputs,
 diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
-index bb0696a0b5da8efc34ce2e98f99687c9ab376974..e83d68119a7a1f6142dc69d8350087eb11a655de 100644
+index 93dde882928d2f8d2387d3759eef8abb2feb89c3..b64e7ab3d8264528fe39e0baa1021d701c08e41b 100644
 --- a/web/src/store/chatStore.ts
 +++ b/web/src/store/chatStore.ts
-@@ -58,7 +58,12 @@ import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
- import { LIVE_ITEM_PREFIX, PENDING_FILE_PREFIX, structuredErrorFields } from "@/lib/blocks";
+@@ -67,6 +67,7 @@ import {
  import { BlockStream } from "@/lib/blockStream";
  import { itemsToBlocks } from "@/lib/itemsToBlocks";
--import { isMessageItem, type ConversationItem, type MessageItem } from "@/lib/conversationItems";
-+import {
-+  isFunctionCallOutputItem,
-+  isMessageItem,
-+  type ConversationItem,
-+  type MessageItem,
-+} from "@/lib/conversationItems";
- import { buildBubbles } from "@/lib/renderItems";
- import { emitBrowserActionRequest } from "@/lib/browserActionBus";
  import {
-@@ -75,7 +80,7 @@ import {
++  isFunctionCallOutputItem,
+   isMessageItem,
+   isTerminalCommandItem,
+   type ConversationItem,
+@@ -88,7 +89,7 @@ import {
    createSession,
    getSessionSlim,
    getSessionUsage,
@@ -971,7 +993,7 @@ index bb0696a0b5da8efc34ce2e98f99687c9ab376974..e83d68119a7a1f6142dc69d8350087eb
    HOST_OFFLINE_CODE,
    INITIAL_WINDOW_ITEMS,
    interrupt as interruptSession,
-@@ -108,7 +113,7 @@ import {
+@@ -123,7 +124,7 @@ import {
    isConversationStateKey,
    unsentWorkOf,
  } from "./conversationState";
@@ -980,7 +1002,7 @@ index bb0696a0b5da8efc34ce2e98f99687c9ab376974..e83d68119a7a1f6142dc69d8350087eb
  import { getStreamSlotManager, type StreamSlot } from "./streamSlots";
  import {
    SSE_STALL_TIMEOUT_MS,
-@@ -1559,6 +1564,13 @@ export interface ChatActions {
+@@ -1592,6 +1593,13 @@ export interface ChatActions {
     * the same cursor, or while a page is in flight, is a no-op.
     */
    prefetchMoreHistory: (sessionId?: string) => void;
@@ -994,7 +1016,7 @@ index bb0696a0b5da8efc34ce2e98f99687c9ab376974..e83d68119a7a1f6142dc69d8350087eb
    /** Flash a bubble briefly; rapid calls reschedule so the latest target wins. */
    flashUserMessage: (itemId: string) => void;
    /** Queue an "@"-mention chip into the active composer from outside it. */
-@@ -1640,7 +1652,7 @@ const prefetchedHistoryPages = new Map<
+@@ -1673,7 +1681,7 @@ const prefetchedHistoryPages = new Map<
  conversationRegistry.subscribeDisposed((id) => prefetchedHistoryPages.delete(id));
  
  function fetchOlderHistoryPage(conversationId: string, cursor: string): Promise<SessionItemsPage> {
@@ -1003,7 +1025,7 @@ index bb0696a0b5da8efc34ce2e98f99687c9ab376974..e83d68119a7a1f6142dc69d8350087eb
      olderThan: cursor,
      limit: OLDER_HISTORY_PAGE_ITEMS,
    });
-@@ -4557,8 +4569,46 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+@@ -4639,8 +4647,46 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
        }
      });
    },
@@ -1050,7 +1072,7 @@ index bb0696a0b5da8efc34ce2e98f99687c9ab376974..e83d68119a7a1f6142dc69d8350087eb
  // ── Store-action setter ──────────────────────────────────
  //
  // The store's own actions (`send`, `stop`, the picker setters, `loadMoreHistory`)
-@@ -6854,7 +6904,7 @@ async function rehydrateWindowOnReconnect(
+@@ -6982,7 +7028,7 @@ async function rehydrateWindowOnReconnect(
    let fresh: SessionItemsPage;
    try {
      fresh = await withReadTimeout((signal) =>
@@ -1059,7 +1081,7 @@ index bb0696a0b5da8efc34ce2e98f99687c9ab376974..e83d68119a7a1f6142dc69d8350087eb
      );
    } catch {
      return "failed";
-@@ -7033,7 +7083,7 @@ async function reconcileOnReconnect(
+@@ -7163,7 +7209,7 @@ async function reconcileOnReconnect(
          client.setQueryData(["session", id], fresh);
          return fresh;
        }),
@@ -1068,7 +1090,7 @@ index bb0696a0b5da8efc34ce2e98f99687c9ab376974..e83d68119a7a1f6142dc69d8350087eb
      ]);
    } catch {
      return "failed";
-@@ -7068,7 +7118,7 @@ async function reconcileOnReconnect(
+@@ -7198,7 +7244,7 @@ async function reconcileOnReconnect(
      let older: SessionItemsPage;
      try {
        older = await withReadTimeout((signal) =>

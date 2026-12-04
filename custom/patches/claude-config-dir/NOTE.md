@@ -1,7 +1,7 @@
 # claude-config-dir
 
 Needs: none
-Covers: 4e0b76356613f489
+Covers: cc3e214dec182f4d
 
 claude-native and claude-sdk follow Claude Code's `CLAUDE_CONFIG_DIR` for
 everything Omnigent reads and writes on Claude's behalf (settings, status line,

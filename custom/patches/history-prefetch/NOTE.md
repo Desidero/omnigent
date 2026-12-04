@@ -1,7 +1,7 @@
 # history-prefetch
 
 Needs: none
-Covers: 997cfb9095ef1016
+Covers: 78c47722edcd4293
 
 The next older page of history is fetched as soon as a scroll-up comes near
 the top, ahead of the moment it is shown, so paging back through a long
@@ -27,6 +27,6 @@ hands off.
 
 ## Tests
 
-- `web/src/store/chatStore.test.ts` ("lands a prefetched page from memory and never fetches the same cursor twice", and the two tests after it)
+- `web/src/store/chatStore.navigation.test.ts` ("lands a prefetched page from memory and never fetches the same cursor twice", and the two tests after it)
 - `web/src/pages/ChatPage.historyLoad.test.tsx` ("prefetches only for a gesture that asked for older history", and the item budget counts)
 - `tests/e2e_ui/mobile/test_touch_drag_bounded_history_paging.py::test_one_touch_drag_loads_bounded_history`

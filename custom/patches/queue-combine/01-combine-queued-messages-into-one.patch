@@ -77,13 +77,13 @@ index 2764f94bed2920396ad77fa129bca188dd0b845d..a59b4fbb1fb30b6260945564277acfa0
  
  Promote a message from the strip into a normal chat bubble **as soon as it is
 diff --git a/feature-map/composer.md b/feature-map/composer.md
-index 8300037883f2f2f47c267a9499447230000d4dda..bb444ac3382b09a735df880a8137661278e09081 100644
+index 28909c749c48d374369c9baaf9eb0f3686b9e75f..645cd7bfc74ce7fcc7a1c502c9491cac24ba4bd6 100644
 --- a/feature-map/composer.md
 +++ b/feature-map/composer.md
-@@ -341,6 +341,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
-   after its current step in the timestamp row. The note stays visible, with
-   truncation, on desktop and touch until the agent reads the message, while the
-   row's timestamp and actions keep their hover reveal on desktop.
+@@ -369,6 +369,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
+   agent will read it after its current step. The note wraps on narrow chats
+   without shifting the bubble on hover. On touch, these details stay visible
+   until read. Reading the message restores full opacity and removes the note.
 +- `queue-combine`: with two or more adjacent combinable messages queued, the
 +  queue strip's header offers **Combine** (merge them into one message, texts
 +  joined by a blank line, attachments kept) and, where rows can be steered,
@@ -93,7 +93,7 @@ index 8300037883f2f2f47c267a9499447230000d4dda..bb444ac3382b09a735df880a81376612
  - `host-offline-hold`: a message sent to a native session whose host is offline
    waits in the queue as "Waiting for host", ahead of other queued messages, and
    sends once the host reconnects; no failed turn is recorded.
-@@ -480,6 +486,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
+@@ -539,6 +545,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
  - Hover one of your sent messages and click Edit and resend (pencil) to copy
    its text into the message box, revise, and send it as a new message.
    Attachments stay on the original message.
@@ -105,10 +105,10 @@ index 8300037883f2f2f47c267a9499447230000d4dda..bb444ac3382b09a735df880a81376612
  - With the in-session message box empty, press Up to recall a previous prompt
    (or the last queued message). While writing a draft, Up stops at the top.
  - With a native session's host offline, send a message; it waits in the queue
-@@ -1106,6 +1117,16 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
-   verifies their visibility without hover in the mobile layout, and
-   `test_steering_explanation_stays_visible_on_desktop` keeps the notice visible
-   without hover on desktop.
+@@ -1197,6 +1208,16 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
+   `test_steering_explanation_reveals_on_hover_and_restores_opacity_when_read`
+   verifies opacity, hover/focus reveal, wrapping and right-edge alignment in
+   light/dark narrow/wide chats, then full opacity when the message is read.
 +- **`queue-combine`:** component coverage in
 +  `web/src/pages/QueuedMessagesStrip.test.tsx`, the merge rules in
 +  `web/src/lib/messageQueue.test.ts` and the store action in
@@ -123,10 +123,10 @@ index 8300037883f2f2f47c267a9499447230000d4dda..bb444ac3382b09a735df880a81376612
    `tests/server/integration/test_session_host_launch.py::test_offline_host_send_held_by_client_records_nothing`
    (plain `uv run pytest`) checks that a held send is refused with nothing
 diff --git a/web/src/components/chat/SideChatPane.tsx b/web/src/components/chat/SideChatPane.tsx
-index 88707926ed950fa3b0570f342e6c541fdb82162c..6d7324d47413455bec1a7783a67a4a1c96b71013 100644
+index 27e291cbf5da87e7e051e84cb1101e84da680100..75e6bc86b2da52558ff34402f755393000f6d444 100644
 --- a/web/src/components/chat/SideChatPane.tsx
 +++ b/web/src/components/chat/SideChatPane.tsx
-@@ -931,6 +931,7 @@ function SideChatComposer({
+@@ -967,6 +967,7 @@ function SideChatComposer({
    const steerMessage = useChatStore((s) => s.steerMessage);
    const steerAllQueuedMessages = useChatStore((s) => s.steerAllQueuedMessages);
    const reorderQueuedMessage = useChatStore((s) => s.reorderQueuedMessage);
@@ -134,7 +134,7 @@ index 88707926ed950fa3b0570f342e6c541fdb82162c..6d7324d47413455bec1a7783a67a4a1c
    const allQueuedMessages = useChatStore((s) => s.queuedMessages);
    const queuedMessages = useMemo(
      () => allQueuedMessages.filter((message) => message.conversationId === childId),
-@@ -1550,6 +1551,13 @@ function SideChatComposer({
+@@ -1590,6 +1591,13 @@ function SideChatComposer({
                    }
              }
              onReorder={reorderQueuedMessage}
@@ -149,10 +149,11 @@ index 88707926ed950fa3b0570f342e6c541fdb82162c..6d7324d47413455bec1a7783a67a4a1c
            />
          </TooltipProvider>
 diff --git a/web/src/lib/messageQueue.test.ts b/web/src/lib/messageQueue.test.ts
-index 7d362199893042704a199fd7b883a36c519f9b22..0f02fd8ce15908caaa92c5c15b655d4139384ff2 100644
+index 146d2fb338516c781fc8418ec0088e32c29f86d3..479425c1e371c01adec75d1531195b5d2538cdad 100644
 --- a/web/src/lib/messageQueue.test.ts
 +++ b/web/src/lib/messageQueue.test.ts
-@@ -1,6 +1,13 @@
+@@ -1,7 +1,14 @@
+ // @vitest-environment node
  import { describe, expect, it } from "vitest";
 +import { buildItemCommentMessage } from "@/lib/itemComments";
 +import { readComposerDraft, serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
@@ -167,7 +168,7 @@ index 7d362199893042704a199fd7b883a36c519f9b22..0f02fd8ce15908caaa92c5c15b655d41
  
  describe("shouldQueueSend", () => {
    const q = (conversationId: string): QueuedMessage => ({
-@@ -69,3 +76,127 @@ describe("shouldQueueSend", () => {
+@@ -70,3 +77,127 @@ describe("shouldQueueSend", () => {
      expect(shouldQueueSend("conv_a", "idle", "idle", [q("conv_a")], false, true)).toBe(false);
    });
  });
@@ -430,10 +431,10 @@ index b7169e800788ff2bdb1edc54e9913a628cf74d33..7f09905f0b27cc324e3852f0d76012f1
 +  return combinedQueue(messages, options).length < messages.length;
 +}
 diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
-index 8e0c81f00735274e4708db1097e7cbf6ad508718..2f57d6be4296dc2afaa4fc0a643bea5116a305af 100644
+index 4613981e6e8d20d7dcd0154ab6d6f0964cdaff94..b141aa595099bbad15e887a739fa1216c2760908 100644
 --- a/web/src/pages/ChatPage.tsx
 +++ b/web/src/pages/ChatPage.tsx
-@@ -2541,6 +2541,7 @@ function ComposerImpl(
+@@ -2800,6 +2800,7 @@ function ComposerImpl(
    const steerMessage = useChatStore((s) => s.steerMessage);
    const steerAllQueuedMessages = useChatStore((s) => s.steerAllQueuedMessages);
    const reorderQueuedMessage = useChatStore((s) => s.reorderQueuedMessage);
@@ -441,7 +442,7 @@ index 8e0c81f00735274e4708db1097e7cbf6ad508718..2f57d6be4296dc2afaa4fc0a643bea51
    // Drain the queue whenever idle with a waiting head — level-triggered so a
    // message queued right after the turn ended (or after an SSE reconnect that
    // carries no fresh idle transition) still sends instead of stranding. Hold
-@@ -4684,6 +4685,16 @@ function ComposerImpl(
+@@ -5281,6 +5282,16 @@ function ComposerImpl(
            }}
            onSteer={(queueId) => steerMessage(queueId)}
            onReorder={reorderQueuedMessage}
@@ -726,10 +727,10 @@ index dc121d39eae1c4b08a93cee85e705545dd78b488..9607dda9bd6526cbc0e26a81fe6d7dd1
          {onReorder === undefined ? (
            rows
 diff --git a/web/src/store/chatStore.test.ts b/web/src/store/chatStore.test.ts
-index ea969c23057bd847f30084027d085431806d2ddd..b906b64a1ab088c8ca8df3ae687500d9a7358ddf 100644
+index 71435b180b4548a7d04e1d34c1df39a872a0dd72..d7ee20848bc77039d80e2015612b062decdc461e 100644
 --- a/web/src/store/chatStore.test.ts
 +++ b/web/src/store/chatStore.test.ts
-@@ -17208,6 +17208,54 @@ describe("chatStore — startStreamPump reconnect loop", () => {
+@@ -7900,6 +7900,54 @@ describe("chatStore — startStreamPump reconnect loop", () => {
      await loop;
    });
  
@@ -784,7 +785,7 @@ index ea969c23057bd847f30084027d085431806d2ddd..b906b64a1ab088c8ca8df3ae687500d9
    /** The card a send leaves when its POST gets no answer. */
    function unansweredSendCard(send: NonNullable<ErrorBlock["unansweredSend"]>): ErrorBlock {
      return {
-@@ -23038,6 +23086,60 @@ describe("chatStore — client-side message queue", () => {
+@@ -14041,6 +14089,60 @@ describe("chatStore — client-side message queue", () => {
      ]);
    });
  
@@ -845,7 +846,7 @@ index ea969c23057bd847f30084027d085431806d2ddd..b906b64a1ab088c8ca8df3ae687500d9
    it("reorderQueuedMessage no-ops for a missing id or a self move", () => {
      const initial = [
        { queueId: "q_1", text: "first", conversationId: "conv_abc" },
-@@ -25289,6 +25391,28 @@ describe("a send cut off by a reload", () => {
+@@ -16292,6 +16394,28 @@ describe("a send cut off by a reload", () => {
      expect(peekQueuedSends("conv_queue")).toEqual([]);
    });
  
@@ -875,10 +876,10 @@ index ea969c23057bd847f30084027d085431806d2ddd..b906b64a1ab088c8ca8df3ae687500d9
      bindConversationForTest("conv_main", { boundAgentId: "agent_main" });
      const side = conversationRegistry.acquire("conv_side");
 diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
-index 9577fffef657d0939285f8d6888907662dce0a3c..aa29616d2b3f401e7141c693482aefd9e878fcc0 100644
+index f9f9461e66398e1685d8b31921d536044a3c7d6c..bfd0e50a34c7d5d1289d73cbdd6d666b1fa8169f 100644
 --- a/web/src/store/chatStore.ts
 +++ b/web/src/store/chatStore.ts
-@@ -96,6 +96,7 @@ import type {
+@@ -111,6 +111,7 @@ import type {
    StreamEvent,
  } from "@/lib/events";
  import { createPresenceIdleTracker } from "@/lib/presenceIdle";
@@ -886,7 +887,7 @@ index 9577fffef657d0939285f8d6888907662dce0a3c..aa29616d2b3f401e7141c693482aefd9
  import { randomUUID } from "@/lib/randomUUID";
  import { provesNotDelivered } from "@/lib/sendRefusal";
  import { awaitReconnectDelay } from "@/lib/reconnectBackoff";
-@@ -1410,6 +1411,12 @@ export interface ChatActions {
+@@ -1443,6 +1444,12 @@ export interface ChatActions {
     * absolute positions. No-op if the id isn't queued or the move is a no-op.
     */
    reorderQueuedMessage: (queueId: string, beforeQueueId: string | null) => void;
@@ -899,7 +900,7 @@ index 9577fffef657d0939285f8d6888907662dce0a3c..aa29616d2b3f401e7141c693482aefd9
    /**
     * Send a queued message NOW instead of waiting for the idle flush (the
     * strip's per-row steer). Removes it from the queue and POSTs it: on an
-@@ -2640,6 +2647,27 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+@@ -2690,6 +2697,27 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
      });
    },
  

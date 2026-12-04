@@ -1,7 +1,7 @@
 # sidebar-sticky-toolbar
 
 Needs: none
-Covers: 74476b90eeffbbc5
+Covers: 7f4da8e47218c4db
 
 The sidebar's filter, Select sessions and bulk-action bar sit in a toolbar row
 above the session list, so they stay in view however far the list scrolls.

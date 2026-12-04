@@ -50,9 +50,10 @@ Signed-off-by: Desidero <desidero@gmail.com>
  tests/runner/test_runner_entry.py             |  38 +++
  tests/runner/test_tool_groups_surface.py      |   5 +-
  tests/server/routes/test_open_items_routes.py | 107 +++++++-
+ tests/server/test_proactive_agent.py          |   3 +-
  tests/tools/builtins/test_web_fetch.py        |   1 +
  tests/tools/test_manager.py                   |   5 +
- 19 files changed, 865 insertions(+), 5 deletions(-)
+ 20 files changed, 867 insertions(+), 6 deletions(-)
  create mode 100644 feature-map/open-items.md
  create mode 100644 omnigent/open_items_availability.py
  create mode 100644 omnigent/runner/open_items_tools.py
@@ -60,7 +61,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  create mode 100644 tests/runner/test_open_items_tool_dispatch.py
 
 diff --git a/docs/AGENT_YAML_SPEC.md b/docs/AGENT_YAML_SPEC.md
-index 755f4648b90a1315553c72174cc664918f600ba7..3edb6188b02e1a3723751c3dc2387c119cd176ac 100644
+index 0aea5f792732d13f1b18af93272ac42db1110227..a0e5564f0dfd8eb42208fec11e6e01d346de7a58 100644
 --- a/docs/AGENT_YAML_SPEC.md
 +++ b/docs/AGENT_YAML_SPEC.md
 @@ -1358,6 +1358,7 @@ tool_groups:
@@ -71,10 +72,10 @@ index 755f4648b90a1315553c72174cc664918f600ba7..3edb6188b02e1a3723751c3dc2387c11
    projects: false         # sys_project_* / sys_session_update
    user_inbox: false       # sys_user_inbox_post / sys_user_inbox_list
    memory: false           # memory_search / _get / _list / _write / _delete
-@@ -1373,6 +1374,10 @@ requires the server's `workflows` feature flag, which defaults off; enable it
- with `OMNIGENT_FEATURES=workflows` on the server. The `user_inbox` group, which
- posts to and reads the session owner's Inbox, requires the server's `user_inbox`
+@@ -1377,6 +1378,10 @@ posts to and reads the session owner's Inbox, requires the server's `user_inbox`
  feature flag, which defaults on; turn it off with `OMNIGENT_FEATURES=-user_inbox`.
+ The `spaces` group requires the server's `spaces` feature flag, which
+ defaults off; enable it with `OMNIGENT_FEATURES=spaces` on the server.
 +The `open_items` group keeps the session's questions, risks, findings,
 +follow-ups and pinned links with labels the server allocates (see
 +[Open items](open-items.md)); the runner drops it when the server does not
@@ -135,10 +136,10 @@ index f87880c28500b8aed1669e4ed41783adf9e06f56..fee612b2eea945e0b345eaefd88c826c
  
  | Route (under `/v1`) | Caller | Purpose |
 diff --git a/feature-map/README.md b/feature-map/README.md
-index 506e8eb6a7f6ea68b07cb10f47c64aa6411924d6..801184c7f128cd906ca12a4b60165868703b1e24 100644
+index f2280ff2e6c84794e1353242a2507b35258e9095..3c42b2c8bd577f9fb60a214a06c5c09a88159e6a 100644
 --- a/feature-map/README.md
 +++ b/feature-map/README.md
-@@ -138,6 +138,9 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
+@@ -142,6 +142,9 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
  - [Session orchestration](./session-orchestration.md) covers owner-controlled
    messaging, sibling worker creation, polling results and sharing restrictions.
  
@@ -216,7 +217,7 @@ index 0000000000000000000000000000000000000000..79bf6286f7240a78a066dc344e2e925a
 +        sub_agents=[without_open_items_tools(child) for child in spec.sub_agents],
 +    )
 diff --git a/omnigent/resources/proactive/bundle/config.yaml b/omnigent/resources/proactive/bundle/config.yaml
-index 26b11ff6313f7ad4e0a2b42a374c76293d1861bc..046a3caf34c6cda162e5a63a5f7d198536c91b35 100644
+index a03a19b80022c81d5042a723567ebc0bd2591d65..bfb9e0f4d6f2416bebc642fda5a3c4b5eb3399b1 100644
 --- a/omnigent/resources/proactive/bundle/config.yaml
 +++ b/omnigent/resources/proactive/bundle/config.yaml
 @@ -26,6 +26,7 @@ tool_groups:
@@ -228,10 +229,10 @@ index 26b11ff6313f7ad4e0a2b42a374c76293d1861bc..046a3caf34c6cda162e5a63a5f7d1985
  async: false
  
 diff --git a/omnigent/runner/_entry.py b/omnigent/runner/_entry.py
-index c2d11881928f0294044a6eca1a26d5ed2b60dc6f..636b9b5cd42eb092628f3b761773e6ee83bb63f3 100644
+index a5f4471032ce5f813205a424fc586a55795d631c..289a9ec08d75c6827ce5955ab65abf37d041d7af 100644
 --- a/omnigent/runner/_entry.py
 +++ b/omnigent/runner/_entry.py
-@@ -1632,6 +1632,7 @@ def _load_agent_spec_bundle(
+@@ -1638,6 +1638,7 @@ def _load_agent_spec_bundle(
          without_memory_search,
          without_memory_tools,
      )
@@ -239,10 +240,10 @@ index c2d11881928f0294044a6eca1a26d5ed2b60dc6f..636b9b5cd42eb092628f3b761773e6ee
      from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER
      from omnigent.runner.native import ResolvedSpec
      from omnigent.spec import load
-@@ -1667,6 +1668,8 @@ def _load_agent_spec_bundle(
-         # tools need the server to turn them on.
-         if resp.headers.get(USER_INBOX_HEADER) != "1":
-             spec = without_user_inbox_tools(spec)
+@@ -1676,6 +1677,8 @@ def _load_agent_spec_bundle(
+         # Only a server with spaces on sends "1"; older ones send nothing.
+         if resp.headers.get(SPACES_HEADER) != "1":
+             spec = without_space_tools(spec)
 +        if resp.headers.get(OPEN_ITEMS_HEADER) != "1":
 +            spec = without_open_items_tools(spec)
          if resp.headers.get(MEMORY_HEADER) != "1":
@@ -514,18 +515,18 @@ index 0000000000000000000000000000000000000000..ea03a0f0cf7ce0137ae4cd6fba6be7d8
 +    except (httpx.HTTPError, ValueError, KeyError) as exc:
 +        return _error(f"{tool_name} failed: {exc}")
 diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
-index ad0b2dcfa898c4499d636e1299857d07f715997e..018c20d416bf2e25809a011c50d1531f953ed219 100644
+index 5d1ff4df2ed7ccf45ed41b95d4ce8c73e5ddef56..9afaeb403a208c32ed79c86d2f0ad8f509a29f93 100644
 --- a/omnigent/runner/tool_dispatch.py
 +++ b/omnigent/runner/tool_dispatch.py
-@@ -76,6 +76,7 @@ from omnigent.runner.journal_tools import (
+@@ -79,6 +79,7 @@ from omnigent.runner.journal_tools import (
      execute_journal_tool,
      server_workflows_enabled,
  )
 +from omnigent.runner.open_items_tools import OPEN_ITEMS_TOOL_NAMES, execute_open_items_tool
  from omnigent.runner.session_requests import remember_session_host
+ from omnigent.runner.space_tools import SPACE_TOOL_NAMES, execute_space_tool
  from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
- from omnigent.spec.types import MEMORY_TOOL_NAMES
-@@ -485,6 +486,10 @@ _SCHEDULED_TASK_TOOLS = frozenset(
+@@ -499,6 +500,10 @@ _SCHEDULED_TASK_TOOLS = frozenset(
      }
  )
  
@@ -536,23 +537,23 @@ index ad0b2dcfa898c4499d636e1299857d07f715997e..018c20d416bf2e25809a011c50d1531f
  # Priority 5l.2: The session journal — the runner proxies the server's
  # /v1/sessions/{id}/journal routes (see omnigent/runner/journal_tools.py).
  _JOURNAL_TOOLS = JOURNAL_TOOL_NAMES
-@@ -560,6 +565,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
+@@ -577,6 +582,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
      | _AGENT_TOOLS
      | _POLICY_TOOLS
      | _SCHEDULED_TASK_TOOLS
 +    | _OPEN_ITEMS_TOOLS
      | _JOURNAL_TOOLS
+     | _SPACE_TOOLS
      | _USER_INBOX_TOOLS
-     | _MEMORY_TOOLS
-@@ -1082,6 +1088,7 @@ _ALL_LOCAL_TOOLS = (
+@@ -1103,6 +1109,7 @@ _ALL_LOCAL_TOOLS = (
      | _AGENT_TOOLS
      | _POLICY_TOOLS
      | _SCHEDULED_TASK_TOOLS
 +    | _OPEN_ITEMS_TOOLS
      | _JOURNAL_TOOLS
+     | _SPACE_TOOLS
      | _USER_INBOX_TOOLS
-     | _MEMORY_TOOLS
-@@ -8663,6 +8670,14 @@ async def execute_tool(
+@@ -8889,6 +8896,14 @@ async def execute_tool(
                  server_client=server_client,
                  conversation_id=conversation_id,
              )
@@ -568,26 +569,26 @@ index ad0b2dcfa898c4499d636e1299857d07f715997e..018c20d416bf2e25809a011c50d1531f
              output = await execute_journal_tool(
                  tool_name,
 diff --git a/omnigent/server/routes/sessions/routes_agent.py b/omnigent/server/routes/sessions/routes_agent.py
-index b2979339ba89b45db131e5538eb0221506c6ebdc..83685b4065d051a9f0946a6e34a0ed58a1be9451 100644
+index 38879708854e1824494724aa046db1791d19242e..244d067ef0755424f58ffbe76ab8db4b95349d93 100644
 --- a/omnigent/server/routes/sessions/routes_agent.py
 +++ b/omnigent/server/routes/sessions/routes_agent.py
-@@ -22,6 +22,7 @@ from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
- from omnigent.mcp_selection import MCP_SELECTION_HEADER, MCP_SELECTION_PREFIX, selected_mcp_spec
+@@ -36,6 +36,7 @@ from omnigent.mcp_selection import (
+ )
  from omnigent.memory_availability import MEMORY_HEADER, MEMORY_SEARCH_HEADER
  from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
 +from omnigent.open_items_availability import OPEN_ITEMS_HEADER
  from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER, POLICY_MODULES_HEADER
+ from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN, RUNNER_TUNNEL_TOKEN_HEADER
  from omnigent.runner.routing import RunnerRouter
- from omnigent.runtime.agent_cache import AgentCache
-@@ -45,6 +46,7 @@ from omnigent.server.auth import (
- from omnigent.server.bundles import bundle_location, redacted_agent_bundle, validate_agent_bundle
+@@ -65,6 +66,7 @@ from omnigent.server.bundles import (
+ )
  from omnigent.server.feature_flags import Feature, FeatureFlags
  from omnigent.server.host_registry import HostRegistry
 +from omnigent.server.open_items import open_store as open_items_store
- from omnigent.server.permissions import check_session_access
+ from omnigent.server.permissions import check_session_access, session_owner_id
  from omnigent.server.routes._auth_helpers import (
      can_mutate_session_agent as _can_mutate_session_agent,
-@@ -324,6 +326,10 @@ def register_agent_routes(
+@@ -402,6 +404,10 @@ def register_agent_routes(
          selection_headers[MEMORY_SEARCH_HEADER] = (
              "1" if memory_search_available is not None and memory_search_available() else "0"
          )
@@ -822,7 +823,7 @@ index 0000000000000000000000000000000000000000..04a763687972f5a1c350d02b69aaf922
 +)
 +OPEN_ITEMS_TOOL_NAMES: frozenset[str] = frozenset(tool.name() for tool in OPEN_ITEMS_TOOLS)
 diff --git a/omnigent/tools/builtins/web_fetch.py b/omnigent/tools/builtins/web_fetch.py
-index f51c46a59068a39cf53cba38f265b00631b5bed0..0c5e89bf4643fdb5bedd023de5bafd151afbf679 100644
+index e9ad93bce803be673ba04cccf34f7bf01cd4d18b..d72f46c6138e11f7acd8f9f7a5d6001bf92c8359 100644
 --- a/omnigent/tools/builtins/web_fetch.py
 +++ b/omnigent/tools/builtins/web_fetch.py
 @@ -244,8 +244,8 @@ def build_researcher_spec(parent_spec: AgentSpec) -> AgentSpec:
@@ -830,9 +831,9 @@ index f51c46a59068a39cf53cba38f265b00631b5bed0..0c5e89bf4643fdb5bedd023de5bafd15
          tools=ToolsConfig(),
          # A headless one-shot fetcher: no browser pane, review comments,
 -        # scheduling, policy editing, agent lookup, journal, project filing, user
--        # memory or file sharing to drive.
+-        # memory, file sharing or spaces to drive.
 +        # scheduling, policy editing, agent lookup, journal, open items, project
-+        # filing, user memory or file sharing to drive.
++        # filing, user memory, file sharing or spaces to drive.
          tool_groups=ToolGroupsConfig(
              browser=False,
              scheduled_tasks=False,
@@ -845,19 +846,19 @@ index f51c46a59068a39cf53cba38f265b00631b5bed0..0c5e89bf4643fdb5bedd023de5bafd15
              user_inbox=False,
              memory=False,
 diff --git a/omnigent/tools/manager.py b/omnigent/tools/manager.py
-index a6a9191fccbf031da95ec4477d9d9706fa8cffa2..f747674ad1ea22cbf05aec2b985f0da5a74a5ead 100644
+index 67210691ab676eb0ec3243f278ad5bf231adf8b2..850ec8e6c9cc981cc0c87c2545a40f72cae90a2f 100644
 --- a/omnigent/tools/manager.py
 +++ b/omnigent/tools/manager.py
-@@ -204,6 +204,7 @@ class ToolManager:
+@@ -200,6 +200,7 @@ class ToolManager:
          self._register_policy_tools()
          self._register_scheduled_task_tools()
          self._register_journal_tools()
 +        self._register_open_items_tools()
          self._register_user_inbox_tools()
          self._register_memory_tools()
-         self._register_browser_tools()
-@@ -261,6 +262,21 @@ class ToolManager:
-         for tool_class in JOURNAL_TOOLS:
+         self._register_space_tools()
+@@ -267,6 +268,21 @@ class ToolManager:
+         for tool_class in SPACE_TOOLS:
              self._tools[tool_class.name()] = tool_class()
  
 +    def _register_open_items_tools(self) -> None:
@@ -973,10 +974,10 @@ index 0000000000000000000000000000000000000000..7c24dbe470206b972e93ef67c2003509
 +    assert json.loads(bad) == {"error": "sys_open_items_update: arguments must be an object"}
 +    assert json.loads(empty)["error"].startswith("invalid_input")
 diff --git a/tests/runner/test_runner_entry.py b/tests/runner/test_runner_entry.py
-index c59aa4257f455872abaf5c7ca5b1694c20843b38..2518851b82978e769aa1d790ec741f27dcd5b234 100644
+index f9284e0db51aa096841df84e01caacb494cb2394..f87a9c0c0cb060ae6018704d2ea169985162b575 100644
 --- a/tests/runner/test_runner_entry.py
 +++ b/tests/runner/test_runner_entry.py
-@@ -4452,6 +4452,44 @@ async def test_runner_keeps_user_inbox_tools_only_when_the_server_turns_them_on(
+@@ -4461,6 +4461,44 @@ async def test_runner_keeps_user_inbox_tools_only_when_the_server_turns_them_on(
      assert [advertised(result.spec) for result in results] == [False, True, False]
  
  
@@ -1171,6 +1172,20 @@ index e791dc2e8a0af66a827f1ed41502237aa3417c15..8f9c148b9ba5f294d634b51240a911b0
 +    )
 +    refused = await run("sys_open_items_raise", {"items": [{"kind": "question"}]})
 +    assert refused == {"error": "invalid_input: title is required"}
+diff --git a/tests/server/test_proactive_agent.py b/tests/server/test_proactive_agent.py
+index 63dde6d98c87bcfd7b6a42b721602758cc16eddc..84d7e9beab3aeb41bb0ac64c719fd0dbd46b4737 100644
+--- a/tests/server/test_proactive_agent.py
++++ b/tests/server/test_proactive_agent.py
+@@ -106,7 +106,8 @@ def test_bundle_opts_into_the_inbox_tools_only() -> None:
+     assert groups.pop("spaces") is True
+     assert not any(groups.values()), groups
+     raw = yaml.safe_load(_BUNDLE.joinpath("config.yaml").read_text())
+-    assert set(raw["tool_groups"]) <= _GROUPS_RELEASED_RUNNERS_ACCEPT
++    # `open_items: false` keeps the agent on text-label guidance; a policy can't do that.
++    assert set(raw["tool_groups"]) - {"open_items"} <= _GROUPS_RELEASED_RUNNERS_ACCEPT
+ 
+ 
+ @pytest.mark.parametrize("tool", sorted(SPACE_TOOL_NAMES))
 diff --git a/tests/tools/builtins/test_web_fetch.py b/tests/tools/builtins/test_web_fetch.py
 index b4937e8b7cc6a0a4432387ca08cf16c1072eb6da..7f22d17de85d2c6116473002d59ce6fbfb47a8c8 100644
 --- a/tests/tools/builtins/test_web_fetch.py
@@ -1184,10 +1199,10 @@ index b4937e8b7cc6a0a4432387ca08cf16c1072eb6da..7f22d17de85d2c6116473002d59ce6fb
          "sys_project_list",
          "sys_session_update",
 diff --git a/tests/tools/test_manager.py b/tests/tools/test_manager.py
-index b1366004b76b667aabe047b879e744db08b7ddf4..34ff1223173f02e79c3a3520ae351a6bb90ff676 100644
+index acab65267de947894430c8ccb64307bbfcfe2d9f..d6affb167d512b3b2c32099f18f3b3cc7b7902c5 100644
 --- a/tests/tools/test_manager.py
 +++ b/tests/tools/test_manager.py
-@@ -106,6 +106,11 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
+@@ -111,6 +111,11 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
          "sys_workflow_save",
          "sys_workflow_load",
          "sys_workflow_list",
