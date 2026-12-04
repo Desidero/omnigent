@@ -51,6 +51,8 @@ export type SessionUpdatesFrame =
   | { type: "access_changed"; ids: string[] }
   | { type: "hosts_changed" }
   | { type: "projects_changed" }
+  // Items with agent replies the viewer has not read, per session; zero clears.
+  | { type: "open_items_unread"; unread: Record<string, number> }
   | { type: "heartbeat" }
   // Local control: a different socket now owns this tab's subscriptions.
   | { type: "ticket_subscriptions_reset" }
