@@ -33,6 +33,7 @@ import {
   struckItemLabelsIn,
   type ItemLabelSource,
 } from "@/lib/itemLabels";
+import { OPEN_ITEMS_UNREAD_KEY } from "@/lib/openItemsUnread";
 import { openItemReadsKey, type OpenItemReads } from "@/lib/openItemReads";
 import { mergeStoredOpenItems, openItemsKey, type StoredOpenItem } from "@/lib/openItems";
 import { NO_OPEN_ITEM_FILTERS, writeOpenItemsView } from "@/lib/openItemFilters";
@@ -82,6 +83,7 @@ function renderPanel(
   stored: StoredOpenItem[] | null,
   labels: Record<string, string> = {},
   reads?: OpenItemReads,
+  route = "/",
 ) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   queryClient.setQueryData(["session", "conv_1"], { id: "conv_1", labels });
@@ -101,7 +103,7 @@ function renderPanel(
   render(
     <QueryClientProvider client={queryClient}>
       <CapabilitiesProvider info={info}>
-        <MemoryRouter>
+        <MemoryRouter initialEntries={[route]}>
           <TooltipProvider>
             <SessionItemsHeaderSlot sessionId="conv_1" />
             <TranscriptItems sources={sources} />
@@ -372,6 +374,20 @@ describe("the Open items panel on a server that stores them", () => {
     unregister();
     resetItemCommentDraftsForTests();
     localStorage.clear();
+  });
+
+  it("opens on New replies from a sidebar row, and gives the row the header's count", async () => {
+    const replies = [{ author: "agent" as const, text: "Yes, nightly", at: 1_764_100_200 }];
+    const queryClient = renderPanel(
+      [ITEMS],
+      [storedItem("Q1", { replies }), storedItem("Q2")],
+      {},
+      { Q1: 1_764_100_100, Q2: 1_764_100_100 },
+      "/c/conv_1?open-items=new",
+    );
+    const panel = await screen.findByTestId("session-items-panel");
+    expect(within(panel).getByRole("button", { name: "New replies (1)" })).toBeTruthy();
+    expect(queryClient.getQueryData(OPEN_ITEMS_UNREAD_KEY)).toEqual({ conv_1: 1 });
   });
 
   it("adds a new-replies dot beside the count and marks a thread read when it is expanded", async () => {

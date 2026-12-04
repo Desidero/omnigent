@@ -194,6 +194,12 @@ stays current as the agent raises and closes them.
   your own replies count as reading the thread up to them. Threads you never
   opened nor replied to (such as items only someone else commented on) are
   never marked.
+- **New replies in the sidebar:** a session with such items shows a blue
+  pill with their number on its sidebar row, and opening the session from
+  that row opens its Open items panel, where they lead. While any session
+  but the open one has some, the collapsed sidebar's button (the phone's
+  menu button) carries a blue dot. The counts come with the session list's
+  live updates; the open session's row follows its header.
 - **Chat-only items** keep their dismiss button; dismissals are still stored
   as the `omnigent.items_dismissed` session label, which is read for chat-only
   items and never written for stored ones.
@@ -219,10 +225,12 @@ On a server without open items the panel reads the chat alone, exactly as
 | `POST /sessions/{id}/open-items/import` | edit access | Store items written in the chat under their own labels, closed if the chat closed them. |
 | `GET /sessions/{id}/open-items/reads` | read access | When you last saw each item's thread (by label), counting your own replies. |
 | `POST /sessions/{id}/open-items/reads` | read access | Record that you saw threads up to a reply's time; a time only moves forward. |
+| `GET /open-items/unread?session_ids=…` | read access to each | Per session, how many items have agent replies newer than you last saw (up to 500 ids, repeated or comma-separated; others are left out). |
 
 Each write publishes `session.open_items.changed` on the session's stream with
 the labels written and the open count; marking threads read is yours alone and
-publishes nothing. `GET /v1/info` reports `open_items: true`
+publishes nothing. `WS /v1/sessions/updates` sends `open_items_unread`
+frames with the same counts for the sessions it watches. `GET /v1/info` reports `open_items: true`
 when the server stores them. The request and response shapes are in
 [`omnigent/server/API.md`](../omnigent/server/API.md#open-items).
 
