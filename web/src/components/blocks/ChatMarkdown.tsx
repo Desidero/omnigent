@@ -57,6 +57,8 @@ import {
 import { VideoPlayer, type VideoPlayerProps } from "@/components/VideoPlayer";
 import { isRemoteVideoUrl, isVideoFile } from "@/lib/video";
 import { useHoverPopover } from "@/hooks/useHoverPopover";
+import { useOpenItemReads, useSeenThread } from "@/hooks/useOpenItemReads";
+import { unreadAgentReplies } from "@/lib/openItemReads";
 import { useThrottledValue } from "@/hooks/useThrottledValue";
 import { withBasePath } from "@/lib/basePath";
 import { copyText } from "@/lib/clipboard";
@@ -110,6 +112,7 @@ import {
 } from "@/lib/linkTargets";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { keyedAttachments } from "@/lib/blocks";
+import { UnreadChipDot } from "@/components/chat/OpenItemsUnread";
 import { StoredItemThread } from "@/components/chat/StoredItemThread";
 import { getCachedServerInfo } from "@/lib/capabilities";
 import {
@@ -1278,13 +1281,24 @@ function RecordChatItem({ item, sessionId }: { item: ItemLabelEntry; sessionId: 
  * This browser's pending replies and a box to write one follow a stored
  * item's thread, or come last.
  */
-function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: () => void }) {
+function ItemLabelPreview({
+  item,
+  onClose,
+  pinned = true,
+}: {
+  item: ItemLabelEntry;
+  onClose: () => void;
+  /** Opened on purpose; a hover preview only looks, leaving the item unread. */
+  pinned?: boolean;
+}) {
   const { label, source, closedBy, comments } = item;
   const stored = storedItemOf(item);
   // Only mounted inside a transcript, which always sits under a router.
   const [, setSearchParams] = useSearchParams();
   const sessionId = useContext(ItemLabelSessionContext);
   const canComment = useCanCommentOnItems(sessionId);
+  // Opening a stored item's card shows its thread: that marks it read.
+  const newSince = useSeenThread(sessionId, stored, pinned);
   const { drafts } = useItemCommentState(sessionId);
   const itemDrafts = drafts.filter((draft) => draft.label === label);
   const closing = useMemo(
@@ -1346,7 +1360,12 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
       )}
       {stored && (stored.replies.length > 0 || stored.status === "closed") && (
         <section aria-label="Thread" className={POPOVER_SECTION_CLASS}>
-          <StoredItemThread item={stored} messageId={source.messageId} markdown={threadMarkdown} />
+          <StoredItemThread
+            item={stored}
+            messageId={source.messageId}
+            markdown={threadMarkdown}
+            newSince={newSince}
+          />
         </section>
       )}
       {stored && reply}
@@ -1443,7 +1462,7 @@ export function ItemLabelPopover({
   openOnHover?: boolean;
   children: React.ReactElement;
 }) {
-  const { open, onOpenChange, triggerProps, contentProps } = useHoverPopover(openOnHover);
+  const { open, pinned, onOpenChange, triggerProps, contentProps } = useHoverPopover(openOnHover);
   return (
     <Popover open={open} onOpenChange={onOpenChange}>
       <PopoverTrigger asChild {...triggerProps}>
@@ -1454,7 +1473,7 @@ export function ItemLabelPopover({
         className="max-h-[min(28rem,60vh)] w-[min(36rem,calc(100vw-2rem))] overflow-y-auto"
         {...contentProps}
       >
-        <ItemLabelPreview item={item} onClose={() => onOpenChange(false)} />
+        <ItemLabelPreview item={item} pinned={pinned} onClose={() => onOpenChange(false)} />
       </PopoverContent>
     </Popover>
   );
@@ -1473,11 +1492,15 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
   const messageId = useContext(ItemLabelMessageContext);
   const sessionId = useContext(ItemLabelSessionContext);
   const draftCounts = useItemCommentDraftCounts(sessionId);
+  const reads = useOpenItemReads(sessionId);
   const item = index?.enabled ? index.items.get(label) : undefined;
   const page = item ? linkItemPage(item) : null;
   const target = useLinkTarget(page?.href);
 
   if (!item) return children;
+  const stored = storedItemOf(item);
+  const hasNewReply =
+    stored !== undefined && reads !== null && unreadAgentReplies(stored, reads[label]).length > 0;
   const closed = item.closedBy !== null;
   const draftCount = draftCounts.get(label) ?? 0;
   const commentCount = item.comments.length;
@@ -1506,17 +1529,19 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
     <ItemLabelPopover item={item} openOnHover>
       <button
         type="button"
-        aria-label={itemLabelChipName(label, closed, commentCount, draftCount)}
-        className={
+        aria-label={`${itemLabelChipName(label, closed, commentCount, draftCount)}${hasNewReply ? ", new reply" : ""}`}
+        className={cn(
           defining
             ? cn(
                 ITEM_LABEL_BADGE_CLASS,
                 "cursor-pointer font-medium transition-colors hover:bg-accent",
                 closed && ITEM_LABEL_CLOSED_CLASS,
               )
-            : itemLabelChipClass(closed)
-        }
+            : itemLabelChipClass(closed),
+          hasNewReply && "relative",
+        )}
       >
+        {hasNewReply && <UnreadChipDot />}
         {label}
         <ItemLabelChipMarks commentCount={commentCount} draftCount={draftCount} />
       </button>
