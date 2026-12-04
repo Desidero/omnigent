@@ -8,8 +8,17 @@ import {
 } from "@/components/blocks/ChatMarkdown";
 import { OpenItemsFilterBar } from "@/components/chat/OpenItemsFilterBar";
 import { OpenItemsPanel, useDismissedItems } from "@/components/chat/OpenItemsPanel";
+import {
+  MARK_ALL_READ_LABEL,
+  UnreadHeadingNote,
+  UnreadRowDot,
+  newRepliesHeadingClass,
+  unreadRowClass,
+  unreadRowTitleClass,
+} from "@/components/chat/OpenItemsUnread";
 import { StoredItemThread } from "@/components/chat/StoredItemThread";
 import { Button } from "@/components/ui/button";
+import { useMarkOpenItemsSeen, useSeenThread, useUnreadOpenItems } from "@/hooks/useOpenItemReads";
 import { useCanEdit } from "@/hooks/usePermissions";
 import { ItemReplyBox } from "@/components/chat/ItemReplyBox";
 import { ItemReplyCloseToggle } from "@/components/chat/ItemReplyCloseToggle";
@@ -27,6 +36,7 @@ import {
 } from "@/lib/itemLabels";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
 import {
+  NEW_REPLIES_GROUP,
   NO_OPEN_ITEM_FILTERS,
   filterOpenItemRows,
   groupOpenItemRows,
@@ -80,7 +90,15 @@ const threadMarkdown = (text: string) => (
   <FilePathAwareMessageResponse>{text}</FilePathAwareMessageResponse>
 );
 
-function StoredItemFacts({ item, messageId }: { item: StoredOpenItem; messageId: string | null }) {
+function StoredItemFacts({
+  item,
+  messageId,
+  newSince,
+}: {
+  item: StoredOpenItem;
+  messageId: string | null;
+  newSince?: number;
+}) {
   return (
     <>
       {item.links.length > 0 && (
@@ -100,7 +118,12 @@ function StoredItemFacts({ item, messageId }: { item: StoredOpenItem; messageId:
           ))}
         </ul>
       )}
-      <StoredItemThread item={item} messageId={messageId} markdown={threadMarkdown} />
+      <StoredItemThread
+        item={item}
+        messageId={messageId}
+        markdown={threadMarkdown}
+        newSince={newSince}
+      />
       <div className="text-xs text-muted-foreground">
         {`Raised ${ago(item.created_at)}`}
         {item.raised_by && ` for ${item.raised_by}`}
@@ -167,6 +190,8 @@ function RowDetails({
   const [resolution, setResolution] = useState("");
   const item = row.stored;
   const messageId = row.entry?.source.messageId;
+  // Expanding a row shows its thread: that marks it read.
+  const newSince = useSeenThread(sessionId, item);
   return (
     <div className="flex flex-col gap-2 px-3 pt-1 pb-2 text-sm" data-testid="open-item-details">
       {row.detail ? (
@@ -174,7 +199,7 @@ function RowDetails({
       ) : (
         <p className="text-muted-foreground">{row.title}</p>
       )}
-      {item && <StoredItemFacts item={item} messageId={messageId ?? null} />}
+      {item && <StoredItemFacts item={item} messageId={messageId ?? null} newSince={newSince} />}
       {canComment && sessionId !== null && (
         // Replies sent on a stored item are recorded in its thread once they post.
         <ItemReplyBox
@@ -255,6 +280,7 @@ function ItemRowView({
   row,
   expanded,
   closing = false,
+  unread = false,
   onToggle,
   action,
   children,
@@ -263,6 +289,8 @@ function ItemRowView({
   expanded: boolean;
   /** A comment draft closes the item when it is sent. */
   closing?: boolean;
+  /** Has agent replies the person had not read when it was listed or expanded. */
+  unread?: boolean;
   onToggle: () => void;
   action?: ReactNode;
   children?: ReactNode;
@@ -272,7 +300,11 @@ function ItemRowView({
     <span className={cn(itemLabelChipClass(closed, row.recent), "shrink-0")}>{row.label}</span>
   );
   return (
-    <li data-testid="open-item-row" data-label={row.label} className="min-w-0">
+    <li
+      data-testid="open-item-row"
+      data-label={row.label}
+      className={cn("min-w-0", unreadRowClass(unread, expanded))}
+    >
       <div className="flex min-w-0 items-center">
         {/* The chip previews the item where the chat raised it, as chips in messages do. */}
         {row.entry?.source.messageId ? (
@@ -291,11 +323,18 @@ function ItemRowView({
         <button
           type="button"
           aria-expanded={expanded}
-          aria-label={rowName(row)}
+          aria-label={`${rowName(row)}${unread ? ", new reply" : ""}`}
           className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left text-ui hover:bg-muted"
           onClick={onToggle}
         >
-          <span className={cn("truncate", closed && "text-muted-foreground line-through")}>
+          {unread && <UnreadRowDot />}
+          <span
+            className={cn(
+              "truncate",
+              closed && "text-muted-foreground line-through",
+              unreadRowTitleClass(unread),
+            )}
+          >
             {row.title || row.label}
           </span>
           {row.status === "answered" && <span className={TAG_CLASS}>answered</span>}
@@ -344,18 +383,24 @@ function GroupHeading({
   count,
   folded,
   onToggle,
+  className,
 }: {
   title: string;
   count: number;
   folded: boolean;
   onToggle: () => void;
+  className?: string;
 }) {
   return (
     <li>
       <button
         type="button"
         aria-expanded={!folded}
-        className={cn(GROUP_HEADING_CLASS, "flex w-full items-center gap-1 hover:text-foreground")}
+        className={cn(
+          GROUP_HEADING_CLASS,
+          "flex w-full items-center gap-1 hover:text-foreground",
+          className,
+        )}
         onClick={onToggle}
       >
         <ChevronRightIcon
@@ -388,7 +433,11 @@ export function StoredOpenItemsPanel({
   const closingLabels = useItemCommentClosingLabels(sessionId);
   const update = useUpdateStoredOpenItems(sessionId);
   const importItems = useImportChatItems(sessionId);
+  const unread = useUnreadOpenItems(sessionId, stored);
+  const markSeen = useMarkOpenItemsSeen(sessionId);
   const [expanded, setExpanded] = useState<string | null>(null);
+  // An expanded new item stays under New replies, highlighted, until it is folded.
+  const [expandedWhileNew, setExpandedWhileNew] = useState<string | null>(null);
   const [view, setView] = useOpenItemsView(sessionId);
   const grouping = useOpenItemGrouping();
   const rows = useMemo(() => openItemRows(index, stored, dismissed), [index, stored, dismissed]);
@@ -403,6 +452,9 @@ export function StoredOpenItemsPanel({
   if (rows.length === 0) return null;
 
   const change = (patch: OpenItemUpdate) => update.mutate([patch]);
+  const shownNew = new Set(unread.keys());
+  if (expandedWhileNew !== null && expanded === expandedWhileNew) shownNew.add(expandedWhileNew);
+  const newReplyCount = [...unread.values()].reduce((sum, count) => sum + count, 0);
   const renderRow = (row: OpenItemRow) => {
     let action: ReactNode = null;
     if (row.stored && canEdit && row.status !== "closed") {
@@ -440,7 +492,12 @@ export function StoredOpenItemsPanel({
         row={row}
         expanded={expanded === row.label}
         closing={closingLabels.has(row.label)}
-        onToggle={() => setExpanded((open) => (open === row.label ? null : row.label))}
+        unread={shownNew.has(row.label)}
+        onToggle={() => {
+          const opening = expanded !== row.label;
+          setExpanded(opening ? row.label : null);
+          setExpandedWhileNew(opening && unread.has(row.label) ? row.label : null);
+        }}
         action={action}
       >
         <RowDetails row={row} canEdit={canEdit} topics={topics} onUpdate={change} />
@@ -450,10 +507,15 @@ export function StoredOpenItemsPanel({
 
   const listed = rows.filter((row) => !row.dismissed);
   const filters = view.filters;
-  const groups = groupOpenItemRows(filterOpenItemRows(listed, filters), grouping);
+  const groups = groupOpenItemRows(
+    filterOpenItemRows(listed, filters, shownNew),
+    grouping,
+    shownNew,
+  );
   const dismissedRows = filterOpenItemRows(
     rows.filter((row) => row.dismissed),
     filters,
+    shownNew,
   );
   if (dismissedRows.length > 0) {
     groups.push({
@@ -496,11 +558,25 @@ export function StoredOpenItemsPanel({
             {importItems.isPending ? "Importing…" : `Import ${imports.length} from chat`}
           </Button>
         )}
+        {unread.size > 0 && (
+          <span className={cn("flex items-center gap-1", imports.length === 0 && "ml-auto")}>
+            <UnreadHeadingNote count={newReplyCount} />
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="h-6 px-2 text-xs font-normal"
+              onClick={() => markSeen(stored.filter((item) => unread.has(item.label)))}
+            >
+              {MARK_ALL_READ_LABEL}
+            </Button>
+          </span>
+        )}
       </div>
       {(rows.length >= FILTER_BAR_MIN_ROWS || hasOpenItemFilters(filters)) && (
         <OpenItemsFilterBar
           filters={filters}
-          counts={openItemFacetCounts(listed, filters)}
+          counts={openItemFacetCounts(listed, filters, shownNew)}
           grouping={grouping}
           onFiltersChange={setFilters}
           onGroupingChange={writeOpenItemGrouping}
@@ -528,6 +604,7 @@ export function StoredOpenItemsPanel({
                 count={group.rows.length}
                 folded={folded}
                 onToggle={() => toggleGroup(group.key)}
+                className={group.key === NEW_REPLIES_GROUP ? newRepliesHeadingClass() : undefined}
               />
               {!folded && group.rows.map(renderRow)}
             </Fragment>
