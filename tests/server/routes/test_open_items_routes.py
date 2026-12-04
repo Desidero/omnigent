@@ -224,6 +224,41 @@ async def test_viewers_read_editors_close_and_reply_and_others_are_refused(
     assert [event[1]["labels"] for event in events[-3:]] == [["Q1"], ["Q2"], ["Q2"]]
 
 
+async def test_each_reader_marks_threads_seen_and_their_own_replies_count(
+    client: httpx.AsyncClient, stores: SimpleNamespace, events: list[Any]
+) -> None:
+    session_id = _session(stores)
+    stores.permissions.grant(BOB, session_id, LEVEL_READ)
+    stores.permissions.grant(CAROL, session_id, LEVEL_EDIT)
+    url = f"/v1/sessions/{session_id}/open-items"
+    await client.post(url, json=_raise_body(_QUESTION, _QUESTION), headers=_runner(session_id))
+    replied = await client.post(
+        f"{url}/replies", json={"replies": [{"label": "Q2", "text": "Link"}]}, headers=_user(CAROL)
+    )
+    carol_at = replied.json()["items"][0]["item"]["replies"][0]["at"]
+    published = len(events)
+
+    # A viewer may mark threads seen; only their own state changes and nothing is announced.
+    marked = await client.post(
+        f"{url}/reads", json={"seen": [{"label": "q1", "at": 5}]}, headers=_user(BOB)
+    )
+    assert marked.status_code == 200, marked.text
+    assert marked.json() == {"seen": {"Q1": 5}}
+    assert len(events) == published
+    assert (await client.get(f"{url}/reads", headers=_user(BOB))).json() == {"seen": {"Q1": 5}}
+    # Carol never marked anything, but replying to Q2 means she saw it then.
+    assert (await client.get(f"{url}/reads", headers=_user(CAROL))).json() == {
+        "seen": {"Q2": carol_at}
+    }
+
+    bad = await client.post(
+        f"{url}/reads", json={"seen": [{"label": "nope", "at": 1}]}, headers=_user(BOB)
+    )
+    assert bad.status_code == 400
+    refused = await client.get(f"{url}/reads", headers=_user(DAVE))
+    assert refused.status_code in (403, 404)
+
+
 async def test_only_the_sessions_own_runner_raises(
     client: httpx.AsyncClient, stores: SimpleNamespace
 ) -> None:
