@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { SearchIcon, XIcon } from "lucide-react";
+import { newFilterChipClass } from "@/components/chat/OpenItemsUnread";
 import {
   OPEN_ITEM_STATUS_NAMES,
   hasOpenItemFilters,
@@ -21,10 +22,12 @@ const GROUPINGS: { value: OpenItemGrouping; name: string }[] = [
 function FilterChip({
   pressed,
   onClick,
+  className,
   children,
 }: {
   pressed: boolean;
   onClick: () => void;
+  className?: string;
   children: ReactNode;
 }) {
   return (
@@ -36,6 +39,7 @@ function FilterChip({
         pressed
           ? "border-primary bg-primary text-primary-foreground"
           : "border-border text-muted-foreground hover:bg-muted hover:text-foreground",
+        className,
       )}
       onClick={onClick}
     >
@@ -45,8 +49,8 @@ function FilterChip({
 }
 
 /**
- * Search, one sideways-scrolling row of chips (status with counts, kind,
- * topic) and the grouping for the Open items panel. A chip selects its value
+ * Search, one sideways-scrolling row of chips (items with new replies,
+ * status with counts, kind, topic) and the grouping for the Open items panel. A chip selects its value
  * in its facet; selecting it again clears the facet.
  */
 export function OpenItemsFilterBar({
@@ -108,6 +112,15 @@ export function OpenItemsFilterBar({
             <XIcon className="size-3" aria-hidden="true" />
             Clear
           </button>
+        )}
+        {(filters.unread || (counts.unread ?? 0) > 0) && (
+          <FilterChip
+            pressed={filters.unread}
+            className={newFilterChipClass(filters.unread)}
+            onClick={() => onFiltersChange({ ...filters, unread: !filters.unread })}
+          >
+            {`New ${counts.unread ?? 0}`}
+          </FilterChip>
         )}
         {(["open", "answered", "closed"] as OpenItemStatus[]).map((status) => (
           <FilterChip
