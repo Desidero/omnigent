@@ -4042,7 +4042,7 @@ function NewChatLandingContent({
   // family instead of losing the row — and loses it only when neither router
   // can answer.
   const smartRoutingEligible =
-    !sandboxHasModelCatalog &&
+    !sandboxInferenceConfigured &&
     smartRoutingEnabled &&
     selectedNativeHarness !== null &&
     SMART_ROUTING_ARMS.some((harness) => harness === selectedNativeHarness) &&
@@ -4660,7 +4660,7 @@ function NewChatLandingContent({
       ? SUBAGENT_ROUTING_UNAVAILABLE.routed
       : !SMART_ROUTING_ARMS.some((harness) => harness === selectedNativeHarness)
         ? SUBAGENT_ROUTING_UNAVAILABLE.newChatHarness
-        : sandboxHasModelCatalog
+        : sandboxInferenceConfigured
           ? SUBAGENT_ROUTING_UNAVAILABLE.inferenceProfile
           : !smartRoutingEligible
             ? SUBAGENT_ROUTING_UNAVAILABLE.host

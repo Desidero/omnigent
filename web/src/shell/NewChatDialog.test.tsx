@@ -13496,6 +13496,35 @@ describe("managed sandbox gateway preview", () => {
     );
   });
 
+  it("offers Smart Routing and Route sub-agents beside unbound gateway models", async () => {
+    preview();
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as Response);
+    renderLanding({
+      smart_routing_enabled: true,
+      managed_sandboxes_enabled: true,
+      request_managed_sandbox_host_id: true,
+      sandbox_provider: "modal",
+      sandbox_provider_capabilities: { modal: { default_models: true } },
+    });
+    selectAgent("a2");
+    openAgentModels("a2");
+    expect(screen.getByRole("menuitemcheckbox", { name: "Smart Routing" })).toBeVisible();
+    pickPrimaryOption("model", "Astra 6");
+    const row = screen.getByRole("menuitemcheckbox", { name: "Route sub-agents" });
+    expect(row).not.toHaveAttribute("aria-disabled", "true");
+    expect(row).toHaveAccessibleDescription("");
+    fireEvent.click(row);
+    closePrimaryPicker();
+    const { body } = await submitAndReadBody();
+    expect(body).toMatchObject({
+      model_override: astra.id,
+      subagent_routing_override: "on",
+    });
+  });
+
   it.each(["unavailable", "empty"] as const)(
     "offers an intentional harness default when gateway discovery is %s",
     async (status) => {
@@ -13880,16 +13909,16 @@ describe("managed sandbox gateway preview", () => {
     expect(screen.getByTestId("new-chat-landing-agent-efforts")).toBeVisible();
   });
 
-  // The gateway catalog owns the model like a bound target does, so the
-  // per-turn router is offered only once the harness falls back to its own list.
+  // An unbound gateway catalog leaves routing to the server, so Smart Routing
+  // is offered beside its models as well as beside the harness's own list.
   it.each<[string, SandboxModelOptions, boolean]>([
-    ["owns the catalog", catalog, false],
+    ["owns the catalog", catalog, true],
     [
       "cannot serve the harness",
       { ...catalog, status: "unconfigured", models: [], provider_label: null },
-      true,
+      false,
     ],
-  ])("offers Smart Routing only when the gateway %s", (_case, data, offered) => {
+  ])("offers Smart Routing when the gateway %s", (_case, data, listsGatewayModels) => {
     preview(data);
     mockHosts([]);
     renderLanding({
@@ -13900,11 +13929,9 @@ describe("managed sandbox gateway preview", () => {
       smart_routing_sources: { external: true, oss: true },
     });
     openAgentModels("a2");
-    expect(screen.queryByRole("menuitemcheckbox", { name: "Smart Routing" }) !== null).toBe(
-      offered,
-    );
+    expect(screen.getByRole("menuitemcheckbox", { name: "Smart Routing" })).toBeVisible();
     expect(screen.queryByTestId(`new-chat-landing-agent-model-${astra.id}`) !== null).toBe(
-      !offered,
+      listsGatewayModels,
     );
   });
 
