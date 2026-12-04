@@ -1806,8 +1806,31 @@ its `label`; `resolution` stores an item closed (by a person), for one the
 chat closed. A label already stored gets `label_taken`; a retry with the same
 `idempotency_key` returns the items its first attempt stored.
 
-Each write publishes `session.open_items.changed` on the session's stream.
-Deleting a session deletes its items; a fork starts with none.
+```
+GET /v1/sessions/{session_id}/open-items/reads
+
+200 OK — {"seen": {"Q7": 1764100160, "R2": 1764100000}}
+
+POST /v1/sessions/{session_id}/open-items/reads
+
+{"seen": [{"label": "Q7", "at": 1764100160}]}
+
+200 OK — {"seen": {"Q7": 1764100160, "R2": 1764100000}}
+400 — invalid_input: a label this store does not allocate
+```
+
+Read access. The caller's own read state: per item, the epoch seconds of the
+latest reply they were shown. `GET` also counts the caller's own replies (a
+person's reply means they saw the thread up to it); items never seen are left
+out. `POST` records threads seen, up to 500 at once: a time only moves
+forward and is capped at the server's clock, and labels the session lacks are
+skipped. It answers with the whole state, as `GET` does. The web counts an
+item's `agent` replies after its time as unread. Nothing is published: read
+state is per person.
+
+Each write to the items publishes `session.open_items.changed` on the
+session's stream. Deleting a session deletes its items and their read state;
+a fork starts with none.
 
 ### Stream Session
 

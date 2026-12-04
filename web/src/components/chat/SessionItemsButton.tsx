@@ -4,12 +4,22 @@ import { BookmarkIcon, ExternalLinkIcon, LinkIcon } from "lucide-react";
 import { ItemLabelPopover, itemLabelChipClass } from "@/components/blocks/ChatMarkdown";
 import { TitledLinkTarget, linkTargetTitle, useLinkTarget } from "@/components/chat/LinkTarget";
 import { trackedItems } from "@/components/chat/OpenItemsPanel";
+import {
+  OpenItemsBadge,
+  newRepliesText,
+  openItemsButtonName,
+} from "@/components/chat/OpenItemsUnread";
 import { SessionOpenItemsSection } from "@/components/chat/StoredOpenItemsPanel";
-import { useSessionItemsIndex, useSessionOpenItemCount } from "@/hooks/useStoredOpenItems";
+import {
+  useSessionItemsIndex,
+  useSessionOpenItemCount,
+  useStoredOpenItems,
+} from "@/hooks/useStoredOpenItems";
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { useUnreadOpenItems } from "@/hooks/useOpenItemReads";
 import { useItemCommentRequest } from "@/lib/itemCommentDrafts";
 import { ItemLabelIndexContext, ItemLabelSessionContext } from "@/lib/itemLabels";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
@@ -99,7 +109,8 @@ function SessionItemsPanel({ links }: { links: readonly SessionLink[] }) {
 
 /**
  * The session header's button for the transcript's open items and links, with
- * the open count as a badge: a popover on desktop, a bottom sheet on phones.
+ * the open count as a badge, or how many threads have new agent replies: a
+ * popover on desktop, a bottom sheet on phones.
  * Rendered by the transcript into `host`, the header's slot. Hidden until the
  * transcript has an item or a link.
  */
@@ -113,6 +124,9 @@ export function SessionItemsButton({
   const index = useSessionItemsIndex(useContext(ItemLabelIndexContext));
   const isMobile = useIsMobileViewport();
   const openCount = useSessionOpenItemCount();
+  const sessionId = useContext(ItemLabelSessionContext);
+  const unread = useUnreadOpenItems(sessionId, useStoredOpenItems(sessionId));
+  const newReplyCount = [...unread.values()].reduce((sum, count) => sum + count, 0);
   const [open, setOpen] = useState(false);
   // "Show in conversation" in an item's preview jumps to a message: get out of its way.
   const [searchParams] = useSearchParams();
@@ -133,21 +147,13 @@ export function SessionItemsButton({
       variant="ghost"
       size="icon-xs"
       glass={false}
-      aria-label={openCount > 0 ? `${PANEL_NAME} (${openCount} open)` : PANEL_NAME}
+      aria-label={openItemsButtonName(PANEL_NAME, openCount, newReplyCount)}
       data-testid="session-items-trigger"
       className="border-none text-muted-foreground hover:text-foreground"
     >
       <span className="relative flex">
         <BookmarkIcon className="size-4 max-md:size-5" />
-        {openCount > 0 && (
-          <span
-            data-testid="session-items-count"
-            aria-hidden="true"
-            className="absolute -top-1.5 -right-2 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-primary px-0.5 text-[10px] leading-none font-medium text-primary-foreground tabular-nums"
-          >
-            {openCount > 99 ? "99+" : openCount}
-          </span>
-        )}
+        <OpenItemsBadge openCount={openCount} newReplyCount={newReplyCount} />
       </span>
     </MobileHeaderButton>
   );
@@ -178,7 +184,11 @@ export function SessionItemsButton({
         <TooltipTrigger asChild>
           <PopoverTrigger asChild>{trigger}</PopoverTrigger>
         </TooltipTrigger>
-        <TooltipContent>Open items &amp; links</TooltipContent>
+        <TooltipContent>
+          {newReplyCount > 0
+            ? `Open items & links · ${newRepliesText(newReplyCount)}`
+            : "Open items & links"}
+        </TooltipContent>
       </Tooltip>
       <PopoverContent
         align="end"
