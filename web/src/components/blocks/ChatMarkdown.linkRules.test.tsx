@@ -237,7 +237,7 @@ describe("chat link rules", () => {
 
   it("opens a session reference in the app at the message", async () => {
     renderMarkdown("See session:abc123def/resp_9 for context.", [SESSION_RULE]);
-    const link = await screen.findByText("session:abc123def/resp_9", { selector: "a" });
+    const link = await screen.findByRole("link", { name: /session:abc123def\/resp_9/ });
     expect(link.getAttribute("href")).toBe("/c/abc123def?message=resp_9");
     fireEvent.click(link);
     expect(screen.getByTestId("location").textContent).toBe("/c/abc123def?message=resp_9");
