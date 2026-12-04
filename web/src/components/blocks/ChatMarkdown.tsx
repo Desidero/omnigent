@@ -82,6 +82,13 @@ import {
 } from "@/lib/itemCommentDrafts";
 import { ItemReplyBox, type ItemReplyBoxHandle } from "@/components/chat/ItemReplyBox";
 import { ItemReplyCloseToggle } from "@/components/chat/ItemReplyCloseToggle";
+import {
+  LinkTargetBadge,
+  LinkTargetIcon,
+  TitledLinkTarget,
+  linkTargetTitle,
+  useLinkTarget,
+} from "@/components/chat/LinkTarget";
 import { getCurrentAuthorId } from "@/lib/identity";
 import { SessionImage } from "@/components/SessionImage";
 import { Button } from "@/components/ui/button";
@@ -95,6 +102,12 @@ import {
   remarkLinkRules,
   type ParkedReference,
 } from "@/lib/linkRules";
+import {
+  isReferenceTarget,
+  linkItemPage,
+  linkItemPinning,
+  linkTargetText,
+} from "@/lib/linkTargets";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { keyedAttachments } from "@/lib/blocks";
 import { StoredItemThread } from "@/components/chat/StoredItemThread";
@@ -368,11 +381,23 @@ function githubPullRequest(href: string | undefined): string | null {
   }
 }
 
-function PullRequestLinkLabel({ children }: { children: React.ReactNode }) {
+function PullRequestLinkLabel({
+  children,
+  icon,
+}: {
+  children: React.ReactNode;
+  /** In place of the pull request icon, for another kind of link. */
+  icon?: React.ReactNode;
+}) {
   const words = typeof children === "string" ? children.match(/^(\S+)([\s\S]*)$/) : null;
   const prefix = (
     <>
-      <GitPullRequestIcon aria-hidden="true" className="inline-block size-[1em] align-[-0.125em]" />
+      {icon ?? (
+        <GitPullRequestIcon
+          aria-hidden="true"
+          className="inline-block size-[1em] align-[-0.125em]"
+        />
+      )}
       {"\u00a0"}
       {words?.[1]}
     </>
@@ -451,6 +476,9 @@ function WorkspaceFileLink({
   // Scopes the desktop in-app browser route to this conversation's view.
   const conversationId = useFileViewerConversationId();
   const { root, home } = useWorkspacePaths();
+  // A link the user's link rules know (or an artifact) carries its kind's icon.
+  const linkTarget = useLinkTarget(typeof href === "string" ? href : null);
+  const knownTarget = linkTarget?.kind === "web" ? null : linkTarget;
 
   if (!path) {
     const pullRequestRef = parsePullRequestRefHref(href);
@@ -484,7 +512,9 @@ function WorkspaceFileLink({
     const blankHref = props.target === "_blank" && typeof rebased === "string" ? rebased : null;
     const pullRequest = githubPullRequest(rebased);
     const video = typeof href === "string" && isRemoteVideoUrl(href) ? href : null;
-    const linkTitle = title ?? (pullRequest || video ? rebased : undefined);
+    const linkTitle = knownTarget
+      ? linkTargetTitle(knownTarget)
+      : (title ?? (pullRequest || video ? rebased : undefined));
     const onClick: React.MouseEventHandler<HTMLAnchorElement> | undefined =
       blankHref === null
         ? props.onClick
@@ -492,7 +522,13 @@ function WorkspaceFileLink({
             props.onClick?.(event);
             followLinkWithPopupFallback(event, blankHref, conversationId);
           };
-    const label = pullRequest ? (
+    const label = knownTarget ? (
+      <PullRequestLinkLabel icon={<LinkTargetIcon target={knownTarget} />}>
+        {children === href && isReferenceTarget(knownTarget)
+          ? linkTargetText(knownTarget)
+          : children}
+      </PullRequestLinkLabel>
+    ) : pullRequest ? (
       <PullRequestLinkLabel>{children === href ? pullRequest : children}</PullRequestLinkLabel>
     ) : (
       children
@@ -939,6 +975,10 @@ function citesSamePlace(
 const ITEM_LABEL_BADGE_CLASS =
   "inline-flex items-baseline rounded border border-border bg-muted px-1 font-mono text-[0.85em] leading-snug";
 const ITEM_LABEL_CLOSED_CLASS = "line-through opacity-60";
+// A link label's chip: the label as a small tag, then the link's target in the body font.
+const LINK_CHIP_CLASS = "max-w-full items-center gap-1 align-baseline font-sans";
+const LINK_CHIP_LABEL_CLASS =
+  "border-r border-border pr-1 font-mono text-[0.9em] text-muted-foreground";
 // Same amber as the draft dot and message highlight, for items the latest reply mentions.
 const ITEM_LABEL_RECENT_CLASS = "border-warning/60 bg-warning/15";
 
@@ -1081,11 +1121,23 @@ function StoredItemLink({ href, children }: { href: string; children: React.Reac
       href={href}
       target="_blank"
       rel="noopener noreferrer"
-      className="break-all text-link hover:underline"
+      title={href}
+      className="flex min-w-0 text-link hover:underline"
       onClick={(event) => followLinkWithPopupFallback(event, href, sessionId ?? undefined)}
     >
       {children}
     </a>
+  );
+}
+
+/** A stored link as chips and the Links list show it; the URL as written when it isn't http(s). */
+export function StoredLinkTarget({ href, title }: { href: string; title?: string | null }) {
+  const target = useLinkTarget(href);
+  if (!target) return title ?? href;
+  return title ? (
+    <TitledLinkTarget target={target} title={title} />
+  ) : (
+    <LinkTargetBadge target={target} />
   );
 }
 
@@ -1097,7 +1149,14 @@ function StoredItemSummary({ item, messageId }: { item: StoredOpenItem; messageI
   return (
     <div className="flex flex-col gap-1.5" data-testid="stored-item-summary">
       {title && !(url && /^https?:\/\//i.test(title)) && <p className="font-medium">{title}</p>}
-      {url && <StoredItemLink href={url.href}>{url.href}</StoredItemLink>}
+      {url && (
+        <div className="flex min-w-0 flex-col gap-0.5">
+          <StoredItemLink href={url.href}>
+            <StoredLinkTarget href={url.href} />
+          </StoredItemLink>
+          <span className="break-all text-xs text-muted-foreground">{url.href}</span>
+        </div>
+      )}
       {detail && detail !== title && (
         <ItemLabelMessageContext.Provider value={messageId}>
           <FilePathAwareMessageResponse>{detail}</FilePathAwareMessageResponse>
@@ -1107,7 +1166,9 @@ function StoredItemSummary({ item, messageId }: { item: StoredOpenItem; messageI
         <ul className="flex flex-col gap-0.5">
           {item.links.map((link) => (
             <li key={link.url}>
-              <StoredItemLink href={link.url}>{link.label ?? link.url}</StoredItemLink>
+              <StoredItemLink href={link.url}>
+                <StoredLinkTarget href={link.url} title={link.label} />
+              </StoredItemLink>
             </li>
           ))}
         </ul>
@@ -1361,12 +1422,34 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
   const sessionId = useContext(ItemLabelSessionContext);
   const draftCounts = useItemCommentDraftCounts(sessionId);
   const item = index?.enabled ? index.items.get(label) : undefined;
+  const page = item ? linkItemPage(item) : null;
+  const target = useLinkTarget(page?.href);
 
   if (!item) return children;
   const closed = item.closedBy !== null;
   const draftCount = draftCounts.get(label) ?? 0;
   const commentCount = item.comments.length;
   const defining = item.source.messageId === messageId;
+  if (page && target && !defining) {
+    const text = linkTargetText(target, page.title);
+    return (
+      <ItemLabelPopover item={item} openOnHover>
+        <button
+          type="button"
+          aria-label={itemLabelChipName(label, closed, commentCount, draftCount).replace(
+            `Show item ${label}`,
+            `Show link ${label}, ${text}`,
+          )}
+          data-link-chip={label}
+          className={cn(itemLabelChipClass(closed), LINK_CHIP_CLASS)}
+        >
+          <span className={LINK_CHIP_LABEL_CLASS}>{label}</span>
+          <LinkTargetBadge target={target} title={page.title} className="max-w-[16rem]" />
+          <ItemLabelChipMarks commentCount={commentCount} draftCount={draftCount} />
+        </button>
+      </ItemLabelPopover>
+    );
+  }
   return (
     <ItemLabelPopover item={item} openOnHover>
       <button
@@ -1403,6 +1486,7 @@ const parkedPullRequestRef: ParkedReference = (url) => {
  */
 function SessionReferenceLink({ href, children }: { href: string; children: React.ReactNode }) {
   const linkRulesActive = useContext(LinkRuleMatchersContext).length > 0;
+  const target = useLinkTarget(href);
   const reference = parseSessionReference(href);
   if (!linkRulesActive || reference === null) return children;
   const query = reference.messageId
@@ -1415,7 +1499,13 @@ function SessionReferenceLink({ href, children }: { href: string; children: Reac
       data-streamdown="link"
       title={reference.messageId ? "Open the message in its session" : "Open the session"}
     >
-      {children}
+      {target ? (
+        <PullRequestLinkLabel icon={<LinkTargetIcon target={target} />}>
+          {children}
+        </PullRequestLinkLabel>
+      ) : (
+        children
+      )}
     </Link>
   );
 }
@@ -1435,7 +1525,28 @@ function ChatMarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a"
   if (props.href?.startsWith(SESSION_REFERENCE_HREF_PREFIX)) {
     return <SessionReferenceLink href={props.href}>{props.children}</SessionReferenceLink>;
   }
-  return <MarkdownLink {...props} />;
+  return <PinnedRawLink {...props} />;
+}
+
+/** The text of a link written as a bare URL, or null for a link with its own text. */
+function rawUrlText(children: React.ReactNode, href: string | undefined): string | null {
+  const text = Array.isArray(children) && children.length === 1 ? children[0] : children;
+  if (typeof text !== "string" || !href) return null;
+  return parseHttpUrl(text)?.href === parseHttpUrl(href)?.href ? text : null;
+}
+
+/**
+ * A bare URL that a link label pins shows as that label's chip, outside the
+ * message that pins it; any other link renders as {@link MarkdownLink}.
+ */
+function PinnedRawLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
+  const index = useContext(ItemLabelIndexContext);
+  const messageId = useContext(ItemLabelMessageContext);
+  const link = <MarkdownLink {...props} />;
+  const raw = index?.enabled ? rawUrlText(props.children, props.href) : null;
+  const item = raw !== null && index && props.href ? linkItemPinning(index, props.href) : null;
+  if (!item || item.source.messageId === messageId) return link;
+  return <ItemLabelChip label={item.label}>{link}</ItemLabelChip>;
 }
 
 // Markdown images open in the shared lightbox on click, matching uploaded and
