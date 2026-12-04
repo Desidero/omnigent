@@ -137,8 +137,9 @@ stays current as the agent raises and closes them.
   does not hold are skipped.
 - **The item card:** a stored item's chip opens a card that leads with the
   item as the store holds it: when it was raised, its title, its URL for a
-  link item (as a link that opens the way the Links list does), its detail and
-  links. Then come its thread from the store (your comments and the agent's
+  link item (as a link that opens the way the Links list does, shown the way
+  [link rules show links](chat-link-rules.md#how-links-show), with the full
+  address under it), its detail and links. Then come its thread from the store (your comments and the agent's
   replies, each once) and how it was closed, the resolution left out when it
   only repeats the last reply, then your pending replies and the reply box,
   and last, folded under **In the conversation**, the chat block where its
