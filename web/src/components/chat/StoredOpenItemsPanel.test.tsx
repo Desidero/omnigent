@@ -33,6 +33,7 @@ import {
   struckItemLabelsIn,
   type ItemLabelSource,
 } from "@/lib/itemLabels";
+import { OPEN_ITEMS_UNREAD_KEY } from "@/lib/openItemsUnread";
 import { openItemReadsKey, type OpenItemReads } from "@/lib/openItemReads";
 import { mergeStoredOpenItems, openItemsKey, type StoredOpenItem } from "@/lib/openItems";
 import { NO_OPEN_ITEM_FILTERS, writeOpenItemsView } from "@/lib/openItemFilters";
@@ -82,6 +83,7 @@ function renderPanel(
   stored: StoredOpenItem[] | null,
   labels: Record<string, string> = {},
   reads?: OpenItemReads,
+  route = "/",
 ) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   queryClient.setQueryData(["session", "conv_1"], { id: "conv_1", labels });
@@ -101,7 +103,7 @@ function renderPanel(
   render(
     <QueryClientProvider client={queryClient}>
       <CapabilitiesProvider info={info}>
-        <MemoryRouter>
+        <MemoryRouter initialEntries={[route]}>
           <TooltipProvider>
             <SessionItemsHeaderSlot sessionId="conv_1" />
             <TranscriptItems sources={sources} />
@@ -373,6 +375,22 @@ describe("the Open items panel on a server that stores them", () => {
     unregister();
     resetItemCommentDraftsForTests();
     localStorage.clear();
+  });
+
+  it("gives the sidebar row the header's count, and never opens the panel by itself", async () => {
+    const replies = [{ author: "agent" as const, text: "Yes, nightly", at: 1_764_100_200 }];
+    const queryClient = renderPanel(
+      [ITEMS],
+      [storedItem("Q1", { replies }), storedItem("Q2")],
+      {},
+      { Q1: 1_764_100_100, Q2: 1_764_100_100 },
+      // A link from before rows stopped opening the panel: the chat shows, not the panel.
+      "/c/conv_1?open-items=new",
+    );
+    await waitFor(() =>
+      expect(queryClient.getQueryData(OPEN_ITEMS_UNREAD_KEY)).toEqual({ conv_1: 1 }),
+    );
+    expect(screen.queryByTestId("session-items-panel")).toBeNull();
   });
 
   it("turns the count blue for new replies and marks a thread read when it is expanded", async () => {

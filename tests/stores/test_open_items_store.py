@@ -393,6 +393,49 @@ def test_a_person_s_own_reply_counts_as_seeing_the_thread(
     assert set(seen_with_own_replies(items, {}, "local", local=True)) == {"Q2"}
 
 
+def test_unread_counts_threads_with_agent_replies_after_each_person_last_looked(
+    store: OpenItemsStore,
+    conversations: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = iter(range(1_000, 2_000, 10))
+    monkeypatch.setattr(open_items_store, "now_epoch", lambda: next(clock))
+    session, other = _session(conversations), _session(conversations)
+    _raise(store, session, _question(), _question(), _question())
+    _raise(store, other, _question())
+
+    def agent_replies(conversation: str, *labels: str) -> None:
+        changes = [normalize_change({"label": label, "reply": "Done"}) for label in labels]
+        store.change_items(conversation, changes, actor="agent")
+
+    store.mark_seen(session, "alice", {"Q1": 0, "Q2": 0})
+    # Two replies to one thread in one write record one read.
+    store.record_replies(session, [("Q3", "Why?"), ("Q3", "And?")], user_id="bob", reader="bob")
+    store.mark_seen(other, "alice", {"Q1": 0})
+    agent_replies(session, "Q1", "Q2", "Q3")
+    agent_replies(other, "Q1")
+    assert store.unread_counts("alice", [session, other, "not-a-uuid"]) == {
+        session: 2,
+        other: 1,
+    }
+    # Bob only replied to Q3; carol never looked at anything, so nothing is new to her.
+    assert store.unread_counts("bob", [session]) == {session: 1}
+    assert store.unread_counts("carol", [session, other]) == {session: 0, other: 0}
+
+    store.mark_seen(session, "alice", {"Q1": 1_900})
+    store.change_items(
+        session,
+        [normalize_change({"label": "Q3", "reply": "Thanks"})],
+        actor="user",
+        user_id="bob",
+        reader="bob",
+    )
+    assert store.unread_counts("alice", [session]) == {session: 1}
+    assert store.unread_counts("bob", [session]) == {session: 0}
+    # The time the agent last replied stays apart from the (maybe encrypted) outcome.
+    assert all(item.outcome for item in store.list_items(session))
+
+
 def test_lists_filter_page_and_count_in_label_order(
     store: OpenItemsStore, conversations: SqlAlchemyConversationStore
 ) -> None:
@@ -469,7 +512,7 @@ def test_the_retired_chat_notes_table_is_dropped_and_a_downgrade_restores_it(
 
     side_schemas._migrated.pop(engine, None)
     side_schemas.ensure_side_store(store, engine)
-    assert revision() == "open_items0004"
+    assert revision() == "open_items0005"
     assert "open_items_chat_notes" not in tables()
     with engine.connect() as connection:
         assert connection.execute(text("SELECT next_number FROM open_items_heads")).all() == [(4,)]
@@ -482,7 +525,73 @@ def test_the_retired_chat_notes_table_is_dropped_and_a_downgrade_restores_it(
     assert revision() == "open_items0002" and "open_items_chat_notes" in tables()
     side_schemas._migrated.pop(engine, None)
     side_schemas.ensure_side_store(store, engine)
-    assert revision() == "open_items0004" and "open_items_chat_notes" not in tables()
+    assert revision() == "open_items0005" and "open_items_chat_notes" not in tables()
+
+
+def test_the_upgrade_fills_in_agent_reply_times_and_people_s_own_replies_as_reads(
+    tmp_path: Path,
+) -> None:
+    from alembic import command
+    from sqlalchemy import inspect, text
+
+    from omnigent.db import side_schemas
+    from omnigent.db.envelope import seal
+    from omnigent.db.utils import get_or_create_engine
+
+    revisions = Path(open_items_store.__file__).parent / "open_items_migrations"
+    up_to_reads = tmp_path / "revisions"
+    up_to_reads.mkdir()
+    for path in revisions.glob("open_items000[1-4]_*.py"):
+        shutil.copy(path, up_to_reads)
+    store = open_items_store.OPEN_ITEMS_SIDE_STORE
+    engine = get_or_create_engine(f"sqlite:///{tmp_path / 'fill.db'}")
+    side_schemas.ensure_side_store(dataclasses.replace(store, migrations=up_to_reads), engine)
+    conversation = uuid.uuid4().bytes
+    replies = [
+        {"author": "agent", "text": "Which?", "at": 110},
+        {"author": "user", "text": "Mine", "at": 115},
+        {"author": "user", "text": "This", "at": 120, "by": "bob"},
+        {"author": "agent", "text": "Done", "at": 130},
+    ]
+    with engine.begin() as connection:
+        for number, outcome in ((1, seal({"replies": replies})), (2, None), (3, b"\x01\x01bad")):
+            connection.execute(
+                text(
+                    "INSERT INTO open_items_entries (workspace_id, conversation_id, kind, number,"
+                    " root_conversation_id, user_id, status, idempotency_key, created_at,"
+                    " updated_at, content, outcome) VALUES (0, :conversation, 1, :number,"
+                    " :conversation, 'alice', 1, 'k', 100, 100, :content, :outcome)"
+                ),
+                {
+                    "conversation": conversation,
+                    "number": number,
+                    "content": seal({"title": "Q"}),
+                    "outcome": outcome,
+                },
+            )
+        connection.execute(
+            text("INSERT INTO open_items_reads VALUES (0, :conversation, 'bob', 1, 1, 125)"),
+            {"conversation": conversation},
+        )
+
+    side_schemas._migrated.pop(engine, None)
+    side_schemas.ensure_side_store(store, engine)
+    with engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT number, last_agent_reply_at FROM open_items_entries ORDER BY number")
+        ).all() == [(1, 130), (2, None), (3, None)]
+        # A later read stays; a reply without a person is the single user's.
+        assert connection.execute(
+            text("SELECT user_id, number, seen_at FROM open_items_reads ORDER BY user_id")
+        ).all() == [("bob", 1, 125), ("local", 1, 115)]
+
+    config = side_schemas._alembic_config(store)
+    with engine.connect() as connection:
+        config.attributes.update(connection=connection, side_store=store)
+        command.downgrade(config, "open_items0004")
+        connection.commit()
+    columns = {column["name"] for column in inspect(engine).get_columns("open_items_entries")}
+    assert "last_agent_reply_at" not in columns
 
 
 def test_the_reads_table_comes_with_the_store_and_a_downgrade_drops_it(tmp_path: Path) -> None:

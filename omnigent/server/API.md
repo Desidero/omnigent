@@ -1828,6 +1828,24 @@ skipped. It answers with the whole state, as `GET` does. The web counts an
 item's `agent` replies after its time as unread. Nothing is published: read
 state is per person.
 
+```
+GET /v1/open-items/unread?session_ids=<id>,<id>&session_ids=<id>
+
+200 OK — {"unread": {"<id>": 2, "<id>": 0}}
+400 — invalid_input: more than 500 sessions
+```
+
+Per session the caller can read, how many items have an `agent` reply newer
+than the caller last saw the thread (as `…/reads` records it, own replies
+included); threads never seen count for nothing. Sessions the caller cannot
+read are left out. The server keeps each item's latest agent reply time in
+plain beside its (maybe encrypted) replies for this count.
+
+`WS /v1/sessions/updates` carries the same counts for its watched sessions:
+`{"type": "open_items_unread", "unread": {"<id>": 2}}` after a snapshot, for
+the sessions that have any (the rest have none), then whenever a count
+changes, zeros included.
+
 Each write to the items publishes `session.open_items.changed` on the
 session's stream. Deleting a session deletes its items and their read state;
 a fork starts with none.
