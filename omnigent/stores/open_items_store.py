@@ -4,7 +4,9 @@ Items are rows of ``open_items_entries``, keyed by session, kind and number,
 so an item's label is part of its key. ``open_items_heads`` holds one row per
 session and kind with the next number to allocate, plus a session row (kind
 0) counting the session's items. ``open_items_reads`` holds, per person and
-item, when they last saw its thread. A raise locks the session row, then the
+item, when they last saw its thread; with each item's plain
+``last_agent_reply_at`` it tells whose threads have agent replies they have
+not read, across sessions, without opening the items. A raise locks the session row, then the
 kind's row, so two raises in one session never get the same label while
 other sessions don't wait. A raise carries an idempotency key per item, so a
 retried raise returns the labels its first attempt allocated.
@@ -29,6 +31,7 @@ from sqlalchemy import (
     Integer,
     SmallInteger,
     String,
+    and_,
     delete,
     func,
     select,
@@ -67,6 +70,7 @@ from omnigent.entities.open_items import (
     format_label,
     parse_label,
 )
+from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 # Session deletion removes at most this many rows per transaction.
 DELETE_BATCH = 200
@@ -101,6 +105,9 @@ class SqlOpenItem(OpenItemsBase):
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     closed_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # When the agent last replied, kept apart from the (maybe encrypted)
+    # outcome so unread threads are counted in SQL.
+    last_agent_reply_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     # What the agent raised, which a deployment may encrypt:
     # {"title", "detail", "topic", "links", "url", "raised_by"}.
     content: Mapped[dict[str, Any]] = mapped_column(
@@ -273,16 +280,18 @@ def _add_reply(
     ref: str | None,
     user_id: str | None,
     now: int,
-) -> None:
+) -> bool:
     """Add a reply to an item's chain, unless the write *ref* names already added it.
 
     The user replying makes an open item answered, the agent replying makes an
     answered one open again; a reply never closes or reopens an item. The
     latest :data:`REPLIES_KEPT` replies are kept, fewer if they would not fit.
+
+    :returns: Whether the reply was added.
     """
     replies = list(outcome.get("replies") or [])
     if ref is not None and any(reply.get("ref") == ref for reply in replies):
-        return
+        return False
     reply: dict[str, Any] = {"author": author, "text": text, "at": now}
     if user_id is not None and author == "user":
         reply["by"] = user_id
@@ -297,6 +306,28 @@ def _add_reply(
         row.status = STATUSES["answered"]
     elif author == "agent" and row.status == STATUSES["answered"]:
         row.status = STATUSES["open"]
+    if author == "agent":
+        row.last_agent_reply_at = now
+    return True
+
+
+def _see(session: Session, row: SqlOpenItem, reader: str, at: int) -> None:
+    """Record that *reader* saw *row*'s thread up to *at*; the time only moves forward."""
+    key = (row.workspace_id, row.conversation_id, reader, row.kind, row.number)
+    read = session.get(SqlOpenItemRead, key)
+    if read is None:
+        session.add(
+            SqlOpenItemRead(
+                workspace_id=row.workspace_id,
+                conversation_id=row.conversation_id,
+                user_id=reader,
+                kind=row.kind,
+                number=row.number,
+                seen_at=at,
+            )
+        )
+    elif read.seen_at < at:
+        read.seen_at = at
 
 
 def _seen_labels(rows: Iterable[SqlOpenItemRead]) -> dict[str, int]:
@@ -523,6 +554,7 @@ class OpenItemsStore:
         actor: str,
         ref: str | None = None,
         user_id: str | None = None,
+        reader: str | None = None,
     ) -> list[ChangedItem]:
         """Change items: status, resolution, reply, title, detail, topic and links.
 
@@ -535,13 +567,15 @@ class OpenItemsStore:
             a close and on a reply, so a retried change replies once.
         :param user_id: The person replying, or ``None`` for the agent or in
             single-user mode.
+        :param reader: The person whose reply also counts as reading the
+            thread up to it, e.g. ``"local"`` in single-user mode.
         :returns: One result per change, in order; a label the session lacks
             carries ``not_found``.
         """
 
         def write(session: Session) -> list[ChangedItem]:
             return [
-                self._change_one(session, conversation_id, change, actor, ref, user_id)
+                self._change_one(session, conversation_id, change, actor, ref, user_id, reader)
                 for change in changes
             ]
 
@@ -555,6 +589,7 @@ class OpenItemsStore:
         actor: str,
         ref: str | None,
         user_id: str | None,
+        reader: str | None,
     ) -> ChangedItem:
         label = format_label(change.kind, change.number)
         row = self._row(session, conversation_id, KINDS[change.kind][0], change.number, lock=True)
@@ -578,7 +613,9 @@ class OpenItemsStore:
             return ChangedItem(label, error=exc)
         now = now_epoch()
         if change.reply is not None:
-            _add_reply(row, outcome, actor, change.reply, ref, user_id, now)
+            added = _add_reply(row, outcome, actor, change.reply, ref, user_id, now)
+            if added and actor == "user" and reader is not None:
+                _see(session, row, reader, now)
         if change.resolution is not None:
             outcome["resolution"] = change.resolution
         if change.status == "closed":
@@ -605,12 +642,14 @@ class OpenItemsStore:
         *,
         user_id: str | None,
         ref: str | None = None,
+        reader: str | None = None,
     ) -> list[ChangedItem]:
         """Record a person's replies, e.g. their comments on items; an open item becomes answered.
 
         :param replies: ``(label, text)`` pairs, checked by the caller.
         :param user_id: Who replied, or ``None`` in single-user mode.
         :param ref: Names the write, e.g. ``"comment:<id>"``, so a retry adds nothing.
+        :param reader: The person whose reply counts as reading the thread up to it.
         """
 
         def write(session: Session) -> list[ChangedItem]:
@@ -626,7 +665,8 @@ class OpenItemsStore:
                     continue
                 now = now_epoch()
                 outcome = dict(row.outcome or {})
-                _add_reply(row, outcome, "user", text, ref, user_id, now)
+                if _add_reply(row, outcome, "user", text, ref, user_id, now) and reader:
+                    _see(session, row, reader, now)
                 row.outcome = outcome
                 row.updated_at = now
                 results.append(ChangedItem(label, item=_to_item(row)))
@@ -707,6 +747,49 @@ class OpenItemsStore:
         """When the person last saw each item's thread, by label; unseen items are left out."""
         with self._reads("list_open_items_seen") as session:
             return _seen_labels(self._read_rows(session, conversation_id, user_id))
+
+    def unread_counts(self, user_id: str, conversation_ids: Sequence[str]) -> dict[str, int]:
+        """How many items per session have an agent reply newer than the person last saw.
+
+        Only threads the person has seen or replied to count. Ids that are
+        not uuids are skipped.
+
+        :param user_id: The person, ``"local"`` in single-user mode.
+        :returns: Each given session's count, zero included, under the id as given.
+        """
+        given: dict[str, str] = {}
+        for conversation_id in conversation_ids:
+            try:
+                given.setdefault(uuid_to_bytes(conversation_id).hex(), conversation_id)
+            except InvalidUuidError:
+                continue
+        counts = dict.fromkeys(given.values(), 0)
+        if not given:
+            return counts
+        read = SqlOpenItemRead
+        with self._reads("count_open_items_unread") as session:
+            rows = session.execute(
+                select(SqlOpenItem.conversation_id, func.count())
+                .join(
+                    read,
+                    and_(
+                        read.workspace_id == SqlOpenItem.workspace_id,
+                        read.conversation_id == SqlOpenItem.conversation_id,
+                        read.user_id == user_id,
+                        read.kind == SqlOpenItem.kind,
+                        read.number == SqlOpenItem.number,
+                    ),
+                )
+                .where(
+                    SqlOpenItem.workspace_id == current_workspace_id(),
+                    SqlOpenItem.conversation_id.in_(list(given)),
+                    SqlOpenItem.last_agent_reply_at > read.seen_at,
+                )
+                .group_by(SqlOpenItem.conversation_id)
+            ).all()
+        for conversation_id, count in rows:
+            counts[given[conversation_id]] = count
+        return counts
 
     def list_items(self, conversation_id: str) -> list[OpenItem]:
         """Every item of the session in label order; the session cap bounds them."""
