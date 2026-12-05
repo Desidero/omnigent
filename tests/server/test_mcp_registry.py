@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import threading
+import time
 from builtins import ExceptionGroup
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -22,6 +23,7 @@ from omnigent.server.mcp_registry import (
     McpRegistry,
     McpRegistryConfig,
     McpService,
+    McpSignInRequired,
     McpUpstreamError,
 )
 from omnigent.server.routes.connections_base import ConnectionError
@@ -1000,3 +1002,117 @@ async def test_refresh_locks_release_after_waiters_finish_or_cancel(registry, mo
     await asyncio.sleep(0)
     gc.collect()
     assert not registry._locks
+
+
+def _databricks_state(registry, *, expires_at, client=None):
+    from omnigent.connections.databricks import DatabricksConnectionStore
+    from omnigent.server.databricks_app import DatabricksTokenSet
+
+    store = DatabricksConnectionStore(registry.store.storage_location, _FakeCipher())
+    if expires_at is not None:
+        store.upsert(
+            "alice",
+            workspace_host="https://workspace.example.test",
+            databricks_user="alice@example.test",
+            databricks_user_id="1",
+            tokens=DatabricksTokenSet("dbx-token", "dbx-refresh", expires_at, None, "all-apis"),
+        )
+    return SimpleNamespace(databricks_store=store, databricks_client=client)
+
+
+@pytest.mark.asyncio
+async def test_account_status_comes_from_the_stored_account_not_the_configuration(
+    registry, monkeypatch
+):
+    from omnigent.server.databricks_app import DatabricksAppError
+
+    status = registry.account_status
+    assert await status(service(auth="none"), "alice", SimpleNamespace()) == (
+        "not_needed",
+        None,
+        None,
+    )
+    bearer = service()
+    assert (await status(bearer, "alice", SimpleNamespace()))[0] == "sign_in_required"
+    registry.store.upsert("alice", "mcp:tracker", secret={"access_token": "t"}, metadata={})
+    assert (await status(bearer, "alice", SimpleNamespace()))[0] == "connected"
+
+    databricks = service(auth="databricks")
+    unavailable = await status(databricks, "alice", SimpleNamespace(databricks_store=None))
+    assert unavailable == ("unavailable", "Databricks sign-in is not set up on this server.", None)
+    missing = _databricks_state(registry, expires_at=None)
+    assert await status(databricks, "alice", missing) == ("sign_in_required", None, None)
+    valid = _databricks_state(registry, expires_at=int(time.time()) + 3600)
+    assert await status(databricks, "alice", valid) == (
+        "connected",
+        None,
+        "https://workspace.example.test",
+    )
+    # An expired token is refreshed as a call would; a refused refresh needs a new sign-in.
+    client = SimpleNamespace(refresh_token=AsyncMock(side_effect=DatabricksAppError("expired")))
+    lapsed = _databricks_state(registry, expires_at=1, client=client)
+    state, detail, workspace = await status(databricks, "alice", lapsed)
+    assert (state, workspace) == ("sign_in_required", "https://workspace.example.test")
+    assert "expired or was revoked" in detail
+    client.refresh_token.assert_awaited_once()
+
+    oauth = service(
+        auth="oauth",
+        oauth={
+            "authorize_url": "https://auth.example.test/authorize",
+            "token_url": "https://auth.example.test/token",
+            "client_id": "demo",
+        },
+    )
+    registry.store.upsert(
+        "alice",
+        "mcp:tracker",
+        secret={"access_token": "old", "refresh_token": "refresh"},
+        metadata={"expires_at": 0},
+    )
+    monkeypatch.setattr(
+        registry, "exchange", AsyncMock(side_effect=ConnectionError("provider unreachable"))
+    )
+    assert (await status(oauth, "alice", SimpleNamespace()))[0] == "error"
+    monkeypatch.setattr(
+        registry, "exchange", AsyncMock(side_effect=McpSignInRequired("reconnect the account"))
+    )
+    assert await status(oauth, "alice", SimpleNamespace()) == (
+        "sign_in_required",
+        "reconnect the account",
+        None,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "status_code", "sign_in"),
+    [
+        (McpSignInRequired("Connect this MCP account in Settings > MCP"), 400, True),
+        (McpUpstreamError("Rejected (HTTP 401).", kind="http", status_code=401), 502, True),
+        (McpUpstreamError("Denied (HTTP 403).", kind="http", status_code=403), 502, False),
+        (ConnectionError("provider unreachable"), 400, False),
+    ],
+)
+async def test_failed_connection_test_says_when_signing_in_fixes_it(
+    registry, monkeypatch, failure, status_code, sign_in
+):
+    app = FastAPI()
+    app.include_router(create_mcp_registry_router(registry, TestIdentity()), prefix="/v1")
+    monkeypatch.setattr(registry, "execute", AsyncMock(side_effect=failure))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={"x-test-user": "alice"},
+    ) as client:
+        response = await client.post("/v1/mcp-registry/services/tracker/test")
+        catalog = (await client.get("/v1/mcp-registry/services")).json()["data"][0]
+    assert response.status_code == status_code
+    assert response.json().get("sign_in_required", False) is sign_in
+    assert str(failure).split(" The operation")[0] in response.json()["detail"]
+    assert {k: catalog[k] for k in ("connected", "status", "status_detail", "workspace_host")} == {
+        "connected": False,
+        "status": "sign_in_required",
+        "status_detail": None,
+        "workspace_host": None,
+    }

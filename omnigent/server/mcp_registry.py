@@ -41,6 +41,19 @@ class McpUpstreamError(ConnectionError):
         self.status_code = status_code
 
 
+class McpSignInRequired(ConnectionError):
+    """The caller has no usable credential for the service and must sign in (again)."""
+
+
+#: A caller's sign-in state for one service, as the catalog reports it.
+McpAccountStatus = Literal["connected", "sign_in_required", "not_needed", "unavailable", "error"]
+
+_PROVIDER_LABELS = {"github": "GitHub", "databricks": "Databricks"}
+
+# Bounds the token refresh a status check may make, so one slow provider cannot stall the catalog.
+_STATUS_CHECK_TIMEOUT_S = 15
+
+
 def _upstream_error(exc: Exception) -> McpUpstreamError:
     # MCP's task groups wrap HTTP failures, sometimes alongside closed-stream errors.
     errors = [exc]
@@ -294,22 +307,86 @@ class McpRegistry:
             )
         return service.auth == "none"
 
+    def _stored_account(
+        self, service: McpService, user_id: str, app_state: Any
+    ) -> tuple[float | None, str | None] | None:
+        """The stored account's access-token expiry and workspace, from metadata only.
+
+        ``None`` when the caller has no stored account. Blocking store read; nothing is decrypted.
+        """
+        if service.auth in _PROVIDER_LABELS:
+            connection = getattr(app_state, f"{service.auth}_store").get(user_id)
+            if connection is None:
+                return None
+            return connection.token_expires_at, getattr(connection, "workspace_host", None)
+        assert self.store is not None
+        stored = self.store.get(user_id, f"mcp:{service.id}")
+        if stored is None:
+            return None
+        expiry = stored.metadata.get("expires_at") if service.oauth else None
+        return (float(expiry) if expiry is not None else None), None
+
+    async def account_status(
+        self, service: McpService, user_id: str, app_state: Any
+    ) -> tuple[McpAccountStatus, str | None, str | None]:
+        """The caller's sign-in state for *service*: ``(status, detail, workspace_host)``.
+
+        Read from the stored account. One whose access token has expired is refreshed as a
+        call would refresh it, so a lapsed sign-in reads as ``sign_in_required``. The MCP
+        service itself is never contacted. ``workspace_host`` is the connected Databricks
+        workspace, for signing in again.
+        """
+        if service.auth == "none":
+            return "not_needed", None, None
+        label = _PROVIDER_LABELS.get(service.auth)
+        if label and getattr(app_state, f"{service.auth}_store", None) is None:
+            return "unavailable", f"{label} sign-in is not set up on this server.", None
+        stored = await asyncio.to_thread(self._stored_account, service, user_id, app_state)
+        if stored is None:
+            return "sign_in_required", None, None
+        expires_at, workspace_host = stored
+        if expires_at is None or float(expires_at) > time.time():
+            return "connected", None, workspace_host
+        try:
+            async with asyncio.timeout(_STATUS_CHECK_TIMEOUT_S):
+                await self.token(service, user_id, app_state)
+        except McpSignInRequired as exc:
+            return "sign_in_required", str(exc), workspace_host
+        except Exception as exc:  # noqa: BLE001 — a failed check must not fail the catalog
+            _logger.warning(
+                "Registry MCP sign-in check failed service=%s error=%s",
+                service.id,
+                type(exc).__name__,
+            )
+            return "error", "Couldn't check the sign-in. Test the connection to retry.", None
+        return "connected", None, workspace_host
+
     async def token(self, service: McpService, user_id: str, app_state: Any) -> str | None:
         if service.auth == "none":
             return None
-        if service.auth in {"github", "databricks"}:
+        from omnigent.db.db_models import current_workspace_id
+
+        if service.auth in _PROVIDER_LABELS:
             from omnigent.server.connections_registry import connection_providers
 
+            label = _PROVIDER_LABELS[service.auth]
             provider = next(p for p in connection_providers() if p.name == service.auth)
             store = getattr(app_state, f"{provider.name}_store", None)
             client = getattr(app_state, f"{provider.name}_client", None)
             if store is None or provider.credential_resolver is None:
-                raise ConnectionError(f"Connect {provider.name} in Sandbox Integrations")
-            payload = await provider.credential_resolver(user_id, store=store, client=client)
+                raise ConnectionError(f"{label} sign-in is not set up on this server.")
+            # One refresh at a time per account: a status check and a call can race.
+            key = (current_workspace_id(), user_id, f"provider:{provider.name}")
+            async with self._locks.setdefault(key, asyncio.Lock()):
+                payload = await provider.credential_resolver(user_id, store=store, client=client)
             if not payload or not isinstance(payload.get("token"), str):
-                raise ConnectionError(f"Reconnect {provider.name} in Sandbox Integrations")
+                if await asyncio.to_thread(store.get, user_id) is None:
+                    raise McpSignInRequired(f"Connect your {label} account in Settings > MCP.")
+                raise McpSignInRequired(
+                    f"Your {label} sign-in has expired or was revoked. "
+                    "Reconnect it in Settings > MCP."
+                )
             return payload["token"]
-        from omnigent.db.db_models import current_workspace_id
 
         assert self.store is not None
         key = (current_workspace_id(), user_id, service.id)
@@ -319,12 +396,12 @@ class McpRegistry:
                 self.store.get, user_id, f"mcp:{service.id}", with_secret=True
             )
             if conn is None or not conn.secret or not conn.secret.get("access_token"):
-                raise ConnectionError("Connect this MCP account in Settings > MCP")
+                raise McpSignInRequired("Connect this MCP account in Settings > MCP")
             expiry = conn.metadata.get("expires_at")
             if service.oauth and expiry is not None and float(expiry) <= time.time() + 30:
                 refresh = conn.secret.get("refresh_token")
                 if not refresh:
-                    raise ConnectionError("Reconnect this MCP account in Settings > MCP")
+                    raise McpSignInRequired("Reconnect this MCP account in Settings > MCP")
                 tokens = await self.exchange(
                     service, {"grant_type": "refresh_token", "refresh_token": refresh}
                 )
@@ -341,7 +418,7 @@ class McpRegistry:
                 except SecretTooLargeError as exc:
                     raise ConnectionError(str(exc)) from None
                 if not updated:
-                    raise ConnectionError("MCP account disconnected")
+                    raise McpSignInRequired("MCP account disconnected")
                 return str(tokens["access_token"])
             return str(conn.secret["access_token"])
 
@@ -378,6 +455,9 @@ class McpRegistry:
             raise ConnectionError(
                 "MCP authorization could not reach the provider; try again"
             ) from None
+        if response.status_code in {400, 401}:
+            # OAuth reports an expired or revoked grant as invalid_grant (HTTP 400).
+            raise McpSignInRequired("MCP authorization failed; reconnect the account")
         if response.status_code != 200:
             raise ConnectionError("MCP authorization failed; reconnect the account")
         try:

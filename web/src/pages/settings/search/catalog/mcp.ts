@@ -13,6 +13,7 @@ export const MCP_SERVICES_ENTRY = settingsEntry({
     services: {
       rowActions: {
         connect: "Connect",
+        signIn: "Sign in",
         updateToken: "Update token",
         reconnect: "Reconnect",
         test: "Test connection",
@@ -20,7 +21,10 @@ export const MCP_SERVICES_ENTRY = settingsEntry({
         saveToken: "Save token",
         manageAccount: "Manage account in Sandbox Integrations",
       },
-      rowFields: { token: { before: "Token for " } },
+      rowFields: {
+        token: { before: "Token for " },
+        workspace: { before: "Databricks workspace URL for " },
+      },
     },
   },
 });
