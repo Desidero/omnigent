@@ -5,7 +5,9 @@ agent raises for you, and the links it pins, kept as records of the session
 rather than only as text in the chat. Each item has a label such as `Q7`, which
 Omnigent allocates, so a label is never reused in its session and an item's
 state does not depend on how much of the transcript is loaded. It is on by
-default; an agent opts out with `tool_groups.open_items: false`.
+default; an agent opts out with `tool_groups.open_items: false`, and a server
+turns the whole feature off with `OMNIGENT_FEATURES=-open_items` (see
+[Turning open items off](#turning-open-items-off)).
 
 An item works like a comment thread on a document. The agent creates it with
 its tool, which is the only way an item is made, and then writes it once in the
@@ -204,6 +206,35 @@ Each write publishes `session.open_items.changed` on the session's stream with
 the labels written and the open count. `GET /v1/info` reports `open_items: true`
 when the server stores them. The request and response shapes are in
 [`omnigent/server/API.md`](../omnigent/server/API.md#open-items).
+
+## Turning open items off
+
+Open items are a release feature, `open_items`, on by default. Append
+`-open_items` to the server's `OMNIGENT_FEATURES` (for example
+`OMNIGENT_FEATURES=workflows,-open_items`) and restart it to turn off the whole
+feature, including what [item labels](chat-item-labels.md) add to the chat:
+
+- **Agents** get no item guidance at all: neither the instruction for the
+  tools nor the text-label one. The server sends `X-Omnigent-Open-Items: off`
+  on the bundle download; the runner then drops the three tools and the
+  guidance from the agent and its sub-agents, on SDK and native harnesses
+  alike. A host whose Omnigent predates the switch reads `off` like a server
+  without the store: no tools, text labels kept.
+- **The server** leaves out the `/v1/sessions/{id}/open-items` routes (they
+  answer 404), reports `open_items: false` and `open_items_disabled: true` in
+  `GET /v1/info`, and publishes no `session.open_items.changed`.
+- **The web** shows no item UI: labels stay the text the agent wrote, with no
+  chips, cards, Open items button, bar or Links list, no reply boxes or
+  comment mode, and comment drafts stay out of the composer and its sends.
+
+Nothing stored is touched: items, their threads, dismissals and the comment
+drafts a browser holds come back as they were when the feature is turned on
+again. A launch that has no server snapshot to read (a native harness started
+without a spec, or `omnigent claude` and `omnigent codex` with their own local
+server) reads `OMNIGENT_FEATURES` from its own environment, so
+`-open_items` there turns the guidance off too; a host that sets it drops the
+tools and guidance whatever its server says, and its codex-native sessions
+stop pre-approving the three tools.
 
 ## Compatibility
 
