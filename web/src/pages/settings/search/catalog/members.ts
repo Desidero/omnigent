@@ -32,14 +32,31 @@ export const MEMBERS_LIST_ENTRY = settingsEntry({
   id: "members-list",
   section: "members",
   label: "Members",
-  description: "Everyone with an account on this server, their role, and when they last signed in.",
-  keywords: ["members", "users", "accounts", "admins", "reset password", "remove", "last login"],
+  description:
+    "Everyone with an account on this server, their role, and when they last signed in. Admins can make others admin.",
+  keywords: [
+    "members",
+    "users",
+    "accounts",
+    "admins",
+    "make admin",
+    "remove admin",
+    "reset password",
+    "remove",
+    "last login",
+  ],
   parts: { refresh: "Refresh" },
   // Each member's own actions, and the dialog each opens; none of their data is searchable.
   regions: {
     members: {
-      rowActions: { resetPassword: "Reset", remove: "Remove" },
+      rowActions: {
+        makeAdmin: "Make admin",
+        removeAdmin: "Remove admin",
+        resetPassword: "Reset",
+        remove: "Remove",
+      },
       rowOverlays: {
+        removeAdmin: { rowActions: { cancel: "Cancel", removeAdmin: "Remove admin" } },
         resetPassword: {
           rowActions: { copy: "Copy password", done: "Done" },
           rowFields: { password: { before: "New password for " } },

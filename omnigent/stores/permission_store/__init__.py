@@ -14,6 +14,7 @@ and so do spaces, keyed by ``space_id``, behind
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
+from enum import Enum
 from typing import TypeVar
 
 from omnigent.entities import (
@@ -38,6 +39,15 @@ MAX_SHARED_SPACES_PAGE_SIZE = 100
 MAX_GRANTEE_ID_CHARS = 128
 
 _Grant = TypeVar("_Grant")
+
+
+class AdminChange(Enum):
+    """Outcome of :meth:`PermissionStore.change_admin`."""
+
+    CHANGED = "changed"
+    UNCHANGED = "unchanged"
+    NOT_FOUND = "not_found"
+    LAST_ADMIN = "last_admin"
 
 
 def read_all_grants(
@@ -419,6 +429,33 @@ class PermissionStore(ABC):
         :param is_admin: The flag value to set.
         """
         ...
+
+    def change_admin(self, user_id: str, is_admin: bool) -> AdminChange:
+        """Set a known user's admin flag, refusing to clear the last admin's.
+
+        The admin-managed promotion and demotion path. Unlike
+        :meth:`set_admin`, it reports a missing user instead of doing
+        nothing, and it never leaves the server without a user who holds the
+        flag. This default reads then writes; stores that can should do both
+        in one locked transaction.
+
+        :param user_id: The user to change, e.g. ``"alice@example.com"``.
+        :param is_admin: The flag value to set.
+        :returns: :attr:`AdminChange.NOT_FOUND` for no live, listable user,
+            :attr:`AdminChange.LAST_ADMIN` when clearing the flag would leave
+            no admin, :attr:`AdminChange.UNCHANGED` when it already has that
+            value, else :attr:`AdminChange.CHANGED`.
+        """
+        users = {user.id: user for user in self.list_users()}
+        target = users.get(user_id)
+        if target is None:
+            return AdminChange.NOT_FOUND
+        if target.is_admin == is_admin:
+            return AdminChange.UNCHANGED
+        if not is_admin and not any(u.is_admin for u in users.values() if u.id != user_id):
+            return AdminChange.LAST_ADMIN
+        self.set_admin(user_id, is_admin)
+        return AdminChange.CHANGED
 
     @abstractmethod
     def check_access(
