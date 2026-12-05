@@ -110,6 +110,23 @@ def test_invalid_sandbox_section_fails_startup(
     sys.modules.pop(_APP_MODULE, None)
 
 
+def test_admins_and_allowed_domains_reach_create_app(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The config roster reaches ``create_app``, as ``omnigent server`` passes it."""
+    exit_codes = request.getfixturevalue("boot_exit_codes")
+    create_app = _boot_with_config(
+        monkeypatch,
+        tmp_path,
+        {"admins": ["boot@example.com"], "allowed_domains": ["example.com"]},
+    )
+
+    assert exit_codes == []
+    kwargs = create_app.call_args.kwargs
+    assert kwargs["admins"] == ["boot@example.com"]
+    assert kwargs["allowed_domains"] == ["example.com"]
+
+
 def test_databricks_account_connection_reaches_create_app(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
