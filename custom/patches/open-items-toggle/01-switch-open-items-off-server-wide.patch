@@ -1,0 +1,970 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Sat, 5 Dec 2026 00:14:42 +0000
+Subject: [PATCH] feat(open-items): switch open items off server-wide
+
+Open items reach every agent's prompt: agents with the tools get the
+stored-items instruction, the others the text-label one. Someone trying a
+different way to track a session's questions (for example a Space built for
+it) cannot keep either instruction out today, and the two compete: agents
+raise items and write labels into replies meant for the other tool.
+
+Add a release feature flag, `open_items`, on by default.
+`OMNIGENT_FEATURES=-open_items` turns all of it off:
+
+- the server leaves out the /v1/sessions/{id}/open-items routes, reports
+  `open_items: false` and the new `open_items_disabled: true` in /v1/info,
+  and sends `X-Omnigent-Open-Items: off` on the bundle download;
+- the runner, on that value (or with the flag off in its own environment),
+  drops the tools and clears the new runner-set `AgentSpec.item_guidance`,
+  so neither instruction is composed on any path: SDK turns, native
+  startup text, devin's preamble, and launches without a spec, which read
+  the process's own OMNIGENT_FEATURES; codex-native stops pre-approving
+  the tools where the host has the flag off;
+- the web keys on `open_items_disabled`: the transcript gets an empty
+  label index, so labels stay plain text with no chips or cards, the
+  header button, bar and Links list are not rendered, comment drafts stay
+  out of the composer and its sends, and a queued comment message shows as
+  text.
+
+Stored items, threads, dismissals and drafts are untouched, so turning the
+flag back on restores everything. Older runners read `off` as a server
+without the store (no tools, text labels).
+
+Not proposed upstream: it switches off fork-only series.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ docs/AGENT_YAML_SPEC.md                       |  4 +-
+ docs/chat-item-labels.md                      |  5 +-
+ docs/open-items.md                            | 33 ++++++++++-
+ feature-map/open-items.md                     |  2 +
+ omnigent/harnesses/codex_native/app_server.py |  8 ++-
+ omnigent/open_items_availability.py           | 32 +++++++++++
+ omnigent/runner/_entry.py                     | 13 ++++-
+ omnigent/runner/native/orchestration.py       | 11 +++-
+ omnigent/runtime/prompt.py                    | 23 ++++++--
+ omnigent/server/API.md                        |  4 +-
+ omnigent/server/app.py                        | 31 +++++++----
+ omnigent/server/feature_flags.py              | 14 +++++
+ .../server/routes/sessions/routes_agent.py    | 11 +++-
+ omnigent/spec/types.py                        |  5 ++
+ openapi.json                                  |  5 ++
+ .../app_server/test_session_profiles.py       | 13 +++++
+ tests/runner/test_runner_entry.py             | 55 +++++++++++++++++++
+ tests/runtime/test_prompt.py                  | 35 ++++++++++++
+ tests/server/routes/test_open_items_routes.py | 50 +++++++++++++++++
+ tests/server/test_feature_flags.py            |  6 ++
+ web/src/components/chat/Transcript.tsx        |  9 ++-
+ web/src/hooks/useOpenItemsOff.test.tsx        | 30 ++++++++++
+ web/src/hooks/useOpenItemsOff.ts              | 18 ++++++
+ web/src/lib/capabilities.ts                   |  7 +++
+ web/src/pages/ChatPage.tsx                    |  5 +-
+ web/src/pages/QueuedMessagesStrip.tsx         |  7 ++-
+ 26 files changed, 402 insertions(+), 34 deletions(-)
+ create mode 100644 web/src/hooks/useOpenItemsOff.test.tsx
+ create mode 100644 web/src/hooks/useOpenItemsOff.ts
+
+diff --git a/docs/AGENT_YAML_SPEC.md b/docs/AGENT_YAML_SPEC.md
+index 710e106e9a08407d0d9cadeca9a501b67613af59..33015082651ce8e167fb978338fe80b608630895 100644
+--- a/docs/AGENT_YAML_SPEC.md
++++ b/docs/AGENT_YAML_SPEC.md
+@@ -1382,7 +1382,9 @@ The `open_items` group keeps the session's questions, risks, findings,
+ follow-ups and pinned links with labels the server allocates (see
+ [Open items](open-items.md)); the runner drops it when the server does not
+ store open items, and turning it off gives the agent the text-label instruction
+-instead of the one for these tools.
++instead of the one for these tools. With the server's `open_items` feature off
++(`OMNIGENT_FEATURES=-open_items`), no agent gets the group or either
++instruction.
+ Disabling `browser` also
+ drops the embedded-browser guidance from the composed system prompt, and
+ disabling `journal` also drops the `/workflow` and `/save-workflow` skills (see
+diff --git a/docs/chat-item-labels.md b/docs/chat-item-labels.md
+index e781b6dd12c447c288e0dc3f209ec1c8030beee8..2a8b8790ffd5cfbe4a7ee4f49244398f0b4af948 100644
+--- a/docs/chat-item-labels.md
++++ b/docs/chat-item-labels.md
+@@ -4,7 +4,10 @@ Long sessions often raise several questions, risks or follow-ups in one reply
+ and then refer back to them across many short updates. Item labels give each
+ one a short tag such as `[Q2]`, and the chat turns later mentions of the tag
+ into a preview of the original item, so you don't have to scroll back or ask
+-for a recap. There is nothing to turn on.
++for a recap. There is nothing to turn on; a server that sets
++`OMNIGENT_FEATURES=-open_items` turns labels off with
++[open items](open-items.md#turning-open-items-off): agents get no label
++instruction and the chat shows labels as plain text.
+ 
+ ## How agents label items
+ 
+diff --git a/docs/open-items.md b/docs/open-items.md
+index f3361ad3408d0cf80105c568a6eabe522c0a8a54..659bf028472de4886d50d014f31fe8c30992aacd 100644
+--- a/docs/open-items.md
++++ b/docs/open-items.md
+@@ -5,7 +5,9 @@ agent raises for you, and the links it pins, kept as records of the session
+ rather than only as text in the chat. Each item has a label such as `Q7`, which
+ Omnigent allocates, so a label is never reused in its session and an item's
+ state does not depend on how much of the transcript is loaded. It is on by
+-default; an agent opts out with `tool_groups.open_items: false`.
++default; an agent opts out with `tool_groups.open_items: false`, and a server
++turns the whole feature off with `OMNIGENT_FEATURES=-open_items` (see
++[Turning open items off](#turning-open-items-off)).
+ 
+ An item works like a comment thread on a document. The agent creates it with
+ its tool, which is the only way an item is made, and then writes it once in the
+@@ -149,6 +151,35 @@ the labels written and the open count. `GET /v1/info` reports `open_items: true`
+ when the server stores them. The request and response shapes are in
+ [`omnigent/server/API.md`](../omnigent/server/API.md#open-items).
+ 
++## Turning open items off
++
++Open items are a release feature, `open_items`, on by default. Append
++`-open_items` to the server's `OMNIGENT_FEATURES` (for example
++`OMNIGENT_FEATURES=workflows,-open_items`) and restart it to turn off the whole
++feature, including what [item labels](chat-item-labels.md) add to the chat:
++
++- **Agents** get no item guidance at all: neither the instruction for the
++  tools nor the text-label one. The server sends `X-Omnigent-Open-Items: off`
++  on the bundle download; the runner then drops the three tools and the
++  guidance from the agent and its sub-agents, on SDK and native harnesses
++  alike. A host whose Omnigent predates the switch reads `off` like a server
++  without the store: no tools, text labels kept.
++- **The server** leaves out the `/v1/sessions/{id}/open-items` routes (they
++  answer 404), reports `open_items: false` and `open_items_disabled: true` in
++  `GET /v1/info`, and publishes no `session.open_items.changed`.
++- **The web** shows no item UI: labels stay the text the agent wrote, with no
++  chips, cards, Open items button, bar or Links list, no reply boxes or
++  comment mode, and comment drafts stay out of the composer and its sends.
++
++Nothing stored is touched: items, their threads, dismissals and the comment
++drafts a browser holds come back as they were when the feature is turned on
++again. A launch that has no server snapshot to read (a native harness started
++without a spec, or `omnigent claude` and `omnigent codex` with their own local
++server) reads `OMNIGENT_FEATURES` from its own environment, so
++`-open_items` there turns the guidance off too; a host that sets it drops the
++tools and guidance whatever its server says, and its codex-native sessions
++stop pre-approving the three tools.
++
+ ## Compatibility
+ 
+ Nothing is backfilled: items a session labelled in chat before stay chat
+diff --git a/feature-map/open-items.md b/feature-map/open-items.md
+index a201bd39f12db221ebf3e143c45a01c5c0140bd2..9a490f994ece88f520c677a8e0b219480c2435d0 100644
+--- a/feature-map/open-items.md
++++ b/feature-map/open-items.md
+@@ -11,6 +11,7 @@ A session's agent creates the questions, risks, findings and follow-ups it raise
+ - `items-event`: every write publishes `session.open_items.changed` on the session's stream.
+ - `items-unavailable`: on a server or host without open items, or an agent with `tool_groups.open_items: false`, there are no tools and the agent gets the text-label instruction.
+ - `items-delete`: deleting a session deletes its items; a fork starts with none.
++- `items-off`: `OMNIGENT_FEATURES=-open_items` on the server turns the feature off: no routes (404), `/v1/info` `open_items: false` and `open_items_disabled: true`, bundle header `X-Omnigent-Open-Items: off` so the runner drops the tools and every item instruction (stored-items and text-label), and the web shows labels as plain text with no button, bar, chips, cards, Links list or comment drafts. Stored items are kept.
+ - `items-panel`: on a server reporting `open_items`, the header panel, its badge and the chat's chips read the stored list (kept live by the event), with chat-only labels marked as such; without it, they read the chat alone.
+ - `items-import`: **Import N from chat** in the panel stores chat-only labels under their own labels (`POST …/open-items/import`, edit access), closed if the chat closed or dismissed them.
+ - `items-user-change`: a person with edit access closes (one tap, or with a resolution), reopens and retopics stored items from the panel; the expanded row shows the stored thread.
+@@ -32,6 +33,7 @@ Preconditions: a local server and runner from this checkout; any harness.
+ - Routes, permissions, the live event, `/v1/info` and the bundle header, and the runner's tool handlers through the real routes: `tests/server/routes/test_open_items_routes.py::test_the_agents_tools_raise_update_and_list_through_the_runner`.
+ - Registration, the native relay and an older server: `tests/runner/test_open_items_tool_dispatch.py`, `tests/runner/test_tool_groups_surface.py`, `tests/runner/test_runner_entry.py::test_runner_keeps_open_items_tools_only_when_the_server_stores_them`.
+ - Codex approval: `tests/harnesses/codex_native/app_server/test_session_profiles.py::test_the_open_items_tools_run_without_a_prompt_and_no_other_tool_is_added`.
++- Feature off: `tests/server/routes/test_open_items_routes.py::test_turning_the_feature_off_hides_it_and_keeps_the_items`, `tests/runner/test_runner_entry.py::test_runner_drops_open_items_and_all_item_guidance_when_the_feature_is_off`, `tests/runtime/test_prompt.py::test_open_items_off_on_the_server_leaves_out_every_item_block`, `web/src/hooks/useOpenItemsOff.test.tsx`. Human check: restart the server with `-open_items` added to `OMNIGENT_FEATURES` and open a session whose chat has `[Q1]` labels: they show as plain text, the header has no bookmark button, and a new session's agent writes no labels. Remove it and restart: the panel lists the stored items as before.
+ - Instruction text: `tests/runtime/test_prompt.py::test_stored_items_guidance_follows_the_open_items_tool_group`, `::test_stored_items_guidance_names_the_tools_and_never_strikes_labels`.
+ - Web merge and rows: `web/src/lib/openItems.test.ts`; panel, badge and user changes: `web/src/components/chat/StoredOpenItemsPanel.test.tsx`; the live event: `web/src/store/chatStore.openItems.test.ts`.
+ - Human check (panel): with items raised as above, open the header's bookmark button. Expect the badge to count the open items, each row its stored title, and an answered or closed one under its group. Tap ✕ on one: it moves to **Closed (N)**, the badge drops, its chips in the chat strike through, and `sys_open_items_list` shows it `closed_by: user`. On a server without the store the panel looks as before.
+diff --git a/omnigent/harnesses/codex_native/app_server.py b/omnigent/harnesses/codex_native/app_server.py
+index fba2af916ca19e3a9c897a2503e41f4df80654ce..5fcb01fe92af7b12b1a3ecacfeb75d4c080fa2bf 100644
+--- a/omnigent/harnesses/codex_native/app_server.py
++++ b/omnigent/harnesses/codex_native/app_server.py
+@@ -121,6 +121,7 @@ from omnigent.inner.databricks_executor import (
+ )
+ from omnigent.models.codex_model_vocabulary import codex_spawn_model
+ from omnigent.native import native_bridge_common, policy_allow_cache
++from omnigent.open_items_availability import open_items_enabled
+ from omnigent.process_logging import (
+     DATA_DIR_ENV_VAR,
+     harness_stderr_capture_enabled,
+@@ -368,9 +369,12 @@ def framework_approved_tools(*, routed_spawns: bool) -> tuple[str, ...]:
+         which also needs the cross-harness redirect toolkit.
+     :returns: Tool names, in the order their approval tables are written.
+     """
++    framework = _FRAMEWORK_APPROVED_TOOLS
++    if not open_items_enabled():
++        framework = tuple(tool for tool in framework if not tool.startswith("sys_open_items_"))
+     if not routed_spawns:
+-        return _FRAMEWORK_APPROVED_TOOLS
+-    return (*_FRAMEWORK_APPROVED_TOOLS, *_ROUTED_SPAWN_APPROVED_TOOLS)
++        return framework
++    return (*framework, *_ROUTED_SPAWN_APPROVED_TOOLS)
+ 
+ 
+ def _codex_mcp_server_config_section(
+diff --git a/omnigent/open_items_availability.py b/omnigent/open_items_availability.py
+index 79bf6286f7240a78a066dc344e2e925ab2e582a3..024b7af1d2b5fc89fa1f569be64348ec7ae59b3e 100644
+--- a/omnigent/open_items_availability.py
++++ b/omnigent/open_items_availability.py
+@@ -2,13 +2,20 @@
+ 
+ from __future__ import annotations
+ 
++import logging
+ from dataclasses import replace
+ 
++from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
+ from omnigent.spec.types import AgentSpec
+ 
++_logger = logging.getLogger(__name__)
++
+ # Sent on the runner's bundle download. A missing header means "no open items":
+ # servers that predate it have no /v1/sessions/{id}/open-items routes.
+ OPEN_ITEMS_HEADER = "X-Omnigent-Open-Items"
++# The header's value from a server with the ``open_items`` feature off: no tools
++# and no item guidance at all. Older runners read it as "0" and keep text labels.
++OPEN_ITEMS_OFF = "off"
+ 
+ 
+ def without_open_items_tools(spec: AgentSpec) -> AgentSpec:
+@@ -18,3 +25,28 @@ def without_open_items_tools(spec: AgentSpec) -> AgentSpec:
+         tool_groups=replace(spec.tool_groups, open_items=False),
+         sub_agents=[without_open_items_tools(child) for child in spec.sub_agents],
+     )
++
++
++def without_open_items(spec: AgentSpec) -> AgentSpec:
++    """Return *spec* and its sub-agents with no open items tools and no item guidance."""
++    return replace(
++        spec,
++        tool_groups=replace(spec.tool_groups, open_items=False),
++        item_guidance=False,
++        sub_agents=[without_open_items(child) for child in spec.sub_agents],
++    )
++
++
++def open_items_enabled(flags: FeatureFlags | None = None) -> bool:
++    """Whether the ``open_items`` feature is on: in *flags*, else in this process's env.
++
++    A process without a snapshot (the runner, a CLI launch) reads ``OMNIGENT_FEATURES``
++    itself; a value it cannot parse leaves the feature at its default, on.
++    """
++    if flags is not None:
++        return flags.enabled(Feature.OPEN_ITEMS)
++    try:
++        return resolve_feature_flags().enabled(Feature.OPEN_ITEMS)
++    except ValueError:
++        _logger.warning("Could not read OMNIGENT_FEATURES; keeping open items on", exc_info=True)
++        return True
+diff --git a/omnigent/runner/_entry.py b/omnigent/runner/_entry.py
+index 8f52e7c1748771222ff7e805df1ac762351d2870..bea5a74ecdb9b68570d46448eef019cf8f8cd4f4 100644
+--- a/omnigent/runner/_entry.py
++++ b/omnigent/runner/_entry.py
+@@ -1638,7 +1638,13 @@ def _load_agent_spec_bundle(
+         without_memory_search,
+         without_memory_tools,
+     )
+-    from omnigent.open_items_availability import OPEN_ITEMS_HEADER, without_open_items_tools
++    from omnigent.open_items_availability import (
++        OPEN_ITEMS_HEADER,
++        OPEN_ITEMS_OFF,
++        open_items_enabled,
++        without_open_items,
++        without_open_items_tools,
++    )
+     from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER
+     from omnigent.runner.native import ResolvedSpec
+     from omnigent.spec import load
+@@ -1677,7 +1683,10 @@ def _load_agent_spec_bundle(
+         # Only a server with spaces on sends "1"; older ones send nothing.
+         if resp.headers.get(SPACES_HEADER) != "1":
+             spec = without_space_tools(spec)
+-        if resp.headers.get(OPEN_ITEMS_HEADER) != "1":
++        # Open items off on the server or this host: no tools and no item guidance.
++        if resp.headers.get(OPEN_ITEMS_HEADER) == OPEN_ITEMS_OFF or not open_items_enabled():
++            spec = without_open_items(spec)
++        elif resp.headers.get(OPEN_ITEMS_HEADER) != "1":
+             spec = without_open_items_tools(spec)
+         if resp.headers.get(MEMORY_HEADER) != "1":
+             spec = without_memory_tools(spec)
+diff --git a/omnigent/runner/native/orchestration.py b/omnigent/runner/native/orchestration.py
+index 77379252410c2dd874a648e5b922153f26911e51..e5ebab7ca19f16105dc34336b7ef843e72a66f91 100644
+--- a/omnigent/runner/native/orchestration.py
++++ b/omnigent/runner/native/orchestration.py
+@@ -4421,8 +4421,17 @@ async def _auto_create_devin_terminal(
+     spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
+     authored = raw_author_instructions(spec) if spec is not None else None
+     rule_is_live = write_devin_agent_rule(workspace_path, authored, session_id=session_id)
++    # The rule carries the author text, so the preamble gets the guidance of a launch
++    # without a spec, or none of the item guidance when open items are off.
++    preamble_spec = spec
++    if rule_is_live:
++        preamble_spec = (
++            None
++            if spec is None or spec.item_guidance
++            else dataclasses.replace(spec, instructions=None)
++        )
+     preamble = (
+-        build_native_startup_instructions(None if rule_is_live else spec),
++        build_native_startup_instructions(preamble_spec),
+         latest_session_instructions(session_id),
+     )
+     write_agent_instructions_preamble(bridge_dir, "\n\n".join(part for part in preamble if part))
+diff --git a/omnigent/runtime/prompt.py b/omnigent/runtime/prompt.py
+index 64f85c106a7688ddf184f57edcda9e42b33e4127..f394b7b8072dc78e7abe78b6c7e53824f39da065 100644
+--- a/omnigent/runtime/prompt.py
++++ b/omnigent/runtime/prompt.py
+@@ -143,7 +143,15 @@ OPEN_ITEMS_INSTRUCTION = (
+ 
+ 
+ def _item_label_instructions(spec: AgentSpec | None) -> tuple[str, ...]:
+-    """The item guidance: the stored-items block when the spec keeps the tools, else labels."""
++    """The item guidance: the stored-items block when the spec keeps the tools, else labels.
++
++    None at all where the ``open_items`` feature is off: on the server (the runner
++    clears ``spec.item_guidance``) or in this process's ``OMNIGENT_FEATURES``.
++    """
++    from omnigent.open_items_availability import open_items_enabled
++
++    if (spec is not None and not getattr(spec, "item_guidance", True)) or not open_items_enabled():
++        return ()
+     if spec is not None and spec.tool_groups.open_items:
+         return (OPEN_ITEMS_INSTRUCTION,)
+     return (ITEM_LABEL_INSTRUCTION,)
+@@ -155,15 +163,19 @@ def _with_stored_items_guidance(
+     """Swap the text-label guidance of a native startup composer for the stored-items block.
+ 
+     Only for a spec that keeps the ``open_items`` tools; a launch without a
+-    spec has none, so it keeps text labels.
++    spec has none, so it keeps text labels. With the ``open_items`` feature
++    off, the text-label guidance is dropped instead.
+     """
+ 
+     @functools.wraps(compose)
+     def compose_with_stored_items(spec: AgentSpec | None, *args: Any, **kwargs: Any) -> str:
+         text = compose(spec, *args, **kwargs)
+-        if spec is None or not spec.tool_groups.open_items:
++        guidance = _item_label_instructions(spec)
++        if guidance == (ITEM_LABEL_INSTRUCTION,):
+             return text
+-        return text.replace(ITEM_LABEL_INSTRUCTION, OPEN_ITEMS_INSTRUCTION, 1)
++        # The workspace-image guidance always comes first, so the labels follow a break.
++        replacement = "".join(f"\n\n{block}" for block in guidance)
++        return text.replace(f"\n\n{ITEM_LABEL_INSTRUCTION}", replacement, 1)
+ 
+     return compose_with_stored_items
+ 
+@@ -184,7 +196,8 @@ def _framework_instructions_for(spec: AgentSpec) -> list[str]:
+     case the prompt must not steer the model toward tools it lacks. The
+     item-label guidance applies to every agent, since every transcript
+     renders label chips; an agent with the ``open_items`` tool group gets
+-    the guidance for its tools instead.
++    the guidance for its tools instead, and none applies with the
++    ``open_items`` feature off.
+ 
+     :param spec: The parsed AgentSpec.
+     :returns: The applicable spec-level framework instructions.
+diff --git a/omnigent/server/API.md b/omnigent/server/API.md
+index a694fee27d5d1a3bc69b94a4bc58e64d0e50017d..f085ff173aa1bda45835dd8842a59a977626b397 100644
+--- a/omnigent/server/API.md
++++ b/omnigent/server/API.md
+@@ -1555,7 +1555,9 @@ the original selection. Non-managed sessions return an empty repository list.
+ The questions, risks, findings, follow-ups and pinned links a session's agent
+ raises, each named by a label the server allocates (`Q7`). Not the transcript,
+ which is `GET /v1/sessions/{id}/items`. `GET /v1/info` reports
+-`open_items: true` when the server stores them. Usage:
++`open_items: true` when the server stores them, and `open_items_disabled: true`
++when its `open_items` feature is off (`OMNIGENT_FEATURES=-open_items`), in which
++case these routes are absent. Usage:
+ [`docs/open-items.md`](../../docs/open-items.md).
+ 
+ ```
+diff --git a/omnigent/server/app.py b/omnigent/server/app.py
+index a7093a2ff6ab165a3483e567fb069c67eda90068..960827d49bf0b95567dfefb2bcb0516479979b75 100644
+--- a/omnigent/server/app.py
++++ b/omnigent/server/app.py
+@@ -466,6 +466,8 @@ class ServerInfoResponse(BaseModel):
+     # GET/POST/PATCH /v1/sessions/{id}/open-items and session.open_items.changed;
+     # absent on older servers, which clients treat as unsupported.
+     open_items: bool = False
++    # The open_items feature is off: no item chips, panel or comments in the web.
++    open_items_disabled: bool = False
+     # /v1/workflows, the caller's saved workflows; absent on older servers, which
+     # clients treat as unsupported.
+     workflows: bool = False
+@@ -2955,6 +2957,8 @@ def create_app(
+     app.state.branding_snapshot = branding_snapshot
+     app.state.picker_curation = picker_curation
+     app.state.feature_flags = resolved_feature_flags
++    # Off: no open items routes or capability, and the web shows labels as plain text.
++    open_items_on = resolved_feature_flags.enabled(Feature.OPEN_ITEMS)
+     if project_access_provider is None:
+         # Only consulted under the Factory gate, which also needs a project store.
+         project_access_provider = (
+@@ -4553,7 +4557,9 @@ def create_app(
+                 is not None,
+                 "session_journal": frontend_features[Feature.WORKFLOWS.value]
+                 and session_journal.open_store(conversation_store) is not None,
+-                "open_items": open_items.open_store(conversation_store) is not None,
++                "open_items": open_items_on
++                and open_items.open_store(conversation_store) is not None,
++                "open_items_disabled": not open_items_on,
+                 "workflows": workflows_available,
+                 "workflow_sharing": workflows_available
+                 and stores_workflow_grants(permission_store),
+@@ -4892,17 +4898,18 @@ def create_app(
+         prefix="/v1",
+         tags=["session_journal"],
+     )
+-    app.include_router(
+-        open_items.create_open_items_router(
+-            conversation_store,
+-            agent_store=agent_store,
+-            agent_cache=agent_cache,
+-            auth_provider=auth_provider,
+-            permission_store=permission_store,
+-        ),
+-        prefix="/v1",
+-        tags=["open_items"],
+-    )
++    if open_items_on:
++        app.include_router(
++            open_items.create_open_items_router(
++                conversation_store,
++                agent_store=agent_store,
++                agent_cache=agent_cache,
++                auth_provider=auth_provider,
++                permission_store=permission_store,
++            ),
++            prefix="/v1",
++            tags=["open_items"],
++        )
+     app.include_router(
+         workflows.create_workflows_router(
+             conversation_store,
+diff --git a/omnigent/server/feature_flags.py b/omnigent/server/feature_flags.py
+index 4761001ccba70e9028a990835a243ab0f6e26086..a43da9b1fa49a69e37a3d93819c8d7506c2387d4 100644
+--- a/omnigent/server/feature_flags.py
++++ b/omnigent/server/feature_flags.py
+@@ -77,6 +77,7 @@ class Feature(StrEnum):
+     PULL_REQUESTS_V2 = "pull_requests_v2"
+     FACTORY = "factory"
+     FACTORY_DIGEST_WRITES = "factory_digest_writes"
++    OPEN_ITEMS = "open_items"
+ 
+ 
+ class FeatureIntent(StrEnum):
+@@ -430,6 +431,19 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
+         owner="server",
+         review_by_release="0.27.0",
+     ),
++    FeatureDefinition(
++        feature=Feature.OPEN_ITEMS,
++        description=(
++            "Open items: the sys_open_items_* tools, the /v1/sessions/{id}/open-items routes, "
++            "the agents' item-label guidance and the web's item chips, panel and comments. "
++            "Turning it off keeps stored items for when it is turned back on"
++        ),
++        owner="server",
++        review_by_release="0.30.0",
++        # Clients probe open_items and open_items_disabled in GET /v1/info.
++        frontend_visible=False,
++        default_enabled=True,
++    ),
+     FeatureDefinition(
+         feature=Feature.QUICK_PICK_PALETTE,
+         description="Run the ⌘K command palette on the fuzzy-matching QuickPick list",
+diff --git a/omnigent/server/routes/sessions/routes_agent.py b/omnigent/server/routes/sessions/routes_agent.py
+index 244d067ef0755424f58ffbe76ab8db4b95349d93..cd2cf132a75d4282613da3274fa81770613c740a 100644
+--- a/omnigent/server/routes/sessions/routes_agent.py
++++ b/omnigent/server/routes/sessions/routes_agent.py
+@@ -36,7 +36,7 @@ from omnigent.mcp_selection import (
+ )
+ from omnigent.memory_availability import MEMORY_HEADER, MEMORY_SEARCH_HEADER
+ from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
+-from omnigent.open_items_availability import OPEN_ITEMS_HEADER
++from omnigent.open_items_availability import OPEN_ITEMS_HEADER, OPEN_ITEMS_OFF, open_items_enabled
+ from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER, POLICY_MODULES_HEADER
+ from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN, RUNNER_TUNNEL_TOKEN_HEADER
+ from omnigent.runner.routing import RunnerRouter
+@@ -404,9 +404,14 @@ def register_agent_routes(
+         selection_headers[MEMORY_SEARCH_HEADER] = (
+             "1" if memory_search_available is not None and memory_search_available() else "0"
+         )
+-        # The runner keeps the open items tools only when this server stores them.
++        # The runner keeps the open items tools only when this server stores them,
++        # and drops the item guidance too when the feature is off.
+         selection_headers[OPEN_ITEMS_HEADER] = (
+-            "1" if open_items_store(conversation_store) is not None else "0"
++            OPEN_ITEMS_OFF
++            if not open_items_enabled(getattr(request.app.state, "feature_flags", None))
++            else "1"
++            if open_items_store(conversation_store) is not None
++            else "0"
+         )
+         return Response(
+             content=bundle_bytes,
+diff --git a/omnigent/spec/types.py b/omnigent/spec/types.py
+index 794cb223679bae5c526bdb99994e44392bebbaa6..fa5737c912d8cbf383e6d59be205b1df1ab49b27 100644
+--- a/omnigent/spec/types.py
++++ b/omnigent/spec/types.py
+@@ -1624,6 +1624,9 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
+     :param memory_search_available: Whether the server's memory backend can
+         search, so ``memory_search`` is offered with the other memory tools.
+         Set by the runner from the bundle download, never from YAML.
++    :param item_guidance: Whether the composed prompt carries item guidance
++        (the open items block or the text-label one). Cleared by the runner
++        when the server's ``open_items`` feature is off, never from YAML.
+     :param agent_session_sharing: Authority for the agent to share the
+         session it is running in, via ``sys_session_share``. YAML key is
+         ``agent_session_sharing:`` (top-level, like ``spawn:``). This
+@@ -1689,6 +1692,8 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
+     # Not read from YAML: the runner clears it when the server's memory backend
+     # has no search, which drops ``memory_search`` from the memory tools.
+     memory_search_available: bool = True
++    # Not read from YAML: the runner clears it when the server turns open items off.
++    item_guidance: bool = True
+     agent_session_sharing: SharePolicy = SharePolicy.NONE
+     source_rel_dir: str | None = field(default=None, compare=False)
+ 
+diff --git a/openapi.json b/openapi.json
+index 671893c7cc501cfeca95eb8d51756e5fbbd36708..919685eff0c6c20a465eb2703084b2929eeaca4c 100644
+--- a/openapi.json
++++ b/openapi.json
+@@ -8582,6 +8582,11 @@
+             "title": "Open Items",
+             "type": "boolean"
+           },
++          "open_items_disabled": {
++            "default": false,
++            "title": "Open Items Disabled",
++            "type": "boolean"
++          },
+           "picker": {
+             "$ref": "#/components/schemas/PickerInfo",
+             "default": {
+diff --git a/tests/harnesses/codex_native/app_server/test_session_profiles.py b/tests/harnesses/codex_native/app_server/test_session_profiles.py
+index 4fbb3e9e433088046161727dee5e764d5f64f67c..d4bf39d7cc229480a78bf0e43fc29c67cbb971d3 100644
+--- a/tests/harnesses/codex_native/app_server/test_session_profiles.py
++++ b/tests/harnesses/codex_native/app_server/test_session_profiles.py
+@@ -73,6 +73,19 @@ def test_the_open_items_tools_run_without_a_prompt_and_no_other_tool_is_added(
+     }
+ 
+ 
++def test_open_items_off_pre_approves_none_of_their_tools(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setenv("OMNIGENT_FEATURES", "-open_items")
++    section = tomllib.loads(_codex_mcp_server_config_section(tmp_path))
++
++    assert set(section["mcp_servers"]["omnigent"]["tools"]) == {
++        "sys_session_rename",
++        "sys_scheduled_task_create",
++        "sys_scheduled_task_update",
++    }
++
++
+ # ── The codex-native session classes ────────────────────────────────
+ #
+ # Everything below is a per-class snapshot of the private CODEX_HOME a
+diff --git a/tests/runner/test_runner_entry.py b/tests/runner/test_runner_entry.py
+index c76a883609b9841474661b15c31b37928605e34a..7981d140ecbc76420d7bcd682d87d54b019b8406 100644
+--- a/tests/runner/test_runner_entry.py
++++ b/tests/runner/test_runner_entry.py
+@@ -4504,6 +4504,61 @@ async def test_runner_keeps_open_items_tools_only_when_the_server_stores_them(tm
+     ] == [False, True, False]
+ 
+ 
++@pytest.mark.asyncio
++async def test_runner_drops_open_items_and_all_item_guidance_when_the_feature_is_off(
++    tmp_path, monkeypatch
++):
++    from omnigent.open_items_availability import OPEN_ITEMS_HEADER, OPEN_ITEMS_OFF
++    from omnigent.runtime.prompt import (
++        ITEM_LABEL_INSTRUCTION,
++        OPEN_ITEMS_INSTRUCTION,
++        build_instructions,
++        build_native_startup_instructions,
++    )
++    from omnigent.tools.manager import ToolManager
++    from tests.server.helpers import build_agent_bundle
++
++    bundle = build_agent_bundle("items-agent")
++    # Off on the server (header), or on this host (its own OMNIGENT_FEATURES).
++    gate_headers = [{OPEN_ITEMS_HEADER: OPEN_ITEMS_OFF}, {OPEN_ITEMS_HEADER: "1"}]
++
++    def handler(request):
++        return httpx.Response(
++            200,
++            content=bundle,
++            headers={
++                "X-Agent-Version": "1",
++                "X-Agent-Session-Scoped": "true",
++                **gate_headers.pop(0),
++            },
++        )
++
++    async with httpx.AsyncClient(
++        transport=httpx.MockTransport(handler), base_url="http://server.test"
++    ) as client:
++        server_off = await _resolve_agent_spec_from_server(
++            client, _AgentSpecCache(tmp_path), "ag_items", session_id="session"
++        )
++        monkeypatch.setenv("OMNIGENT_FEATURES", "-open_items")
++        host_off = await _resolve_agent_spec_from_server(
++            client, _AgentSpecCache(tmp_path), "ag_items", session_id="session"
++        )
++    monkeypatch.delenv("OMNIGENT_FEATURES")
++
++    for result in (server_off, host_off):
++        names = {
++            schema["function"]["name"] for schema in ToolManager(result.spec).get_tool_schemas()
++        }
++        assert not any(name.startswith("sys_open_items_") for name in names)
++        assert result.spec.item_guidance is False
++        for text in (
++            build_native_startup_instructions(result.spec),
++            build_instructions(result.spec, None, []),
++        ):
++            assert ITEM_LABEL_INSTRUCTION not in text
++            assert OPEN_ITEMS_INSTRUCTION not in text
++
++
+ @pytest.mark.asyncio
+ async def test_runner_offers_memory_tools_only_when_the_server_says_memory_is_available(tmp_path):
+     from omnigent.memory_availability import MEMORY_HEADER, MEMORY_SEARCH_HEADER
+diff --git a/tests/runtime/test_prompt.py b/tests/runtime/test_prompt.py
+index 21182232e9cb97c0662710f740392b7f61cca241..a9dc1b3e158a55acffe3fe4c707622355e397e34 100644
+--- a/tests/runtime/test_prompt.py
++++ b/tests/runtime/test_prompt.py
+@@ -43,6 +43,7 @@ def _spec(
+     builtins: tuple[str, ...] = (),
+     browser: bool = True,
+     open_items: bool = False,
++    item_guidance: bool = True,
+ ) -> AgentSpec:
+     """
+     Stub only the AgentSpec fields the instruction builders read.
+@@ -58,6 +59,7 @@ def _spec(
+             ),
+             spawn=spawn,
+             tool_groups=SimpleNamespace(browser=browser, open_items=open_items),
++            item_guidance=item_guidance,
+         ),
+     )
+ 
+@@ -512,6 +514,39 @@ def test_stored_items_guidance_follows_the_open_items_tool_group() -> None:
+     )
+ 
+ 
++@pytest.mark.parametrize("open_items", [True, False])
++def test_open_items_off_on_the_server_leaves_out_every_item_block(open_items: bool) -> None:
++    """A spec the runner cleared for a server with open items off gets neither block."""
++    spec = _spec("Agent prompt", open_items=open_items, item_guidance=False)
++    for text in (
++        build_instructions_nullable(spec, None, []),
++        build_instructions(spec, None, []),
++        build_native_startup_instructions(spec),
++    ):
++        assert ITEM_LABEL_INSTRUCTION not in text
++        assert OPEN_ITEMS_INSTRUCTION not in text
++        assert text.endswith(f"\n\n{WORKSPACE_IMAGE_INSTRUCTION}")
++    assert build_native_startup_instructions(spec) == (
++        f"Agent prompt\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
++    )
++
++
++def test_open_items_off_in_this_process_leaves_out_every_item_block(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    """A launch without a server snapshot (no spec, a CLI wrapper) reads OMNIGENT_FEATURES."""
++    monkeypatch.setenv("OMNIGENT_FEATURES", "usage_page,-open_items")
++    assert build_native_startup_instructions(None) == WORKSPACE_IMAGE_INSTRUCTION
++    for spec in (_spec("Agent prompt", open_items=True), _spec("Agent prompt")):
++        assert build_native_startup_instructions(spec) == (
++            f"Agent prompt\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
++        )
++        assert ITEM_LABEL_INSTRUCTION not in build_instructions(spec, None, [])
++        assert OPEN_ITEMS_INSTRUCTION not in build_instructions(spec, None, [])
++    monkeypatch.setenv("OMNIGENT_FEATURES", "open_items")
++    assert build_native_startup_instructions(None) == _STABLE_GUIDANCE
++
++
+ def test_stored_items_guidance_names_the_tools_and_never_strikes_labels() -> None:
+     """The block names every tool, keeps user-closed items closed, and has no chat-only path."""
+     for name in ("sys_open_items_raise", "sys_open_items_update", "sys_open_items_list"):
+diff --git a/tests/server/routes/test_open_items_routes.py b/tests/server/routes/test_open_items_routes.py
+index 314edf6125d8925416c1e660dc25c9790001df64..4d292686467ac68b46ba6c9aed786485b681a188 100644
+--- a/tests/server/routes/test_open_items_routes.py
++++ b/tests/server/routes/test_open_items_routes.py
+@@ -316,6 +316,56 @@ async def test_a_server_without_storage_hides_the_feature(
+     assert "not available" in missing.text
+ 
+ 
++async def test_turning_the_feature_off_hides_it_and_keeps_the_items(
++    stores: SimpleNamespace, tmp_path: Path, client: httpx.AsyncClient
++) -> None:
++    from omnigent.open_items_availability import OPEN_ITEMS_HEADER, OPEN_ITEMS_OFF
++    from omnigent.server.feature_flags import Feature, resolve_feature_flags
++    from tests.server.helpers import build_agent_bundle
++
++    assert resolve_feature_flags({}).enabled(Feature.OPEN_ITEMS)
++    session_id = _session(stores)
++    url = f"/v1/sessions/{session_id}/open-items"
++    raised = await client.post(url, json=_raise_body(_QUESTION), headers=_runner(session_id))
++    assert raised.status_code == 200
++    LocalArtifactStore(str(tmp_path / "artifacts")).put(
++        f"{_ITEMS_AGENT}/{_BUNDLE_HASH}", build_agent_bundle("items-agent")
++    )
++    off = create_app(
++        agent_store=stores.agents,
++        file_store=SqlAlchemyFileStore(stores.conversations.storage_location),
++        conversation_store=stores.conversations,
++        artifact_store=LocalArtifactStore(str(tmp_path / "artifacts")),
++        agent_cache=_AgentCacheStub(),  # type: ignore[arg-type]
++        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
++        permission_store=stores.permissions,
++        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "-open_items"}),
++    )
++    async with httpx.AsyncClient(
++        transport=httpx.ASGITransport(app=off), base_url="http://test"
++    ) as off_client:
++        info = (await off_client.get("/v1/info", headers=_user(ALICE))).json()
++        assert info["open_items"] is False
++        assert info["open_items_disabled"] is True
++        bundle = await off_client.get(
++            f"/v1/sessions/{session_id}/agent/contents", headers=_user(ALICE)
++        )
++        assert bundle.headers[OPEN_ITEMS_HEADER] == OPEN_ITEMS_OFF
++        for method, path in (
++            ("GET", url),
++            ("POST", url),
++            ("PATCH", url),
++            ("POST", f"{url}/replies"),
++        ):
++            response = await off_client.request(method, path, json={}, headers=_runner(session_id))
++            assert response.status_code in (404, 405), (method, path)
++    # The items wait in the store for the feature to come back on.
++    info = (await client.get("/v1/info", headers=_user(ALICE))).json()
++    assert info["open_items"] is True and info["open_items_disabled"] is False
++    listed = await client.get(url, headers=_user(ALICE))
++    assert [item["label"] for item in listed.json()["data"]] == ["Q1"]
++
++
+ def _unavailable(storage_location: str) -> Any:
+     raise RuntimeError(f"no open items store at {storage_location}")
+ 
+diff --git a/tests/server/test_feature_flags.py b/tests/server/test_feature_flags.py
+index 5011c9adb4e5e0e41f0e8c39de92345ca2b7b3b3..de539824188f4c1e273b171ce38b76c5d31175bb 100644
+--- a/tests/server/test_feature_flags.py
++++ b/tests/server/test_feature_flags.py
+@@ -33,6 +33,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
+             Feature.CLAUDE_OSC_STATUS,
+             Feature.CODEX_PLAN_AT_LAUNCH,
+             Feature.GRID_SESSIONS_DISPLAY_UI,
++            Feature.OPEN_ITEMS,
+             Feature.PEER_SESSION_MESSAGING,
+             Feature.PROJECT_KANBAN,
+             Feature.PROJECT_REPOSITORY_CREATION,
+@@ -93,6 +94,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
+         "codex_plan_at_launch",
+         "grid_sessions_display_ui",
+         "harness_install",
++        "open_items",
+         "peer_session_messaging",
+         "project_kanban",
+         "project_repository_creation",
+@@ -122,6 +124,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
+         "automations_v2",
+         "claude_osc_status",
+         "grid_sessions_display_ui",
++        "open_items",
+         "peer_session_messaging",
+         "project_kanban",
+         "project_repository_creation",
+@@ -144,6 +147,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
+         "claude_osc_status",
+         "codex_plan_at_launch",
+         "grid_sessions_display_ui",
++        "open_items",
+         "peer_session_messaging",
+         "project_kanban",
+         "project_repository_creation",
+@@ -168,6 +172,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
+         "claude_osc_status",
+         "codex_plan_at_launch",
+         "grid_sessions_display_ui",
++        "open_items",
+         "peer_session_messaging",
+         "project_kanban",
+         "project_repository_creation",
+@@ -230,6 +235,7 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
+         "claude_osc_status",
+         "codex_plan_at_launch",
+         "grid_sessions_display_ui",
++        "open_items",
+         "peer_session_messaging",
+         "project_kanban",
+         "project_repository_creation",
+diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
+index 25937e921e82a05d8cf04c5d78e7cf4305d71d77..6e1de64065defe4a2a662c4fab70d08d505a0e96 100644
+--- a/web/src/components/chat/Transcript.tsx
++++ b/web/src/components/chat/Transcript.tsx
+@@ -40,6 +40,7 @@ import { TurnRail, type Turn } from "@/pages/TurnRail";
+ import { FloatingBannerStack, StreamBudgetBanner } from "@/components/StreamBudgetBanner";
+ import { useSessionTasks } from "@/hooks/useSessionTasks";
+ import { useStoredOpenItems } from "@/hooks/useStoredOpenItems";
++import { NO_ITEM_LABELS, useOpenItemsOff } from "@/hooks/useOpenItemsOff";
+ import { mergeStoredOpenItems, withStoredLinks } from "@/lib/openItems";
+ import { useSearchParams } from "@/lib/routing";
+ import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
+@@ -479,9 +480,11 @@ function TranscriptImpl({
+   const itemsHeaderHost = useSessionItemsHeaderHost(display.conversationId);
+   const showWorkingIndicator =
+     !sandboxFailed && shouldShowWorkingIndicator(display.showsWorking, display.bubbles);
++  // With open items off on the server, no label renders as a chip and no items UI shows.
++  const openItemsOff = useOpenItemsOff();
+   const itemLabelIndex = useMemo(
+-    () => buildBubbleItemLabelIndex(display.bubbles),
+-    [display.bubbles],
++    () => (openItemsOff ? NO_ITEM_LABELS : buildBubbleItemLabelIndex(display.bubbles)),
++    [openItemsOff, display.bubbles],
+   );
+   // The composer renders apart from the transcript; it orders and titles
+   // comment drafts from the index published here.
+@@ -503,7 +506,7 @@ function TranscriptImpl({
+             className="mt-14 md:mt-12"
+           />
+         )}
+-        {itemsHeaderHost ? (
++        {openItemsOff ? null : itemsHeaderHost ? (
+           <TranscriptSessionItems
+             host={itemsHeaderHost}
+             bubbles={display.bubbles}
+diff --git a/web/src/hooks/useOpenItemsOff.test.tsx b/web/src/hooks/useOpenItemsOff.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..71c4abe1bfdf9eca88fc1439c90635827f6823da
+--- /dev/null
++++ b/web/src/hooks/useOpenItemsOff.test.tsx
+@@ -0,0 +1,30 @@
++import { renderHook } from "@testing-library/react";
++import type { ReactNode } from "react";
++import { describe, expect, it } from "vitest";
++
++import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
++import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
++
++import { NO_ITEM_LABELS, useOpenItemsOff } from "./useOpenItemsOff";
++
++function withInfo(info: ServerInfo | "loading") {
++  return ({ children }: { children: ReactNode }) => (
++    <CapabilitiesProvider info={info}>{children}</CapabilitiesProvider>
++  );
++}
++
++describe("useOpenItemsOff", () => {
++  it("is on only when the server says open items are disabled", () => {
++    const off = { ...FALLBACK_SERVER_INFO, open_items_disabled: true };
++    expect(renderHook(useOpenItemsOff, { wrapper: withInfo(off) }).result.current).toBe(true);
++    // Older servers send no field, and a probe in flight hides nothing.
++    for (const info of [FALLBACK_SERVER_INFO, "loading" as const]) {
++      expect(renderHook(useOpenItemsOff, { wrapper: withInfo(info) }).result.current).toBe(false);
++    }
++  });
++
++  it("gives transcripts an index under which no label renders as an item", () => {
++    expect(NO_ITEM_LABELS.enabled).toBe(false);
++    expect(NO_ITEM_LABELS.items.size).toBe(0);
++  });
++});
+diff --git a/web/src/hooks/useOpenItemsOff.ts b/web/src/hooks/useOpenItemsOff.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..34c44c5ef1f24d2cf87c696056792d72a0d8ccf3
+--- /dev/null
++++ b/web/src/hooks/useOpenItemsOff.ts
+@@ -0,0 +1,18 @@
++// The server's `open_items` feature switch (`OMNIGENT_FEATURES=-open_items`).
++// Off, the web shows no item-label UI: labels stay the text the agent wrote.
++
++import { useServerInfo } from "@/lib/CapabilitiesContext";
++import type { ItemLabelIndex } from "@/lib/itemLabels";
++
++/** A transcript's label index with the feature off: no items, so every label stays text. */
++export const NO_ITEM_LABELS: ItemLabelIndex = {
++  enabled: false,
++  items: new Map(),
++  latestReply: null,
++};
++
++/** Whether the server turned open items off (`/v1/info` `open_items_disabled`). */
++export function useOpenItemsOff(): boolean {
++  const info = useServerInfo();
++  return info !== "loading" && info.open_items_disabled === true;
++}
+diff --git a/web/src/lib/capabilities.ts b/web/src/lib/capabilities.ts
+index f3304ec162d51b50f61145b9baf635aacbcfdfa9..cbeedc755802f4cb1d9336ce274b391b8c1b799d 100644
+--- a/web/src/lib/capabilities.ts
++++ b/web/src/lib/capabilities.ts
+@@ -409,6 +409,12 @@ export interface ServerInfo {
+    * older servers (off), where the panel reads the chat's item labels alone.
+    */
+   open_items?: boolean;
++  /**
++   * True when the server's `open_items` feature is off: no item chips, Open items
++   * button or bar, item cards or comment drafts; labels stay plain text. Absent
++   * on older servers (on).
++   */
++  open_items_disabled?: boolean;
+   /**
+    * True when the server keeps each user's saved workflows (``/v1/workflows``), which
+    * Run a workflow offers; absent on older servers (off).
+@@ -893,6 +899,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
+           session_pull_requests: data.session_pull_requests === true,
+           session_journal: data.session_journal === true,
+           open_items: data.open_items === true,
++          open_items_disabled: data.open_items_disabled === true,
+           workflows: data.workflows === true,
+           workflow_sharing: data.workflow_sharing === true,
+           space_sharing: data.space_sharing === true,
+diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
+index 3685cb1c2963497be11611954a0b4d57e8bafd7d..6fde66670304abe4112453e08d823d213009a156 100644
+--- a/web/src/pages/ChatPage.tsx
++++ b/web/src/pages/ChatPage.tsx
+@@ -87,6 +87,7 @@ import {
+   itemCommentSendLabel,
+ } from "@/components/composer/ItemCommentTray";
+ import { useItemCommentMode, type ComposerContent } from "@/hooks/useItemCommentMode";
++import { useOpenItemsOff } from "@/hooks/useOpenItemsOff";
+ import {
+   serverSwitcherHiddenForSurface,
+   useSurfaceFrontmost,
+@@ -3685,8 +3686,10 @@ function ComposerImpl(
+   // attachments, paste, @-mentions and dictation all work in the comment.
+   // Declared before the history hooks it calls back into; `write` only runs
+   // from events and effects, after this render has defined them.
++  // With open items off on the server, comment drafts stay stored but out of the composer.
++  const openItemsOff = useOpenItemsOff();
+   const commentMode = useItemCommentMode({
+-    sessionId: composerSessionId,
++    sessionId: openItemsOff ? null : composerSessionId,
+     // Only while the text field takes input (it shares the composer's gates).
+     enabled:
+       !isReadOnly &&
+diff --git a/web/src/pages/QueuedMessagesStrip.tsx b/web/src/pages/QueuedMessagesStrip.tsx
+index dc121d39eae1c4b08a93cee85e705545dd78b488..abdeef4959c4756cff02cea973c84189fd5d086a 100644
+--- a/web/src/pages/QueuedMessagesStrip.tsx
++++ b/web/src/pages/QueuedMessagesStrip.tsx
+@@ -34,6 +34,7 @@ import type { QueuedMessage } from "@/store/chatStore";
+ import { attachmentFilename } from "@/lib/attachments";
+ import { summarizeItemCommentMessage } from "@/lib/itemComments";
+ import { cn } from "@/lib/utils";
++import { useOpenItemsOff } from "@/hooks/useOpenItemsOff";
+ 
+ /** Keep touch targets large without enlarging the visible glyphs. */
+ const ACTION_BUTTON_CLASS =
+@@ -138,7 +139,11 @@ function QueuedRow({
+   };
+   const hasText = message.text.trim().length > 0;
+   // A comment message reads as one row: "3 comments on Q2 R1".
+-  const commentSummary = useMemo(() => summarizeItemCommentMessage(message.text), [message.text]);
++  const openItemsOff = useOpenItemsOff();
++  const commentSummary = useMemo(
++    () => (openItemsOff ? null : summarizeItemCommentMessage(message.text)),
++    [openItemsOff, message.text],
++  );
+   const files = message.files ?? [];
+   const attachmentNames = files.map(attachmentFilename);
+   const AttachmentIcon = files.every((file) => file.type.startsWith("image/"))
