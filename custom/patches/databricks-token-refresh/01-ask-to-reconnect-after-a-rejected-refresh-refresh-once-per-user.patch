@@ -1,0 +1,404 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Fri, 4 Dec 2026 07:12:42 +0000
+Subject: [PATCH] fix(databricks): ask to reconnect after a rejected refresh;
+ refresh once per user
+
+When the workspace rejected a stored refresh token, resolve_databricks_token
+logged it and returned None, which a Databricks Sandbox launch read as "not
+connected" and answered with "Connect Databricks first", although the user
+had connected and only needed to connect again. Concurrent requests for the
+same user also refreshed independently, so a token endpoint that rotates
+refresh tokens could invalidate the others' refreshes.
+
+- The token client raises DatabricksTokenRejected (a DatabricksAppError) for
+  HTTP 400 and 401, so a refused grant is told apart from other failures.
+- The sandbox owner resolver raises DatabricksReconnectRequired, an
+  OwnerCredentialMissingError whose message says to reconnect. Other callers,
+  such as the credential broker, still get None.
+- Refreshes are single-flight per user: later requests wait and re-read the
+  stored connection, and a rejected refresh token is not sent again for a
+  minute, so requests queued behind it fail at once.
+
+Not upstream yet: proposed from fix/databricks-token-refresh; drop this copy once it merges.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ designs/DATABRICKS_CONNECT.md                 |   9 ++
+ omnigent/server/connections_registry.py       |   2 +
+ omnigent/server/databricks_app.py             |   8 ++
+ omnigent/server/databricks_app_client.py      |   3 +
+ omnigent/server/databricks_identity.py        | 121 +++++++++++++++---
+ tests/server/test_databricks_app.py           |  17 +++
+ .../test_databricks_sandbox_owner_identity.py |  68 +++++++++-
+ 7 files changed, 209 insertions(+), 19 deletions(-)
+
+diff --git a/designs/DATABRICKS_CONNECT.md b/designs/DATABRICKS_CONNECT.md
+index e90ba9e62d96e7c1724a12e077c1e110e81b833a..79bcb5b15deb74cbcd871754b2963c1e5e12dc3d 100644
+--- a/designs/DATABRICKS_CONNECT.md
++++ b/designs/DATABRICKS_CONNECT.md
+@@ -76,6 +76,15 @@ Refresh: `databricks_identity.resolve_databricks_access_token(user_id)` mirrors
+ the workspace token endpoint using the stored refresh token, persist with
+ `update_secret`, return a valid token or `None`.
+ 
++Concurrent requests for one user share one refresh (within a server process):
++the others wait, then re-read the stored connection. A refresh the token
++endpoint refuses (HTTP 400 or 401: the refresh token expired or was revoked)
++is not sent again for a minute. On the sandbox owner path
++(`resolve_databricks_token(..., raise_on_rejected_refresh=True)`) it raises
++`DatabricksReconnectRequired`, so the user is told to reconnect Databricks
++instead of being told to connect it; other callers still get `None`. How long
++a refresh token lasts is the OAuth app integration's refresh token lifetime.
++
+ ## Credential broker
+ 
+ `GET /v1/hosts/{host_id}/databricks-credential` (new `routes/host_databricks.py`,
+diff --git a/omnigent/server/connections_registry.py b/omnigent/server/connections_registry.py
+index b55555ed1370a603d3936ef1ab13e0f2c97f769a..65c672f5d1088d6771ee88b4633814a07510550b 100644
+--- a/omnigent/server/connections_registry.py
++++ b/omnigent/server/connections_registry.py
+@@ -77,9 +77,11 @@ def connection_providers() -> list[ConnectionProvider]:
+             client_factory=DatabricksAppClient,
+             router_factory=create_connections_databricks_router,
+             credential_resolver=resolve_databricks_credential,
++            # A rejected refresh tells the sandbox owner to reconnect, not to connect.
+             owner_identity_resolver=partial(
+                 resolve_databricks_credential,
+                 refresh_margin_s=OWNER_IDENTITY_REFRESH_MARGIN_S,
++                raise_on_rejected_refresh=True,
+             ),
+         ),
+     ]
+diff --git a/omnigent/server/databricks_app.py b/omnigent/server/databricks_app.py
+index fede103c72f52110e0d214d4ec78f0a052e5101c..6039271a7db6ea8d579617da14540c4fc3813cd5 100644
+--- a/omnigent/server/databricks_app.py
++++ b/omnigent/server/databricks_app.py
+@@ -261,3 +261,11 @@ def token_set_from_payload(payload: dict) -> DatabricksTokenSet:
+ 
+ class DatabricksAppError(Exception):
+     """Raised when a Databricks OAuth interaction fails."""
++
++
++class DatabricksTokenRejected(DatabricksAppError):
++    """The token endpoint refused the grant (HTTP 400 or 401).
++
++    For a refresh this means the refresh token expired or was revoked, so only
++    connecting again helps.
++    """
+diff --git a/omnigent/server/databricks_app_client.py b/omnigent/server/databricks_app_client.py
+index f25bcdf82abf3909ffc6ec16fde0ae9069c8d4c0..3544bcb78969d624d517e02ddf339a86cb89b436 100644
+--- a/omnigent/server/databricks_app_client.py
++++ b/omnigent/server/databricks_app_client.py
+@@ -15,6 +15,7 @@ import httpx
+ from omnigent.server.databricks_app import (
+     DatabricksAppError,
+     DatabricksConfig,
++    DatabricksTokenRejected,
+     DatabricksTokenSet,
+     token_set_from_payload,
+     token_url,
+@@ -82,6 +83,8 @@ class DatabricksAppClient:
+                 data=fields,
+                 headers={"Accept": "application/json"},
+             )
++        if resp.status_code in (400, 401):
++            raise DatabricksTokenRejected(f"Databricks token endpoint returned {resp.status_code}")
+         if resp.status_code != 200:
+             raise DatabricksAppError(f"Databricks token endpoint returned {resp.status_code}")
+         return token_set_from_payload(resp.json())
+diff --git a/omnigent/server/databricks_identity.py b/omnigent/server/databricks_identity.py
+index 23365466bd98f0df820afff34de22af0594bfdf3..8f5fc64932cd19d3e43a679724cc2785b4d40403 100644
+--- a/omnigent/server/databricks_identity.py
++++ b/omnigent/server/databricks_identity.py
+@@ -9,15 +9,48 @@ See ``designs/DATABRICKS_CONNECT.md``.
+ 
+ from __future__ import annotations
+ 
++import asyncio
++import contextlib
++import hashlib
+ import logging
++import threading
++import time
++from collections.abc import AsyncIterator
+ 
+ from omnigent.connections.databricks import DatabricksConnectionStore
+ from omnigent.db.utils import now_epoch
+-from omnigent.server.databricks_app import DatabricksAppError
++from omnigent.db.workspace_cache import WorkspaceScopedCache
++from omnigent.onboarding.sandboxes.base import OwnerCredentialMissingError
++from omnigent.server.databricks_app import DatabricksAppError, DatabricksTokenRejected
+ from omnigent.server.databricks_app_client import DatabricksAppClient
+ 
+ _logger = logging.getLogger(__name__)
+ 
++RECONNECT_MESSAGE = (
++    "Reconnect Databricks: your Databricks connection has expired or was revoked, so "
++    "this server can no longer act as you. Open Settings → Connections → Databricks, "
++    "connect again, then try again."
++)
++
++# How long a rejected refresh token is not sent again; requests queued behind the
++# rejected refresh fail at once instead of each repeating it.
++_REJECTED_REFRESH_TTL_S = 60.0
++_REFRESH_LOCK_POLL_S = 0.05
++
++# One refresh at a time per user. Owner resolvers run on private event loops in
++# worker threads, so the lock is a thread lock, polled without blocking a loop.
++_refresh_locks: WorkspaceScopedCache[str, threading.Lock] = WorkspaceScopedCache()
++# user id -> (digest of the refresh token the workspace rejected, when).
++_rejected_refreshes: WorkspaceScopedCache[str, tuple[str, float]] = WorkspaceScopedCache()
++
++
++class DatabricksReconnectRequired(OwnerCredentialMissingError):
++    """The workspace rejected the stored connection's refresh token.
++
++    Unlike a missing connection, only connecting again helps.
++    """
++
++
+ # Refresh a token that expires within this margin so it does not lapse
+ # mid-launch (or shortly after) inside the sandbox.
+ _REFRESH_MARGIN_S = 300
+@@ -33,33 +66,79 @@ async def resolve_databricks_token(
+     store: DatabricksConnectionStore,
+     client: DatabricksAppClient,
+     refresh_margin_s: int = _REFRESH_MARGIN_S,
++    raise_on_rejected_refresh: bool = False,
+ ) -> tuple[str, str] | None:
+     """Resolve a valid ``(access_token, workspace_host)`` for *user_id*, or ``None``.
+ 
+     Reads the stored connection and transparently refreshes a token at/near
+-    expiry (persisting the refresh, workspace-scoped). Best-effort: any failure
+-    (no connection, no refresh token, refresh rejected) returns ``None``.
++    expiry (persisting the refresh, workspace-scoped). Concurrent requests for
++    one user share a single refresh. Best-effort: any failure (no connection,
++    no refresh token, refresh failed or rejected) returns ``None``.
+ 
+     :param refresh_margin_s: Refresh when the token expires within this many
+         seconds, so the returned token stays valid at least that long.
++    :param raise_on_rejected_refresh: Raise :class:`DatabricksReconnectRequired`
++        instead of returning ``None`` when the workspace rejects the refresh
++        token, so a caller can tell "connect again" from "not connected".
++    :raises DatabricksReconnectRequired: See *raise_on_rejected_refresh*.
+     """
+     connection = await _run_sync(store.get, user_id, with_tokens=True)
+     if connection is None or not connection.access_token or not connection.workspace_host:
+         return None
+-    access_token = connection.access_token
+-    workspace_host = connection.workspace_host
+-    expires_at = connection.token_expires_at
+-    if expires_at is not None and expires_at <= now_epoch() + refresh_margin_s:
+-        if not connection.refresh_token:
++    if not _expires_within(connection.token_expires_at, refresh_margin_s):
++        return connection.access_token, connection.workspace_host
++    async with _refresh_lock(user_id):
++        # Another request may have refreshed while this one waited.
++        connection = await _run_sync(store.get, user_id, with_tokens=True)
++        if connection is None or not connection.access_token or not connection.workspace_host:
+             return None
+-        try:
+-            refreshed = await client.refresh_token(workspace_host, connection.refresh_token)
+-        except DatabricksAppError as exc:
+-            _logger.warning("Databricks token refresh failed for %s: %s", user_id, exc)
++        workspace_host = connection.workspace_host
++        if not _expires_within(connection.token_expires_at, refresh_margin_s):
++            return connection.access_token, workspace_host
++        if not connection.refresh_token:
+             return None
+-        await _run_sync(store.update_tokens, user_id, refreshed)
+-        access_token = refreshed.access_token
+-    return access_token, workspace_host
++        digest = hashlib.sha256(connection.refresh_token.encode()).hexdigest()
++        if not _recently_rejected(user_id, digest):
++            try:
++                refreshed = await client.refresh_token(workspace_host, connection.refresh_token)
++            except DatabricksTokenRejected as exc:
++                _logger.warning("Databricks token refresh rejected for %s: %s", user_id, exc)
++                _rejected_refreshes[user_id] = (digest, time.monotonic())
++            except DatabricksAppError as exc:
++                _logger.warning("Databricks token refresh failed for %s: %s", user_id, exc)
++                return None
++            else:
++                _rejected_refreshes.pop(user_id, None)
++                await _run_sync(store.update_tokens, user_id, refreshed)
++                return refreshed.access_token, workspace_host
++    if raise_on_rejected_refresh:
++        raise DatabricksReconnectRequired(RECONNECT_MESSAGE)
++    return None
++
++
++def _expires_within(expires_at: int | None, margin_s: int) -> bool:
++    return expires_at is not None and expires_at <= now_epoch() + margin_s
++
++
++def _recently_rejected(user_id: str, digest: str) -> bool:
++    rejected = _rejected_refreshes.get(user_id)
++    return (
++        rejected is not None
++        and rejected[0] == digest
++        and time.monotonic() - rejected[1] < _REJECTED_REFRESH_TTL_S
++    )
++
++
++@contextlib.asynccontextmanager
++async def _refresh_lock(user_id: str) -> AsyncIterator[None]:
++    """Hold *user_id*'s refresh lock, waiting without blocking the event loop."""
++    lock = _refresh_locks.setdefault(user_id, threading.Lock())
++    while not lock.acquire(blocking=False):
++        await asyncio.sleep(_REFRESH_LOCK_POLL_S)
++    try:
++        yield
++    finally:
++        lock.release()
+ 
+ 
+ async def resolve_databricks_credential(
+@@ -68,6 +147,7 @@ async def resolve_databricks_credential(
+     store: DatabricksConnectionStore,
+     client: DatabricksAppClient,
+     refresh_margin_s: int = _REFRESH_MARGIN_S,
++    raise_on_rejected_refresh: bool = False,
+ ) -> dict[str, object] | None:
+     """Resolve the Databricks broker payload for *user_id*, or ``None``.
+ 
+@@ -77,9 +157,16 @@ async def resolve_databricks_credential(
+     needs to target the Unity Gateway, or ``None`` when the owner has not linked
+     Databricks. Mirrors
+     :func:`omnigent.server.github_identity.resolve_github_credential`.
++
++    :raises DatabricksReconnectRequired: With *raise_on_rejected_refresh*, when
++        the workspace rejected the stored refresh token.
+     """
+     resolved = await resolve_databricks_token(
+-        user_id, store=store, client=client, refresh_margin_s=refresh_margin_s
++        user_id,
++        store=store,
++        client=client,
++        refresh_margin_s=refresh_margin_s,
++        raise_on_rejected_refresh=raise_on_rejected_refresh,
+     )
+     if resolved is None:
+         return None
+@@ -89,6 +176,4 @@ async def resolve_databricks_credential(
+ 
+ async def _run_sync(func, /, *args, **kwargs):
+     """Run a synchronous store call off the event loop."""
+-    import asyncio
+-
+     return await asyncio.to_thread(lambda: func(*args, **kwargs))
+diff --git a/tests/server/test_databricks_app.py b/tests/server/test_databricks_app.py
+index 42c863aff64bf1a48e4013d381154abcbab3a8b5..3fe1511ee66523295537f3eb77989f23a2602d0a 100644
+--- a/tests/server/test_databricks_app.py
++++ b/tests/server/test_databricks_app.py
+@@ -130,6 +130,23 @@ def test_exchange_and_refresh_fields() -> None:
+     assert rf["grant_type"] == "refresh_token" and rf["refresh_token"] == "rt"
+ 
+ 
++@pytest.mark.parametrize(("status", "rejected"), [(400, True), (401, True), (503, False)])
++async def test_a_refused_refresh_is_told_apart_from_other_failures(
++    status: int, rejected: bool
++) -> None:
++    import httpx
++
++    from omnigent.server.databricks_app import DatabricksTokenRejected
++    from omnigent.server.databricks_app_client import DatabricksAppClient
++
++    client = DatabricksAppClient(
++        _config(), transport=httpx.MockTransport(lambda _request: httpx.Response(status))
++    )
++    with pytest.raises(DatabricksAppError) as raised:
++        await client.refresh_token("https://ws.cloud.databricks.com", "rt")
++    assert isinstance(raised.value, DatabricksTokenRejected) is rejected
++
++
+ def test_token_set_from_payload() -> None:
+     ts = token_set_from_payload(
+         {"access_token": "at", "refresh_token": "rt", "expires_in": 3600, "scope": "all-apis"}
+diff --git a/tests/server/test_databricks_sandbox_owner_identity.py b/tests/server/test_databricks_sandbox_owner_identity.py
+index 4f598f801ab8e6c2dfd3fbc5bb2ec868a055b400..413e6c7ac0a6b001c88fd811d67682de7536b3fc 100644
+--- a/tests/server/test_databricks_sandbox_owner_identity.py
++++ b/tests/server/test_databricks_sandbox_owner_identity.py
+@@ -26,7 +26,13 @@ from omnigent.onboarding.sandboxes.profiles import ProviderSandboxProfile
+ from omnigent.runtime.agent_cache import AgentCache
+ from omnigent.server.app import create_app
+ from omnigent.server.connections_registry import blocking_owner_resolver, connection_providers
+-from omnigent.server.databricks_app import DatabricksConfig, DatabricksTokenSet
++from omnigent.server.databricks_app import (
++    DatabricksAppError,
++    DatabricksConfig,
++    DatabricksTokenRejected,
++    DatabricksTokenSet,
++)
++from omnigent.server.databricks_identity import DatabricksReconnectRequired
+ from omnigent.server.feature_flags import resolve_feature_flags
+ from omnigent.server.managed_hosts import build_owner_launcher, parse_sandbox_config
+ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+@@ -98,6 +104,66 @@ async def test_owner_resolver_refreshes_a_token_that_would_lapse_before_the_next
+     assert await asyncio.to_thread(resolve, "carol") is None
+ 
+ 
++async def test_a_rejected_refresh_asks_the_owner_to_reconnect(db_uri: str) -> None:
++    store = DatabricksConnectionStore(db_uri, _MemoryCipher())
++    _connect(store, "frank", "stale", ttl_s=60)
++    client = SimpleNamespace(
++        refresh_token=AsyncMock(
++            side_effect=DatabricksTokenRejected("Databricks token endpoint returned 400")
++        )
++    )
++    provider = _databricks_provider()
++    assert provider.owner_identity_resolver is not None
++    resolve = blocking_owner_resolver(provider.owner_identity_resolver, store=store, client=client)
++    launcher = DatabricksSandboxLauncher(workspace_host=_WS)
++    launcher.bind_owner_credential(lambda: resolve("frank"))
++
++    # Concurrent launches share the one rejected refresh, and none says "Connect first".
++    results = await asyncio.gather(
++        *(asyncio.to_thread(launcher._resolve_owner) for _ in range(4)), return_exceptions=True
++    )
++
++    assert all(isinstance(result, DatabricksReconnectRequired) for result in results)
++    assert all("Reconnect Databricks" in str(result) for result in results)
++    assert not any("Connect Databricks first" in str(result) for result in results)
++    client.refresh_token.assert_awaited_once_with(_WS, "refresh-frank")
++    # The broker keeps answering "no credential" rather than raising.
++    assert provider.credential_resolver is not None
++    assert await provider.credential_resolver("frank", store=store, client=client) is None
++
++
++async def test_a_failed_refresh_that_is_not_a_rejection_stays_not_connected(db_uri: str) -> None:
++    store = DatabricksConnectionStore(db_uri, _MemoryCipher())
++    _connect(store, "dave", "stale", ttl_s=60)
++    client = SimpleNamespace(
++        refresh_token=AsyncMock(side_effect=DatabricksAppError("returned 503"))
++    )
++    provider = _databricks_provider()
++    assert provider.owner_identity_resolver is not None
++    resolve = blocking_owner_resolver(provider.owner_identity_resolver, store=store, client=client)
++
++    assert await asyncio.to_thread(resolve, "dave") is None
++
++
++async def test_concurrent_requests_share_one_refresh(db_uri: str) -> None:
++    store = DatabricksConnectionStore(db_uri, _MemoryCipher())
++    _connect(store, "erin", "stale", ttl_s=60)
++
++    async def refresh(_host: str, _refresh_token: str) -> DatabricksTokenSet:
++        await asyncio.sleep(0.2)
++        return DatabricksTokenSet("fresh", "r2", now_epoch() + 3600, None, "all-apis")
++
++    client = SimpleNamespace(refresh_token=AsyncMock(side_effect=refresh))
++    provider = _databricks_provider()
++    assert provider.owner_identity_resolver is not None
++    resolve = blocking_owner_resolver(provider.owner_identity_resolver, store=store, client=client)
++
++    payloads = await asyncio.gather(*(asyncio.to_thread(resolve, "erin") for _ in range(4)))
++
++    assert payloads == [{"token": "fresh", "workspace_host": _WS}] * 4
++    client.refresh_token.assert_awaited_once()
++
++
+ def _app(db_uri: str, tmp_path: Path, *, manages_profiles: bool = False, **kwargs: Any) -> FastAPI:
+     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+     sandbox = parse_sandbox_config(
