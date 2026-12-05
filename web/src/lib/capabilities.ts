@@ -417,6 +417,12 @@ export interface ServerInfo {
    */
   open_items?: boolean;
   /**
+   * True when the server's `open_items` feature is off: no item chips, Open items
+   * button or bar, item cards or comment drafts; labels stay plain text. Absent
+   * on older servers (on).
+   */
+  open_items_disabled?: boolean;
+  /**
    * True when the server keeps each user's saved workflows (``/v1/workflows``), which
    * Run a workflow offers; absent on older servers (off).
    */
@@ -904,6 +910,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           session_pull_requests: data.session_pull_requests === true,
           session_journal: data.session_journal === true,
           open_items: data.open_items === true,
+          open_items_disabled: data.open_items_disabled === true,
           workflows: data.workflows === true,
           workflow_sharing: data.workflow_sharing === true,
           space_sharing: data.space_sharing === true,
