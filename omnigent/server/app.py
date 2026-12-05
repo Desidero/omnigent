@@ -470,6 +470,8 @@ class ServerInfoResponse(BaseModel):
     # GET/POST/PATCH /v1/sessions/{id}/open-items and session.open_items.changed;
     # absent on older servers, which clients treat as unsupported.
     open_items: bool = False
+    # The open_items feature is off: no item chips, panel or comments in the web.
+    open_items_disabled: bool = False
     # /v1/workflows, the caller's saved workflows; absent on older servers, which
     # clients treat as unsupported.
     workflows: bool = False
@@ -2975,6 +2977,8 @@ def create_app(
     app.state.branding_snapshot = branding_snapshot
     app.state.picker_curation = picker_curation
     app.state.feature_flags = resolved_feature_flags
+    # Off: no open items routes or capability, and the web shows labels as plain text.
+    open_items_on = resolved_feature_flags.enabled(Feature.OPEN_ITEMS)
     if project_access_provider is None:
         # Only consulted under the Factory gate, which also needs a project store.
         project_access_provider = (
@@ -4577,7 +4581,9 @@ def create_app(
                 is not None,
                 "session_journal": frontend_features[Feature.WORKFLOWS.value]
                 and session_journal.open_store(conversation_store) is not None,
-                "open_items": open_items.open_store(conversation_store) is not None,
+                "open_items": open_items_on
+                and open_items.open_store(conversation_store) is not None,
+                "open_items_disabled": not open_items_on,
                 "workflows": workflows_available,
                 "workflow_sharing": workflows_available
                 and stores_workflow_grants(permission_store),
@@ -4920,17 +4926,18 @@ def create_app(
         prefix="/v1",
         tags=["session_journal"],
     )
-    app.include_router(
-        open_items.create_open_items_router(
-            conversation_store,
-            agent_store=agent_store,
-            agent_cache=agent_cache,
-            auth_provider=auth_provider,
-            permission_store=permission_store,
-        ),
-        prefix="/v1",
-        tags=["open_items"],
-    )
+    if open_items_on:
+        app.include_router(
+            open_items.create_open_items_router(
+                conversation_store,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            ),
+            prefix="/v1",
+            tags=["open_items"],
+        )
     app.include_router(
         workflows.create_workflows_router(
             conversation_store,

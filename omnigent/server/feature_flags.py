@@ -78,6 +78,7 @@ class Feature(StrEnum):
     PULL_REQUESTS_V2 = "pull_requests_v2"
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
+    OPEN_ITEMS = "open_items"
 
 
 class FeatureIntent(StrEnum):
@@ -430,6 +431,19 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Spaces: agent-built web apps beside sessions, their routes and agent tools",
         owner="server",
         review_by_release="0.27.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.OPEN_ITEMS,
+        description=(
+            "Open items: the sys_open_items_* tools, the /v1/sessions/{id}/open-items routes, "
+            "the agents' item-label guidance and the web's item chips, panel and comments. "
+            "Turning it off keeps stored items for when it is turned back on"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+        # Clients probe open_items and open_items_disabled in GET /v1/info.
+        frontend_visible=False,
+        default_enabled=True,
     ),
     FeatureDefinition(
         feature=Feature.QUICK_PICK_PALETTE,
