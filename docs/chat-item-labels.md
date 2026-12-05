@@ -4,7 +4,10 @@ Long sessions often raise several questions, risks or follow-ups in one reply
 and then refer back to them across many short updates. Item labels give each
 one a short tag such as `[Q2]`, and the chat turns later mentions of the tag
 into a preview of the original item, so you don't have to scroll back or ask
-for a recap. There is nothing to turn on.
+for a recap. There is nothing to turn on; a server that sets
+`OMNIGENT_FEATURES=-open_items` turns labels off with
+[open items](open-items.md#turning-open-items-off): agents get no label
+instruction and the chat shows labels as plain text.
 
 ## How agents label items
 
