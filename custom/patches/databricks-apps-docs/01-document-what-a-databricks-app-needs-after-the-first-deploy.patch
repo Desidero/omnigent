@@ -10,8 +10,8 @@ deployment needs next was undocumented or only discoverable from code
 app" section, written against the code at this base:
 
 - how the server config reaches an app, how to tell that it loaded, and
-  which config keys the Apps entry point honours (admins and
-  allowed_domains are not passed through);
+  which config keys the Apps entry point honours (including `admins`,
+  the first admins, with the rest managed on the Members page);
 - smart routing: why it is off on an app, the `routing:` block that
   turns it on (with `router_name: task_v3`, and `routing.router_name` as
   the way to pin a router version or move ahead), who calls the router and
@@ -24,6 +24,9 @@ app" section, written against the code at this base:
 
 Settings are shown through the deployment overlay and the KMS service
 credential option, which is why this series needs both of those series.
+It also needs admin-roster-ui, which makes the Apps entry point pass
+`admins` and `allowed_domains` and adds the Members page admin actions
+the section points to.
 Statements that come from one deployment's experience and cannot be
 checked in this repository (managed MCP URL shapes, the read-only
 catalog failure, the --compute-size resize) are marked as not verified;
@@ -39,12 +42,12 @@ it. Most of it would apply upstream without the overlay examples.
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- deploy/databricks/README.md | 225 +++++++++++++++++++++++++++++++++++-
+ deploy/databricks/README.md | 231 +++++++++++++++++++++++++++++++++++-
  docs/databricks.md          |   7 ++
- 2 files changed, 230 insertions(+), 2 deletions(-)
+ 2 files changed, 236 insertions(+), 2 deletions(-)
 
 diff --git a/deploy/databricks/README.md b/deploy/databricks/README.md
-index ede7c27bd8853f7d87f9598730a025c032bcb3b8..793f978f09dc711bf7118c4197e76d59418d20d3 100644
+index ede7c27bd8853f7d87f9598730a025c032bcb3b8..86535b2b7668497d14e90b091db75e1148ec1bed 100644
 --- a/deploy/databricks/README.md
 +++ b/deploy/databricks/README.md
 @@ -261,7 +261,14 @@ Environment variables read by `src/app.py`:
@@ -63,7 +66,7 @@ index ede7c27bd8853f7d87f9598730a025c032bcb3b8..793f978f09dc711bf7118c4197e76d59
  
  ## Multi-app safety — one bundle, many apps
  
-@@ -395,6 +402,188 @@ and config files named like `server-config.local.yml` beside it, do not show
+@@ -395,6 +402,194 @@ and config files named like `server-config.local.yml` beside it, do not show
  up as uncommitted changes. An `env` value is written into the bundle as it
  is, so the Databricks CLI reads `${...}` inside it as a bundle substitution.
  
@@ -120,12 +123,18 @@ index ede7c27bd8853f7d87f9598730a025c032bcb3b8..793f978f09dc711bf7118c4197e76d59
 +| `native_hook_allow_cache_seconds` | Seconds a native policy hook's allow decision is cached; unset keeps every hook a server round trip. |
 +| `branding`, `default_agent_name`, `restrict_to_agent_names`, `session_title_instructions` | The web UI's branding, the New Chat picker and session titles. |
 +| `automation_trigger_poll_minutes`, `scheduled_task_scheduler`, `recovery_prompt`, `filesystem_attachment_allowed_extensions`, `debug_router_modules` | Passed to the server as for `omnigent server`. |
++| `admins` | The first admins, by the email the Apps proxy sends in `X-Forwarded-Email`. Each is admin from their first page load; make everyone else admin under Settings > Members ([Admins](../../docs/admins.md)). |
++| `allowed_domains` | Passed to the server, but only OIDC sign-in reads it, so it has no effect behind the Apps proxy. |
 +
 +Not honoured here, although the Docker entry point reads them from the same
-+file: `admins` and `allowed_domains` (the Apps entry point does not pass them
-+to the server), and `database_uri`, `artifact_location`, `artifact_store_uri`,
-+`host` and `port` (an app takes those from its Lakebase and volume resources
-+and from `DATABRICKS_APP_PORT`).
++file: `database_uri`, `artifact_location`, `artifact_store_uri`, `host` and
++`port` (an app takes those from its Lakebase and volume resources and from
++`DATABRICKS_APP_PORT`).
++
++An app's `~/.omnigent` does not survive a redeploy, so the `<data_dir>/admins`
++file is no place for its admins: list the first ones under `admins:` and keep
++the rest in the database through the Members page. A user appears there once
++they have opened the app.
 +
 +### Smart routing
 +
@@ -252,7 +261,7 @@ index ede7c27bd8853f7d87f9598730a025c032bcb3b8..793f978f09dc711bf7118c4197e76d59
  ## Server-managed Databricks Sandboxes
  
  The `databricks` sandbox provider runs managed sessions (`host_type: "managed"`, or
-@@ -419,8 +608,19 @@ sandbox:
+@@ -419,8 +614,19 @@ sandbox:
      proxy_bearer: true                 # only behind the Databricks Apps OAuth proxy
      inactivity_timeout_s: 3600         # optional idle stop; resumed on the next turn
      sandbox_id_prefix: omnigent        # optional
@@ -272,7 +281,7 @@ index ede7c27bd8853f7d87f9598730a025c032bcb3b8..793f978f09dc711bf7118c4197e76d59
  `workspace_host` is the workspace Sandboxes run in; a user connected to any other
  workspace is refused, so their existing Sandboxes are never lost track of. With `proxy_bearer: true`,
  the Sandbox's `omnigent` must include proxy-bearer support, so pin it with a
-@@ -431,12 +631,22 @@ image's built-in copy is older than the server.
+@@ -431,12 +637,22 @@ image's built-in copy is older than the server.
  app integration](https://docs.databricks.com/aws/en/integrations/enable-disable-oauth)
  with the redirect URL `<server_url>/v1/connections/databricks/callback` and the
  scopes `all-apis offline_access` (see
@@ -296,7 +305,7 @@ index ede7c27bd8853f7d87f9598730a025c032bcb3b8..793f978f09dc711bf7118c4197e76d59
  **Credential store on an App (AWS KMS).** A Databricks App has no AWS identity,
  so the KMS backend cannot find credentials on its own. Create a Unity Catalog
  service credential that wraps an IAM role allowed `kms:Encrypt` and
-@@ -449,6 +659,17 @@ for short-lived AWS credentials and renews them before they expire; no helper
+@@ -449,6 +665,17 @@ for short-lived AWS credentials and renews them before they expire; no helper
  script, AWS config file or static key is involved. Details:
  [CREDENTIAL_STORE.md](../../designs/CREDENTIAL_STORE.md#databricks-identity--kms-unity-catalog-service-credential).
  

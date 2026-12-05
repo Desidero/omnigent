@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Sat, 5 Dec 2026 00:27:24 +0000
+Subject: [PATCH] fix(databricks): pass the config's admins and allowed_domains
+ to the app
+
+`omnigent server` and the Docker entry point read `admins:` and
+`allowed_domains:` from the server config and hand them to create_app.
+The Databricks Apps entry point did not, so a deployment could not name
+an admin in its config. An app's data directory does not survive a
+redeploy either, so the `<data_dir>/admins` file is no durable
+alternative: there was no lasting way to make anyone admin on an app.
+
+Read both keys the same way the other entry points do.
+
+Not upstream yet: not proposed, and there is no contribution branch for
+it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+Docs: none (entry point now reads the documented admins: key like the others; docs/admins.md follows in the next patch)
+---
+ deploy/databricks/src/app.py                    |  4 ++++
+ .../test_databricks_app_sandbox_config.py       | 17 +++++++++++++++++
+ 2 files changed, 21 insertions(+)
+
+diff --git a/deploy/databricks/src/app.py b/deploy/databricks/src/app.py
+index 09a5cdcf81b78ce079f09a3e569e546d363c414e..a5c1d7e6c7e6e0ea71937f581acf9b329c27b0b6 100644
+--- a/deploy/databricks/src/app.py
++++ b/deploy/databricks/src/app.py
+@@ -345,6 +345,10 @@ try:
+         auth_provider=auth_provider,
+         policy_modules=cfg.get("policy_modules"),
+         debug_router_modules=config_str_list(cfg.get("debug_router_modules")),
++        # The config roster, as `omnigent server` reads it. An app's data dir
++        # does not survive a redeploy, so this is its only durable admin list.
++        admins=config_str_list(cfg.get("admins")),
++        allowed_domains=config_str_list(cfg.get("allowed_domains")),
+         server_config=cfg,
+         sandbox_config=sandbox_config,
+         databricks_config=databricks_config,
+diff --git a/tests/deploy/test_databricks_app_sandbox_config.py b/tests/deploy/test_databricks_app_sandbox_config.py
+index 645484120d008dd748c39baa5e0a34482ee18167..5bc936e35e0a2abb9a42092f52e3e356c141f978 100644
+--- a/tests/deploy/test_databricks_app_sandbox_config.py
++++ b/tests/deploy/test_databricks_app_sandbox_config.py
+@@ -110,6 +110,23 @@ def test_invalid_sandbox_section_fails_startup(
+     sys.modules.pop(_APP_MODULE, None)
+ 
+ 
++def test_admins_and_allowed_domains_reach_create_app(
++    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
++) -> None:
++    """The config roster reaches ``create_app``, as ``omnigent server`` passes it."""
++    exit_codes = request.getfixturevalue("boot_exit_codes")
++    create_app = _boot_with_config(
++        monkeypatch,
++        tmp_path,
++        {"admins": ["boot@example.com"], "allowed_domains": ["example.com"]},
++    )
++
++    assert exit_codes == []
++    kwargs = create_app.call_args.kwargs
++    assert kwargs["admins"] == ["boot@example.com"]
++    assert kwargs["allowed_domains"] == ["example.com"]
++
++
+ def test_databricks_account_connection_reaches_create_app(
+     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+ ) -> None:
