@@ -1,7 +1,7 @@
 # databricks-apps-docs
 
-Needs: deploy-overlay, kms-uc-service-credential
-Covers: ba40ff35fd3453f0
+Needs: deploy-overlay, kms-uc-service-credential, admin-roster-ui
+Covers: 8e10b5ac126d11c4
 
 Documentation only: what a Databricks App needs after the first deploy. How the
 server config and the MCP registry reach the app, which config keys the Apps
@@ -10,7 +10,9 @@ connection and its credential store (with an upgrade note for an app that
 reached KMS through its own AWS config), sharing defaults, that sessions need
 a host, telemetry, and deploy practicalities. The routing example uses
 `router_name: task_v3`. Needs `deploy-overlay` and
-`kms-uc-service-credential`, whose settings it uses.
+`kms-uc-service-credential`, whose settings it uses, and `admin-roster-ui`,
+which makes the entry point honour `admins` and adds the Members page admin
+actions it points to.
 
 - **Turn on:** nothing to turn on.
 - **Docs:** [Configuring the app](../../deploy/databricks/README.md#configuring-the-app)
@@ -21,7 +23,7 @@ a host, telemetry, and deploy practicalities. The routing example uses
 
 - `deploy/databricks/README.md` has a "Configuring the app" section (anchor `#configuring-the-app`) that `docs/databricks.md` links to, and its env var table lists the optional variables the section uses.
 - Its examples set everything through the deployment overlay (`host`, `extras`, `env`, `secret_env`, `files`) and name `OMNIGENT_CREDENTIAL_KMS_UC_SERVICE_CREDENTIAL`, so the text is only correct on top of `deploy-overlay` and `kms-uc-service-credential`.
-- The section describes the code at the series' base: the config keys the Apps entry point honours (`admins` and `allowed_domains` are not passed through), when smart routing is on, the five `sandbox.databricks` keys and the account connection's callback path. Re-check these against the code when the base moves.
+- The section describes the code at the series' base: the config keys the Apps entry point honours (`admins` and `allowed_domains` are passed through, as `admin-roster-ui` makes them; `admins` is listed as the app's durable admin roster, and `allowed_domains` as having no effect behind the Apps proxy), when smart routing is on, the five `sandbox.databricks` keys and the account connection's callback path. Re-check these against the code when the base moves.
 - Statements that come from one deployment's experience and cannot be checked in this repository (managed MCP URL shapes, the read-only catalog failure, the `--compute-size` resize) stay marked as not verified. Those checked on a running app (the app's service principal calling the routing API with routed sub-agents, the app role creating its own schema) are marked verified, from https://github.com/Desidero/omnigent/issues/50.
 - The routing example sets `router_name: task_v3`, and the text names `routing.router_name` as the way to pin a router version or move ahead; the default it states (`task_v1`) is the base's `DEFAULT_ROUTER_NAME`.
 - The credential-store text has an upgrade note: an app moving from its own AWS config and helper to `OMNIGENT_CREDENTIAL_KMS_UC_SERVICE_CREDENTIAL` must set that variable, and the server warns at startup when it is missing on an App. It names no earlier variable.
