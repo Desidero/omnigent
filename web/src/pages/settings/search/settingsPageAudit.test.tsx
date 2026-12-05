@@ -227,12 +227,14 @@ const ROUTES: readonly SettingsRoute[] = [
     body: SHARING_BODY,
   },
   {
-    url: "/auth/users",
+    url: "/v1/admin/users",
     body: {
       users: [
         {
           id: "alice",
+          kind: "user",
           is_admin: true,
+          admin_source: "database",
           created_at: 1_780_000_000,
           last_login_at: null,
           has_password: true,
