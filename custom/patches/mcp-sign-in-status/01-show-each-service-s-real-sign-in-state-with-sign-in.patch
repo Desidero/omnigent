@@ -1,0 +1,1127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Sat, 5 Dec 2026 00:50:44 +0000
+Subject: [PATCH] feat(mcp-registry): show each service's real sign-in state,
+ with Sign in
+
+Settings -> MCP showed "Connected" whenever a credential row existed (or
+always, for `auth: none`), so a user whose token had lapsed, or whose
+shared GitHub or Databricks connection was revoked, saw "Connected",
+pressed Test connection and got a failure with no way forward. A
+`databricks` or `github` service had no sign-in control on its card at
+all, only a link to another settings page, and a failed test said to
+reconnect without offering to.
+
+The catalog now reports `status` for the caller: `connected`,
+`sign_in_required`, `not_needed` (`auth: none`), `unavailable` (a
+`github`/`databricks` service on a server without that connection) or
+`error`, with a short `status_detail`, and the connected Databricks
+workspace in `workspace_host`. It is read from the stored account's
+metadata; an account whose access token has expired is refreshed the
+way a call would refresh it (bounded to 15 seconds, one refresh per
+account at a time), so a refused refresh reads as `sign_in_required`.
+The MCP service itself is never contacted, and nothing secret is
+returned. `connected` stays, true for `connected` and `not_needed`.
+
+A failed connection test that signing in again can fix (no stored
+account, a refused refresh, HTTP 401 from the service) carries
+`sign_in_required: true` in its body, still as 400 or 502, never 401.
+
+The Settings card shows the state with a dot and the reason, and a
+Sign in button that goes straight to the flow: the generic OAuth
+connect, the shared GitHub connect, or the Databricks connect with a
+workspace field (filled in when signing in again). A test that fails
+for want of sign-in turns the card into "Sign in needed" with that
+button; other failures read "Error" with the reason and keep Test. The
+card wraps on phone widths. The launch picker uses the same labels and
+keeps a service whose sign-in is not set up off.
+
+Docs: designs/MCP_REGISTRY_API.md (catalog fields, test failure body),
+examples/mcp-registry/README.md ("Sign-in status"), and
+`managed-mcp-status` in feature-map/composer.md.
+
+Tested with unit tests of the status derivation and the test route, and
+component tests of the card and picker; not run in a browser or against
+a real provider.
+
+Not upstream yet: not proposed, no contribution branch. No open upstream
+issue or pull request covers the registry's status; the nearest are
+https://github.com/omnigent-ai/omnigent/issues/15475 (a 403 state for
+host MCP servers) and
+https://github.com/omnigent-ai/omnigent/pull/12654 (sign-in for host
+harness MCP servers).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ designs/MCP_REGISTRY_API.md                   |  35 ++-
+ examples/mcp-registry/README.md               |  13 ++
+ feature-map/composer.md                       |  19 ++
+ omnigent/server/mcp_registry.py               |  96 +++++++-
+ omnigent/server/routes/mcp_registry.py        |  31 ++-
+ .../sessions/test_mcp_registry_connections.py |   2 +-
+ tests/server/test_mcp_registry.py             | 116 ++++++++++
+ web/src/components/McpRegistry.test.tsx       | 125 +++++++++++
+ web/src/components/McpRegistry.tsx            | 206 +++++++++++++-----
+ web/src/lib/mcpRegistry.ts                    |  24 +-
+ web/src/lib/mcpRegistrySignIn.ts              |  43 ++++
+ web/src/pages/settings/search/catalog/mcp.ts  |   6 +-
+ 12 files changed, 633 insertions(+), 83 deletions(-)
+ create mode 100644 web/src/lib/mcpRegistrySignIn.ts
+
+diff --git a/designs/MCP_REGISTRY_API.md b/designs/MCP_REGISTRY_API.md
+index 63d623792ac0130bd24f5c5fbf84a003b40e2567..381415f221acec4aac41f7a97c338d935391f4b6 100644
+--- a/designs/MCP_REGISTRY_API.md
++++ b/designs/MCP_REGISTRY_API.md
+@@ -84,13 +84,30 @@ Example catalog entry:
+   "auth": "oauth",
+   "connected": true,
+   "tools": ["read_ticket"],
+-  "connect_provider": "mcp-tracker"
++  "connect_provider": "mcp-tracker",
++  "status": "connected",
++  "status_detail": null,
++  "workspace_host": null
+ }
+ ```
+ 
+-`auth` is `none`, `bearer`, `oauth`, `github` or `databricks`. `connected` means a
+-connection record exists (or auth is unnecessary), not that all tool calls will
+-succeed. The test endpoint lists tools; it does not prove invocation permissions.
++`auth` is `none`, `bearer`, `oauth`, `github` or `databricks`. `status` is the
++caller's sign-in state, read from the stored account:
++
++| `status` | Meaning |
++| --- | --- |
++| `connected` | An account is stored and its access token is unexpired, or was just refreshed. |
++| `sign_in_required` | No account is stored, or its expired token could not be refreshed. |
++| `not_needed` | `auth: none`. |
++| `unavailable` | `github`/`databricks` whose connection is not configured on the server. |
++| `error` | The refresh failed for another reason (timeout, provider unreachable). |
++
++An expired token is refreshed during the catalog read, as a call would refresh
++it, within 15 seconds; the MCP service itself is never contacted. `status_detail`
++is a short reason or null. `workspace_host` is the user's connected Databricks
++workspace for `auth: databricks`, null otherwise. `connected` is true for
++`connected` and `not_needed`; it does not mean that all tool calls will succeed.
++The test endpoint lists tools; it does not prove invocation permissions.
+ No URLs, access tokens or refresh tokens are returned. Bearer tokens must be
+ nonempty, at most 16,000 characters and contain no whitespace.
+ 
+@@ -111,12 +128,16 @@ These routes exist only for configured generic OAuth entries. Prefer the registr
+ `DELETE .../connection` endpoint for disconnect: it also clears pending OAuth
+ authorization. Neither endpoint revokes the provider's grant. An already-authorized
+ call may finish, and an OAuth callback already exchanging its code can still save
+-a connection afterward. For `github`/`databricks`, manage the shared connection through
+-its existing provider routes/UI; MCP Settings links there.
++a connection afterward. For `github`/`databricks`, the shared connection is made through
++its existing provider routes (`/v1/connections/{github|databricks}/connect`);
++MCP Settings starts that flow from its Sign in button and links to the provider UI.
+ 
+ Unknown/disallowed service lookups return 404. Unsupported connection operations
+ return 400; the test endpoint returns 400 for missing/invalid connection state and
+-502 for upstream failures. Schema validation normally returns 422. REST errors
++502 for upstream failures. When signing in again can fix the failure (no stored
++account, a refused refresh, or HTTP 401 from the service), the body is
++`{"detail": ..., "sign_in_required": true}`; the status stays 400 or 502, never
++401. Schema validation normally returns 422. REST errors
+ use either FastAPI `{"detail": ...}` or the existing application
+ `{"error": {"code": ..., "message": ...}}` envelope.
+ 
+diff --git a/examples/mcp-registry/README.md b/examples/mcp-registry/README.md
+index bd9b03bf2f395b5b4f3684d792cfd8ad82e82b98..02d36373430a2e6326e3d2f67207a90631305f62 100644
+--- a/examples/mcp-registry/README.md
++++ b/examples/mcp-registry/README.md
+@@ -308,6 +308,19 @@ port or base path changes, start the provider with `--redirect-uri <callback>`.
+ Disconnected Databricks services ask for a workspace URL in the launch picker
+ before opening the existing Databricks OAuth flow.
+ 
++**Sign-in status.** Settings → MCP and the launch picker show each service's
++state for the signed-in user, read from the account the server holds:
++**Connected**, **Sign in needed**, **No sign-in needed** (`auth: none`),
++**Unavailable** (`github` or `databricks` when that connection is not set up on
++the server) or **Error** (the check itself failed). A stored account whose
++access token has expired is refreshed first, so a refresh the provider refuses
++reads as Sign in needed; the MCP service is not contacted. **Sign in** goes
++straight to the service's flow: the generic OAuth flow, the shared GitHub
++connection, or the Databricks connection with a workspace field (filled in with
++the connected workspace when signing in again). A **Test connection** that fails
++because the credential is missing or rejected (HTTP 401) offers Sign in; other
++failures, such as HTTP 403, read Error with the reason.
++
+ Personal bearer/OAuth connections require the existing KMS or Vault cipher;
+ there is no plaintext fallback. Connections are scoped to workspace and user.
+ 
+diff --git a/feature-map/composer.md b/feature-map/composer.md
+index 28909c749c48d374369c9baaf9eb0f3686b9e75f..1051ef6579ecf30dccdcdab6814fb4fa64ac6a21 100644
+--- a/feature-map/composer.md
++++ b/feature-map/composer.md
+@@ -165,6 +165,13 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
+ - `managed-mcp-sign-in`: selecting an unconnected service opens inline sign-in;
+   selection and launch wait for success. States: connected, pending, cancelled,
+   failed, popup blocked, Databricks workspace prompt, bearer token needed.
++- `managed-mcp-status`: each managed service shows the caller's own sign-in
++  state, in **Settings → MCP** and the picker, from the account the server holds
++  (an expired token is refreshed first), never "Connected" for a configured
++  service alone. States: Connected, Sign in needed (with **Sign in**),
++  No sign-in needed, Unavailable (the server has no such sign-in set up), Error.
++  A **Test connection** that fails because the credential is missing or rejected
++  turns into Sign in needed with **Sign in**; other failures read Error.
+ - `slash-menu`: typing `/` opens commands and skills with keyboard navigation.
+   Rows show a one-line description. When the pointer or keyboard highlight rests
+   on a cut-off row for 400 ms, a scrollable tooltip shows the full text;
+@@ -964,6 +971,18 @@ composer with its prompt`).
+   Repeat with popup cancellation: expect an error, an unchecked service, and a
+   usable retry. Launch on a host and a sandbox with the selected service and
+   confirm its tools are available on the first turn.
++- **`managed-mcp-status`, Settings → MCP:** component coverage in
++  `web/src/components/McpRegistry.test.tsx` (`MCP sign-in state`); the server's
++  derivation in `tests/server/test_mcp_registry.py`
++  (`test_account_status_comes_from_the_stored_account_not_the_configuration`,
++  `test_failed_connection_test_says_when_signing_in_fixes_it`). Manually, at
++  desktop and phone widths: open **Settings → MCP** without any account and
++  expect **Sign in needed** and a **Sign in** button on OAuth and GitHub
++  services, a workspace field and **Sign in** on Databricks services, and
++  **No sign-in needed** on `auth: none`. Sign in and expect **Connected** on
++  return. Disconnect or revoke the account outside Omnigent, click **Test
++  connection**, and expect the failure message with **Sign in** in place of
++  the test.
+ - **`new-command`:**
+   `tests/browser_ui/chat/test_slash_menu.py::test_new_command_opens_landing_in_current_project`
+   covers Enter, Tab then Enter, and clicking the command, with first-class,
+diff --git a/omnigent/server/mcp_registry.py b/omnigent/server/mcp_registry.py
+index fe3a7a47921af8a3d1e09cb1d53d01f53ec0a6e3..46bf62b90921742072acb1a4d54c3b023adc4509 100644
+--- a/omnigent/server/mcp_registry.py
++++ b/omnigent/server/mcp_registry.py
+@@ -39,6 +39,19 @@ class McpUpstreamError(ConnectionError):
+         self.status_code = status_code
+ 
+ 
++class McpSignInRequired(ConnectionError):
++    """The caller has no usable credential for the service and must sign in (again)."""
++
++
++#: A caller's sign-in state for one service, as the catalog reports it.
++McpAccountStatus = Literal["connected", "sign_in_required", "not_needed", "unavailable", "error"]
++
++_PROVIDER_LABELS = {"github": "GitHub", "databricks": "Databricks"}
++
++# Bounds the token refresh a status check may make, so one slow provider cannot stall the catalog.
++_STATUS_CHECK_TIMEOUT_S = 15
++
++
+ def _upstream_error(exc: Exception) -> McpUpstreamError:
+     # MCP's task groups wrap HTTP failures, sometimes alongside closed-stream errors.
+     errors = [exc]
+@@ -211,22 +224,86 @@ class McpRegistry:
+             )
+         return service.auth == "none"
+ 
++    def _stored_account(
++        self, service: McpService, user_id: str, app_state: Any
++    ) -> tuple[float | None, str | None] | None:
++        """The stored account's access-token expiry and workspace, from metadata only.
++
++        ``None`` when the caller has no stored account. Blocking store read; nothing is decrypted.
++        """
++        if service.auth in _PROVIDER_LABELS:
++            connection = getattr(app_state, f"{service.auth}_store").get(user_id)
++            if connection is None:
++                return None
++            return connection.token_expires_at, getattr(connection, "workspace_host", None)
++        assert self.store is not None
++        stored = self.store.get(user_id, f"mcp:{service.id}")
++        if stored is None:
++            return None
++        expiry = stored.metadata.get("expires_at") if service.oauth else None
++        return (float(expiry) if expiry is not None else None), None
++
++    async def account_status(
++        self, service: McpService, user_id: str, app_state: Any
++    ) -> tuple[McpAccountStatus, str | None, str | None]:
++        """The caller's sign-in state for *service*: ``(status, detail, workspace_host)``.
++
++        Read from the stored account. One whose access token has expired is refreshed as a
++        call would refresh it, so a lapsed sign-in reads as ``sign_in_required``. The MCP
++        service itself is never contacted. ``workspace_host`` is the connected Databricks
++        workspace, for signing in again.
++        """
++        if service.auth == "none":
++            return "not_needed", None, None
++        label = _PROVIDER_LABELS.get(service.auth)
++        if label and getattr(app_state, f"{service.auth}_store", None) is None:
++            return "unavailable", f"{label} sign-in is not set up on this server.", None
++        stored = await asyncio.to_thread(self._stored_account, service, user_id, app_state)
++        if stored is None:
++            return "sign_in_required", None, None
++        expires_at, workspace_host = stored
++        if expires_at is None or float(expires_at) > time.time():
++            return "connected", None, workspace_host
++        try:
++            async with asyncio.timeout(_STATUS_CHECK_TIMEOUT_S):
++                await self.token(service, user_id, app_state)
++        except McpSignInRequired as exc:
++            return "sign_in_required", str(exc), workspace_host
++        except Exception as exc:  # noqa: BLE001 — a failed check must not fail the catalog
++            _logger.warning(
++                "Registry MCP sign-in check failed service=%s error=%s",
++                service.id,
++                type(exc).__name__,
++            )
++            return "error", "Couldn't check the sign-in. Test the connection to retry.", None
++        return "connected", None, workspace_host
++
+     async def token(self, service: McpService, user_id: str, app_state: Any) -> str | None:
+         if service.auth == "none":
+             return None
+-        if service.auth in {"github", "databricks"}:
++        from omnigent.db.db_models import current_workspace_id
++
++        if service.auth in _PROVIDER_LABELS:
+             from omnigent.server.connections_registry import connection_providers
+ 
++            label = _PROVIDER_LABELS[service.auth]
+             provider = next(p for p in connection_providers() if p.name == service.auth)
+             store = getattr(app_state, f"{provider.name}_store", None)
+             client = getattr(app_state, f"{provider.name}_client", None)
+             if store is None or provider.credential_resolver is None:
+-                raise ConnectionError(f"Connect {provider.name} in Sandbox Integrations")
+-            payload = await provider.credential_resolver(user_id, store=store, client=client)
++                raise ConnectionError(f"{label} sign-in is not set up on this server.")
++            # One refresh at a time per account: a status check and a call can race.
++            key = (current_workspace_id(), user_id, f"provider:{provider.name}")
++            async with self._locks.setdefault(key, asyncio.Lock()):
++                payload = await provider.credential_resolver(user_id, store=store, client=client)
+             if not payload or not isinstance(payload.get("token"), str):
+-                raise ConnectionError(f"Reconnect {provider.name} in Sandbox Integrations")
++                if await asyncio.to_thread(store.get, user_id) is None:
++                    raise McpSignInRequired(f"Connect your {label} account in Settings > MCP.")
++                raise McpSignInRequired(
++                    f"Your {label} sign-in has expired or was revoked. "
++                    "Reconnect it in Settings > MCP."
++                )
+             return payload["token"]
+-        from omnigent.db.db_models import current_workspace_id
+ 
+         assert self.store is not None
+         key = (current_workspace_id(), user_id, service.id)
+@@ -236,12 +313,12 @@ class McpRegistry:
+                 self.store.get, user_id, f"mcp:{service.id}", with_secret=True
+             )
+             if conn is None or not conn.secret or not conn.secret.get("access_token"):
+-                raise ConnectionError("Connect this MCP account in Settings > MCP")
++                raise McpSignInRequired("Connect this MCP account in Settings > MCP")
+             expiry = conn.metadata.get("expires_at")
+             if service.oauth and expiry is not None and float(expiry) <= time.time() + 30:
+                 refresh = conn.secret.get("refresh_token")
+                 if not refresh:
+-                    raise ConnectionError("Reconnect this MCP account in Settings > MCP")
++                    raise McpSignInRequired("Reconnect this MCP account in Settings > MCP")
+                 tokens = await self.exchange(
+                     service, {"grant_type": "refresh_token", "refresh_token": refresh}
+                 )
+@@ -258,7 +335,7 @@ class McpRegistry:
+                 except SecretTooLargeError as exc:
+                     raise ConnectionError(str(exc)) from None
+                 if not updated:
+-                    raise ConnectionError("MCP account disconnected")
++                    raise McpSignInRequired("MCP account disconnected")
+                 return str(tokens["access_token"])
+             return str(conn.secret["access_token"])
+ 
+@@ -295,6 +372,9 @@ class McpRegistry:
+             raise ConnectionError(
+                 "MCP authorization could not reach the provider; try again"
+             ) from None
++        if response.status_code in {400, 401}:
++            # OAuth reports an expired or revoked grant as invalid_grant (HTTP 400).
++            raise McpSignInRequired("MCP authorization failed; reconnect the account")
+         if response.status_code != 200:
+             raise ConnectionError("MCP authorization failed; reconnect the account")
+         try:
+diff --git a/omnigent/server/routes/mcp_registry.py b/omnigent/server/routes/mcp_registry.py
+index 489fc9921f62291bf1ca9556b6cfb0de7ef6e950..f0a429f4c552c66aa03c319c939f24d037918b9b 100644
+--- a/omnigent/server/routes/mcp_registry.py
++++ b/omnigent/server/routes/mcp_registry.py
+@@ -7,10 +7,16 @@ from bisect import bisect_right
+ from typing import Any
+ 
+ from fastapi import APIRouter, HTTPException, Query, Request, Response
++from fastapi.responses import JSONResponse
+ from pydantic import BaseModel, Field
+ 
+ from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
+-from omnigent.server.mcp_registry import McpOAuthHooks, McpRegistry, McpUpstreamError
++from omnigent.server.mcp_registry import (
++    McpOAuthHooks,
++    McpRegistry,
++    McpSignInRequired,
++    McpUpstreamError,
++)
+ from omnigent.server.routes._auth_helpers import require_user
+ from omnigent.server.routes.connections_base import ConnectionError, create_connection_router
+ from omnigent.stores.credential_store.secret_cipher import SecretTooLargeError
+@@ -20,6 +26,13 @@ class ConnectMcpToken(BaseModel):
+     token: str = Field(min_length=1, max_length=16000, repr=False)
+ 
+ 
++def _sign_in_required(status_code: int, detail: str) -> JSONResponse:
++    """A failed test that signing in again can fix; never 401, which signs the caller out."""
++    return JSONResponse(
++        status_code=status_code, content={"detail": detail, "sign_in_required": True}
++    )
++
++
+ def create_mcp_registry_router(
+     registry: McpRegistry, auth_provider: AuthProvider | None
+ ) -> APIRouter:
+@@ -49,9 +62,10 @@ def create_mcp_registry_router(
+         page = ids[start : start + limit]
+         for service_id in page:
+             entry = registry.services[service_id]
+-            connected = await asyncio.to_thread(
+-                registry.connected, entry, user_id, request.app.state
++            status, status_detail, workspace_host = await registry.account_status(
++                entry, user_id, request.app.state
+             )
++            connected = status in {"connected", "not_needed"}
+             data.append(
+                 {
+                     "id": entry.id,
+@@ -61,6 +75,9 @@ def create_mcp_registry_router(
+                     "connected": connected,
+                     "tools": entry.tools,
+                     "connect_provider": f"mcp-{entry.id}" if entry.oauth else entry.auth,
++                    "status": status,
++                    "status_detail": status_detail,
++                    "workspace_host": workspace_host,
+                 }
+             )
+         return {
+@@ -101,12 +118,16 @@ def create_mcp_registry_router(
+         await asyncio.to_thread(registry.store.delete, user_id, f"mcp-pending:{entry.id}")
+         return {"disconnected": True}
+ 
+-    @router.post("/mcp-registry/services/{service_id}/test")
+-    async def test_connection(request: Request, service_id: str) -> dict[str, Any]:
++    @router.post("/mcp-registry/services/{service_id}/test", response_model=None)
++    async def test_connection(request: Request, service_id: str) -> dict[str, Any] | JSONResponse:
+         entry = service(request, service_id)
+         try:
+             tools = await registry.execute(entry.id, user(request), request.app.state)
++        except McpSignInRequired as exc:
++            return _sign_in_required(400, str(exc))
+         except McpUpstreamError as exc:
++            if exc.status_code == 401 and entry.auth != "none":
++                return _sign_in_required(502, str(exc))
+             raise HTTPException(502, str(exc)) from None
+         except ConnectionError as exc:
+             raise HTTPException(400, str(exc)) from exc
+diff --git a/tests/e2e_ui/sessions/test_mcp_registry_connections.py b/tests/e2e_ui/sessions/test_mcp_registry_connections.py
+index eec1493218984144a10f4f6f9a02078359f4ebe0..e9559efd186b6bd0674665e120a893f40cc3ccbb 100644
+--- a/tests/e2e_ui/sessions/test_mcp_registry_connections.py
++++ b/tests/e2e_ui/sessions/test_mcp_registry_connections.py
+@@ -58,7 +58,7 @@ def test_managed_mcp_account_controls(page: Page, live_server: str) -> None:
+     page.get_by_test_id("settings-nav-mcp").click()
+     expect(page).to_have_url(f"{live_server}/settings/mcp")
+     expect(page.get_by_role("heading", name="Managed MCP services")).to_be_visible()
+-    page.get_by_role("button", name="Connect", exact=True).click()
++    page.get_by_role("button", name="Sign in", exact=True).click()
+     expect(page).to_have_url(callback_url)
+     expect(page.get_by_role("heading", name="Managed MCP services")).to_be_visible()
+     if directory := os.environ.get("E2E_SCREENSHOT_DIR"):
+diff --git a/tests/server/test_mcp_registry.py b/tests/server/test_mcp_registry.py
+index dda9b6ec219a4796a35a19e92df9af4fb153ea3d..2d632d666d37a6337277cd3e8d533dd6852928d5 100644
+--- a/tests/server/test_mcp_registry.py
++++ b/tests/server/test_mcp_registry.py
+@@ -5,6 +5,7 @@ from __future__ import annotations
+ import asyncio
+ import json
+ import threading
++import time
+ from builtins import ExceptionGroup
+ from contextlib import asynccontextmanager
+ from types import SimpleNamespace
+@@ -21,6 +22,7 @@ from omnigent.server.mcp_registry import (
+     McpRegistry,
+     McpRegistryConfig,
+     McpService,
++    McpSignInRequired,
+     McpUpstreamError,
+ )
+ from omnigent.server.routes.connections_base import ConnectionError
+@@ -810,3 +812,117 @@ async def test_refresh_locks_release_after_waiters_finish_or_cancel(registry, mo
+     await asyncio.sleep(0)
+     gc.collect()
+     assert not registry._locks
++
++
++def _databricks_state(registry, *, expires_at, client=None):
++    from omnigent.connections.databricks import DatabricksConnectionStore
++    from omnigent.server.databricks_app import DatabricksTokenSet
++
++    store = DatabricksConnectionStore(registry.store.storage_location, _FakeCipher())
++    if expires_at is not None:
++        store.upsert(
++            "alice",
++            workspace_host="https://workspace.example.test",
++            databricks_user="alice@example.test",
++            databricks_user_id="1",
++            tokens=DatabricksTokenSet("dbx-token", "dbx-refresh", expires_at, None, "all-apis"),
++        )
++    return SimpleNamespace(databricks_store=store, databricks_client=client)
++
++
++@pytest.mark.asyncio
++async def test_account_status_comes_from_the_stored_account_not_the_configuration(
++    registry, monkeypatch
++):
++    from omnigent.server.databricks_app import DatabricksAppError
++
++    status = registry.account_status
++    assert await status(service(auth="none"), "alice", SimpleNamespace()) == (
++        "not_needed",
++        None,
++        None,
++    )
++    bearer = service()
++    assert (await status(bearer, "alice", SimpleNamespace()))[0] == "sign_in_required"
++    registry.store.upsert("alice", "mcp:tracker", secret={"access_token": "t"}, metadata={})
++    assert (await status(bearer, "alice", SimpleNamespace()))[0] == "connected"
++
++    databricks = service(auth="databricks")
++    unavailable = await status(databricks, "alice", SimpleNamespace(databricks_store=None))
++    assert unavailable == ("unavailable", "Databricks sign-in is not set up on this server.", None)
++    missing = _databricks_state(registry, expires_at=None)
++    assert await status(databricks, "alice", missing) == ("sign_in_required", None, None)
++    valid = _databricks_state(registry, expires_at=int(time.time()) + 3600)
++    assert await status(databricks, "alice", valid) == (
++        "connected",
++        None,
++        "https://workspace.example.test",
++    )
++    # An expired token is refreshed as a call would; a refused refresh needs a new sign-in.
++    client = SimpleNamespace(refresh_token=AsyncMock(side_effect=DatabricksAppError("expired")))
++    lapsed = _databricks_state(registry, expires_at=1, client=client)
++    state, detail, workspace = await status(databricks, "alice", lapsed)
++    assert (state, workspace) == ("sign_in_required", "https://workspace.example.test")
++    assert "expired or was revoked" in detail
++    client.refresh_token.assert_awaited_once()
++
++    oauth = service(
++        auth="oauth",
++        oauth={
++            "authorize_url": "https://auth.example.test/authorize",
++            "token_url": "https://auth.example.test/token",
++            "client_id": "demo",
++        },
++    )
++    registry.store.upsert(
++        "alice",
++        "mcp:tracker",
++        secret={"access_token": "old", "refresh_token": "refresh"},
++        metadata={"expires_at": 0},
++    )
++    monkeypatch.setattr(
++        registry, "exchange", AsyncMock(side_effect=ConnectionError("provider unreachable"))
++    )
++    assert (await status(oauth, "alice", SimpleNamespace()))[0] == "error"
++    monkeypatch.setattr(
++        registry, "exchange", AsyncMock(side_effect=McpSignInRequired("reconnect the account"))
++    )
++    assert await status(oauth, "alice", SimpleNamespace()) == (
++        "sign_in_required",
++        "reconnect the account",
++        None,
++    )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    ("failure", "status_code", "sign_in"),
++    [
++        (McpSignInRequired("Connect this MCP account in Settings > MCP"), 400, True),
++        (McpUpstreamError("Rejected (HTTP 401).", kind="http", status_code=401), 502, True),
++        (McpUpstreamError("Denied (HTTP 403).", kind="http", status_code=403), 502, False),
++        (ConnectionError("provider unreachable"), 400, False),
++    ],
++)
++async def test_failed_connection_test_says_when_signing_in_fixes_it(
++    registry, monkeypatch, failure, status_code, sign_in
++):
++    app = FastAPI()
++    app.include_router(create_mcp_registry_router(registry, TestIdentity()), prefix="/v1")
++    monkeypatch.setattr(registry, "execute", AsyncMock(side_effect=failure))
++    async with httpx.AsyncClient(
++        transport=httpx.ASGITransport(app=app),
++        base_url="http://test",
++        headers={"x-test-user": "alice"},
++    ) as client:
++        response = await client.post("/v1/mcp-registry/services/tracker/test")
++        catalog = (await client.get("/v1/mcp-registry/services")).json()["data"][0]
++    assert response.status_code == status_code
++    assert response.json().get("sign_in_required", False) is sign_in
++    assert str(failure).split(" The operation")[0] in response.json()["detail"]
++    assert {k: catalog[k] for k in ("connected", "status", "status_detail", "workspace_host")} == {
++        "connected": False,
++        "status": "sign_in_required",
++        "status_detail": None,
++        "workspace_host": None,
++    }
+diff --git a/web/src/components/McpRegistry.test.tsx b/web/src/components/McpRegistry.test.tsx
+index 856cfc174760dcc8589eea8b397fe263d4f19b79..a91797a05d339b812faec36c1d896901b2e00cfd 100644
+--- a/web/src/components/McpRegistry.test.tsx
++++ b/web/src/components/McpRegistry.test.tsx
+@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+ import { beforeEach, describe, expect, it, vi } from "vitest";
+ import { McpRegistryConnections, McpRegistryPicker } from "./McpRegistry";
+ import { authorizeRegistryService, registryRequest } from "@/lib/mcpRegistry";
++import { RegistryRequestError } from "@/lib/mcpRegistrySignIn";
+ 
+ vi.mock("@/lib/mcpRegistry", () => ({
+   registryRequest: vi.fn(),
+@@ -262,3 +263,127 @@ it("follows catalog cursors before showing the complete selection", async () =>
+   expect(registryRequest).toHaveBeenNthCalledWith(2, "?after=tracker");
+   expect(screen.getByRole("switch", { name: "Work tracker" })).toBeInTheDocument();
+ });
++
++describe("MCP sign-in state", () => {
++  const oauth = { ...service, auth: "oauth", connect_provider: "mcp-tracker" };
++  const realLocation = window.location;
++  let location: { href: string; pathname: string; search: string };
++  beforeEach(() => {
++    location = { href: "", pathname: "/settings/mcp", search: "" };
++    Object.defineProperty(window, "location", { configurable: true, value: location });
++    return () =>
++      Object.defineProperty(window, "location", { configurable: true, value: realLocation });
++  });
++  const status = (title: string) =>
++    screen
++      .getAllByTestId("mcp-service-status")
++      .find((badge) => badge.closest("div.rounded-md")?.textContent?.includes(title));
++
++  it("shows each service's own state, never Connected for a configured service alone", async () => {
++    vi.mocked(registryRequest).mockResolvedValue({
++      data: [
++        {
++          ...service,
++          id: "wiki",
++          title: "Wiki",
++          auth: "none",
++          connected: true,
++          status: "not_needed",
++        },
++        { ...oauth, status: "sign_in_required" },
++        {
++          ...service,
++          id: "lake",
++          title: "Lakehouse",
++          auth: "databricks",
++          connect_provider: "databricks",
++          status: "unavailable",
++          status_detail: "Databricks sign-in is not set up on this server.",
++        },
++      ],
++    });
++    render(<McpRegistryConnections />);
++    expect(
++      await screen.findByText("Databricks sign-in is not set up on this server."),
++    ).toBeVisible();
++    expect(status("Wiki")).toHaveTextContent("No sign-in needed");
++    expect(status("Work tracker")).toHaveTextContent("Sign in needed");
++    expect(status("Lakehouse")).toHaveTextContent("Unavailable");
++    expect(screen.getAllByRole("button", { name: "Test connection" })).toHaveLength(1);
++    expect(
++      screen.queryByRole("link", { name: "Manage account in Sandbox Integrations" }),
++    ).toBeNull();
++    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
++    expect(location.href).toBe("/v1/connections/mcp-tracker/connect?return_to=%2Fsettings%2Fmcp");
++  });
++
++  it("turns a test that failed for want of sign-in into a Sign in button", async () => {
++    vi.mocked(registryRequest)
++      .mockResolvedValueOnce({ data: [{ ...oauth, connected: true, status: "connected" }] })
++      .mockRejectedValueOnce(new RegistryRequestError("MCP service rejected the credential.", true))
++      .mockRejectedValueOnce(new Error("MCP request timed out."));
++    render(<McpRegistryConnections />);
++    fireEvent.click(await screen.findByRole("button", { name: "Test connection" }));
++    expect(await screen.findByRole("alert")).toHaveTextContent(
++      "MCP service rejected the credential.",
++    );
++    expect(status("Work tracker")).toHaveTextContent("Sign in needed");
++    expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
++    expect(screen.queryByRole("button", { name: "Test connection" })).toBeNull();
++    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
++    expect(location.href).toContain("/v1/connections/mcp-tracker/connect");
++  });
++
++  it("keeps a failure signing in cannot fix as an error with a retry", async () => {
++    vi.mocked(registryRequest)
++      .mockResolvedValueOnce({ data: [{ ...oauth, connected: true, status: "connected" }] })
++      .mockRejectedValueOnce(
++        new RegistryRequestError("MCP service denied access (HTTP 403).", false),
++      );
++    render(<McpRegistryConnections />);
++    fireEvent.click(await screen.findByRole("button", { name: "Test connection" }));
++    expect(await screen.findByRole("alert")).toHaveTextContent("HTTP 403");
++    expect(status("Work tracker")).toHaveTextContent("Error");
++    expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
++    expect(screen.getByRole("button", { name: "Test connection" })).toBeEnabled();
++  });
++
++  it("signs in to Databricks again with the connected workspace filled in", async () => {
++    vi.mocked(registryRequest).mockResolvedValue({
++      data: [
++        {
++          ...service,
++          auth: "databricks",
++          connect_provider: "databricks",
++          status: "sign_in_required",
++          status_detail: "Your Databricks sign-in has expired or was revoked.",
++          workspace_host: "https://workspace.example.test",
++        },
++      ],
++    });
++    render(<McpRegistryConnections />);
++    const workspace = await screen.findByLabelText("Databricks workspace URL for Work tracker");
++    expect(workspace).toHaveValue("https://workspace.example.test");
++    expect(document.querySelector('[data-settings-row-field="workspace"]')).toBe(workspace);
++    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
++    expect(location.href).toBe(
++      "/v1/connections/databricks/connect?workspace=https%3A%2F%2Fworkspace.example.test&return_to=%2Fsettings%2Fmcp",
++    );
++  });
++
++  it("keeps a service whose sign-in is not set up off in the picker", async () => {
++    vi.mocked(registryRequest).mockResolvedValue({
++      data: [
++        {
++          ...service,
++          auth: "databricks",
++          status: "unavailable",
++          status_detail: "Databricks sign-in is not set up on this server.",
++        },
++      ],
++    });
++    render(<McpRegistryPicker attached={[]} onToggle={vi.fn()} busy={false} />);
++    expect(await screen.findByRole("switch", { name: "Work tracker" })).toBeDisabled();
++    expect(screen.getByText("Databricks sign-in is not set up on this server.")).toBeVisible();
++  });
++});
+diff --git a/web/src/components/McpRegistry.tsx b/web/src/components/McpRegistry.tsx
+index 2c4617f58c3ed5ff108207236a294bb6265e9ca8..db27c4f632e9183f1f2f90455592911434bd2d9b 100644
+--- a/web/src/components/McpRegistry.tsx
++++ b/web/src/components/McpRegistry.tsx
+@@ -6,14 +6,37 @@ import { Switch } from "@/components/ui/switch";
+ import { useMcpRegistryCatalog, useRegistrySignIn } from "@/hooks/useMcpRegistry";
+ import { withBasePath } from "@/lib/basePath";
+ import { registryRequest, type RegistryService } from "@/lib/mcpRegistry";
++import {
++  REGISTRY_STATUS_LABELS,
++  RegistryRequestError,
++  registryAccountStatus,
++  registrySignInUrl,
++  type RegistryAccountStatus,
++} from "@/lib/mcpRegistrySignIn";
+ import { cn } from "@/lib/utils";
+ import { MCP_SERVICES_ENTRY } from "@/pages/settings/search/catalog/mcp";
+ import { SettingsDataRegion } from "@/pages/settings/search/settingsOwnership";
+ 
++const STATUS_DOT: Record<RegistryAccountStatus, string> = {
++  connected: "bg-success",
++  sign_in_required: "bg-warning",
++  not_needed: "bg-success",
++  unavailable: "bg-muted-foreground",
++  error: "bg-destructive",
++};
++
++/** What a connection test found, kept only while the server still reports `over`. */
++interface TestedStatus {
++  over: RegistryAccountStatus;
++  status: RegistryAccountStatus;
++  detail: string;
++}
++
+ export function McpRegistryConnections() {
+   const { services, error, loading, refresh } = useMcpRegistryCatalog();
+   const callbackFailed = [...new URLSearchParams(window.location.search)].some(
+-    ([key, value]) => key.startsWith("mcp-") && value === "error",
++    ([key, value]) =>
++      (key.startsWith("mcp-") || key === "github" || key === "databricks") && value === "error",
+   );
+   return (
+     <div className="space-y-4">
+@@ -71,6 +94,24 @@ function ServiceConnection({
+   const [busy, setBusy] = useState(false);
+   const [notice, setNotice] = useState<string | null>(null);
+   const [error, setError] = useState<string | null>(null);
++  const [tested, setTested] = useState<TestedStatus | null>(null);
++  const [workspace, setWorkspace] = useState(service.workspace_host ?? "");
++  const reported = registryAccountStatus(service);
++  const local = tested?.over === reported ? tested : null;
++  const status = local?.status ?? reported;
++  const detail = local ? local.detail : service.status_detail;
++  const signInNeeded = status === "sign_in_required";
++  const detailClass = cn(
++    "mt-1 text-sm",
++    status === "error"
++      ? "text-destructive"
++      : signInNeeded
++        ? "text-amber-600 dark:text-amber-500"
++        : "text-muted-foreground",
++  );
++  const signIn = (workspaceUrl?: string) => {
++    window.location.href = registrySignInUrl(service, window.location.pathname, workspaceUrl);
++  };
+   async function run(action: () => Promise<void>) {
+     setBusy(true);
+     setError(null);
+@@ -85,13 +126,24 @@ function ServiceConnection({
+   }
+   return (
+     <div className="space-y-2 rounded-md border border-border p-3">
+-      <div className="flex items-center justify-between gap-2">
+-        <div>
++      <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1">
++        <div className="min-w-0 flex-1">
+           <p className="text-sm font-medium">{service.title}</p>
+           <p className="text-sm text-muted-foreground">{service.description}</p>
++          {/* A test's finding is announced; the state the page opened with is not. */}
++          {detail && local && (
++            <p role="alert" className={detailClass}>
++              {detail}
++            </p>
++          )}
++          {detail && !local && <p className={detailClass}>{detail}</p>}
+         </div>
+-        <span className="text-xs text-muted-foreground">
+-          {service.connected ? "Connected" : "Not connected"}
++        <span
++          data-testid="mcp-service-status"
++          className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground"
++        >
++          <span aria-hidden="true" className={cn("size-2 rounded-full", STATUS_DOT[status])} />
++          {REGISTRY_STATUS_LABELS[status]}
+         </span>
+       </div>
+       <p className="text-xs text-muted-foreground">Available tools: {service.tools.join(", ")}</p>
+@@ -119,41 +171,41 @@ function ServiceConnection({
+               Connect
+             </Button>
+           ))}
+-        {service.auth === "oauth" &&
+-          (service.connected ? (
+-            <Button
+-              data-settings-row-action="reconnect"
+-              size="sm"
+-              variant="outline"
+-              disabled={busy}
+-              onClick={() => connectAccount(service)}
+-            >
+-              Reconnect
+-            </Button>
+-          ) : (
+-            <Button
+-              data-settings-row-action="connect"
+-              size="sm"
+-              variant="outline"
+-              disabled={busy}
+-              onClick={() => connectAccount(service)}
+-            >
+-              Connect
+-            </Button>
+-          ))}
+-        {(service.auth === "github" || service.auth === "databricks") && (
+-          <p className="text-sm text-muted-foreground">
+-            Uses your shared {service.auth === "github" ? "GitHub" : "Databricks"} connection.{" "}
+-            <a
+-              className="underline"
+-              data-settings-row-action="manageAccount"
+-              href={withBasePath("/settings/integrations")}
+-            >
+-              Manage account in Sandbox Integrations
+-            </a>
+-          </p>
++        {(service.auth === "oauth" || service.auth === "github") && signInNeeded && (
++          <Button
++            data-settings-row-action="signIn"
++            size="sm"
++            disabled={busy}
++            onClick={() => signIn()}
++          >
++            Sign in
++          </Button>
+         )}
+-        {service.connected && (
++        {service.auth === "oauth" && !signInNeeded && service.connected && (
++          <Button
++            data-settings-row-action="reconnect"
++            size="sm"
++            variant="outline"
++            disabled={busy}
++            onClick={() => connectAccount(service)}
++          >
++            Reconnect
++          </Button>
++        )}
++        {(service.auth === "github" || service.auth === "databricks") &&
++          status !== "unavailable" && (
++            <p className="text-sm text-muted-foreground">
++              Uses your shared {service.auth === "github" ? "GitHub" : "Databricks"} connection.{" "}
++              <a
++                className="underline"
++                data-settings-row-action="manageAccount"
++                href={withBasePath("/settings/integrations")}
++              >
++                Manage account in Sandbox Integrations
++              </a>
++            </p>
++          )}
++        {(status === "connected" || status === "not_needed" || status === "error") && (
+           <Button
+             data-settings-row-action="test"
+             size="sm"
+@@ -161,12 +213,26 @@ function ServiceConnection({
+             disabled={busy}
+             onClick={() =>
+               void run(async () => {
+-                const result = await registryRequest<{ tools: string[] }>(`/${service.id}/test`, {
+-                  method: "POST",
+-                });
+-                setNotice(
+-                  `Tool discovery succeeded. Tools: ${result.tools.join(", ") || "none"}. Individual calls may require additional permissions.`,
+-                );
++                try {
++                  const result = await registryRequest<{ tools: string[] }>(`/${service.id}/test`, {
++                    method: "POST",
++                  });
++                  setTested(null);
++                  setNotice(
++                    `Tool discovery succeeded. Tools: ${result.tools.join(", ") || "none"}. Individual calls may require additional permissions.`,
++                  );
++                } catch (e) {
++                  const message = e instanceof Error ? e.message : "Request failed";
++                  const fixedBySignIn =
++                    e instanceof RegistryRequestError &&
++                    e.signInRequired &&
++                    service.auth !== "none";
++                  setTested({
++                    over: reported,
++                    status: fixedBySignIn ? "sign_in_required" : "error",
++                    detail: message,
++                  });
++                }
+               })
+             }
+           >
+@@ -192,9 +258,35 @@ function ServiceConnection({
+           </Button>
+         )}
+       </div>
++      {service.auth === "databricks" && signInNeeded && (
++        <form
++          className="flex flex-col gap-2 sm:flex-row"
++          onSubmit={(e) => {
++            e.preventDefault();
++            signIn(workspace);
++          }}
++        >
++          <Input
++            data-settings-row-field="workspace"
++            aria-label={`Databricks workspace URL for ${service.title}`}
++            autoComplete="url"
++            value={workspace}
++            onChange={(e) => setWorkspace(e.target.value)}
++            placeholder="https://your-workspace.cloud.databricks.com"
++          />
++          <Button
++            data-settings-row-action="signIn"
++            size="sm"
++            disabled={busy || !workspace.trim()}
++            type="submit"
++          >
++            Sign in
++          </Button>
++        </form>
++      )}
+       {editing && (
+         <form
+-          className="flex gap-2"
++          className="flex flex-col gap-2 sm:flex-row"
+           onSubmit={(e) => {
+             e.preventDefault();
+             void run(async () => {
+@@ -305,6 +397,8 @@ export function McpRegistryPicker({
+         {services.map((service) => {
+           const selected = attached.includes(service.id);
+           const tokenNeeded = service.auth === "bearer" && !service.connected;
++          const status = registryAccountStatus(service);
++          const signInUnavailable = status === "unavailable";
+           const conflict = reservedNames?.includes(service.id);
+           return (
+             <li key={service.id} className="px-3 py-1.5">
+@@ -325,24 +419,30 @@ export function McpRegistryPicker({
+                         ? "A custom server already uses this name"
+                         : authorizing === service.id
+                           ? "Authorizing…"
+-                          : service.connected
+-                            ? "Connected"
+-                            : tokenNeeded
+-                              ? "Connect your account in settings"
+-                              : "Needs sign-in"}
++                          : tokenNeeded
++                            ? "Connect your account in settings"
++                            : (status === "unavailable" || status === "error") &&
++                                service.status_detail
++                              ? service.status_detail
++                              : REGISTRY_STATUS_LABELS[status]}
+                     </span>
+                   </span>
+                 </span>
+                 <Switch
+                   aria-label={service.title}
+                   checked={selected}
+-                  disabled={busy || authorizing !== null || conflict || (tokenNeeded && !selected)}
++                  disabled={
++                    busy ||
++                    authorizing !== null ||
++                    conflict ||
++                    ((tokenNeeded || signInUnavailable) && !selected)
++                  }
+                   onCheckedChange={(next) =>
+                     next ? void enable(service) : onToggle(service.id, false)
+                   }
+                 />
+               </label>
+-              {selected && !service.connected && !tokenNeeded && (
++              {selected && !service.connected && !tokenNeeded && !signInUnavailable && (
+                 <Button
+                   size="sm"
+                   variant="link"
+diff --git a/web/src/lib/mcpRegistry.ts b/web/src/lib/mcpRegistry.ts
+index f1e4579ede424636188408280ef5a9ee651bfba8..a5a6ba54b4e5054dcfb1bbda618d9b2e59c9c688 100644
+--- a/web/src/lib/mcpRegistry.ts
++++ b/web/src/lib/mcpRegistry.ts
+@@ -1,6 +1,10 @@
+ import { authenticatedFetch } from "./identity";
+ import { withBasePath } from "./basePath";
+-import { databricksConnectUrl } from "./databricksIntegration";
++import {
++  RegistryRequestError,
++  registrySignInUrl,
++  type RegistryAccountStatus,
++} from "./mcpRegistrySignIn";
+ 
+ export interface RegistryService {
+   id: string;
+@@ -10,13 +14,22 @@ export interface RegistryService {
+   connected: boolean;
+   tools: string[];
+   connect_provider: string;
++  /** The caller's sign-in state, read from the stored account; older servers omit it. */
++  status?: RegistryAccountStatus;
++  /** A short reason for `status`, when the server has one. */
++  status_detail?: string | null;
++  /** The connected Databricks workspace, for signing in to it again. */
++  workspace_host?: string | null;
+ }
+ 
+ export async function registryRequest<T>(path = "", init?: RequestInit): Promise<T> {
+   const response = await authenticatedFetch(`/v1/mcp-registry/services${path}`, init);
+   if (!response.ok) {
+     const body = await response.json().catch(() => ({}));
+-    throw new Error(typeof body.detail === "string" ? body.detail : "MCP registry request failed");
++    throw new RegistryRequestError(
++      typeof body.detail === "string" ? body.detail : "MCP registry request failed",
++      body.sign_in_required === true,
++    );
+   }
+   return response.json() as Promise<T>;
+ }
+@@ -30,12 +43,7 @@ export function authorizeRegistryService(
+     return Promise.reject(new Error("Enter your Databricks workspace URL."));
+   }
+   const returnTo = withBasePath("/settings/mcp");
+-  const url =
+-    service.auth === "databricks"
+-      ? databricksConnectUrl(workspace!.trim(), returnTo)
+-      : withBasePath(
+-          `/v1/connections/${encodeURIComponent(service.connect_provider)}/connect?return_to=${encodeURIComponent(returnTo)}`,
+-        );
++  const url = registrySignInUrl(service, returnTo, workspace);
+   const popup = window.open("about:blank", "_blank", "popup,width=600,height=720");
+   if (!popup) return Promise.reject(new Error("Allow pop-ups to connect this account."));
+   // The provider page must not be able to navigate the session window.
+diff --git a/web/src/lib/mcpRegistrySignIn.ts b/web/src/lib/mcpRegistrySignIn.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..162acfc00ebbaa742c593f6a67497006d092b1c2
+--- /dev/null
++++ b/web/src/lib/mcpRegistrySignIn.ts
+@@ -0,0 +1,43 @@
++/**
++ * A managed MCP service's sign-in state and the way to sign in, apart from the
++ * registry client so a component can read them while tests stub the client.
++ */
++import { withBasePath } from "./basePath";
++import { databricksConnectUrl } from "./databricksIntegration";
++import type { RegistryService } from "./mcpRegistry";
++
++export type RegistryAccountStatus =
++  "connected" | "sign_in_required" | "not_needed" | "unavailable" | "error";
++
++export const REGISTRY_STATUS_LABELS: Record<RegistryAccountStatus, string> = {
++  connected: "Connected",
++  sign_in_required: "Sign in needed",
++  not_needed: "No sign-in needed",
++  unavailable: "Unavailable",
++  error: "Error",
++};
++
++/** The service's sign-in state; a server without `status` only says whether an account is stored. */
++export function registryAccountStatus(service: RegistryService): RegistryAccountStatus {
++  return service.status ?? (service.connected ? "connected" : "sign_in_required");
++}
++
++/** A failed registry request; `signInRequired` when signing in again can fix it. */
++export class RegistryRequestError extends Error {
++  readonly signInRequired: boolean;
++
++  constructor(message: string, signInRequired: boolean) {
++    super(message);
++    this.name = "RegistryRequestError";
++    this.signInRequired = signInRequired;
++  }
++}
++
++/** The server's sign-in flow for a service's account, returning to `returnTo`. */
++export function registrySignInUrl(service: RegistryService, returnTo: string, workspace?: string) {
++  return service.auth === "databricks"
++    ? databricksConnectUrl(workspace!.trim(), returnTo)
++    : withBasePath(
++        `/v1/connections/${encodeURIComponent(service.connect_provider)}/connect?return_to=${encodeURIComponent(returnTo)}`,
++      );
++}
+diff --git a/web/src/pages/settings/search/catalog/mcp.ts b/web/src/pages/settings/search/catalog/mcp.ts
+index 64d6fa735299c9040e957730d145868ac7b911d5..0e1400d84ad32fadba2da1e3dbfb1e810940c3bb 100644
+--- a/web/src/pages/settings/search/catalog/mcp.ts
++++ b/web/src/pages/settings/search/catalog/mcp.ts
+@@ -13,6 +13,7 @@ export const MCP_SERVICES_ENTRY = settingsEntry({
+     services: {
+       rowActions: {
+         connect: "Connect",
++        signIn: "Sign in",
+         updateToken: "Update token",
+         reconnect: "Reconnect",
+         test: "Test connection",
+@@ -20,7 +21,10 @@ export const MCP_SERVICES_ENTRY = settingsEntry({
+         saveToken: "Save token",
+         manageAccount: "Manage account in Sandbox Integrations",
+       },
+-      rowFields: { token: { before: "Token for " } },
++      rowFields: {
++        token: { before: "Token for " },
++        workspace: { before: "Databricks workspace URL for " },
++      },
+     },
+   },
+ });
