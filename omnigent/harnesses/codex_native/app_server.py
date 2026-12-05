@@ -122,6 +122,7 @@ from omnigent.inner.databricks_executor import (
 )
 from omnigent.models.codex_model_vocabulary import codex_spawn_model
 from omnigent.native import native_bridge_common, policy_allow_cache
+from omnigent.open_items_availability import open_items_enabled
 from omnigent.process_logging import (
     DATA_DIR_ENV_VAR,
     harness_stderr_capture_enabled,
@@ -368,9 +369,12 @@ def framework_approved_tools(*, routed_spawns: bool) -> tuple[str, ...]:
         which also needs the cross-harness redirect toolkit.
     :returns: Tool names, in the order their approval tables are written.
     """
+    framework = _FRAMEWORK_APPROVED_TOOLS
+    if not open_items_enabled():
+        framework = tuple(tool for tool in framework if not tool.startswith("sys_open_items_"))
     if not routed_spawns:
-        return _FRAMEWORK_APPROVED_TOOLS
-    return (*_FRAMEWORK_APPROVED_TOOLS, *_ROUTED_SPAWN_APPROVED_TOOLS)
+        return framework
+    return (*framework, *_ROUTED_SPAWN_APPROVED_TOOLS)
 
 
 def _codex_mcp_server_config_section(
