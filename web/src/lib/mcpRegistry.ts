@@ -1,6 +1,10 @@
 import { authenticatedFetch } from "./identity";
 import { withBasePath } from "./basePath";
-import { databricksConnectUrl } from "./databricksIntegration";
+import {
+  RegistryRequestError,
+  registrySignInUrl,
+  type RegistryAccountStatus,
+} from "./mcpRegistrySignIn";
 
 export interface RegistryService {
   id: string;
@@ -12,13 +16,22 @@ export interface RegistryService {
   connected: boolean;
   tools: string[];
   connect_provider: string;
+  /** The caller's sign-in state, read from the stored account; older servers omit it. */
+  status?: RegistryAccountStatus;
+  /** A short reason for `status`, when the server has one. */
+  status_detail?: string | null;
+  /** The connected Databricks workspace, for signing in to it again. */
+  workspace_host?: string | null;
 }
 
 export async function registryRequest<T>(path = "", init?: RequestInit): Promise<T> {
   const response = await authenticatedFetch(`/v1/mcp-registry/services${path}`, init);
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
-    throw new Error(typeof body.detail === "string" ? body.detail : "MCP registry request failed");
+    throw new RegistryRequestError(
+      typeof body.detail === "string" ? body.detail : "MCP registry request failed",
+      body.sign_in_required === true,
+    );
   }
   return response.json() as Promise<T>;
 }
@@ -32,12 +45,7 @@ export function authorizeRegistryService(
     return Promise.reject(new Error("Enter your Databricks workspace URL."));
   }
   const returnTo = withBasePath("/settings/mcp");
-  const url =
-    service.auth === "databricks"
-      ? databricksConnectUrl(workspace!.trim(), returnTo)
-      : withBasePath(
-          `/v1/connections/${encodeURIComponent(service.connect_provider)}/connect?return_to=${encodeURIComponent(returnTo)}`,
-        );
+  const url = registrySignInUrl(service, returnTo, workspace);
   const popup = window.open("about:blank", "_blank", "popup,width=600,height=720");
   if (!popup) return Promise.reject(new Error("Allow pop-ups to connect this account."));
   // The provider page must not be able to navigate the session window.
