@@ -1702,7 +1702,9 @@ the original selection. Non-managed sessions return an empty repository list.
 The questions, risks, findings, follow-ups and pinned links a session's agent
 raises, each named by a label the server allocates (`Q7`). Not the transcript,
 which is `GET /v1/sessions/{id}/items`. `GET /v1/info` reports
-`open_items: true` when the server stores them. Usage:
+`open_items: true` when the server stores them, and `open_items_disabled: true`
+when its `open_items` feature is off (`OMNIGENT_FEATURES=-open_items`), in which
+case these routes are absent. Usage:
 [`docs/open-items.md`](../../docs/open-items.md).
 
 ```
