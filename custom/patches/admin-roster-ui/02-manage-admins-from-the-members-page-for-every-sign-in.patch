@@ -1,0 +1,1643 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Sat, 5 Dec 2026 00:27:53 +0000
+Subject: [PATCH] feat(admin): manage admins from the Members page for every
+ sign-in
+
+A deployment can name admins in the server config (`admins:`) or the
+`<data_dir>/admins` file, and a listed identity is promoted at sign-in,
+but nothing else could make someone admin or take the role away, and
+under header auth the Members page could not even list users. So the
+roster had to list every admin forever, and a removed entry stayed
+admin.
+
+The config roster is now the bootstrap and the database flag holds
+everyone else:
+
+- `GET /v1/admin/users` lists users with `is_admin` and `admin_source`
+  (`config`, `database` or null); `PUT /v1/admin/users/{id}/admin`
+  sets a known user's database flag. Both are admin-only, mounted for
+  header, OIDC and accounts sign-in, and outside the delegated-token
+  allowlist.
+- A roster admin cannot be demoted there (they would be promoted again
+  at their next sign-in). The last admin cannot be demoted; the check
+  and the write share one locked transaction
+  (`PermissionStore.change_admin`). An admin may demote themselves while
+  another admin remains.
+- Only users the server has seen can be promoted: under header auth a
+  user exists once they have opened the app, and the 404 says so.
+- Settings > Members lists users under every multi-user sign-in, with a
+  "from config" lock, Make admin / Remove admin, the last-admin reason,
+  and a confirmation before removing your own role.
+
+Entries carry `kind` and `admin_source`, and roster entries starting
+with `group:` are reserved (logged and ignored), so group admins can be
+added later as another source without changing these shapes.
+
+Docs: docs/admins.md (new), the Admin Roster section of
+omnigent/server/API.md, docs/DATA_DIR_LAYOUT.md, the Docker README and
+the login-and-host-auth feature map.
+
+Not upstream yet: not proposed, and there is no contribution branch for
+it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ deploy/docker/README.md                       |   3 +
+ docs/DATA_DIR_LAYOUT.md                       |   2 +-
+ docs/admins.md                                |  74 ++++++
+ feature-map/login-and-host-auth.md            |   7 +
+ omnigent/server/API.md                        |  52 ++++
+ omnigent/server/admin_list.py                 |  38 ++-
+ omnigent/server/app.py                        |  13 +-
+ omnigent/server/routes/admin_roster.py        | 147 ++++++++++++
+ omnigent/stores/permission_store/__init__.py  |  37 +++
+ .../permission_store/sqlalchemy_store.py      |  40 ++-
+ .../server/routes/test_admin_roster_routes.py | 227 ++++++++++++++++++
+ tests/server/test_admin_list.py               |  15 ++
+ web/src/lib/adminRosterApi.ts                 |  66 +++++
+ web/src/pages/MembersPage.test.tsx            | 159 ++++++++++--
+ web/src/pages/MembersPage.tsx                 | 191 +++++++++++++--
+ .../pages/settings/search/catalog/members.ts  |  23 +-
+ .../search/settingsPageAudit.test.tsx         |   4 +-
+ 17 files changed, 1046 insertions(+), 52 deletions(-)
+ create mode 100644 docs/admins.md
+ create mode 100644 omnigent/server/routes/admin_roster.py
+ create mode 100644 tests/server/routes/test_admin_roster_routes.py
+ create mode 100644 web/src/lib/adminRosterApi.ts
+
+diff --git a/deploy/docker/README.md b/deploy/docker/README.md
+index 38955b5a7472e21932ef11db42da742f735a7180..1b5fb74f43a73c2d0839c998bcae54201f0405b2 100644
+--- a/deploy/docker/README.md
++++ b/deploy/docker/README.md
+@@ -190,6 +190,9 @@ Once you've created the admin and signed in:
+   username and password when they redeem it.
+ - Sign-out lives in the same account menu.
+ 
++To make a teammate admin, use **Make admin** on their row there, or list
++them under `admins:` in the server config. See [docs/admins.md](../../docs/admins.md).
++
+ Headless deploy (CI, Cloud Run, etc.) where you can't reach the
+ Create-admin form? Pre-seed the admin password so first boot creates
+ the admin directly:
+diff --git a/docs/DATA_DIR_LAYOUT.md b/docs/DATA_DIR_LAYOUT.md
+index 8d3d54690004c151fc1261c7f1de2bfc787796d4..c8e6f21976e8aca5751636fcc09062337fc2f4dc 100644
+--- a/docs/DATA_DIR_LAYOUT.md
++++ b/docs/DATA_DIR_LAYOUT.md
+@@ -45,7 +45,7 @@ directly instead of going through `data_dir()`.
+ | `telemetry.json` | Telemetry state, including the persistent `installation_id`. | `omnigent/telemetry/installation_id.py` |
+ | `.update_check.json` **†** | Cached result of the (potentially slow) update check. | `omnigent/update_check.py` |
+ | `install_ledger.json` | Record of what the installer wrote, used by uninstall/purge. | `omnigent/install_ledger.py` |
+-| `admins`, `allowed_domains` | OSS server operator state: admin list and OIDC allowed-domains, co-located so operator-editable files live together. Operator-managed input files — the cited modules read them. A listed identity is promoted to the database admin flag on login (OIDC, accounts) or on first page load (header auth); removing it from `admins` does not revoke that flag, which must be cleared separately. | Read by `omnigent/server/admin_list.py`, `omnigent/server/oidc_access.py` |
++| `admins`, `allowed_domains` | OSS server operator state: admin list and OIDC allowed-domains, co-located so operator-editable files live together. Operator-managed input files — the cited modules read them. A listed identity is promoted to the database admin flag on login (OIDC, accounts) or on first page load (header auth); removing it from `admins` does not revoke that flag; clear it on Settings > Members ([admins.md](admins.md)). | Read by `omnigent/server/admin_list.py`, `omnigent/server/oidc_access.py` |
+ | `sharing_mode`, `public_sharing`, `default_public_sessions` | Server-side sharing settings, written from Settings > Sharing. Each overrides its boot default: `OMNIGENT_SHARING_MODE`, `OMNIGENT_PUBLIC_SHARING` and `OMNIGENT_DEFAULT_PUBLIC_SESSIONS` (`off` / `sandbox` / `all`, which new sessions start with public read access). | `omnigent/server/sharing_settings.py` |
+ 
+ ## Directories
+diff --git a/docs/admins.md b/docs/admins.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..dbff5b8921797032997048052ae138bd53346c96
+--- /dev/null
++++ b/docs/admins.md
+@@ -0,0 +1,74 @@
++# Admins
++
++An admin manages members, server-wide policies and sharing settings, and can
++open every session. A multi-user server (header, OIDC or accounts sign-in) has
++two ways to make someone admin:
++
++- **The config roster** names the first admins: the server config's `admins:`
++  key, plus the optional `<data_dir>/admins` file. Use it to bootstrap a new
++  deployment.
++- **Settings > Members** makes anyone else admin, or removes the role. These
++  admins are stored in the database (`users.is_admin`), so they survive a
++  restart or a redeploy without a config change.
++
++## The config roster
++
++```yaml
++# server config (OMNIGENT_CONFIG or ~/.omnigent/config.yaml)
++admins:
++  - alice@example.com
++```
++
++Each entry is the identity the server signs a user in as: the email for OIDC
++and for header auth (such as `X-Forwarded-Email` behind an SSO proxy or on a
++Databricks App), the username for accounts. Matching ignores case.
++
++A listed identity becomes admin when that user signs in (OIDC, accounts) or
++first loads the app (header auth), and at every sign-in after that. Taking an
++identity off the roster does not remove the admin role; remove it on the
++Members page afterwards.
++
++`omnigent server`, the Docker image and the Databricks Apps entry point all
++read `admins:` (and `allowed_domains:`) from the server config. The
++`<data_dir>/admins` file takes the same entries, one per line with `#`
++comments, and is re-read when it changes; on a host whose data directory does
++not persist, such as a Databricks App, use the config key.
++
++**Groups: coming.** Entries of the form `group:<name>` (for example
++`group:omnigent-admins`) are reserved for making the members of a group admin.
++They grant nothing yet: the server logs a warning at startup, ignores them, and
++lists them under `ignored_admin_entries` in `GET /v1/admin/users`.
++
++## Settings > Members
++
++Admins see every user in **Settings > Members**, with a role badge, and a
++**Make admin** or **Remove admin** action per row. This works with every
++multi-user sign-in; accounts servers also offer invite, password reset and
++remove there.
++
++- **Who is listed.** Users appear once the server has seen them: after their
++  first sign-in, or under header auth after they first open Omnigent. To make
++  someone admin who isn't listed yet, ask them to open the app once.
++- **Admins from the config** show **from config** next to the badge, and their
++  Remove admin is disabled: the next sign-in would make them admin again. Take
++  them off the roster first.
++- **The last admin** can't be removed. Make someone else admin first. Only
++  admins held in the database count; a roster identity counts once it has
++  signed in.
++- **Removing your own role** is allowed while another admin remains. The page
++  asks first, then drops your admin access; reload to update the rest of the
++  app.
++
++The server enforces each rule; the page only explains them up front.
++
++## API
++
++Both routes are admin-only, under `/v1`. Restricted tokens (device-flow and
++machine client-credential tokens) cannot reach them. See
++[`omnigent/server/API.md`](../omnigent/server/API.md#admin-roster) for the
++shapes.
++
++| Route | Does |
++| --- | --- |
++| `GET /v1/admin/users` | Every user with `is_admin` and `admin_source` (`config`, `database` or `null`). |
++| `PUT /v1/admin/users/{user_id}/admin` | Body `{"is_admin": true}` or `false`: set a known user's database flag. |
+diff --git a/feature-map/login-and-host-auth.md b/feature-map/login-and-host-auth.md
+index 763f56f2a2f43d4221e79dd9ea5ff4f52ff26ef0..aaca8aad29b755c31618f7665856f6e0c36f9a7e 100644
+--- a/feature-map/login-and-host-auth.md
++++ b/feature-map/login-and-host-auth.md
+@@ -112,6 +112,13 @@ be able to write resources without a separate Omnigent account.
+   (silent), an expired or revoked sign-in ("Sign in again" with the reason), and
+   sign-out. Accounts, header, older OIDC servers (ticket sign-in), and
+   Databricks hosts keep their previous sign-in.
++- `admin-roster`: the config `admins:` roster makes the first admins; admins
++  make or remove others under Settings > Members, with every multi-user
++  sign-in (`docs/admins.md`). States: a roster admin ("from config", Remove
++  admin disabled), a database admin, a member, the last admin (Remove admin
++  disabled, 409 from the API), removing your own role (confirmation, then no
++  admin access), and a header-auth user who has not opened the app yet (not
++  listed; promoting by API gives 404).
+ 
+ ## How to get to it (user POV)
+ 
+diff --git a/omnigent/server/API.md b/omnigent/server/API.md
+index 35e91fab4669f1b187670399e637627471ce1448..0a55bfd868cd55b8f8a4d81ac76c9c1893120467 100644
+--- a/omnigent/server/API.md
++++ b/omnigent/server/API.md
+@@ -360,6 +360,58 @@ in-flight tasks in the conversation before deleting.
+ 
+ ---
+ 
++## Admin Roster
++
++Admin-only routes for every multi-user auth provider (header, OIDC,
++accounts). A user is admin from the config roster (`admins:` or the
++`<data_dir>/admins` file) or from the database flag these routes set; see
++[`docs/admins.md`](../../docs/admins.md). Restricted (device or machine)
++tokens are refused. Errors are `{"error": "<message>", "reason": "<code>"}`.
++
++### List Users
++
++```
++GET /v1/admin/users?limit=1000
++
++200 OK
++{
++  "users": [
++    {"id": "alice@example.com", "kind": "user", "is_admin": true,
++     "admin_source": "config", "created_at": null, "last_login_at": null,
++     "has_password": false},
++    {"id": "bob@example.com", "kind": "user", "is_admin": false,
++     "admin_source": null, "created_at": 1780000000, "last_login_at": null,
++     "has_password": false}
++  ],
++  "ignored_admin_entries": ["group:omnigent-admins"]
++}
++
++401 Unauthorized — reason "unauthenticated"
++403 Forbidden    — reason "admin_only"
++```
++
++Users sorted by id. `admin_source` is `"config"`, `"database"` or `null`.
++`ignored_admin_entries` lists roster `group:` entries, which grant nothing yet.
++
++### Set Admin
++
++```
++PUT /v1/admin/users/{user_id}/admin
++{"is_admin": false}
++
++200 OK  — the user's entry, as in the list
++404 Not Found — reason "unknown_user": the server has not seen this user;
++                they appear once they open the app
++409 Conflict  — reason "config_admin": demoting a roster admin
++409 Conflict  — reason "last_admin": no other user would hold the flag
++```
++
++Sets the database flag only. A caller may demote themselves while another
++admin remains. The last-admin check and the write share one locked
++transaction.
++
++---
++
+ ## Sessions API (`/v1/sessions`)
+ 
+ A session-first API for long-running agent interactions. The session
+diff --git a/omnigent/server/admin_list.py b/omnigent/server/admin_list.py
+index db1ca252fd419939df3fe28166768055b9056d26..a81ca89dc55a212ac5d898b67fcc690ad214c592 100644
+--- a/omnigent/server/admin_list.py
++++ b/omnigent/server/admin_list.py
+@@ -18,9 +18,10 @@ Design decisions (locked with the product owner):
+   files (e.g. ``allowed_domains``).
+ - **Additive promotion only.** A listed identity is promoted on login.
+   Removing an identity from the file NEVER demotes them — demotion is a
+-  separate, explicit admin action. This makes the file safe to edit:
+-  you cannot accidentally lock the deploy out of its bootstrap admin by
+-  forgetting to list them.
++  separate, explicit admin action (``PUT /v1/admin/users/{id}/admin``,
++  the Members page's Remove admin, which refuses a still-listed
++  identity). This makes the file safe to edit: you cannot accidentally
++  lock the deploy out of its bootstrap admin by forgetting to list them.
+ - **mtime-cached.** The file is re-read only when its modification time
+   changes, so the hot path (cookie validation does not touch it; only
+   the comparatively rare login event does) avoids redundant I/O while
+@@ -162,6 +163,11 @@ class MtimeCachedIdentitySet:
+         return self._cached
+ 
+ 
++# Roster entries naming a group rather than a user, e.g. ``group:omnigent-admins``.
++# Reserved for group-based admins; until a group source exists they grant nothing.
++ADMIN_GROUP_PREFIX = "group:"
++
++
+ class AdminList:
+     """The admin roster: a static set (from config) unioned with a file.
+ 
+@@ -171,6 +177,10 @@ class AdminList:
+     runtime without a restart (mtime-cached). An identity in *either* is
+     an admin.
+ 
++    Entries starting with :data:`ADMIN_GROUP_PREFIX` are reserved for
++    group admins. They are reported by :meth:`group_entries` and never
++    match a user.
++
+     :param path: Path to the admin-list file (need not exist).
+     :param extra: Static admin identities from config, e.g. from
+         ``admins:`` in the server YAML. Lowercased on construction.
+@@ -180,6 +190,12 @@ class AdminList:
+         self.path = path
+         self._set = MtimeCachedIdentitySet(path)
+         self._extra = frozenset(e.strip().lower() for e in extra if e.strip())
++        config_groups = sorted(e for e in self._extra if e.startswith(ADMIN_GROUP_PREFIX))
++        if config_groups:
++            logger.warning(
++                "admins: group entries are not supported yet and grant nothing: %s",
++                ", ".join(config_groups),
++            )
+ 
+     def is_admin(self, identity: str) -> bool:
+         """Whether ``identity`` is listed as an admin (config or file).
+@@ -187,9 +203,21 @@ class AdminList:
+         :param identity: User identifier — an email in OIDC mode, a
+             username in accounts mode, e.g. ``"alice@example.com"``.
+         :returns: ``True`` if the (lowercased) identity is in the config
+-            set or the file.
++            set or the file. Always ``False`` for a ``group:`` identity.
++        """
++        normalized = identity.strip().lower()
++        if normalized.startswith(ADMIN_GROUP_PREFIX):
++            return False
++        return normalized in self._extra or self._set.contains(normalized)
++
++    def group_entries(self) -> frozenset[str]:
++        """Return the reserved ``group:`` entries of the config and the file.
++
++        :returns: e.g. ``frozenset({"group:omnigent-admins"})``; these grant
++            nothing until group admins are supported.
+         """
+-        return identity.strip().lower() in self._extra or self._set.contains(identity)
++        listed = self._extra | self._set.snapshot()
++        return frozenset(e for e in listed if e.startswith(ADMIN_GROUP_PREFIX))
+ 
+ 
+ def load_admin_list(extra: frozenset[str] = frozenset()) -> AdminList:
+diff --git a/omnigent/server/app.py b/omnigent/server/app.py
+index 01e45e50179f905886ab5aac613da48badeb3d85..13e38cc7bddc09d8a45a89bdc9631d54c2bc7af6 100644
+--- a/omnigent/server/app.py
++++ b/omnigent/server/app.py
+@@ -2147,7 +2147,8 @@ def create_app(
+     :param admins: Admin identities from the server config's
+         ``admins:`` key, e.g. ``["alice@example.com"]``. Union'd with
+         the runtime-editable ``<data_dir>/admins`` file; a matching
+-        identity is promoted to admin on login.
++        identity is promoted to admin on login. ``group:<name>`` entries
++        are reserved for group admins and grant nothing yet.
+     :param allowed_domains: Allowed email domains from the server
+         config's ``allowed_domains:`` key (OIDC), e.g. ``["example.com"]``.
+         Union'd with ``OMNIGENT_OIDC_ALLOWED_DOMAINS`` and the
+@@ -5031,6 +5032,16 @@ def create_app(
+         prefix="/v1",
+         tags=["sharing"],
+     )
++    # Admin roster: list users with their admin source, promote and demote.
++    # Every multi-user provider; the handlers self-gate on admin.
++    if permission_store is not None:
++        from omnigent.server.routes.admin_roster import create_admin_roster_router
++
++        app.include_router(
++            create_admin_roster_router(auth_provider, permission_store, admin_list),
++            prefix="/v1",
++            tags=["admin"],
++        )
+     # First-class projects (owner-private session containers). Mounted only
+     # when a project store is wired; the endpoints self-scope to the caller.
+     if project_store is not None:
+diff --git a/omnigent/server/routes/admin_roster.py b/omnigent/server/routes/admin_roster.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..066ea0418247246b25ab857632c8ef0d737fa546
+--- /dev/null
++++ b/omnigent/server/routes/admin_roster.py
+@@ -0,0 +1,147 @@
++"""Admin roster routes: list users with their admin state, promote and demote.
++
++Mounted under ``/v1`` for every multi-user auth provider (header, OIDC,
++accounts), so the Members page can manage admins whatever the sign-in. Two
++sources make a user admin:
++
++- ``config``: the server config's ``admins:`` key or the ``<data_dir>/admins``
++  file (:mod:`omnigent.server.admin_list`). Such a user is re-promoted at every
++  sign-in, so these routes refuse to demote them.
++- ``database``: the ``users.is_admin`` flag, set and cleared here.
++
++Each entry carries ``kind`` and ``admin_source`` so that another kind of
++principal or source (a group) can be added without changing these shapes.
++"""
++
++from __future__ import annotations
++
++import asyncio
++from typing import Literal
++
++from fastapi import APIRouter, Query, Request
++from fastapi.responses import JSONResponse
++from pydantic import BaseModel
++
++from omnigent.entities import Account
++from omnigent.server.admin_list import AdminList
++from omnigent.server.auth import AuthProvider, effective_admin
++from omnigent.stores.permission_store import AdminChange, PermissionStore
++
++AdminSource = Literal["config", "database"]
++
++# Users are created when they first reach the server, never by an admin here.
++UNKNOWN_USER_MESSAGE = (
++    "No user {user_id} on this server. A user appears once they have opened "
++    "Omnigent; ask them to open it once, then try again."
++)
++CONFIG_ADMIN_MESSAGE = (
++    "{user_id} is an admin from the server config (the admins: key or the admins "
++    "file) and would be made admin again at their next sign-in. Remove them there first."
++)
++LAST_ADMIN_MESSAGE = (
++    "{user_id} is the last admin. Make someone else admin first, so the server "
++    "keeps an admin who can manage members."
++)
++
++
++class AdminFlagBody(BaseModel):
++    """Body of ``PUT /v1/admin/users/{user_id}/admin``."""
++
++    is_admin: bool
++
++
++def admin_source(user: Account, admin_list: AdminList) -> AdminSource | None:
++    """Name what makes *user* an admin, the config before the database flag.
++
++    :param user: A user row from the permission store.
++    :param admin_list: The config and file roster.
++    :returns: ``"config"``, ``"database"``, or ``None`` for a non-admin.
++    """
++    if admin_list.is_admin(user.id):
++        return "config"
++    return "database" if user.is_admin else None
++
++
++def roster_entry(user: Account, admin_list: AdminList) -> dict[str, object]:
++    """Serialize one user for the roster list.
++
++    :param user: A user row from the permission store.
++    :param admin_list: The config and file roster.
++    :returns: The entry, e.g. ``{"id": "alice@example.com", "kind": "user",
++        "is_admin": True, "admin_source": "config", ...}``.
++    """
++    source = admin_source(user, admin_list)
++    return {
++        "id": user.id,
++        "kind": "user",
++        "is_admin": source is not None,
++        "admin_source": source,
++        "created_at": user.created_at,
++        "last_login_at": user.last_login_at,
++        "has_password": user.has_password,
++    }
++
++
++def _error(status_code: int, reason: str, message: str) -> JSONResponse:
++    return JSONResponse(status_code=status_code, content={"error": message, "reason": reason})
++
++
++def create_admin_roster_router(
++    auth_provider: AuthProvider | None,
++    permission_store: PermissionStore,
++    admin_list: AdminList,
++) -> APIRouter:
++    """Build the admin roster router (mounted under ``/v1``).
++
++    :param auth_provider: Resolves the caller; ``None`` refuses every request.
++    :param permission_store: Holds the users and their ``is_admin`` flag.
++    :param admin_list: The config and file roster, which these routes never edit.
++    :returns: The router.
++    """
++    router = APIRouter()
++
++    async def admin_caller(request: Request) -> str | JSONResponse:
++        caller = auth_provider.get_user_id(request) if auth_provider is not None else None
++        if caller is None:
++            return _error(401, "unauthenticated", "Authentication required.")
++        flagged = await asyncio.to_thread(permission_store.is_admin, caller)
++        if not effective_admin(flagged or admin_list.is_admin(caller)):
++            return _error(403, "admin_only", "Admin privileges required.")
++        return caller
++
++    @router.get("/admin/users", response_model=None)
++    async def list_roster(
++        request: Request,
++        limit: int = Query(default=1000, ge=1, le=1000),
++    ) -> dict[str, object] | JSONResponse:
++        """List users with whether each is admin and why (admin only)."""
++        caller = await admin_caller(request)
++        if isinstance(caller, JSONResponse):
++            return caller
++        users = await asyncio.to_thread(permission_store.list_users, limit=limit)
++        return {
++            "users": [roster_entry(u, admin_list) for u in sorted(users, key=lambda u: u.id)],
++            "ignored_admin_entries": sorted(admin_list.group_entries()),
++        }
++
++    @router.put("/admin/users/{user_id}/admin", response_model=None)
++    async def set_user_admin(
++        request: Request, user_id: str, body: AdminFlagBody
++    ) -> dict[str, object] | JSONResponse:
++        """Promote or demote a known user's database admin flag (admin only)."""
++        caller = await admin_caller(request)
++        if isinstance(caller, JSONResponse):
++            return caller
++        if not body.is_admin and admin_list.is_admin(user_id):
++            return _error(409, "config_admin", CONFIG_ADMIN_MESSAGE.format(user_id=user_id))
++        result = await asyncio.to_thread(permission_store.change_admin, user_id, body.is_admin)
++        if result is AdminChange.NOT_FOUND:
++            return _error(404, "unknown_user", UNKNOWN_USER_MESSAGE.format(user_id=user_id))
++        if result is AdminChange.LAST_ADMIN:
++            return _error(409, "last_admin", LAST_ADMIN_MESSAGE.format(user_id=user_id))
++        user = await asyncio.to_thread(permission_store.get_user, user_id)
++        if user is None:
++            return _error(404, "unknown_user", UNKNOWN_USER_MESSAGE.format(user_id=user_id))
++        return roster_entry(user, admin_list)
++
++    return router
+diff --git a/omnigent/stores/permission_store/__init__.py b/omnigent/stores/permission_store/__init__.py
+index 35b6e6e77fd2e561f4c4876f7fd19af54841a593..ac5d5d84795b661b0659da9f3f15991ca44950dd 100644
+--- a/omnigent/stores/permission_store/__init__.py
++++ b/omnigent/stores/permission_store/__init__.py
+@@ -14,6 +14,7 @@ and so do spaces, keyed by ``space_id``, behind
+ 
+ from abc import ABC, abstractmethod
+ from collections.abc import Callable, Sequence
++from enum import Enum
+ from typing import TypeVar
+ 
+ from omnigent.entities import (
+@@ -40,6 +41,15 @@ MAX_GRANTEE_ID_CHARS = 128
+ _Grant = TypeVar("_Grant")
+ 
+ 
++class AdminChange(Enum):
++    """Outcome of :meth:`PermissionStore.change_admin`."""
++
++    CHANGED = "changed"
++    UNCHANGED = "unchanged"
++    NOT_FOUND = "not_found"
++    LAST_ADMIN = "last_admin"
++
++
+ def read_all_grants(
+     list_page: Callable[..., tuple[list[_Grant], str | None]], resource_id: str
+ ) -> list[_Grant]:
+@@ -416,6 +426,33 @@ class PermissionStore(ABC):
+         """
+         ...
+ 
++    def change_admin(self, user_id: str, is_admin: bool) -> AdminChange:
++        """Set a known user's admin flag, refusing to clear the last admin's.
++
++        The admin-managed promotion and demotion path. Unlike
++        :meth:`set_admin`, it reports a missing user instead of doing
++        nothing, and it never leaves the server without a user who holds the
++        flag. This default reads then writes; stores that can should do both
++        in one locked transaction.
++
++        :param user_id: The user to change, e.g. ``"alice@example.com"``.
++        :param is_admin: The flag value to set.
++        :returns: :attr:`AdminChange.NOT_FOUND` for no live, listable user,
++            :attr:`AdminChange.LAST_ADMIN` when clearing the flag would leave
++            no admin, :attr:`AdminChange.UNCHANGED` when it already has that
++            value, else :attr:`AdminChange.CHANGED`.
++        """
++        users = {user.id: user for user in self.list_users()}
++        target = users.get(user_id)
++        if target is None:
++            return AdminChange.NOT_FOUND
++        if target.is_admin == is_admin:
++            return AdminChange.UNCHANGED
++        if not is_admin and not any(u.is_admin for u in users.values() if u.id != user_id):
++            return AdminChange.LAST_ADMIN
++        self.set_admin(user_id, is_admin)
++        return AdminChange.CHANGED
++
+     @abstractmethod
+     def check_access(
+         self,
+diff --git a/omnigent/stores/permission_store/sqlalchemy_store.py b/omnigent/stores/permission_store/sqlalchemy_store.py
+index c4bd7f02f26a3eb3fdf14751f789915c28250648..adf224dad0b6792dfc78c0c2479eed488b7622e8 100644
+--- a/omnigent/stores/permission_store/sqlalchemy_store.py
++++ b/omnigent/stores/permission_store/sqlalchemy_store.py
+@@ -10,7 +10,7 @@ from collections.abc import Callable, Sequence
+ from functools import partial
+ from typing import TypeVar, cast
+ 
+-from sqlalchemy import String, case, delete, exists, func, literal, select, union_all, update
++from sqlalchemy import String, case, delete, exists, func, literal, or_, select, union_all, update
+ from sqlalchemy.dialects.mysql import insert as mysql_insert
+ from sqlalchemy.dialects.postgresql import insert as pg_insert
+ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+@@ -62,6 +62,7 @@ from omnigent.stores.permission_store import (
+     MAX_GRANTS_PAGE_SIZE,
+     MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE,
+     MAX_SHARED_WORKFLOWS_PAGE_SIZE,
++    AdminChange,
+     PermissionStore,
+     require_grantee_id_fits,
+ )
+@@ -1182,6 +1183,43 @@ class SqlAlchemyPermissionStore(PermissionStore):
+         # this store's cache.
+         self._invalidate_resolve_cache_all()
+ 
++    def change_admin(self, user_id: str, is_admin: bool) -> AdminChange:
++        """Set a known user's admin flag atomically. See base class for contract.
++
++        The admin rows and the target are locked before the last-admin check
++        (``FOR UPDATE`` off SQLite, whose immediate session already holds the
++        write lock), so two admins demoting each other cannot both succeed.
++        """
++
++        def write(session: Session) -> AdminChange:
++            query = (
++                select(SqlUser)
++                .where(
++                    SqlUser.workspace_id == current_workspace_id(),
++                    or_(SqlUser.is_admin.is_(True), SqlUser.id == user_id),
++                )
++                .order_by(SqlUser.id)
++            )
++            if self._engine.dialect.name != "sqlite":
++                query = query.with_for_update()
++            rows = session.execute(query.execution_options(populate_existing=True)).scalars().all()
++            require_active_account(session, user_id)
++            live = [r for r in rows if r.deleted_at is None and r.id not in _HIDDEN_LIST_USERS]
++            target = next((r for r in live if r.id == user_id), None)
++            if target is None:
++                return AdminChange.NOT_FOUND
++            if target.is_admin == is_admin:
++                return AdminChange.UNCHANGED
++            if not is_admin and not any(r.is_admin and r.id != user_id for r in live):
++                return AdminChange.LAST_ADMIN
++            target.is_admin = is_admin
++            return AdminChange.CHANGED
++
++        result = run_write_transaction(self._session_immediate, "change_user_admin_status", write)
++        if result is AdminChange.CHANGED:
++            self._invalidate_resolve_cache_all()
++        return result
++
+     def check_access(
+         self,
+         user_id: str | None,
+diff --git a/tests/server/routes/test_admin_roster_routes.py b/tests/server/routes/test_admin_roster_routes.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..cef6ed10ef57b1c67b25a68eb363eb274624a18a
+--- /dev/null
++++ b/tests/server/routes/test_admin_roster_routes.py
+@@ -0,0 +1,227 @@
++"""Admin roster routes: list users with their admin source, promote and demote.
++
++The router is mounted on a bare app with header auth for the route rules (the
++provider Databricks Apps and other SSO proxies use), and once through a full
++accounts-mode ``create_app`` and once with OIDC session JWTs to show the same
++routes serve those providers.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Iterator
++from pathlib import Path
++
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++
++from omnigent.server.admin_list import AdminList
++from omnigent.server.auth import UnifiedAuthProvider, delegated_path_allowed
++from omnigent.server.oidc import mint_session_cookie
++from omnigent.server.routes.admin_roster import create_admin_roster_router
++from omnigent.stores.permission_store import AdminChange
++from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
++from tests.server.test_accounts import _build_accounts_app, _login
++from tests.server.test_oidc_admin_users import _oidc_config
++
++_HEADER = "X-Forwarded-Email"
++
++
++def _as(user_id: str) -> dict[str, str]:
++    return {_HEADER: user_id}
++
++
++@pytest.fixture
++def store(db_uri: str) -> SqlAlchemyPermissionStore:
++    return SqlAlchemyPermissionStore(db_uri)
++
++
++def _header_client(store: SqlAlchemyPermissionStore, admin_list: AdminList) -> TestClient:
++    provider = UnifiedAuthProvider(source="header", local_single_user=False, header_name=_HEADER)
++    app = FastAPI()
++    app.include_router(create_admin_roster_router(provider, store, admin_list), prefix="/v1")
++    return TestClient(app)
++
++
++@pytest.fixture
++def roster(tmp_path: Path) -> AdminList:
++    """Config lists the bootstrap admin; the admins file is empty."""
++    (tmp_path / "admins").write_text("")
++    return AdminList(tmp_path / "admins", extra=frozenset({"boot@example.com", "group:ops"}))
++
++
++@pytest.fixture
++def header_client(store: SqlAlchemyPermissionStore, roster: AdminList) -> Iterator[TestClient]:
++    store.ensure_user("boot@example.com", is_admin=True)
++    store.ensure_user("db-admin@example.com", is_admin=True)
++    store.ensure_user("member@example.com")
++    store.ensure_user("local", is_admin=True)  # reserved sentinel, never listed or counted
++    with _header_client(store, roster) as client:
++        yield client
++
++
++def test_list_reports_each_users_admin_source(header_client: TestClient) -> None:
++    response = header_client.get("/v1/admin/users", headers=_as("db-admin@example.com"))
++
++    assert response.status_code == 200, response.text
++    body = response.json()
++    assert [(u["id"], u["kind"], u["is_admin"], u["admin_source"]) for u in body["users"]] == [
++        ("boot@example.com", "user", True, "config"),
++        ("db-admin@example.com", "user", True, "database"),
++        ("member@example.com", "user", False, None),
++    ]
++    assert body["ignored_admin_entries"] == ["group:ops"]
++
++
++def test_non_admin_and_anonymous_callers_are_refused(header_client: TestClient) -> None:
++    assert header_client.get("/v1/admin/users").status_code == 401
++    member = _as("member@example.com")
++    assert header_client.get("/v1/admin/users", headers=member).status_code == 403
++    response = header_client.put(
++        "/v1/admin/users/member@example.com/admin", json={"is_admin": True}, headers=member
++    )
++    assert response.status_code == 403
++
++
++def test_admin_promotes_and_demotes_a_known_user(
++    header_client: TestClient, store: SqlAlchemyPermissionStore
++) -> None:
++    admin = _as("db-admin@example.com")
++    url = "/v1/admin/users/member@example.com/admin"
++
++    promoted = header_client.put(url, json={"is_admin": True}, headers=admin)
++    assert promoted.status_code == 200, promoted.text
++    assert promoted.json()["admin_source"] == "database"
++    assert store.is_admin("member@example.com")
++
++    demoted = header_client.put(url, json={"is_admin": False}, headers=admin)
++    assert demoted.status_code == 200, demoted.text
++    assert demoted.json()["is_admin"] is False
++    assert not store.is_admin("member@example.com")
++
++
++def test_promoting_an_unknown_user_asks_them_to_open_the_app(header_client: TestClient) -> None:
++    response = header_client.put(
++        "/v1/admin/users/new@example.com/admin",
++        json={"is_admin": True},
++        headers=_as("db-admin@example.com"),
++    )
++
++    assert response.status_code == 404
++    assert response.json()["reason"] == "unknown_user"
++    assert "open it once" in response.json()["error"]
++
++
++def test_config_admin_cannot_be_demoted_here(
++    header_client: TestClient, store: SqlAlchemyPermissionStore
++) -> None:
++    response = header_client.put(
++        "/v1/admin/users/boot@example.com/admin",
++        json={"is_admin": False},
++        headers=_as("db-admin@example.com"),
++    )
++
++    assert response.status_code == 409
++    assert response.json()["reason"] == "config_admin"
++    assert store.is_admin("boot@example.com")
++
++
++def test_last_admin_cannot_be_demoted_even_by_themselves(
++    store: SqlAlchemyPermissionStore, tmp_path: Path
++) -> None:
++    store.ensure_user("solo@example.com", is_admin=True)
++    store.ensure_user("member@example.com")
++    store.ensure_user("local", is_admin=True)  # the sentinel does not count as another admin
++    with _header_client(store, AdminList(tmp_path / "absent")) as client:
++        response = client.put(
++            "/v1/admin/users/solo@example.com/admin",
++            json={"is_admin": False},
++            headers=_as("solo@example.com"),
++        )
++
++    assert response.status_code == 409
++    assert response.json()["reason"] == "last_admin"
++    assert "last admin" in response.json()["error"]
++    assert store.is_admin("solo@example.com")
++
++
++def test_an_admin_may_demote_themselves_while_another_admin_remains(
++    header_client: TestClient, store: SqlAlchemyPermissionStore
++) -> None:
++    me = _as("db-admin@example.com")
++    response = header_client.put(
++        "/v1/admin/users/db-admin@example.com/admin", json={"is_admin": False}, headers=me
++    )
++
++    assert response.status_code == 200, response.text
++    assert not store.is_admin("db-admin@example.com")
++    assert header_client.get("/v1/admin/users", headers=me).status_code == 403
++
++
++def test_change_admin_reports_each_outcome(store: SqlAlchemyPermissionStore) -> None:
++    store.ensure_user("a@example.com", is_admin=True)
++    store.ensure_user("b@example.com")
++
++    assert store.change_admin("nobody@example.com", True) is AdminChange.NOT_FOUND
++    assert store.change_admin("local", True) is AdminChange.NOT_FOUND
++    assert store.change_admin("a@example.com", True) is AdminChange.UNCHANGED
++    assert store.change_admin("a@example.com", False) is AdminChange.LAST_ADMIN
++    assert store.change_admin("b@example.com", True) is AdminChange.CHANGED
++    assert store.change_admin("a@example.com", False) is AdminChange.CHANGED
++    assert store.change_admin("b@example.com", False) is AdminChange.LAST_ADMIN
++
++
++def test_delegated_tokens_cannot_reach_the_roster_routes() -> None:
++    assert not delegated_path_allowed("/v1/admin/users")
++    assert not delegated_path_allowed("/v1/admin/users/alice/admin")
++
++
++def test_oidc_session_reaches_the_same_routes(
++    store: SqlAlchemyPermissionStore, tmp_path: Path
++) -> None:
++    store.ensure_user("admin@example.com", is_admin=True)
++    store.ensure_user("member@example.com")
++    config = _oidc_config()
++    provider = UnifiedAuthProvider(source="oidc", oidc_config=config)
++    app = FastAPI()
++    app.include_router(
++        create_admin_roster_router(provider, store, AdminList(tmp_path / "absent")), prefix="/v1"
++    )
++    token = mint_session_cookie(
++        user_id="admin@example.com",
++        cookie_secret=config.cookie_secret,
++        ttl_hours=8,
++        provider="oidc",
++    )
++    with TestClient(app) as client:
++        client.headers["Authorization"] = f"Bearer {token}"
++        response = client.put("/v1/admin/users/member@example.com/admin", json={"is_admin": True})
++
++    assert response.status_code == 200, response.text
++    assert store.is_admin("member@example.com")
++
++
++def test_accounts_app_mounts_the_roster_routes(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    builder = _build_accounts_app(tmp_path, monkeypatch, init_admin_password="admin-pw-12345")
++    client = next(builder)
++    try:
++        admin = _login(client, "admin", "admin-pw-12345")
++        invite = admin.post("/auth/invite", json={}).json()["token"]
++        registered = TestClient(client.app).post(
++            "/auth/register",
++            json={"invite": invite, "username": "alice", "password": "alice-pw-1234"},
++        )
++        assert registered.status_code == 200, registered.text
++
++        promoted = admin.put("/v1/admin/users/alice/admin", json={"is_admin": True})
++        assert promoted.status_code == 200, promoted.text
++
++        listed = admin.get("/v1/admin/users").json()["users"]
++        assert {(u["id"], u["admin_source"], u["has_password"]) for u in listed} == {
++            ("admin", "database", True),
++            ("alice", "database", True),
++        }
++    finally:
++        builder.close()
+diff --git a/tests/server/test_admin_list.py b/tests/server/test_admin_list.py
+index 3318cdd679b46f7862782d57a9d9accd69471f51..c496e10ba336f099e8b841bb81a65f251ad413d2 100644
+--- a/tests/server/test_admin_list.py
++++ b/tests/server/test_admin_list.py
+@@ -203,6 +203,21 @@ def test_admin_list_unions_config_and_file(tmp_path: Path) -> None:
+     assert al.is_admin("bob@example.com")  # from file
+ 
+ 
++def test_group_entries_are_reserved_and_grant_nothing(
++    tmp_path: Path, caplog: pytest.LogCaptureFixture
++) -> None:
++    """``group:`` entries are reported, logged at startup, and never match a user."""
++    f = tmp_path / "admins"
++    f.write_text("group:Platform\n")
++    with caplog.at_level("WARNING", logger="omnigent.server.admin_list"):
++        al = AdminList(f, extra=frozenset({"group:ops", "alice@example.com"}))
++    assert "group:ops" in caplog.text
++    assert al.group_entries() == frozenset({"group:ops", "group:platform"})
++    assert not al.is_admin("group:ops")
++    assert not al.is_admin("group:platform")
++    assert al.is_admin("alice@example.com")
++
++
+ def test_load_admin_list_passes_extra(monkeypatch: pytest.MonkeyPatch) -> None:
+     """``load_admin_list(extra=…)`` threads the config admins through."""
+     monkeypatch.setenv("OMNIGENT_ADMIN_LIST_PATH", "/tmp/omnigent-admins-absent")
+diff --git a/web/src/lib/adminRosterApi.ts b/web/src/lib/adminRosterApi.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..26856cfe921fba204e68faed001484d64ce76f00
+--- /dev/null
++++ b/web/src/lib/adminRosterApi.ts
+@@ -0,0 +1,66 @@
++/**
++ * Client for the admin roster routes (``/v1/admin/users``): every user with
++ * whether they are admin and why, plus promote/demote. The routes exist for
++ * every multi-user auth provider (header, OIDC, accounts), unlike the
++ * accounts-only ``/auth/users``.
++ */
++
++import type { AccountListEntry, AdminFailure } from "./accountsApi";
++import { authenticatedFetch } from "./identity";
++
++/** What makes a user admin: the server config roster, or the database flag set here. */
++export type AdminSource = "config" | "database";
++
++/** One user in ``GET /v1/admin/users``. */
++export interface RosterEntry extends AccountListEntry {
++  kind: "user";
++  admin_source: AdminSource | null;
++}
++
++/**
++ * GET /v1/admin/users — admin-only list of users with their admin source.
++ *
++ * :returns: The users, or ``null`` on 403 / network error.
++ */
++export async function listMembers(): Promise<RosterEntry[] | null> {
++  let res: Response;
++  try {
++    res = await authenticatedFetch("/v1/admin/users", { cache: "no-store" });
++  } catch {
++    return null;
++  }
++  if (!res.ok) return null;
++  const data = (await res.json()) as { users: RosterEntry[] };
++  return data.users;
++}
++
++/**
++ * PUT /v1/admin/users/{id}/admin — promote or demote a user's database flag.
++ *
++ * The server refuses a config-listed admin, the last admin and an unknown
++ * user; its message is returned as ``error``.
++ */
++export async function setMemberAdmin(
++  userId: string,
++  isAdmin: boolean,
++): Promise<{ ok: true; user: RosterEntry } | AdminFailure> {
++  let res: Response;
++  try {
++    res = await authenticatedFetch(`/v1/admin/users/${encodeURIComponent(userId)}/admin`, {
++      method: "PUT",
++      headers: { "Content-Type": "application/json" },
++      body: JSON.stringify({ is_admin: isAdmin }),
++    });
++  } catch {
++    return { ok: false, error: "Could not reach the server.", status: 0 };
++  }
++  if (res.ok) return { ok: true, user: (await res.json()) as RosterEntry };
++  let message = `Request failed (${res.status}).`;
++  try {
++    const data = (await res.json()) as { error?: string };
++    if (typeof data.error === "string") message = data.error;
++  } catch {
++    // Body wasn't JSON; keep the generic message.
++  }
++  return { ok: false, error: message, status: res.status };
++}
+diff --git a/web/src/pages/MembersPage.test.tsx b/web/src/pages/MembersPage.test.tsx
+index eb416acf9bbd15774ecf8a644d77c63096712d1b..250c17132514ed1bfec93b3786cd0b4943647a4c 100644
+--- a/web/src/pages/MembersPage.test.tsx
++++ b/web/src/pages/MembersPage.test.tsx
+@@ -3,16 +3,18 @@
+ // Browser e2e is impractical (admin/accounts-gated — would need a second
+ // authenticated server), so the surface is pinned here by mocking the
+ // mode-agnostic identity probe (resolveIdentity/getCurrentIsAdmin gate admin),
+-// accountsApi (listUsers/createInvite/resetUserPassword/deleteUser drive the
+-// table + actions), and useServerInfo (accounts_enabled toggles the
++// adminRosterApi (listMembers/setMemberAdmin drive the table and admin role),
++// accountsApi (createInvite/resetUserPassword/deleteUser drive the
++// accounts-only actions), and useServerInfo (accounts_enabled toggles the
+ // manage-vs-read-only surface — the latter is the OIDC case).
+ 
+ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+ import { MemoryRouter } from "react-router-dom";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import { MembersPage } from "./MembersPage";
+-import type { AccountListEntry } from "@/lib/accountsApi";
+ import * as accountsApi from "@/lib/accountsApi";
++import type { RosterEntry } from "@/lib/adminRosterApi";
++import * as adminRosterApi from "@/lib/adminRosterApi";
+ import * as identity from "@/lib/identity";
+ import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
+ 
+@@ -49,17 +51,23 @@ vi.mock("@/lib/identity", async (importOriginal) => ({
+ }));
+ 
+ beforeEach(() => identityUpdates.clear());
++vi.mock("@/lib/adminRosterApi", () => ({
++  listMembers: vi.fn(),
++  setMemberAdmin: vi.fn(),
++}));
+ vi.mock("@/lib/accountsApi", () => ({
+-  listUsers: vi.fn(),
+   createInvite: vi.fn(),
+   resetUserPassword: vi.fn(),
+   deleteUser: vi.fn(),
+ }));
+ 
+-function user(overrides: Partial<AccountListEntry> = {}): AccountListEntry {
++function user(overrides: Partial<RosterEntry> = {}): RosterEntry {
++  const isAdmin = overrides.is_admin ?? false;
+   return {
+     id: "bob",
+-    is_admin: false,
++    kind: "user",
++    is_admin: isAdmin,
++    admin_source: isAdmin ? "database" : null,
+     created_at: null,
+     last_login_at: null,
+     has_password: true,
+@@ -83,7 +91,7 @@ beforeEach(() => {
+   mocks.bootFallback = false;
+   vi.mocked(identity.resolveIdentity).mockResolvedValue("admin");
+   vi.mocked(identity.getCurrentIsAdmin).mockReturnValue(true);
+-  vi.mocked(accountsApi.listUsers).mockResolvedValue([]);
++  vi.mocked(adminRosterApi.listMembers).mockResolvedValue([]);
+   vi.mocked(accountsApi.createInvite).mockResolvedValue({
+     ok: true,
+     token: "tok",
+@@ -111,7 +119,7 @@ describe("MembersPage gating", () => {
+     const page = renderPage();
+     await act(async () => {});
+     expect(identity.getCurrentIsAdmin).not.toHaveBeenCalled();
+-    expect(accountsApi.listUsers).not.toHaveBeenCalled();
++    expect(adminRosterApi.listMembers).not.toHaveBeenCalled();
+ 
+     mocks.bootFallback = false;
+     vi.mocked(identity.getCurrentIsAdmin).mockReturnValue(true);
+@@ -120,7 +128,7 @@ describe("MembersPage gating", () => {
+         <MembersPage />
+       </MemoryRouter>,
+     );
+-    await waitFor(() => expect(accountsApi.listUsers).toHaveBeenCalledOnce());
++    await waitFor(() => expect(adminRosterApi.listMembers).toHaveBeenCalledOnce());
+   });
+ 
+   it("shows a loading state until the identity probe resolves", () => {
+@@ -135,7 +143,7 @@ describe("MembersPage gating", () => {
+     vi.mocked(identity.getCurrentIsAdmin).mockReturnValue(false);
+     const view = renderPage();
+     await waitFor(() => expect(identity.resolveIdentity).toHaveBeenCalled());
+-    expect(accountsApi.listUsers).not.toHaveBeenCalled();
++    expect(adminRosterApi.listMembers).not.toHaveBeenCalled();
+ 
+     vi.mocked(identity.getCurrentUserId).mockReturnValue("admin");
+     vi.mocked(identity.getCurrentIsAdmin).mockReturnValue(true);
+@@ -147,7 +155,7 @@ describe("MembersPage gating", () => {
+     act(() => {
+       for (const listener of identityUpdates) listener();
+     });
+-    expect(accountsApi.listUsers).toHaveBeenCalledOnce();
++    expect(adminRosterApi.listMembers).toHaveBeenCalledOnce();
+     view.unmount();
+     expect(identityUpdates.size).toBe(0);
+   });
+@@ -159,7 +167,7 @@ describe("MembersPage gating", () => {
+     expect(
+       await screen.findByText("You don't have permission to manage members."),
+     ).toBeInTheDocument();
+-    expect(accountsApi.listUsers).not.toHaveBeenCalled();
++    expect(adminRosterApi.listMembers).not.toHaveBeenCalled();
+   });
+ 
+   it("stays in the loading state for an unauthenticated visitor (resolveIdentity redirects)", async () => {
+@@ -168,7 +176,7 @@ describe("MembersPage gating", () => {
+     vi.mocked(identity.resolveIdentity).mockResolvedValue(null);
+     renderPage();
+     await waitFor(() => expect(identity.getCurrentIsAdmin).not.toHaveBeenCalled());
+-    expect(accountsApi.listUsers).not.toHaveBeenCalled();
++    expect(adminRosterApi.listMembers).not.toHaveBeenCalled();
+     expect(screen.getByText("Loading…")).toBeInTheDocument();
+   });
+ });
+@@ -180,7 +188,7 @@ describe("MembersPage table", () => {
+   });
+ 
+   it("lists members with role badges and marks the current admin", async () => {
+-    vi.mocked(accountsApi.listUsers).mockResolvedValue([
++    vi.mocked(adminRosterApi.listMembers).mockResolvedValue([
+       user({ id: "admin", is_admin: true }),
+       user({ id: "bob" }),
+     ]);
+@@ -195,23 +203,132 @@ describe("MembersPage table", () => {
+   });
+ 
+   it("disables Remove for the current user and Reset for external (passwordless) users", async () => {
+-    vi.mocked(accountsApi.listUsers).mockResolvedValue([
++    vi.mocked(adminRosterApi.listMembers).mockResolvedValue([
+       user({ id: "admin", is_admin: true }),
+       user({ id: "ext", has_password: false }),
+     ]);
+     renderPage();
+ 
+     const adminRow = (await screen.findByText("admin")).closest("tr")!;
+-    expect(within(adminRow).getByRole("button", { name: /Remove/ })).toBeDisabled();
++    expect(within(adminRow).getByRole("button", { name: "Remove" })).toBeDisabled();
+ 
+     const extRow = screen.getByText("ext").closest("tr")!;
+     expect(within(extRow).getByRole("button", { name: /Reset/ })).toBeDisabled();
+   });
+ });
+ 
++describe("MembersPage admin role", () => {
++  it("makes a member admin and refreshes the list", async () => {
++    vi.mocked(adminRosterApi.listMembers).mockResolvedValue([
++      user({ id: "admin", is_admin: true }),
++      user({ id: "bob" }),
++    ]);
++    vi.mocked(adminRosterApi.setMemberAdmin).mockResolvedValue({
++      ok: true,
++      user: user({ id: "bob", is_admin: true }),
++    });
++    renderPage();
++
++    const bobRow = (await screen.findByText("bob")).closest("tr")!;
++    fireEvent.click(within(bobRow).getByRole("button", { name: "Make admin" }));
++
++    await waitFor(() => expect(adminRosterApi.setMemberAdmin).toHaveBeenCalledWith("bob", true));
++    await waitFor(() => expect(adminRosterApi.listMembers).toHaveBeenCalledTimes(2));
++  });
++
++  it("locks an admin from the server config and the last admin", async () => {
++    vi.mocked(adminRosterApi.listMembers).mockResolvedValue([
++      user({ id: "admin", is_admin: true }),
++      user({ id: "carol", is_admin: true, admin_source: "config" }),
++    ]);
++    renderPage();
++
++    const carolRow = (await screen.findByText("carol")).closest("tr")!;
++    expect(within(carolRow).getByText("from config")).toBeInTheDocument();
++    expect(within(carolRow).getByRole("button", { name: "Remove admin" })).toBeDisabled();
++    // Two admins: the database one can still be removed.
++    const adminRow = screen.getByText("admin").closest("tr")!;
++    expect(within(adminRow).getByRole("button", { name: "Remove admin" })).toBeEnabled();
++  });
++
++  it("disables Remove admin on the only admin", async () => {
++    vi.mocked(adminRosterApi.listMembers).mockResolvedValue([
++      user({ id: "admin", is_admin: true }),
++      user({ id: "bob" }),
++    ]);
++    renderPage();
++
++    const adminRow = (await screen.findByText("admin")).closest("tr")!;
++    const button = within(adminRow).getByRole("button", { name: "Remove admin" });
++    expect(button).toBeDisabled();
++    expect(button).toHaveAttribute("title", expect.stringMatching(/last admin/));
++  });
++
++  it("shows the server's refusal", async () => {
++    vi.mocked(adminRosterApi.listMembers).mockResolvedValue([
++      user({ id: "admin", is_admin: true }),
++      user({ id: "dave", is_admin: true }),
++    ]);
++    vi.mocked(adminRosterApi.setMemberAdmin).mockResolvedValue({
++      ok: false,
++      error: "dave is the last admin. Make someone else admin first.",
++      status: 409,
++    });
++    renderPage();
++
++    const daveRow = (await screen.findByText("dave")).closest("tr")!;
++    fireEvent.click(within(daveRow).getByRole("button", { name: "Remove admin" }));
++
++    expect(await screen.findByRole("alert")).toHaveTextContent("dave is the last admin");
++  });
++
++  it("asks before removing your own admin role, then drops admin access", async () => {
++    vi.mocked(adminRosterApi.listMembers).mockResolvedValue([
++      user({ id: "admin", is_admin: true }),
++      user({ id: "dave", is_admin: true }),
++    ]);
++    vi.mocked(adminRosterApi.setMemberAdmin).mockResolvedValue({
++      ok: true,
++      user: user({ id: "admin" }),
++    });
++    renderPage();
++
++    const adminRow = (await screen.findByText("admin")).closest("tr")!;
++    fireEvent.click(within(adminRow).getByRole("button", { name: "Remove admin" }));
++    expect(adminRosterApi.setMemberAdmin).not.toHaveBeenCalled();
++
++    const dialog = await screen.findByRole("dialog");
++    fireEvent.click(within(dialog).getByRole("button", { name: "Remove admin" }));
++
++    await waitFor(() => expect(adminRosterApi.setMemberAdmin).toHaveBeenCalledWith("admin", false));
++    expect(await screen.findByText(/don't have permission/)).toBeInTheDocument();
++  });
++});
++
++describe("MembersPage under header auth", () => {
++  beforeEach(() => {
++    // A trusted proxy names the user: no accounts, no login URL, not single-user.
++    mocks.accountsEnabled = false;
++    mocks.loginUrl = null;
++  });
++
++  it("lists users who have opened the app and offers only the admin role", async () => {
++    vi.mocked(adminRosterApi.listMembers).mockResolvedValue([
++      user({ id: "admin", is_admin: true, has_password: false }),
++      user({ id: "erin@example.com", has_password: false }),
++    ]);
++    renderPage();
++
++    const erinRow = (await screen.findByText("erin@example.com")).closest("tr")!;
++    expect(within(erinRow).getByRole("button", { name: "Make admin" })).toBeEnabled();
++    expect(within(erinRow).queryByRole("button", { name: /Reset/ })).toBeNull();
++    expect(screen.getByText(/ask them to open Omnigent once/)).toBeInTheDocument();
++  });
++});
++
+ describe("MembersPage actions", () => {
+   it("resets a user's password and shows the new password once", async () => {
+-    vi.mocked(accountsApi.listUsers).mockResolvedValue([user({ id: "bob" })]);
++    vi.mocked(adminRosterApi.listMembers).mockResolvedValue([user({ id: "bob" })]);
+     renderPage();
+ 
+     const bobRow = (await screen.findByText("bob")).closest("tr")!;
+@@ -224,7 +341,7 @@ describe("MembersPage actions", () => {
+   });
+ 
+   it("deletes a user through the confirmation dialog and refreshes the list", async () => {
+-    vi.mocked(accountsApi.listUsers)
++    vi.mocked(adminRosterApi.listMembers)
+       .mockResolvedValueOnce([user({ id: "bob" })])
+       .mockResolvedValue([]); // after delete → refresh returns empty
+     renderPage();
+@@ -255,7 +372,7 @@ describe("MembersPage actions", () => {
+   });
+ 
+   it("renders the invite and member rows from their Settings catalog entries", async () => {
+-    vi.mocked(accountsApi.listUsers).mockResolvedValue([user({ id: "bob" })]);
++    vi.mocked(adminRosterApi.listMembers).mockResolvedValue([user({ id: "bob" })]);
+     renderPage();
+     await screen.findByText("bob");
+ 
+@@ -287,7 +404,7 @@ describe("MembersPage in plain header/single-user mode", () => {
+     expect(
+       await screen.findByText("Member management is not available in single-user mode."),
+     ).toBeInTheDocument();
+-    expect(accountsApi.listUsers).not.toHaveBeenCalled();
++    expect(adminRosterApi.listMembers).not.toHaveBeenCalled();
+   });
+ });
+ 
+@@ -301,7 +418,7 @@ describe("MembersPage under OIDC (read-only)", () => {
+   });
+ 
+   it("lists users but offers no management actions", async () => {
+-    vi.mocked(accountsApi.listUsers).mockResolvedValue([
++    vi.mocked(adminRosterApi.listMembers).mockResolvedValue([
+       user({ id: "admin", is_admin: true }),
+       user({ id: "bob" }),
+     ]);
+diff --git a/web/src/pages/MembersPage.tsx b/web/src/pages/MembersPage.tsx
+index f1eca7e291165c96687f07ef83c251ce71bd9995..cc552c25621fb1034b5c2e9198e117f565956195 100644
+--- a/web/src/pages/MembersPage.tsx
++++ b/web/src/pages/MembersPage.tsx
+@@ -2,8 +2,11 @@
+  * Admin members management page (``/settings/members``; the legacy
+  * ``/members`` path redirects here). Rendered as a Settings sub-category.
+  *
+- * Lists every account on the server and lets admins:
++ * Lists every user on the server and lets admins:
+  *
++ * - Make a user admin or remove their admin role (every auth provider). An
++ *   admin from the server config's roster is locked here, and the server
++ *   refuses to remove the last admin.
+  * - Mint a single-use invite URL to share out-of-band.
+  * - Reset a member's password (server generates a fresh random
+  *   one and returns it exactly once — admin DMs it to the user).
+@@ -24,7 +27,16 @@
+  */
+ 
+ import { useCallback, useEffect, useState } from "react";
+-import { CopyIcon, KeyRoundIcon, RefreshCwIcon, Trash2Icon, UserPlusIcon } from "lucide-react";
++import {
++  CopyIcon,
++  KeyRoundIcon,
++  LockIcon,
++  RefreshCwIcon,
++  ShieldCheckIcon,
++  ShieldOffIcon,
++  Trash2Icon,
++  UserPlusIcon,
++} from "lucide-react";
+ import { PageScroll } from "@/components/PageScroll";
+ import { Button } from "@/components/ui/button";
+ import { Badge } from "@/components/ui/badge";
+@@ -38,14 +50,13 @@ import {
+ } from "@/components/ui/dialog";
+ import { Input } from "@/components/ui/input";
+ import {
+-  type AccountListEntry,
+   type InviteCreated,
+   type PasswordReset,
+   createInvite,
+   deleteUser,
+-  listUsers,
+   resetUserPassword,
+ } from "@/lib/accountsApi";
++import { type RosterEntry, listMembers, setMemberAdmin } from "@/lib/adminRosterApi";
+ import {
+   getCurrentIsAdmin,
+   getCurrentUserId,
+@@ -69,16 +80,16 @@ export function MembersPage() {
+   const info = useServerInfo();
+   const capabilitiesLoading = info === "loading" || isBootFallbackInfo(info);
+   // Password-based management (invite / reset / remove) only exists in
+-  // accounts mode — OIDC identities are owned by the IdP, so under OIDC
+-  // this page is a read-only user list (no action column, no modals).
++  // accounts mode — OIDC and header identities are owned by the IdP or
++  // proxy, so there the only action is the admin role.
+   const manageable = info !== "loading" && info.accounts_enabled;
+-  // Plain header/single-user mode: no auth endpoints exist. The nav + route
+-  // already hide Members here; this placeholder is a fallback for a direct
+-  // hit before the redirect resolves.
++  // Single-user mode: no members to manage. The nav + route already hide
++  // Members here; this placeholder is a fallback for a direct hit before
++  // the redirect resolves.
+   const isSingleUser = isSingleUserMode(info);
+   const [meIsAdmin, setMeIsAdmin] = useState<boolean | null>(null);
+   const [meId, setMeId] = useState<string | null>(null);
+-  const [users, setUsers] = useState<AccountListEntry[] | null>(null);
++  const [users, setUsers] = useState<RosterEntry[] | null>(null);
+   const [loadError, setLoadError] = useState<string | null>(null);
+ 
+   // Modal state (only one open at a time — keeps the render simple).
+@@ -89,9 +100,13 @@ export function MembersPage() {
+   const [deleteCandidate, setDeleteCandidate] = useState<string | null>(null);
+   const [pendingAction, setPendingAction] = useState(false);
+   const [actionError, setActionError] = useState<string | null>(null);
++  // Admin role changes: the self-demotion awaiting confirmation, and the
++  // server's refusal (config admin, last admin, unknown user) for the table.
++  const [selfDemoteCandidate, setSelfDemoteCandidate] = useState<string | null>(null);
++  const [roleError, setRoleError] = useState<string | null>(null);
+ 
+   const refresh = useCallback(async () => {
+-    const list = await listUsers();
++    const list = await listMembers();
+     if (list === null) {
+       setLoadError(
+         "Could not load members. You may not have admin permission, or the server is unreachable.",
+@@ -168,6 +183,8 @@ export function MembersPage() {
+     );
+   }
+ 
++  const adminCount = users?.filter((u) => u.is_admin).length ?? 0;
++
+   async function onCreateInvite() {
+     setPendingAction(true);
+     setActionError(null);
+@@ -198,6 +215,24 @@ export function MembersPage() {
+     await refresh();
+   }
+ 
++  async function onSetAdmin(userId: string, isAdmin: boolean) {
++    setPendingAction(true);
++    setRoleError(null);
++    const result = await setMemberAdmin(userId, isAdmin);
++    setPendingAction(false);
++    setSelfDemoteCandidate(null);
++    if (!result.ok) {
++      setRoleError(result.error);
++      return;
++    }
++    if (userId === meId && !isAdmin) {
++      // The caller just gave up admin; every admin route now refuses them.
++      setMeIsAdmin(false);
++      return;
++    }
++    await refresh();
++  }
++
+   async function onResetPassword(userId: string) {
+     setPendingAction(true);
+     setActionError(null);
+@@ -232,10 +267,20 @@ export function MembersPage() {
+       <SettingsItem entry={MEMBERS_LIST_ENTRY}>
+         {!manageable && (
+           <p className="mb-4 text-sm text-muted-foreground">
+-            Users are added on first sign-in through your identity provider. This list is read-only.
++            Users are added on first sign-in through your identity provider. To make someone admin
++            who isn't listed yet, ask them to open Omnigent once.
+           </p>
+         )}
+ 
++        {roleError !== null && (
++          <div
++            role="alert"
++            className="mb-4 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-ui text-destructive"
++          >
++            {roleError}
++          </div>
++        )}
++
+         {loadError !== null && (
+           <div
+             role="alert"
+@@ -257,7 +302,7 @@ export function MembersPage() {
+                   <th className="px-3 py-2 font-medium">Username</th>
+                   <th className="px-3 py-2 font-medium">Role</th>
+                   <th className="px-3 py-2 font-medium">Last login</th>
+-                  {manageable && <th className="px-3 py-2 text-right font-medium">Actions</th>}
++                  <th className="px-3 py-2 text-right font-medium">Actions</th>
+                 </tr>
+               </thead>
+               <tbody>
+@@ -280,13 +325,31 @@ export function MembersPage() {
+                       ) : (
+                         <Badge variant="secondary">Member</Badge>
+                       )}
++                      {u.admin_source === "config" && (
++                        <span
++                          className="ml-2 inline-flex items-center gap-1 text-sm text-muted-foreground"
++                          title="Listed in the server config; change it there."
++                        >
++                          <LockIcon className="size-3" /> from config
++                        </span>
++                      )}
+                     </td>
+                     <td className="px-3 py-2 align-middle text-muted-foreground">
+                       {formatEpoch(u.last_login_at)}
+                     </td>
+-                    {manageable && (
+-                      <td className="px-3 py-2 text-right">
+-                        <div className="flex justify-end gap-1">
++                    <td className="px-3 py-2 text-right">
++                      <div className="flex justify-end gap-1">
++                        <AdminRoleButton
++                          user={u}
++                          isLastAdmin={u.is_admin && adminCount <= 1}
++                          disabled={pendingAction}
++                          onChange={(isAdmin) =>
++                            u.id === meId && !isAdmin
++                              ? setSelfDemoteCandidate(u.id)
++                              : void onSetAdmin(u.id, isAdmin)
++                          }
++                        />
++                        {manageable && (
+                           <Button
+                             data-settings-row-action="resetPassword"
+                             variant="ghost"
+@@ -297,6 +360,8 @@ export function MembersPage() {
+                           >
+                             <KeyRoundIcon /> Reset
+                           </Button>
++                        )}
++                        {manageable && (
+                           <Button
+                             data-settings-row-action="remove"
+                             variant="ghost"
+@@ -307,9 +372,9 @@ export function MembersPage() {
+                           >
+                             <Trash2Icon /> Remove
+                           </Button>
+-                        </div>
+-                      </td>
+-                    )}
++                        )}
++                      </div>
++                    </td>
+                   </tr>
+                 ))}
+               </tbody>
+@@ -486,10 +551,98 @@ export function MembersPage() {
+           </DialogFooter>
+         </DialogContent>
+       </Dialog>
++
++      {/* ── Self-demotion confirmation ─────────────────────────── */}
++      <Dialog
++        open={selfDemoteCandidate !== null}
++        onOpenChange={(open) => {
++          if (pendingAction) return;
++          if (!open) setSelfDemoteCandidate(null);
++        }}
++      >
++        <DialogContent {...settingsRowOverlayProps(MEMBERS_LIST_ENTRY, "members", "removeAdmin")}>
++          <DialogHeader>
++            <DialogTitle>Remove your own admin role?</DialogTitle>
++            <DialogDescription>
++              You will no longer be able to manage members or server settings. Another admin can
++              make you admin again.
++            </DialogDescription>
++          </DialogHeader>
++          <DialogFooter>
++            <Button
++              data-settings-row-action="cancel"
++              variant="ghost"
++              onClick={() => setSelfDemoteCandidate(null)}
++              disabled={pendingAction}
++            >
++              Cancel
++            </Button>
++            <Button
++              data-settings-row-action="removeAdmin"
++              variant="destructive"
++              onClick={() =>
++                selfDemoteCandidate !== null && void onSetAdmin(selfDemoteCandidate, false)
++              }
++              loading={pendingAction}
++            >
++              Remove admin
++            </Button>
++          </DialogFooter>
++        </DialogContent>
++      </Dialog>
+     </PageScroll>
+   );
+ }
+ 
++/**
++ * Make admin / Remove admin for one row. A config-listed admin is locked (the
++ * server would re-promote them), and the last admin can't be removed; the
++ * server enforces both, this only explains them up front.
++ */
++function AdminRoleButton({
++  user,
++  isLastAdmin,
++  disabled,
++  onChange,
++}: {
++  user: RosterEntry;
++  isLastAdmin: boolean;
++  disabled: boolean;
++  onChange: (isAdmin: boolean) => void;
++}) {
++  if (!user.is_admin) {
++    return (
++      <Button
++        data-settings-row-action="makeAdmin"
++        variant="ghost"
++        size="xs"
++        onClick={() => onChange(true)}
++        disabled={disabled}
++      >
++        <ShieldCheckIcon /> Make admin
++      </Button>
++    );
++  }
++  const lockedReason =
++    user.admin_source === "config"
++      ? "Admin from the server config. Remove them from its admins list to demote them."
++      : isLastAdmin
++        ? "The last admin can't be removed. Make someone else admin first."
++        : undefined;
++  return (
++    <Button
++      data-settings-row-action="removeAdmin"
++      variant="ghost"
++      size="xs"
++      title={lockedReason ?? "Remove admin role"}
++      onClick={() => onChange(false)}
++      disabled={disabled || lockedReason !== undefined}
++    >
++      <ShieldOffIcon /> Remove admin
++    </Button>
++  );
++}
++
+ function useCopyValue(value: string) {
+   const [copied, setCopied] = useState(false);
+   const copy = async () => {
+diff --git a/web/src/pages/settings/search/catalog/members.ts b/web/src/pages/settings/search/catalog/members.ts
+index 7eb2fff4bce4b86ec1886a16c62b3f56a36fee2b..493dd33e98ad97e74ea1372adf41513f8359153c 100644
+--- a/web/src/pages/settings/search/catalog/members.ts
++++ b/web/src/pages/settings/search/catalog/members.ts
+@@ -32,14 +32,31 @@ export const MEMBERS_LIST_ENTRY = settingsEntry({
+   id: "members-list",
+   section: "members",
+   label: "Members",
+-  description: "Everyone with an account on this server, their role, and when they last signed in.",
+-  keywords: ["members", "users", "accounts", "admins", "reset password", "remove", "last login"],
++  description:
++    "Everyone with an account on this server, their role, and when they last signed in. Admins can make others admin.",
++  keywords: [
++    "members",
++    "users",
++    "accounts",
++    "admins",
++    "make admin",
++    "remove admin",
++    "reset password",
++    "remove",
++    "last login",
++  ],
+   parts: { refresh: "Refresh" },
+   // Each member's own actions, and the dialog each opens; none of their data is searchable.
+   regions: {
+     members: {
+-      rowActions: { resetPassword: "Reset", remove: "Remove" },
++      rowActions: {
++        makeAdmin: "Make admin",
++        removeAdmin: "Remove admin",
++        resetPassword: "Reset",
++        remove: "Remove",
++      },
+       rowOverlays: {
++        removeAdmin: { rowActions: { cancel: "Cancel", removeAdmin: "Remove admin" } },
+         resetPassword: {
+           rowActions: { copy: "Copy password", done: "Done" },
+           rowFields: { password: { before: "New password for " } },
+diff --git a/web/src/pages/settings/search/settingsPageAudit.test.tsx b/web/src/pages/settings/search/settingsPageAudit.test.tsx
+index 14003d7133a7e582cfa102fc7074c363695144e3..1bdfc366f0744e8e7029fd6ce2f11def2759df10 100644
+--- a/web/src/pages/settings/search/settingsPageAudit.test.tsx
++++ b/web/src/pages/settings/search/settingsPageAudit.test.tsx
+@@ -227,12 +227,14 @@ const ROUTES: readonly SettingsRoute[] = [
+     body: SHARING_BODY,
+   },
+   {
+-    url: "/auth/users",
++    url: "/v1/admin/users",
+     body: {
+       users: [
+         {
+           id: "alice",
++          kind: "user",
+           is_admin: true,
++          admin_source: "database",
+           created_at: 1_780_000_000,
+           last_login_at: null,
+           has_password: true,
