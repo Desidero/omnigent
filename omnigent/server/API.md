@@ -360,6 +360,58 @@ in-flight tasks in the conversation before deleting.
 
 ---
 
+## Admin Roster
+
+Admin-only routes for every multi-user auth provider (header, OIDC,
+accounts). A user is admin from the config roster (`admins:` or the
+`<data_dir>/admins` file) or from the database flag these routes set; see
+[`docs/admins.md`](../../docs/admins.md). Restricted (device or machine)
+tokens are refused. Errors are `{"error": "<message>", "reason": "<code>"}`.
+
+### List Users
+
+```
+GET /v1/admin/users?limit=1000
+
+200 OK
+{
+  "users": [
+    {"id": "alice@example.com", "kind": "user", "is_admin": true,
+     "admin_source": "config", "created_at": null, "last_login_at": null,
+     "has_password": false},
+    {"id": "bob@example.com", "kind": "user", "is_admin": false,
+     "admin_source": null, "created_at": 1780000000, "last_login_at": null,
+     "has_password": false}
+  ],
+  "ignored_admin_entries": ["group:omnigent-admins"]
+}
+
+401 Unauthorized — reason "unauthenticated"
+403 Forbidden    — reason "admin_only"
+```
+
+Users sorted by id. `admin_source` is `"config"`, `"database"` or `null`.
+`ignored_admin_entries` lists roster `group:` entries, which grant nothing yet.
+
+### Set Admin
+
+```
+PUT /v1/admin/users/{user_id}/admin
+{"is_admin": false}
+
+200 OK  — the user's entry, as in the list
+404 Not Found — reason "unknown_user": the server has not seen this user;
+                they appear once they open the app
+409 Conflict  — reason "config_admin": demoting a roster admin
+409 Conflict  — reason "last_admin": no other user would hold the flag
+```
+
+Sets the database flag only. A caller may demote themselves while another
+admin remains. The last-admin check and the write share one locked
+transaction.
+
+---
+
 ## Sessions API (`/v1/sessions`)
 
 A session-first API for long-running agent interactions. The session

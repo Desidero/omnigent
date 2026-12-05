@@ -190,6 +190,9 @@ Once you've created the admin and signed in:
   username and password when they redeem it.
 - Sign-out lives in the same account menu.
 
+To make a teammate admin, use **Make admin** on their row there, or list
+them under `admins:` in the server config. See [docs/admins.md](../../docs/admins.md).
+
 Headless deploy (CI, Cloud Run, etc.) where you can't reach the
 Create-admin form? Pre-seed the admin password so first boot creates
 the admin directly:

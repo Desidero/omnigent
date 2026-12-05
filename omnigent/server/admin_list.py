@@ -18,9 +18,10 @@ Design decisions (locked with the product owner):
   files (e.g. ``allowed_domains``).
 - **Additive promotion only.** A listed identity is promoted on login.
   Removing an identity from the file NEVER demotes them — demotion is a
-  separate, explicit admin action. This makes the file safe to edit:
-  you cannot accidentally lock the deploy out of its bootstrap admin by
-  forgetting to list them.
+  separate, explicit admin action (``PUT /v1/admin/users/{id}/admin``,
+  the Members page's Remove admin, which refuses a still-listed
+  identity). This makes the file safe to edit: you cannot accidentally
+  lock the deploy out of its bootstrap admin by forgetting to list them.
 - **mtime-cached.** The file is re-read only when its modification time
   changes, so the hot path (cookie validation does not touch it; only
   the comparatively rare login event does) avoids redundant I/O while
@@ -162,6 +163,11 @@ class MtimeCachedIdentitySet:
         return self._cached
 
 
+# Roster entries naming a group rather than a user, e.g. ``group:omnigent-admins``.
+# Reserved for group-based admins; until a group source exists they grant nothing.
+ADMIN_GROUP_PREFIX = "group:"
+
+
 class AdminList:
     """The admin roster: a static set (from config) unioned with a file.
 
@@ -170,6 +176,10 @@ class AdminList:
     (``<data_dir>/admins``) is an optional supplement that's editable at
     runtime without a restart (mtime-cached). An identity in *either* is
     an admin.
+
+    Entries starting with :data:`ADMIN_GROUP_PREFIX` are reserved for
+    group admins. They are reported by :meth:`group_entries` and never
+    match a user.
 
     :param path: Path to the admin-list file (need not exist).
     :param extra: Static admin identities from config, e.g. from
@@ -180,6 +190,12 @@ class AdminList:
         self.path = path
         self._set = MtimeCachedIdentitySet(path)
         self._extra = frozenset(e.strip().lower() for e in extra if e.strip())
+        config_groups = sorted(e for e in self._extra if e.startswith(ADMIN_GROUP_PREFIX))
+        if config_groups:
+            logger.warning(
+                "admins: group entries are not supported yet and grant nothing: %s",
+                ", ".join(config_groups),
+            )
 
     def is_admin(self, identity: str) -> bool:
         """Whether ``identity`` is listed as an admin (config or file).
@@ -187,9 +203,21 @@ class AdminList:
         :param identity: User identifier — an email in OIDC mode, a
             username in accounts mode, e.g. ``"alice@example.com"``.
         :returns: ``True`` if the (lowercased) identity is in the config
-            set or the file.
+            set or the file. Always ``False`` for a ``group:`` identity.
         """
-        return identity.strip().lower() in self._extra or self._set.contains(identity)
+        normalized = identity.strip().lower()
+        if normalized.startswith(ADMIN_GROUP_PREFIX):
+            return False
+        return normalized in self._extra or self._set.contains(normalized)
+
+    def group_entries(self) -> frozenset[str]:
+        """Return the reserved ``group:`` entries of the config and the file.
+
+        :returns: e.g. ``frozenset({"group:omnigent-admins"})``; these grant
+            nothing until group admins are supported.
+        """
+        listed = self._extra | self._set.snapshot()
+        return frozenset(e for e in listed if e.startswith(ADMIN_GROUP_PREFIX))
 
 
 def load_admin_list(extra: frozenset[str] = frozenset()) -> AdminList:

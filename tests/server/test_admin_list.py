@@ -203,6 +203,21 @@ def test_admin_list_unions_config_and_file(tmp_path: Path) -> None:
     assert al.is_admin("bob@example.com")  # from file
 
 
+def test_group_entries_are_reserved_and_grant_nothing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``group:`` entries are reported, logged at startup, and never match a user."""
+    f = tmp_path / "admins"
+    f.write_text("group:Platform\n")
+    with caplog.at_level("WARNING", logger="omnigent.server.admin_list"):
+        al = AdminList(f, extra=frozenset({"group:ops", "alice@example.com"}))
+    assert "group:ops" in caplog.text
+    assert al.group_entries() == frozenset({"group:ops", "group:platform"})
+    assert not al.is_admin("group:ops")
+    assert not al.is_admin("group:platform")
+    assert al.is_admin("alice@example.com")
+
+
 def test_load_admin_list_passes_extra(monkeypatch: pytest.MonkeyPatch) -> None:
     """``load_admin_list(extra=…)`` threads the config admins through."""
     monkeypatch.setenv("OMNIGENT_ADMIN_LIST_PATH", "/tmp/omnigent-admins-absent")
