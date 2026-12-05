@@ -263,6 +263,11 @@ the header menu), and each place is a separate entry point.
   Under **Routing**, **Receives routed events** picks the router, and under
   **Reviews changes**, the project owner can use **Add reviewer** and each
   role's **Remove** button to keep an ordered list of up to five reviewers.
+  Routed ticket activity still reaches the router after its runner exits while
+  idle or its sandbox stops: delivery first starts the runner on its connected
+  host, or resumes or relaunches the sandbox as its owner, and retries until it
+  runs, waiting longer while the host refuses or the owner's sandbox account
+  isn't connected.
   Any selected reviewer can approve changes; tickets entering review go to the
   first listed role. Additional reviewers must be roles created by a person.
   Removing one preserves the remaining order; removing all leaves review to the

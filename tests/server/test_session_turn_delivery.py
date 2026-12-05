@@ -4,35 +4,43 @@ with the session access projects confer."""
 from __future__ import annotations
 
 import asyncio
+import functools
 import linecache
 import sys
 import threading
 import time
 import traceback
 import uuid
-from collections.abc import Awaitable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from starlette.datastructures import Headers
 
-from omnigent.entities import MessageData, NewConversationItem
-from omnigent.server.auth import LEVEL_EDIT
+from omnigent.entities import Conversation, MessageData, NewConversationItem
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.host.frames import HostHelloFrame
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.managed_hosts import unattended_relaunch_backoff_s
 from omnigent.server.permissions import project_session_levels
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     ManagedStartupInputs,
     StartupInputContext,
+    _runner_wake_backoff_s,
     deliver_turn,
 )
 from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
@@ -182,8 +190,14 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             )
             if host_id is not None:
                 hosts.upsert_on_connect(host_id, "Remote host", "owner@example.com")
-            else:
-                conversations.touch_runner_liveness([RUNNER], int(time.time()))
+                # Its replica recovers saved inputs only through the session's live runner.
+                assert (
+                    await deliver_turn(
+                        elsewhere, inputs, session, "Remote", user_id=None, stable_id="9" * 32
+                    )
+                    is None
+                )
+            conversations.touch_runner_liveness([RUNNER], int(time.time()))
             elsewhere.state.host_sharded = False
             with recorded_statements(db_uri) as single_server_statements:
                 assert (
@@ -466,6 +480,538 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
             original_error.add_note(message)
 
 
+HOST = "e" * 32
+
+
+def _recording_dispatch(
+    conversations: SqlAlchemyConversationStore, sent: list[str]
+) -> Callable[[StartupInputContext, str, SessionEventInput], Awaitable[dict[str, bool | str]]]:
+    """Stands in for the message path, which starts a runner on the host first."""
+
+    async def dispatch(
+        context: StartupInputContext, session_id: str, event: SessionEventInput
+    ) -> dict[str, bool | str]:
+        assert await context.claim(conversations, session_id)
+        sent.append(event.data["content"][0]["text"])
+        return {"queued": True}
+
+    return dispatch
+
+
+def _connect_host(hosts: HostRegistry) -> None:
+    hello = HostHelloFrame(version="test", frame_protocol_version=1, name="host", runners=[])
+    hosts.register(HOST, AsyncMock(), hello, owner=None)
+
+
+def _host_session(
+    conversations: SqlAlchemyConversationStore, agent_id: str | None = None
+) -> Conversation:
+    return conversations.create_conversation(
+        agent_id=agent_id or uuid.uuid4().hex,
+        runner_id=RUNNER,
+        host_id=HOST,
+        workspace="/workspace",
+    )
+
+
+def _connected_host_inputs(
+    db_uri: str,
+) -> tuple[SqlAlchemyConversationStore, Conversation, ManagedStartupInputs, list[str]]:
+    """A session on a regular host connected here, and inputs that record what they send."""
+    conversations = SqlAlchemyConversationStore(db_uri)
+    hosts = HostRegistry()
+    _connect_host(hosts)
+    inputs = ManagedStartupInputs(conversations, hosts)
+    sent: list[str] = []
+    inputs.dispatch = _recording_dispatch(conversations, sent)
+    return conversations, _host_session(conversations), inputs, sent
+
+
+class _RunnerStarts:
+    """Stands in for starting a session's runner on its host; each start waits for *release*."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, tunnels: dict[str, object]) -> None:
+        self.tunnels = tunnels
+        self.calls = 0
+        self.succeeds = True
+        self.refusal: OmnigentError | None = None
+        self.cancelled = False
+        self.release = asyncio.Event()
+        monkeypatch.setattr("omnigent.server.routes.sessions.ensure_runner_connected", self)
+
+    async def __call__(self, *, conv: Any, unattended: bool, **_: Any) -> tuple[Any, Any]:
+        assert unattended
+        self.calls += 1
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        if self.refusal is not None:
+            raise self.refusal
+        if not self.succeeds:
+            return None, conv
+        self.tunnels[RUNNER] = object()
+        return object(), conv
+
+
+def _live_tasks(name: str) -> list[asyncio.Task[Any]]:
+    return [task for task in asyncio.all_tasks() if task.get_name() == name and not task.done()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start", ["succeeds", "fails-rebound", "fails-connected", "shutdown"])
+async def test_a_turn_waits_for_the_runner_its_connected_host_starts(
+    db_uri: str, start: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conversations, session, inputs, sent = _connected_host_inputs(db_uri)
+    # The runner shut down while idle, so no replica holds its tunnel.
+    tunnels: dict[str, object] = {}
+    app = SimpleNamespace(state=SimpleNamespace(tunnel_registry=tunnels))
+    starts = _RunnerStarts(monkeypatch, tunnels)
+    starts.succeeds = start == "succeeds"
+    backoffs: list[tuple[int, bool]] = []
+
+    def backoff(failures: int, *, persistent: bool) -> float:
+        backoffs.append((failures, persistent))
+        return 0.0 if failures == 1 else 3600.0
+
+    monkeypatch.setattr("omnigent.server.startup_inputs._runner_wake_backoff_s", backoff)
+    deliver = functools.partial(
+        deliver_turn,
+        app,
+        inputs,
+        conv=session,
+        text="Update",
+        user_id=None,
+        stable_id="a" * 32,
+        automatic="ticket_update",
+    )
+    name = f"runner-wake-{session.id}"
+    try:
+        # Its caller retries the turn while one runner starts.
+        assert await deliver() is None
+        assert await deliver() is None
+        await poll_until_async(lambda: starts.calls == 1, timeout_s=5)
+        assert len(_live_tasks(name)) == 1
+        assert conversations.list_pending_inputs(session.id) == []
+        if start == "shutdown":
+            await inputs.shutdown()
+            assert starts.cancelled
+            return
+        starts.release.set()
+        await poll_until_async(lambda: not _live_tasks(name), timeout_s=5)
+        if start.startswith("fails"):
+            # Started again once its backoff passes, which grows with each failure and
+            # is longer while the host refuses the launch until someone fixes it.
+            starts.refusal = OmnigentError("No harness", code=ErrorCode.HARNESS_NOT_CONFIGURED)
+            assert await deliver() is None
+            await poll_until_async(lambda: not _live_tasks(name), timeout_s=5)
+            assert await deliver() is None
+            assert _live_tasks(name) == []
+            assert (starts.calls, backoffs) == (2, [(1, False), (2, True)])
+            assert conversations.list_pending_inputs(session.id) == []
+            starts.refusal = None
+            # A runner seen since then ends the backoff, and failures count from one again.
+            if start == "fails-rebound":
+                # As when a typed message launches a runner that later exits too.
+                session = conversations.replace_runner_id(
+                    session.id, "runner-2", expected_runner_id=RUNNER
+                )
+            else:
+                tunnels[RUNNER] = object()
+                inputs.runner_changed(app, RUNNER)
+                await poll_until_async(lambda: not inputs._failed_runner_wakes, timeout_s=5)
+                tunnels.pop(RUNNER)
+            assert await deliver(conv=session) is None
+            await poll_until_async(lambda: starts.calls == 3, timeout_s=5)
+            await poll_until_async(lambda: not _live_tasks(name), timeout_s=5)
+            assert backoffs[2:] == [(1, False)]
+            return
+        # The runner is up, so the next retry saves the turn and delivers it once.
+        assert await deliver()
+        assert await deliver()
+        await _settled(inputs, session.id, sent)
+        assert sent == ["Update"]
+        assert starts.calls == 1
+    finally:
+        await inputs.shutdown()
+
+
+def _stopped_sandbox(
+    db_uri: str, provider: str = "modal"
+) -> tuple[SqlAlchemyConversationStore, HostStore, Conversation]:
+    """A session on a sandbox host whose sandbox stopped, so no replica holds its tunnel."""
+    conversations = SqlAlchemyConversationStore(db_uri)
+    host_store = HostStore(db_uri)
+    host_store.register_managed_host(
+        host_id=HOST,
+        name="lead-sandbox",
+        user_id="owner@example.com",
+        token="sandbox-token",
+        provider=provider,
+        sandbox_id="sb-stopped",
+        token_expires_at=2**31 - 1,
+    )
+    return conversations, host_store, _host_session(conversations)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sharded", "row_live"),
+    [(False, False), (False, True), (True, False)],
+    ids=["one-replica", "one-replica-row-still-live", "host-sharded"],
+)
+async def test_a_turn_waits_for_the_wake_of_its_stopped_sandbox(
+    db_uri: str, sharded: bool, row_live: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conversations, host_store, session = _stopped_sandbox(db_uri)
+    if row_live:
+        # A lone server's own registry outranks a row that outlives its dropped tunnel.
+        host_store.upsert_on_connect(HOST, "lead-sandbox", "owner@example.com")
+    tunnels: dict[str, object] = {}
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            tunnel_registry=tunnels,
+            host_store=host_store,
+            host_sharded=sharded,
+            feature_flags=FeatureFlags(frozenset({Feature.FACTORY})),
+            sandbox_config=object(),
+        )
+    )
+    inputs = ManagedStartupInputs(conversations, HostRegistry())
+    sent: list[str] = []
+    inputs.dispatch = _recording_dispatch(conversations, sent)
+    starts = _RunnerStarts(monkeypatch, tunnels)
+    deliver = functools.partial(
+        deliver_turn,
+        app,
+        inputs,
+        conv=session,
+        text="Update",
+        user_id=None,
+        stable_id="a" * 32,
+        automatic="ticket_update",
+    )
+    name = f"runner-wake-{session.id}"
+    try:
+        # One wake resumes or relaunches the sandbox while the caller retries the turn.
+        assert await deliver() is None
+        assert await deliver() is None
+        await poll_until_async(lambda: starts.calls == 1, timeout_s=5)
+        assert len(_live_tasks(name)) == 1
+        assert conversations.list_pending_inputs(session.id) == []
+        starts.release.set()
+        await poll_until_async(lambda: not _live_tasks(name), timeout_s=5)
+        # Its runner is up, so the next retry saves the turn and delivers it once.
+        assert await deliver()
+        await _settled(inputs, session.id, sent)
+        assert (sent, starts.calls) == (["Update"], 1)
+        if sharded:
+            # A sandbox live on another replica is that replica's to deliver to.
+            tunnels.pop(RUNNER)
+            host_store.upsert_on_connect(HOST, "lead-sandbox", "owner@example.com")
+            assert await deliver(stable_id="b" * 32) is True
+            assert starts.calls == 1
+            assert [item.id for item in conversations.list_pending_inputs(session.id)] == [
+                "b" * 32
+            ]
+    finally:
+        await inputs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_sandbox_one_replica_woke_is_not_resumed_again_by_another(db_uri: str) -> None:
+    from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+    from omnigent.server.managed_hosts import (
+        ManagedLaunchTracker,
+        ManagedSandboxConfig,
+        ManagedSandboxDeployment,
+    )
+    from tests.server.helpers import FakeSandboxLauncher
+
+    class Resumable(FakeSandboxLauncher):
+        provider = "islo"
+
+    conversations, host_store, session = _stopped_sandbox(db_uri, provider="islo")
+
+    def register(invocation: Any) -> None:
+        # The woken host dials the replica that owns its key, here neither.
+        host_store.upsert_on_connect(HOST, invocation.host_name, "owner@example.com")
+
+    launcher = Resumable(on_host_start=register, can_resume=True)
+    sandboxes = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            server_url="https://sandbox.example.test",
+            launcher_factory=lambda: launcher,
+            token_ttl_s=3600,
+            provider="islo",
+        )
+    )
+
+    def replica() -> tuple[SimpleNamespace, ManagedStartupInputs]:
+        hosts = HostRegistry()
+        state = SimpleNamespace(
+            tunnel_registry=TunnelRegistry(),
+            host_registry=hosts,
+            host_store=host_store,
+            host_sharded=True,
+            feature_flags=FeatureFlags(frozenset({Feature.FACTORY})),
+            managed_launches=ManagedLaunchTracker(),
+            sandbox_config=sandboxes,
+        )
+        return SimpleNamespace(state=state), ManagedStartupInputs(conversations, hosts)
+
+    (first_app, first), (second_app, second) = replica(), replica()
+    try:
+        assert (
+            await deliver_turn(
+                first_app, first, session, "Update", user_id=None, stable_id="a" * 32
+            )
+            is None
+        )
+        await poll_until_async(lambda: not first._runner_wakes, timeout_s=60)
+        assert (launcher.resumed, len(launcher.host_starts)) == (["sb-stopped"], 1)
+        # The host reaching the other replica's notifier is not a failed wake.
+        assert first._failed_runner_wakes == {}
+        # A wake that found the sandbox stopped, but starts once its host is back.
+        assert await second.wake_runner(second_app, session, None, sandbox=True)
+        await poll_until_async(lambda: not second._runner_wakes, timeout_s=10)
+        assert (launcher.resumed, len(launcher.host_starts)) == (["sb-stopped"], 1)
+        assert conversations.list_pending_inputs(session.id) == []
+    finally:
+        await first.shutdown()
+        await second.shutdown()
+
+
+def test_a_failed_runner_wake_is_retried_soon_then_less_often() -> None:
+    first = {_runner_wake_backoff_s(1, persistent=False) for _ in range(20)}
+    assert all(20 <= delay <= 40 for delay in first) and len(first) > 1
+    assert 45 <= _runner_wake_backoff_s(2, persistent=False) <= 75
+    assert 10 * 60 <= _runner_wake_backoff_s(100, persistent=False) <= 20 * 60
+    # A refusal that lasts until someone fixes the host waits as an automation does.
+    assert _runner_wake_backoff_s(1, persistent=True) == unattended_relaunch_backoff_s(1)
+
+
+@pytest.mark.asyncio
+async def test_a_sandbox_wake_without_the_owners_credential_backs_off_as_a_lasting_refusal(
+    db_uri: str,
+) -> None:
+    from omnigent.onboarding.sandboxes.base import OwnerCredentialMissingError
+    from omnigent.server.managed_hosts import (
+        ManagedLaunchTracker,
+        ManagedSandboxConfig,
+        ManagedSandboxDeployment,
+    )
+    from tests.server.helpers import FakeSandboxLauncher
+
+    class NotConnected(FakeSandboxLauncher):
+        """A provider the sandbox's owner hasn't connected."""
+
+        def provision(self, name: str) -> str:
+            self.provisioned_names.append(name)
+            raise OwnerCredentialMissingError("Connect your account to start sandboxes")
+
+        def terminate(self, sandbox_id: str) -> None:
+            self.terminated.append(sandbox_id)
+
+    conversations, host_store, session = _stopped_sandbox(db_uri)
+    launcher = NotConnected()
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            tunnel_registry={},
+            host_registry=HostRegistry(),
+            host_store=host_store,
+            managed_launches=ManagedLaunchTracker(),
+            sandbox_config=ManagedSandboxDeployment.single(
+                ManagedSandboxConfig(
+                    server_url="https://sandbox.example.test",
+                    launcher_factory=lambda: launcher,
+                    token_ttl_s=3600,
+                    provider="modal",
+                )
+            ),
+        )
+    )
+    inputs = ManagedStartupInputs(conversations, app.state.host_registry)
+    deliver = functools.partial(
+        deliver_turn,
+        app,
+        inputs,
+        conv=session,
+        text="Update",
+        user_id=None,
+        stable_id="a" * 32,
+        automatic="ticket_update",
+    )
+    name = f"runner-wake-{session.id}"
+    try:
+        assert await deliver() is None
+        await poll_until_async(lambda: bool(inputs._failed_runner_wakes), timeout_s=10)
+        await poll_until_async(lambda: not _live_tasks(name), timeout_s=5)
+        assert len(launcher.provisioned_names) == 1
+        [(key, failed)] = inputs._failed_runner_wakes.items()
+        assert failed.failures == 1
+        # It waits as long as an automation would before waking the sandbox again.
+        assert failed.retry_after - time.monotonic() > unattended_relaunch_backoff_s(1) - 60
+        assert await deliver() is None
+        assert _live_tasks(name) == []
+        # Past its own wait, the launch tracker still holds the owner's sandbox back.
+        inputs._failed_runner_wakes[key] = replace(failed, retry_after=0.0)
+        assert await deliver() is None
+        await poll_until_async(lambda: inputs._failed_runner_wakes[key].failures == 2, timeout_s=5)
+        assert len(launcher.provisioned_names) == 1
+        assert conversations.list_pending_inputs(session.id) == []
+    finally:
+        await inputs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_saved_turn_resumes_when_the_host_of_an_exited_runner_reconnects(
+    db_uri: str,
+) -> None:
+    conversations, session, inputs, sent = _connected_host_inputs(db_uri)
+    tunnels: dict[str, object] = {RUNNER: object()}
+    app = SimpleNamespace(state=SimpleNamespace(tunnel_registry=tunnels))
+    stable_id = "a" * 32
+    try:
+        assert await deliver_turn(
+            app,
+            inputs,
+            session,
+            "Update",
+            user_id=None,
+            stable_id=stable_id,
+            automatic="ticket_update",
+        )
+        # The runner and its host leave before the drain dispatches the turn.
+        tunnels.pop(RUNNER)
+        inputs.hosts.deregister(HOST)
+        await _settled(inputs, session.id, sent)
+        assert sent == []
+        [saved] = conversations.list_pending_inputs(session.id)
+        assert (saved.id, saved.status) == (stable_id, "in_progress")
+        # Its reconnect, here or on another replica, resumes the turn without a retry.
+        receiver = ManagedStartupInputs(conversations, inputs.hosts)
+        receiver.dispatch = inputs.dispatch
+        try:
+            _connect_host(inputs.hosts)
+            receiver.host_changed(app, HOST)
+            await poll_until_async(lambda: sent == ["Update"], timeout_s=5)
+            await _settled(receiver, session.id, sent)
+            # A later host update finds nothing left to deliver.
+            receiver.host_changed(app, HOST)
+            await poll_until_async(lambda: not receiver._workers, timeout_s=5)
+            await _settled(receiver, session.id, sent)
+        finally:
+            await receiver.shutdown()
+    finally:
+        await inputs.shutdown()
+    assert sent == ["Update"]
+    assert conversations.list_pending_inputs(session.id) == []
+
+
+@pytest.mark.asyncio
+async def test_a_turn_for_a_host_on_another_replica_is_saved_by_that_replica(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = _host_session(conversations)
+    host_store = HostStore(db_uri)
+    host_store.upsert_on_connect(HOST, "Host", "owner@example.com")
+    sent: list[str] = []
+
+    def replica() -> tuple[SimpleNamespace, ManagedStartupInputs]:
+        state = SimpleNamespace(
+            tunnel_registry={},
+            host_store=host_store,
+            host_sharded=True,
+            feature_flags=FeatureFlags(frozenset({Feature.FACTORY})),
+        )
+        inputs = ManagedStartupInputs(conversations, HostRegistry())
+        inputs.dispatch = _recording_dispatch(conversations, sent)
+        return SimpleNamespace(state=state), inputs
+
+    (owner_app, owner), (other_app, other) = replica(), replica()
+    starts = _RunnerStarts(monkeypatch, owner_app.state.tunnel_registry)
+    starts.release.set()
+    deliver = functools.partial(deliver_turn, text="Update", user_id=None, stable_id="a" * 32)
+    try:
+        _connect_host(owner.hosts)
+        owner.host_changed(owner_app, HOST)
+        await poll_until_async(lambda: not owner._workers, timeout_s=5)
+        # The host's scan is over and its runner exited, so nothing there would see
+        # a turn saved here: it is left for a retry on the host's replica.
+        assert await deliver(other_app, other, session) is None
+        assert conversations.list_pending_inputs(session.id) == []
+        assert await deliver(owner_app, owner, session) is None
+        await poll_until_async(lambda: RUNNER in owner_app.state.tunnel_registry, timeout_s=5)
+        assert await deliver(owner_app, owner, session)
+        await poll_until_async(lambda: sent == ["Update"], timeout_s=5)
+        await _settled(owner, session.id, sent)
+    finally:
+        await owner.shutdown()
+        await other.shutdown()
+    assert conversations.list_pending_inputs(session.id) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("race", ["start", "retire"])
+async def test_concurrent_deliveries_leave_one_drain_that_shutdown_stops(
+    db_uri: str, race: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conversations, session, inputs, _ = _connected_host_inputs(db_uri)
+    app = SimpleNamespace(state=SimpleNamespace(tunnel_registry={}))
+    name = f"session-inputs-{session.id}"
+
+    async def save() -> None:
+        event = SessionEventInput(
+            type="message",
+            data={"role": "user", "content": [{"type": "input_text", "text": "Update"}]},
+        )
+        saved = await inputs.enqueue(
+            session.id, event, user_id=None, headers=Headers(), first=False
+        )
+        # Submitted to a native harness, so a drain stays to wait for its receipt.
+        assert conversations.transition_pending_input(
+            session.id, saved.id, expected="in_progress", status="incomplete"
+        )
+
+    try:
+        if race == "start":
+            await save()
+            # As a reconnecting host's resume and a delivered turn can, at once.
+            assert await asyncio.gather(
+                inputs.deliver_pending(app, session.id), inputs.deliver_pending(app, session.id)
+            ) == [True, True]
+        else:
+            # A drain that ran out of inputs takes its last look as a new one starts.
+            looking, resume = asyncio.Event(), asyncio.Event()
+            has_undelivered = inputs.has_undelivered
+
+            async def look_last(session_id: str) -> bool:
+                if not looking.is_set():
+                    looking.set()
+                    await resume.wait()
+                return await has_undelivered(session_id)
+
+            monkeypatch.setattr(inputs, "has_undelivered", look_last)
+            assert await inputs.deliver_pending(app, session.id)
+            await asyncio.wait_for(looking.wait(), timeout=5)
+            await save()
+            assert await inputs.deliver_pending(app, session.id)
+            resume.set()
+        await poll_until_async(lambda: len(_live_tasks(name)) == 1, timeout_s=2)
+        assert [task for task, _ in inputs._drains.values()] == _live_tasks(name)
+    finally:
+        drains = _live_tasks(name)
+        await inputs.shutdown()
+        survivors = [task for task in drains if not task.done()]
+        for task in survivors:
+            task.cancel()
+    assert survivors == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("automatic", [None, "ticket_update"])
 @pytest.mark.parametrize("host_id", [None, "e" * 32], ids=["no-host", "reconnecting-host"])
@@ -543,6 +1089,43 @@ async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
         await runner.aclose()
 
 
+@pytest.mark.asyncio
+async def test_a_typed_message_behind_a_saved_turn_starts_the_exited_runner(
+    db_uri: str, client_for: Any
+) -> None:
+    app, client = client_for("factory")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(client)
+    session = _host_session(conversations, agent["id"])
+    inputs = app.state.session_inputs
+    _connect_host(inputs.hosts)
+    sent: list[str] = []
+    inputs.dispatch = _recording_dispatch(conversations, sent)
+    # A turn saved while the runner was live, which then exited before delivering it.
+    update = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": "Update"}]},
+    )
+    await inputs.enqueue(
+        session.id, update, user_id=None, headers=Headers(), first=False, automatic="ticket_update"
+    )
+    try:
+        typed = await client.post(
+            f"/v1/sessions/{session.id}/events",
+            json={
+                "type": "message",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": "Hello"}]},
+            },
+        )
+        assert typed.status_code == 202, typed.text
+        assert typed.json()["queued"] is True
+        await poll_until_async(lambda: sent == ["Update", "Hello"], timeout_s=5)
+        await _settled(inputs, session.id, sent)
+    finally:
+        await inputs.shutdown()
+    assert conversations.list_pending_inputs(session.id) == []
+
+
 class _Projects:
     """Project session access that gives *member* Editor access to every session."""
 
@@ -587,6 +1170,71 @@ async def test_saved_inputs_are_delivered_with_the_access_projects_confer(
     # The turn is the member's own, with the session access their project gives them.
     levels = {session.id: LEVEL_EDIT} if projects else {}
     assert seen == [("editor@example.com", levels)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "host"),
+    [
+        *((case, "connected") for case in ("viewer", "project-editor", "archived")),
+        *((case, "stopped-sandbox") for case in ("viewer", "project-editor")),
+    ],
+)
+async def test_a_runner_starts_only_for_a_sender_who_may_post_to_a_live_session(
+    db_uri: str, case: str, host: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if host == "connected":
+        conversations, session, inputs, _ = _connected_host_inputs(db_uri)
+        host_store = None
+    else:
+        conversations, host_store, session = _stopped_sandbox(db_uri)
+        inputs = ManagedStartupInputs(conversations, HostRegistry())
+    author = "author@example.com"
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(author)
+    if case == "archived":
+        permissions.grant(author, session.id, LEVEL_EDIT)
+        conversations.update_conversation(session.id, archived=True)
+        session = conversations.get_conversation(session.id)
+        assert session is not None and session.archived
+    else:
+        # The author of a waiting ticket update was since made a Viewer of the session.
+        permissions.grant(author, session.id, LEVEL_READ)
+    if case == "project-editor":
+        # Still an Editor through the session's project.
+        inputs.session_access = _Projects(author)
+    tunnels: dict[str, object] = {}
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            tunnel_registry=tunnels,
+            permission_store=permissions,
+            host_store=host_store,
+            sandbox_config=object() if host_store is not None else None,
+        )
+    )
+    starts = _RunnerStarts(monkeypatch, tunnels)
+    try:
+        accepted = await deliver_turn(
+            app,
+            inputs,
+            session,
+            "Update",
+            user_id=author,
+            stable_id="a" * 32,
+            automatic="ticket_update",
+        )
+        if case == "project-editor":
+            assert accepted is None
+            await poll_until_async(lambda: starts.calls == 1, timeout_s=5)
+        else:
+            # Dropped, as the message path would refuse it or nobody wants the session
+            # any more, and no runner is started.
+            assert accepted is False
+            assert _live_tasks(f"runner-wake-{session.id}") == []
+            assert starts.calls == 0
+        assert conversations.list_pending_inputs(session.id) == []
+    finally:
+        await inputs.shutdown()
 
 
 @pytest.mark.asyncio

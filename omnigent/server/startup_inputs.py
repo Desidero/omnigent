@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import random
 import re
 import time
 import weakref
@@ -79,6 +80,11 @@ _UNCONFIRMED_INPUT_NOTE = (
 # How many transcript items on each side of an undelivered input its snapshot names.
 # Not every item renders, so clients place the message next to the nearest one they show.
 _NEIGHBOR_ITEM_LIMIT = 20
+# Sessions whose failed runner wakes are remembered for their backoff, most recent kept.
+_FAILED_RUNNER_WAKES_MAX = 1024
+# A failed runner wake waits this long before the next, doubling per failure up to the cap.
+_RUNNER_WAKE_BACKOFF_BASE_S = 30.0
+_RUNNER_WAKE_BACKOFF_CAP_S = 15 * 60.0
 
 
 def _settled_startup(conv: Conversation) -> str | None:
@@ -295,30 +301,56 @@ async def deliver_turn_result(
 ) -> Literal["delivering", "saved", False] | None:
     """Save *text* as the session's next user turn and start delivering it.
 
-    A turn can also be saved for another live replica while Factory and host
-    sharding are enabled. A retry with the same *stable_id*, 32 lowercase hex
+    A session whose runner exited while its host stays connected here, or whose
+    sandbox stopped, gets a new runner first, and the turn is saved on a retry once
+    that runner is connected.
+    While Factory and host sharding are enabled, a turn can also be saved for
+    another replica that recovers it: one holding the session's managed host or
+    its live runner. A retry with the same *stable_id*, 32 lowercase hex
     characters, finds the saved turn instead of adding another.
 
-    :returns: The accepted state, False to drop, or None to retry later.
+    :returns: The accepted state, False to drop, such as when *user_id* may no
+        longer post to the session, or None to retry later.
     """
-    local = inputs.drains_here(app, conv)
+    local = inputs.saves_turn_here(app, conv)
     if not local:
         if conv.archived or conv.agent_id is None:
             return False
         saved = await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id)
         if saved is not None and saved.response_id != PENDING_INPUT_RESPONSE_ID:
             return "delivering"
-        flags = getattr(app.state, "feature_flags", None)
-        if not (
-            getattr(app.state, "host_sharded", False)
-            and flags is not None
-            and factory_may_be_enabled(flags)
-        ):
-            return None
+        connected = conv.host_id is not None and inputs.hosts.get(conv.host_id) is not None
         host_store = getattr(app.state, "host_store", None)
-        remote = False
-        if conv.host_id and inputs.hosts.get(conv.host_id) is None and host_store is not None:
-            remote = await asyncio.to_thread(host_store.is_online, conv.host_id)
+        sharded = getattr(app.state, "host_sharded", False)
+        flags = getattr(app.state, "feature_flags", None)
+        # Saved here for another replica that holds the session's sandbox or runner.
+        saved_for_remote = sharded and flags is not None and factory_may_be_enabled(flags)
+        # Only a server that runs sandboxes, or saves turns for others, reads the host.
+        host = (
+            await asyncio.to_thread(host_store.get_host, conv.host_id)
+            if conv.host_id is not None
+            and not connected
+            and host_store is not None
+            and (saved_for_remote or getattr(app.state, "sandbox_config", None) is not None)
+            else None
+        )
+        # A managed host that no replica holds is a stopped sandbox, which a wake resumes
+        # or relaunches as the host's owner. A lone server trusts its own registry over
+        # the row, which stays live for a while after the tunnel drops.
+        sandbox = (
+            host is not None
+            and host.sandbox_provider is not None
+            and not (sharded and host_is_live(host))
+        )
+        if connected or sandbox:
+            # Not accepted until the runner is up, so a launch that fails stays the
+            # caller's to retry instead of stranding a saved turn.
+            return None if await inputs.wake_runner(app, conv, user_id, sandbox=sandbox) else False
+        if not saved_for_remote:
+            return None
+        # Only a managed host's replica keeps scanning its sessions for saved inputs.
+        # Another host's turn waits for a retry on its replica, unless its runner is live.
+        remote = host is not None and host.sandbox_provider is not None and host_is_live(host)
         if not remote and conv.runner_id:
             liveness = await asyncio.to_thread(inputs.conversations.get_runner_liveness, conv.id)
             remote = (
@@ -361,6 +393,34 @@ async def deliver_turn_result(
     return "delivering" if started else None
 
 
+@dataclass(frozen=True)
+class _FailedRunnerWake:
+    """Consecutive failed runner wakes of a session, until its next live runner.
+
+    :param failures: How many failed in a row.
+    :param retry_after: Monotonic time before which none is started.
+    :param runner_id: The session's binding after the last failure; another one
+        means a launch elsewhere has replaced it since.
+    """
+
+    failures: int
+    retry_after: float
+    runner_id: str | None
+
+
+def _runner_wake_backoff_s(failures: int, *, persistent: bool) -> float:
+    """How long a session waits for its next runner wake after *failures* in a row."""
+    if persistent:
+        # The host refuses until someone fixes it, so wait as an automation would.
+        from omnigent.server.managed_hosts import unattended_relaunch_backoff_s
+
+        return unattended_relaunch_backoff_s(failures)
+    exponent = min(failures - 1, 16)
+    delay = min(_RUNNER_WAKE_BACKOFF_BASE_S * 2**exponent, _RUNNER_WAKE_BACKOFF_CAP_S)
+    # Jittered, so sessions that failed together don't all retry together.
+    return delay * random.uniform(0.75, 1.25)
+
+
 class ManagedStartupInputs:
     """Recover pending conversation items on the replica connected to their host."""
 
@@ -377,6 +437,9 @@ class ManagedStartupInputs:
         self._receipt_watches: dict[tuple[int, str, str], asyncio.Task[None]] = {}
         # Sessions without a managed host, each drained by its own task while it has inputs.
         self._drains: dict[tuple[int, str], tuple[asyncio.Task[None], asyncio.Event]] = {}
+        # Runner starts for turns waiting on a connected host, and the failures of past ones.
+        self._runner_wakes: dict[tuple[int, str], asyncio.Task[None]] = {}
+        self._failed_runner_wakes: dict[tuple[int, str], _FailedRunnerWake] = {}
         #: The session access the server's projects confer. Saved inputs are delivered
         #: with it, as requests are, since their senders may be projects' members.
         self.session_access: ProjectSessionAccess | None = None
@@ -785,7 +848,7 @@ class ManagedStartupInputs:
                 wake.set()
                 return
             worker.cancel()
-        if connection is None or not connection.registered_with_managed_token:
+        if connection is None:
             return
         wake = asyncio.Event()
 
@@ -811,7 +874,30 @@ class ManagedStartupInputs:
                     await asyncio.wait_for(wake.wait(), timeout=delay)
                 wake.clear()
 
-        task = asyncio.create_task(serve(), name=f"startup-inputs-{host_id}")
+        async def resume() -> None:
+            # Any other host can start the runner its sessions' saved inputs wait for,
+            # so resume their delivery once it connects; each session drains on its own.
+            after = None
+            try:
+                while self.hosts.get(host_id) is connection:
+                    ids = await asyncio.to_thread(
+                        self.conversations.list_host_conversation_ids, host_id, after=after
+                    )
+                    for session_id in ids:
+                        if self.hosts.get(host_id) is not connection:
+                            return
+                        if await self.has_undelivered(session_id):
+                            await self.deliver_pending(app, session_id)
+                    if len(ids) < 32:
+                        return
+                    after = ids[-1]
+            except Exception:
+                _logger.exception("Unable to resume saved inputs on host %s", host_id)
+
+        task = asyncio.create_task(
+            serve() if connection.registered_with_managed_token else resume(),
+            name=f"startup-inputs-{host_id}",
+        )
         self._workers[key] = (connection, task, wake)
 
         def remove_worker(done: asyncio.Task[None]) -> None:
@@ -848,6 +934,8 @@ class ManagedStartupInputs:
                     for conv in conversations:
                         if tunnels.get(runner_id) is not connection:
                             return
+                        # Its runner is live, so earlier failures to start one are over.
+                        self._failed_runner_wakes.pop((current_workspace_id(), conv.id), None)
                         if not self.drains_here(app, conv):
                             continue
                         await restore_pending_inputs(self.conversations, conv.id)
@@ -872,20 +960,148 @@ class ManagedStartupInputs:
 
         task.add_done_callback(remove_worker)
 
-    def drains_here(self, app: Any, conv: Conversation) -> bool:
-        """Whether this server can deliver *conv*'s saved inputs now: it holds the tunnel
-        of the session's managed host, or else of its runner."""
+    def saves_turn_here(self, app: Any, conv: Conversation) -> bool:
+        """Whether this server saves a new turn for *conv* to deliver at once: it holds the
+        tunnel of the session's managed host, or else of its runner."""
         if conv.archived or conv.agent_id is None:
             return False
-        if conv.host_id is not None:
-            connection = self.hosts.get(conv.host_id)
-            if connection is not None and connection.registered_with_managed_token:
-                return True
+        connection = self.hosts.get(conv.host_id) if conv.host_id is not None else None
+        if connection is not None and connection.registered_with_managed_token:
+            return True
+        return self._runner_connected_here(app, conv)
+
+    def drains_here(self, app: Any, conv: Conversation) -> bool:
+        """Whether this server can deliver *conv*'s saved inputs now: it holds the tunnel
+        of the session's host, which can start a runner that exited, or else of its runner."""
+        if conv.archived or conv.agent_id is None:
+            return False
+        if conv.host_id is not None and self.hosts.get(conv.host_id) is not None:
+            return True
+        return self._runner_connected_here(app, conv)
+
+    @staticmethod
+    def _runner_connected_here(app: Any, conv: Conversation) -> bool:
         tunnels = getattr(app.state, "tunnel_registry", None)
         return (
             conv.runner_id is not None
             and tunnels is not None
             and bool(tunnels.get(conv.runner_id))
+        )
+
+    async def wake_runner(
+        self, app: Any, conv: Conversation, user_id: str | None, *, sandbox: bool = False
+    ) -> bool:
+        """Start *conv*'s runner on its host in the background: one start per session at a
+        time, none while the backoff after failed ones lasts.
+
+        :param sandbox: Whether the host is a stopped sandbox, resumed or relaunched
+            first. Its failed launches back off as a lasting refusal does, since the
+            launch tracker holds back unattended launches that long anyway, and one
+            that lacks the owner's credential fails until the owner connects it.
+        :returns: False, starting nothing, when *user_id* may not post to the session.
+        """
+        from omnigent.server.auth import LEVEL_EDIT
+        from omnigent.server.routes._auth_helpers import require_access
+
+        projects = (
+            project_session_access_scope(self.session_access)
+            if self.session_access is not None
+            else contextlib.nullcontext()
+        )
+        try:
+            # The same check a message to the session passes before it starts a runner.
+            with projects:
+                await require_access(
+                    user_id,
+                    conv.id,
+                    LEVEL_EDIT,
+                    getattr(app.state, "permission_store", None),
+                    self.conversations,
+                )
+        except OmnigentError:
+            return False
+        key = (current_workspace_id(), conv.id)
+        failed = self._failed_runner_wakes.get(key)
+        if failed is not None and failed.runner_id != conv.runner_id:
+            # Another launch replaced the binding the failures left.
+            self._failed_runner_wakes.pop(key)
+            failed = None
+        if key in self._runner_wakes or (
+            failed is not None and time.monotonic() < failed.retry_after
+        ):
+            return True
+        task = asyncio.create_task(
+            self._wake_runner(app, key, conv, sandbox=sandbox), name=f"runner-wake-{conv.id}"
+        )
+        self._runner_wakes[key] = task
+
+        def remove_wake(done: asyncio.Task[None]) -> None:
+            if self._runner_wakes.get(key) is done:
+                self._runner_wakes.pop(key)
+
+        task.add_done_callback(remove_wake)
+        return True
+
+    async def _wake_runner(
+        self, app: Any, key: tuple[int, str], conv: Conversation, *, sandbox: bool
+    ) -> None:
+        from omnigent.server.routes.sessions import ensure_runner_connected
+
+        persistent = sandbox
+        try:
+            host_store = app.state.host_store if sandbox else None
+            if host_store is not None and conv.host_id is not None:
+                host = await asyncio.to_thread(host_store.get_host, conv.host_id)
+                if (
+                    host is not None
+                    and getattr(app.state, "host_sharded", False)
+                    and host_is_live(host)
+                ):
+                    # Another replica holds the host, so it was woken since; the turn
+                    # is retried there. Two replicas that both find it stopped at once can
+                    # still both resume it, as two typed messages or automations can.
+                    self._failed_runner_wakes.pop(key, None)
+                    return
+            runner_client, _ = await ensure_runner_connected(
+                session_id=conv.id,
+                conv=conv,
+                app_state=app.state,
+                conversation_store=self.conversations,
+                runner_router=getattr(app.state, "runner_router", None),
+                raise_host_refusal=True,
+                unattended=True,
+            )
+        except Exception as exc:
+            if isinstance(exc, OmnigentError) and exc.code == ErrorCode.WRONG_REPLICA:
+                # The host is up on another replica, which delivers the turn.
+                self._failed_runner_wakes.pop(key, None)
+                return
+            persistent = sandbox or (
+                isinstance(exc, OmnigentError)
+                and exc.code in (ErrorCode.HARNESS_NOT_CONFIGURED, ErrorCode.WORKSPACE_MISSING)
+            )
+            _logger.warning("Unable to start the runner of session %s", conv.id, exc_info=True)
+            runner_client = None
+        failed = self._failed_runner_wakes.pop(key, None)
+        if runner_client is not None:
+            return
+        # Nobody waits on it, so a launch that keeps failing isn't retried every time.
+        failures = (failed.failures if failed is not None else 0) + 1
+        delay = _runner_wake_backoff_s(failures, persistent=persistent)
+        latest = None
+        with contextlib.suppress(Exception):
+            # A refused launch has rebound the session already.
+            latest = await asyncio.to_thread(self.conversations.get_conversation, conv.id)
+        self._failed_runner_wakes[key] = _FailedRunnerWake(
+            failures, time.monotonic() + delay, (latest or conv).runner_id
+        )
+        if len(self._failed_runner_wakes) > _FAILED_RUNNER_WAKES_MAX:
+            self._failed_runner_wakes.pop(next(iter(self._failed_runner_wakes)))
+        _logger.info(
+            "Runner of session %s did not start (%d in a row); next attempt in %d s",
+            conv.id,
+            failures,
+            delay,
         )
 
     async def deliver_pending(
@@ -923,6 +1139,10 @@ class ManagedStartupInputs:
                     return not conv.archived
         if not self.drains_here(app, conv):
             return False
+        if (drain := self._drains.get(key)) is not None:
+            # A concurrent caller started it while the session was read.
+            drain[1].set()
+            return True
         wake = asyncio.Event()
         task = asyncio.create_task(
             self._drain(
@@ -1416,9 +1636,11 @@ class ManagedStartupInputs:
             *(task for task, _ in self._drains.values()),
             *self._deliveries.values(),
             *self._receipt_watches.values(),
+            *self._runner_wakes.values(),
         ]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._workers.clear()
         self._runner_workers.clear()
+        self._runner_wakes.clear()
