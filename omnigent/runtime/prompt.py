@@ -156,7 +156,15 @@ OPEN_ITEMS_INSTRUCTION = (
 
 
 def _item_label_instructions(spec: AgentSpec | None) -> tuple[str, ...]:
-    """The item guidance: the stored-items block when the spec keeps the tools, else labels."""
+    """The item guidance: the stored-items block when the spec keeps the tools, else labels.
+
+    None at all where the ``open_items`` feature is off: on the server (the runner
+    clears ``spec.item_guidance``) or in this process's ``OMNIGENT_FEATURES``.
+    """
+    from omnigent.open_items_availability import open_items_enabled
+
+    if (spec is not None and not getattr(spec, "item_guidance", True)) or not open_items_enabled():
+        return ()
     if spec is not None and spec.tool_groups.open_items:
         return (OPEN_ITEMS_INSTRUCTION,)
     return (ITEM_LABEL_INSTRUCTION,)
@@ -168,15 +176,19 @@ def _with_stored_items_guidance(
     """Swap the text-label guidance of a native startup composer for the stored-items block.
 
     Only for a spec that keeps the ``open_items`` tools; a launch without a
-    spec has none, so it keeps text labels.
+    spec has none, so it keeps text labels. With the ``open_items`` feature
+    off, the text-label guidance is dropped instead.
     """
 
     @functools.wraps(compose)
     def compose_with_stored_items(spec: AgentSpec | None, *args: Any, **kwargs: Any) -> str:
         text = compose(spec, *args, **kwargs)
-        if spec is None or not spec.tool_groups.open_items:
+        guidance = _item_label_instructions(spec)
+        if guidance == (ITEM_LABEL_INSTRUCTION,):
             return text
-        return text.replace(ITEM_LABEL_INSTRUCTION, OPEN_ITEMS_INSTRUCTION, 1)
+        # The workspace-image guidance always comes first, so the labels follow a break.
+        replacement = "".join(f"\n\n{block}" for block in guidance)
+        return text.replace(f"\n\n{ITEM_LABEL_INSTRUCTION}", replacement, 1)
 
     return compose_with_stored_items
 
@@ -251,7 +263,8 @@ def _framework_instructions_for(spec: AgentSpec) -> list[str]:
     case the prompt must not steer the model toward tools it lacks. The
     item-label guidance applies to every agent, since every transcript
     renders label chips; an agent with the ``open_items`` tool group gets
-    the guidance for its tools instead.
+    the guidance for its tools instead, and none applies with the
+    ``open_items`` feature off.
 
     :param spec: The parsed AgentSpec.
     :returns: The applicable spec-level framework instructions.

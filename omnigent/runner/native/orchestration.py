@@ -4419,8 +4419,17 @@ async def _auto_create_devin_terminal(
     spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
     authored = raw_author_instructions(spec) if spec is not None else None
     rule_is_live = write_devin_agent_rule(workspace_path, authored, session_id=session_id)
+    # The rule carries the author text, so the preamble gets the guidance of a launch
+    # without a spec, or none of the item guidance when open items are off.
+    preamble_spec = spec
+    if rule_is_live:
+        preamble_spec = (
+            None
+            if spec is None or spec.item_guidance
+            else dataclasses.replace(spec, instructions=None)
+        )
     preamble = (
-        build_native_startup_instructions(None if rule_is_live else spec),
+        build_native_startup_instructions(preamble_spec),
         latest_session_instructions(session_id),
     )
     write_agent_instructions_preamble(bridge_dir, "\n\n".join(part for part in preamble if part))

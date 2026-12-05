@@ -1429,7 +1429,9 @@ The `open_items` group keeps the session's questions, risks, findings,
 follow-ups and pinned links with labels the server allocates (see
 [Open items](open-items.md)); the runner drops it when the server does not
 store open items, and turning it off gives the agent the text-label instruction
-instead of the one for these tools.
+instead of the one for these tools. With the server's `open_items` feature off
+(`OMNIGENT_FEATURES=-open_items`), no agent gets the group or either
+instruction.
 Disabling `browser` also
 drops the embedded-browser guidance from the composed system prompt, and
 disabling `journal` also drops the `/workflow` and `/save-workflow` skills (see
