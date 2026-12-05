@@ -75,6 +75,20 @@ def test_the_open_items_tools_run_without_a_prompt_and_no_other_tool_is_added(
     }
 
 
+def test_open_items_off_pre_approves_none_of_their_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_FEATURES", "-open_items")
+    section = tomllib.loads(_codex_mcp_server_config_section(tmp_path))
+
+    assert set(section["mcp_servers"]["omnigent"]["tools"]) == {
+        "sys_session_rename",
+        "sys_session_compact",
+        "sys_scheduled_task_create",
+        "sys_scheduled_task_update",
+    }
+
+
 # ── The codex-native session classes ────────────────────────────────
 #
 # Everything below is a per-class snapshot of the private CODEX_HOME a
