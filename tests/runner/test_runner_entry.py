@@ -4949,6 +4949,61 @@ async def test_runner_keeps_open_items_tools_only_when_the_server_stores_them(tm
 
 
 @pytest.mark.asyncio
+async def test_runner_drops_open_items_and_all_item_guidance_when_the_feature_is_off(
+    tmp_path, monkeypatch
+):
+    from omnigent.open_items_availability import OPEN_ITEMS_HEADER, OPEN_ITEMS_OFF
+    from omnigent.runtime.prompt import (
+        ITEM_LABEL_INSTRUCTION,
+        OPEN_ITEMS_INSTRUCTION,
+        build_instructions,
+        build_native_startup_instructions,
+    )
+    from omnigent.tools.manager import ToolManager
+    from tests.server.helpers import build_agent_bundle
+
+    bundle = build_agent_bundle("items-agent")
+    # Off on the server (header), or on this host (its own OMNIGENT_FEATURES).
+    gate_headers = [{OPEN_ITEMS_HEADER: OPEN_ITEMS_OFF}, {OPEN_ITEMS_HEADER: "1"}]
+
+    def handler(request):
+        return httpx.Response(
+            200,
+            content=bundle,
+            headers={
+                "X-Agent-Version": "1",
+                "X-Agent-Session-Scoped": "true",
+                **gate_headers.pop(0),
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server.test"
+    ) as client:
+        server_off = await _resolve_agent_spec_from_server(
+            client, _AgentSpecCache(tmp_path), "ag_items", session_id="session"
+        )
+        monkeypatch.setenv("OMNIGENT_FEATURES", "-open_items")
+        host_off = await _resolve_agent_spec_from_server(
+            client, _AgentSpecCache(tmp_path), "ag_items", session_id="session"
+        )
+    monkeypatch.delenv("OMNIGENT_FEATURES")
+
+    for result in (server_off, host_off):
+        names = {
+            schema["function"]["name"] for schema in ToolManager(result.spec).get_tool_schemas()
+        }
+        assert not any(name.startswith("sys_open_items_") for name in names)
+        assert result.spec.item_guidance is False
+        for text in (
+            build_native_startup_instructions(result.spec),
+            build_instructions(result.spec, None, []),
+        ):
+            assert ITEM_LABEL_INSTRUCTION not in text
+            assert OPEN_ITEMS_INSTRUCTION not in text
+
+
+@pytest.mark.asyncio
 async def test_runner_offers_memory_tools_only_when_the_server_says_memory_is_available(tmp_path):
     from omnigent.memory_availability import MEMORY_HEADER, MEMORY_SEARCH_HEADER
     from omnigent.tools.manager import ToolManager

@@ -1787,7 +1787,13 @@ def _load_agent_spec_bundle(
         without_memory_search,
         without_memory_tools,
     )
-    from omnigent.open_items_availability import OPEN_ITEMS_HEADER, without_open_items_tools
+    from omnigent.open_items_availability import (
+        OPEN_ITEMS_HEADER,
+        OPEN_ITEMS_OFF,
+        open_items_enabled,
+        without_open_items,
+        without_open_items_tools,
+    )
     from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER
     from omnigent.runner.native import ResolvedSpec
     from omnigent.spec import load
@@ -1826,7 +1832,10 @@ def _load_agent_spec_bundle(
         # Only a server with spaces on sends "1"; older ones send nothing.
         if resp.headers.get(SPACES_HEADER) != "1":
             spec = without_space_tools(spec)
-        if resp.headers.get(OPEN_ITEMS_HEADER) != "1":
+        # Open items off on the server or this host: no tools and no item guidance.
+        if resp.headers.get(OPEN_ITEMS_HEADER) == OPEN_ITEMS_OFF or not open_items_enabled():
+            spec = without_open_items(spec)
+        elif resp.headers.get(OPEN_ITEMS_HEADER) != "1":
             spec = without_open_items_tools(spec)
         if resp.headers.get(MEMORY_HEADER) != "1":
             spec = without_memory_tools(spec)

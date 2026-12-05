@@ -36,7 +36,7 @@ from omnigent.mcp_selection import (
 )
 from omnigent.memory_availability import MEMORY_HEADER, MEMORY_SEARCH_HEADER
 from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
-from omnigent.open_items_availability import OPEN_ITEMS_HEADER
+from omnigent.open_items_availability import OPEN_ITEMS_HEADER, OPEN_ITEMS_OFF, open_items_enabled
 from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER, POLICY_MODULES_HEADER
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.routing import RunnerRouter
@@ -406,9 +406,14 @@ def register_agent_routes(
         selection_headers[MEMORY_SEARCH_HEADER] = (
             "1" if memory_search_available is not None and memory_search_available() else "0"
         )
-        # The runner keeps the open items tools only when this server stores them.
+        # The runner keeps the open items tools only when this server stores them,
+        # and drops the item guidance too when the feature is off.
         selection_headers[OPEN_ITEMS_HEADER] = (
-            "1" if open_items_store(conversation_store) is not None else "0"
+            OPEN_ITEMS_OFF
+            if not open_items_enabled(getattr(request.app.state, "feature_flags", None))
+            else "1"
+            if open_items_store(conversation_store) is not None
+            else "0"
         )
         return Response(
             content=bundle_bytes,
