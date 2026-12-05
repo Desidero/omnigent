@@ -41,6 +41,7 @@ import { FloatingBannerStack, StreamBudgetBanner } from "@/components/StreamBudg
 import { useSessionTasks } from "@/hooks/useSessionTasks";
 import { FactorySessionIdentity } from "@/projectHome/FactorySessionIdentity";
 import { useStoredOpenItems } from "@/hooks/useStoredOpenItems";
+import { NO_ITEM_LABELS, useOpenItemsOff } from "@/hooks/useOpenItemsOff";
 import { mergeStoredOpenItems, withStoredLinks } from "@/lib/openItems";
 import { useSearchParams } from "@/lib/routing";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
@@ -484,9 +485,11 @@ function TranscriptImpl({
   const itemsHeaderHost = useSessionItemsHeaderHost(display.conversationId);
   const showWorkingIndicator =
     !sandboxFailed && shouldShowWorkingIndicator(display.showsWorking, display.bubbles);
+  // With open items off on the server, no label renders as a chip and no items UI shows.
+  const openItemsOff = useOpenItemsOff();
   const itemLabelIndex = useMemo(
-    () => buildBubbleItemLabelIndex(display.bubbles),
-    [display.bubbles],
+    () => (openItemsOff ? NO_ITEM_LABELS : buildBubbleItemLabelIndex(display.bubbles)),
+    [openItemsOff, display.bubbles],
   );
   // The composer renders apart from the transcript; it orders and titles
   // comment drafts from the index published here.
@@ -514,7 +517,7 @@ function TranscriptImpl({
               className="mt-14 md:mt-12"
             />
           ))}
-        {itemsHeaderHost ? (
+        {openItemsOff ? null : itemsHeaderHost ? (
           <TranscriptSessionItems
             host={itemsHeaderHost}
             bubbles={display.bubbles}
