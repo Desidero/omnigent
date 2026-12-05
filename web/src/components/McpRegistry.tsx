@@ -6,14 +6,37 @@ import { Switch } from "@/components/ui/switch";
 import { useMcpRegistryCatalog, useRegistrySignIn } from "@/hooks/useMcpRegistry";
 import { withBasePath } from "@/lib/basePath";
 import { registryRequest, type RegistryService } from "@/lib/mcpRegistry";
+import {
+  REGISTRY_STATUS_LABELS,
+  RegistryRequestError,
+  registryAccountStatus,
+  registrySignInUrl,
+  type RegistryAccountStatus,
+} from "@/lib/mcpRegistrySignIn";
 import { cn } from "@/lib/utils";
 import { MCP_SERVICES_ENTRY } from "@/pages/settings/search/catalog/mcp";
 import { SettingsDataRegion } from "@/pages/settings/search/settingsOwnership";
 
+const STATUS_DOT: Record<RegistryAccountStatus, string> = {
+  connected: "bg-success",
+  sign_in_required: "bg-warning",
+  not_needed: "bg-success",
+  unavailable: "bg-muted-foreground",
+  error: "bg-destructive",
+};
+
+/** What a connection test found, kept only while the server still reports `over`. */
+interface TestedStatus {
+  over: RegistryAccountStatus;
+  status: RegistryAccountStatus;
+  detail: string;
+}
+
 export function McpRegistryConnections() {
   const { services, error, loading, refresh } = useMcpRegistryCatalog();
   const callbackFailed = [...new URLSearchParams(window.location.search)].some(
-    ([key, value]) => key.startsWith("mcp-") && value === "error",
+    ([key, value]) =>
+      (key.startsWith("mcp-") || key === "github" || key === "databricks") && value === "error",
   );
   return (
     <div className="space-y-4">
@@ -97,6 +120,24 @@ function ServiceConnection({
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [tested, setTested] = useState<TestedStatus | null>(null);
+  const [workspace, setWorkspace] = useState(service.workspace_host ?? "");
+  const reported = registryAccountStatus(service);
+  const local = tested?.over === reported ? tested : null;
+  const status = local?.status ?? reported;
+  const detail = local ? local.detail : service.status_detail;
+  const signInNeeded = status === "sign_in_required";
+  const detailClass = cn(
+    "mt-1 text-sm",
+    status === "error"
+      ? "text-destructive"
+      : signInNeeded
+        ? "text-amber-600 dark:text-amber-500"
+        : "text-muted-foreground",
+  );
+  const signIn = (workspaceUrl?: string) => {
+    window.location.href = registrySignInUrl(service, window.location.pathname, workspaceUrl);
+  };
   async function run(action: () => Promise<void>) {
     setBusy(true);
     setError(null);
@@ -111,13 +152,24 @@ function ServiceConnection({
   }
   return (
     <div className="space-y-2 rounded-md border border-border p-3">
-      <div className="flex items-center justify-between gap-2">
-        <div>
+      <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1">
+        <div className="min-w-0 flex-1">
           <p className="text-sm font-medium">{service.title}</p>
           <p className="text-sm text-muted-foreground">{service.description}</p>
+          {/* A test's finding is announced; the state the page opened with is not. */}
+          {detail && local && (
+            <p role="alert" className={detailClass}>
+              {detail}
+            </p>
+          )}
+          {detail && !local && <p className={detailClass}>{detail}</p>}
         </div>
-        <span className="text-xs text-muted-foreground">
-          {service.connected ? "Connected" : "Not connected"}
+        <span
+          data-testid="mcp-service-status"
+          className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground"
+        >
+          <span aria-hidden="true" className={cn("size-2 rounded-full", STATUS_DOT[status])} />
+          {REGISTRY_STATUS_LABELS[status]}
         </span>
       </div>
       <p className="text-xs text-muted-foreground">
@@ -150,41 +202,41 @@ function ServiceConnection({
               Connect
             </Button>
           ))}
-        {service.auth === "oauth" &&
-          (service.connected ? (
-            <Button
-              data-settings-row-action="reconnect"
-              size="sm"
-              variant="outline"
-              disabled={busy}
-              onClick={() => connectAccount(service)}
-            >
-              Reconnect
-            </Button>
-          ) : (
-            <Button
-              data-settings-row-action="connect"
-              size="sm"
-              variant="outline"
-              disabled={busy}
-              onClick={() => connectAccount(service)}
-            >
-              Connect
-            </Button>
-          ))}
-        {(service.auth === "github" || service.auth === "databricks") && (
-          <p className="text-sm text-muted-foreground">
-            Uses your shared {service.auth === "github" ? "GitHub" : "Databricks"} connection.{" "}
-            <a
-              className="underline"
-              data-settings-row-action="manageAccount"
-              href={withBasePath("/settings/integrations")}
-            >
-              Manage account in Sandbox Integrations
-            </a>
-          </p>
+        {(service.auth === "oauth" || service.auth === "github") && signInNeeded && (
+          <Button
+            data-settings-row-action="signIn"
+            size="sm"
+            disabled={busy}
+            onClick={() => signIn()}
+          >
+            Sign in
+          </Button>
         )}
-        {service.connected && (
+        {service.auth === "oauth" && !signInNeeded && service.connected && (
+          <Button
+            data-settings-row-action="reconnect"
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => connectAccount(service)}
+          >
+            Reconnect
+          </Button>
+        )}
+        {(service.auth === "github" || service.auth === "databricks") &&
+          status !== "unavailable" && (
+            <p className="text-sm text-muted-foreground">
+              Uses your shared {service.auth === "github" ? "GitHub" : "Databricks"} connection.{" "}
+              <a
+                className="underline"
+                data-settings-row-action="manageAccount"
+                href={withBasePath("/settings/integrations")}
+              >
+                Manage account in Sandbox Integrations
+              </a>
+            </p>
+          )}
+        {(status === "connected" || status === "not_needed" || status === "error") && (
           <Button
             data-settings-row-action="test"
             size="sm"
@@ -192,12 +244,26 @@ function ServiceConnection({
             disabled={busy}
             onClick={() =>
               void run(async () => {
-                const result = await registryRequest<{ tools: string[] }>(`/${service.id}/test`, {
-                  method: "POST",
-                });
-                setNotice(
-                  `Tool discovery succeeded. Tools: ${result.tools.join(", ") || "none"}. Individual calls may require additional permissions.`,
-                );
+                try {
+                  const result = await registryRequest<{ tools: string[] }>(`/${service.id}/test`, {
+                    method: "POST",
+                  });
+                  setTested(null);
+                  setNotice(
+                    `Tool discovery succeeded. Tools: ${result.tools.join(", ") || "none"}. Individual calls may require additional permissions.`,
+                  );
+                } catch (e) {
+                  const message = e instanceof Error ? e.message : "Request failed";
+                  const fixedBySignIn =
+                    e instanceof RegistryRequestError &&
+                    e.signInRequired &&
+                    service.auth !== "none";
+                  setTested({
+                    over: reported,
+                    status: fixedBySignIn ? "sign_in_required" : "error",
+                    detail: message,
+                  });
+                }
               })
             }
           >
@@ -223,9 +289,35 @@ function ServiceConnection({
           </Button>
         )}
       </div>
+      {service.auth === "databricks" && signInNeeded && (
+        <form
+          className="flex flex-col gap-2 sm:flex-row"
+          onSubmit={(e) => {
+            e.preventDefault();
+            signIn(workspace);
+          }}
+        >
+          <Input
+            data-settings-row-field="workspace"
+            aria-label={`Databricks workspace URL for ${service.title}`}
+            autoComplete="url"
+            value={workspace}
+            onChange={(e) => setWorkspace(e.target.value)}
+            placeholder="https://your-workspace.cloud.databricks.com"
+          />
+          <Button
+            data-settings-row-action="signIn"
+            size="sm"
+            disabled={busy || !workspace.trim()}
+            type="submit"
+          >
+            Sign in
+          </Button>
+        </form>
+      )}
       {editing && (
         <form
-          className="flex gap-2"
+          className="flex flex-col gap-2 sm:flex-row"
           onSubmit={(e) => {
             e.preventDefault();
             void run(async () => {
@@ -336,6 +428,8 @@ export function McpRegistryPicker({
         {services.map((service) => {
           const selected = attached.includes(service.id);
           const tokenNeeded = service.auth === "bearer" && !service.connected;
+          const status = registryAccountStatus(service);
+          const signInUnavailable = status === "unavailable";
           const conflict = reservedNames?.includes(service.id);
           return (
             <li key={service.id} className="px-3 py-1.5">
@@ -356,24 +450,30 @@ export function McpRegistryPicker({
                         ? "A custom server already uses this name"
                         : authorizing === service.id
                           ? "Authorizing…"
-                          : service.connected
-                            ? "Connected"
-                            : tokenNeeded
-                              ? "Connect your account in settings"
-                              : "Needs sign-in"}
+                          : tokenNeeded
+                            ? "Connect your account in settings"
+                            : (status === "unavailable" || status === "error") &&
+                                service.status_detail
+                              ? service.status_detail
+                              : REGISTRY_STATUS_LABELS[status]}
                     </span>
                   </span>
                 </span>
                 <Switch
                   aria-label={service.title}
                   checked={selected}
-                  disabled={busy || authorizing !== null || conflict || (tokenNeeded && !selected)}
+                  disabled={
+                    busy ||
+                    authorizing !== null ||
+                    conflict ||
+                    ((tokenNeeded || signInUnavailable) && !selected)
+                  }
                   onCheckedChange={(next) =>
                     next ? void enable(service) : onToggle(service.id, false)
                   }
                 />
               </label>
-              {selected && !service.connected && !tokenNeeded && (
+              {selected && !service.connected && !tokenNeeded && !signInUnavailable && (
                 <Button
                   size="sm"
                   variant="link"
