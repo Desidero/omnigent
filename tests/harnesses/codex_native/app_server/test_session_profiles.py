@@ -49,6 +49,18 @@ def test_the_framework_tool_approvals_are_scoped_to_the_session_class() -> None:
     assert set(_FRAMEWORK_APPROVED_TOOLS) <= set(_ROUTED_TOOL_APPROVALS)
 
 
+def test_open_items_off_pre_approves_none_of_their_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.tools.builtins.open_items import OPEN_ITEMS_TOOL_NAMES
+
+    monkeypatch.setenv("OMNIGENT_FEATURES", "-open_items")
+
+    plain = set(framework_approved_tools(routed_spawns=False))
+    assert plain == set(_PLAIN_TOOL_APPROVALS) - OPEN_ITEMS_TOOL_NAMES
+    assert not set(framework_approved_tools(routed_spawns=True)) & OPEN_ITEMS_TOOL_NAMES
+
+
 # ── The codex-native session classes ────────────────────────────────
 #
 # Everything below is a per-class snapshot of the private CODEX_HOME a
