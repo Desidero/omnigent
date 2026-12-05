@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { McpRegistryConnections, McpRegistryPicker } from "./McpRegistry";
 import { authorizeRegistryService, registryRequest } from "@/lib/mcpRegistry";
+import { RegistryRequestError } from "@/lib/mcpRegistrySignIn";
 
 vi.mock("@/lib/mcpRegistry", () => ({
   registryRequest: vi.fn(),
@@ -305,4 +306,128 @@ it("follows catalog cursors before showing the complete selection", async () => 
   expect(toggle).toHaveBeenCalledWith("wiki", true);
   expect(registryRequest).toHaveBeenNthCalledWith(2, "?after=tracker");
   expect(screen.getByRole("switch", { name: "Work tracker" })).toBeInTheDocument();
+});
+
+describe("MCP sign-in state", () => {
+  const oauth = { ...service, auth: "oauth", connect_provider: "mcp-tracker" };
+  const realLocation = window.location;
+  let location: { href: string; pathname: string; search: string };
+  beforeEach(() => {
+    location = { href: "", pathname: "/settings/mcp", search: "" };
+    Object.defineProperty(window, "location", { configurable: true, value: location });
+    return () =>
+      Object.defineProperty(window, "location", { configurable: true, value: realLocation });
+  });
+  const status = (title: string) =>
+    screen
+      .getAllByTestId("mcp-service-status")
+      .find((badge) => badge.closest("div.rounded-md")?.textContent?.includes(title));
+
+  it("shows each service's own state, never Connected for a configured service alone", async () => {
+    vi.mocked(registryRequest).mockResolvedValue({
+      data: [
+        {
+          ...service,
+          id: "wiki",
+          title: "Wiki",
+          auth: "none",
+          connected: true,
+          status: "not_needed",
+        },
+        { ...oauth, status: "sign_in_required" },
+        {
+          ...service,
+          id: "lake",
+          title: "Lakehouse",
+          auth: "databricks",
+          connect_provider: "databricks",
+          status: "unavailable",
+          status_detail: "Databricks sign-in is not set up on this server.",
+        },
+      ],
+    });
+    render(<McpRegistryConnections />);
+    expect(
+      await screen.findByText("Databricks sign-in is not set up on this server."),
+    ).toBeVisible();
+    expect(status("Wiki")).toHaveTextContent("No sign-in needed");
+    expect(status("Work tracker")).toHaveTextContent("Sign in needed");
+    expect(status("Lakehouse")).toHaveTextContent("Unavailable");
+    expect(screen.getAllByRole("button", { name: "Test connection" })).toHaveLength(1);
+    expect(
+      screen.queryByRole("link", { name: "Manage account in Sandbox Integrations" }),
+    ).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(location.href).toBe("/v1/connections/mcp-tracker/connect?return_to=%2Fsettings%2Fmcp");
+  });
+
+  it("turns a test that failed for want of sign-in into a Sign in button", async () => {
+    vi.mocked(registryRequest)
+      .mockResolvedValueOnce({ data: [{ ...oauth, connected: true, status: "connected" }] })
+      .mockRejectedValueOnce(new RegistryRequestError("MCP service rejected the credential.", true))
+      .mockRejectedValueOnce(new Error("MCP request timed out."));
+    render(<McpRegistryConnections />);
+    fireEvent.click(await screen.findByRole("button", { name: "Test connection" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "MCP service rejected the credential.",
+    );
+    expect(status("Work tracker")).toHaveTextContent("Sign in needed");
+    expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Test connection" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(location.href).toContain("/v1/connections/mcp-tracker/connect");
+  });
+
+  it("keeps a failure signing in cannot fix as an error with a retry", async () => {
+    vi.mocked(registryRequest)
+      .mockResolvedValueOnce({ data: [{ ...oauth, connected: true, status: "connected" }] })
+      .mockRejectedValueOnce(
+        new RegistryRequestError("MCP service denied access (HTTP 403).", false),
+      );
+    render(<McpRegistryConnections />);
+    fireEvent.click(await screen.findByRole("button", { name: "Test connection" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("HTTP 403");
+    expect(status("Work tracker")).toHaveTextContent("Error");
+    expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Test connection" })).toBeEnabled();
+  });
+
+  it("signs in to Databricks again with the connected workspace filled in", async () => {
+    vi.mocked(registryRequest).mockResolvedValue({
+      data: [
+        {
+          ...service,
+          auth: "databricks",
+          connect_provider: "databricks",
+          status: "sign_in_required",
+          status_detail: "Your Databricks sign-in has expired or was revoked.",
+          workspace_host: "https://workspace.example.test",
+        },
+      ],
+    });
+    render(<McpRegistryConnections />);
+    const workspace = await screen.findByLabelText("Databricks workspace URL for Work tracker");
+    expect(workspace).toHaveValue("https://workspace.example.test");
+    expect(document.querySelector('[data-settings-row-field="workspace"]')).toBe(workspace);
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(location.href).toBe(
+      "/v1/connections/databricks/connect?workspace=https%3A%2F%2Fworkspace.example.test&return_to=%2Fsettings%2Fmcp",
+    );
+  });
+
+  it("keeps a service whose sign-in is not set up off in the picker", async () => {
+    vi.mocked(registryRequest).mockResolvedValue({
+      data: [
+        {
+          ...service,
+          auth: "databricks",
+          status: "unavailable",
+          status_detail: "Databricks sign-in is not set up on this server.",
+        },
+      ],
+    });
+    render(<McpRegistryPicker attached={[]} onToggle={vi.fn()} busy={false} />);
+    expect(await screen.findByRole("switch", { name: "Work tracker" })).toBeDisabled();
+    expect(screen.getByText("Databricks sign-in is not set up on this server.")).toBeVisible();
+  });
 });
