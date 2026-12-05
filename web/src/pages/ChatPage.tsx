@@ -90,6 +90,7 @@ import {
   itemCommentSendLabel,
 } from "@/components/composer/ItemCommentTray";
 import { useItemCommentMode, type ComposerContent } from "@/hooks/useItemCommentMode";
+import { useOpenItemsOff } from "@/hooks/useOpenItemsOff";
 import {
   serverSwitcherHiddenForSurface,
   useSurfaceFrontmost,
@@ -3696,8 +3697,10 @@ function ComposerImpl(
   // attachments, paste, @-mentions and dictation all work in the comment.
   // Declared before the history hooks it calls back into; `write` only runs
   // from events and effects, after this render has defined them.
+  // With open items off on the server, comment drafts stay stored but out of the composer.
+  const openItemsOff = useOpenItemsOff();
   const commentMode = useItemCommentMode({
-    sessionId: composerSessionId,
+    sessionId: openItemsOff ? null : composerSessionId,
     // Only while the text field takes input (it shares the composer's gates).
     enabled:
       !isReadOnly &&
