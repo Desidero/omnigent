@@ -104,6 +104,7 @@ class Feature(StrEnum):
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
     SCHEDULED_RUN_SANDBOX_CLEANUP = "scheduled_run_sandbox_cleanup"
     INBOX_SUBAGENT_READ_ONLY = "inbox_subagent_read_only"
+    OPEN_ITEMS = "open_items"
 
 
 class FeatureIntent(StrEnum):
@@ -559,6 +560,19 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.33.0",
+        frontend_visible=False,
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.OPEN_ITEMS,
+        description=(
+            "Open items: the sys_open_items_* tools, the /v1/sessions/{id}/open-items routes, "
+            "the agents' item-label guidance and the web's item chips, panel and comments. "
+            "Turning it off keeps stored items for when it is turned back on"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+        # Clients probe open_items and open_items_disabled in GET /v1/info.
         frontend_visible=False,
         default_enabled=True,
     ),
