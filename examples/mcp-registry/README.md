@@ -320,6 +320,19 @@ port or base path changes, start the provider with `--redirect-uri <callback>`.
 Disconnected Databricks services ask for a workspace URL in the launch picker
 before opening the existing Databricks OAuth flow.
 
+**Sign-in status.** Settings → MCP and the launch picker show each service's
+state for the signed-in user, read from the account the server holds:
+**Connected**, **Sign in needed**, **No sign-in needed** (`auth: none`),
+**Unavailable** (`github` or `databricks` when that connection is not set up on
+the server) or **Error** (the check itself failed). A stored account whose
+access token has expired is refreshed first, so a refresh the provider refuses
+reads as Sign in needed; the MCP service is not contacted. **Sign in** goes
+straight to the service's flow: the generic OAuth flow, the shared GitHub
+connection, or the Databricks connection with a workspace field (filled in with
+the connected workspace when signing in again). A **Test connection** that fails
+because the credential is missing or rejected (HTTP 401) offers Sign in; other
+failures, such as HTTP 403, read Error with the reason.
+
 Personal bearer/OAuth connections require the existing KMS or Vault cipher;
 there is no plaintext fallback. Connections are scoped to workspace and user.
 
