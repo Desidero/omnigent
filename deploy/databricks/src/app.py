@@ -345,6 +345,10 @@ try:
         auth_provider=auth_provider,
         policy_modules=cfg.get("policy_modules"),
         debug_router_modules=config_str_list(cfg.get("debug_router_modules")),
+        # The config roster, as `omnigent server` reads it. An app's data dir
+        # does not survive a redeploy, so this is its only durable admin list.
+        admins=config_str_list(cfg.get("admins")),
+        allowed_domains=config_str_list(cfg.get("allowed_domains")),
         server_config=cfg,
         sandbox_config=sandbox_config,
         databricks_config=databricks_config,
