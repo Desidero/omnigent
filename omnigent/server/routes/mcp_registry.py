@@ -7,10 +7,16 @@ from bisect import bisect_right
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
-from omnigent.server.mcp_registry import McpOAuthHooks, McpRegistry, McpUpstreamError
+from omnigent.server.mcp_registry import (
+    McpOAuthHooks,
+    McpRegistry,
+    McpSignInRequired,
+    McpUpstreamError,
+)
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.connections_base import ConnectionError, create_connection_router
 from omnigent.stores.credential_store.secret_cipher import SecretTooLargeError
@@ -18,6 +24,13 @@ from omnigent.stores.credential_store.secret_cipher import SecretTooLargeError
 
 class ConnectMcpToken(BaseModel):
     token: str = Field(min_length=1, max_length=16000, repr=False)
+
+
+def _sign_in_required(status_code: int, detail: str) -> JSONResponse:
+    """A failed test that signing in again can fix; never 401, which signs the caller out."""
+    return JSONResponse(
+        status_code=status_code, content={"detail": detail, "sign_in_required": True}
+    )
 
 
 def create_mcp_registry_router(
@@ -49,9 +62,10 @@ def create_mcp_registry_router(
         page = ids[start : start + limit]
         for service_id in page:
             entry = registry.services[service_id]
-            connected = await asyncio.to_thread(
-                registry.connected, entry, user_id, request.app.state
+            status, status_detail, workspace_host = await registry.account_status(
+                entry, user_id, request.app.state
             )
+            connected = status in {"connected", "not_needed"}
             data.append(
                 {
                     "id": entry.id,
@@ -62,6 +76,9 @@ def create_mcp_registry_router(
                     "connected": connected,
                     "tools": entry.tools,
                     "connect_provider": f"mcp-{entry.id}" if entry.oauth else entry.auth,
+                    "status": status,
+                    "status_detail": status_detail,
+                    "workspace_host": workspace_host,
                 }
             )
         return {
@@ -102,12 +119,16 @@ def create_mcp_registry_router(
         await asyncio.to_thread(registry.store.delete, user_id, f"mcp-pending:{entry.id}")
         return {"disconnected": True}
 
-    @router.post("/mcp-registry/services/{service_id}/test")
-    async def test_connection(request: Request, service_id: str) -> dict[str, Any]:
+    @router.post("/mcp-registry/services/{service_id}/test", response_model=None)
+    async def test_connection(request: Request, service_id: str) -> dict[str, Any] | JSONResponse:
         entry = service(request, service_id)
         try:
             tools = await registry.execute(entry.id, user(request), request.app.state)
+        except McpSignInRequired as exc:
+            return _sign_in_required(400, str(exc))
         except McpUpstreamError as exc:
+            if exc.status_code == 401 and entry.auth != "none":
+                return _sign_in_required(502, str(exc))
             raise HTTPException(502, str(exc)) from None
         except ConnectionError as exc:
             raise HTTPException(400, str(exc)) from exc
