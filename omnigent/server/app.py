@@ -2228,7 +2228,8 @@ def create_app(
     :param admins: Admin identities from the server config's
         ``admins:`` key, e.g. ``["alice@example.com"]``. Union'd with
         the runtime-editable ``<data_dir>/admins`` file; a matching
-        identity is promoted to admin on login.
+        identity is promoted to admin on login. ``group:<name>`` entries
+        are reserved for group admins and grant nothing yet.
     :param allowed_domains: Allowed email domains from the server
         config's ``allowed_domains:`` key (OIDC), e.g. ``["example.com"]``.
         Union'd with ``OMNIGENT_OIDC_ALLOWED_DOMAINS`` and the
@@ -5271,6 +5272,16 @@ def create_app(
         prefix="/v1",
         tags=["sharing"],
     )
+    # Admin roster: list users with their admin source, promote and demote.
+    # Every multi-user provider; the handlers self-gate on admin.
+    if permission_store is not None:
+        from omnigent.server.routes.admin_roster import create_admin_roster_router
+
+        app.include_router(
+            create_admin_roster_router(auth_provider, permission_store, admin_list),
+            prefix="/v1",
+            tags=["admin"],
+        )
     # First-class projects (owner-private session containers). Mounted only
     # when a project store is wired; the endpoints self-scope to the caller.
     if project_store is not None:
