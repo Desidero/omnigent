@@ -84,13 +84,30 @@ Example catalog entry:
   "auth": "oauth",
   "connected": true,
   "tools": ["read_ticket"],
-  "connect_provider": "mcp-tracker"
+  "connect_provider": "mcp-tracker",
+  "status": "connected",
+  "status_detail": null,
+  "workspace_host": null
 }
 ```
 
-`auth` is `none`, `bearer`, `oauth`, `github` or `databricks`. `connected` means a
-connection record exists (or auth is unnecessary), not that all tool calls will
-succeed. The test endpoint lists tools; it does not prove invocation permissions.
+`auth` is `none`, `bearer`, `oauth`, `github` or `databricks`. `status` is the
+caller's sign-in state, read from the stored account:
+
+| `status` | Meaning |
+| --- | --- |
+| `connected` | An account is stored and its access token is unexpired, or was just refreshed. |
+| `sign_in_required` | No account is stored, or its expired token could not be refreshed. |
+| `not_needed` | `auth: none`. |
+| `unavailable` | `github`/`databricks` whose connection is not configured on the server. |
+| `error` | The refresh failed for another reason (timeout, provider unreachable). |
+
+An expired token is refreshed during the catalog read, as a call would refresh
+it, within 15 seconds; the MCP service itself is never contacted. `status_detail`
+is a short reason or null. `workspace_host` is the user's connected Databricks
+workspace for `auth: databricks`, null otherwise. `connected` is true for
+`connected` and `not_needed`; it does not mean that all tool calls will succeed.
+The test endpoint lists tools; it does not prove invocation permissions.
 No URLs, access tokens or refresh tokens are returned. Bearer tokens must be
 nonempty, at most 16,000 characters and contain no whitespace.
 
@@ -111,12 +128,16 @@ These routes exist only for configured generic OAuth entries. Prefer the registr
 `DELETE .../connection` endpoint for disconnect: it also clears pending OAuth
 authorization. Neither endpoint revokes the provider's grant. An already-authorized
 call may finish, and an OAuth callback already exchanging its code can still save
-a connection afterward. For `github`/`databricks`, manage the shared connection through
-its existing provider routes/UI; MCP Settings links there.
+a connection afterward. For `github`/`databricks`, the shared connection is made through
+its existing provider routes (`/v1/connections/{github|databricks}/connect`);
+MCP Settings starts that flow from its Sign in button and links to the provider UI.
 
 Unknown/disallowed service lookups return 404. Unsupported connection operations
 return 400; the test endpoint returns 400 for missing/invalid connection state and
-502 for upstream failures. Schema validation normally returns 422. REST errors
+502 for upstream failures. When signing in again can fix the failure (no stored
+account, a refused refresh, or HTTP 401 from the service), the body is
+`{"detail": ..., "sign_in_required": true}`; the status stays 400 or 502, never
+401. Schema validation normally returns 422. REST errors
 use either FastAPI `{"detail": ...}` or the existing application
 `{"error": {"code": ..., "message": ...}}` envelope.
 
