@@ -112,6 +112,13 @@ be able to write resources without a separate Omnigent account.
   (silent), an expired or revoked sign-in ("Sign in again" with the reason), and
   sign-out. Accounts, header, older OIDC servers (ticket sign-in), and
   Databricks hosts keep their previous sign-in.
+- `admin-roster`: the config `admins:` roster makes the first admins; admins
+  make or remove others under Settings > Members, with every multi-user
+  sign-in (`docs/admins.md`). States: a roster admin ("from config", Remove
+  admin disabled), a database admin, a member, the last admin (Remove admin
+  disabled, 409 from the API), removing your own role (confirmation, then no
+  admin access), and a header-auth user who has not opened the app yet (not
+  listed; promoting by API gives 404).
 
 ## How to get to it (user POV)
 

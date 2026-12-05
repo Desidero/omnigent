@@ -2,8 +2,11 @@
  * Admin members management page (``/settings/members``; the legacy
  * ``/members`` path redirects here). Rendered as a Settings sub-category.
  *
- * Lists every account on the server and lets admins:
+ * Lists every user on the server and lets admins:
  *
+ * - Make a user admin or remove their admin role (every auth provider). An
+ *   admin from the server config's roster is locked here, and the server
+ *   refuses to remove the last admin.
  * - Mint a single-use invite URL to share out-of-band.
  * - Reset a member's password (server generates a fresh random
  *   one and returns it exactly once — admin DMs it to the user).
@@ -24,7 +27,16 @@
  */
 
 import { useCallback, useEffect, useState } from "react";
-import { CopyIcon, KeyRoundIcon, RefreshCwIcon, Trash2Icon, UserPlusIcon } from "lucide-react";
+import {
+  CopyIcon,
+  KeyRoundIcon,
+  LockIcon,
+  RefreshCwIcon,
+  ShieldCheckIcon,
+  ShieldOffIcon,
+  Trash2Icon,
+  UserPlusIcon,
+} from "lucide-react";
 import { PageScroll } from "@/components/PageScroll";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -38,14 +50,13 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import {
-  type AccountListEntry,
   type InviteCreated,
   type PasswordReset,
   createInvite,
   deleteUser,
-  listUsers,
   resetUserPassword,
 } from "@/lib/accountsApi";
+import { type RosterEntry, listMembers, setMemberAdmin } from "@/lib/adminRosterApi";
 import {
   getCurrentIsAdmin,
   getCurrentUserId,
@@ -69,16 +80,16 @@ export function MembersPage() {
   const info = useServerInfo();
   const capabilitiesLoading = info === "loading" || isBootFallbackInfo(info);
   // Password-based management (invite / reset / remove) only exists in
-  // accounts mode — OIDC identities are owned by the IdP, so under OIDC
-  // this page is a read-only user list (no action column, no modals).
+  // accounts mode — OIDC and header identities are owned by the IdP or
+  // proxy, so there the only action is the admin role.
   const manageable = info !== "loading" && info.accounts_enabled;
-  // Plain header/single-user mode: no auth endpoints exist. The nav + route
-  // already hide Members here; this placeholder is a fallback for a direct
-  // hit before the redirect resolves.
+  // Single-user mode: no members to manage. The nav + route already hide
+  // Members here; this placeholder is a fallback for a direct hit before
+  // the redirect resolves.
   const isSingleUser = isSingleUserMode(info);
   const [meIsAdmin, setMeIsAdmin] = useState<boolean | null>(null);
   const [meId, setMeId] = useState<string | null>(null);
-  const [users, setUsers] = useState<AccountListEntry[] | null>(null);
+  const [users, setUsers] = useState<RosterEntry[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   // Modal state (only one open at a time — keeps the render simple).
@@ -89,9 +100,13 @@ export function MembersPage() {
   const [deleteCandidate, setDeleteCandidate] = useState<string | null>(null);
   const [pendingAction, setPendingAction] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  // Admin role changes: the self-demotion awaiting confirmation, and the
+  // server's refusal (config admin, last admin, unknown user) for the table.
+  const [selfDemoteCandidate, setSelfDemoteCandidate] = useState<string | null>(null);
+  const [roleError, setRoleError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
-    const list = await listUsers();
+    const list = await listMembers();
     if (list === null) {
       setLoadError(
         "Could not load members. You may not have admin permission, or the server is unreachable.",
@@ -168,6 +183,8 @@ export function MembersPage() {
     );
   }
 
+  const adminCount = users?.filter((u) => u.is_admin).length ?? 0;
+
   async function onCreateInvite() {
     setPendingAction(true);
     setActionError(null);
@@ -195,6 +212,24 @@ export function MembersPage() {
       return;
     }
     setDeleteCandidate(null);
+    await refresh();
+  }
+
+  async function onSetAdmin(userId: string, isAdmin: boolean) {
+    setPendingAction(true);
+    setRoleError(null);
+    const result = await setMemberAdmin(userId, isAdmin);
+    setPendingAction(false);
+    setSelfDemoteCandidate(null);
+    if (!result.ok) {
+      setRoleError(result.error);
+      return;
+    }
+    if (userId === meId && !isAdmin) {
+      // The caller just gave up admin; every admin route now refuses them.
+      setMeIsAdmin(false);
+      return;
+    }
     await refresh();
   }
 
@@ -232,8 +267,18 @@ export function MembersPage() {
       <SettingsItem entry={MEMBERS_LIST_ENTRY}>
         {!manageable && (
           <p className="mb-4 text-sm text-muted-foreground">
-            Users are added on first sign-in through your identity provider. This list is read-only.
+            Users are added on first sign-in through your identity provider. To make someone admin
+            who isn't listed yet, ask them to open Omnigent once.
           </p>
+        )}
+
+        {roleError !== null && (
+          <div
+            role="alert"
+            className="mb-4 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-ui text-destructive"
+          >
+            {roleError}
+          </div>
         )}
 
         {loadError !== null && (
@@ -257,7 +302,7 @@ export function MembersPage() {
                   <th className="px-3 py-2 font-medium">Username</th>
                   <th className="px-3 py-2 font-medium">Role</th>
                   <th className="px-3 py-2 font-medium">Last login</th>
-                  {manageable && <th className="px-3 py-2 text-right font-medium">Actions</th>}
+                  <th className="px-3 py-2 text-right font-medium">Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -280,13 +325,31 @@ export function MembersPage() {
                       ) : (
                         <Badge variant="secondary">Member</Badge>
                       )}
+                      {u.admin_source === "config" && (
+                        <span
+                          className="ml-2 inline-flex items-center gap-1 text-sm text-muted-foreground"
+                          title="Listed in the server config; change it there."
+                        >
+                          <LockIcon className="size-3" /> from config
+                        </span>
+                      )}
                     </td>
                     <td className="px-3 py-2 align-middle text-muted-foreground">
                       {formatEpoch(u.last_login_at)}
                     </td>
-                    {manageable && (
-                      <td className="px-3 py-2 text-right">
-                        <div className="flex justify-end gap-1">
+                    <td className="px-3 py-2 text-right">
+                      <div className="flex justify-end gap-1">
+                        <AdminRoleButton
+                          user={u}
+                          isLastAdmin={u.is_admin && adminCount <= 1}
+                          disabled={pendingAction}
+                          onChange={(isAdmin) =>
+                            u.id === meId && !isAdmin
+                              ? setSelfDemoteCandidate(u.id)
+                              : void onSetAdmin(u.id, isAdmin)
+                          }
+                        />
+                        {manageable && (
                           <Button
                             data-settings-row-action="resetPassword"
                             variant="ghost"
@@ -297,6 +360,8 @@ export function MembersPage() {
                           >
                             <KeyRoundIcon /> Reset
                           </Button>
+                        )}
+                        {manageable && (
                           <Button
                             data-settings-row-action="remove"
                             variant="ghost"
@@ -307,9 +372,9 @@ export function MembersPage() {
                           >
                             <Trash2Icon /> Remove
                           </Button>
-                        </div>
-                      </td>
-                    )}
+                        )}
+                      </div>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -486,7 +551,95 @@ export function MembersPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* ── Self-demotion confirmation ─────────────────────────── */}
+      <Dialog
+        open={selfDemoteCandidate !== null}
+        onOpenChange={(open) => {
+          if (pendingAction) return;
+          if (!open) setSelfDemoteCandidate(null);
+        }}
+      >
+        <DialogContent {...settingsRowOverlayProps(MEMBERS_LIST_ENTRY, "members", "removeAdmin")}>
+          <DialogHeader>
+            <DialogTitle>Remove your own admin role?</DialogTitle>
+            <DialogDescription>
+              You will no longer be able to manage members or server settings. Another admin can
+              make you admin again.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              data-settings-row-action="cancel"
+              variant="ghost"
+              onClick={() => setSelfDemoteCandidate(null)}
+              disabled={pendingAction}
+            >
+              Cancel
+            </Button>
+            <Button
+              data-settings-row-action="removeAdmin"
+              variant="destructive"
+              onClick={() =>
+                selfDemoteCandidate !== null && void onSetAdmin(selfDemoteCandidate, false)
+              }
+              loading={pendingAction}
+            >
+              Remove admin
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </PageScroll>
+  );
+}
+
+/**
+ * Make admin / Remove admin for one row. A config-listed admin is locked (the
+ * server would re-promote them), and the last admin can't be removed; the
+ * server enforces both, this only explains them up front.
+ */
+function AdminRoleButton({
+  user,
+  isLastAdmin,
+  disabled,
+  onChange,
+}: {
+  user: RosterEntry;
+  isLastAdmin: boolean;
+  disabled: boolean;
+  onChange: (isAdmin: boolean) => void;
+}) {
+  if (!user.is_admin) {
+    return (
+      <Button
+        data-settings-row-action="makeAdmin"
+        variant="ghost"
+        size="xs"
+        onClick={() => onChange(true)}
+        disabled={disabled}
+      >
+        <ShieldCheckIcon /> Make admin
+      </Button>
+    );
+  }
+  const lockedReason =
+    user.admin_source === "config"
+      ? "Admin from the server config. Remove them from its admins list to demote them."
+      : isLastAdmin
+        ? "The last admin can't be removed. Make someone else admin first."
+        : undefined;
+  return (
+    <Button
+      data-settings-row-action="removeAdmin"
+      variant="ghost"
+      size="xs"
+      title={lockedReason ?? "Remove admin role"}
+      onClick={() => onChange(false)}
+      disabled={disabled || lockedReason !== undefined}
+    >
+      <ShieldOffIcon /> Remove admin
+    </Button>
   );
 }
 
