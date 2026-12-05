@@ -37,6 +37,7 @@ import { attachmentFilename } from "@/lib/attachments";
 import { canCombineQueue } from "@/lib/messageQueue";
 import { summarizeItemCommentMessage } from "@/lib/itemComments";
 import { cn } from "@/lib/utils";
+import { useOpenItemsOff } from "@/hooks/useOpenItemsOff";
 
 /** Keep touch targets large without enlarging the visible glyphs. */
 const ACTION_BUTTON_CLASS =
@@ -183,7 +184,11 @@ function QueuedRow({
   };
   const hasText = message.text.trim().length > 0;
   // A comment message reads as one row: "3 comments on Q2 R1".
-  const commentSummary = useMemo(() => summarizeItemCommentMessage(message.text), [message.text]);
+  const openItemsOff = useOpenItemsOff();
+  const commentSummary = useMemo(
+    () => (openItemsOff ? null : summarizeItemCommentMessage(message.text)),
+    [openItemsOff, message.text],
+  );
   const files = message.files ?? [];
   const attachmentNames = files.map(attachmentFilename);
   const AttachmentIcon = files.every((file) => file.type.startsWith("image/"))

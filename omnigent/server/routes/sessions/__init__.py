@@ -827,6 +827,7 @@ def create_sessions_router(
     runner_tunnel_tokens: frozenset[str] | None = None,
     runner_exit_reports: RunnerExitReports | None = None,
     host_registry: HostRegistry | None = None,
+    open_items_on: bool = True,
     project_store: ProjectStore | None = None,
     background_title_coordinator: BackgroundSessionTitleCoordinator | None = None,
     pull_request_refresher: PullRequestRefresher | None = None,
@@ -1079,6 +1080,7 @@ def create_sessions_router(
         permission_store=permission_store,
         agent_cache=agent_cache,
         host_registry=host_registry,
+        open_items_on=open_items_on,
     )
 
     register_context_routes(
