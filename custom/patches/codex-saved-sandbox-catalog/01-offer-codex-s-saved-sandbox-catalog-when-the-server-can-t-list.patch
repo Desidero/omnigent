@@ -1,0 +1,215 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Fri, 4 Dec 2026 07:07:23 +0000
+Subject: [PATCH] fix(web): offer Codex's saved sandbox catalog when the server
+ can't list it
+
+The owner listing builds Codex rows from the server's own Codex, so a
+server without one previewed nothing for codex-native and New Chat offered
+only Default on a default-models sandbox. When the preview says why
+(reason harness_catalog_unavailable), offer the catalog the agent's last
+sandbox session reported, keeping only rows the workspace still serves
+(served_models). An unconfigured preview without that reason (a harness the
+provider does not list, or an agent with its own credentials) keeps the
+ordinary picker. Default stays selectable.
+
+Docs: none (bug fix: New Chat's Codex list falls back to the sandbox's own reported catalog; the preview reason is documented in designs/MANAGED_SANDBOX_MODEL_SELECTION.md)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ .../hooks/useNewSandboxModelCatalog.test.tsx  | 56 ++++++++++++++++---
+ web/src/hooks/useNewSandboxModelCatalog.ts    | 54 ++++++++++++++++--
+ web/src/hooks/useSandboxModelOptions.ts       |  5 ++
+ 3 files changed, 103 insertions(+), 12 deletions(-)
+
+diff --git a/web/src/hooks/useNewSandboxModelCatalog.test.tsx b/web/src/hooks/useNewSandboxModelCatalog.test.tsx
+index 8dd89bf67dbb04cff4e60156c22b9e0b6a02b96c..eb5edcf84e2e4288c7086025158fdfce9b11d4e3 100644
+--- a/web/src/hooks/useNewSandboxModelCatalog.test.tsx
++++ b/web/src/hooks/useNewSandboxModelCatalog.test.tsx
+@@ -32,7 +32,11 @@ function preview(overrides: Record<string, unknown> = {}) {
+   };
+ }
+ 
+-function render(capabilities: ProviderCapabilities, sandboxSelected = true) {
++function render(
++  capabilities: ProviderCapabilities,
++  sandboxSelected = true,
++  harness = "claude-native",
++) {
+   const info: ServerInfo = {
+     ...FALLBACK_SERVER_INFO,
+     managed_sandboxes_enabled: true,
+@@ -41,7 +45,7 @@ function render(capabilities: ProviderCapabilities, sandboxSelected = true) {
+   };
+   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+   return renderHook(
+-    () => useNewSandboxModelCatalog("modal", "claude-native", "ag_1", "alice", sandboxSelected),
++    () => useNewSandboxModelCatalog("modal", harness, "ag_1", "alice", sandboxSelected),
+     {
+       wrapper: ({ children }: { children: ReactNode }) => (
+         <QueryClientProvider client={client}>
+@@ -52,12 +56,8 @@ function render(capabilities: ProviderCapabilities, sandboxSelected = true) {
+   );
+ }
+ 
+-function saveSessionCatalog() {
+-  writeModelCatalogCache(
+-    sandboxSessionCatalogKey("modal", "claude-native", "ag_1"),
+-    savedRows,
+-    false,
+-  );
++function saveSessionCatalog(rows: typeof savedRows = savedRows, harness = "claude-native") {
++  writeModelCatalogCache(sandboxSessionCatalogKey("modal", harness, "ag_1"), rows, false);
+ }
+ 
+ afterEach(() => {
+@@ -121,6 +121,46 @@ describe("useNewSandboxModelCatalog", () => {
+     expect(result.current.catalog).toEqual(expected);
+   });
+ 
++  const codexSaved = [
++    { id: "gpt-5.6-sol", model: "gpt-5.6-sol", displayName: "GPT-5.6 Sol" },
++    { id: "gpt-5.4-mini", model: "gpt-5.4-mini", displayName: "GPT-5.4 Mini" },
++  ];
++  const noCodexHere = {
++    models: [],
++    status: "unconfigured",
++    provider_label: null,
++    reason: "harness_catalog_unavailable",
++    served_models: ["databricks-gpt-5-6-sol", "databricks-gpt-5-5"],
++  };
++  it.each([
++    {
++      name: "the saved rows the workspace still serves",
++      saved: true,
++      body: preview(noCodexHere),
++      expected: [codexSaved[0]],
++    },
++    { name: "nothing without a saved catalog", saved: false, body: preview(noCodexHere) },
++    {
++      name: "nothing when the workspace serves none of the saved rows",
++      saved: true,
++      body: preview({ ...noCodexHere, served_models: ["databricks-gpt-5-5"] }),
++    },
++    {
++      // An agent with its own credentials, or a harness the provider does not list.
++      name: "nothing for an unconfigured preview without that reason",
++      saved: true,
++      body: preview({ models: [], status: "unconfigured", provider_label: null }),
++    },
++  ])("when the server cannot list Codex, offers $name", async ({ saved, body, expected }) => {
++    if (saved) saveSessionCatalog(codexSaved, "codex-native");
++    fetchMock.mockResolvedValue(new Response(JSON.stringify(body)));
++    const { result } = render({ default_models: true }, true, "codex-native");
++    await waitFor(() => expect(result.current.preview.data).toEqual(body));
++    expect(result.current.catalog).toEqual(expected);
++    expect(result.current.defaultModelsEnabled).toBe(expected !== undefined);
++    expect(result.current.defaultCatalogError).toBeNull();
++  });
++
+   it.each([
+     { name: "for a provider without a catalog", capabilities: {}, sandboxSelected: true },
+     {
+diff --git a/web/src/hooks/useNewSandboxModelCatalog.ts b/web/src/hooks/useNewSandboxModelCatalog.ts
+index ebae4dfba7ace5d42aa13dd726b0012a160e5555..201ffd980ff2316e5add5d32e27b329091eb9dfb 100644
+--- a/web/src/hooks/useNewSandboxModelCatalog.ts
++++ b/web/src/hooks/useNewSandboxModelCatalog.ts
+@@ -1,8 +1,13 @@
+ import { useMemo } from "react";
+-import { previewIsUnsupported, useSandboxModelOptions } from "@/hooks/useSandboxModelOptions";
++import {
++  previewIsUnsupported,
++  type SandboxModelOptions,
++  useSandboxModelOptions,
++} from "@/hooks/useSandboxModelOptions";
+ import { useSavedSandboxSessionCatalog } from "@/hooks/useSandboxSessionCatalog";
+ import { useServerInfo } from "@/lib/CapabilitiesContext";
+ import { CLAUDE_NATIVE_MODELS } from "@/lib/claudeNativeModels";
++import { findNativeModelOption } from "@/lib/codexNativeModels";
+ import type { NativeModelOption } from "@/lib/types";
+ 
+ const CLAUDE_BUILT_IN_MODEL_OPTIONS: NativeModelOption[] = CLAUDE_NATIVE_MODELS.map((model) => ({
+@@ -46,16 +51,26 @@ export function useNewSandboxModelCatalog(
+     (capabilities?.inference_models === true || defaultModelsOffered);
+   const previewEnabled = previewsOffered && harness !== null;
+   const preview = useSandboxModelOptions(provider, harness, agentId, user, previewEnabled);
+-  // A harness the default catalog cannot serve keeps its ordinary picker.
+-  const defaultModelsEnabled = defaultModelsOffered && preview.data?.status !== "unconfigured";
+   // The agent's last sandbox session catalog is more accurate than the gateway preview.
+   const savedCatalog = useSavedSandboxSessionCatalog(
+     defaultModelsOffered ? provider : null,
+     harness,
+     agentId,
+   );
++  const stillServedCatalog = useMemo(
++    () => savedCatalogStillServed(preview.data, savedCatalog),
++    [preview.data, savedCatalog],
++  );
++  // A harness the default catalog cannot serve keeps its ordinary picker.
++  const defaultModelsEnabled =
++    defaultModelsOffered &&
++    (preview.data?.status !== "unconfigured" || stillServedCatalog !== undefined);
+   const sessionCatalog =
+-    defaultModelsEnabled && preview.data?.status !== "unsupported" ? savedCatalog : undefined;
++    !defaultModelsEnabled || preview.data?.status === "unsupported"
++      ? undefined
++      : preview.data?.status === "unconfigured"
++        ? stillServedCatalog
++        : savedCatalog;
+   const inferenceConfigured = previewEnabled && preview.data?.configured === true;
+   const pending = previewEnabled && preview.data === undefined && preview.isLoading;
+   // Advisory catalogs never block launch; only a provider's certain "unsupported" does.
+@@ -102,6 +117,37 @@ export function useNewSandboxModelCatalog(
+   };
+ }
+ 
++/**
++ * The saved session catalog's rows the workspace still serves, when the server
++ * could not list the harness itself (no Codex on the server to ask).
++ *
++ * Only that preview reason qualifies: an `unconfigured` preview without it means
++ * the provider does not list the harness, or the agent brings its own credentials.
++ *
++ * @param preview - The provider's preview for the harness.
++ * @param saved - The agent's saved sandbox session catalog.
++ * @returns The rows to offer, or undefined when none qualify.
++ */
++export function savedCatalogStillServed(
++  preview: SandboxModelOptions | undefined,
++  saved: NativeModelOption[] | undefined,
++): NativeModelOption[] | undefined {
++  if (
++    preview?.status !== "unconfigured" ||
++    preview.reason !== "harness_catalog_unavailable" ||
++    saved === undefined
++  ) {
++    return undefined;
++  }
++  const served = (preview.served_models ?? []).map((id) => ({ id }));
++  const rows = saved.filter(
++    (row) =>
++      findNativeModelOption(served, row.model) !== null ||
++      findNativeModelOption(served, row.id) !== null,
++  );
++  return rows.length > 0 ? rows : undefined;
++}
++
+ /**
+  * Rows a new sandbox's model picker offers *harness*: the sandbox catalog, else
+  * Claude Code's built-in models unless that catalog is loading or failed.
+diff --git a/web/src/hooks/useSandboxModelOptions.ts b/web/src/hooks/useSandboxModelOptions.ts
+index 6e96c3f6664c64eb43762eaf4bd3389c27206fe4..cc7cbd2ba4793c5142d3d80de4da34fd93af4772 100644
+--- a/web/src/hooks/useSandboxModelOptions.ts
++++ b/web/src/hooks/useSandboxModelOptions.ts
+@@ -15,6 +15,11 @@ export interface SandboxModelOptions {
+   /** "unsupported": the provider is certain no model can serve the harness. */
+   status: "ready" | "empty" | "unavailable" | "unconfigured" | "unsupported";
+   error?: string;
++  /** Why an `unconfigured` preview has no rows: "harness_catalog_unavailable" when
++   *  the workspace serves the harness but the server cannot list its rows. */
++  reason?: string;
++  /** With that reason, the model ids the workspace serves the harness. */
++  served_models?: string[];
+ }
+ 
+ // Picker previews are reused for 5 min; the selected agent polls separately.

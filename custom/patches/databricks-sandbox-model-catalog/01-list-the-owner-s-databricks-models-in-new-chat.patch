@@ -25,9 +25,13 @@ workspace, and offers only rows the harness's in-sandbox picker reports,
 spelled as it spells them: Claude Code its Opus, Sonnet and Haiku alias
 pins in their launch spelling (system.ai.claude-opus-5-5[1m]); the
 Claude SDK every served Claude id; Codex the rows of its own model/list
-that the workspace serves (none when no Codex can be asked); Pi its
-provider-qualified ids. An answered listing with no Claude or Codex
-model blocks those harnesses; anything else stays advisory.
+that the workspace serves; Pi its provider-qualified ids. With no Codex
+to ask, Codex gets no rows, and the preview stays unconfigured but says
+why (reason harness_catalog_unavailable, with the workspace's served ids
+in served_models), so a client can tell that apart from a harness the
+provider does not list or an agent with its own credentials. An
+answered listing with no Claude or Codex model blocks those harnesses;
+anything else stays advisory.
 
 Pi's rows come from the listing a Databricks-backed Pi launch renders,
 now shared as list_databricks_pi_models. It adds the workspace's own
@@ -42,24 +46,24 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
  deploy/databricks/README.md                   |   9 +
- designs/MANAGED_SANDBOX_MODEL_SELECTION.md    |  42 +++
+ designs/MANAGED_SANDBOX_MODEL_SELECTION.md    |  50 +++
  feature-map/composer.md                       |   7 +
  feature-map/native-harnesses.md               |   6 +
  omnigent/harnesses/pi_native/credentials.py   | 166 +++++++--
- omnigent/models/databricks_harness_catalog.py | 178 ++++++++++
+ omnigent/models/databricks_harness_catalog.py | 196 +++++++++++
  omnigent/models/databricks_model_labels.py    | 157 +++++++++
- omnigent/models/model_catalog.py              |  57 +++-
- omnigent/onboarding/sandboxes/base.py         |  33 ++
- .../sandboxes/databricks_sandbox.py           |  30 ++
+ omnigent/models/model_catalog.py              |  57 ++-
+ omnigent/onboarding/sandboxes/base.py         |  49 +++
+ .../sandboxes/databricks_sandbox.py           |  36 ++
  omnigent/server/app.py                        |   6 +-
  omnigent/server/managed_hosts.py              |  13 +-
- omnigent/server/routes/sandbox_inference.py   |   7 +-
- omnigent/server/sandbox_model_catalog.py      | 210 ++++++++++++
- tests/server/test_sandbox_inference_routes.py |  23 ++
- tests/server/test_sandbox_model_catalog.py    | 293 ++++++++++++++++
- tests/test_databricks_harness_catalog.py      | 317 ++++++++++++++++++
+ omnigent/server/routes/sandbox_inference.py   |  14 +-
+ omnigent/server/sandbox_model_catalog.py      | 221 ++++++++++++
+ tests/server/test_sandbox_inference_routes.py |  67 ++++
+ tests/server/test_sandbox_model_catalog.py    | 326 ++++++++++++++++++
+ tests/test_databricks_harness_catalog.py      | 318 +++++++++++++++++
  .../hooks/useNewSandboxModelCatalog.test.tsx  |  68 ++++
- 18 files changed, 1573 insertions(+), 49 deletions(-)
+ 18 files changed, 1717 insertions(+), 49 deletions(-)
  create mode 100644 omnigent/models/databricks_harness_catalog.py
  create mode 100644 omnigent/models/databricks_model_labels.py
  create mode 100644 omnigent/server/sandbox_model_catalog.py
@@ -87,15 +91,23 @@ index 458620611979898ddb6caf365e5314909a4d4355..8437b46f35dcfc9501cd23f2734e23e3
  owner has disconnected, their Sandbox stays after the session is deleted. With
  the managed-sandbox reaper enabled (`sandbox.reaper.enabled: true`; it is off by
 diff --git a/designs/MANAGED_SANDBOX_MODEL_SELECTION.md b/designs/MANAGED_SANDBOX_MODEL_SELECTION.md
-index 1abd00904824f107be22c1259993dd1b97cd67e6..bcc18f6166c9158039a4a42080b51738193e964d 100644
+index 1abd00904824f107be22c1259993dd1b97cd67e6..d24819838f76354aab5a66cf0d4179f33d1508e9 100644
 --- a/designs/MANAGED_SANDBOX_MODEL_SELECTION.md
 +++ b/designs/MANAGED_SANDBOX_MODEL_SELECTION.md
-@@ -37,6 +37,48 @@ polls every 15 seconds, so a harness whose access an admin removes mid-visit can
+@@ -37,6 +37,56 @@ polls every 15 seconds, so a harness whose access an admin removes mid-visit can
  be submitted until its next poll, and one whose access is restored can stay
  grayed out until the picker reopens with stale data.
  
 +A hook returns `None` for a harness it lists nothing for; the preview then
-+reports `unconfigured` and that harness keeps its ordinary picker.
++reports `unconfigured` and that harness keeps its ordinary picker. A hook that
++would list the harness but cannot build its rows on this server (the
++harness's own catalog, such as Codex's `model/list`, is missing here) raises
++`OwnerHarnessCatalogUnavailable` with the models the owner's workspace serves.
++The preview is still `unconfigured`, and adds
++`reason: "harness_catalog_unavailable"` and those ids as `served_models`, so
++the web can fall back to the catalog a sandbox session of the same agent
++reported, keeping only rows the workspace still serves. An agent with its own
++credentials or profile never reaches the hook and never gets the reason.
 +
 +#### Providers that list their owner's models
 +
@@ -122,7 +134,7 @@ index 1abd00904824f107be22c1259993dd1b97cd67e6..bcc18f6166c9158039a4a42080b51738
 +| --- | --- | --- | --- |
 +| Claude native | The model each Claude Code alias (Opus, Sonnet, Haiku) is pinned to: the newest of its family. Fable's alias is opt-in per host, so it is left out | Served id in its launch spelling, `[1m]` where Claude Code serves 1M, e.g. `system.ai.claude-opus-5-5[1m]` | The workspace serves no Claude model |
 +| Claude SDK | Every served Claude model | `system.ai.claude-opus-5-5` | Same |
-+| Codex native | The rows the server's Codex (the one sandboxes run) reports from `model/list` whose model the workspace serves for `codex/v1/responses`, in Codex's order. No Codex to ask: no listing | Codex's own row id, e.g. `gpt-5.6-sol` | The workspace serves no Codex model |
++| Codex native | The rows the server's Codex (the one sandboxes run) reports from `model/list` whose model the workspace serves for `codex/v1/responses`, in Codex's order. No Codex to ask: no rows, and the preview says so (above) | Codex's own row id, e.g. `gpt-5.6-sol` | The workspace serves no Codex model |
 +| Pi native | Every chat model Pi can drive: Claude, Responses models, Gemini, the open `system.ai` models (Llama, Qwen, Gemma, DeepSeek, Kimi, GLM, ...) and the workspace's own `llm/v1/chat` serving endpoints. Models the catalog says cannot call tools, and ones Pi cannot render (`gpt-oss`, Gemini 2.5), are left out. Frontier first, then open models by family, newest first | Pi's provider-qualified id, e.g. `omnigent-mlflow/system.ai.gemma-3-12b`, `omnigent-completions/<endpoint>` | Never (an empty listing stays advisory) |
 +| Others | None: no route to the workspace without their own configuration | | |
 +
@@ -140,10 +152,10 @@ index 1abd00904824f107be22c1259993dd1b97cd67e6..bcc18f6166c9158039a4a42080b51738
  `sandbox.host_config.providers` also enables this capability. The preview
  endpoint lists that gateway's harness-compatible models with
 diff --git a/feature-map/composer.md b/feature-map/composer.md
-index 28909c749c48d374369c9baaf9eb0f3686b9e75f..b32231dc36fd2331fdbffb1438f82e44f9b8bc01 100644
+index 771a2ea26cd58cfbe3ad5b41b79d2562d906d4ba..ddb0cfb6eb3c3f918ef3ffeac968179f4c8eda24 100644
 --- a/feature-map/composer.md
 +++ b/feature-map/composer.md
-@@ -630,6 +630,13 @@ and opens the composer with its prompt`).
+@@ -636,6 +636,13 @@ and opens the composer with its prompt`).
    the sandbox's default catalog when `/v1/info` advertises `default_models` (an
    unbound gateway with `sandbox.model_discovery`, or a provider hook): rows under
    the provider's label plus a "Default" row, for native and SDK agents.
@@ -158,7 +170,7 @@ index 28909c749c48d374369c9baaf9eb0f3686b9e75f..b32231dc36fd2331fdbffb1438f82e44
    harness the catalog cannot serve keeps its ordinary list. When the provider
    reports `unsupported` (no model can serve the harness), the composer shows
 diff --git a/feature-map/native-harnesses.md b/feature-map/native-harnesses.md
-index 8d38a850b29ad1646c87a0c0f456ee4f739deb31..22680c713604f3ed984fdbcffd46bd600ef0223c 100644
+index 6d1bae45df0304c687a6f7f3e2f70193dded6e88..1d5bfe41f5542943156ffd972e2adefb484f9ad8 100644
 --- a/feature-map/native-harnesses.md
 +++ b/feature-map/native-harnesses.md
 @@ -926,6 +926,12 @@ Cross-harness journeys:
@@ -411,10 +423,10 @@ index 1d7ab57112d709275e443bcf697ff5fece1ee253..1123871e11f0bfdb6c8345945e3c2bdb
          _LOGGER.info(
 diff --git a/omnigent/models/databricks_harness_catalog.py b/omnigent/models/databricks_harness_catalog.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..c4cd2c8f2db5f939d0145f66ad377758c0e9491f
+index 0000000000000000000000000000000000000000..0e2deefc560eae1ae0a6ed519e2c414a79676901
 --- /dev/null
 +++ b/omnigent/models/databricks_harness_catalog.py
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,196 @@
 +"""Which Databricks-served models each harness can run, spelled as it launches them.
 +
 +A host whose owner connected Databricks reaches the workspace's model serving
@@ -430,7 +442,8 @@ index 0000000000000000000000000000000000000000..c4cd2c8f2db5f939d0145f66ad377758
 +* ``claude-sdk``: every served Claude model (``system.ai.claude-opus-5-5``).
 +* ``codex-native``: the rows Codex's own ``model/list`` reports that the
 +  workspace serves, as Codex spells them (``gpt-5.6-sol``) and in its order.
-+  Without a Codex to ask there is no listing (``None``).
++  Without a Codex to ask, :class:`NoHarnessCatalog` carries what the
++  workspace serves instead.
 +* ``pi-native``: every chat model Pi can drive, frontier and open, by Pi's
 +  provider-qualified id (``omnigent-mlflow/system.ai.gemma-3-12b``), from the
 +  listing a Pi launch renders.
@@ -473,6 +486,21 @@ index 0000000000000000000000000000000000000000..c4cd2c8f2db5f939d0145f66ad377758
 +    :param message: User-facing reason, e.g. ``"This workspace serves no Claude
 +        models to your account."``.
 +    """
++
++
++class NoHarnessCatalog(Exception):
++    """The workspace serves the harness, but no picker here says which rows it offers.
++
++    Codex's picker lists only Codex's own catalog, so without a Codex on this
++    server no row is certain.
++
++    :param served: The workspace's served model ids for the harness, e.g.
++        ``["databricks-gpt-5-6-sol"]``.
++    """
++
++    def __init__(self, served: list[str]) -> None:
++        super().__init__("The harness's own model catalog is unavailable on this server.")
++        self.served = tuple(served)
 +
 +
 +def _rows(model_ids: list[str]) -> list[dict[str, object]]:
@@ -527,7 +555,7 @@ index 0000000000000000000000000000000000000000..c4cd2c8f2db5f939d0145f66ad377758
 +    token: str,
 +    *,
 +    transport: httpx.BaseTransport | None,
-+) -> list[dict[str, object]] | None:
++) -> list[dict[str, object]]:
 +    from omnigent.models.codex_model_vocabulary import comparable_model_id
 +    from omnigent.models.databricks_model_discovery import discover_databricks_codex_models
 +
@@ -537,7 +565,7 @@ index 0000000000000000000000000000000000000000..c4cd2c8f2db5f939d0145f66ad377758
 +    picker = _codex_picker_rows()
 +    if not picker:
 +        # Codex's picker lists only its own catalog; without it no row is certain.
-+        return None
++        raise NoHarnessCatalog(list(served))
 +    served_ids = {comparable_model_id(model_id): model_id for model_id in served}
 +    rows: list[dict[str, object]] = []
 +    for option in picker:
@@ -576,6 +604,8 @@ index 0000000000000000000000000000000000000000..c4cd2c8f2db5f939d0145f66ad377758
 +        for a harness with no listing (see :data:`LISTED_HARNESSES`).
 +    :raises NoServableModels: When the listing answered and nothing it serves
 +        can run the harness.
++    :raises NoHarnessCatalog: When the workspace serves the harness but this
++        server has no picker of the harness's own to build its rows from.
 +    :raises httpx.HTTPError: When the workspace cannot be listed.
 +    :raises ValueError: When a listing is malformed.
 +    """
@@ -841,10 +871,10 @@ index adfbc41a20848f64781af29905d80aaa044fec66..2cca0217f7ad0556e722b1f3af2b8459
  
  def _with_custom_serving_endpoints(
 diff --git a/omnigent/onboarding/sandboxes/base.py b/omnigent/onboarding/sandboxes/base.py
-index bd00df61ba32c1b14d21f418d650310b4ac898ab..94898e00436928e3d2bef8d023a0dcc5e4dab8ce 100644
+index bd00df61ba32c1b14d21f418d650310b4ac898ab..9d20d35a4a19b541fe107f0696d386dc6210f1a3 100644
 --- a/omnigent/onboarding/sandboxes/base.py
 +++ b/omnigent/onboarding/sandboxes/base.py
-@@ -427,6 +427,15 @@ class OwnerCredentialMissingError(click.ClickException, _sandbox_types.SandboxEr
+@@ -427,6 +427,29 @@ class OwnerCredentialMissingError(click.ClickException, _sandbox_types.SandboxEr
      """
  
  
@@ -857,10 +887,24 @@ index bd00df61ba32c1b14d21f418d650310b4ac898ab..94898e00436928e3d2bef8d023a0dcc5
 +    """
 +
 +
++class OwnerHarnessCatalogUnavailable(Exception):
++    """Raised by :meth:`SandboxHostLauncher.owner_model_options` when the owner's
++    workspace serves the harness but this server cannot build its rows, because
++    the harness's own model catalog (e.g. Codex's ``model/list``) is missing here.
++
++    :param served_models: The workspace's served model ids for the harness, for
++        a client that checks rows it saved earlier against them.
++    """
++
++    def __init__(self, served_models: list[str] | tuple[str, ...]) -> None:
++        super().__init__("The harness's own model catalog is unavailable on this server.")
++        self.served_models = tuple(served_models)
++
++
  @dataclass
  class RemoteCommandResult:
      """
-@@ -992,6 +1001,9 @@ class SandboxHostLauncher(SandboxLifecycle):
+@@ -992,6 +1015,9 @@ class SandboxHostLauncher(SandboxLifecycle):
      manages_profiles: ClassVar[bool] = False
      """Own profile discovery, permissions, and configuration; mirror in registry metadata."""
  
@@ -870,7 +914,7 @@ index bd00df61ba32c1b14d21f418d650310b4ac898ab..94898e00436928e3d2bef8d023a0dcc5
      supports_sandbox_profile_lookup: ClassVar[bool] = False
      """Whether sandbox-scoped discovery returns the durable assigned revision."""
  
-@@ -1066,6 +1078,27 @@ class SandboxHostLauncher(SandboxLifecycle):
+@@ -1066,6 +1092,29 @@ class SandboxHostLauncher(SandboxLifecycle):
          """
          del resolve
  
@@ -891,6 +935,8 @@ index bd00df61ba32c1b14d21f418d650310b4ac898ab..94898e00436928e3d2bef8d023a0dcc5
 +            (the default).
 +        :raises NoOwnerModels: When the listing answered and no model can run
 +            the harness.
++        :raises OwnerHarnessCatalogUnavailable: When the owner's workspace
++            serves the harness but its rows cannot be built on this server.
 +        """
 +        del harness
 +        return None
@@ -899,18 +945,20 @@ index bd00df61ba32c1b14d21f418d650310b4ac898ab..94898e00436928e3d2bef8d023a0dcc5
          """Suggest recovery when a provisioned sandbox's host has not registered in time.
  
 diff --git a/omnigent/onboarding/sandboxes/databricks_sandbox.py b/omnigent/onboarding/sandboxes/databricks_sandbox.py
-index f65bca14a0fa6dc37f97afdd3942860d7714902c..06fcf2064036cbdc820d4831e66a58aca5f43b59 100644
+index f65bca14a0fa6dc37f97afdd3942860d7714902c..a5a0069962326eaf3c826d142927ad4790797b99 100644
 --- a/omnigent/onboarding/sandboxes/databricks_sandbox.py
 +++ b/omnigent/onboarding/sandboxes/databricks_sandbox.py
-@@ -24,6 +24,7 @@ import click
+@@ -24,7 +24,9 @@ import click
  
  from omnigent.host.identity import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR, HOST_TOKEN_ENV_VAR
  from omnigent.onboarding.sandboxes.base import (
 +    NoOwnerModels,
      OwnerCredentialMissingError,
++    OwnerHarnessCatalogUnavailable,
      RemoteCommandResult,
      RemoteProcess,
-@@ -222,6 +223,7 @@ class DatabricksSandboxLauncher(SandboxLauncher):
+     SandboxGoneError,
+@@ -222,6 +224,7 @@ class DatabricksSandboxLauncher(SandboxLauncher):
      provider: ClassVar[str] = "databricks"
      can_resume: ClassVar[bool] = True
      supports_cli_bootstrap: ClassVar[bool] = False
@@ -918,7 +966,7 @@ index f65bca14a0fa6dc37f97afdd3942860d7714902c..06fcf2064036cbdc820d4831e66a58ac
  
      def __init__(
          self,
-@@ -297,6 +299,34 @@ class DatabricksSandboxLauncher(SandboxLauncher):
+@@ -297,6 +300,39 @@ class DatabricksSandboxLauncher(SandboxLauncher):
              )
          return token, host
  
@@ -934,10 +982,13 @@ index f65bca14a0fa6dc37f97afdd3942860d7714902c..06fcf2064036cbdc820d4831e66a58ac
 +        :raises OwnerCredentialMissingError: When the owner has not connected
 +            Databricks, or connected another workspace.
 +        :raises NoOwnerModels: When the workspace serves nothing the harness runs.
++        :raises OwnerHarnessCatalogUnavailable: When the workspace serves Codex
++            but this server has no Codex to list its rows with.
 +        """
 +        from omnigent.harness_aliases import canonicalize_harness
 +        from omnigent.models.databricks_harness_catalog import (
 +            LISTED_HARNESSES,
++            NoHarnessCatalog,
 +            NoServableModels,
 +            databricks_harness_model_options,
 +        )
@@ -949,15 +1000,17 @@ index f65bca14a0fa6dc37f97afdd3942860d7714902c..06fcf2064036cbdc820d4831e66a58ac
 +            return databricks_harness_model_options(harness, host, token)
 +        except NoServableModels as exc:
 +            raise NoOwnerModels(str(exc)) from exc
++        except NoHarnessCatalog as exc:
++            raise OwnerHarnessCatalogUnavailable(exc.served) from exc
 +
      def _owner_access_token(self) -> str:
          """The owner's current token, re-resolved at most every 60s (thread-safe)."""
          with self._owner_lock:
 diff --git a/omnigent/server/app.py b/omnigent/server/app.py
-index cf2b9aeacf05ad95d9ca10c3f17030256f17e8f1..f18d2b9100a05e5b405cb1a8d339eb61fc16520b 100644
+index 01e45e50179f905886ab5aac613da48badeb3d85..226c31988daf3eb72782666606e356b791646233 100644
 --- a/omnigent/server/app.py
 +++ b/omnigent/server/app.py
-@@ -3163,7 +3163,11 @@ def create_app(
+@@ -3177,7 +3177,11 @@ def create_app(
              and getattr(app.state, f"{_provider.name}_store", None) is not None
          }
          if _owner_credentials:
@@ -971,10 +1024,10 @@ index cf2b9aeacf05ad95d9ca10c3f17030256f17e8f1..f18d2b9100a05e5b405cb1a8d339eb61
      from omnigent.server.host_session_recovery import HostSessionRecoverer
  
 diff --git a/omnigent/server/managed_hosts.py b/omnigent/server/managed_hosts.py
-index bfe7c45ee374853a0def076ad401a314f04a0c7b..f3bbbfa839785d7afbdc9dafd8ebc93708a53c4b 100644
+index 7847aec38e1f6d67a2a3b6a4f198d849446ff598..2b7cba5eb0d9f2709ef386a1bfd1309244af9fd9 100644
 --- a/omnigent/server/managed_hosts.py
 +++ b/omnigent/server/managed_hosts.py
-@@ -944,8 +944,11 @@ class ManagedSandboxConfig:
+@@ -947,8 +947,11 @@ class ManagedSandboxConfig:
      :param default_model_options: Optional, request-scoped provider catalog used
          when no host catalog is available for the selected harness and user.
          Supplies choices without selecting a default or provisioning a host.
@@ -988,7 +1041,7 @@ index bfe7c45ee374853a0def076ad401a314f04a0c7b..f3bbbfa839785d7afbdc9dafd8ebc937
      :param manages_profiles: Static opt-in copied from plugin metadata. Embedding
          deployments set it explicitly for launchers that require profile selection.
      :param default_profile_id: Profile a new managed session takes when its caller
-@@ -971,9 +974,9 @@ class ManagedSandboxConfig:
+@@ -974,9 +977,9 @@ class ManagedSandboxConfig:
      host_config: dict[str, object] | None = None
      model_discovery: dict[str, object] = dataclass_field(default_factory=dict)
      git_clone: GitCloneOptions = dataclass_field(default_factory=GitCloneOptions)
@@ -1002,10 +1055,18 @@ index bfe7c45ee374853a0def076ad401a314f04a0c7b..f3bbbfa839785d7afbdc9dafd8ebc937
      profile_selection: dict[str, Any] | None = None
      # Internal continuation permission, scoped to one already-admitted legacy host.
 diff --git a/omnigent/server/routes/sandbox_inference.py b/omnigent/server/routes/sandbox_inference.py
-index 52e8042ff42779033623fb261e9e03e1b8dee304..a0b54ef9417cb8bb336eec8b57431ae204dafd6c 100644
+index 52e8042ff42779033623fb261e9e03e1b8dee304..f157808464642af82d241d7ff000e0d42f7b7c78 100644
 --- a/omnigent/server/routes/sandbox_inference.py
 +++ b/omnigent/server/routes/sandbox_inference.py
-@@ -241,12 +241,15 @@ def create_sandbox_inference_router(
+@@ -17,6 +17,7 @@ from omnigent.inference_config import (
+     parse_inference_config,
+     resolve_bound_provider,
+ )
++from omnigent.onboarding.sandboxes.base import OwnerHarnessCatalogUnavailable
+ from omnigent.server.auth import AuthProvider
+ from omnigent.server.managed_hosts import NoReachableModels
+ from omnigent.server.routes._auth_helpers import require_user
+@@ -241,12 +242,15 @@ def create_sandbox_inference_router(
          if ambient is not None:
              return ambient
          if target.default_model_options is not None:
@@ -1022,15 +1083,22 @@ index 52e8042ff42779033623fb261e9e03e1b8dee304..a0b54ef9417cb8bb336eec8b57431ae2
                  if not all(isinstance(row.get("id"), str) and row["id"] for row in rows):
                      raise ValueError("default_model_options rows must carry a model id")
                  # Advisory rows never carry a default marker; Default stays a separate row.
-@@ -255,6 +258,7 @@ def create_sandbox_inference_router(
+@@ -254,7 +258,14 @@ def create_sandbox_inference_router(
+                 result.update(models=models, status="ready" if models else "empty")
                  if not models:
                      result["error"] = "The gateway lists no usable models for this harness."
++            except OwnerHarnessCatalogUnavailable as exc:
++                # Still no listing, but say why: the workspace serves the harness and
++                # only the harness's own catalog is missing on this server.
++                result.update(
++                    reason="harness_catalog_unavailable", served_models=list(exc.served_models)
++                )
              except NoReachableModels as exc:
 +                result["provider_label"] = "AI Gateway"
                  reason = exc.args[0] if len(exc.args) == 1 and isinstance(exc.args[0], str) else ""
                  reason = reason.strip()[:_NO_REACHABLE_MODELS_REASON_MAX_CHARS]
                  _logger.info(
-@@ -271,6 +275,7 @@ def create_sandbox_inference_router(
+@@ -271,6 +282,7 @@ def create_sandbox_inference_router(
                      "AI Gateway model preview failed for %s/%s", provider, harness, exc_info=True
                  )
                  result.update(
@@ -1040,10 +1108,10 @@ index 52e8042ff42779033623fb261e9e03e1b8dee304..a0b54ef9417cb8bb336eec8b57431ae2
                  )
 diff --git a/omnigent/server/sandbox_model_catalog.py b/omnigent/server/sandbox_model_catalog.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..3768f7b619c31d137cbb42fea16d03a452392743
+index 0000000000000000000000000000000000000000..1478d5496d5c155793c7a1867917c78edf53486a
 --- /dev/null
 +++ b/omnigent/server/sandbox_model_catalog.py
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,221 @@
 +"""New Chat model choices from a sandbox provider that lists its owner's models.
 +
 +A launcher that acts as the session owner (``owner_credential_provider``) and
@@ -1070,6 +1138,7 @@ index 0000000000000000000000000000000000000000..3768f7b619c31d137cbb42fea16d03a4
 +from typing import TYPE_CHECKING, Any
 +
 +from omnigent.inference_config import normalize_inference_harness
++from omnigent.onboarding.sandboxes.base import OwnerHarnessCatalogUnavailable
 +from omnigent.server.managed_hosts import NoReachableModels
 +
 +if TYPE_CHECKING:
@@ -1091,15 +1160,19 @@ index 0000000000000000000000000000000000000000..3768f7b619c31d137cbb42fea16d03a4
 +
 +@dataclass(frozen=True)
 +class _Listing:
-+    """One settled listing: rows, or a certain "no model serves this harness"."""
++    """One settled listing: rows, a certain "no model serves this harness", or
++    the workspace's served ids when the harness's own catalog is missing here."""
 +
 +    at: float
 +    rows: tuple[dict[str, Any], ...] | None = ()
 +    unservable: str | None = None
++    served_without_catalog: tuple[str, ...] | None = None
 +
 +    def result(self) -> list[dict[str, Any]] | None:
 +        if self.unservable is not None:
 +            raise NoReachableModels(self.unservable)
++        if self.served_without_catalog is not None:
++            raise OwnerHarnessCatalogUnavailable(self.served_without_catalog)
 +        return None if self.rows is None else [dict(row) for row in self.rows]
 +
 +
@@ -1156,6 +1229,8 @@ index 0000000000000000000000000000000000000000..3768f7b619c31d137cbb42fea16d03a4
 +            provider lists nothing for this harness.
 +        :raises NoReachableModels: When the provider is certain no model serves
 +            the harness for this owner.
++        :raises OwnerHarnessCatalogUnavailable: When the owner's workspace serves
++            the harness but its rows cannot be built on this server.
 +        :raises OwnerModelListingFailed: When the listing failed and no earlier
 +            rows are cached; the caller reports the catalog unavailable.
 +        :raises TimeoutError: Same, when the listing is still running.
@@ -1174,7 +1249,7 @@ index 0000000000000000000000000000000000000000..3768f7b619c31d137cbb42fea16d03a4
 +        try:
 +            rows = await asyncio.wait_for(asyncio.shield(task), self._budget_s)
 +            return None if rows is None else [dict(row) for row in rows]
-+        except NoReachableModels:
++        except (NoReachableModels, OwnerHarnessCatalogUnavailable):
 +            raise
 +        except Exception as exc:
 +            # Only rows outlive a failed refresh; an expired "no models" must not
@@ -1198,6 +1273,8 @@ index 0000000000000000000000000000000000000000..3768f7b619c31d137cbb42fea16d03a4
 +            rows = launcher.owner_model_options(harness)
 +        except NoOwnerModels as exc:
 +            raise NoReachableModels(str(exc)) from None
++        except OwnerHarnessCatalogUnavailable as exc:
++            raise OwnerHarnessCatalogUnavailable(exc.served_models) from None
 +        except Exception as exc:  # noqa: BLE001 - re-raised without its workspace text.
 +            raise OwnerModelListingFailed(type(exc).__name__) from None
 +        return None if rows is None else [dict(row) for row in rows]
@@ -1215,6 +1292,8 @@ index 0000000000000000000000000000000000000000..3768f7b619c31d137cbb42fea16d03a4
 +        elif isinstance(exc, NoReachableModels):
 +            reason = exc.args[0] if exc.args and isinstance(exc.args[0], str) else ""
 +            listing = _Listing(at=self._clock(), unservable=reason)
++        elif isinstance(exc, OwnerHarnessCatalogUnavailable):
++            listing = _Listing(at=self._clock(), served_without_catalog=exc.served_models)
 +        else:
 +            _logger.info("Model listing for %s failed: %s", key[1], type(exc).__name__)
 +            return
@@ -1255,10 +1334,10 @@ index 0000000000000000000000000000000000000000..3768f7b619c31d137cbb42fea16d03a4
 +        configs.append(config)
 +    return replace(deployment, configs=tuple(configs)) if changed else deployment
 diff --git a/tests/server/test_sandbox_inference_routes.py b/tests/server/test_sandbox_inference_routes.py
-index fc6855b982396ae00ed67ddb3a33e7d4a4d0ef9e..2d70cab139361a91ff791834937b82f2a5c90ce4 100644
+index fc6855b982396ae00ed67ddb3a33e7d4a4d0ef9e..673e54bff191eebff2dfb8e35c30d1a951bd194c 100644
 --- a/tests/server/test_sandbox_inference_routes.py
 +++ b/tests/server/test_sandbox_inference_routes.py
-@@ -287,6 +287,29 @@ async def test_gateway_preview_needs_no_host_or_inference_binding(env: _Env, row
+@@ -287,6 +287,73 @@ async def test_gateway_preview_needs_no_host_or_inference_binding(env: _Env, row
      env.launch.assert_not_called()
  
  
@@ -1285,15 +1364,59 @@ index fc6855b982396ae00ed67ddb3a33e7d4a4d0ef9e..2d70cab139361a91ff791834937b82f2
 +    target.default_model_options.assert_awaited_once_with("cursor-native", None)
 +
 +
++async def test_gateway_preview_says_when_the_harness_catalog_is_missing_on_the_server(
++    env: _Env,
++):
++    """Still ``unconfigured``, with a reason only the owner-default listing gives."""
++    from omnigent.onboarding.sandboxes.base import OwnerHarnessCatalogUnavailable
++    from omnigent.server.inference_catalog import SandboxInferenceService
++
++    target = env.app.state.sandbox_config.default
++    target.host_config = None
++    target.default_model_options = AsyncMock(
++        side_effect=OwnerHarnessCatalogUnavailable(["databricks-gpt-5-6-sol"])
++    )
++    env.app.state.inference_catalog = SandboxInferenceService(env.app.state)
++    url = "/v1/sandbox-providers/agent_sandbox/harnesses/codex-native/model-options"
++    response = await env.client.get(url)
++    assert response.status_code == 200, response.text
++    assert response.json() == {
++        "configured": False,
++        "models": [],
++        "configuration_revision": None,
++        "provider_label": None,
++        "default_model": None,
++        "status": "unconfigured",
++        "reason": "harness_catalog_unavailable",
++        "served_models": ["databricks-gpt-5-6-sol"],
++    }
++
++    # An agent with its own credentials never reaches the owner-default listing.
++    agent = await create_test_agent(
++        env.client,
++        executor={
++            "type": "omnigent",
++            "config": {"harness": "codex"},
++            "auth": {"type": "provider", "name": "private"},
++        },
++        include_llm=False,
++    )
++    response = await env.client.get(url, params={"agent_id": agent["id"]})
++    assert response.status_code == 200, response.text
++    assert response.json()["status"] == "unconfigured"
++    assert "reason" not in response.json()
++    target.default_model_options.assert_awaited_once()
++
++
  @pytest.mark.parametrize(
      ("reason", "expected_error"),
      [
 diff --git a/tests/server/test_sandbox_model_catalog.py b/tests/server/test_sandbox_model_catalog.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..b4d9b09733e2b6aec9146ef8fcdacb7c3914b742
+index 0000000000000000000000000000000000000000..7a2e2530e3978b16184820a5b0b9a5d0545cbabe
 --- /dev/null
 +++ b/tests/server/test_sandbox_model_catalog.py
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,326 @@
 +"""New Chat model choices from a sandbox provider that lists its owner's models."""
 +
 +from __future__ import annotations
@@ -1309,7 +1432,11 @@ index 0000000000000000000000000000000000000000..b4d9b09733e2b6aec9146ef8fcdacb7c
 +import httpx
 +import pytest
 +
-+from omnigent.onboarding.sandboxes.base import NoOwnerModels, OwnerCredentialMissingError
++from omnigent.onboarding.sandboxes.base import (
++    NoOwnerModels,
++    OwnerCredentialMissingError,
++    OwnerHarnessCatalogUnavailable,
++)
 +from omnigent.onboarding.sandboxes.databricks_sandbox import DatabricksSandboxLauncher
 +from omnigent.server.managed_hosts import NoReachableModels, parse_sandbox_config
 +from omnigent.server.sandbox_model_catalog import (
@@ -1495,6 +1622,35 @@ index 0000000000000000000000000000000000000000..b4d9b09733e2b6aec9146ef8fcdacb7c
 +    assert len(calls) == 1
 +
 +
++async def test_a_missing_harness_catalog_is_passed_on_and_cached() -> None:
++    def answer(_owner: str, _harness: str) -> Any:
++        raise OwnerHarnessCatalogUnavailable(["databricks-gpt-5-6-sol"])
++
++    catalog, calls = _catalog(answer)
++    for _ in range(2):
++        with pytest.raises(OwnerHarnessCatalogUnavailable) as raised:
++            await catalog("codex-native", "alice")
++        assert raised.value.served_models == ("databricks-gpt-5-6-sol",)
++    assert len(calls) == 1
++
++
++def test_databricks_launcher_passes_on_a_missing_harness_catalog(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    from omnigent.models.databricks_harness_catalog import NoHarnessCatalog
++
++    def listing(*_: Any, **__: Any) -> Any:
++        raise NoHarnessCatalog(["databricks-gpt-5-6-sol"])
++
++    monkeypatch.setattr(
++        "omnigent.models.databricks_harness_catalog.databricks_harness_model_options", listing
++    )
++    launcher = _launcher({"token": "owner-token", "workspace_host": WORKSPACE})
++    with pytest.raises(OwnerHarnessCatalogUnavailable) as raised:
++        launcher.owner_model_options("codex-native")
++    assert raised.value.served_models == ("databricks-gpt-5-6-sol",)
++
++
 +async def test_an_unlisted_harness_and_an_anonymous_caller_get_none_or_nothing() -> None:
 +    catalog, calls = _catalog(lambda _owner, _harness: None)
 +    assert await catalog("cursor-native", "alice") is None
@@ -1589,10 +1745,10 @@ index 0000000000000000000000000000000000000000..b4d9b09733e2b6aec9146ef8fcdacb7c
 +        launcher.owner_model_options("claude-native")
 diff --git a/tests/test_databricks_harness_catalog.py b/tests/test_databricks_harness_catalog.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..cc072cd994c318ac7a67551381e0a243eb53d054
+index 0000000000000000000000000000000000000000..2c6b78ec8982895ae8cfdf8efcc2fc46930b75f8
 --- /dev/null
 +++ b/tests/test_databricks_harness_catalog.py
-@@ -0,0 +1,317 @@
+@@ -0,0 +1,318 @@
 +"""Per-harness Databricks model listings for a sandbox that does not exist yet."""
 +
 +from __future__ import annotations
@@ -1776,13 +1932,14 @@ index 0000000000000000000000000000000000000000..cc072cd994c318ac7a67551381e0a243
 +def test_codex_native_lists_nothing_without_a_codex_to_ask(
 +    monkeypatch: pytest.MonkeyPatch,
 +) -> None:
++    """No rows, but the error says what the workspace serves."""
 +    monkeypatch.setattr(databricks_harness_catalog, "_codex_picker_rows", list)
-+    assert (
++    with pytest.raises(databricks_harness_catalog.NoHarnessCatalog) as raised:
 +        databricks_harness_model_options(
 +            "codex-native", WORKSPACE, "owner-token", transport=_transport()
 +        )
-+        is None
-+    )
++    served = {comparable_model_id(model) for model in raised.value.served}
++    assert {"gpt-5-6-sol", "gpt-5-5"} <= served
 +
 +
 +def test_pi_native_lists_frontier_then_open_models_by_family() -> None:
