@@ -58,7 +58,7 @@ def test_managed_mcp_account_controls(page: Page, live_server: str) -> None:
     page.get_by_test_id("settings-nav-mcp").click()
     expect(page).to_have_url(f"{live_server}/settings/mcp")
     expect(page.get_by_role("heading", name="Managed MCP services")).to_be_visible()
-    page.get_by_role("button", name="Connect", exact=True).click()
+    page.get_by_role("button", name="Sign in", exact=True).click()
     expect(page).to_have_url(callback_url)
     expect(page.get_by_role("heading", name="Managed MCP services")).to_be_visible()
     if directory := os.environ.get("E2E_SCREENSHOT_DIR"):
