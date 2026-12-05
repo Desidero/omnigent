@@ -1,0 +1,1544 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Fri, 4 Dec 2026 07:56:15 +0000
+Subject: [PATCH] feat(open-items): show new agent replies in the sidebar
+
+The header dot only helps once a session is open. People asked to see,
+from the session list, which sessions have an agent reply in a thread they
+haven't read yet.
+
+The replies sit in each item's outcome, which a deployment may encrypt, so
+SQL can't see when the agent last replied. Items now keep that time in a
+plain last_agent_reply_at column (open_items0005, backfilled from the
+stored replies). A person's own replies now record a read, as the web
+already counted them. With both, one grouped query counts, per session,
+the items whose last agent reply is newer than the person's read.
+Threads the person never opened or replied to don't count.
+
+GET /v1/open-items/unread?session_ids= returns those counts for the
+sessions the caller can read. WS /v1/sessions/updates sends them as
+open_items_unread frames: after a snapshot for the sessions that have any,
+then whenever a count changes, so an idle stream stays quiet.
+
+In the web:
+- a sidebar row with such items shows a blue pill with their number;
+- the row opens the session with its Open items panel open
+  (?open-items=new), where New replies lead;
+- the collapsed sidebar's button, which is the phone's menu button, shows
+  a blue dot while another session has some;
+- while a session's header shows, its count sets its row's count, so
+  reading a thread clears the pill at once.
+
+Not upstream yet: it follows the open items store, proposed with it;
+drop this copy once it merges.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ docs/open-items.md                            |  10 +-
+ feature-map/open-items.md                     |   3 +-
+ omnigent/server/API.md                        |  18 +++
+ omnigent/server/open_items.py                 |  93 ++++++++++-
+ .../server/routes/sessions/routes_core.py     |  11 +-
+ .../open_items0005_last_agent_reply.py        | 153 ++++++++++++++++++
+ omnigent/stores/open_items_store.py           |  95 ++++++++++-
+ tests/server/routes/test_open_items_routes.py |  63 ++++++++
+ .../server/routes/test_session_updates_ws.py  |  33 ++++
+ tests/stores/test_open_items_store.py         | 113 ++++++++++++-
+ web/src/components/chat/OpenItemsUnread.tsx   |  39 ++++-
+ .../components/chat/SessionItemsButton.tsx    |  19 ++-
+ .../chat/StoredOpenItemsPanel.test.tsx        |  18 ++-
+ web/src/hooks/SessionUpdatesProvider.tsx      |   9 ++
+ web/src/hooks/useOpenItemsUnread.ts           |  45 ++++++
+ web/src/lib/openItemsUnread.test.ts           |  40 +++++
+ web/src/lib/openItemsUnread.ts                |  79 +++++++++
+ web/src/lib/sessionUpdatesSocket.ts           |   2 +
+ .../shell/Sidebar.openItemsUnread.test.tsx    |  59 +++++++
+ web/src/shell/Sidebar.tsx                     |   8 +-
+ web/src/shell/SidebarOpenButton.test.tsx      |  32 ++++
+ web/src/shell/SidebarOpenButton.tsx           |  23 ++-
+ web/src/test/sidebarTestHelpers.tsx           |   2 +-
+ 23 files changed, 941 insertions(+), 26 deletions(-)
+ create mode 100644 omnigent/stores/open_items_migrations/open_items0005_last_agent_reply.py
+ create mode 100644 web/src/hooks/useOpenItemsUnread.ts
+ create mode 100644 web/src/lib/openItemsUnread.test.ts
+ create mode 100644 web/src/lib/openItemsUnread.ts
+ create mode 100644 web/src/shell/Sidebar.openItemsUnread.test.tsx
+ create mode 100644 web/src/shell/SidebarOpenButton.test.tsx
+
+diff --git a/docs/open-items.md b/docs/open-items.md
+index 0d6f05a957d28ecf061fbb2c252c12305bc4b6b3..a0d050596ef843cc5ee88de9a43f64691a34076f 100644
+--- a/docs/open-items.md
++++ b/docs/open-items.md
+@@ -191,6 +191,12 @@ stays current as the agent raises and closes them.
+   your own replies count as reading the thread up to them. Threads you never
+   opened nor replied to (such as items only someone else commented on) are
+   never marked.
++- **New replies in the sidebar:** a session with such items shows a blue
++  pill with their number on its sidebar row, and opening the session from
++  that row opens its Open items panel, where they lead. While any session
++  but the open one has some, the collapsed sidebar's button (the phone's
++  menu button) carries a blue dot. The counts come with the session list's
++  live updates; the open session's row follows its header.
+ - **Chat-only items** keep their dismiss button; dismissals are still stored
+   as the `omnigent.items_dismissed` session label, which is read for chat-only
+   items and never written for stored ones.
+@@ -216,10 +222,12 @@ On a server without open items the panel reads the chat alone, exactly as
+ | `POST /sessions/{id}/open-items/import` | edit access | Store items written in the chat under their own labels, closed if the chat closed them. |
+ | `GET /sessions/{id}/open-items/reads` | read access | When you last saw each item's thread (by label), counting your own replies. |
+ | `POST /sessions/{id}/open-items/reads` | read access | Record that you saw threads up to a reply's time; a time only moves forward. |
++| `GET /open-items/unread?session_ids=…` | read access to each | Per session, how many items have agent replies newer than you last saw (up to 500 ids, repeated or comma-separated; others are left out). |
+ 
+ Each write publishes `session.open_items.changed` on the session's stream with
+ the labels written and the open count; marking threads read is yours alone and
+-publishes nothing. `GET /v1/info` reports `open_items: true`
++publishes nothing. `WS /v1/sessions/updates` sends `open_items_unread`
++frames with the same counts for the sessions it watches. `GET /v1/info` reports `open_items: true`
+ when the server stores them. The request and response shapes are in
+ [`omnigent/server/API.md`](../omnigent/server/API.md#open-items).
+ 
+diff --git a/feature-map/open-items.md b/feature-map/open-items.md
+index 5bd48efc6a2115bf97437cf74eb13dd2ec0e4df0..9ab7e218109b3aaaea770ea397899ce35ddccedc 100644
+--- a/feature-map/open-items.md
++++ b/feature-map/open-items.md
+@@ -19,6 +19,7 @@ A session's agent creates the questions, risks, findings and follow-ups it raise
+ - `items-card`: a stored item's chip opens a card that leads with the stored item (raised time, title, a link item's URL as a link, detail, links), then the store's thread and resolution, each once, then the chat excerpt folded; a chat-only label's chip shows its chat block and offers **Record**.
+ - `items-reply-in-card`: a stored item's card and its expanded panel row end with a reply box under the thread; typing saves the item's comment draft as it goes, shown under the thread as pending until the composer's send takes it along; the box never takes focus on its own and stays in view above a phone keyboard.
+ - `items-unread`: per person, the server keeps when each item's thread was last seen (`…/open-items/reads`; own replies count); an agent reply after that is unread. The header button keeps its count and gains a blue dot (name and tooltip: N new replies); the panel leads with **New replies** (blue dot, bold title), offers a **New** chip and **Mark all read**, and chat chips get a blue corner dot. Expanding a row or opening the card (not a hover preview) marks it read, with a **New** rule over its new replies until it folds. Threads never opened or replied to are not marked.
++- `items-unread-sidebar`: a sidebar row whose session has items with unread agent replies shows a blue pill with their number (`GET /v1/open-items/unread`; `open_items_unread` frames on `WS /v1/sessions/updates`) and opens the session with its Open items panel open (`?open-items=new`); the collapsed sidebar's button (phone menu button) has a blue dot while any other session has some.
+ - `items-comment-close`: **Comment and close**, chosen per item (beside Reply in the card and the panel row once there is a reply, the comment-mode header card, tray ✓), marks the item's heading `(closed by me)` and, before the message goes, closes it as the user with the comment as its resolution; only on stored items that are not closed.
+ 
+ ## How to get to it (user POV)
+@@ -37,7 +38,7 @@ Preconditions: a local server and runner from this checkout; any harness.
+ - Store (labels under concurrency, retries, imported labels, caps, close and reopen, reply threads, list filters, session delete, the migration that drops the retired chat notes table): `tests/stores/test_open_items_store.py`. Set `OMNIGENT_TEST_DB_URI` to run it on PostgreSQL or CockroachDB.
+ - Routes, permissions, the live event, `/v1/info` and the bundle header, and the runner's tool handlers through the real routes: `tests/server/routes/test_open_items_routes.py::test_the_agents_tools_raise_update_and_list_through_the_runner`.
+ - Answers from comments (web): `web/src/lib/openItemAnswers.test.ts`, `web/src/hooks/useItemCommentMode.test.tsx`; the reply box under the thread: `web/src/components/blocks/ChatMarkdown.storedItems.test.tsx`, `web/src/components/chat/StoredOpenItemsPanel.test.tsx`. Human check: with an open stored item, type a reply in the box under the thread of its chip's card or its expanded panel row, tap **Reply**, close the card, and press the composer's send with nothing typed; the item moves to **Answered** with your text under it, and the badge drops by one. With **Comment and close** on, the row says **closes when sent** before sending and the item moves to **Closed** with your comment as its resolution after. On a phone, opening a card leaves the keyboard down until you tap the box, and the box stays above the keyboard.
+-- Unread replies: `tests/stores/test_open_items_store.py::test_seen_threads_are_kept_per_person_and_only_move_forward`, `tests/server/routes/test_open_items_routes.py::test_each_reader_marks_threads_seen_and_their_own_replies_count`, `web/src/lib/openItemReads.test.ts`, and the panel and card tests above. Human check: reply to an item, let the agent answer it with `sys_open_items_update`; the bookmark keeps its count and gets a blue dot on its other corner, the panel lists the item under **New replies** with a blue dot, and its chip in the chat has a blue corner dot. Expand it: a **New** rule sits above the answer and the dot goes; fold it and it moves back to its group. Reload on another device or browser: no marker.
++- Unread replies: `tests/stores/test_open_items_store.py::test_seen_threads_are_kept_per_person_and_only_move_forward`, `tests/server/routes/test_open_items_routes.py::test_each_reader_marks_threads_seen_and_their_own_replies_count`, `web/src/lib/openItemReads.test.ts`, and the panel and card tests above. Human check: reply to an item, let the agent answer it with `sys_open_items_update`; the bookmark keeps its count and gets a blue dot on its other corner, the panel lists the item under **New replies** with a blue dot, and its chip in the chat has a blue corner dot. Expand it: a **New** rule sits above the answer and the dot goes; fold it and it moves back to its group. Reload on another device or browser: no marker. Sidebar: `tests/stores/test_open_items_store.py::test_unread_counts_threads_with_agent_replies_after_each_person_last_looked`, `tests/server/routes/test_open_items_routes.py::test_unread_counts_cover_readable_sessions_and_the_updates_frames_say_what_changed`, `tests/server/routes/test_session_updates_ws.py::test_unread_agent_replies_reach_the_stream_as_counts`, `web/src/shell/Sidebar.openItemsUnread.test.tsx`. Human check: with that session not open, the agent's answer puts a blue pill with 1 on its sidebar row within seconds; on a phone the menu button has a blue dot. Tap the row: the session opens with the panel on **New replies**; expand the item and the pill goes.
+ - Registration, the native relay and an older server: `tests/runner/test_open_items_tool_dispatch.py`, `tests/runner/test_tool_groups_surface.py`, `tests/runner/test_runner_entry.py::test_runner_keeps_open_items_tools_only_when_the_server_stores_them`.
+ - Codex approval: `tests/harnesses/codex_native/app_server/test_session_profiles.py::test_the_open_items_tools_run_without_a_prompt_and_no_other_tool_is_added`.
+ - Instruction text: `tests/runtime/test_prompt.py::test_stored_items_guidance_follows_the_open_items_tool_group`, `::test_stored_items_guidance_names_the_tools_and_never_strikes_labels`.
+diff --git a/omnigent/server/API.md b/omnigent/server/API.md
+index 979ba6481ea4d4b33e14fa0f8714191e60d23d64..eb4f81f33eff52f975ebed5227ccc8712706ffca 100644
+--- a/omnigent/server/API.md
++++ b/omnigent/server/API.md
+@@ -1679,6 +1679,24 @@ skipped. It answers with the whole state, as `GET` does. The web counts an
+ item's `agent` replies after its time as unread. Nothing is published: read
+ state is per person.
+ 
++```
++GET /v1/open-items/unread?session_ids=<id>,<id>&session_ids=<id>
++
++200 OK — {"unread": {"<id>": 2, "<id>": 0}}
++400 — invalid_input: more than 500 sessions
++```
++
++Per session the caller can read, how many items have an `agent` reply newer
++than the caller last saw the thread (as `…/reads` records it, own replies
++included); threads never seen count for nothing. Sessions the caller cannot
++read are left out. The server keeps each item's latest agent reply time in
++plain beside its (maybe encrypted) replies for this count.
++
++`WS /v1/sessions/updates` carries the same counts for its watched sessions:
++`{"type": "open_items_unread", "unread": {"<id>": 2}}` after a snapshot, for
++the sessions that have any (the rest have none), then whenever a count
++changes, zeros included.
++
+ Each write to the items publishes `session.open_items.changed` on the
+ session's stream. Deleting a session deletes its items and their read state;
+ a fork starts with none.
+diff --git a/omnigent/server/open_items.py b/omnigent/server/open_items.py
+index 74f9b5de6f51b04a852426168591c76ff9b61607..74dedab1fb05579091e6b8da941618c1d129191c 100644
+--- a/omnigent/server/open_items.py
++++ b/omnigent/server/open_items.py
+@@ -24,6 +24,10 @@ Routes, under ``/v1``:
+ * ``GET`` and ``POST /sessions/{session_id}/open-items/reads`` read and record
+   when the caller last saw each item's thread (read access), so the web marks
+   the agent's replies they have not seen. Per person, and announced to no one.
++* ``GET /open-items/unread?session_ids=...`` counts, per session the caller
++  can read, the items with agent replies newer than they last saw. The same
++  counts reach ``WS /v1/sessions/updates`` as ``open_items_unread`` frames
++  (:class:`UnreadFrames`).
+ """
+ 
+ from __future__ import annotations
+@@ -443,12 +447,13 @@ def create_open_items_router(
+         else:
+             session = await _session(request, session_id, LEVEL_EDIT)
+             actor, user_id = "user", get_user_id(request, auth_provider)
++        reader = (user_id or RESERVED_USER_LOCAL) if actor == "user" else None
+         store = _require_store(conversation_store)
+         with _item_errors():
+             changes = [normalize_change(update) for update in body.updates]
+             results = await asyncio.to_thread(
+                 lambda: store.change_items(
+-                    session.id, changes, actor=actor, ref=body.ref, user_id=user_id
++                    session.id, changes, actor=actor, ref=body.ref, user_id=user_id, reader=reader
+                 )
+             )
+         await _publish(store, session.id, [r.label for r in results if r.item is not None])
+@@ -467,7 +472,13 @@ def create_open_items_router(
+             if not all(text for _, text in replies):
+                 raise OpenItemError("invalid_input", "a reply needs text")
+             results = await asyncio.to_thread(
+-                lambda: store.record_replies(session.id, replies, user_id=user_id, ref=body.ref)
++                lambda: store.record_replies(
++                    session.id,
++                    replies,
++                    user_id=user_id,
++                    ref=body.ref,
++                    reader=user_id or RESERVED_USER_LOCAL,
++                )
+             )
+         await _publish(store, session.id, [r.label for r in results if r.item is not None])
+         return {"items": _changed_json(results)}
+@@ -504,4 +515,82 @@ def create_open_items_router(
+             seen = await asyncio.to_thread(store.mark_seen, session.id, reader, wanted)
+         return await _seen_reply(store, session.id, reader, seen)
+ 
++    @router.get("/open-items/unread")
++    async def count_unread_open_items(
++        request: Request,
++        session_ids: list[str] = Query(default=[]),  # noqa: B008
++    ) -> dict[str, Any]:
++        """Per readable session, how many items have agent replies the caller has not read."""
++        store = _require_store(conversation_store)
++        wanted = list(dict.fromkeys(i.strip() for raw in session_ids for i in raw.split(",")))
++        wanted = [session_id for session_id in wanted if session_id]
++        if len(wanted) > UNREAD_SESSIONS_MAX:
++            raise OmnigentError(
++                f"Ask for at most {UNREAD_SESSIONS_MAX} sessions", code=ErrorCode.INVALID_INPUT
++            )
++        user_id = get_user_id(request, auth_provider)
++        readable = await asyncio.to_thread(_readable, permission_store, user_id, wanted)
++        reader = user_id or RESERVED_USER_LOCAL
++        return {"unread": await asyncio.to_thread(store.unread_counts, reader, readable)}
++
+     return router
++
++
++# One request or socket tick counts at most this many sessions, as the updates stream watches.
++UNREAD_SESSIONS_MAX = 500
++UNREAD_FRAME = "open_items_unread"
++
++
++def _readable(
++    permission_store: PermissionStore | None, user_id: str | None, session_ids: list[str]
++) -> list[str]:
++    """The ids among *session_ids* the caller may read; all of them without permissions."""
++    from omnigent.server.routes._sessions.helpers import _permission_level_from_grants
++
++    if permission_store is None or not session_ids:
++        return session_ids
++    if user_id is None:
++        return []
++    grants = permission_store.list_for_sessions(session_ids)
++    is_admin = permission_store.is_admin(user_id)
++    return [
++        session_id
++        for session_id in session_ids
++        if _permission_level_from_grants(user_id, grants.get(session_id, []), is_admin) is not None
++    ]
++
++
++class UnreadFrames:
++    """The ``open_items_unread`` frames of one ``WS /v1/sessions/updates`` connection.
++
++    After a snapshot it sends the watched sessions with new replies, if any:
++    a snapshot's sessions have none unless this says so. Later ticks send only
++    the counts that changed, zeros included, so a quiet stream stays quiet.
++    The caller passes sessions it already checked the user can read.
++    """
++
++    def __init__(self, conversation_store: object, user_id: str | None) -> None:
++        self._store = open_store(conversation_store)
++        self._reader = user_id or RESERVED_USER_LOCAL
++        self._sent: dict[str, int] = {}
++
++    async def frame(self, session_ids: Sequence[str], *, full: bool) -> dict[str, Any] | None:
++        """The frame to send for the watched *session_ids*, or ``None`` when nothing changed."""
++        if self._store is None:
++            return None
++        try:
++            counts = await asyncio.to_thread(
++                self._store.unread_counts, self._reader, list(session_ids)[:UNREAD_SESSIONS_MAX]
++            )
++        except Exception:  # The sidebar must keep updating if this count fails.
++            _logger.warning("Could not count unread open items", exc_info=True)
++            return None
++        previous, self._sent = self._sent, counts
++        if full:
++            previous = {}
++        changed = {
++            session_id: count
++            for session_id, count in counts.items()
++            if previous.get(session_id, 0) != count
++        }
++        return {"type": UNREAD_FRAME, "unread": changed} if changed else None
+diff --git a/omnigent/server/routes/sessions/routes_core.py b/omnigent/server/routes/sessions/routes_core.py
+index 3eaa9272322d80738d0c984710351ec4ee5630e7..ca8d6c357c68f1ba68bb2e637524cf65110616ca 100644
+--- a/omnigent/server/routes/sessions/routes_core.py
++++ b/omnigent/server/routes/sessions/routes_core.py
+@@ -91,6 +91,7 @@ from omnigent.runtime import (
+ )
+ from omnigent.runtime.agent_cache import AgentCache
+ from omnigent.runtime.policies.approval import _ELICITATION_MODE
++from omnigent.server import open_items as server_open_items
+ from omnigent.server import session_live_state
+ from omnigent.server import session_pull_requests as server_prs
+ from omnigent.server._elicitation_registry import (
+@@ -3722,7 +3723,10 @@ def register_core_routes(
+           sessions change, ``{"type": "access_changed", "ids": [...]}``
+           when a watched session is newly shared with the user (its row
+           may be unchanged, so list membership must be re-read), and
+-          ``{"type": "heartbeat"}`` when idle.
++          ``{"type": "heartbeat"}`` when idle. With open items stored,
++          ``{"type": "open_items_unread", "unread": {id: count}}`` gives the
++          number of items with unread agent replies: after a snapshot for
++          the sessions that have any, then for each count that changes.
+ 
+         Optional feature extensions accept additional watch fields. Factory accepts
+         ``tickets: [{project_id, ticket_id}]`` (at most ten); omitted preserves it,
+@@ -3769,6 +3773,7 @@ def register_core_routes(
+         # reader (snapshot on watch) and the ticker (interval deltas) so
+         # they never interleave updates to ``last_sent``.
+         emit_lock = asyncio.Lock()
++        unread_frames = server_open_items.UnreadFrames(conversation_store, user_id)
+ 
+         async def _send(frame: dict[str, Any]) -> None:
+             """
+@@ -3833,6 +3838,8 @@ def register_core_routes(
+             last_sent.clear()
+             last_sent.update(dumps)
+             await _send({"type": "snapshot", "items": list(dumps.values())})
++            if unread := await unread_frames.frame(list(dumps), full=True):
++                await _send(unread)
+ 
+         async def _emit_deltas() -> None:
+             """Diff the watched ids against the last frame and send only the
+@@ -3853,6 +3860,8 @@ def register_core_routes(
+                     await _send({"type": "changed", "items": changed})
+                 if removed:
+                     await _send({"type": "removed", "ids": removed})
++                if unread := await unread_frames.frame(list(current), full=False):
++                    await _send(unread)
+             from omnigent.server.routes import sessions as _sf
+ 
+             if time.monotonic() - last_send_monotonic >= _sf._SESSION_UPDATES_HEARTBEAT_INTERVAL_S:
+diff --git a/omnigent/stores/open_items_migrations/open_items0005_last_agent_reply.py b/omnigent/stores/open_items_migrations/open_items0005_last_agent_reply.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a50c87dcc31df2fa4bccd4f8b93f92d2d6e4f56a
+--- /dev/null
++++ b/omnigent/stores/open_items_migrations/open_items0005_last_agent_reply.py
+@@ -0,0 +1,153 @@
++"""keep when the agent last replied to each item, in plain
++
++Revision ID: open_items0005
++Revises: open_items0004
++
++Replies live in the item's outcome, which a deployment may encrypt, so SQL
++cannot see when the agent last replied. A plain column lets the server count,
++across sessions, the threads with agent replies a person has not read. The
++upgrade fills it from the stored replies, and records each person's own
++replies as reads, as new replies now do. Outcomes it cannot open (encrypted,
++with no cipher at hand) keep a null until the agent's next reply.
++"""
++
++from __future__ import annotations
++
++import logging
++from typing import Any
++
++import sqlalchemy as sa
++from alembic import op
++
++from omnigent.db.envelope import open_envelope
++from omnigent.db.side_schemas import migration_schema
++
++revision: str = "open_items0005"
++down_revision: str | None = "open_items0004"
++branch_labels: str | None = None
++depends_on: str | None = None
++
++_logger = logging.getLogger(__name__)
++# Who replied in single-user mode, as the server records reads.
++_LOCAL_READER = "local"
++
++
++def _entries() -> sa.TableClause:
++    return sa.table(
++        "open_items_entries",
++        sa.column("workspace_id", sa.BigInteger()),
++        sa.column("conversation_id", sa.LargeBinary()),
++        sa.column("kind", sa.SmallInteger()),
++        sa.column("number", sa.Integer()),
++        sa.column("outcome", sa.LargeBinary()),
++        sa.column("last_agent_reply_at", sa.BigInteger()),
++        schema=migration_schema(),
++    )
++
++
++def _reads() -> sa.TableClause:
++    return sa.table(
++        "open_items_reads",
++        sa.column("workspace_id", sa.BigInteger()),
++        sa.column("conversation_id", sa.LargeBinary()),
++        sa.column("user_id", sa.String(128)),
++        sa.column("kind", sa.SmallInteger()),
++        sa.column("number", sa.Integer()),
++        sa.column("seen_at", sa.BigInteger()),
++        schema=migration_schema(),
++    )
++
++
++def _replies(outcome: Any) -> list[dict[str, Any]] | None:
++    # Without its cipher, or with one that fails, an outcome stays unfilled:
++    # a failed backfill must not block the upgrade.
++    try:
++        value = open_envelope(outcome)
++    except Exception:  # noqa: BLE001
++        return None
++    replies = value.get("replies") if isinstance(value, dict) else None
++    return [reply for reply in replies or [] if isinstance(reply, dict)]
++
++
++def _backfill() -> None:
++    bind = op.get_bind()
++    entries, reads = _entries(), _reads()
++    agent_at: list[tuple[tuple[Any, ...], int]] = []
++    own_at: dict[tuple[Any, ...], int] = {}
++    unreadable = 0
++    rows = bind.execute(
++        sa.select(
++            entries.c.workspace_id,
++            entries.c.conversation_id,
++            entries.c.kind,
++            entries.c.number,
++            entries.c.outcome,
++        ).where(entries.c.outcome.is_not(None))
++    )
++    for workspace_id, conversation_id, kind, number, outcome in rows:
++        replies = _replies(outcome)
++        if replies is None:
++            unreadable += 1
++            continue
++        key = (workspace_id, bytes(conversation_id), kind, number)
++        agent = [r["at"] for r in replies if r.get("author") == "agent" and _is_time(r.get("at"))]
++        if agent:
++            agent_at.append((key, max(agent)))
++        for reply in replies:
++            if reply.get("author") != "user" or not _is_time(reply.get("at")):
++                continue
++            reader = reply.get("by") or _LOCAL_READER
++            read_key = (*key, reader)
++            own_at[read_key] = max(own_at.get(read_key, 0), reply["at"])
++    for (workspace_id, conversation_id, kind, number), at in agent_at:
++        bind.execute(
++            sa.update(entries)
++            .where(
++                entries.c.workspace_id == workspace_id,
++                entries.c.conversation_id == conversation_id,
++                entries.c.kind == kind,
++                entries.c.number == number,
++            )
++            .values(last_agent_reply_at=at)
++        )
++    for (workspace_id, conversation_id, kind, number, reader), at in own_at.items():
++        where = (
++            reads.c.workspace_id == workspace_id,
++            reads.c.conversation_id == conversation_id,
++            reads.c.user_id == reader,
++            reads.c.kind == kind,
++            reads.c.number == number,
++        )
++        seen = bind.execute(sa.select(reads.c.seen_at).where(*where)).scalar_one_or_none()
++        if seen is None:
++            bind.execute(
++                sa.insert(reads).values(
++                    workspace_id=workspace_id,
++                    conversation_id=conversation_id,
++                    user_id=reader,
++                    kind=kind,
++                    number=number,
++                    seen_at=at,
++                )
++            )
++        elif seen < at:
++            bind.execute(sa.update(reads).where(*where).values(seen_at=at))
++    if unreadable:
++        _logger.info("open_items0005: left %d items it could not open unfilled", unreadable)
++
++
++def _is_time(value: Any) -> bool:
++    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
++
++
++def upgrade() -> None:
++    op.add_column(
++        "open_items_entries",
++        sa.Column("last_agent_reply_at", sa.BigInteger(), nullable=True),
++        schema=migration_schema(),
++    )
++    _backfill()
++
++
++def downgrade() -> None:
++    op.drop_column("open_items_entries", "last_agent_reply_at", schema=migration_schema())
+diff --git a/omnigent/stores/open_items_store.py b/omnigent/stores/open_items_store.py
+index 78bc1b87cb47c9dd7d3bf31c87992d3964a4cbb2..6dcc31c95c0cd821ebc34a3631d49d08da7e539a 100644
+--- a/omnigent/stores/open_items_store.py
++++ b/omnigent/stores/open_items_store.py
+@@ -4,7 +4,9 @@ Items are rows of ``open_items_entries``, keyed by session, kind and number,
+ so an item's label is part of its key. ``open_items_heads`` holds one row per
+ session and kind with the next number to allocate, plus a session row (kind
+ 0) counting the session's items. ``open_items_reads`` holds, per person and
+-item, when they last saw its thread. A raise locks the session row, then the
++item, when they last saw its thread; with each item's plain
++``last_agent_reply_at`` it tells whose threads have agent replies they have
++not read, across sessions, without opening the items. A raise locks the session row, then the
+ kind's row, so two raises in one session never get the same label while
+ other sessions don't wait. A raise carries an idempotency key per item, so a
+ retried raise returns the labels its first attempt allocated.
+@@ -29,6 +31,7 @@ from sqlalchemy import (
+     Integer,
+     SmallInteger,
+     String,
++    and_,
+     delete,
+     func,
+     select,
+@@ -67,6 +70,7 @@ from omnigent.entities.open_items import (
+     format_label,
+     parse_label,
+ )
++from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
+ 
+ # Session deletion removes at most this many rows per transaction.
+ DELETE_BATCH = 200
+@@ -101,6 +105,9 @@ class SqlOpenItem(OpenItemsBase):
+     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+     closed_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
++    # When the agent last replied, kept apart from the (maybe encrypted)
++    # outcome so unread threads are counted in SQL.
++    last_agent_reply_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+     # What the agent raised, which a deployment may encrypt:
+     # {"title", "detail", "topic", "links", "url", "raised_by"}.
+     content: Mapped[dict[str, Any]] = mapped_column(
+@@ -273,16 +280,18 @@ def _add_reply(
+     ref: str | None,
+     user_id: str | None,
+     now: int,
+-) -> None:
++) -> bool:
+     """Add a reply to an item's chain, unless the write *ref* names already added it.
+ 
+     The user replying makes an open item answered, the agent replying makes an
+     answered one open again; a reply never closes or reopens an item. The
+     latest :data:`REPLIES_KEPT` replies are kept, fewer if they would not fit.
++
++    :returns: Whether the reply was added.
+     """
+     replies = list(outcome.get("replies") or [])
+     if ref is not None and any(reply.get("ref") == ref for reply in replies):
+-        return
++        return False
+     reply: dict[str, Any] = {"author": author, "text": text, "at": now}
+     if user_id is not None and author == "user":
+         reply["by"] = user_id
+@@ -297,6 +306,28 @@ def _add_reply(
+         row.status = STATUSES["answered"]
+     elif author == "agent" and row.status == STATUSES["answered"]:
+         row.status = STATUSES["open"]
++    if author == "agent":
++        row.last_agent_reply_at = now
++    return True
++
++
++def _see(session: Session, row: SqlOpenItem, reader: str, at: int) -> None:
++    """Record that *reader* saw *row*'s thread up to *at*; the time only moves forward."""
++    key = (row.workspace_id, row.conversation_id, reader, row.kind, row.number)
++    read = session.get(SqlOpenItemRead, key)
++    if read is None:
++        session.add(
++            SqlOpenItemRead(
++                workspace_id=row.workspace_id,
++                conversation_id=row.conversation_id,
++                user_id=reader,
++                kind=row.kind,
++                number=row.number,
++                seen_at=at,
++            )
++        )
++    elif read.seen_at < at:
++        read.seen_at = at
+ 
+ 
+ def _seen_labels(rows: Iterable[SqlOpenItemRead]) -> dict[str, int]:
+@@ -523,6 +554,7 @@ class OpenItemsStore:
+         actor: str,
+         ref: str | None = None,
+         user_id: str | None = None,
++        reader: str | None = None,
+     ) -> list[ChangedItem]:
+         """Change items: status, resolution, reply, title, detail, topic and links.
+ 
+@@ -535,13 +567,15 @@ class OpenItemsStore:
+             a close and on a reply, so a retried change replies once.
+         :param user_id: The person replying, or ``None`` for the agent or in
+             single-user mode.
++        :param reader: The person whose reply also counts as reading the
++            thread up to it, e.g. ``"local"`` in single-user mode.
+         :returns: One result per change, in order; a label the session lacks
+             carries ``not_found``.
+         """
+ 
+         def write(session: Session) -> list[ChangedItem]:
+             return [
+-                self._change_one(session, conversation_id, change, actor, ref, user_id)
++                self._change_one(session, conversation_id, change, actor, ref, user_id, reader)
+                 for change in changes
+             ]
+ 
+@@ -555,6 +589,7 @@ class OpenItemsStore:
+         actor: str,
+         ref: str | None,
+         user_id: str | None,
++        reader: str | None,
+     ) -> ChangedItem:
+         label = format_label(change.kind, change.number)
+         row = self._row(session, conversation_id, KINDS[change.kind][0], change.number, lock=True)
+@@ -578,7 +613,9 @@ class OpenItemsStore:
+             return ChangedItem(label, error=exc)
+         now = now_epoch()
+         if change.reply is not None:
+-            _add_reply(row, outcome, actor, change.reply, ref, user_id, now)
++            added = _add_reply(row, outcome, actor, change.reply, ref, user_id, now)
++            if added and actor == "user" and reader is not None:
++                _see(session, row, reader, now)
+         if change.resolution is not None:
+             outcome["resolution"] = change.resolution
+         if change.status == "closed":
+@@ -605,12 +642,14 @@ class OpenItemsStore:
+         *,
+         user_id: str | None,
+         ref: str | None = None,
++        reader: str | None = None,
+     ) -> list[ChangedItem]:
+         """Record a person's replies, e.g. their comments on items; an open item becomes answered.
+ 
+         :param replies: ``(label, text)`` pairs, checked by the caller.
+         :param user_id: Who replied, or ``None`` in single-user mode.
+         :param ref: Names the write, e.g. ``"comment:<id>"``, so a retry adds nothing.
++        :param reader: The person whose reply counts as reading the thread up to it.
+         """
+ 
+         def write(session: Session) -> list[ChangedItem]:
+@@ -626,7 +665,8 @@ class OpenItemsStore:
+                     continue
+                 now = now_epoch()
+                 outcome = dict(row.outcome or {})
+-                _add_reply(row, outcome, "user", text, ref, user_id, now)
++                if _add_reply(row, outcome, "user", text, ref, user_id, now) and reader:
++                    _see(session, row, reader, now)
+                 row.outcome = outcome
+                 row.updated_at = now
+                 results.append(ChangedItem(label, item=_to_item(row)))
+@@ -708,6 +748,49 @@ class OpenItemsStore:
+         with self._reads("list_open_items_seen") as session:
+             return _seen_labels(self._read_rows(session, conversation_id, user_id))
+ 
++    def unread_counts(self, user_id: str, conversation_ids: Sequence[str]) -> dict[str, int]:
++        """How many items per session have an agent reply newer than the person last saw.
++
++        Only threads the person has seen or replied to count. Ids that are
++        not uuids are skipped.
++
++        :param user_id: The person, ``"local"`` in single-user mode.
++        :returns: Each given session's count, zero included, under the id as given.
++        """
++        given: dict[str, str] = {}
++        for conversation_id in conversation_ids:
++            try:
++                given.setdefault(uuid_to_bytes(conversation_id).hex(), conversation_id)
++            except InvalidUuidError:
++                continue
++        counts = dict.fromkeys(given.values(), 0)
++        if not given:
++            return counts
++        read = SqlOpenItemRead
++        with self._reads("count_open_items_unread") as session:
++            rows = session.execute(
++                select(SqlOpenItem.conversation_id, func.count())
++                .join(
++                    read,
++                    and_(
++                        read.workspace_id == SqlOpenItem.workspace_id,
++                        read.conversation_id == SqlOpenItem.conversation_id,
++                        read.user_id == user_id,
++                        read.kind == SqlOpenItem.kind,
++                        read.number == SqlOpenItem.number,
++                    ),
++                )
++                .where(
++                    SqlOpenItem.workspace_id == current_workspace_id(),
++                    SqlOpenItem.conversation_id.in_(list(given)),
++                    SqlOpenItem.last_agent_reply_at > read.seen_at,
++                )
++                .group_by(SqlOpenItem.conversation_id)
++            ).all()
++        for conversation_id, count in rows:
++            counts[given[conversation_id]] = count
++        return counts
++
+     def list_items(self, conversation_id: str) -> list[OpenItem]:
+         """Every item of the session in label order; the session cap bounds them."""
+         with self._reads("list_open_items") as session:
+diff --git a/tests/server/routes/test_open_items_routes.py b/tests/server/routes/test_open_items_routes.py
+index a828f490a5cfe225557358f45cbd8dd7b90d3537..db94de84bec3f47111526e7e1635fdb8c2074a38 100644
+--- a/tests/server/routes/test_open_items_routes.py
++++ b/tests/server/routes/test_open_items_routes.py
+@@ -22,6 +22,7 @@ from omnigent.server import open_items as open_items_api
+ from omnigent.server.app import create_app
+ from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
+ from omnigent.spec.types import ToolGroupsConfig
++from omnigent.stores import open_items_store
+ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+ from omnigent.stores.artifact_store.local import LocalArtifactStore
+ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+@@ -259,6 +260,68 @@ async def test_each_reader_marks_threads_seen_and_their_own_replies_count(
+     assert refused.status_code in (403, 404)
+ 
+ 
++async def test_unread_counts_cover_readable_sessions_and_the_updates_frames_say_what_changed(
++    client: httpx.AsyncClient,
++    stores: SimpleNamespace,
++    events: list[Any],
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    clock = iter(range(1_000, 2_000, 10))
++    monkeypatch.setattr(open_items_store, "now_epoch", lambda: next(clock))
++    first, second, hidden = _session(stores), _session(stores), _session(stores)
++    for session_id in (first, second):
++        stores.permissions.grant(BOB, session_id, LEVEL_EDIT)
++    for session_id in (first, second, hidden):
++        url = f"/v1/sessions/{session_id}/open-items"
++        await client.post(url, json=_raise_body(_QUESTION, _QUESTION), headers=_runner(session_id))
++    # Bob replying to Q1 and opening Q2 of the first session are his reads.
++    await client.post(
++        f"/v1/sessions/{first}/open-items/replies",
++        json={"replies": [{"label": "Q1", "text": "Why?"}]},
++        headers=_user(BOB),
++    )
++    await client.post(
++        f"/v1/sessions/{first}/open-items/reads",
++        json={"seen": [{"label": "Q2", "at": 0}]},
++        headers=_user(BOB),
++    )
++    frames = open_items_api.UnreadFrames(stores.conversations, BOB)
++    # A snapshot's sessions have no new replies unless a frame says so.
++    assert await frames.frame([first, second], full=True) is None
++    for session_id in (first, second):
++        await client.patch(
++            f"/v1/sessions/{session_id}/open-items",
++            json={
++                "updates": [{"label": "Q1", "reply": "Because"}, {"label": "Q2", "reply": "So"}]
++            },
++            headers=_runner(session_id),
++        )
++
++    unread = await client.get(
++        f"/v1/open-items/unread?session_ids={first},{second}&session_ids={hidden}",
++        headers=_user(BOB),
++    )
++    assert unread.status_code == 200, unread.text
++    # Bob never looked at the second session's threads, and cannot read the third.
++    assert unread.json() == {"unread": {first: 2, second: 0}}
++    assert (
++        await client.get(f"/v1/open-items/unread?session_ids={hidden}", headers=_user(ALICE))
++    ).json() == {"unread": {hidden: 0}}
++    assert await frames.frame([first, second], full=False) == {
++        "type": "open_items_unread",
++        "unread": {first: 2},
++    }
++    assert await frames.frame([first, second], full=False) is None
++    assert await frames.frame([first, second], full=True) == {
++        "type": "open_items_unread",
++        "unread": {first: 2},
++    }
++    too_many = ",".join(uuid.uuid4().hex for _ in range(open_items_api.UNREAD_SESSIONS_MAX + 1))
++    assert (
++        await client.get(f"/v1/open-items/unread?session_ids={too_many}", headers=_user(BOB))
++    ).status_code == 400
++
++
+ async def test_only_the_sessions_own_runner_raises(
+     client: httpx.AsyncClient, stores: SimpleNamespace
+ ) -> None:
+diff --git a/tests/server/routes/test_session_updates_ws.py b/tests/server/routes/test_session_updates_ws.py
+index 2c1835c87ad13ffcaa3b1c088c2f9eb12e6a0edb..318d6f4859f36ecf3e86adb557b4a339be0584a4 100644
+--- a/tests/server/routes/test_session_updates_ws.py
++++ b/tests/server/routes/test_session_updates_ws.py
+@@ -1234,3 +1234,36 @@ def test_projects_changed_event_forwards_to_client(
+         sessions_routes.user_session_stream.publish(ALICE, {"type": "projects_changed"})
+         frame = _recv_until(ws, {"projects_changed"})
+         assert frame["type"] == "projects_changed"
++
++
++def test_unread_agent_replies_reach_the_stream_as_counts(
++    app: FastAPI, stores, fast_rescan: None
++) -> None:
++    """A snapshot is followed by the watched sessions' unread counts, and an
++    agent reply to a thread the person has seen pushes the changed count."""
++    from omnigent.entities.open_items import normalize_change, normalize_new_item
++    from omnigent.server.open_items import open_store
++
++    s1 = _seed_session(stores, owner=ALICE, title="items")
++    items = open_store(stores[0])
++    assert items is not None
++    items.raise_items(
++        s1,
++        [normalize_new_item({"kind": "question", "title": "Cache rows?"})],
++        idempotency_key="tool:call",
++        root_conversation_id=s1,
++        user_id=ALICE,
++    )
++    items.mark_seen(s1, ALICE, {"Q1": 0})
++    with TestClient(app).websocket_connect(
++        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
++    ) as ws:
++        ws.send_text(json.dumps({"type": "watch", "session_ids": [s1]}))
++        _recv_until(ws, {"snapshot"})
++        items.change_items(
++            s1, [normalize_change({"label": "Q1", "reply": "Copy them"})], actor="agent"
++        )
++        assert _recv_until(ws, {"open_items_unread"}) == {
++            "type": "open_items_unread",
++            "unread": {s1: 1},
++        }
+diff --git a/tests/stores/test_open_items_store.py b/tests/stores/test_open_items_store.py
+index 844a7fa7f463421baf2275be915217c7e08aee3a..ff07140ec639d42aa0814381a5e29ebd1436a022 100644
+--- a/tests/stores/test_open_items_store.py
++++ b/tests/stores/test_open_items_store.py
+@@ -393,6 +393,49 @@ def test_a_person_s_own_reply_counts_as_seeing_the_thread(
+     assert set(seen_with_own_replies(items, {}, "local", local=True)) == {"Q2"}
+ 
+ 
++def test_unread_counts_threads_with_agent_replies_after_each_person_last_looked(
++    store: OpenItemsStore,
++    conversations: SqlAlchemyConversationStore,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    clock = iter(range(1_000, 2_000, 10))
++    monkeypatch.setattr(open_items_store, "now_epoch", lambda: next(clock))
++    session, other = _session(conversations), _session(conversations)
++    _raise(store, session, _question(), _question(), _question())
++    _raise(store, other, _question())
++
++    def agent_replies(conversation: str, *labels: str) -> None:
++        changes = [normalize_change({"label": label, "reply": "Done"}) for label in labels]
++        store.change_items(conversation, changes, actor="agent")
++
++    store.mark_seen(session, "alice", {"Q1": 0, "Q2": 0})
++    # Two replies to one thread in one write record one read.
++    store.record_replies(session, [("Q3", "Why?"), ("Q3", "And?")], user_id="bob", reader="bob")
++    store.mark_seen(other, "alice", {"Q1": 0})
++    agent_replies(session, "Q1", "Q2", "Q3")
++    agent_replies(other, "Q1")
++    assert store.unread_counts("alice", [session, other, "not-a-uuid"]) == {
++        session: 2,
++        other: 1,
++    }
++    # Bob only replied to Q3; carol never looked at anything, so nothing is new to her.
++    assert store.unread_counts("bob", [session]) == {session: 1}
++    assert store.unread_counts("carol", [session, other]) == {session: 0, other: 0}
++
++    store.mark_seen(session, "alice", {"Q1": 1_900})
++    store.change_items(
++        session,
++        [normalize_change({"label": "Q3", "reply": "Thanks"})],
++        actor="user",
++        user_id="bob",
++        reader="bob",
++    )
++    assert store.unread_counts("alice", [session]) == {session: 1}
++    assert store.unread_counts("bob", [session]) == {session: 0}
++    # The time the agent last replied stays apart from the (maybe encrypted) outcome.
++    assert all(item.outcome for item in store.list_items(session))
++
++
+ def test_lists_filter_page_and_count_in_label_order(
+     store: OpenItemsStore, conversations: SqlAlchemyConversationStore
+ ) -> None:
+@@ -469,7 +512,7 @@ def test_the_retired_chat_notes_table_is_dropped_and_a_downgrade_restores_it(
+ 
+     side_schemas._migrated.pop(engine, None)
+     side_schemas.ensure_side_store(store, engine)
+-    assert revision() == "open_items0004"
++    assert revision() == "open_items0005"
+     assert "open_items_chat_notes" not in tables()
+     with engine.connect() as connection:
+         assert connection.execute(text("SELECT next_number FROM open_items_heads")).all() == [(4,)]
+@@ -482,7 +525,73 @@ def test_the_retired_chat_notes_table_is_dropped_and_a_downgrade_restores_it(
+     assert revision() == "open_items0002" and "open_items_chat_notes" in tables()
+     side_schemas._migrated.pop(engine, None)
+     side_schemas.ensure_side_store(store, engine)
+-    assert revision() == "open_items0004" and "open_items_chat_notes" not in tables()
++    assert revision() == "open_items0005" and "open_items_chat_notes" not in tables()
++
++
++def test_the_upgrade_fills_in_agent_reply_times_and_people_s_own_replies_as_reads(
++    tmp_path: Path,
++) -> None:
++    from alembic import command
++    from sqlalchemy import inspect, text
++
++    from omnigent.db import side_schemas
++    from omnigent.db.envelope import seal
++    from omnigent.db.utils import get_or_create_engine
++
++    revisions = Path(open_items_store.__file__).parent / "open_items_migrations"
++    up_to_reads = tmp_path / "revisions"
++    up_to_reads.mkdir()
++    for path in revisions.glob("open_items000[1-4]_*.py"):
++        shutil.copy(path, up_to_reads)
++    store = open_items_store.OPEN_ITEMS_SIDE_STORE
++    engine = get_or_create_engine(f"sqlite:///{tmp_path / 'fill.db'}")
++    side_schemas.ensure_side_store(dataclasses.replace(store, migrations=up_to_reads), engine)
++    conversation = uuid.uuid4().bytes
++    replies = [
++        {"author": "agent", "text": "Which?", "at": 110},
++        {"author": "user", "text": "Mine", "at": 115},
++        {"author": "user", "text": "This", "at": 120, "by": "bob"},
++        {"author": "agent", "text": "Done", "at": 130},
++    ]
++    with engine.begin() as connection:
++        for number, outcome in ((1, seal({"replies": replies})), (2, None), (3, b"\x01\x01bad")):
++            connection.execute(
++                text(
++                    "INSERT INTO open_items_entries (workspace_id, conversation_id, kind, number,"
++                    " root_conversation_id, user_id, status, idempotency_key, created_at,"
++                    " updated_at, content, outcome) VALUES (0, :conversation, 1, :number,"
++                    " :conversation, 'alice', 1, 'k', 100, 100, :content, :outcome)"
++                ),
++                {
++                    "conversation": conversation,
++                    "number": number,
++                    "content": seal({"title": "Q"}),
++                    "outcome": outcome,
++                },
++            )
++        connection.execute(
++            text("INSERT INTO open_items_reads VALUES (0, :conversation, 'bob', 1, 1, 125)"),
++            {"conversation": conversation},
++        )
++
++    side_schemas._migrated.pop(engine, None)
++    side_schemas.ensure_side_store(store, engine)
++    with engine.connect() as connection:
++        assert connection.execute(
++            text("SELECT number, last_agent_reply_at FROM open_items_entries ORDER BY number")
++        ).all() == [(1, 130), (2, None), (3, None)]
++        # A later read stays; a reply without a person is the single user's.
++        assert connection.execute(
++            text("SELECT user_id, number, seen_at FROM open_items_reads ORDER BY user_id")
++        ).all() == [("bob", 1, 125), ("local", 1, 115)]
++
++    config = side_schemas._alembic_config(store)
++    with engine.connect() as connection:
++        config.attributes.update(connection=connection, side_store=store)
++        command.downgrade(config, "open_items0004")
++        connection.commit()
++    columns = {column["name"] for column in inspect(engine).get_columns("open_items_entries")}
++    assert "last_agent_reply_at" not in columns
+ 
+ 
+ def test_the_reads_table_comes_with_the_store_and_a_downgrade_drops_it(tmp_path: Path) -> None:
+diff --git a/web/src/components/chat/OpenItemsUnread.tsx b/web/src/components/chat/OpenItemsUnread.tsx
+index e4fd489f5d158459648e53f0e418873b83b6e781..ef10eec3afe60282e0abf21952d7b78001773a8e 100644
+--- a/web/src/components/chat/OpenItemsUnread.tsx
++++ b/web/src/components/chat/OpenItemsUnread.tsx
+@@ -1,9 +1,10 @@
+ // How unread agent replies on open items look: the header button's dot, an
+-// item row's marker, the chat chip's dot, a new reply's highlight and the
+-// panel's "New" chip. Kept in one place so the look can change without
++// item row's marker, the chat chip's dot, a new reply's highlight, the
++// panel's "New" chip, and the sidebar's row pill and button dot. Kept in one place so the look can change without
+ // touching the read-state logic. Blue (`session-active`) is theirs: amber
+ // already marks the latest reply's items and drafts, pink the open count.
+ 
++import { ReplyIcon } from "lucide-react";
+ import { cn } from "@/lib/utils";
+ 
+ /** "N new replies", as the header button's name and tooltip say it. */
+@@ -137,3 +138,37 @@ export function UnreadHeadingNote({ count }: { count: number }) {
+ }
+ 
+ export const MARK_ALL_READ_LABEL = "Mark all read";
++
++/** "N threads with new replies", as a sidebar row says it. */
++export function threadsWithNewRepliesText(count: number): string {
++  return `${count} ${count === 1 ? "thread" : "threads"} with new replies`;
++}
++
++/** A sidebar row's pill: how many of the session's items have new agent replies. */
++export function SidebarUnreadPill({ count }: { count: number }) {
++  if (count === 0) return null;
++  const text = threadsWithNewRepliesText(count);
++  return (
++    <span
++      role="img"
++      aria-label={text}
++      title={text}
++      data-testid="session-row-unread"
++      className="ml-1.5 inline-flex h-4 shrink-0 items-center gap-0.5 rounded-full bg-session-active px-1.5 text-[10px] leading-none font-semibold text-background tabular-nums"
++    >
++      <ReplyIcon aria-hidden="true" className="size-2.5" />
++      {count > 9 ? "9+" : count}
++    </span>
++  );
++}
++
++/** The dot on the collapsed sidebar's button while another session has new replies. */
++export function SidebarButtonDot() {
++  return (
++    <span
++      aria-hidden="true"
++      data-testid="sidebar-button-unread"
++      className="absolute -top-1 -right-1 size-2.5 rounded-full bg-session-active ring-2 ring-background"
++    />
++  );
++}
+diff --git a/web/src/components/chat/SessionItemsButton.tsx b/web/src/components/chat/SessionItemsButton.tsx
+index df0723ae142701fb92395500f6c02cb306ae278f..90692ad455de8519833ebc5454b0b65bd175df98 100644
+--- a/web/src/components/chat/SessionItemsButton.tsx
++++ b/web/src/components/chat/SessionItemsButton.tsx
+@@ -19,11 +19,13 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
+ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+ import { useUnreadOpenItems } from "@/hooks/useOpenItemReads";
++import { useShowUnreadInHeader } from "@/hooks/useOpenItemsUnread";
+ import { useItemCommentRequest } from "@/lib/itemCommentDrafts";
+ import { ItemLabelIndexContext, ItemLabelSessionContext } from "@/lib/itemLabels";
+ import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
+ import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
+-import { useSearchParams } from "@/lib/routing";
++import { NEW_REPLIES_QUERY_VALUE, OPEN_ITEMS_QUERY_PARAM } from "@/lib/openItemsUnread";
++import { useReplaceSearchParams, useSearchParams } from "@/lib/routing";
+ import type { SessionLink } from "@/lib/sessionLinks";
+ import { cn } from "@/lib/utils";
+ import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
+@@ -124,9 +126,22 @@ export function SessionItemsButton({
+   const sessionId = useContext(ItemLabelSessionContext);
+   const unread = useUnreadOpenItems(sessionId, useStoredOpenItems(sessionId));
+   const newReplyCount = [...unread.values()].reduce((sum, count) => sum + count, 0);
++  // The sidebar row shows this session's count from here while it's open.
++  useShowUnreadInHeader(sessionId, unread.size);
+   const [open, setOpen] = useState(false);
+   // "Show in conversation" in an item's preview jumps to a message: get out of its way.
+   const [searchParams] = useSearchParams();
++  const replaceSearchParams = useReplaceSearchParams();
++  // A sidebar row with new replies opens the session on its panel, where they lead.
++  const landOnNewReplies = searchParams.get(OPEN_ITEMS_QUERY_PARAM) === NEW_REPLIES_QUERY_VALUE;
++  const shown = trackedItems(index).length > 0 || links.length > 0;
++  useEffect(() => {
++    if (!landOnNewReplies || !shown) return;
++    setOpen(true);
++    const rest = new URLSearchParams(searchParams);
++    rest.delete(OPEN_ITEMS_QUERY_PARAM);
++    replaceSearchParams(rest);
++  }, [landOnNewReplies, shown, searchParams, replaceSearchParams]);
+   const jumpTarget = searchParams.get(MESSAGE_QUERY_PARAM);
+   useEffect(() => {
+     if (jumpTarget) setOpen(false);
+@@ -136,7 +151,7 @@ export function SessionItemsButton({
+   useEffect(() => {
+     if (commentRequest) setOpen(false);
+   }, [commentRequest]);
+-  if (trackedItems(index).length === 0 && links.length === 0) return null;
++  if (!shown) return null;
+ 
+   const trigger = (
+     <MobileHeaderButton
+diff --git a/web/src/components/chat/StoredOpenItemsPanel.test.tsx b/web/src/components/chat/StoredOpenItemsPanel.test.tsx
+index 0504a637b0db1237f9925f76e8169c36b7408e71..93349a8971b9da43983d4c9ce0899c2e34653d66 100644
+--- a/web/src/components/chat/StoredOpenItemsPanel.test.tsx
++++ b/web/src/components/chat/StoredOpenItemsPanel.test.tsx
+@@ -33,6 +33,7 @@ import {
+   struckItemLabelsIn,
+   type ItemLabelSource,
+ } from "@/lib/itemLabels";
++import { OPEN_ITEMS_UNREAD_KEY } from "@/lib/openItemsUnread";
+ import { openItemReadsKey, type OpenItemReads } from "@/lib/openItemReads";
+ import { mergeStoredOpenItems, openItemsKey, type StoredOpenItem } from "@/lib/openItems";
+ import { NO_OPEN_ITEM_FILTERS, writeOpenItemsView } from "@/lib/openItemFilters";
+@@ -82,6 +83,7 @@ function renderPanel(
+   stored: StoredOpenItem[] | null,
+   labels: Record<string, string> = {},
+   reads?: OpenItemReads,
++  route = "/",
+ ) {
+   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+   queryClient.setQueryData(["session", "conv_1"], { id: "conv_1", labels });
+@@ -101,7 +103,7 @@ function renderPanel(
+   render(
+     <QueryClientProvider client={queryClient}>
+       <CapabilitiesProvider info={info}>
+-        <MemoryRouter>
++        <MemoryRouter initialEntries={[route]}>
+           <TooltipProvider>
+             <SessionItemsHeaderSlot sessionId="conv_1" />
+             <TranscriptItems sources={sources} />
+@@ -373,6 +375,20 @@ describe("the Open items panel on a server that stores them", () => {
+     localStorage.clear();
+   });
+ 
++  it("opens on New replies from a sidebar row, and gives the row the header's count", async () => {
++    const replies = [{ author: "agent" as const, text: "Yes, nightly", at: 1_764_100_200 }];
++    const queryClient = renderPanel(
++      [ITEMS],
++      [storedItem("Q1", { replies }), storedItem("Q2")],
++      {},
++      { Q1: 1_764_100_100, Q2: 1_764_100_100 },
++      "/c/conv_1?open-items=new",
++    );
++    const panel = await screen.findByTestId("session-items-panel");
++    expect(within(panel).getByRole("button", { name: "New replies (1)" })).toBeTruthy();
++    expect(queryClient.getQueryData(OPEN_ITEMS_UNREAD_KEY)).toEqual({ conv_1: 1 });
++  });
++
+   it("adds a new-replies dot beside the count and marks a thread read when it is expanded", async () => {
+     const replies = [
+       { author: "user" as const, text: "Nightly?", at: 1_764_100_100 },
+diff --git a/web/src/hooks/SessionUpdatesProvider.tsx b/web/src/hooks/SessionUpdatesProvider.tsx
+index e5329b7cc7d447230db0f304e0051b7a46e7a662..baf129a95c939dfdf2c5149959705c7f8e39a3bb 100644
+--- a/web/src/hooks/SessionUpdatesProvider.tsx
++++ b/web/src/hooks/SessionUpdatesProvider.tsx
+@@ -58,6 +58,7 @@ import {
+   listReconcileTargets,
+   projectNamesResolver,
+ } from "@/lib/listReconcileTargets";
++import { applyUnreadFrame, clearUnreadFor } from "@/lib/openItemsUnread";
+ import { resolveModalHost, sessionRoutingHostId } from "@/lib/sessionHost";
+ import { sessionVisibility } from "@/lib/sessionVisibility";
+ import { type SessionUpdatesFrame, sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+@@ -587,6 +588,9 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
+           refreshProjects();
+           void queryClient.invalidateQueries({ queryKey: ["project-config"] });
+           return;
++        case "open_items_unread":
++          applyUnreadFrame(queryClient, frame.unread);
++          return;
+         case "access_changed":
+           // The server decides whether the session now belongs in Shared.
+           reconciler.schedule();
+@@ -627,6 +631,11 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
+           noteStreamPendingState(frame.items);
+           syncCommentsFingerprints(frame.items);
+           if (frame.type === "snapshot") {
++            // Counts of unread replies follow a snapshot only for sessions that have some.
++            clearUnreadFor(
++              queryClient,
++              frame.items.map((item) => item.id),
++            );
+             // A snapshot restates the full watch-set, so fingerprints for
+             // sessions outside it are de-watched leftovers — prune them to
+             // keep the map bounded. A pruned session that re-enters the
+diff --git a/web/src/hooks/useOpenItemsUnread.ts b/web/src/hooks/useOpenItemsUnread.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c8b3fec3d14d10f4f575f1134537ca5028514c3b
+--- /dev/null
++++ b/web/src/hooks/useOpenItemsUnread.ts
+@@ -0,0 +1,45 @@
++// The sidebar's counts of items with agent replies the viewer has not read.
++
++import { useQuery, useQueryClient } from "@tanstack/react-query";
++import { useEffect } from "react";
++import { useActiveConversationId } from "@/hooks/useActiveConversationId";
++import {
++  OPEN_ITEMS_UNREAD_KEY,
++  othersHaveUnread,
++  showUnreadInHeader,
++  type UnreadBySession,
++} from "@/lib/openItemsUnread";
++
++const NONE: UnreadBySession = {};
++
++// Only frames and the open session's header fill the cache, so it never fetches.
++function useUnreadCounts<T>(select: (counts: UnreadBySession) => T): T {
++  const { data } = useQuery({
++    queryKey: OPEN_ITEMS_UNREAD_KEY,
++    queryFn: () => NONE,
++    enabled: false,
++    staleTime: Infinity,
++    select,
++  });
++  return data ?? select(NONE);
++}
++
++/** How many of the session's items have agent replies the viewer has not read. */
++export function useSessionUnreadThreads(sessionId: string): number {
++  return useUnreadCounts((counts) => counts[sessionId] ?? 0);
++}
++
++/** Whether a session other than the open one has items with unread agent replies. */
++export function useOtherSessionsHaveUnread(): boolean {
++  const activeId = useActiveConversationId();
++  return useUnreadCounts((counts) => othersHaveUnread(counts, activeId));
++}
++
++/** Give the sidebar the open session's own count while its header shows. */
++export function useShowUnreadInHeader(sessionId: string | null | undefined, count: number): void {
++  const queryClient = useQueryClient();
++  useEffect(() => {
++    if (!sessionId) return;
++    return showUnreadInHeader(queryClient, sessionId, count);
++  }, [queryClient, sessionId, count]);
++}
+diff --git a/web/src/lib/openItemsUnread.test.ts b/web/src/lib/openItemsUnread.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a455e2668ffcc65c72fa165296f97e55f45e5da
+--- /dev/null
++++ b/web/src/lib/openItemsUnread.test.ts
+@@ -0,0 +1,40 @@
++import { QueryClient } from "@tanstack/react-query";
++import { describe, expect, it } from "vitest";
++import {
++  OPEN_ITEMS_UNREAD_KEY,
++  applyUnreadFrame,
++  clearUnreadFor,
++  othersHaveUnread,
++  sessionPathWithUnread,
++  showUnreadInHeader,
++  withUnreadCounts,
++} from "./openItemsUnread";
++
++describe("unread counts per session", () => {
++  it("take each frame's counts, a zero dropping the session", () => {
++    expect(withUnreadCounts({ a: 1, b: 2 }, { b: 0, c: 3 })).toEqual({ a: 1, c: 3 });
++    expect(withUnreadCounts(undefined, { a: 0 })).toEqual({});
++  });
++
++  it("let a showing header set its session's count over the socket's", () => {
++    const queryClient = new QueryClient();
++    const counts = () => queryClient.getQueryData(OPEN_ITEMS_UNREAD_KEY);
++    applyUnreadFrame(queryClient, { a: 2, b: 1 });
++    const release = showUnreadInHeader(queryClient, "a", 0);
++    applyUnreadFrame(queryClient, { a: 2, b: 3 });
++    // A snapshot forgets its sessions' counts; the frame after it restates any left.
++    clearUnreadFor(queryClient, ["a", "b"]);
++    expect(counts()).toEqual({});
++    release();
++    applyUnreadFrame(queryClient, { a: 1 });
++    expect(counts()).toEqual({ a: 1 });
++  });
++
++  it("tell whether another session has new replies, and where a row leads", () => {
++    expect(othersHaveUnread({ a: 1 }, "a")).toBe(false);
++    expect(othersHaveUnread({ a: 1, b: 2 }, "a")).toBe(true);
++    expect(othersHaveUnread(undefined, undefined)).toBe(false);
++    expect(sessionPathWithUnread("/c/a", 0)).toBe("/c/a");
++    expect(sessionPathWithUnread("/c/a", 2)).toBe("/c/a?open-items=new");
++  });
++});
+diff --git a/web/src/lib/openItemsUnread.ts b/web/src/lib/openItemsUnread.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ad19ada1ef9cef5ab4a8cd396d55db2a8af954b
+--- /dev/null
++++ b/web/src/lib/openItemsUnread.ts
+@@ -0,0 +1,79 @@
++// How many open items per session have agent replies the viewer has not
++// read, for the sidebar. The updates socket sends the counts
++// (`open_items_unread` frames), except for a session whose header is showing:
++// its own count is newer, so it sets the session's count while it shows.
++
++import type { QueryClient } from "@tanstack/react-query";
++
++/** Session id to its number of items with unread agent replies; absent is none. */
++export type UnreadBySession = Readonly<Record<string, number>>;
++
++export const OPEN_ITEMS_UNREAD_KEY = ["open-items-unread"] as const;
++
++/** The URL query that opens the session's Open items panel on its New replies. */
++export const OPEN_ITEMS_QUERY_PARAM = "open-items";
++export const NEW_REPLIES_QUERY_VALUE = "new";
++
++const NONE: UnreadBySession = {};
++
++/** `counts` with `changes` applied: each id takes its new count, and zero drops it. */
++export function withUnreadCounts(
++  counts: UnreadBySession | undefined,
++  changes: Readonly<Record<string, number>>,
++): UnreadBySession {
++  const merged = Object.entries({ ...counts, ...changes });
++  return Object.fromEntries(merged.filter(([, count]) => count > 0));
++}
++
++function setUnread(queryClient: QueryClient, changes: Readonly<Record<string, number>>): void {
++  queryClient.setQueryData<UnreadBySession>(OPEN_ITEMS_UNREAD_KEY, (counts) =>
++    withUnreadCounts(counts, changes),
++  );
++}
++
++// Sessions whose header is showing, and so sets their count.
++const shownInHeader = new Set<string>();
++
++/** Apply a frame's counts to the cache, but for sessions whose header sets their own. */
++export function applyUnreadFrame(
++  queryClient: QueryClient,
++  changes: Readonly<Record<string, number>>,
++): void {
++  const fromSocket = Object.entries(changes).filter(([id]) => !shownInHeader.has(id));
++  if (fromSocket.length > 0) setUnread(queryClient, Object.fromEntries(fromSocket));
++}
++
++/**
++ * While a session's header shows, its count of items with new replies is
++ * the sidebar's. Returns the cleanup that hands the count back to the socket.
++ */
++export function showUnreadInHeader(
++  queryClient: QueryClient,
++  sessionId: string,
++  count: number,
++): () => void {
++  shownInHeader.add(sessionId);
++  setUnread(queryClient, { [sessionId]: count });
++  return () => shownInHeader.delete(sessionId);
++}
++
++/** Forget the counts of a snapshot's sessions: the frame after it restates any left. */
++export function clearUnreadFor(queryClient: QueryClient, sessionIds: readonly string[]): void {
++  const counts = queryClient.getQueryData<UnreadBySession>(OPEN_ITEMS_UNREAD_KEY);
++  if (!counts || !sessionIds.some((id) => id in counts)) return;
++  applyUnreadFrame(queryClient, Object.fromEntries(sessionIds.map((id) => [id, 0])));
++}
++
++/** Whether a session other than `exceptId` has items with unread agent replies. */
++export function othersHaveUnread(
++  counts: UnreadBySession | undefined,
++  exceptId: string | undefined,
++): boolean {
++  return Object.entries(counts ?? NONE).some(([id, count]) => id !== exceptId && count > 0);
++}
++
++/** Where a sidebar row leads: the session, on its New replies when it has some. */
++export function sessionPathWithUnread(path: string, unread: number): string {
++  if (unread === 0) return path;
++  return `${path}?${OPEN_ITEMS_QUERY_PARAM}=${NEW_REPLIES_QUERY_VALUE}`;
++}
+diff --git a/web/src/lib/sessionUpdatesSocket.ts b/web/src/lib/sessionUpdatesSocket.ts
+index c0544367711801299280c287c3ad17a530b202f5..8e52ad1a62a20421c878ed6222e2936906a9ddb3 100644
+--- a/web/src/lib/sessionUpdatesSocket.ts
++++ b/web/src/lib/sessionUpdatesSocket.ts
+@@ -43,6 +43,8 @@ export type SessionUpdatesFrame =
+   | { type: "access_changed"; ids: string[] }
+   | { type: "hosts_changed" }
+   | { type: "projects_changed" }
++  // Items with agent replies the viewer has not read, per session; zero clears.
++  | { type: "open_items_unread"; unread: Record<string, number> }
+   | { type: "heartbeat" }
+   // Local control: a different socket now owns this tab's subscriptions.
+   | { type: "ticket_subscriptions_reset" }
+diff --git a/web/src/shell/Sidebar.openItemsUnread.test.tsx b/web/src/shell/Sidebar.openItemsUnread.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e8debfb59f0480a40a05188024ac20f72efd74e
+--- /dev/null
++++ b/web/src/shell/Sidebar.openItemsUnread.test.tsx
+@@ -0,0 +1,59 @@
++import { renderSidebar } from "@/test/sidebarTestHelpers";
++import { conversationPage } from "@/test/sidebarMockHelpers";
++// A sidebar row whose session has open items with agent replies the viewer
++// hasn't read shows how many, and opens the session on its New replies.
++
++import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
++
++vi.mock("@/hooks/useConversations", async () => {
++  const { conversationHooksMock } = await import("@/test/sidebarMockHelpers");
++  return conversationHooksMock();
++});
++
++vi.mock("@/components/PermissionsModal", () => ({ PermissionsModal: () => null }));
++
++import { type Conversation, useConversations } from "@/hooks/useConversations";
++import { applyUnreadFrame } from "@/lib/openItemsUnread";
++
++function conv(id: string, title: string): Conversation {
++  return {
++    id,
++    object: "conversation",
++    title,
++    created_at: 1_700_000_000,
++    updated_at: 1_700_000_000,
++    labels: {},
++    permission_level: null,
++    status: "idle",
++  };
++}
++
++const rowLink = (title: string) => screen.getByRole("link", { name: new RegExp(title) });
++
++beforeEach(() => {
++  const page = conversationPage([conv("conv_a", "Session Alpha"), conv("conv_b", "Session Beta")]);
++  vi.mocked(useConversations).mockImplementation(() => page);
++});
++
++afterEach(() => cleanup());
++
++describe("sidebar rows with new open-item replies", () => {
++  it("show a count and open on the panel's New replies until they are read", async () => {
++    const { queryClient } = renderSidebar();
++    expect(screen.queryByTestId("session-row-unread")).toBeNull();
++
++    act(() => applyUnreadFrame(queryClient, { conv_a: 2 }));
++    const pill = await within(rowLink("Session Alpha")).findByTestId("session-row-unread");
++    expect(pill.getAttribute("aria-label")).toBe("2 threads with new replies");
++    expect(rowLink("Session Alpha").getAttribute("href")).toBe("/c/conv_a?open-items=new");
++    expect(within(rowLink("Session Beta")).queryByTestId("session-row-unread")).toBeNull();
++    expect(rowLink("Session Beta").getAttribute("href")).toBe("/c/conv_b");
++
++    act(() => applyUnreadFrame(queryClient, { conv_a: 0 }));
++    await waitFor(() => expect(screen.queryByTestId("session-row-unread")).toBeNull());
++    expect(rowLink("Session Alpha").getAttribute("href")).toBe("/c/conv_a");
++  });
++});
+diff --git a/web/src/shell/Sidebar.tsx b/web/src/shell/Sidebar.tsx
+index 022e6957379e97df8dc309ca80907d0f34db4cb5..596ab8e4686e081926f7433c1ad5e29b02f7ffbf 100644
+--- a/web/src/shell/Sidebar.tsx
++++ b/web/src/shell/Sidebar.tsx
+@@ -280,6 +280,9 @@ import { consumeProjectRename, useProjectActionStore } from "./projectCommands/p
+ import { ProjectRowIcon } from "./ProjectPicker";
+ import { EmojiPicker } from "@/components/ProjectIconPicker";
+ import { SessionStateBadge } from "@/components/SessionStateBadge";
++import { SidebarUnreadPill } from "@/components/chat/OpenItemsUnread";
++import { useSessionUnreadThreads } from "@/hooks/useOpenItemsUnread";
++import { sessionPathWithUnread } from "@/lib/openItemsUnread";
+ import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
+ import { useActiveRootSessionId } from "@/hooks/useSession";
+ import { stateAsOf } from "@/hooks/useSessionPullRequests";
+@@ -6788,6 +6791,8 @@ function ConversationRowImpl({
+     isActive,
+   );
+   const canMarkUnread = !unread;
++  // Items with agent replies the viewer hasn't read: a pill, and the row opens on them.
++  const unreadThreads = useSessionUnreadThreads(conversation.id);
+   // Drafts share the row's trailing indicator slot, but the active session's
+   // composer already makes its draft visible. Live session state wins while
+   // present; otherwise only an inactive row needs the draft marker.
+@@ -7038,6 +7043,7 @@ function ConversationRowImpl({
+           {label}
+           {hasUnseenMessages && <span className="sr-only"> (unread)</span>}
+         </span>
++        <SidebarUnreadPill count={unreadThreads} />
+       </div>
+       {/* Row 2: the "Show" metadata, each part omitted when it has no value. */}
+       <SessionMetaLine
+@@ -7049,7 +7055,7 @@ function ConversationRowImpl({
+     </>
+   );
+ 
+-  let rowHref = `/c/${conversation.id}`;
++  let rowHref = sessionPathWithUnread(`/c/${conversation.id}`, unreadThreads);
+   if (selectionMode) rowHref = "#";
+   else if (conversation.nested_draft_source_id) {
+     rowHref = `/?sibling=${encodeURIComponent(conversation.nested_draft_source_id)}`;
+diff --git a/web/src/shell/SidebarOpenButton.test.tsx b/web/src/shell/SidebarOpenButton.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..7aba52d6f4b5fc39c42453995ccc725c03ab7d4b
+--- /dev/null
++++ b/web/src/shell/SidebarOpenButton.test.tsx
+@@ -0,0 +1,32 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { act, render, screen, waitFor } from "@testing-library/react";
++import { MemoryRouter } from "react-router-dom";
++import { describe, expect, it } from "vitest";
++import { TooltipProvider } from "@/components/ui/tooltip";
++import { applyUnreadFrame } from "@/lib/openItemsUnread";
++import { SidebarOpenButton } from "./SidebarOpenButton";
++
++describe("SidebarOpenButton", () => {
++  it("shows a dot while another session has new open-item replies", async () => {
++    const queryClient = new QueryClient();
++    render(
++      <QueryClientProvider client={queryClient}>
++        <MemoryRouter initialEntries={["/c/conv_a"]}>
++          <TooltipProvider>
++            <SidebarOpenButton componentId="test.open_sidebar" onOpenSidebar={() => {}} />
++          </TooltipProvider>
++        </MemoryRouter>
++      </QueryClientProvider>,
++    );
++    // The open session's own replies show in its header, not here.
++    act(() => applyUnreadFrame(queryClient, { conv_a: 1 }));
++    await waitFor(() => expect(screen.getByRole("button", { name: "Open sidebar" })).toBeTruthy());
++    expect(screen.queryByTestId("sidebar-button-unread")).toBeNull();
++
++    act(() => applyUnreadFrame(queryClient, { conv_b: 2 }));
++    expect(await screen.findByTestId("sidebar-button-unread")).toBeTruthy();
++    expect(
++      screen.getByRole("button", { name: "Open sidebar (new replies in other sessions)" }),
++    ).toBeTruthy();
++  });
++});
+diff --git a/web/src/shell/SidebarOpenButton.tsx b/web/src/shell/SidebarOpenButton.tsx
+index 288b2220d769c17e5235211d43c4a72ed9c6aa9d..46b1973ccc1c7294e4ec17d7d48cadcc2d435122 100644
+--- a/web/src/shell/SidebarOpenButton.tsx
++++ b/web/src/shell/SidebarOpenButton.tsx
+@@ -2,7 +2,9 @@ import { MenuIcon, PanelLeftIcon } from "lucide-react";
+ import { useCallback, useEffect, useRef, useState } from "react";
+ import { MobileHeaderButton } from "./MobileHeaderButton";
+ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
++import { SidebarButtonDot } from "@/components/chat/OpenItemsUnread";
+ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
++import { useOtherSessionsHaveUnread } from "@/hooks/useOpenItemsUnread";
+ 
+ /** Shared collapsed-sidebar control for page and conversation headers. */
+ export function SidebarOpenButton({
+@@ -45,7 +47,13 @@ export function SidebarOpenButton({
+   }, [isMobile, onOpenSidebar, cancelPeek]);
+   useEffect(() => cancelPeek, [cancelPeek]);
+ 
+-  const label = settingsMode ? "Open settings menu" : "Open sidebar";
++  // Another session's agent replied in a thread the viewer hasn't read.
++  const othersUnread = useOtherSessionsHaveUnread() && !settingsMode;
++  const label = settingsMode
++    ? "Open settings menu"
++    : othersUnread
++      ? "Open sidebar (new replies in other sessions)"
++      : "Open sidebar";
+   return (
+     <Tooltip
+       open={tooltipOpen}
+@@ -71,11 +79,14 @@ export function SidebarOpenButton({
+           onPointerDown={cancelPeek}
+           onPointerLeave={cancelPeek}
+         >
+-          {settingsMode || isMobile ? (
+-            <MenuIcon className="size-5" />
+-          ) : (
+-            <PanelLeftIcon className="size-4" />
+-          )}
++          <span className="relative flex">
++            {settingsMode || isMobile ? (
++              <MenuIcon className="size-5" />
++            ) : (
++              <PanelLeftIcon className="size-4" />
++            )}
++            {othersUnread && <SidebarButtonDot />}
++          </span>
+         </MobileHeaderButton>
+       </TooltipTrigger>
+       <TooltipContent side="bottom">{label}</TooltipContent>
+diff --git a/web/src/test/sidebarTestHelpers.tsx b/web/src/test/sidebarTestHelpers.tsx
+index 517e170a5a54d8e2bc26c875094ee505cdcd4711..00784061c9b310b27cc279c15278c03ac2de9534 100644
+--- a/web/src/test/sidebarTestHelpers.tsx
++++ b/web/src/test/sidebarTestHelpers.tsx
+@@ -73,5 +73,5 @@ export function renderSidebar(
+       ? ({ children }) => <RoutingProvider value={props.routing!}>{children}</RoutingProvider>
+       : undefined,
+   });
+-  return { ...view, setOpen: (open: boolean) => view.rerender(tree(open)) };
++  return { ...view, queryClient: qc, setOpen: (open: boolean) => view.rerender(tree(open)) };
+ }
