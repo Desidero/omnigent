@@ -51,6 +51,7 @@ def _spec(
     builtins: tuple[str, ...] = (),
     browser: bool = True,
     open_items: bool = False,
+    item_guidance: bool = True,
 ) -> AgentSpec:
     """
     Stub only the AgentSpec fields the instruction builders read.
@@ -66,6 +67,7 @@ def _spec(
             ),
             spawn=spawn,
             tool_groups=SimpleNamespace(browser=browser, open_items=open_items),
+            item_guidance=item_guidance,
         ),
     )
 
@@ -698,6 +700,39 @@ def test_stored_items_guidance_follows_the_open_items_tool_group() -> None:
     assert build_instructions_nullable(_spec("Agent prompt"), None, []).endswith(
         f"\n\n{ITEM_LABEL_INSTRUCTION}"
     )
+
+
+@pytest.mark.parametrize("open_items", [True, False])
+def test_open_items_off_on_the_server_leaves_out_every_item_block(open_items: bool) -> None:
+    """A spec the runner cleared for a server with open items off gets neither block."""
+    spec = _spec("Agent prompt", open_items=open_items, item_guidance=False)
+    for text in (
+        build_instructions_nullable(spec, None, []),
+        build_instructions(spec, None, []),
+        build_native_startup_instructions(spec),
+    ):
+        assert ITEM_LABEL_INSTRUCTION not in text
+        assert OPEN_ITEMS_INSTRUCTION not in text
+        assert text.endswith(f"\n\n{WORKSPACE_IMAGE_INSTRUCTION}")
+    assert build_native_startup_instructions(spec) == (
+        f"Agent prompt\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
+    )
+
+
+def test_open_items_off_in_this_process_leaves_out_every_item_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A launch without a server snapshot (no spec, a CLI wrapper) reads OMNIGENT_FEATURES."""
+    monkeypatch.setenv("OMNIGENT_FEATURES", "usage_page,-open_items")
+    assert build_native_startup_instructions(None) == WORKSPACE_IMAGE_INSTRUCTION
+    for spec in (_spec("Agent prompt", open_items=True), _spec("Agent prompt")):
+        assert build_native_startup_instructions(spec) == (
+            f"Agent prompt\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
+        )
+        assert ITEM_LABEL_INSTRUCTION not in build_instructions(spec, None, [])
+        assert OPEN_ITEMS_INSTRUCTION not in build_instructions(spec, None, [])
+    monkeypatch.setenv("OMNIGENT_FEATURES", "open_items")
+    assert build_native_startup_instructions(None) == _STABLE_GUIDANCE
 
 
 def test_stored_items_guidance_names_the_tools_and_never_strikes_labels() -> None:
