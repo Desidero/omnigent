@@ -3,16 +3,18 @@
 // Browser e2e is impractical (admin/accounts-gated — would need a second
 // authenticated server), so the surface is pinned here by mocking the
 // mode-agnostic identity probe (resolveIdentity/getCurrentIsAdmin gate admin),
-// accountsApi (listUsers/createInvite/resetUserPassword/deleteUser drive the
-// table + actions), and useServerInfo (accounts_enabled toggles the
+// adminRosterApi (listMembers/setMemberAdmin drive the table and admin role),
+// accountsApi (createInvite/resetUserPassword/deleteUser drive the
+// accounts-only actions), and useServerInfo (accounts_enabled toggles the
 // manage-vs-read-only surface — the latter is the OIDC case).
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MembersPage } from "./MembersPage";
-import type { AccountListEntry } from "@/lib/accountsApi";
 import * as accountsApi from "@/lib/accountsApi";
+import type { RosterEntry } from "@/lib/adminRosterApi";
+import * as adminRosterApi from "@/lib/adminRosterApi";
 import * as identity from "@/lib/identity";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 
@@ -49,17 +51,23 @@ vi.mock("@/lib/identity", async (importOriginal) => ({
 }));
 
 beforeEach(() => identityUpdates.clear());
+vi.mock("@/lib/adminRosterApi", () => ({
+  listMembers: vi.fn(),
+  setMemberAdmin: vi.fn(),
+}));
 vi.mock("@/lib/accountsApi", () => ({
-  listUsers: vi.fn(),
   createInvite: vi.fn(),
   resetUserPassword: vi.fn(),
   deleteUser: vi.fn(),
 }));
 
-function user(overrides: Partial<AccountListEntry> = {}): AccountListEntry {
+function user(overrides: Partial<RosterEntry> = {}): RosterEntry {
+  const isAdmin = overrides.is_admin ?? false;
   return {
     id: "bob",
-    is_admin: false,
+    kind: "user",
+    is_admin: isAdmin,
+    admin_source: isAdmin ? "database" : null,
     created_at: null,
     last_login_at: null,
     has_password: true,
@@ -83,7 +91,7 @@ beforeEach(() => {
   mocks.bootFallback = false;
   vi.mocked(identity.resolveIdentity).mockResolvedValue("admin");
   vi.mocked(identity.getCurrentIsAdmin).mockReturnValue(true);
-  vi.mocked(accountsApi.listUsers).mockResolvedValue([]);
+  vi.mocked(adminRosterApi.listMembers).mockResolvedValue([]);
   vi.mocked(accountsApi.createInvite).mockResolvedValue({
     ok: true,
     token: "tok",
@@ -111,7 +119,7 @@ describe("MembersPage gating", () => {
     const page = renderPage();
     await act(async () => {});
     expect(identity.getCurrentIsAdmin).not.toHaveBeenCalled();
-    expect(accountsApi.listUsers).not.toHaveBeenCalled();
+    expect(adminRosterApi.listMembers).not.toHaveBeenCalled();
 
     mocks.bootFallback = false;
     vi.mocked(identity.getCurrentIsAdmin).mockReturnValue(true);
@@ -120,7 +128,7 @@ describe("MembersPage gating", () => {
         <MembersPage />
       </MemoryRouter>,
     );
-    await waitFor(() => expect(accountsApi.listUsers).toHaveBeenCalledOnce());
+    await waitFor(() => expect(adminRosterApi.listMembers).toHaveBeenCalledOnce());
   });
 
   it("shows a loading state until the identity probe resolves", () => {
@@ -135,7 +143,7 @@ describe("MembersPage gating", () => {
     vi.mocked(identity.getCurrentIsAdmin).mockReturnValue(false);
     const view = renderPage();
     await waitFor(() => expect(identity.resolveIdentity).toHaveBeenCalled());
-    expect(accountsApi.listUsers).not.toHaveBeenCalled();
+    expect(adminRosterApi.listMembers).not.toHaveBeenCalled();
 
     vi.mocked(identity.getCurrentUserId).mockReturnValue("admin");
     vi.mocked(identity.getCurrentIsAdmin).mockReturnValue(true);
@@ -147,7 +155,7 @@ describe("MembersPage gating", () => {
     act(() => {
       for (const listener of identityUpdates) listener();
     });
-    expect(accountsApi.listUsers).toHaveBeenCalledOnce();
+    expect(adminRosterApi.listMembers).toHaveBeenCalledOnce();
     view.unmount();
     expect(identityUpdates.size).toBe(0);
   });
@@ -159,7 +167,7 @@ describe("MembersPage gating", () => {
     expect(
       await screen.findByText("You don't have permission to manage members."),
     ).toBeInTheDocument();
-    expect(accountsApi.listUsers).not.toHaveBeenCalled();
+    expect(adminRosterApi.listMembers).not.toHaveBeenCalled();
   });
 
   it("stays in the loading state for an unauthenticated visitor (resolveIdentity redirects)", async () => {
@@ -168,7 +176,7 @@ describe("MembersPage gating", () => {
     vi.mocked(identity.resolveIdentity).mockResolvedValue(null);
     renderPage();
     await waitFor(() => expect(identity.getCurrentIsAdmin).not.toHaveBeenCalled());
-    expect(accountsApi.listUsers).not.toHaveBeenCalled();
+    expect(adminRosterApi.listMembers).not.toHaveBeenCalled();
     expect(screen.getByText("Loading…")).toBeInTheDocument();
   });
 });
@@ -180,7 +188,7 @@ describe("MembersPage table", () => {
   });
 
   it("lists members with role badges and marks the current admin", async () => {
-    vi.mocked(accountsApi.listUsers).mockResolvedValue([
+    vi.mocked(adminRosterApi.listMembers).mockResolvedValue([
       user({ id: "admin", is_admin: true }),
       user({ id: "bob" }),
     ]);
@@ -195,23 +203,132 @@ describe("MembersPage table", () => {
   });
 
   it("disables Remove for the current user and Reset for external (passwordless) users", async () => {
-    vi.mocked(accountsApi.listUsers).mockResolvedValue([
+    vi.mocked(adminRosterApi.listMembers).mockResolvedValue([
       user({ id: "admin", is_admin: true }),
       user({ id: "ext", has_password: false }),
     ]);
     renderPage();
 
     const adminRow = (await screen.findByText("admin")).closest("tr")!;
-    expect(within(adminRow).getByRole("button", { name: /Remove/ })).toBeDisabled();
+    expect(within(adminRow).getByRole("button", { name: "Remove" })).toBeDisabled();
 
     const extRow = screen.getByText("ext").closest("tr")!;
     expect(within(extRow).getByRole("button", { name: /Reset/ })).toBeDisabled();
   });
 });
 
+describe("MembersPage admin role", () => {
+  it("makes a member admin and refreshes the list", async () => {
+    vi.mocked(adminRosterApi.listMembers).mockResolvedValue([
+      user({ id: "admin", is_admin: true }),
+      user({ id: "bob" }),
+    ]);
+    vi.mocked(adminRosterApi.setMemberAdmin).mockResolvedValue({
+      ok: true,
+      user: user({ id: "bob", is_admin: true }),
+    });
+    renderPage();
+
+    const bobRow = (await screen.findByText("bob")).closest("tr")!;
+    fireEvent.click(within(bobRow).getByRole("button", { name: "Make admin" }));
+
+    await waitFor(() => expect(adminRosterApi.setMemberAdmin).toHaveBeenCalledWith("bob", true));
+    await waitFor(() => expect(adminRosterApi.listMembers).toHaveBeenCalledTimes(2));
+  });
+
+  it("locks an admin from the server config and the last admin", async () => {
+    vi.mocked(adminRosterApi.listMembers).mockResolvedValue([
+      user({ id: "admin", is_admin: true }),
+      user({ id: "carol", is_admin: true, admin_source: "config" }),
+    ]);
+    renderPage();
+
+    const carolRow = (await screen.findByText("carol")).closest("tr")!;
+    expect(within(carolRow).getByText("from config")).toBeInTheDocument();
+    expect(within(carolRow).getByRole("button", { name: "Remove admin" })).toBeDisabled();
+    // Two admins: the database one can still be removed.
+    const adminRow = screen.getByText("admin").closest("tr")!;
+    expect(within(adminRow).getByRole("button", { name: "Remove admin" })).toBeEnabled();
+  });
+
+  it("disables Remove admin on the only admin", async () => {
+    vi.mocked(adminRosterApi.listMembers).mockResolvedValue([
+      user({ id: "admin", is_admin: true }),
+      user({ id: "bob" }),
+    ]);
+    renderPage();
+
+    const adminRow = (await screen.findByText("admin")).closest("tr")!;
+    const button = within(adminRow).getByRole("button", { name: "Remove admin" });
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute("title", expect.stringMatching(/last admin/));
+  });
+
+  it("shows the server's refusal", async () => {
+    vi.mocked(adminRosterApi.listMembers).mockResolvedValue([
+      user({ id: "admin", is_admin: true }),
+      user({ id: "dave", is_admin: true }),
+    ]);
+    vi.mocked(adminRosterApi.setMemberAdmin).mockResolvedValue({
+      ok: false,
+      error: "dave is the last admin. Make someone else admin first.",
+      status: 409,
+    });
+    renderPage();
+
+    const daveRow = (await screen.findByText("dave")).closest("tr")!;
+    fireEvent.click(within(daveRow).getByRole("button", { name: "Remove admin" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("dave is the last admin");
+  });
+
+  it("asks before removing your own admin role, then drops admin access", async () => {
+    vi.mocked(adminRosterApi.listMembers).mockResolvedValue([
+      user({ id: "admin", is_admin: true }),
+      user({ id: "dave", is_admin: true }),
+    ]);
+    vi.mocked(adminRosterApi.setMemberAdmin).mockResolvedValue({
+      ok: true,
+      user: user({ id: "admin" }),
+    });
+    renderPage();
+
+    const adminRow = (await screen.findByText("admin")).closest("tr")!;
+    fireEvent.click(within(adminRow).getByRole("button", { name: "Remove admin" }));
+    expect(adminRosterApi.setMemberAdmin).not.toHaveBeenCalled();
+
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove admin" }));
+
+    await waitFor(() => expect(adminRosterApi.setMemberAdmin).toHaveBeenCalledWith("admin", false));
+    expect(await screen.findByText(/don't have permission/)).toBeInTheDocument();
+  });
+});
+
+describe("MembersPage under header auth", () => {
+  beforeEach(() => {
+    // A trusted proxy names the user: no accounts, no login URL, not single-user.
+    mocks.accountsEnabled = false;
+    mocks.loginUrl = null;
+  });
+
+  it("lists users who have opened the app and offers only the admin role", async () => {
+    vi.mocked(adminRosterApi.listMembers).mockResolvedValue([
+      user({ id: "admin", is_admin: true, has_password: false }),
+      user({ id: "erin@example.com", has_password: false }),
+    ]);
+    renderPage();
+
+    const erinRow = (await screen.findByText("erin@example.com")).closest("tr")!;
+    expect(within(erinRow).getByRole("button", { name: "Make admin" })).toBeEnabled();
+    expect(within(erinRow).queryByRole("button", { name: /Reset/ })).toBeNull();
+    expect(screen.getByText(/ask them to open Omnigent once/)).toBeInTheDocument();
+  });
+});
+
 describe("MembersPage actions", () => {
   it("resets a user's password and shows the new password once", async () => {
-    vi.mocked(accountsApi.listUsers).mockResolvedValue([user({ id: "bob" })]);
+    vi.mocked(adminRosterApi.listMembers).mockResolvedValue([user({ id: "bob" })]);
     renderPage();
 
     const bobRow = (await screen.findByText("bob")).closest("tr")!;
@@ -224,7 +341,7 @@ describe("MembersPage actions", () => {
   });
 
   it("deletes a user through the confirmation dialog and refreshes the list", async () => {
-    vi.mocked(accountsApi.listUsers)
+    vi.mocked(adminRosterApi.listMembers)
       .mockResolvedValueOnce([user({ id: "bob" })])
       .mockResolvedValue([]); // after delete → refresh returns empty
     renderPage();
@@ -255,7 +372,7 @@ describe("MembersPage actions", () => {
   });
 
   it("renders the invite and member rows from their Settings catalog entries", async () => {
-    vi.mocked(accountsApi.listUsers).mockResolvedValue([user({ id: "bob" })]);
+    vi.mocked(adminRosterApi.listMembers).mockResolvedValue([user({ id: "bob" })]);
     renderPage();
     await screen.findByText("bob");
 
@@ -287,7 +404,7 @@ describe("MembersPage in plain header/single-user mode", () => {
     expect(
       await screen.findByText("Member management is not available in single-user mode."),
     ).toBeInTheDocument();
-    expect(accountsApi.listUsers).not.toHaveBeenCalled();
+    expect(adminRosterApi.listMembers).not.toHaveBeenCalled();
   });
 });
 
@@ -301,7 +418,7 @@ describe("MembersPage under OIDC (read-only)", () => {
   });
 
   it("lists users but offers no management actions", async () => {
-    vi.mocked(accountsApi.listUsers).mockResolvedValue([
+    vi.mocked(adminRosterApi.listMembers).mockResolvedValue([
       user({ id: "admin", is_admin: true }),
       user({ id: "bob" }),
     ]);

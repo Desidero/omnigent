@@ -10,7 +10,7 @@ from collections.abc import Callable, Sequence
 from functools import partial
 from typing import TypeVar, cast
 
-from sqlalchemy import String, case, delete, exists, func, literal, select, union_all, update
+from sqlalchemy import String, case, delete, exists, func, literal, or_, select, union_all, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -64,6 +64,7 @@ from omnigent.stores.permission_store import (
     MAX_GRANTS_PAGE_SIZE,
     MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE,
     MAX_SHARED_WORKFLOWS_PAGE_SIZE,
+    AdminChange,
     PermissionStore,
     require_grantee_id_fits,
 )
@@ -1191,6 +1192,43 @@ class SqlAlchemyPermissionStore(PermissionStore):
         # The admin flag flips access on every session for this user; drop
         # this store's cache.
         self._invalidate_resolve_cache_all()
+
+    def change_admin(self, user_id: str, is_admin: bool) -> AdminChange:
+        """Set a known user's admin flag atomically. See base class for contract.
+
+        The admin rows and the target are locked before the last-admin check
+        (``FOR UPDATE`` off SQLite, whose immediate session already holds the
+        write lock), so two admins demoting each other cannot both succeed.
+        """
+
+        def write(session: Session) -> AdminChange:
+            query = (
+                select(SqlUser)
+                .where(
+                    SqlUser.workspace_id == current_workspace_id(),
+                    or_(SqlUser.is_admin.is_(True), SqlUser.id == user_id),
+                )
+                .order_by(SqlUser.id)
+            )
+            if self._engine.dialect.name != "sqlite":
+                query = query.with_for_update()
+            rows = session.execute(query.execution_options(populate_existing=True)).scalars().all()
+            require_active_account(session, user_id)
+            live = [r for r in rows if r.deleted_at is None and r.id not in _HIDDEN_LIST_USERS]
+            target = next((r for r in live if r.id == user_id), None)
+            if target is None:
+                return AdminChange.NOT_FOUND
+            if target.is_admin == is_admin:
+                return AdminChange.UNCHANGED
+            if not is_admin and not any(r.is_admin and r.id != user_id for r in live):
+                return AdminChange.LAST_ADMIN
+            target.is_admin = is_admin
+            return AdminChange.CHANGED
+
+        result = run_write_transaction(self._session_immediate, "change_user_admin_status", write)
+        if result is AdminChange.CHANGED:
+            self._invalidate_resolve_cache_all()
+        return result
 
     def check_access(
         self,
