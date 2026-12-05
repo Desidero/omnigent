@@ -171,6 +171,13 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `managed-mcp-sign-in`: selecting an unconnected service opens inline sign-in;
   selection and launch wait for success. States: connected, pending, cancelled,
   failed, popup blocked, Databricks workspace prompt, bearer token needed.
+- `managed-mcp-status`: each managed service shows the caller's own sign-in
+  state, in **Settings → MCP** and the picker, from the account the server holds
+  (an expired token is refreshed first), never "Connected" for a configured
+  service alone. States: Connected, Sign in needed (with **Sign in**),
+  No sign-in needed, Unavailable (the server has no such sign-in set up), Error.
+  A **Test connection** that fails because the credential is missing or rejected
+  turns into Sign in needed with **Sign in**; other failures read Error.
 - `slash-menu`: typing `/` opens commands and skills with keyboard navigation.
   Rows show a one-line description. When the pointer or keyboard highlight rests
   on a cut-off row for 400 ms, a scrollable tooltip shows the full text;
@@ -1047,6 +1054,18 @@ composer with its prompt`).
   Repeat with popup cancellation: expect an error, an unchecked service, and a
   usable retry. Launch on a host and a sandbox with the selected service and
   confirm its tools are available on the first turn.
+- **`managed-mcp-status`, Settings → MCP:** component coverage in
+  `web/src/components/McpRegistry.test.tsx` (`MCP sign-in state`); the server's
+  derivation in `tests/server/test_mcp_registry.py`
+  (`test_account_status_comes_from_the_stored_account_not_the_configuration`,
+  `test_failed_connection_test_says_when_signing_in_fixes_it`). Manually, at
+  desktop and phone widths: open **Settings → MCP** without any account and
+  expect **Sign in needed** and a **Sign in** button on OAuth and GitHub
+  services, a workspace field and **Sign in** on Databricks services, and
+  **No sign-in needed** on `auth: none`. Sign in and expect **Connected** on
+  return. Disconnect or revoke the account outside Omnigent, click **Test
+  connection**, and expect the failure message with **Sign in** in place of
+  the test.
 - **`new-command`:**
   `tests/browser_ui/chat/test_slash_menu.py::test_new_command_opens_landing_in_current_project`
   covers Enter, Tab then Enter, and clicking the command, with first-class,
