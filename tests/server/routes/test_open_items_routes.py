@@ -316,6 +316,56 @@ async def test_a_server_without_storage_hides_the_feature(
     assert "not available" in missing.text
 
 
+async def test_turning_the_feature_off_hides_it_and_keeps_the_items(
+    stores: SimpleNamespace, tmp_path: Path, client: httpx.AsyncClient
+) -> None:
+    from omnigent.open_items_availability import OPEN_ITEMS_HEADER, OPEN_ITEMS_OFF
+    from omnigent.server.feature_flags import Feature, resolve_feature_flags
+    from tests.server.helpers import build_agent_bundle
+
+    assert resolve_feature_flags({}).enabled(Feature.OPEN_ITEMS)
+    session_id = _session(stores)
+    url = f"/v1/sessions/{session_id}/open-items"
+    raised = await client.post(url, json=_raise_body(_QUESTION), headers=_runner(session_id))
+    assert raised.status_code == 200
+    LocalArtifactStore(str(tmp_path / "artifacts")).put(
+        f"{_ITEMS_AGENT}/{_BUNDLE_HASH}", build_agent_bundle("items-agent")
+    )
+    off = create_app(
+        agent_store=stores.agents,
+        file_store=SqlAlchemyFileStore(stores.conversations.storage_location),
+        conversation_store=stores.conversations,
+        artifact_store=LocalArtifactStore(str(tmp_path / "artifacts")),
+        agent_cache=_AgentCacheStub(),  # type: ignore[arg-type]
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=stores.permissions,
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "-open_items"}),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=off), base_url="http://test"
+    ) as off_client:
+        info = (await off_client.get("/v1/info", headers=_user(ALICE))).json()
+        assert info["open_items"] is False
+        assert info["open_items_disabled"] is True
+        bundle = await off_client.get(
+            f"/v1/sessions/{session_id}/agent/contents", headers=_user(ALICE)
+        )
+        assert bundle.headers[OPEN_ITEMS_HEADER] == OPEN_ITEMS_OFF
+        for method, path in (
+            ("GET", url),
+            ("POST", url),
+            ("PATCH", url),
+            ("POST", f"{url}/replies"),
+        ):
+            response = await off_client.request(method, path, json={}, headers=_runner(session_id))
+            assert response.status_code in (404, 405), (method, path)
+    # The items wait in the store for the feature to come back on.
+    info = (await client.get("/v1/info", headers=_user(ALICE))).json()
+    assert info["open_items"] is True and info["open_items_disabled"] is False
+    listed = await client.get(url, headers=_user(ALICE))
+    assert [item["label"] for item in listed.json()["data"]] == ["Q1"]
+
+
 def _unavailable(storage_location: str) -> Any:
     raise RuntimeError(f"no open items store at {storage_location}")
 
