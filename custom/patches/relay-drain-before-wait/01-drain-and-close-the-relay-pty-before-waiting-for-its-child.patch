@@ -1,0 +1,255 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Wed, 2 Dec 2026 06:51:05 +0000
+Subject: [PATCH] fix(terminals): drain and close the relay PTY before waiting
+ for its child
+
+On macOS the program-status relay can outlive its terminal forever. When
+the pane closes, the relay stops reading the inner PTY master (its own
+output write fails, or the grace period ends), SIGKILLs the child and
+blocks in os.waitpid(pid, 0). A child that writes through a reopened
+/dev/tty, as libuv/Bun-based CLIs do, cannot finish exiting while its
+tty output is undrained and the master is open, so the relay waits on
+the child and the child waits on the relay. Each pair keeps a PTY and
+both processes until reboot. Linux releases such a child, so it does
+not hang there.
+
+The relay now:
+- drains the master during the existing 2 s grace period, so a child
+  that writes on its way out can finish its own shutdown;
+- SIGKILLs a child that is still running, then closes the master
+  before waiting, which lets the kernel complete the child's exit;
+- waits at most 2 s with WNOHANG, keeping the child's real status, and
+  reports a synthetic SIGKILL status only if the child is never reaped.
+  This bounded wait follows the approach in #14233.
+
+Terminal restore and state-file removal now run even if that cleanup
+raises.
+
+Tests cover a child whose exit output exceeds the PTY buffers after the
+relay's output goes away, and a child that is not reapable until the
+master closes (or ever), modelling the macOS behaviour on Linux.
+
+Refs #14232
+
+Not upstream yet: proposed from fix/relay-drain-and-close-before-wait; drop this copy once it merges.
+
+Signed-off-by: Desidero <desidero@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Docs: none (fix: the terminal relay exits with its terminal on macOS; no setting)
+---
+ omnigent/terminals/program_status.py   | 71 +++++++++++++-----
+ tests/terminals/test_program_status.py | 99 +++++++++++++++++++++++++-
+ 2 files changed, 149 insertions(+), 21 deletions(-)
+
+diff --git a/omnigent/terminals/program_status.py b/omnigent/terminals/program_status.py
+index 19aa914a15a926881e0b4565d0ddf088692ef8e7..8fced258aa57ab249a65bc65d2f979ec7fe11f62 100644
+--- a/omnigent/terminals/program_status.py
++++ b/omnigent/terminals/program_status.py
+@@ -240,6 +240,22 @@ def _write_all(fd: int, data: bytes) -> None:
+         data = data[os.write(fd, data) :]
+ 
+ 
++def _discard_output(fd: int, timeout: float) -> bool:
++    """Drop PTY output that is ready within ``timeout``; False once the PTY reports EIO or EOF."""
++    import select
++
++    if fd not in select.select([fd], [], [], timeout)[0]:
++        return True
++    try:
++        return bool(os.read(fd, 65536))
++    except BlockingIOError:
++        return True
++    except OSError as exc:
++        if exc.errno != errno.EIO:
++            raise
++        return False
++
++
+ def relay(path: Path, app: str, command: list[str]) -> int:
+     """Run a command in an inner PTY, answering queries before tmux can answer DA.
+ 
+@@ -375,25 +391,42 @@ def relay(path: Path, app: str, command: list[str]) -> int:
+                     stopping_at = time.monotonic()
+         _write_all(1, parser.finish())
+     finally:
+-        # PTY EOF can precede waitpid readiness; allow the child's real exit to arrive.
+-        deadline = (stopping_at if stopping_at is not None else time.monotonic()) + 2
+-        while exit_status is None and time.monotonic() < deadline:
+-            child, result = os.waitpid(pid, os.WNOHANG)
+-            if child:
+-                exit_status = result
+-            else:
+-                time.sleep(0.01)
+-        if exit_status is None:
+-            with contextlib.suppress(ProcessLookupError, PermissionError):
+-                os.killpg(pid, signal.SIGKILL)
+-            with contextlib.suppress(ProcessLookupError, PermissionError):
+-                os.kill(pid, signal.SIGKILL)
+-            _, exit_status = os.waitpid(pid, 0)
+-        os.close(master)
+-        with contextlib.suppress(OSError, termios.error):
+-            termios.tcsetattr(0, termios.TCSANOW, original)
+-        with contextlib.suppress(OSError):
+-            path.unlink(missing_ok=True)
++        try:
++            # PTY EOF can precede waitpid readiness; allow the child's real exit to arrive.
++            deadline = (stopping_at if stopping_at is not None else time.monotonic()) + 2
++            draining = True
++            while exit_status is None and time.monotonic() < deadline:
++                child, result = os.waitpid(pid, os.WNOHANG)
++                if child:
++                    exit_status = result
++                elif draining:
++                    # Unread output keeps a child blocked writing and, on macOS, exiting.
++                    draining = _discard_output(master, 0.01)
++                else:
++                    time.sleep(0.01)
++            if exit_status is None:
++                with contextlib.suppress(ProcessLookupError, PermissionError):
++                    os.killpg(pid, signal.SIGKILL)
++                with contextlib.suppress(ProcessLookupError, PermissionError):
++                    os.kill(pid, signal.SIGKILL)
++            # macOS holds a killed child in exit while its tty output is undrained
++            # and the master is open, so hang up the PTY before waiting.
++            os.close(master)
++            deadline = time.monotonic() + 2
++            while exit_status is None and time.monotonic() < deadline:
++                child, result = os.waitpid(pid, os.WNOHANG)
++                if child:
++                    exit_status = result
++                else:
++                    time.sleep(0.01)
++            if exit_status is None:
++                # Synthetic: report "killed by SIGKILL" rather than wait on an unreapable child.
++                exit_status = signal.SIGKILL
++        finally:
++            with contextlib.suppress(OSError, termios.error):
++                termios.tcsetattr(0, termios.TCSANOW, original)
++            with contextlib.suppress(OSError):
++                path.unlink(missing_ok=True)
+     return os.waitstatus_to_exitcode(exit_status)
+ 
+ 
+diff --git a/tests/terminals/test_program_status.py b/tests/terminals/test_program_status.py
+index 5d90306d435ed072f3cb36ba80037fea0db61431..5f9e25cd416a1f460440941ebf9788e6a90e71c3 100644
+--- a/tests/terminals/test_program_status.py
++++ b/tests/terminals/test_program_status.py
+@@ -203,13 +203,16 @@ def test_relay_process_failure_cleanup(tmp_path: Path, failure: str) -> None:
+ 
+ @contextlib.contextmanager
+ def _start_relay(
+-    state_file: Path, command: list[str], stdin: int
++    state_file: Path,
++    command: list[str],
++    stdin: int,
++    wrapper: str = "from omnigent.terminals.program_status import main; main()",
+ ) -> Iterator[subprocess.Popen[bytes]]:
+     with subprocess.Popen(
+         [
+             sys.executable,
+             "-c",
+-            "from omnigent.terminals.program_status import main; main()",
++            wrapper,
+             "--state-file",
+             str(state_file),
+             "--app",
+@@ -300,6 +303,98 @@ def test_stop_signal_releases_relay_blocked_on_unread_input(
+         os.close(slave)
+ 
+ 
++def test_relay_drains_exit_output_after_its_terminal_goes_away(tmp_path: Path) -> None:
++    """A child writing on its way out finishes its shutdown after the relay stops forwarding."""
++    state_file = tmp_path / "status.json"
++    ready = tmp_path / "ready"
++    finished = tmp_path / "finished"
++    child_script = (
++        "import os, signal, time\n"
++        "from pathlib import Path\n"
++        "def finish(*_):\n"
++        # More than the PTY buffers hold, so the write blocks until the relay reads it.
++        "    data = b'z' * (1 << 20)\n"
++        "    while data:\n"
++        "        data = data[os.write(1, data) :]\n"
++        f"    Path({str(finished)!r}).touch()\n"
++        "    os._exit(7)\n"
++        "signal.signal(signal.SIGHUP, finish)\n"
++        f"Path({str(ready)!r}).touch()\n"
++        "time.sleep(30)\n"
++    )
++    master, slave = os.openpty()
++    try:
++        with _start_relay(state_file, [sys.executable, "-c", child_script], slave) as process:
++            _wait_for_file(ready, process)
++            assert process.stdout is not None
++            # Like a closed pane: the relay's next forward fails while the child is still writing.
++            process.stdout.close()
++            process.send_signal(signal.SIGHUP)
++            try:
++                process.wait(timeout=10)
++            except subprocess.TimeoutExpired:
++                pytest.fail("relay stayed alive after its terminal went away")
++        assert finished.exists(), "child was killed before its exit output drained"
++        assert not state_file.exists()
++    finally:
++        os.close(master)
++        os.close(slave)
++
++
++@pytest.mark.parametrize("reapable", ["after-master-close", "never"])
++def test_relay_closes_the_pty_before_waiting_for_its_child(tmp_path: Path, reapable: str) -> None:
++    """A child stuck exiting while the PTY master is open cannot keep the relay alive."""
++    state_file = tmp_path / "status.json"
++    ready = tmp_path / "ready"
++    # Model macOS holding an exiting child whose tty output is undrained: the child is
++    # not reapable until the relay closes the PTY master, or ever. Fork, PTY and child are real.
++    held = "True" if reapable == "never" else "masters"
++    wrapper = (
++        "import os, pty, time\n"
++        "from omnigent.terminals.program_status import main\n"
++        "fork, close, waitpid = pty.fork, os.close, os.waitpid\n"
++        "masters = set()\n"
++        "def tracked_fork():\n"
++        "    pid, master = fork()\n"
++        "    if pid:\n"
++        "        masters.add(master)\n"
++        "    return pid, master\n"
++        "def tracked_close(fd):\n"
++        "    masters.discard(fd)\n"
++        "    close(fd)\n"
++        "def held_waitpid(pid, options):\n"
++        f"    if {held}:\n"
++        "        if options & os.WNOHANG:\n"
++        "            return 0, 0\n"
++        "        time.sleep(3600)\n"
++        "    return waitpid(pid, options)\n"
++        "pty.fork, os.close, os.waitpid = tracked_fork, tracked_close, held_waitpid\n"
++        "main()\n"
++    )
++    command = [
++        sys.executable,
++        "-c",
++        f"import time; from pathlib import Path; Path({str(ready)!r}).touch(); time.sleep(30)",
++    ]
++    master, slave = os.openpty()
++    try:
++        with _start_relay(state_file, command, slave, wrapper) as process:
++            _wait_for_file(ready, process)
++            process.send_signal(signal.SIGTERM)
++            try:
++                output, _ = process.communicate(timeout=15)
++            except subprocess.TimeoutExpired:
++                pytest.fail("relay blocked waiting for a child it could not reap")
++            assert b"Traceback" not in output, output
++            # The child died of SIGTERM; only a child never reaped reports a substitute SIGKILL.
++            expected = signal.SIGTERM if reapable == "after-master-close" else signal.SIGKILL
++            assert process.returncode == -expected, output
++            assert not state_file.exists()
++    finally:
++        os.close(master)
++        os.close(slave)
++
++
+ def test_backed_up_input_reaches_the_child_intact(tmp_path: Path) -> None:
+     """Input and a query reply queued while the child is not reading arrive once, in order."""
+     ready = tmp_path / "ready"
