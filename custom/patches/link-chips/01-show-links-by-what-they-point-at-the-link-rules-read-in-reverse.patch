@@ -1,0 +1,1605 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Fri, 4 Dec 2026 10:00:04 +0000
+Subject: [PATCH] feat(web): show links by what they point at, the link rules
+ read in reverse
+
+A link label's chip says only "L1", the Links list says only a host, and
+a pull request URL in prose reads as a long address, while the same pull
+request written as "PR #84" is a short link. People have to open a chip
+to learn what it points at.
+
+One resolver (web/src/lib/linkTargets.ts) now says what a URL is, using
+the user's link rules in reverse: the git rule for the link's host gives
+"PR #84", "!12" or "issue #7" in the session's own repository and
+"owner/repo#84" or "group/project!12" elsewhere; an enabled url rule gives
+the reference it links ("BST-2135"), accepted only when running the rule
+forward gives the same URL back; the session rule gives "session:<id>".
+Claude artifacts are "Artifact"; any other page is its host and title.
+linkRules.ts gains the reverse readers (parseGitPagePath,
+gitReferenceForUrl, urlRuleReverser) next to the forward ones they
+mirror, and LinkRulesScope provides the resolver beside the matchers.
+
+Every place a link item appears uses it:
+
+- a link label's chip, outside the message that pins it, shows the label
+  as a small tag and then the target: "L1 | PR #84" with the pull request
+  icon, or the page's title for an artifact or another page;
+- a bare URL an open link label pins shows as that label's chip;
+- rows in the Links list and the links of stored items show the kind's
+  icon, the title, then the reference or host; a stored link item's card
+  shows its target with the full URL under it;
+- links in prose that the rules know keep the link colour and gain their
+  kind's icon (upstream already does this for GitHub pull requests), and a
+  bare URL of that kind shows its reference. Other links are unchanged.
+
+Agents keep writing [L1]: no new syntax, and no server change.
+
+Local only: it builds on link-rules, open-items-links-compact and the open
+items series, none of which is upstream.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ docs/chat-item-labels.md                      |   5 +-
+ docs/chat-link-rules.md                       |  36 ++-
+ docs/open-items.md                            |   5 +-
+ feature-map/preferences.md                    |   2 +
+ .../blocks/ChatMarkdown.linkChips.test.tsx    | 186 +++++++++++++
+ .../blocks/ChatMarkdown.linkRules.test.tsx    |   2 +-
+ .../blocks/ChatMarkdown.storedItems.test.tsx  |   9 +-
+ web/src/components/blocks/ChatMarkdown.tsx    | 131 +++++++++-
+ web/src/components/chat/LinkRulesScope.tsx    |  16 +-
+ web/src/components/chat/LinkTarget.tsx        | 113 ++++++++
+ .../chat/SessionItemsButton.test.tsx          |  57 +++-
+ .../components/chat/SessionItemsButton.tsx    |  13 +-
+ .../chat/StoredOpenItemsPanel.test.tsx        |   3 +-
+ .../components/chat/StoredOpenItemsPanel.tsx  |   8 +-
+ web/src/lib/linkRules.ts                      | 134 ++++++++++
+ web/src/lib/linkTargets.test.ts               | 246 ++++++++++++++++++
+ web/src/lib/linkTargets.ts                    | 191 ++++++++++++++
+ web/src/lib/sessionLinks.ts                   |   5 +-
+ 18 files changed, 1130 insertions(+), 32 deletions(-)
+ create mode 100644 web/src/components/blocks/ChatMarkdown.linkChips.test.tsx
+ create mode 100644 web/src/components/chat/LinkTarget.tsx
+ create mode 100644 web/src/lib/linkTargets.test.ts
+ create mode 100644 web/src/lib/linkTargets.ts
+
+diff --git a/docs/chat-item-labels.md b/docs/chat-item-labels.md
+index 969635d107d1c4335d3f8dcb972cef7cbfea1f54..f77a0ee4c0517ca3d684039fb78833f5176c5649 100644
+--- a/docs/chat-item-labels.md
++++ b/docs/chat-item-labels.md
+@@ -68,7 +68,10 @@ you or the agent write them.
+   opening the way a link in chat does. Pinned links come first, in the order
+   they were pinned: a link label (`[L1]`, `[L2]`), written by the agent or by
+   you, pins the first link in its own block under its bold title, and its chip
+-  previews that block like any item. Then come the pages the agent's messages
++  previews that block like any item. Outside that block a link label's chip
++  shows what it points at, `L1 │ PR #84`, and a bare URL it pins shows as the
++  same chip; each row shows its title then the reference or host, as
++  [link rules show links](chat-link-rules.md#how-links-show). Then come the pages the agent's messages
+   link to at `https://claude.ai/artifact/…` or `https://claude.ai/code/artifact/…`,
+   collected without the agent doing anything: one row per page, newest mention
+   first, titled by the newest link text written for it. A link written as a
+diff --git a/docs/chat-link-rules.md b/docs/chat-link-rules.md
+index a220a36030126c371361aa4ab08df7d3e6d79473..de28ab9b502328291feedf235f1b7087ff038ed0 100644
+--- a/docs/chat-link-rules.md
++++ b/docs/chat-link-rules.md
+@@ -25,7 +25,8 @@ rules, in every open session.
+ Rules apply to agent and user messages alike, after item labels (`[Q2]`) and
+ file links have been found, and never inside links, inline code, code blocks
+ or raw HTML. Where two rules match overlapping text, the match that starts
+-first wins, then the rule listed first. A link's tooltip names its rule.
++first wins, then the rule listed first. A link's tooltip names its rule and
++its address.
+ A bare `#1234` is not a rule's to link: it stays with Omnigent's built-in
+ pull request links, which link it only to a pull request the session already
+ links (one on its Pull Requests panel, when exactly one has that number) and
+@@ -45,6 +46,39 @@ again.
+ A message that rendered before the rules or the session's repository loaded
+ renders again once they arrive.
+ 
++### How links show
++
++The rules also work in reverse, to show what a link points at. Wherever the
++chat shows a link, a URL one of your rules would produce is shown as the
++reference the rule links, with an icon for its kind:
++
++| Link | Shows as |
++| --- | --- |
++| A pull or merge request in the session's repository | `PR #84` (GitHub), `!12` (GitLab, Azure DevOps), with a pull request icon |
++| An issue or work item in the session's repository | `issue #7`, or `work item #5` on Azure DevOps, with an issue icon |
++| A pull request or issue elsewhere | `owner/repo#84` (GitHub), `group/project!12` or `group/project#3` (GitLab), `repo!12` (Azure DevOps) |
++| A page a `url` rule links | The reference it was written as, such as `BST-2135`, with a `#` icon |
++| A session (`session` rule) | `session:<first characters of the id>…`, with a message icon |
++| `https://claude.ai/artifact/…` | The page's title, else `Artifact` |
++| Anything else | The page's title, else its host and the start of its path |
++
++Only the `git` rule for the link's host (or the session's rule, on the
++session's own host) and enabled `url` rules are read this way; with a rule off,
++its links show as any other page. A `url` rule is read back only when running
++it forward on the reference gives the same URL, and a raw regex only through
++`{0}`. The tooltip says who serves the page and its full address.
++
++- **In messages**, a link the rules know (whether a rule made it or it was
++  written out) keeps the link colour and gains its kind's icon; written as a
++  bare URL, it shows the reference instead of the address. Other links are
++  left as written.
++- **Link labels** (`[L1]`, see [item labels](chat-item-labels.md#what-the-chat-shows))
++  show as chips with the label as a small tag and the target after it:
++  `L1 │ PR #84`, `L2 │ Release checklist`. A bare URL that an open link label
++  pins shows as that label's chip, except in the message that pins it.
++- **The Links list** and stored link items show the kind's icon, the title,
++  then the reference or the host, unless the title already says it.
++
+ ### Git references
+ 
+ The session's repository comes from its git info (the Pull Requests panel's
+diff --git a/docs/open-items.md b/docs/open-items.md
+index 91f41fdc333714bc50fe7f33349c9dbd1535163d..1b4e0c0f866e58ad65102c016d485c48955be96b 100644
+--- a/docs/open-items.md
++++ b/docs/open-items.md
+@@ -137,8 +137,9 @@ stays current as the agent raises and closes them.
+   does not hold are skipped.
+ - **The item card:** a stored item's chip opens a card that leads with the
+   item as the store holds it: when it was raised, its title, its URL for a
+-  link item (as a link that opens the way the Links list does), its detail and
+-  links. Then come its thread from the store (your comments and the agent's
++  link item (as a link that opens the way the Links list does, shown the way
++  [link rules show links](chat-link-rules.md#how-links-show), with the full
++  address under it), its detail and links. Then come its thread from the store (your comments and the agent's
+   replies, each once) and how it was closed, the resolution left out when it
+   only repeats the last reply, then your pending replies and the reply box,
+   and last, folded under **In the conversation**, the chat block where its
+diff --git a/feature-map/preferences.md b/feature-map/preferences.md
+index 884111e1468be41986d44d78898264aa33e7d7bc..e4deaf9efc010995c1145e6f1abf79c6df454b45 100644
+--- a/feature-map/preferences.md
++++ b/feature-map/preferences.md
+@@ -29,6 +29,8 @@ local; automatic client sync and shared/machine scope controls remain deferred.
+   defaults by `GET`/`PUT /v1/link-rules`, edited in Settings → General → Chat
+   links and applied to every chat message. Agents change them with
+   `sys_link_rules` after the user approves, and are told the active syntaxes.
++  The same rules, read in reverse, show where links point: `PR #84` with a
++  pull request icon in prose, in link-label chips and in the Links list.
+ 
+ - `configuration-copy`: review, save, show and import model defaults, harness
+   selection/arguments and launcher plugin opt-outs; preserve local-only values.
+diff --git a/web/src/components/blocks/ChatMarkdown.linkChips.test.tsx b/web/src/components/blocks/ChatMarkdown.linkChips.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..0403b2ba8fab1cf9525689cad22c789794c7709b
+--- /dev/null
++++ b/web/src/components/blocks/ChatMarkdown.linkChips.test.tsx
+@@ -0,0 +1,186 @@
++// Links in chat show what they point at: a link label's chip shows the pinned
++// page's target, a bare URL a label pins shows as that chip, and links the
++// rules know carry their kind's icon.
++
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, render, screen, within } from "@testing-library/react";
++import { MemoryRouter } from "react-router-dom";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import {
++  ItemLabelIndexContext,
++  ItemLabelMessageContext,
++  ItemLabelSessionContext,
++  buildItemLabelIndex,
++  itemLabelsIn,
++  struckItemLabelsIn,
++  type ItemLabelSource,
++} from "@/lib/itemLabels";
++import {
++  LinkRuleMatchersContext,
++  compileLinkRules,
++  type LinkRule,
++  type SessionGitRepository,
++} from "@/lib/linkRules";
++import { LinkTargetResolverContext, createLinkTargetResolver } from "@/lib/linkTargets";
++import { FilePathAwareMessageResponse } from "./ChatMarkdown";
++
++const GITHUB: LinkRule = {
++  name: "GitHub",
++  kind: "git",
++  provider: "github",
++  host: "github.com",
++  pattern: "",
++  url: null,
++  enabled: true,
++};
++const JIRA: LinkRule = {
++  name: "Jira",
++  kind: "url",
++  pattern: "BST-{num}",
++  url: "https://jira.example.com/browse/BST-{num}",
++  enabled: true,
++};
++const RULES = [GITHUB, JIRA];
++const SESSION: SessionGitRepository = {
++  provider: "github",
++  origin: "https://github.com",
++  repository: "acme/app",
++  pullNumbers: new Set(),
++};
++const PR_URL = "https://github.com/acme/app/pull/84";
++const MATCHERS = compileLinkRules(RULES, SESSION);
++const RESOLVER = createLinkTargetResolver(RULES, SESSION);
++
++const message = (messageId: string, text: string): ItemLabelSource => ({
++  messageId,
++  role: "assistant",
++  text,
++});
++const PINS = message(
++  "m1",
++  `[L1] **Login fix** ${PR_URL}\n\n[L2] **Release checklist** https://example.com/checklist`,
++);
++
++beforeEach(() => {
++  vi.stubGlobal(
++    "fetch",
++    vi.fn(async () => new Response("{}", { status: 404 })),
++  );
++});
++
++afterEach(() => {
++  cleanup();
++  vi.unstubAllGlobals();
++});
++
++function renderIn(messageId: string, markdown: string, sources: ItemLabelSource[] = [PINS]) {
++  const index = buildItemLabelIndex(
++    sources.map((source) => ({
++      source,
++      labels: itemLabelsIn(source.text),
++      struck: struckItemLabelsIn(source.text),
++    })),
++  );
++  return render(
++    <QueryClientProvider client={new QueryClient()}>
++      <MemoryRouter initialEntries={["/c/conv_1"]}>
++        <ItemLabelSessionContext.Provider value="conv_1">
++          <ItemLabelIndexContext.Provider value={index}>
++            <ItemLabelMessageContext.Provider value={messageId}>
++              <LinkRuleMatchersContext.Provider value={MATCHERS}>
++                <LinkTargetResolverContext.Provider value={RESOLVER}>
++                  <FilePathAwareMessageResponse>{markdown}</FilePathAwareMessageResponse>
++                </LinkTargetResolverContext.Provider>
++              </LinkRuleMatchersContext.Provider>
++            </ItemLabelMessageContext.Provider>
++          </ItemLabelIndexContext.Provider>
++        </ItemLabelSessionContext.Provider>
++      </MemoryRouter>
++    </QueryClientProvider>,
++  );
++}
++
++const linkKind = (element: Element) =>
++  element.querySelector("[data-link-kind]")?.getAttribute("data-link-kind");
++
++describe("link label chips", () => {
++  it("show the pinned pull request as its reference, with the label as a tag", async () => {
++    renderIn("m2", "Merged [L1] after review.");
++    const chip = await screen.findByRole("button", { name: "Show link L1, PR #84" });
++    expect(chip.getAttribute("data-link-chip")).toBe("L1");
++    expect(chip.textContent).toBe("L1PR #84");
++    expect(within(chip).getByText("L1").className).toContain("font-mono");
++    expect(linkKind(chip)).toBe("request");
++  });
++
++  it("show another page by its title, with the page icon", async () => {
++    renderIn("m2", "Tick off [L2] before the release.");
++    const chip = await screen.findByRole("button", { name: "Show link L2, Release checklist" });
++    expect(linkKind(chip)).toBe("web");
++  });
++
++  it("keep the plain badge in the message that pins the link", async () => {
++    renderIn("m1", PINS.text);
++    const badge = await screen.findAllByRole("button", { name: /Show item L/ });
++    expect(badge.map((chip) => chip.textContent)).toEqual(["L1", "L2"]);
++    expect(screen.queryByRole("button", { name: /Show link/ })).toBeNull();
++  });
++
++  it("strike a closed link's chip", async () => {
++    const closing = message("m3", "~~[L1]~~ merged.");
++    renderIn("m4", "As said, [L1].", [PINS, closing]);
++    const chip = await screen.findByRole("button", { name: "Show link L1, PR #84 (closed)" });
++    expect(chip.className).toContain("line-through");
++  });
++});
++
++describe("bare URLs a label pins", () => {
++  it("show as the label's chip in a later message", async () => {
++    renderIn("m2", `CI is green on ${PR_URL} now.`);
++    const chip = await screen.findByRole("button", { name: "Show link L1, PR #84" });
++    expect(chip.textContent).toBe("L1PR #84");
++    expect(screen.queryByRole("link", { name: PR_URL })).toBeNull();
++  });
++
++  it("stay links in the message that pins them, and when written with their own text", async () => {
++    renderIn("m1", PINS.text);
++    expect(await screen.findByRole("link", { name: /PR #84/ })).toBeTruthy();
++    cleanup();
++
++    renderIn("m2", `See [the fix](${PR_URL}).`);
++    const link = await screen.findByRole("link", { name: /the fix/ });
++    expect(link.getAttribute("href")).toBe(PR_URL);
++    expect(screen.queryByRole("button", { name: /Show link/ })).toBeNull();
++  });
++});
++
++describe("links in prose", () => {
++  it("carry their kind's icon in the link colour, not a pill", async () => {
++    renderIn(
++      "m2",
++      "Fixed in PR #84, tracked as BST-2135; [the fix](https://github.com/acme/app/pull/84).",
++    );
++    const pull = await screen.findByRole("link", { name: /PR #84/ });
++    expect(linkKind(pull)).toBe("request");
++    expect(pull.getAttribute("title")).toBe(`GitHub · ${PR_URL}`);
++    expect(pull.className).toContain("text-link");
++    expect(pull.className).not.toContain("rounded");
++
++    const ticket = screen.getByRole("link", { name: /BST-2135/ });
++    expect(linkKind(ticket)).toBe("rule");
++    expect(ticket.getAttribute("title")).toBe("Jira · https://jira.example.com/browse/BST-2135");
++    expect(linkKind(screen.getByRole("link", { name: /the fix/ }))).toBe("request");
++  });
++
++  it("write a bare URL a rule knows as its reference, and leave other pages alone", async () => {
++    renderIn(
++      "m2",
++      "Opened https://jira.example.com/browse/BST-7 and https://example.com/page.",
++      [],
++    );
++    const ticket = await screen.findByRole("link", { name: /BST-7/ });
++    expect(ticket.textContent?.trim()).toBe("BST-7");
++    const page = screen.getByRole("link", { name: "https://example.com/page" });
++    expect(linkKind(page)).toBeUndefined();
++  });
++});
+diff --git a/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx b/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
+index 83f2ce345f882a4731228b96ef0b48efcabe927b..c4f9026bdd560d43563262134f2dacea68d3200e 100644
+--- a/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
++++ b/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
+@@ -237,7 +237,7 @@ describe("chat link rules", () => {
+ 
+   it("opens a session reference in the app at the message", async () => {
+     renderMarkdown("See session:abc123def/resp_9 for context.", [SESSION_RULE]);
+-    const link = await screen.findByText("session:abc123def/resp_9", { selector: "a" });
++    const link = await screen.findByRole("link", { name: /session:abc123def\/resp_9/ });
+     expect(link.getAttribute("href")).toBe("/c/abc123def?message=resp_9");
+     fireEvent.click(link);
+     expect(screen.getByTestId("location").textContent).toBe("/c/abc123def?message=resp_9");
+diff --git a/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx b/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx
+index e80f2dfd95dc5923cdb2b2b3349453d23f8f14c7..a49de1d39ab1f158ac563b155b15c4498f2b8d06 100644
+--- a/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx
++++ b/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx
+@@ -131,15 +131,18 @@ describe("a stored item's chip", () => {
+       }),
+     ]);
+     renderChip("Read the drafts on [L1].", index);
+-    fireEvent.click(await screen.findByRole("button", { name: /Show item L1/ }));
++    // A link label's chip names the page it pins.
++    fireEvent.click(await screen.findByRole("button", { name: /Show link L1, Upstream drafts/ }));
+ 
+     const summary = await screen.findByTestId("stored-item-summary");
+     expect(summary.textContent).toContain("Upstream drafts");
+-    const link = within(summary).getByRole("link", { name: "https://claude.ai/artifact/abc" });
++    expect(summary.textContent).toContain("https://claude.ai/artifact/abc");
++    const link = within(summary).getByRole("link", { name: "Artifact" });
+     expect((link as HTMLAnchorElement).href).toBe("https://claude.ai/artifact/abc");
+     expect((link as HTMLAnchorElement).target).toBe("_blank");
+     // The card's age is when the item was raised in the store.
+-    expect(screen.getByText(/L1/, { selector: "span.font-mono" }).parentElement?.textContent).toBe(
++    const labels = screen.getAllByText("L1", { selector: "span.font-mono" });
++    expect(labels.map((label) => label.parentElement?.textContent)).toContain(
+       "L1 · Raised 11h ago",
+     );
+     const context = screen.getByTestId("item-chat-context") as HTMLDetailsElement;
+diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
+index 4174939360fc0b1bb1d4f90393599356002c940d..26ab718244aea34bfec562b21b91b997bd2ad749 100644
+--- a/web/src/components/blocks/ChatMarkdown.tsx
++++ b/web/src/components/blocks/ChatMarkdown.tsx
+@@ -82,6 +82,13 @@ import {
+ } from "@/lib/itemCommentDrafts";
+ import { ItemReplyBox, type ItemReplyBoxHandle } from "@/components/chat/ItemReplyBox";
+ import { ItemReplyCloseToggle } from "@/components/chat/ItemReplyCloseToggle";
++import {
++  LinkTargetBadge,
++  LinkTargetIcon,
++  TitledLinkTarget,
++  linkTargetTitle,
++  useLinkTarget,
++} from "@/components/chat/LinkTarget";
+ import { getCurrentAuthorId } from "@/lib/identity";
+ import { SessionImage } from "@/components/SessionImage";
+ import { Button } from "@/components/ui/button";
+@@ -95,6 +102,12 @@ import {
+   remarkLinkRules,
+   type ParkedReference,
+ } from "@/lib/linkRules";
++import {
++  isReferenceTarget,
++  linkItemPage,
++  linkItemPinning,
++  linkTargetText,
++} from "@/lib/linkTargets";
+ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+ import { keyedAttachments } from "@/lib/blocks";
+ import { StoredItemThread } from "@/components/chat/StoredItemThread";
+@@ -359,11 +372,23 @@ function githubPullRequest(href: string | undefined): string | null {
+   }
+ }
+ 
+-function PullRequestLinkLabel({ children }: { children: React.ReactNode }) {
++function PullRequestLinkLabel({
++  children,
++  icon,
++}: {
++  children: React.ReactNode;
++  /** In place of the pull request icon, for another kind of link. */
++  icon?: React.ReactNode;
++}) {
+   const words = typeof children === "string" ? children.match(/^(\S+)([\s\S]*)$/) : null;
+   const prefix = (
+     <>
+-      <GitPullRequestIcon aria-hidden="true" className="inline-block size-[1em] align-[-0.125em]" />
++      {icon ?? (
++        <GitPullRequestIcon
++          aria-hidden="true"
++          className="inline-block size-[1em] align-[-0.125em]"
++        />
++      )}
+       {"\u00a0"}
+       {words?.[1]}
+     </>
+@@ -442,6 +467,9 @@ function WorkspaceFileLink({
+   // Scopes the desktop in-app browser route to this conversation's view.
+   const conversationId = useFileViewerConversationId();
+   const { root, home } = useWorkspacePaths();
++  // A link the user's link rules know (or an artifact) carries its kind's icon.
++  const linkTarget = useLinkTarget(typeof href === "string" ? href : null);
++  const knownTarget = linkTarget?.kind === "web" ? null : linkTarget;
+ 
+   if (!path) {
+     const pullRequestRef = parsePullRequestRefHref(href);
+@@ -479,7 +507,11 @@ function WorkspaceFileLink({
+       <a
+         href={rebased}
+         className={cn(STREAMDOWN_LINK_CLASS, className)}
+-        title={title ?? (pullRequest || video ? rebased : undefined)}
++        title={
++          knownTarget
++            ? linkTargetTitle(knownTarget)
++            : (title ?? (pullRequest || video ? rebased : undefined))
++        }
+         data-streamdown="link"
+         {...props}
+         onClick={
+@@ -491,7 +523,13 @@ function WorkspaceFileLink({
+               }
+         }
+       >
+-        {pullRequest ? (
++        {knownTarget ? (
++          <PullRequestLinkLabel icon={<LinkTargetIcon target={knownTarget} />}>
++            {children === href && isReferenceTarget(knownTarget)
++              ? linkTargetText(knownTarget)
++              : children}
++          </PullRequestLinkLabel>
++        ) : pullRequest ? (
+           <PullRequestLinkLabel>{children === href ? pullRequest : children}</PullRequestLinkLabel>
+         ) : (
+           children
+@@ -832,6 +870,10 @@ function citesSamePlace(
+ const ITEM_LABEL_BADGE_CLASS =
+   "inline-flex items-baseline rounded border border-border bg-muted px-1 font-mono text-[0.85em] leading-snug";
+ const ITEM_LABEL_CLOSED_CLASS = "line-through opacity-60";
++// A link label's chip: the label as a small tag, then the link's target in the body font.
++const LINK_CHIP_CLASS = "max-w-full items-center gap-1 align-baseline font-sans";
++const LINK_CHIP_LABEL_CLASS =
++  "border-r border-border pr-1 font-mono text-[0.9em] text-muted-foreground";
+ // Same amber as the draft dot and message highlight, for items the latest reply mentions.
+ const ITEM_LABEL_RECENT_CLASS = "border-warning/60 bg-warning/15";
+ 
+@@ -974,7 +1016,8 @@ function StoredItemLink({ href, children }: { href: string; children: React.Reac
+       href={href}
+       target="_blank"
+       rel="noopener noreferrer"
+-      className="break-all text-link hover:underline"
++      title={href}
++      className="flex min-w-0 text-link hover:underline"
+       onClick={(event) => followLinkWithPopupFallback(event, href, sessionId ?? undefined)}
+     >
+       {children}
+@@ -982,6 +1025,17 @@ function StoredItemLink({ href, children }: { href: string; children: React.Reac
+   );
+ }
+ 
++/** A stored link as chips and the Links list show it; the URL as written when it isn't http(s). */
++export function StoredLinkTarget({ href, title }: { href: string; title?: string | null }) {
++  const target = useLinkTarget(href);
++  if (!target) return title ?? href;
++  return title ? (
++    <TitledLinkTarget target={target} title={title} />
++  ) : (
++    <LinkTargetBadge target={target} />
++  );
++}
++
+ /** A stored item as the store holds it: its title, its link, its detail and its links. */
+ function StoredItemSummary({ item, messageId }: { item: StoredOpenItem; messageId: string }) {
+   const url = item.url ? parseHttpUrl(item.url) : null;
+@@ -990,7 +1044,14 @@ function StoredItemSummary({ item, messageId }: { item: StoredOpenItem; messageI
+   return (
+     <div className="flex flex-col gap-1.5" data-testid="stored-item-summary">
+       {title && !(url && /^https?:\/\//i.test(title)) && <p className="font-medium">{title}</p>}
+-      {url && <StoredItemLink href={url.href}>{url.href}</StoredItemLink>}
++      {url && (
++        <div className="flex min-w-0 flex-col gap-0.5">
++          <StoredItemLink href={url.href}>
++            <StoredLinkTarget href={url.href} />
++          </StoredItemLink>
++          <span className="break-all text-xs text-muted-foreground">{url.href}</span>
++        </div>
++      )}
+       {detail && detail !== title && (
+         <ItemLabelMessageContext.Provider value={messageId}>
+           <FilePathAwareMessageResponse>{detail}</FilePathAwareMessageResponse>
+@@ -1000,7 +1061,9 @@ function StoredItemSummary({ item, messageId }: { item: StoredOpenItem; messageI
+         <ul className="flex flex-col gap-0.5">
+           {item.links.map((link) => (
+             <li key={link.url}>
+-              <StoredItemLink href={link.url}>{link.label ?? link.url}</StoredItemLink>
++              <StoredItemLink href={link.url}>
++                <StoredLinkTarget href={link.url} title={link.label} />
++              </StoredItemLink>
+             </li>
+           ))}
+         </ul>
+@@ -1254,12 +1317,34 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
+   const sessionId = useContext(ItemLabelSessionContext);
+   const draftCounts = useItemCommentDraftCounts(sessionId);
+   const item = index?.enabled ? index.items.get(label) : undefined;
++  const page = item ? linkItemPage(item) : null;
++  const target = useLinkTarget(page?.href);
+ 
+   if (!item) return children;
+   const closed = item.closedBy !== null;
+   const draftCount = draftCounts.get(label) ?? 0;
+   const commentCount = item.comments.length;
+   const defining = item.source.messageId === messageId;
++  if (page && target && !defining) {
++    const text = linkTargetText(target, page.title);
++    return (
++      <ItemLabelPopover item={item} openOnHover>
++        <button
++          type="button"
++          aria-label={itemLabelChipName(label, closed, commentCount, draftCount).replace(
++            `Show item ${label}`,
++            `Show link ${label}, ${text}`,
++          )}
++          data-link-chip={label}
++          className={cn(itemLabelChipClass(closed), LINK_CHIP_CLASS)}
++        >
++          <span className={LINK_CHIP_LABEL_CLASS}>{label}</span>
++          <LinkTargetBadge target={target} title={page.title} className="max-w-[16rem]" />
++          <ItemLabelChipMarks commentCount={commentCount} draftCount={draftCount} />
++        </button>
++      </ItemLabelPopover>
++    );
++  }
+   return (
+     <ItemLabelPopover item={item} openOnHover>
+       <button
+@@ -1296,6 +1381,7 @@ const parkedPullRequestRef: ParkedReference = (url) => {
+  */
+ function SessionReferenceLink({ href, children }: { href: string; children: React.ReactNode }) {
+   const linkRulesActive = useContext(LinkRuleMatchersContext).length > 0;
++  const target = useLinkTarget(href);
+   const reference = parseSessionReference(href);
+   if (!linkRulesActive || reference === null) return children;
+   const query = reference.messageId
+@@ -1308,7 +1394,13 @@ function SessionReferenceLink({ href, children }: { href: string; children: Reac
+       data-streamdown="link"
+       title={reference.messageId ? "Open the message in its session" : "Open the session"}
+     >
+-      {children}
++      {target ? (
++        <PullRequestLinkLabel icon={<LinkTargetIcon target={target} />}>
++          {children}
++        </PullRequestLinkLabel>
++      ) : (
++        children
++      )}
+     </Link>
+   );
+ }
+@@ -1328,7 +1420,28 @@ function ChatMarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a"
+   if (props.href?.startsWith(SESSION_REFERENCE_HREF_PREFIX)) {
+     return <SessionReferenceLink href={props.href}>{props.children}</SessionReferenceLink>;
+   }
+-  return <MarkdownLink {...props} />;
++  return <PinnedRawLink {...props} />;
++}
++
++/** The text of a link written as a bare URL, or null for a link with its own text. */
++function rawUrlText(children: React.ReactNode, href: string | undefined): string | null {
++  const text = Array.isArray(children) && children.length === 1 ? children[0] : children;
++  if (typeof text !== "string" || !href) return null;
++  return parseHttpUrl(text)?.href === parseHttpUrl(href)?.href ? text : null;
++}
++
++/**
++ * A bare URL that a link label pins shows as that label's chip, outside the
++ * message that pins it; any other link renders as {@link MarkdownLink}.
++ */
++function PinnedRawLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
++  const index = useContext(ItemLabelIndexContext);
++  const messageId = useContext(ItemLabelMessageContext);
++  const link = <MarkdownLink {...props} />;
++  const raw = index?.enabled ? rawUrlText(props.children, props.href) : null;
++  const item = raw !== null && index && props.href ? linkItemPinning(index, props.href) : null;
++  if (!item || item.source.messageId === messageId) return link;
++  return <ItemLabelChip label={item.label}>{link}</ItemLabelChip>;
+ }
+ 
+ // Markdown images open in the shared lightbox on click, matching uploaded and
+diff --git a/web/src/components/chat/LinkRulesScope.tsx b/web/src/components/chat/LinkRulesScope.tsx
+index 02e55e65c27d10313a220c603d86adaf0a91463a..eca42a6dcb70b9f9941f078c778161c87fe55240 100644
+--- a/web/src/components/chat/LinkRulesScope.tsx
++++ b/web/src/components/chat/LinkRulesScope.tsx
+@@ -10,6 +10,7 @@ import {
+   LinkRuleMatchersContext,
+   type SessionGitRepository,
+ } from "@/lib/linkRules";
++import { LinkTargetResolverContext, createLinkTargetResolver } from "@/lib/linkTargets";
+ 
+ function originOf(url: string | null | undefined): string | null {
+   if (!url) return null;
+@@ -68,7 +69,10 @@ function useSessionGitRepository(sessionId: string | null): SessionGitRepository
+   }, [serialized]);
+ }
+ 
+-/** Compiles the user's link rules for the transcript of `sessionId`. */
++/**
++ * Compiles the user's link rules for the transcript of `sessionId`, and the
++ * same rules in reverse to show the links it carries.
++ */
+ export function LinkRulesScope({
+   sessionId,
+   children,
+@@ -82,7 +86,15 @@ export function LinkRulesScope({
+     () => compileLinkRules(settings?.rules ?? [], repository),
+     [settings, repository],
+   );
++  const resolveLinkTarget = useMemo(
++    () => createLinkTargetResolver(settings?.rules ?? [], repository, window.location.origin),
++    [settings, repository],
++  );
+   return (
+-    <LinkRuleMatchersContext.Provider value={matchers}>{children}</LinkRuleMatchersContext.Provider>
++    <LinkRuleMatchersContext.Provider value={matchers}>
++      <LinkTargetResolverContext.Provider value={resolveLinkTarget}>
++        {children}
++      </LinkTargetResolverContext.Provider>
++    </LinkRuleMatchersContext.Provider>
+   );
+ }
+diff --git a/web/src/components/chat/LinkTarget.tsx b/web/src/components/chat/LinkTarget.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..e576b5a4aaa728ef9bd7c49c0aad013c549464fe
+--- /dev/null
++++ b/web/src/components/chat/LinkTarget.tsx
+@@ -0,0 +1,113 @@
++import { useContext } from "react";
++import {
++  AppWindowIcon,
++  CircleDotIcon,
++  GitPullRequestIcon,
++  GlobeIcon,
++  HashIcon,
++  MessageSquareIcon,
++  type LucideIcon,
++} from "lucide-react";
++import {
++  LinkTargetResolverContext,
++  linkTargetTag,
++  linkTargetText,
++  type LinkTarget,
++  type LinkTargetKind,
++} from "@/lib/linkTargets";
++import { parseHttpUrl } from "@/lib/openLinkInApp";
++import { shortLinkName } from "@/lib/sessionLinks";
++import { cn } from "@/lib/utils";
++
++const ICONS: Record<LinkTargetKind, LucideIcon> = {
++  request: GitPullRequestIcon,
++  issue: CircleDotIcon,
++  session: MessageSquareIcon,
++  rule: HashIcon,
++  artifact: AppWindowIcon,
++  web: GlobeIcon,
++};
++
++/** The resolver of the transcript this renders in, or one that knows no rules. */
++export function useLinkTarget(href: string | null | undefined): LinkTarget | null {
++  const resolve = useContext(LinkTargetResolverContext);
++  return href ? resolve(href) : null;
++}
++
++/** The icon of a link's kind, sized to the text around it. */
++export function LinkTargetIcon({ target, className }: { target: LinkTarget; className?: string }) {
++  const Icon = ICONS[target.kind];
++  return (
++    <Icon
++      aria-hidden="true"
++      data-link-kind={target.kind}
++      className={cn("inline-block size-[1em] shrink-0 align-[-0.125em]", className)}
++    />
++  );
++}
++
++/** A link's hover text: who serves it and where it goes. */
++export function linkTargetTitle(target: LinkTarget): string {
++  return target.kind === "web" ? target.href : `${target.provider} · ${target.href}`;
++}
++
++/**
++ * A link target as a small badge, the look a link has in chips and lists: its
++ * icon and what it is (`PR #84`, `BST-2135`; an artifact or another page
++ * shows `title` when there is one).
++ */
++export function LinkTargetBadge({
++  target,
++  title,
++  className,
++}: {
++  target: LinkTarget;
++  title?: string | null;
++  className?: string;
++}) {
++  return (
++    <span
++      data-testid="link-target"
++      className={cn("inline-flex min-w-0 items-center gap-1 align-baseline", className)}
++    >
++      <LinkTargetIcon target={target} />
++      <span className="truncate">{linkTargetText(target, title)}</span>
++    </span>
++  );
++}
++
++/**
++ * A titled link as a row or list entry shows it: the kind's icon, the title,
++ * then the short tag (`PR #84`, `BST-2135`, `Artifact`, or another page's
++ * host) unless the title already says it. Without a title, or with only the
++ * short form of its URL as one, the link is named as a chip would name it.
++ */
++export function TitledLinkTarget({
++  target,
++  title,
++  className,
++}: {
++  target: LinkTarget;
++  title?: string | null;
++  className?: string;
++}) {
++  const url = parseHttpUrl(target.href);
++  const trimmed = title?.trim() ?? "";
++  const named = trimmed && (!url || trimmed !== shortLinkName(url)) ? trimmed : null;
++  const tag = linkTargetTag(target);
++  const showTag = named !== null && !named.toLowerCase().includes(tag.toLowerCase());
++  return (
++    <span
++      data-testid="titled-link-target"
++      className={cn("flex min-w-0 items-center gap-2", className)}
++    >
++      <LinkTargetIcon target={target} className="text-muted-foreground" />
++      <span className="truncate">{named ?? linkTargetText(target)}</span>
++      {/* The space is for the accessible name; on screen the gap spaces them. */}
++      {showTag && " "}
++      {showTag && (
++        <span className="max-w-[45%] shrink-0 truncate text-xs text-muted-foreground">{tag}</span>
++      )}
++    </span>
++  );
++}
+diff --git a/web/src/components/chat/SessionItemsButton.test.tsx b/web/src/components/chat/SessionItemsButton.test.tsx
+index 1ca3f184ba95beefd365897422c6b165c3ac1192..091fe5dd09371987653f50ec23556394f5d69e36 100644
+--- a/web/src/components/chat/SessionItemsButton.test.tsx
++++ b/web/src/components/chat/SessionItemsButton.test.tsx
+@@ -17,6 +17,11 @@ import {
+   type ItemLabelSource,
+ } from "@/lib/itemLabels";
+ import { requestItemComment } from "@/lib/itemCommentDrafts";
++import {
++  LinkTargetResolverContext,
++  createLinkTargetResolver,
++  type LinkTargetResolver,
++} from "@/lib/linkTargets";
+ import { collectSessionLinks } from "@/lib/sessionLinks";
+ import { TooltipProvider } from "@/components/ui/tooltip";
+ import { SessionItemsHeaderSlot, useSessionItemsHeaderHost } from "@/shell/SessionItemsHeaderSlot";
+@@ -53,7 +58,12 @@ function TranscriptItems({ sources }: { sources: ItemLabelSource[] }) {
+   );
+ }
+ 
+-function renderButton(texts: string[], labels: Session["labels"] = {}, header = true) {
++function renderButton(
++  texts: string[],
++  labels: Session["labels"] = {},
++  header = true,
++  resolveLinkTarget: LinkTargetResolver = createLinkTargetResolver([], null),
++) {
+   const queryClient = new QueryClient();
+   queryClient.setQueryData(["session", "conv_1"], { id: "conv_1", labels });
+   const sources = texts.map((text, position): ItemLabelSource => ({
+@@ -69,7 +79,9 @@ function renderButton(texts: string[], labels: Session["labels"] = {}, header =
+             {header && <SessionItemsHeaderSlot sessionId="conv_1" />}
+           </header>
+           <main data-testid="transcript">
+-            <TranscriptItems sources={sources} />
++            <LinkTargetResolverContext.Provider value={resolveLinkTarget}>
++              <TranscriptItems sources={sources} />
++            </LinkTargetResolverContext.Provider>
+           </main>
+         </TooltipProvider>
+       </MemoryRouter>
+@@ -152,6 +164,47 @@ describe("SessionItemsButton", () => {
+     expect(within(links).getByRole("button", { name: "Show link L1" })).toBeTruthy();
+   });
+ 
++  it("shows each link's target the way chips do: icon, title, then the reference or host", () => {
++    const resolver = createLinkTargetResolver(
++      [
++        {
++          name: "GitHub",
++          kind: "git",
++          provider: "github",
++          host: "github.com",
++          pattern: "",
++          url: null,
++          enabled: true,
++        },
++      ],
++      {
++        provider: "github",
++        origin: "https://github.com",
++        repository: "acme/app",
++        pullNumbers: new Set(),
++      },
++    );
++    const pull = "[L2] **Login fix** https://github.com/acme/app/pull/84";
++    const bare = "[L3] https://github.com/other/lib/issues/5";
++    renderButton([PIN, pull, bare, PUBLISHED], {}, true, resolver);
++    const links = within(openPanel()).getByTestId("session-links");
++    const rows = within(links).getAllByTestId("titled-link-target");
++    const kinds = rows.map((row) =>
++      row.querySelector("[data-link-kind]")?.getAttribute("data-link-kind"),
++    );
++    expect(kinds).toEqual(["web", "request", "issue", "artifact"]);
++    expect(rows.map((row) => row.textContent)).toEqual([
++      "Release checklist example.com",
++      "Login fix PR #84",
++      // Untitled: named by its reference, with no tag.
++      "other/lib#5",
++      "Patch catalog Artifact",
++    ]);
++    expect(within(links).getAllByRole("link")[1].getAttribute("title")).toBe(
++      "GitHub · https://github.com/acme/app/pull/84",
++    );
++  });
++
+   it("says what Links collects while there are none, and omits the tracker without items", () => {
+     renderButton([ITEMS, "Looking."]);
+     expect(within(openPanel()).getByTestId("session-links").textContent).toContain("[L1]");
+diff --git a/web/src/components/chat/SessionItemsButton.tsx b/web/src/components/chat/SessionItemsButton.tsx
+index 87a75ae5469a47e8843eeee121a0a2138eeb07c7..50f6e796b1bd921890c7a8829658614fec63016b 100644
+--- a/web/src/components/chat/SessionItemsButton.tsx
++++ b/web/src/components/chat/SessionItemsButton.tsx
+@@ -2,6 +2,7 @@ import { useContext, useEffect, useState } from "react";
+ import { createPortal } from "react-dom";
+ import { BookmarkIcon, ExternalLinkIcon, LinkIcon } from "lucide-react";
+ import { ItemLabelPopover, itemLabelChipClass } from "@/components/blocks/ChatMarkdown";
++import { TitledLinkTarget, linkTargetTitle, useLinkTarget } from "@/components/chat/LinkTarget";
+ import { trackedItems } from "@/components/chat/OpenItemsPanel";
+ import { SessionOpenItemsSection } from "@/components/chat/StoredOpenItemsPanel";
+ import { useSessionItemsIndex, useSessionOpenItemCount } from "@/hooks/useStoredOpenItems";
+@@ -21,6 +22,7 @@ import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
+ const PANEL_NAME = "Open items and links";
+ 
+ function LinkRow({ link, sessionId }: { link: SessionLink; sessionId: string | null }) {
++  const target = useLinkTarget(link.href);
+   return (
+     <li className="flex min-w-0 items-center">
+       {/* A pinned link's label previews where it was pinned, like any item. */}
+@@ -39,14 +41,15 @@ function LinkRow({ link, sessionId }: { link: SessionLink; sessionId: string | n
+         href={link.href}
+         target="_blank"
+         rel="noopener noreferrer"
+-        title={link.href}
++        title={target ? linkTargetTitle(target) : link.href}
+         className="flex min-w-0 flex-1 items-center gap-2 px-3 py-1.5 text-ui hover:bg-muted"
+         onClick={(event) => followLinkWithPopupFallback(event, link.href, sessionId ?? undefined)}
+       >
+-        <span className="truncate">{link.title}</span>
+-        <span className="shrink-0 text-xs text-muted-foreground">
+-          {new URL(link.href).hostname}
+-        </span>
++        {target ? (
++          <TitledLinkTarget target={target} title={link.title} className="flex-1" />
++        ) : (
++          <span className="truncate">{link.title}</span>
++        )}
+         <ExternalLinkIcon
+           className="ml-auto size-3 shrink-0 text-muted-foreground"
+           aria-hidden="true"
+diff --git a/web/src/components/chat/StoredOpenItemsPanel.test.tsx b/web/src/components/chat/StoredOpenItemsPanel.test.tsx
+index b48ec54c5a56b562b964f6f21e3f9817ed6c5279..0a85bf95e8512bdd637447460b0c2fefab09cde9 100644
+--- a/web/src/components/chat/StoredOpenItemsPanel.test.tsx
++++ b/web/src/components/chat/StoredOpenItemsPanel.test.tsx
+@@ -217,7 +217,8 @@ describe("the Open items panel on a server that stores them", () => {
+     expect(details.textContent).toContain("bob@example.com");
+     expect(details.textContent).toContain("Closed by the agent");
+     expect(details.textContent).toContain("Nightly batches");
+-    expect(within(details).getByRole("link", { name: "PR 1" })).toBeTruthy();
++    // Named by its label, then the page's host.
++    expect(within(details).getByRole("link", { name: "PR 1 example.com" })).toBeTruthy();
+ 
+     respondWith([storedItem("Q1", { topic: "cache" })]);
+     fireEvent.click(within(details).getByRole("button", { name: "Reopen" }));
+diff --git a/web/src/components/chat/StoredOpenItemsPanel.tsx b/web/src/components/chat/StoredOpenItemsPanel.tsx
+index e665c60f808ba01070a2f1f086774a7b6fd72a25..5940708b81878c9c5adf4df7aac8dbc9c77a6a83 100644
+--- a/web/src/components/chat/StoredOpenItemsPanel.tsx
++++ b/web/src/components/chat/StoredOpenItemsPanel.tsx
+@@ -3,6 +3,7 @@ import { ChevronRightIcon, MessageSquareDotIcon, XIcon } from "lucide-react";
+ import {
+   FilePathAwareMessageResponse,
+   ItemLabelPopover,
++  StoredLinkTarget,
+   itemLabelChipClass,
+ } from "@/components/blocks/ChatMarkdown";
+ import { OpenItemsPanel, useDismissedItems } from "@/components/chat/OpenItemsPanel";
+@@ -72,14 +73,15 @@ function StoredItemFacts({ item, messageId }: { item: StoredOpenItem; messageId:
+       {item.links.length > 0 && (
+         <ul className="flex flex-col gap-0.5">
+           {item.links.map((link) => (
+-            <li key={link.url} className="truncate">
++            <li key={link.url} className="min-w-0">
+               <a
+                 href={link.url}
+                 target="_blank"
+                 rel="noopener noreferrer"
+-                className="text-link hover:underline"
++                title={link.url}
++                className="flex min-w-0 text-link hover:underline"
+               >
+-                {link.label ?? link.url}
++                <StoredLinkTarget href={link.url} title={link.label} />
+               </a>
+             </li>
+           ))}
+diff --git a/web/src/lib/linkRules.ts b/web/src/lib/linkRules.ts
+index cb56786a728cac0be6a957b8545309cc41363a11..0975b05d187a95102068b5d3fac809a2e61dcb74 100644
+--- a/web/src/lib/linkRules.ts
++++ b/web/src/lib/linkRules.ts
+@@ -573,6 +573,102 @@ export function gitReferenceUrl(
+   }
+ }
+ 
++/** A page `gitReferenceUrl` links to, read back from its URL. */
++export interface GitPageReference {
++  kind: "issue" | "request";
++  /** As the URL has it: `owner/repo`, `group/sub/project`, `org/project/repo`, or `org/project` for an Azure work item. */
++  repository: string;
++  number: number;
++}
++
++const GIT_PAGE_PATHS: Readonly<Record<GitProviderId, readonly RegExp[]>> = {
++  github: [/^\/([^/]+\/[^/]+)\/(pull|issues)\/(\d{1,7})(?:\/[^?#]*)?$/],
++  gitlab: [/^\/((?:[^/]+\/){1,4}[^/]+)\/-\/(merge_requests|issues)\/(\d{1,7})(?:\/[^?#]*)?$/],
++  azure_devops: [
++    /^\/([^/]+\/[^/]+\/)_git\/([^/]+)\/(pullrequest)\/(\d{1,7})\/?$/,
++    /^\/([^/]+\/[^/]+)()\/_workitems\/(edit)\/(\d{1,7})\/?$/,
++  ],
++};
++
++function decodePath(path: string): string | null {
++  try {
++    return decodeURIComponent(path);
++  } catch {
++    return null;
++  }
++}
++
++/** The issue or pull request `pathname` names on `provider`: the inverse of {@link gitReferenceUrl}. */
++export function parseGitPagePath(
++  provider: GitProviderId,
++  pathname: string,
++): GitPageReference | null {
++  for (const pattern of GIT_PAGE_PATHS[provider]) {
++    const match = pattern.exec(pathname);
++    if (!match) continue;
++    // Azure splits the repository around `_git`; the others have one group for it.
++    const [repository, page, number] =
++      provider === "azure_devops"
++        ? [`${match[1]}${match[2]}`.replace(/\/$/, ""), match[3], match[4]]
++        : [match[1], match[2], match[3]];
++    const decoded = decodePath(repository);
++    if (decoded === null) return null;
++    const kind = page === "issues" || page === "edit" ? "issue" : "request";
++    return { kind, repository: decoded, number: Number(number) };
++  }
++  return null;
++}
++
++/**
++ * How the chat would write a reference to the git page `url`: the `git` rule
++ * for its host (or the session's, for the session's own host) read in
++ * reverse. In the session's repository `PR #84`, `!12`, `issue #7`; elsewhere
++ * the provider's qualified form, `owner/repo#84` or `group/project!12`. Null
++ * when no enabled rule covers the host or the page is not an issue or pull
++ * request.
++ */
++export function gitReferenceForUrl(
++  url: URL,
++  rules: readonly LinkRule[],
++  session: SessionGitRepository | null,
++): { provider: GitProviderId; page: GitPageReference; text: string } | null {
++  const errors = linkRuleErrors(rules);
++  const valid = rules.filter((_rule, index) => errors[index] === null);
++  const host = hostName(url.host);
++  const sessionHost = session === null ? null : originHost(session.origin);
++  const onSessionHost = sessionHost !== null && hostName(sessionHost) === host;
++  const listed = valid.find((rule) => rule.kind === "git" && hostName(rule.host ?? "") === host);
++  let rule: LinkRule | null = null;
++  if (listed) rule = listed.enabled ? listed : null;
++  else if (onSessionHost) rule = sessionGitRule(valid, session?.provider ?? null, sessionHost);
++  if (rule === null || !isGitProvider(rule.provider)) return null;
++  const provider = rule.provider;
++  const page = parseGitPagePath(provider, url.pathname);
++  if (page === null) return null;
++  const ownRepository = onSessionHost ? (session?.repository.toLowerCase() ?? null) : null;
++  const repository = page.repository.toLowerCase();
++  // An Azure work item belongs to a project, not to one of its repositories.
++  const same =
++    ownRepository !== null &&
++    (repository === ownRepository ||
++      (provider === "azure_devops" &&
++        page.kind === "issue" &&
++        ownRepository.startsWith(`${repository}/`)));
++  const request = page.kind === "request";
++  let text: string;
++  if (same && request) {
++    text = `${GIT_PROVIDERS[provider].requestPrefix === "#" ? "PR #" : "!"}${page.number}`;
++  } else if (same) {
++    text = `${provider === "azure_devops" ? "work item" : "issue"} #${page.number}`;
++  } else if (provider === "azure_devops") {
++    // Azure has no qualified notation: the repository's (or project's) own name.
++    text = `${page.repository.split("/").pop()}${request ? "!" : "#"}${page.number}`;
++  } else {
++    text = `${page.repository}${request ? GIT_PROVIDERS[provider].requestPrefix : "#"}${page.number}`;
++  }
++  return { provider, page, text };
++}
++
+ /**
+  * Whether a qualified reference outside GitHub's own host belongs to the
+  * session's provider: one with the provider's `!` marker does, and GitHub
+@@ -733,6 +829,44 @@ export function compileLinkRules(
+   return matchers;
+ }
+ 
++/**
++ * A `url` rule read in reverse: the reference a URL its template produces was
++ * written as, e.g. `BST-2135` for `https://jira.example.com/browse/BST-2135`.
++ * A reference is accepted only when the rule, run forward on it, gives back
++ * the same URL. Null for a rule that can't be reversed: not an enabled, valid
++ * `url` rule, or a raw regex whose template does not use `{0}`.
++ */
++export function urlRuleReverser(rule: LinkRule): ((href: string) => string | null) | null {
++  if (rule.kind !== "url" || !rule.enabled || linkRuleError(rule) !== null) return null;
++  const [matcher] = compileLinkRules([rule], null);
++  if (!matcher) return null;
++  const raw =
++    rule.pattern.length >= 2 && rule.pattern.startsWith("/") && rule.pattern.endsWith("/");
++  // split() with a capturing pattern puts each placeholder's name at the odd indexes.
++  const parts = (rule.url ?? "").split(new RegExp(URL_PLACEHOLDER.source));
++  const tokens = parts.filter((_part, index) => index % 2 === 1);
++  if (raw ? !tokens.includes("0") : tokens.length === 0) return null;
++  const template = new RegExp(
++    `^${parts.map((part, index) => (index % 2 === 1 ? "([^/?#&]+?)" : escapeRegex(part))).join("")}$`,
++    "i",
++  );
++  return (href) => {
++    const match = template.exec(href);
++    if (!match) return null;
++    const values = new Map<string, string>();
++    for (const [index, token] of tokens.entries()) {
++      const value = decodePath(match[index + 1]);
++      if (value === null || (values.has(token) && values.get(token) !== value)) return null;
++      values.set(token, value);
++    }
++    const text =
++      values.get("0") ??
++      rule.pattern.replace(SHORT_FORM_TOKEN, (whole, name: string) => values.get(name) ?? whole);
++    const [span] = findLinks(text, [matcher]);
++    return span?.start === 0 && span.end === text.length && span.href === href ? text : null;
++  };
++}
++
+ const matcherKeys = new WeakMap<readonly LinkMatcher[], number>();
+ let nextMatcherKey = 1;
+ 
+diff --git a/web/src/lib/linkTargets.test.ts b/web/src/lib/linkTargets.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..809df90df9efb76e8d0b318b0f2b68189ffeef76
+--- /dev/null
++++ b/web/src/lib/linkTargets.test.ts
+@@ -0,0 +1,246 @@
++import { describe, expect, it } from "vitest";
++import { buildItemLabelIndex, itemLabelsIn, type ItemLabelSource } from "@/lib/itemLabels";
++import type { LinkRule, SessionGitRepository } from "@/lib/linkRules";
++import {
++  createLinkTargetResolver,
++  linkItemPage,
++  linkItemPinning,
++  linkTargetTag,
++  linkTargetText,
++} from "@/lib/linkTargets";
++import { mergeStoredOpenItems, type StoredOpenItem } from "@/lib/openItems";
++
++const git = (name: string, provider: LinkRule["provider"], host: string): LinkRule => ({
++  name,
++  kind: "git",
++  provider,
++  host,
++  pattern: "",
++  url: null,
++  enabled: true,
++});
++const GITHUB = git("GitHub", "github", "github.com");
++const GITLAB = git("GitLab", "gitlab", "gitlab.com");
++const AZURE = git("Azure DevOps", "azure_devops", "dev.azure.com");
++const JIRA: LinkRule = {
++  name: "Jira",
++  kind: "url",
++  pattern: "BST-{num}",
++  url: "https://jira.example.com/browse/BST-{num}",
++  enabled: true,
++};
++const SESSIONS: LinkRule = {
++  name: "Sessions",
++  kind: "session",
++  pattern: "",
++  url: null,
++  enabled: true,
++};
++const RULES = [JIRA, GITHUB, GITLAB, AZURE, SESSIONS];
++
++const repository = (origin: string, name: string, provider: string): SessionGitRepository => ({
++  provider,
++  origin,
++  repository: name,
++  pullNumbers: new Set(),
++});
++const IN_GITHUB = repository("https://github.com", "acme/app", "github");
++const IN_GITLAB = repository("https://gitlab.com", "group/sub/app", "gitlab");
++const IN_AZURE = repository("https://dev.azure.com", "org/proj/app", "azure_devops");
++
++const resolve = (href: string, session: SessionGitRepository | null, rules = RULES) =>
++  createLinkTargetResolver(rules, session, "https://omnigent.example.com")(href);
++
++describe("createLinkTargetResolver", () => {
++  it("writes a GitHub pull request as PR #N in its own repository, owner/repo#N elsewhere", () => {
++    const own = resolve("https://github.com/acme/app/pull/84", IN_GITHUB);
++    expect(own).toMatchObject({ kind: "request", provider: "GitHub", reference: "PR #84" });
++    expect(resolve("https://github.com/acme/app/pull/84/files", IN_GITHUB)?.reference).toBe(
++      "PR #84",
++    );
++    expect(resolve("https://github.com/other/lib/pull/84", IN_GITHUB)?.reference).toBe(
++      "other/lib#84",
++    );
++    // Without a repository, every reference is qualified.
++    expect(resolve("https://github.com/acme/app/pull/84", null)?.reference).toBe("acme/app#84");
++    expect(resolve("https://github.com/acme/app/pull/84", IN_GITLAB)?.reference).toBe(
++      "acme/app#84",
++    );
++  });
++
++  it("writes a GitHub issue as issue #N in its own repository", () => {
++    expect(resolve("https://github.com/ACME/App/issues/7", IN_GITHUB)).toMatchObject({
++      kind: "issue",
++      reference: "issue #7",
++    });
++    expect(resolve("https://github.com/other/lib/issues/7", IN_GITHUB)?.reference).toBe(
++      "other/lib#7",
++    );
++  });
++
++  it("uses GitLab's !N for merge requests, qualified with the project elsewhere", () => {
++    expect(
++      resolve("https://gitlab.com/group/sub/app/-/merge_requests/12", IN_GITLAB),
++    ).toMatchObject({ kind: "request", provider: "GitLab", reference: "!12" });
++    expect(resolve("https://gitlab.com/group/sub/app/-/issues/3", IN_GITLAB)?.reference).toBe(
++      "issue #3",
++    );
++    expect(
++      resolve("https://gitlab.com/group/other/-/merge_requests/12", IN_GITLAB)?.reference,
++    ).toBe("group/other!12");
++    expect(resolve("https://gitlab.com/group/other/-/issues/3", null)?.reference).toBe(
++      "group/other#3",
++    );
++  });
++
++  it("uses Azure DevOps' !N for pull requests and work item #N for its project's work items", () => {
++    expect(
++      resolve("https://dev.azure.com/org/proj/_git/app/pullrequest/12", IN_AZURE),
++    ).toMatchObject({ kind: "request", provider: "Azure DevOps", reference: "!12" });
++    expect(resolve("https://dev.azure.com/org/proj/_workitems/edit/5", IN_AZURE)).toMatchObject({
++      kind: "issue",
++      reference: "work item #5",
++    });
++    expect(
++      resolve("https://dev.azure.com/org/proj/_git/other/pullrequest/12", IN_AZURE)?.reference,
++    ).toBe("other!12");
++  });
++
++  it("reads a self-hosted host through its own git rule", () => {
++    const rules = [git("Our GitLab", "gitlab", "git.example.com:8443")];
++    const session = repository("https://git.example.com:8443", "team/app", "gitlab");
++    expect(
++      resolve("https://git.example.com:8443/team/app/-/merge_requests/4", session, rules),
++    ).toMatchObject({ kind: "request", provider: "GitLab", reference: "!4" });
++  });
++
++  it("reads the session's host through the rule for its provider when no rule lists the host", () => {
++    const enterprise = repository("https://github.example.com", "acme/app", "github");
++    expect(resolve("https://github.example.com/acme/app/pull/9", enterprise)?.reference).toBe(
++      "PR #9",
++    );
++  });
++
++  it("falls back to the page when the host's git rule is off", () => {
++    const rules = [{ ...GITHUB, enabled: false }];
++    expect(resolve("https://github.com/acme/app/pull/84", IN_GITHUB, rules)).toMatchObject({
++      kind: "web",
++      provider: "github.com",
++    });
++  });
++
++  it("reads a url rule back to the reference it links", () => {
++    expect(resolve("https://jira.example.com/browse/BST-2135", null)).toMatchObject({
++      kind: "rule",
++      provider: "Jira",
++      reference: "BST-2135",
++    });
++    // Only a URL the rule itself would produce.
++    expect(resolve("https://jira.example.com/browse/OTHER-1", null)?.kind).toBe("web");
++    expect(resolve("https://jira.example.com/browse/BST-12/comments", null)?.kind).toBe("web");
++  });
++
++  it("reads a raw-regex url rule back only through {0}", () => {
++    const whole: LinkRule = {
++      ...JIRA,
++      name: "Tickets",
++      pattern: "/[A-Z]{2,5}-\\d{1,6}/",
++      url: "https://tickets.example.com/{0}",
++    };
++    const parts: LinkRule = {
++      ...whole,
++      pattern: "/([A-Z]+)-(\\d+)/",
++      url: "https://t.example.com/{1}/{2}",
++    };
++    expect(resolve("https://tickets.example.com/OPS-42", null, [whole])?.reference).toBe("OPS-42");
++    expect(resolve("https://t.example.com/OPS/42", null, [parts])?.kind).toBe("web");
++  });
++
++  it("names sessions by the session rule, as a reference or a link into this app", () => {
++    expect(resolve("#omnigent-session-abc123def", null)).toMatchObject({
++      kind: "session",
++      provider: "Sessions",
++      reference: "session:abc123def",
++    });
++    expect(
++      resolve("https://omnigent.example.com/c/conv_0123456789abcdef?message=resp_1", null),
++    ).toMatchObject({ kind: "session", reference: "session:conv_012…/…" });
++    expect(resolve("https://omnigent.example.com/c/conv_1", null, [JIRA])?.kind).toBe("web");
++    expect(resolve("https://elsewhere.example.com/c/conv_1", null)?.kind).toBe("web");
++  });
++
++  it("calls a claude.ai artifact an Artifact", () => {
++    const artifact = resolve("https://claude.ai/artifact/aaa", null);
++    expect(artifact).toMatchObject({ kind: "artifact", reference: "Artifact" });
++    expect(linkTargetText(artifact!, "Patch catalog")).toBe("Patch catalog");
++    expect(linkTargetText(artifact!, "")).toBe("Artifact");
++    expect(linkTargetTag(artifact!)).toBe("Artifact");
++  });
++
++  it("falls back to the host and the page's title for any other page", () => {
++    const page = resolve("https://www.example.com/docs/release/checklist", null);
++    expect(page).toMatchObject({ kind: "web", provider: "example.com", host: "example.com" });
++    expect(linkTargetText(page!, "Release checklist")).toBe("Release checklist");
++    expect(linkTargetText(page!)).toBe("example.com/docs/release/…");
++    expect(linkTargetTag(page!)).toBe("example.com");
++  });
++
++  it("shows a reference rather than a title for git, rule and session links", () => {
++    const pull = resolve("https://github.com/acme/app/pull/84", IN_GITHUB)!;
++    expect(linkTargetText(pull, "Fix the login race")).toBe("PR #84");
++    expect(linkTargetTag(pull)).toBe("PR #84");
++  });
++
++  it("resolves nothing for a link that is not http(s)", () => {
++    expect(resolve("mailto:someone@example.com", null)).toBeNull();
++    expect(resolve("javascript:alert(1)", null)).toBeNull();
++  });
++});
++
++const source = (messageId: string, text: string): ItemLabelSource => ({
++  messageId,
++  role: "assistant",
++  text,
++});
++const indexOf = (...sources: ItemLabelSource[]) =>
++  buildItemLabelIndex(
++    sources.map((item) => ({ source: item, labels: itemLabelsIn(item.text), struck: [] })),
++  );
++
++describe("link label pages", () => {
++  const PIN = source("m1", "[L1] **Login fix** https://github.com/acme/app/pull/84");
++
++  it("takes a chat pin's page from its block, and a stored link's from the store", () => {
++    const index = indexOf(PIN, source("m2", "See [L1] and [Q1] **Ship?** Yes."));
++    expect(linkItemPage(index.items.get("L1")!)).toMatchObject({
++      href: "https://github.com/acme/app/pull/84",
++      title: "Login fix",
++    });
++    expect(linkItemPage(index.items.get("Q1")!)).toBeNull();
++
++    const stored = {
++      label: "L1",
++      kind: "link",
++      status: "open",
++      title: "Stored title",
++      url: "https://example.com/stored",
++    } as StoredOpenItem;
++    const merged = mergeStoredOpenItems(index, [stored]);
++    expect(linkItemPage(merged.items.get("L1")!)).toEqual({
++      href: "https://example.com/stored",
++      title: "Stored title",
++    });
++  });
++
++  it("finds the open label that pins a URL, however it is written", () => {
++    const index = indexOf(PIN, source("m2", "Still on [L1]."));
++    expect(linkItemPinning(index, "https://GITHUB.com/acme/app/pull/84")?.label).toBe("L1");
++    expect(linkItemPinning(index, "https://github.com/acme/app/pull/85")).toBeNull();
++
++    const closed = buildItemLabelIndex([
++      { source: PIN, labels: ["L1"], struck: [] },
++      { source: source("m2", "~~[L1]~~ merged."), labels: ["L1"], struck: ["L1"] },
++    ]);
++    expect(linkItemPinning(closed, "https://github.com/acme/app/pull/84")).toBeNull();
++  });
++});
+diff --git a/web/src/lib/linkTargets.ts b/web/src/lib/linkTargets.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a9750af475ba6f2c9b740aa1601d9dbf0f9ca31
+--- /dev/null
++++ b/web/src/lib/linkTargets.ts
+@@ -0,0 +1,191 @@
++// What a link points at, for showing it: the link rules read in reverse, so a
++// pull request URL shows as `PR #84` and a Jira URL as `BST-2135`, the way the
++// chat would have written them. Item chips (`[L1]`), the Links list, stored
++// link items and rule links in prose all show a link through this one
++// resolver. See docs/chat-link-rules.md (How links show).
++
++import { createContext } from "react";
++import type { ItemLabelEntry, ItemLabelIndex } from "@/lib/itemLabels";
++import {
++  GIT_PROVIDERS,
++  gitReferenceForUrl,
++  parseSessionReference,
++  urlRuleReverser,
++  type LinkRule,
++  type SessionGitRepository,
++} from "@/lib/linkRules";
++import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
++import { storedItemOf } from "@/lib/openItems";
++import { parseHttpUrl } from "@/lib/openLinkInApp";
++import { sessionIdAtPath } from "@/lib/sessionRoutes";
++import { isLinkItemLabel, pinnedLink, matcherFor, shortLinkName } from "@/lib/sessionLinks";
++
++/**
++ * - `request`, `issue`: a git host's pull request or issue, by a `git` rule.
++ * - `session`: an Omnigent session, by the `session` rule.
++ * - `rule`: a page a `url` rule links to.
++ * - `artifact`: a page published with Claude.
++ * - `web`: anything else.
++ */
++export type LinkTargetKind = "request" | "issue" | "session" | "rule" | "artifact" | "web";
++
++export interface LinkTarget {
++  kind: LinkTargetKind;
++  href: string;
++  /** Who serves the page: GitHub, GitLab, Azure DevOps, the rule's name, or the host. */
++  provider: string;
++  /**
++   * The short form: `PR #84`, `acme/app#84`, `!12`, `BST-2135`,
++   * `session:3f9c2a1b…`, `Artifact`, or for any other page its host and the
++   * start of its path.
++   */
++  reference: string;
++  /** The page's host, without `www.`. */
++  host: string;
++}
++
++/** Shows a link: null for an href that is not an http(s) URL or a session reference. */
++export type LinkTargetResolver = (href: string) => LinkTarget | null;
++
++const MAX_CACHED_TARGETS = 500;
++
++function shortSessionReference(sessionId: string, messageId: string | null): string {
++  const id = sessionId.length > 12 ? `${sessionId.slice(0, 8)}…` : sessionId;
++  return `session:${id}${messageId ? "/…" : ""}`;
++}
++
++/**
++ * A resolver for one user's rules in one session.
++ *
++ * @param rules - The user's link rules, in priority order.
++ * @param session - The session's repository: `PR #84` rather than
++ *   `owner/repo#84` for its own pull requests.
++ * @param appOrigin - This app's origin, whose `/c/<id>` links are sessions.
++ */
++export function createLinkTargetResolver(
++  rules: readonly LinkRule[],
++  session: SessionGitRepository | null,
++  appOrigin: string | null = null,
++): LinkTargetResolver {
++  const reversers = new Map<LinkRule, (href: string) => string | null>();
++  for (const rule of rules) {
++    const reverser = urlRuleReverser(rule);
++    if (reverser) reversers.set(rule, reverser);
++  }
++  const sessionRule = rules.find((rule) => rule.kind === "session" && rule.enabled) ?? null;
++  const cache = new Map<string, LinkTarget | null>();
++
++  const resolve = (href: string): LinkTarget | null => {
++    const reference = parseSessionReference(href);
++    if (reference) {
++      return {
++        kind: "session",
++        href,
++        provider: sessionRule?.name ?? "Session",
++        reference: shortSessionReference(reference.sessionId, reference.messageId),
++        host: "",
++      };
++    }
++    const url = parseHttpUrl(href);
++    if (!url) return null;
++    const host = url.hostname.replace(/^www\./, "");
++    const target = (kind: LinkTargetKind, provider: string, text: string): LinkTarget => ({
++      kind,
++      href: url.href,
++      provider,
++      reference: text,
++      host,
++    });
++    // The rules in their order; the git rules, at the first one, speak for their hosts.
++    let gitChecked = false;
++    for (const rule of rules) {
++      if (!rule.enabled) continue;
++      if (rule.kind === "git" && !gitChecked) {
++        gitChecked = true;
++        const git = gitReferenceForUrl(url, rules, session);
++        if (git) {
++          const kind = git.page.kind === "request" ? "request" : "issue";
++          return target(kind, GIT_PROVIDERS[git.provider].label, git.text);
++        }
++      } else if (rule.kind === "url") {
++        const text = reversers.get(rule)?.(url.href);
++        if (text) return target("rule", rule.name, text);
++      }
++    }
++    if (sessionRule && appOrigin !== null && url.origin === appOrigin) {
++      const sessionId = sessionIdAtPath(url.pathname);
++      if (sessionId) {
++        const messageId = url.searchParams.get(MESSAGE_QUERY_PARAM);
++        return target("session", sessionRule.name, shortSessionReference(sessionId, messageId));
++      }
++    }
++    if (matcherFor(url)?.kind === "artifact") return target("artifact", host, "Artifact");
++    return target("web", host, shortLinkName(url));
++  };
++
++  return (href) => {
++    const cached = cache.get(href);
++    if (cached !== undefined) return cached;
++    if (cache.size >= MAX_CACHED_TARGETS) cache.clear();
++    const resolved = resolve(href);
++    cache.set(href, resolved);
++    return resolved;
++  };
++}
++
++/**
++ * Whether `target` is named by its reference (`PR #84`, `BST-2135`) rather
++ * than by a title: an artifact or another page is named by what it is about.
++ */
++export function isReferenceTarget(target: LinkTarget): boolean {
++  return target.kind !== "artifact" && target.kind !== "web";
++}
++
++/** What a chip shows for `target`: its reference, or the page's title when that names it better. */
++export function linkTargetText(target: LinkTarget, title?: string | null): string {
++  if (isReferenceTarget(target)) return target.reference;
++  return title?.trim() || target.reference;
++}
++
++/** The tag a titled row shows beside its title: the reference, or the host of another page. */
++export function linkTargetTag(target: LinkTarget): string {
++  return target.kind === "web" ? target.host : target.reference;
++}
++
++/**
++ * Resolves links under it. The default knows no rules: artifacts and other
++ * pages only, so a link outside a transcript shows as before.
++ */
++export const LinkTargetResolverContext = createContext<LinkTargetResolver>(
++  createLinkTargetResolver([], null),
++);
++
++/**
++ * The page a link label pins: a stored link item's URL and title, else the
++ * first link in the block that defines the label. Null for other labels.
++ */
++export function linkItemPage(item: ItemLabelEntry): { href: string; title: string } | null {
++  if (!isLinkItemLabel(item.label)) return null;
++  const stored = storedItemOf(item);
++  const storedUrl = stored?.url ? parseHttpUrl(stored.url) : null;
++  if (stored && storedUrl) return { href: storedUrl.href, title: stored.title.trim() };
++  return pinnedLink(item);
++}
++
++const pinnedByIndex = new WeakMap<ItemLabelIndex, ReadonlyMap<string, ItemLabelEntry>>();
++
++/** The open link label that pins `href` in `index`, or null when none does. */
++export function linkItemPinning(index: ItemLabelIndex, href: string): ItemLabelEntry | null {
++  let byHref = pinnedByIndex.get(index);
++  if (!byHref) {
++    const pins = new Map<string, ItemLabelEntry>();
++    for (const item of index.items.values()) {
++      const page = linkItemPage(item);
++      if (page && item.closedBy === null && !pins.has(page.href)) pins.set(page.href, item);
++    }
++    byHref = pins;
++    pinnedByIndex.set(index, byHref);
++  }
++  const url = parseHttpUrl(href);
++  return url ? (byHref.get(url.href) ?? null) : null;
++}
+diff --git a/web/src/lib/sessionLinks.ts b/web/src/lib/sessionLinks.ts
+index 0a41b253f44f8ef19b075e38aa42ba528f13e15f..26e12c0ce2b8739de449b7a6b72f0b9ee3d2cd07 100644
+--- a/web/src/lib/sessionLinks.ts
++++ b/web/src/lib/sessionLinks.ts
+@@ -40,7 +40,8 @@ const artifactLinks: SessionLinkMatcher = {
+ /** In order: the first matcher that knows a link decides its kind. */
+ export const SESSION_LINK_MATCHERS: readonly SessionLinkMatcher[] = [artifactLinks];
+ 
+-const matcherFor = (url: URL) =>
++/** The matcher that knows `url`'s page, if any does. */
++export const matcherFor = (url: URL) =>
+   SESSION_LINK_MATCHERS.find((matcher) => matcher.pageKey(url) !== null);
+ 
+ /** Kind of a link pinned with a link label. */
+@@ -233,7 +234,7 @@ type Pin = Pick<SessionLink, "key" | "href" | "title">;
+ const pinsBySource = new WeakMap<ItemLabelSource, Map<string, Pin | null>>();
+ 
+ /** The link a link label pins: the first one in its defining block, titled like an item. */
+-function pinnedLink(item: ItemLabelEntry): Pin | null {
++export function pinnedLink(item: ItemLabelEntry): Pin | null {
+   const pins = pinsBySource.get(item.source) ?? new Map<string, Pin | null>();
+   pinsBySource.set(item.source, pins);
+   const cached = pins.get(item.label);
