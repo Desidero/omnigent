@@ -39,10 +39,10 @@ Signed-off-by: Desidero <desidero@gmail.com>
  5 files changed, 344 insertions(+), 166 deletions(-)
 
 diff --git a/feature-map/sessions.md b/feature-map/sessions.md
-index 181663736257d765511d49ea8754632b5d3d7836..3e3cebabb3c131ad9f1f25e85959556cdf7b7427 100644
+index cbbd4e9a97d2b4a2913f8cbc191ab4a137762660..e606de405699def913437eed703ced30a7a0e9d6 100644
 --- a/feature-map/sessions.md
 +++ b/feature-map/sessions.md
-@@ -424,6 +424,11 @@ the header menu), and each place is a separate entry point.
+@@ -486,6 +486,11 @@ the header menu), and each place is a separate entry point.
    a third of its width, or after a quick flick, closes it; a shorter drag springs
    back. List scrolling, row taps, long-press reordering and horizontal scrollers
    keep their own touch handling.
@@ -54,9 +54,9 @@ index 181663736257d765511d49ea8754632b5d3d7836..3e3cebabb3c131ad9f1f25e85959556c
  - `session-overview`: behind the `session_overview` release flag (off by
    default), the desktop chat header shows the session cost as a `$x.xx` chip
    beside the right-panel toggle, styled as selected while the card shows.
-@@ -1010,6 +1015,17 @@ left edge. Swipe left on the drawer or the dimmed chat strip beside it; past a
- third of the drawer's width or after a quick flick it closes on the current
- chat, otherwise it springs back. Settings and desktop widths don't use it.
+@@ -1100,6 +1105,17 @@ On a wide phone (an unfolded foldable, or landscape), the sidebar docks beside
+ the chat; drag its right edge by finger or mouse to resize it. Dragging the edge
+ on past the minimum width closes it, and it reopens at its earlier width.
  
 +**Primary navigation on phones:** at phone width, open the sidebar drawer. New
 +(named New session for screen readers), Automations, Workflows and Inbox share
@@ -72,7 +72,7 @@ index 181663736257d765511d49ea8754632b5d3d7836..3e3cebabb3c131ad9f1f25e85959556c
  **Databricks Sandbox and Arclet sessions:** Fork is enabled in the header,
  sidebar menus, and message actions, and offers the same destinations as any
  other session: connected hosts and each offered sandbox provider. Sessions
-@@ -1238,6 +1254,10 @@ feature overrides cannot enable unavailable ticket routes.
+@@ -1332,6 +1348,10 @@ feature overrides cannot enable unavailable ticket routes.
    These touch-drive the built SPA in desktop Chromium at a phone viewport with
    mocked APIs and a stubbed iOS bridge. Thresholds, multi-touch and long-press
    hand-off are covered in `web/src/hooks/useSidebarSwipeToClose.test.tsx`.
@@ -369,10 +369,10 @@ index 303e35bdb77864f3043fefa1e228abc95d20fc5d..76e471123f21c31628074ebded91172c
 +  });
 +});
 diff --git a/web/src/shell/Sidebar.test.tsx b/web/src/shell/Sidebar.test.tsx
-index 3cf907a79439fe5435f9753d8ee709e5217bb4a5..08d7ba5c1581466d1a28c733a62ff2e3c121fd46 100644
+index 850f974e57e0dfa29abe3fed93c8f549181dde1e..9a78ebded002e972de550843218fb62c692ecc46 100644
 --- a/web/src/shell/Sidebar.test.tsx
 +++ b/web/src/shell/Sidebar.test.tsx
-@@ -1552,6 +1552,26 @@ describe("Sidebar session list", () => {
+@@ -1587,6 +1587,26 @@ describe("Sidebar session list", () => {
      expect(onClose).toHaveBeenCalledOnce();
    });
  
@@ -400,28 +400,28 @@ index 3cf907a79439fe5435f9753d8ee709e5217bb4a5..08d7ba5c1581466d1a28c733a62ff2e3
      mockConversations(THREE_TYPE_CONVERSATIONS);
      renderSidebar(true, "/", undefined, AUTOMATIONS_INFO);
 diff --git a/web/src/shell/Sidebar.tsx b/web/src/shell/Sidebar.tsx
-index feaf4870c3390b9632f401ebb690de0cd59397af..b8ea701699d35ead512659295bd52defd0daaa4f 100644
+index 022e6957379e97df8dc309ca80907d0f34db4cb5..08c6bd561b75584ccd4894a67a469046d4f85f0a 100644
 --- a/web/src/shell/Sidebar.tsx
 +++ b/web/src/shell/Sidebar.tsx
-@@ -343,7 +343,7 @@ import {
+@@ -349,7 +349,7 @@ import {
    type SidebarViewPreferences,
  } from "@/lib/sidebarViewPreferences";
  import { ExtensionPrimaryNavigation } from "@/extensions/ExtensionPrimaryNavigation";
 -import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
 +import { PrimaryNavLink, PrimaryNavStrip, type PrimaryNavLayout } from "@/shell/PrimaryNavLink";
  import { SpaceSidebarNav, useFullScreenSpaceId } from "@/spaces/ui/SpaceSidebarNav";
- import { useViewerId } from "@/hooks/useViewerId";
  import { useExtensions } from "@/extensions/ExtensionProvider";
-@@ -1301,6 +1301,8 @@ function SidebarImpl({
-   // A wide phone (unfolded foldable, landscape) docks the open sidebar beside
-   // the chat instead of over it.
-   const sideBySide = useIsSideBySideSidebarViewport();
+ import { extensionPathParts, resolveExtensionPageFromPath } from "@/extensions/catalog";
+@@ -1318,6 +1318,8 @@ function SidebarImpl({
+   const [closeSwipeProgress, setCloseSwipeProgress] = useState<number | null>(null);
+   const [openSwipeProgress, setOpenSwipeProgress] = useState<number | null>(null);
+   const mobileLayout = useIsMobileViewport();
 +  // The phone drawer folds the primary nav into one strip; docked and desktop keep rows.
 +  const navLayout: PrimaryNavLayout = mobileLayout && !sideBySide ? "cell" : "row";
    const closeSwipeEnabled = open && mobileLayout && dragProgress == null;
    const openSwipeEnabled = !open && !peek && mobileLayout && dragProgress == null;
    useSidebarSwipeToOpen({
-@@ -1651,153 +1653,96 @@ function SidebarImpl({
+@@ -1687,153 +1689,96 @@ function SidebarImpl({
  
              <div
                className={cn(
@@ -653,7 +653,7 @@ index feaf4870c3390b9632f401ebb690de0cd59397af..b8ea701699d35ead512659295bd52def
                <SpaceSidebarNav active={isSpacePage} onNavigate={onNavClick} />
                {canvasEnabled && (
                  <PrimaryNavLink
-@@ -1815,33 +1760,15 @@ function SidebarImpl({
+@@ -1851,33 +1796,15 @@ function SidebarImpl({
                  onNavigate={onNavClick}
                />
                {usagePageEnabled && (

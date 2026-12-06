@@ -938,6 +938,32 @@ def test_an_agents_comment_is_stored_redacted_and_audited(
     assert "github_token" in caplog.text and SECRET not in caplog.text
 
 
+def test_an_agents_pull_request_link_must_pass_the_secret_scan_whole(
+    writer: FactoryCaller, factory: FactoryRuntime, project: Project
+) -> None:
+    ticket = _file(factory, project)
+    leaky = [{"type": "pull_request", "url": f"https://git.example.com/group/{SECRET}/pull/7"}]
+    # Canonicalizing lower-cases this path, which alone would hide the mixed-case value.
+    mixed = "Ab" * 12 + "0123456789"
+    hidden = [{"type": "pull_request", "url": f"https://git.example.com/group/{mixed}/pull/8"}]
+    with pytest.raises(OmnigentError, match="secret scan"):
+        tickets.update_ticket(factory, writer, ticket, outputs=hidden)
+    for write in (
+        lambda caller: tickets.comment_on_ticket(
+            factory, caller, ticket, text="Opened", outputs=leaky
+        ),
+        lambda caller: tickets.update_ticket(factory, caller, ticket, outputs=leaky),
+    ):
+        with pytest.raises(OmnigentError, match="secret scan"):
+            write(writer)
+    assert SECRET not in _stored(factory, project, ticket)
+    assert mixed.lower() not in _stored(factory, project, ticket)
+    # A person's link isn't scanned, like the rest of a person's text; it's only canonicalized.
+    tickets.update_ticket(factory, _as(project), ticket, outputs=leaky)
+    stored = _events(factory, project, ticket)[-1]["payload"]["url"]
+    assert stored == f"https://git.example.com/group/{SECRET.lower()}/pull/7"
+
+
 def test_an_agents_card_summary_is_stored_redacted_and_audited(
     writer: FactoryCaller, factory: FactoryRuntime, project: Project
 ) -> None:
@@ -1490,7 +1516,7 @@ def test_damaged_role_name_only_blocks_views_that_need_roles(
 @pytest.mark.parametrize(
     "kind", ["bug", "off_list_id", "private prose", "Bug", "a" * 65, "", " bug "]
 )
-def test_kind_labels_preserved_without_a_filter_projection(
+def test_kind_labels_preserved_and_only_listed_ids_projected(
     factory: FactoryRuntime, project: Project, kind: str
 ) -> None:
     caller = _as(project)
@@ -1508,7 +1534,8 @@ def test_kind_labels_preserved_without_a_filter_projection(
                 SqlProjectTicket.project_id == project.id
             )
         )
-        assert dict(rows.all()) == {created["id"]: None, ticket: None}
+        expected = "bug" if kind == "bug" else None
+        assert dict(rows.all()) == {created["id"]: expected, ticket: expected}
 
 
 def _newest_ids(listed: list[dict[str, Any]]) -> list[str]:
