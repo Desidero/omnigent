@@ -64,20 +64,20 @@ Also:
 - With host sharding, another replica saves a turn for a regular host
   only while the session's runner is live, since only a managed host's
   replica keeps scanning its sessions.
-- deliver_pending checks again for a drain before starting one, and a
-  drain that ran out of inputs doesn't put itself back over one started
-  while it looked, so each session has one drain, which shutdown stops.
+- deliver_pending checks again for a drain after it reads the session,
+  since a concurrent call can start one meanwhile, so each session has
+  one drain, which shutdown stops.
 
 Docs: none (no documented behavior changes; ticket activity now reaches routers as documented)
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- omnigent/server/startup_inputs.py          | 210 +++++++++-
+ omnigent/server/startup_inputs.py          | 207 +++++++++-
  tests/server/test_session_turn_delivery.py | 422 ++++++++++++++++++++-
- 2 files changed, 614 insertions(+), 18 deletions(-)
+ 2 files changed, 612 insertions(+), 17 deletions(-)
 
 diff --git a/omnigent/server/startup_inputs.py b/omnigent/server/startup_inputs.py
-index 00c18c59a23a5b917e2250c6177956acf62f4f4a..354c1afd449e1badad304cb524ce3b34fd852d3b 100644
+index 067294c7a987909ec43517112155376156896e1c..4b22642b5b8546129bccaf83605c70753504e193 100644
 --- a/omnigent/server/startup_inputs.py
 +++ b/omnigent/server/startup_inputs.py
 @@ -5,7 +5,9 @@ from __future__ import annotations
@@ -102,8 +102,8 @@ index 00c18c59a23a5b917e2250c6177956acf62f4f4a..354c1afd449e1badad304cb524ce3b34
  
  
  def _settled_startup(conv: Conversation) -> str | None:
-@@ -218,19 +225,27 @@ async def deliver_turn(
- ) -> bool | None:
+@@ -235,19 +242,27 @@ async def deliver_turn_result(
+ ) -> Literal["delivering", "saved", False] | None:
      """Save *text* as the session's next user turn and start delivering it.
  
 -    A turn can also be saved for another live replica while Factory and host
@@ -115,9 +115,9 @@ index 00c18c59a23a5b917e2250c6177956acf62f4f4a..354c1afd449e1badad304cb524ce3b34
 +    its live runner. A retry with the same *stable_id*, 32 lowercase hex
      characters, finds the saved turn instead of adding another.
  
--    :returns: True for delivered or saved, False to drop, or None to retry later.
-+    :returns: True for delivered or saved, False to drop, such as when *user_id* may
-+        no longer post to the session, or None to retry later.
+-    :returns: The accepted state, False to drop, or None to retry later.
++    :returns: The accepted state, False to drop, such as when *user_id* may no
++        longer post to the session, or None to retry later.
      """
 -    local = inputs.drains_here(app, conv)
 +    local = inputs.saves_turn_here(app, conv)
@@ -126,7 +126,7 @@ index 00c18c59a23a5b917e2250c6177956acf62f4f4a..354c1afd449e1badad304cb524ce3b34
              return False
          saved = await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id)
          if saved is not None and saved.response_id != PENDING_INPUT_RESPONSE_ID:
-             return True
+             return "delivering"
 +        if conv.host_id is not None and inputs.hosts.get(conv.host_id) is not None:
 +            # Not accepted until the runner is up, so a launch that fails stays the
 +            # caller's to retry instead of stranding a saved turn.
@@ -134,7 +134,7 @@ index 00c18c59a23a5b917e2250c6177956acf62f4f4a..354c1afd449e1badad304cb524ce3b34
          flags = getattr(app.state, "feature_flags", None)
          if not (
              getattr(app.state, "host_sharded", False)
-@@ -241,7 +256,10 @@ async def deliver_turn(
+@@ -258,7 +273,10 @@ async def deliver_turn_result(
          host_store = getattr(app.state, "host_store", None)
          remote = False
          if conv.host_id and inputs.hosts.get(conv.host_id) is None and host_store is not None:
@@ -146,8 +146,8 @@ index 00c18c59a23a5b917e2250c6177956acf62f4f4a..354c1afd449e1badad304cb524ce3b34
          if not remote and conv.runner_id:
              liveness = await asyncio.to_thread(inputs.conversations.get_runner_liveness, conv.id)
              remote = (
-@@ -273,6 +291,34 @@ async def deliver_turn(
-     return True if not local or await inputs.deliver_pending(app, conv.id) else None
+@@ -292,6 +310,34 @@ async def deliver_turn_result(
+     return "delivering" if await inputs.deliver_pending(app, conv.id) else None
  
  
 +@dataclass(frozen=True)
@@ -181,7 +181,7 @@ index 00c18c59a23a5b917e2250c6177956acf62f4f4a..354c1afd449e1badad304cb524ce3b34
  class ManagedStartupInputs:
      """Recover pending conversation items on the replica connected to their host."""
  
-@@ -289,6 +335,9 @@ class ManagedStartupInputs:
+@@ -308,6 +354,9 @@ class ManagedStartupInputs:
          self._receipt_watches: dict[tuple[int, str, str], asyncio.Task[None]] = {}
          # Sessions without a managed host, each drained by its own task while it has inputs.
          self._drains: dict[tuple[int, str], tuple[asyncio.Task[None], asyncio.Event]] = {}
@@ -191,7 +191,7 @@ index 00c18c59a23a5b917e2250c6177956acf62f4f4a..354c1afd449e1badad304cb524ce3b34
          #: The session access the server's projects confer. Saved inputs are delivered
          #: with it, as requests are, since their senders may be projects' members.
          self.session_access: ProjectSessionAccess | None = None
-@@ -574,7 +623,7 @@ class ManagedStartupInputs:
+@@ -593,7 +642,7 @@ class ManagedStartupInputs:
                  wake.set()
                  return
              worker.cancel()
@@ -200,7 +200,7 @@ index 00c18c59a23a5b917e2250c6177956acf62f4f4a..354c1afd449e1badad304cb524ce3b34
              return
          wake = asyncio.Event()
  
-@@ -600,7 +649,30 @@ class ManagedStartupInputs:
+@@ -619,7 +668,30 @@ class ManagedStartupInputs:
                      await asyncio.wait_for(wake.wait(), timeout=delay)
                  wake.clear()
  
@@ -232,7 +232,7 @@ index 00c18c59a23a5b917e2250c6177956acf62f4f4a..354c1afd449e1badad304cb524ce3b34
          self._workers[key] = (connection, task, wake)
  
          def remove_worker(done: asyncio.Task[None]) -> None:
-@@ -637,6 +709,8 @@ class ManagedStartupInputs:
+@@ -656,6 +728,8 @@ class ManagedStartupInputs:
                      for conv in conversations:
                          if tunnels.get(runner_id) is not connection:
                              return
@@ -241,7 +241,7 @@ index 00c18c59a23a5b917e2250c6177956acf62f4f4a..354c1afd449e1badad304cb524ce3b34
                          if not self.drains_here(app, conv):
                              continue
                          await restore_pending_inputs(self.conversations, conv.id)
-@@ -661,15 +735,27 @@ class ManagedStartupInputs:
+@@ -680,15 +754,27 @@ class ManagedStartupInputs:
  
          task.add_done_callback(remove_worker)
  
@@ -274,7 +274,7 @@ index 00c18c59a23a5b917e2250c6177956acf62f4f4a..354c1afd449e1badad304cb524ce3b34
          tunnels = getattr(app.state, "tunnel_registry", None)
          return (
              conv.runner_id is not None
-@@ -677,6 +763,97 @@ class ManagedStartupInputs:
+@@ -696,6 +782,97 @@ class ManagedStartupInputs:
              and bool(tunnels.get(conv.runner_id))
          )
  
@@ -372,7 +372,7 @@ index 00c18c59a23a5b917e2250c6177956acf62f4f4a..354c1afd449e1badad304cb524ce3b34
      async def deliver_pending(
          self, app: Any, session_id: str, conv: Conversation | None = None
      ) -> bool:
-@@ -705,6 +882,10 @@ class ManagedStartupInputs:
+@@ -724,6 +901,10 @@ class ManagedStartupInputs:
                      return not conv.archived
          if not self.drains_here(app, conv):
              return False
@@ -383,17 +383,7 @@ index 00c18c59a23a5b917e2250c6177956acf62f4f4a..354c1afd449e1badad304cb524ce3b34
          wake = asyncio.Event()
          task = asyncio.create_task(
              self._drain(app, key, wake), name=f"session-inputs-{session_id}"
-@@ -743,7 +924,8 @@ class ManagedStartupInputs:
-                         # after it starts a new task instead of waking this one.
-                         if self._drains.get(key, (None, None))[1] is wake:
-                             self._drains.pop(key)
--                        if key in self._drains or not await self.has_undelivered(session_id):
-+                        # A drain started while this one looked delivers them.
-+                        if not await self.has_undelivered(session_id) or key in self._drains:
-                             return
-                         self._drains[key] = (task, wake)
-                         continue
-@@ -1140,9 +1322,11 @@ class ManagedStartupInputs:
+@@ -1156,9 +1337,11 @@ class ManagedStartupInputs:
              *(task for task, _ in self._drains.values()),
              *self._deliveries.values(),
              *self._receipt_watches.values(),
@@ -406,20 +396,21 @@ index 00c18c59a23a5b917e2250c6177956acf62f4f4a..354c1afd449e1badad304cb524ce3b34
          self._runner_workers.clear()
 +        self._runner_wakes.clear()
 diff --git a/tests/server/test_session_turn_delivery.py b/tests/server/test_session_turn_delivery.py
-index c6247176d1abe28fb3c8bebeffa031c96dfd3e3e..5014971f9415897d4db04791507456dcf2dad252 100644
+index dbe2d635cef541c9bb8b7be28edb694542f830b3..dd08aad2da67ec9bc2bcabe17a848da8e12ebea3 100644
 --- a/tests/server/test_session_turn_delivery.py
 +++ b/tests/server/test_session_turn_delivery.py
-@@ -4,34 +4,41 @@ with the session access projects confer."""
+@@ -4,35 +4,42 @@ with the session access projects confer."""
  from __future__ import annotations
  
  import asyncio
 +import functools
+ import linecache
  import sys
  import threading
  import time
  import traceback
  import uuid
--from collections.abc import Iterator, Sequence
+-from collections.abc import Awaitable, Iterator, Sequence
 +from collections.abc import Awaitable, Callable, Iterator, Sequence
  from contextlib import contextmanager
  from types import SimpleNamespace
@@ -453,8 +444,8 @@ index c6247176d1abe28fb3c8bebeffa031c96dfd3e3e..5014971f9415897d4db04791507456dc
 +from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
  from tests._helpers.polling import poll_until_async
  from tests._helpers.statements import recorded_statements
- from tests.server.helpers import create_test_agent
-@@ -134,8 +141,14 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
+ from tests.budgets import budget
+@@ -182,8 +189,14 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
              )
              if host_id is not None:
                  hosts.upsert_on_connect(host_id, "Remote host", "owner@example.com")
@@ -471,8 +462,8 @@ index c6247176d1abe28fb3c8bebeffa031c96dfd3e3e..5014971f9415897d4db04791507456dc
              elsewhere.state.host_sharded = False
              with recorded_statements(db_uri) as single_server_statements:
                  assert (
-@@ -346,6 +359,319 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
-     )
+@@ -466,6 +479,319 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
+             original_error.add_note(message)
  
  
 +HOST = "e" * 32
@@ -791,7 +782,7 @@ index c6247176d1abe28fb3c8bebeffa031c96dfd3e3e..5014971f9415897d4db04791507456dc
  @pytest.mark.asyncio
  @pytest.mark.parametrize("automatic", [None, "ticket_update"])
  @pytest.mark.parametrize("host_id", [None, "e" * 32], ids=["no-host", "reconnecting-host"])
-@@ -423,6 +749,43 @@ async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
+@@ -543,6 +869,43 @@ async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
          await runner.aclose()
  
  
@@ -835,7 +826,7 @@ index c6247176d1abe28fb3c8bebeffa031c96dfd3e3e..5014971f9415897d4db04791507456dc
  class _Projects:
      """Project session access that gives *member* Editor access to every session."""
  
-@@ -469,6 +832,55 @@ async def test_saved_inputs_are_delivered_with_the_access_projects_confer(
+@@ -589,6 +952,55 @@ async def test_saved_inputs_are_delivered_with_the_access_projects_confer(
      assert seen == [("editor@example.com", levels)]
  
  

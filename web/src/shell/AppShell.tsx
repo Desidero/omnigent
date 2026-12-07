@@ -1,4 +1,5 @@
 import { withBasePath } from "@/lib/basePath";
+import { handOffClaudeDraft } from "@/lib/claudeTerminalDraft";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
 import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
 import {
@@ -622,6 +623,11 @@ function AppShellImpl() {
   const location = useLocation();
   const navigateTo = useNavigate();
   const rebasePath = useRebasePath();
+  // Opens a session on its own page, such as a pull request's sub-agent from a list.
+  const openSessionPage = useCallback(
+    (sessionId: string) => navigateTo(rebasePath(`/c/${encodeURIComponent(sessionId)}`)),
+    [navigateTo, rebasePath],
+  );
   const serverInfo = useServerInfo();
   const canvasMode =
     extensionId === undefined &&
@@ -3296,6 +3302,14 @@ function AppShellImpl() {
   // so all surfaces share one source of truth.
   const setView = useCallback(
     (view: "chat" | "terminal") => {
+      // A user shell in the main view hides the agent's input box, so the chat draft is current.
+      const agentTerminalShown =
+        panelInitialKey === PANEL_NO_TERMINAL_KEY ||
+        (panelInitialKey !== null && isAgentTerminalKey(panelInitialKey));
+      const switching = view !== (agentTerminalShown ? "terminal" : "chat");
+      if (terminalFirst && isClaudeNative && serverConversationId && switching) {
+        handOffClaudeDraft(serverConversationId, view);
+      }
       if (view === "chat") {
         setPanelInitialKey(null);
         return;
@@ -3309,7 +3323,14 @@ function AppShellImpl() {
       // rail and must never become the main Terminal view.
       setPanelInitialKey(terminalTabKey(agentTerminal));
     },
-    [terminalFirst, agentTerminal, setPanelInitialKey],
+    [
+      isClaudeNative,
+      serverConversationId,
+      panelInitialKey,
+      terminalFirst,
+      agentTerminal,
+      setPanelInitialKey,
+    ],
   );
 
   // Shells do not make the Terminal-view toggle available: that control owns
@@ -3561,6 +3582,7 @@ function AppShellImpl() {
         filePath: selectedFilePath,
       }}
       fileViewer={fileViewerContextValue}
+      openSessionPage={openSessionPage}
     >
       <AppShellListObservers conversationId={conversationId} />
       {/* Covers the page until the user chooses to stay in the browser. */}
@@ -3587,13 +3609,12 @@ function AppShellImpl() {
         </Suspense>
       )}
       {/* The finder serves every window with the tabs sidebar, at any width: Go to File and Search
-        Text for its session, Sessions on any page. Its code, with the preview's editor, loads only
-        then. */}
+        Text for its session. Its code, with the preview's editor, loads only then. */}
       {tabsSidebar && (
         <Suspense fallback={null}>
           <LazyGoToFileHost
             key={serverConversationId ?? "no-session"}
-            // Files and Text only where the session's files can be browsed; Sessions always.
+            // Only where the session's files can be browsed.
             sessionId={showFilesPanel ? (serverConversationId ?? null) : null}
             openFile={openFileViewer}
             showTextSearch={() => showTabsPage("content-search")}

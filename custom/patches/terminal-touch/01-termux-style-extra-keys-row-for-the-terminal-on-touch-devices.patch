@@ -37,7 +37,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  .../blocks/TerminalExtraKeys.test.tsx         | 407 ++++++++++++++++++
  .../components/blocks/TerminalExtraKeys.tsx   | 238 ++++++++++
  .../components/blocks/TerminalSession.test.ts | 125 ++++++
- web/src/components/blocks/TerminalSession.ts  |  64 ++-
+ web/src/components/blocks/TerminalSession.ts  |  65 ++-
  .../components/blocks/TerminalView.test.tsx   | 129 ++++++
  web/src/components/blocks/TerminalView.tsx    |  20 +
  .../blocks/terminalExtraKeysModel.test.ts     | 196 +++++++++
@@ -51,7 +51,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  web/src/pages/SettingsPage.test.tsx           | 151 ++++++-
  web/src/pages/SettingsPage.tsx                |  88 +++-
  .../search/settingsUnownedBaseline.ts         |  12 +
- 26 files changed, 2536 insertions(+), 25 deletions(-)
+ 26 files changed, 2537 insertions(+), 25 deletions(-)
  create mode 100644 tests/e2e_ui/terminal/__init__.py
  create mode 100644 tests/e2e_ui/terminal/test_extra_keys.py
  create mode 100644 tests/e2e_ui/visual/snapshots/test_storybook_snapshot/test_story_matches_baseline/test_story_matches_baseline[chromium-components-terminal-terminalextrakeys--phone-armed][linux].png
@@ -70,20 +70,20 @@ Signed-off-by: Desidero <desidero@gmail.com>
  create mode 100644 web/src/lib/terminalExtraKeysPreferences.ts
 
 diff --git a/feature-map/terminals.md b/feature-map/terminals.md
-index c82d8738a31733b565422f6d484982e1107fc03c..e9eba3c56c8f0ddf07c21bbceab9f7ec32ab8e56 100644
+index 5b6917b99b5b922f2fa0478c3301b57ac4d57e51..40b1ab5ce07a6166c700657a34a3707248d8ecd1 100644
 --- a/feature-map/terminals.md
 +++ b/feature-map/terminals.md
-@@ -45,6 +45,9 @@ reattach when the session moves to another host.
-   when it has one (e.g. Claude native), and its chat otherwise.
- - `split-panes`: behind `splittable_terminal_view_ui`, split the Terminal view
-   into shell panes, resize them (each side stays within 25–75%), and close them.
+@@ -55,6 +55,9 @@ reattach when the session moves to another host.
+   wasn't added and points to the chat. Text pastes are unchanged, including a
+   copy that carries text beside an image (spreadsheet cells, rich text). With the
+   flag off every gesture behaves as before.
 +- `touch-keys`: on touch devices an extra-keys row (Esc, Tab, arrows, sticky
 +  Ctrl/Alt/Shift) under the terminal sends keys a soft keyboard can't. A
 +  setting shows it on touch devices (default), always, or never.
  
  ## How to get to it (user POV)
  
-@@ -148,6 +151,13 @@ with their own terminal retain the switcher.
+@@ -166,6 +169,13 @@ with their own terminal retain the switcher.
    sidebar. When the sidebar's last tab becomes a pane, a New tab takes its place. Elsewhere, a
    shell the panes view split keeps its sidebar tab, which says it's open in the Terminal view.
  
@@ -97,7 +97,7 @@ index c82d8738a31733b565422f6d484982e1107fc03c..e9eba3c56c8f0ddf07c21bbceab9f7ec
  **After the session moves:** open the host badge, choose "Switch host…", pick
  another host or a new sandbox, then look at both the terminal strip and the
  agent terminal.
-@@ -235,6 +245,11 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
+@@ -265,6 +275,11 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
  - **`scrollback`, keyboard:** no e2e coverage. In a Codex terminal with more
    output than fits, press Page Up and expect older output; then check that the
    Codex terminal's other keys still behave as before.
@@ -2202,14 +2202,14 @@ index 0000000000000000000000000000000000000000..b0d1935a8dd48f7f2eb52e0ba6f4b293
 +  );
 +});
 diff --git a/web/src/components/blocks/TerminalSession.test.ts b/web/src/components/blocks/TerminalSession.test.ts
-index 367068a9906c03d9daa9eebc60bc4d4cd60fe9f1..b172dde5fe05bc69e945cae1aa8bc319c7a30b4e 100644
+index ee9f6a28dd50652dcb898ba0cd6271fbf09a0742..dce0cf02b3f5629df978a2a2ac6a40b0cdb14ea7 100644
 --- a/web/src/components/blocks/TerminalSession.test.ts
 +++ b/web/src/components/blocks/TerminalSession.test.ts
-@@ -1398,6 +1398,131 @@ describe("TerminalSession", () => {
+@@ -1494,6 +1494,131 @@ describe("TerminalSession", () => {
      expect(socket.closed).toBe(false);
    });
  
-+  describe("sendInput / setInputTransform (extra-keys row seams)", () => {
++  describe("sendUserInput / setInputTransform (extra-keys row seams)", () => {
 +    function binaryFrames(socket: FakeWebSocket): Uint8Array[] {
 +      // TextEncoder output comes from Node's realm, so `instanceof Uint8Array`
 +      // is false under jsdom; strings are the only other frame type.
@@ -2225,7 +2225,7 @@ index 367068a9906c03d9daa9eebc60bc4d4cd60fe9f1..b172dde5fe05bc69e945cae1aa8bc319
 +      socket.open();
 +      const before = binaryFrames(socket).length;
 +
-+      session.sendInput("\x1b");
++      session.sendUserInput("\x1b");
 +
 +      const frames = binaryFrames(socket).slice(before);
 +      expect(frames).toHaveLength(1);
@@ -2239,7 +2239,7 @@ index 367068a9906c03d9daa9eebc60bc4d4cd60fe9f1..b172dde5fe05bc69e945cae1aa8bc319
 +      socket.open();
 +      const before = binaryFrames(socket).length;
 +
-+      session.sendInput("\x1bx");
++      session.sendUserInput("\x1bx");
 +
 +      const frames = binaryFrames(socket).slice(before);
 +      expect(frames).toHaveLength(1);
@@ -2247,9 +2247,9 @@ index 367068a9906c03d9daa9eebc60bc4d4cd60fe9f1..b172dde5fe05bc69e945cae1aa8bc319
 +      session.dispose();
 +    });
 +
-+    it("applies the input transform to typed data but not to sendInput", () => {
++    it("applies the input transform to typed data but not to sendUserInput", () => {
 +      // WHY: a sticky Ctrl rewrites the next typed character; row keys go out
-+      // via sendInput and must bypass the rewrite (no double-application).
++      // via sendUserInput and must bypass the rewrite (no double-application).
 +      const { socket, session } = makeSession();
 +      const term = (session as unknown as { term: Terminal }).term;
 +      socket.open();
@@ -2258,7 +2258,7 @@ index 367068a9906c03d9daa9eebc60bc4d4cd60fe9f1..b172dde5fe05bc69e945cae1aa8bc319
 +      const transform = vi.fn((d: string) => (d === "c" ? "\x03" : d));
 +      session.setInputTransform(transform);
 +      term.input("c", true);
-+      session.sendInput("c");
++      session.sendUserInput("c");
 +
 +      const frames = binaryFrames(socket).slice(before);
 +      expect(frames.map((f) => Array.from(f))).toEqual([[0x03], [0x63]]);
@@ -2326,7 +2326,7 @@ index 367068a9906c03d9daa9eebc60bc4d4cd60fe9f1..b172dde5fe05bc69e945cae1aa8bc319
 +      const onInput = vi.fn();
 +      const { socket, session } = makeSession(undefined, onInput);
 +
-+      session.sendInput("\x1b");
++      session.sendUserInput("\x1b");
 +
 +      expect(socket.sent).toHaveLength(0);
 +      expect(onInput).toHaveBeenCalledTimes(1);
@@ -2338,10 +2338,10 @@ index 367068a9906c03d9daa9eebc60bc4d4cd60fe9f1..b172dde5fe05bc69e945cae1aa8bc319
      // WHY: layout changes (window resize, font load) must propagate a resize
      // frame, so the session must register a ResizeObserver on its container.
 diff --git a/web/src/components/blocks/TerminalSession.ts b/web/src/components/blocks/TerminalSession.ts
-index ae7bc8ab480334bc4716538875db21266ff5c280..ec7566f25f11380ab6549195c07b72b047791916 100644
+index 721ffbd5fd0f3452575d750787d122b7517aa069..a6f2e9d0db903ced5f0d78ba68738d03f8596ac6 100644
 --- a/web/src/components/blocks/TerminalSession.ts
 +++ b/web/src/components/blocks/TerminalSession.ts
-@@ -24,6 +24,7 @@ import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
+@@ -25,6 +25,7 @@ import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
  import { CodexTerminalPalette, codexTerminalTheme } from "./CodexTerminalPalette";
  import { TerminalLinkProvider } from "./TerminalLinkProvider";
  import { parseTmuxRepliesMessage, suppressRepliesTmuxSends } from "./TerminalQueryReplies";
@@ -2349,7 +2349,7 @@ index ae7bc8ab480334bc4716538875db21266ff5c280..ec7566f25f11380ab6549195c07b72b0
  
  const TERMINAL_BOLD_WEIGHT_OFFSET = 300;
  
-@@ -242,8 +243,8 @@ export type TerminalActivityListener = () => void;
+@@ -251,8 +252,8 @@ export type TerminalActivityListener = () => void;
  /** Listener for user keyboard input sent to the terminal. */
  export type TerminalInputListener = () => void;
  
@@ -2360,10 +2360,10 @@ index ae7bc8ab480334bc4716538875db21266ff5c280..ec7566f25f11380ab6549195c07b72b0
  
  /** Readline line-editing bytes for the macOS Cmd key mappings below. */
  export const CMD_BACKSPACE_LINE_KILL = "\x15"; // Ctrl-U: kill to line start
-@@ -675,6 +676,13 @@ export class TerminalSession {
-   private focusOnConnect: boolean;
-   /** ``performance.now()`` of the last keystroke; gates clipboard writes. */
+@@ -686,6 +687,13 @@ export class TerminalSession implements DraftTerminal {
    private lastUserInputAt = 0;
+   /** ``performance.now()`` of the last output parsed onto the screen. */
+   private lastOutputAt = 0;
 +  private readonly onInput?: TerminalInputListener;
 +  /**
 +   * Rewrites each ``onData`` chunk before it is sent (the extra-keys row's
@@ -2374,7 +2374,7 @@ index ae7bc8ab480334bc4716538875db21266ff5c280..ec7566f25f11380ab6549195c07b72b0
    /** Guards {@link dispose} so calling it twice is a safe no-op. */
    private disposed = false;
    /**
-@@ -732,6 +740,7 @@ export class TerminalSession {
+@@ -745,6 +753,7 @@ export class TerminalSession implements DraftTerminal {
      this.clipboardEnabled = clipboardEnabled;
      this.focusOnConnect = focusOnConnect;
      this.onClipboardRequest = onClipboardRequest;
@@ -2382,9 +2382,9 @@ index ae7bc8ab480334bc4716538875db21266ff5c280..ec7566f25f11380ab6549195c07b72b0
      // Read the user's code-font preference (Settings → Appearance) at
      // construction; a mid-session change is applied live via setFont(). The
      // xterm.js defaults (15px, no theme) feel out of place inside the app
-@@ -856,13 +865,11 @@ export class TerminalSession {
-       { signal },
-     );
+@@ -873,13 +882,11 @@ export class TerminalSession implements DraftTerminal {
+       this.lastOutputAt = performance.now();
+     });
  
 +    // One onData chunk = one WS frame = one tmux `send-keys -H`. The harness
 +    // tells Esc from Alt+key by that read boundary, so never split, merge or
@@ -2396,11 +2396,11 @@ index ae7bc8ab480334bc4716538875db21266ff5c280..ec7566f25f11380ab6549195c07b72b0
 -      this.lastUserInputAt = performance.now();
 -      if (this.ws.readyState !== WebSocket.OPEN) return;
 -      this.ws.send(INPUT_ENCODER.encode(d));
-+      this.sendInput(this.inputTransform ? this.inputTransform(d) : d);
++      this.sendUserInput(this.inputTransform ? this.inputTransform(d) : d);
      });
  
      this.term.attachCustomKeyEventHandler((e) => {
-@@ -873,11 +880,7 @@ export class TerminalSession {
+@@ -890,11 +897,7 @@ export class TerminalSession implements DraftTerminal {
        // the CSI-u sequence once, on keydown.
        if (e.type === "keydown") {
          e.preventDefault();
@@ -2409,33 +2409,33 @@ index ae7bc8ab480334bc4716538875db21266ff5c280..ec7566f25f11380ab6549195c07b72b0
 -        if (this.ws.readyState === WebSocket.OPEN) {
 -          this.ws.send(INPUT_ENCODER.encode(payload));
 -        }
-+        this.sendInput(payload);
++        this.sendUserInput(payload);
        }
        return false;
      });
-@@ -885,9 +888,9 @@ export class TerminalSession {
+@@ -902,9 +905,9 @@ export class TerminalSession implements DraftTerminal {
      // Replace xterm's lossy wheel→mouse-report conversion (trackpad deltas
      // are damped and capped to one report per event, which reads as
      // "scrolling doesn't work" on macOS trackpads) with the accumulating
 -    // synthesis in wheelReportPayload. term.input routes the reports
 -    // through the normal onData path above, so they hit the WS send and
 -    // the input-activity bookkeeping like any keystroke.
-+    // synthesis in wheelReportPayload. Reports go straight to sendInput —
++    // synthesis in wheelReportPayload. Reports go straight to sendUserInput —
 +    // not through term.input/onData — so a sticky modifier never rewrites
 +    // or gets consumed by a mouse report.
      this.term.attachCustomWheelEventHandler((e) => {
        const result = wheelReportPayload(
          e,
-@@ -900,7 +903,7 @@ export class TerminalSession {
+@@ -917,7 +920,7 @@ export class TerminalSession implements DraftTerminal {
        );
        this.wheelPartialLines = result.partial;
        if (!result.consume) return true;
 -      if (result.data) this.term.input(result.data, true);
-+      if (result.data) this.sendInput(result.data);
++      if (result.data) this.sendUserInput(result.data);
        e.preventDefault();
        return false;
      });
-@@ -1055,6 +1058,33 @@ export class TerminalSession {
+@@ -1113,6 +1116,34 @@ export class TerminalSession implements DraftTerminal {
      return cancel;
    }
  
@@ -2451,8 +2451,9 @@ index ae7bc8ab480334bc4716538875db21266ff5c280..ec7566f25f11380ab6549195c07b72b0
 +  /**
 +   * Send raw input as exactly one binary frame, bypassing the input transform
 +   * (row keys and mouse reports must never be rewritten by a sticky modifier).
++   * Counts as the user's input, unlike {@link sendInput}.
 +   */
-+  sendInput(data: string): void {
++  sendUserInput(data: string): void {
 +    this.onInput?.();
 +    // Stamp before the readyState guard so clipboard trust still reflects
 +    // local input during a momentary WebSocket hiccup.
@@ -2470,10 +2471,10 @@ index ae7bc8ab480334bc4716538875db21266ff5c280..ec7566f25f11380ab6549195c07b72b0
     * Update the terminal's code font without reconnecting —
     * mirrors {@link setTheme}, mutating options in place. A new glyph size
 diff --git a/web/src/components/blocks/TerminalView.test.tsx b/web/src/components/blocks/TerminalView.test.tsx
-index 490066750f159fda9e3f91bf5c410a13c7ce9c22..8b2765050094db4a67cf4bccde4bd7b42f7e7c3d 100644
+index 766996e11888a68c30a81096b4412f47a2e2f3e2..a8ae8868a86783b2eaeed4fd6d67df31f7312ae5 100644
 --- a/web/src/components/blocks/TerminalView.test.tsx
 +++ b/web/src/components/blocks/TerminalView.test.tsx
-@@ -25,6 +25,7 @@ import {
+@@ -29,6 +29,7 @@ import {
    writeTerminalClipboardPreference,
  } from "@/lib/terminalClipboardPreferences";
  import type { ConnectionState } from "./TerminalSession";
@@ -2481,35 +2482,35 @@ index 490066750f159fda9e3f91bf5c410a13c7ce9c22..8b2765050094db4a67cf4bccde4bd7b4
  import {
    TerminalView,
    RECONNECT_BACKOFF_MS,
-@@ -86,6 +87,8 @@ const terminalSessionMock = vi.hoisted(() => ({
+@@ -90,6 +91,8 @@ const terminalSessionMock = vi.hoisted(() => ({
      setTheme: ReturnType<typeof vi.fn>;
      setClipboardEnabled: ReturnType<typeof vi.fn>;
      focus: ReturnType<typeof vi.fn>;
-+    sendInput: ReturnType<typeof vi.fn>;
++    sendUserInput: ReturnType<typeof vi.fn>;
 +    setInputTransform: ReturnType<typeof vi.fn>;
      pasteCommand: ReturnType<typeof vi.fn>;
    }[],
  }));
-@@ -99,6 +102,9 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
+@@ -103,6 +106,9 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
      setTheme = vi.fn();
      setClipboardEnabled = vi.fn();
      focus = vi.fn();
-+    sendInput = vi.fn();
++    sendUserInput = vi.fn();
 +    setInputTransform = vi.fn();
 +    applicationCursorKeys = () => false;
      pasteCommand = vi.fn((_text: string, onResult: (error: string | null) => void) => {
        onResult(null);
        return vi.fn();
-@@ -132,6 +138,8 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
+@@ -136,6 +142,8 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
          setTheme: this.setTheme,
          setClipboardEnabled: this.setClipboardEnabled,
          focus: this.focus,
-+        sendInput: this.sendInput,
++        sendUserInput: this.sendUserInput,
 +        setInputTransform: this.setInputTransform,
          pasteCommand: this.pasteCommand,
        });
      }
-@@ -152,11 +160,132 @@ beforeEach(() => {
+@@ -156,11 +164,132 @@ beforeEach(() => {
  afterEach(() => {
    act(() => toast.dismiss());
    cleanup();
@@ -2550,18 +2551,18 @@ index 490066750f159fda9e3f91bf5c410a13c7ce9c22..8b2765050094db4a67cf4bccde4bd7b4
 +}
 +
 +describe("extra-keys row", () => {
-+  it("renders the row on a coarse pointer, wired to the live session's sendInput", async () => {
++  it("renders the row on a coarse pointer, wired to the live session's sendUserInput", async () => {
 +    stubCoarsePointer(true);
 +    render(<TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />);
 +    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
 +    const row = screen.getByTestId("terminal-extra-keys");
 +    expect(within(row).getAllByRole("button")).toHaveLength(14);
 +
-+    // A tapped key goes out through sendInput (one frame), never term.input.
++    // A tapped key goes out through sendUserInput (one frame), never term.input.
 +    const esc = within(row).getByRole("button", { name: "Escape" });
 +    fireEvent.pointerDown(esc, { pointerId: 1, button: 0, isPrimary: true });
 +    fireEvent.pointerUp(esc, { pointerId: 1, button: 0, isPrimary: true });
-+    expect(terminalSessionMock.instances[0].sendInput).toHaveBeenCalledWith("\x1b");
++    expect(terminalSessionMock.instances[0].sendUserInput).toHaveBeenCalledWith("\x1b");
 +  });
 +
 +  it("does not render the row on a fine pointer (desktop DOM unchanged)", async () => {
@@ -2643,28 +2644,28 @@ index 490066750f159fda9e3f91bf5c410a13c7ce9c22..8b2765050094db4a67cf4bccde4bd7b4
    it("addresses the terminal by resource id under /v1/sessions/.../resources/terminals", () => {
      expect(buildAttachPath("conv_abc", "terminal_bash_s1", false)).toBe(
 diff --git a/web/src/components/blocks/TerminalView.tsx b/web/src/components/blocks/TerminalView.tsx
-index c873d35431319e89937a308849b86ca1d07be5d1..75eb50eeca64be9573d2e15054a6230cabae5ec1 100644
+index f29c9cbd4c37593f77ace9beb571ebf4661038d2..3ab8615cdcdb61e08c740e89cfa325ae3d5d8f2b 100644
 --- a/web/src/components/blocks/TerminalView.tsx
 +++ b/web/src/components/blocks/TerminalView.tsx
 @@ -17,6 +17,7 @@ import {
    useSyncExternalStore,
  } from "react";
- import { useTerminalIsDark } from "@/components/theme/useTerminalIsDark";
+ import { useTerminalSurfaceColors } from "@/components/theme/useTerminalIsDark";
 +import { useTerminalExtraKeysVisibility } from "@/hooks/useTerminalExtraKeysVisibility";
  import { Button } from "@/components/ui/button";
+ import { FileDropOverlay } from "@/components/FileDropOverlay";
  import { toast } from "sonner";
- import {
-@@ -65,6 +66,7 @@ import {
-   terminalTheme,
+@@ -72,6 +73,7 @@ import {
+   TerminalSession,
    WS_CLOSE_WRONG_REPLICA,
  } from "./TerminalSession";
 +import { TerminalExtraKeys, type ExtraKeysTarget } from "./TerminalExtraKeys";
  
  /**
   * Backoff schedule for automatic re-attach after a transport-level
-@@ -309,6 +311,20 @@ export function TerminalView({
-   const isDarkRef = useRef(isDark);
-   isDarkRef.current = isDark;
+@@ -324,6 +326,20 @@ export function TerminalView({
+   const terminalColorsRef = useRef(terminalColors);
+   terminalColorsRef.current = terminalColors;
    const sessionRef = useRef<TerminalSession | null>(null);
 +  // Extra-keys row (touch devices). The row keeps its sticky-modifier rewrite
 +  // here so a re-dialed session inherits it; the target resolves the live
@@ -2672,7 +2673,7 @@ index c873d35431319e89937a308849b86ca1d07be5d1..75eb50eeca64be9573d2e15054a6230c
 +  const showExtraKeys = useTerminalExtraKeysVisibility(readOnly);
 +  const extraKeysTransformRef = useRef<((data: string) => string) | null>(null);
 +  const [extraKeysTarget] = useState<ExtraKeysTarget>(() => ({
-+    send: (data) => sessionRef.current?.sendInput(data),
++    send: (data) => sessionRef.current?.sendUserInput(data),
 +    focus: () => sessionRef.current?.focus(),
 +    applicationCursor: () => sessionRef.current?.applicationCursorKeys() ?? false,
 +    setTransform: (fn) => {
@@ -2683,16 +2684,16 @@ index c873d35431319e89937a308849b86ca1d07be5d1..75eb50eeca64be9573d2e15054a6230c
    // Stable refs so callback prop changes never recreate the WS session.
    const onStateChangeRef = useRef(onStateChange);
    onStateChangeRef.current = onStateChange;
-@@ -669,6 +685,7 @@ export function TerminalView({
-           notifyFileLink,
+@@ -694,6 +710,7 @@ export function TerminalView({
+           terminalColorsRef.current,
          );
          sessionRef.current = terminalSession;
 +        terminalSession.setInputTransform(extraKeysTransformRef.current);
          // Relay-connected with a direct URL on offer: negotiate the
          // loopback upgrade in the background. In Chrome this is what
          // raises the Local Network Access prompt; the probe socket
-@@ -891,6 +908,9 @@ export function TerminalView({
-           />
+@@ -977,6 +994,9 @@ export function TerminalView({
+           <FileDropOverlay container={filePane} label={dropLabel} />
          )}
        </div>
 +      {/* Not rendered at all (rather than hidden) off touch devices, so the
@@ -3438,10 +3439,10 @@ index 0000000000000000000000000000000000000000..4739f62b77eb1a2070ada6e85b5db9b2
 +  return isIOSShell() || isAndroidShell() || coarsePointer;
 +}
 diff --git a/web/src/index.css b/web/src/index.css
-index 050f37ac961e40c9e8521f041d7decfbf3c64665..f2984a5859768bcca401414f31b94fe240f3049a 100644
+index 7edf1ddaf0d691d3aaa3b24cdfa3f1547a02c4e7..fef0f4e061773af42bf79b0c19771544403d4e49 100644
 --- a/web/src/index.css
 +++ b/web/src/index.css
-@@ -2142,6 +2142,61 @@ html[data-electron-mac] .breadcrumb-folder {
+@@ -2151,6 +2151,61 @@ html[data-electron-mac] .breadcrumb-folder {
    }
  }
  
