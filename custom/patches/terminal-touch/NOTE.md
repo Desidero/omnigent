@@ -1,7 +1,7 @@
 # terminal-touch
 
 Needs: none
-Covers: 5d8f561610acca50
+Covers: a929d23ad2300e2b
 
 The terminal on phones and tablets: an extra-keys row under it sends the keys
 a soft keyboard lacks (Esc, Tab, Shift+Tab, arrows, Home/End, PgUp/PgDn, and
@@ -40,7 +40,7 @@ on every paste. Upstream's one-finger swipe scrolling works as before.
 - `web/src/hooks/useTerminalExtraKeysVisibility.ts`: `useTerminalExtraKeysVisibility`
 - `web/src/pages/settings/search/catalog/appearance.ts`: `TERMINAL_EXTRA_KEYS_ENTRY`
 - `web/src/components/blocks/terminalTouchSelection.ts`: `TerminalTouchSelection`, `wordRangeAt`, `TOUCH_SELECT_LONG_PRESS_MS`
-- `web/src/components/blocks/TerminalSession.ts`: `sendInput`, `setInputTransform`, `touchSelection`, `paste`
+- `web/src/components/blocks/TerminalSession.ts`: `sendUserInput`, `setInputTransform`, `touchSelection`, `paste`
 - `web/src/components/blocks/TerminalView.tsx`: `pasteFromClipboard`, `copyTouchSelection`, `showExtraKeys`
 - `web/src/lib/nativeBridge.ts`: `canReadNativeClipboard`, `readNativeClipboardText`
 - `web/ios/Omnigent/OmnigentWebView.swift`: `readClipboardText` (not compiled by the web checks)

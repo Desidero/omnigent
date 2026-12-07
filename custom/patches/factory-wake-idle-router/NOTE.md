@@ -1,14 +1,13 @@
 # factory-wake-idle-router
 
-Needs: backport-factory-remote-replica-turns
-Covers: b6688b1c0785d1ea
+Needs: none
+Covers: 95a8ebdd96ca815d
 
 Factory ticket activity reaches a project's Lead (its router session) on a
 person's own host even after the Lead's runner shut down while idle: when the
 session's host is connected but its runner is not, the delivery starts a
 runner on that host, as a message typed in the web UI does, and the turn is
-saved and delivered on the notifier's next retry. Needs
-`backport-factory-remote-replica-turns`, the upstream code it was written on.
+saved and delivered on the notifier's next retry.
 
 - **Turn on:** on by default.
 - **Docs:** none (no documented behavior changes; Factory deliveries now arrive as documented).

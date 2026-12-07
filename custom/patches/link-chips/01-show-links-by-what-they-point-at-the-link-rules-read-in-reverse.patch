@@ -48,7 +48,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  .../blocks/ChatMarkdown.linkChips.test.tsx    | 186 +++++++++++++
  .../blocks/ChatMarkdown.linkRules.test.tsx    |   2 +-
  .../blocks/ChatMarkdown.storedItems.test.tsx  |   9 +-
- web/src/components/blocks/ChatMarkdown.tsx    | 131 +++++++++-
+ web/src/components/blocks/ChatMarkdown.tsx    | 129 ++++++++-
  web/src/components/chat/LinkRulesScope.tsx    |  16 +-
  web/src/components/chat/LinkTarget.tsx        | 113 ++++++++
  .../chat/SessionItemsButton.test.tsx          |  57 +++-
@@ -59,7 +59,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  web/src/lib/linkTargets.test.ts               | 246 ++++++++++++++++++
  web/src/lib/linkTargets.ts                    | 191 ++++++++++++++
  web/src/lib/sessionLinks.ts                   |   5 +-
- 18 files changed, 1130 insertions(+), 32 deletions(-)
+ 18 files changed, 1128 insertions(+), 32 deletions(-)
  create mode 100644 web/src/components/blocks/ChatMarkdown.linkChips.test.tsx
  create mode 100644 web/src/components/chat/LinkTarget.tsx
  create mode 100644 web/src/lib/linkTargets.test.ts
@@ -396,7 +396,7 @@ index e80f2dfd95dc5923cdb2b2b3349453d23f8f14c7..a49de1d39ab1f158ac563b155b15c449
      );
      const context = screen.getByTestId("item-chat-context") as HTMLDetailsElement;
 diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
-index 4174939360fc0b1bb1d4f90393599356002c940d..26ab718244aea34bfec562b21b91b997bd2ad749 100644
+index 8ebe04a775bf7398134d7f271a7432a8c8938e8e..ad5e87bc0d4b5f18bd807ee1c1fc5e38d3f8159e 100644
 --- a/web/src/components/blocks/ChatMarkdown.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.tsx
 @@ -82,6 +82,13 @@ import {
@@ -426,7 +426,7 @@ index 4174939360fc0b1bb1d4f90393599356002c940d..26ab718244aea34bfec562b21b91b997
  import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
  import { keyedAttachments } from "@/lib/blocks";
  import { StoredItemThread } from "@/components/chat/StoredItemThread";
-@@ -359,11 +372,23 @@ function githubPullRequest(href: string | undefined): string | null {
+@@ -368,11 +381,23 @@ function githubPullRequest(href: string | undefined): string | null {
    }
  }
  
@@ -452,7 +452,7 @@ index 4174939360fc0b1bb1d4f90393599356002c940d..26ab718244aea34bfec562b21b91b997
        {"\u00a0"}
        {words?.[1]}
      </>
-@@ -442,6 +467,9 @@ function WorkspaceFileLink({
+@@ -451,6 +476,9 @@ function WorkspaceFileLink({
    // Scopes the desktop in-app browser route to this conversation's view.
    const conversationId = useFileViewerConversationId();
    const { root, home } = useWorkspacePaths();
@@ -462,35 +462,33 @@ index 4174939360fc0b1bb1d4f90393599356002c940d..26ab718244aea34bfec562b21b91b997
  
    if (!path) {
      const pullRequestRef = parsePullRequestRefHref(href);
-@@ -479,7 +507,11 @@ function WorkspaceFileLink({
-       <a
-         href={rebased}
-         className={cn(STREAMDOWN_LINK_CLASS, className)}
--        title={title ?? (pullRequest || video ? rebased : undefined)}
-+        title={
-+          knownTarget
-+            ? linkTargetTitle(knownTarget)
-+            : (title ?? (pullRequest || video ? rebased : undefined))
-+        }
-         data-streamdown="link"
-         {...props}
-         onClick={
-@@ -491,7 +523,13 @@ function WorkspaceFileLink({
-               }
-         }
-       >
--        {pullRequest ? (
-+        {knownTarget ? (
-+          <PullRequestLinkLabel icon={<LinkTargetIcon target={knownTarget} />}>
-+            {children === href && isReferenceTarget(knownTarget)
-+              ? linkTargetText(knownTarget)
-+              : children}
-+          </PullRequestLinkLabel>
-+        ) : pullRequest ? (
-           <PullRequestLinkLabel>{children === href ? pullRequest : children}</PullRequestLinkLabel>
-         ) : (
-           children
-@@ -832,6 +870,10 @@ function citesSamePlace(
+@@ -484,7 +512,9 @@ function WorkspaceFileLink({
+     const blankHref = props.target === "_blank" && typeof rebased === "string" ? rebased : null;
+     const pullRequest = githubPullRequest(rebased);
+     const video = typeof href === "string" && isRemoteVideoUrl(href) ? href : null;
+-    const linkTitle = title ?? (pullRequest || video ? rebased : undefined);
++    const linkTitle = knownTarget
++      ? linkTargetTitle(knownTarget)
++      : (title ?? (pullRequest || video ? rebased : undefined));
+     const onClick: React.MouseEventHandler<HTMLAnchorElement> | undefined =
+       blankHref === null
+         ? props.onClick
+@@ -492,7 +522,13 @@ function WorkspaceFileLink({
+             props.onClick?.(event);
+             followLinkWithPopupFallback(event, blankHref, conversationId);
+           };
+-    const label = pullRequest ? (
++    const label = knownTarget ? (
++      <PullRequestLinkLabel icon={<LinkTargetIcon target={knownTarget} />}>
++        {children === href && isReferenceTarget(knownTarget)
++          ? linkTargetText(knownTarget)
++          : children}
++      </PullRequestLinkLabel>
++    ) : pullRequest ? (
+       <PullRequestLinkLabel>{children === href ? pullRequest : children}</PullRequestLinkLabel>
+     ) : (
+       children
+@@ -939,6 +975,10 @@ function citesSamePlace(
  const ITEM_LABEL_BADGE_CLASS =
    "inline-flex items-baseline rounded border border-border bg-muted px-1 font-mono text-[0.85em] leading-snug";
  const ITEM_LABEL_CLOSED_CLASS = "line-through opacity-60";
@@ -501,7 +499,7 @@ index 4174939360fc0b1bb1d4f90393599356002c940d..26ab718244aea34bfec562b21b91b997
  // Same amber as the draft dot and message highlight, for items the latest reply mentions.
  const ITEM_LABEL_RECENT_CLASS = "border-warning/60 bg-warning/15";
  
-@@ -974,7 +1016,8 @@ function StoredItemLink({ href, children }: { href: string; children: React.Reac
+@@ -1081,7 +1121,8 @@ function StoredItemLink({ href, children }: { href: string; children: React.Reac
        href={href}
        target="_blank"
        rel="noopener noreferrer"
@@ -511,7 +509,7 @@ index 4174939360fc0b1bb1d4f90393599356002c940d..26ab718244aea34bfec562b21b91b997
        onClick={(event) => followLinkWithPopupFallback(event, href, sessionId ?? undefined)}
      >
        {children}
-@@ -982,6 +1025,17 @@ function StoredItemLink({ href, children }: { href: string; children: React.Reac
+@@ -1089,6 +1130,17 @@ function StoredItemLink({ href, children }: { href: string; children: React.Reac
    );
  }
  
@@ -529,7 +527,7 @@ index 4174939360fc0b1bb1d4f90393599356002c940d..26ab718244aea34bfec562b21b91b997
  /** A stored item as the store holds it: its title, its link, its detail and its links. */
  function StoredItemSummary({ item, messageId }: { item: StoredOpenItem; messageId: string }) {
    const url = item.url ? parseHttpUrl(item.url) : null;
-@@ -990,7 +1044,14 @@ function StoredItemSummary({ item, messageId }: { item: StoredOpenItem; messageI
+@@ -1097,7 +1149,14 @@ function StoredItemSummary({ item, messageId }: { item: StoredOpenItem; messageI
    return (
      <div className="flex flex-col gap-1.5" data-testid="stored-item-summary">
        {title && !(url && /^https?:\/\//i.test(title)) && <p className="font-medium">{title}</p>}
@@ -545,7 +543,7 @@ index 4174939360fc0b1bb1d4f90393599356002c940d..26ab718244aea34bfec562b21b91b997
        {detail && detail !== title && (
          <ItemLabelMessageContext.Provider value={messageId}>
            <FilePathAwareMessageResponse>{detail}</FilePathAwareMessageResponse>
-@@ -1000,7 +1061,9 @@ function StoredItemSummary({ item, messageId }: { item: StoredOpenItem; messageI
+@@ -1107,7 +1166,9 @@ function StoredItemSummary({ item, messageId }: { item: StoredOpenItem; messageI
          <ul className="flex flex-col gap-0.5">
            {item.links.map((link) => (
              <li key={link.url}>
@@ -556,7 +554,7 @@ index 4174939360fc0b1bb1d4f90393599356002c940d..26ab718244aea34bfec562b21b91b997
              </li>
            ))}
          </ul>
-@@ -1254,12 +1317,34 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
+@@ -1361,12 +1422,34 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
    const sessionId = useContext(ItemLabelSessionContext);
    const draftCounts = useItemCommentDraftCounts(sessionId);
    const item = index?.enabled ? index.items.get(label) : undefined;
@@ -591,7 +589,7 @@ index 4174939360fc0b1bb1d4f90393599356002c940d..26ab718244aea34bfec562b21b91b997
    return (
      <ItemLabelPopover item={item} openOnHover>
        <button
-@@ -1296,6 +1381,7 @@ const parkedPullRequestRef: ParkedReference = (url) => {
+@@ -1403,6 +1486,7 @@ const parkedPullRequestRef: ParkedReference = (url) => {
   */
  function SessionReferenceLink({ href, children }: { href: string; children: React.ReactNode }) {
    const linkRulesActive = useContext(LinkRuleMatchersContext).length > 0;
@@ -599,7 +597,7 @@ index 4174939360fc0b1bb1d4f90393599356002c940d..26ab718244aea34bfec562b21b91b997
    const reference = parseSessionReference(href);
    if (!linkRulesActive || reference === null) return children;
    const query = reference.messageId
-@@ -1308,7 +1394,13 @@ function SessionReferenceLink({ href, children }: { href: string; children: Reac
+@@ -1415,7 +1499,13 @@ function SessionReferenceLink({ href, children }: { href: string; children: Reac
        data-streamdown="link"
        title={reference.messageId ? "Open the message in its session" : "Open the session"}
      >
@@ -614,7 +612,7 @@ index 4174939360fc0b1bb1d4f90393599356002c940d..26ab718244aea34bfec562b21b91b997
      </Link>
    );
  }
-@@ -1328,7 +1420,28 @@ function ChatMarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a"
+@@ -1435,7 +1525,28 @@ function ChatMarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a"
    if (props.href?.startsWith(SESSION_REFERENCE_HREF_PREFIX)) {
      return <SessionReferenceLink href={props.href}>{props.children}</SessionReferenceLink>;
    }
