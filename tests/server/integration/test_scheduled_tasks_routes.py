@@ -1944,8 +1944,9 @@ async def test_project_owner_flag_keeps_the_collaborators_unsafe_mode_refusal(
                 headers=headers,
                 json={"permission_mode": "bypassPermissions"},
             )
-    assert response.status_code == 400, response.text
-    assert "skips approval" in response.text
+    # The shared project's editors can add input to the source, so its mode is never read.
+    assert response.status_code == 403, response.text
+    assert "not shared with edit or comment access" in response.text
 
 
 @pytest.mark.parametrize(
@@ -9863,11 +9864,12 @@ async def test_role_automation_authority_grid(
     assert deleted.status_code == (403 if read_only else 200), deleted.text
     assert tasks.get(task_id) == (before_delete if read_only else None)
     if factory_on and mode_case == "safe" and caller == "role" and target in {"own", "clone"}:
-        # Copies pre-check admission, then lock it; updates/deletes refresh activation.
+        # Copies pre-check admission, then lock it; updates/deletes refresh activation. Each
+        # request also reads the project and its role once to refuse a source open to others.
         for reads, project_count, identity_count in (
-            (create_reads, 3 if target == "clone" else 1, 2 if target == "clone" else 1),
-            (update_reads, 2, 2),
-            (delete_reads, 2, 2),
+            (create_reads, 4 if target == "clone" else 2, 3 if target == "clone" else 2),
+            (update_reads, 3, 3),
+            (delete_reads, 3, 3),
         ):
             assert sum("FROM projects" in sql for sql in reads) == project_count
             assert sum("FROM project_identities" in sql for sql in reads) == identity_count
@@ -9951,9 +9953,13 @@ async def test_role_automation_update_reuses_project_before_locked_refresh(
     if update_kind == "clone_prompt":
         target = created.json()["source_session_id"]
         assert conversations.get_conversation(target).labels[PROJECT_IDENTITY_LABEL_KEY] == role
-    # A fenced copy pre-checks admission, then locks the project before insertion.
-    expected_create_reads = int(project_case != "unowned") + 2 * int(
-        factory_on and update_kind == "clone_prompt"
+    # A fenced copy pre-checks admission, then locks the project before insertion. With
+    # Factory on, the source's sharing is read before the project the task is filed in.
+    owned = project_case != "unowned"
+    expected_create_reads = (
+        int(owned)
+        + int(owned and factory_on)
+        + 2 * int(factory_on and update_kind == "clone_prompt")
     )
     assert sum("FROM projects" in sql for sql in create_reads) == expected_create_reads
     project_reads = []
@@ -9998,7 +10004,8 @@ async def test_role_automation_update_reuses_project_before_locked_refresh(
             )
     finally:
         event.remove(database, "before_cursor_execute", record_project_read)
-    expected_status = {"same": 200, "different": 403, "unowned": 404}[project_case]
+    # A source in another person's project is refused before the project is looked up.
+    expected_status = {"same": 200, "different": 403, "unowned": 403}[project_case]
     assert updated.status_code == expected_status, updated.text
     if project_case == "same":
         assert updated.json()["project_id"] == project
@@ -10008,9 +10015,12 @@ async def test_role_automation_update_reuses_project_before_locked_refresh(
         )
         assert target_reads == [False, True], target_reads
         assert all(set(AUTOMATION_SOURCE_LABEL_KEYS) <= keys for keys in target_label_keys)
-    expected_reads = (
-        [False, False] if project_case != "same" else [False, True] if factory_on else [False]
-    )
+    # With Factory on, the first read checks the source's sharing.
+    expected_reads = {
+        "same": [False, False, True] if factory_on else [False],
+        "different": [False, False, False],
+        "unowned": [False],
+    }[project_case]
     assert project_reads == expected_reads, project_reads
     assert sum("FROM projects" in sql for sql in update_reads) == len(project_reads)
 
@@ -10605,6 +10615,32 @@ async def test_agents_reach_another_sessions_timers_only_from_private_sessions(
             f"/v1/sessions/{shared}/timers", json={"seconds": 300}, headers=agent(private)
         )
         assert reached.status_code == 201, reached.text
+
+
+async def test_runners_naming_no_session_change_workflows_only_when_theirs_are_private(
+    workflows_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    client = workflows_client
+    workflow_id = await _save_workflow(client)
+    workflow_url = f"/v1/workflows/{workflow_id}"
+    before = (await client.get(workflow_url, headers=_headers())).json()
+    token = "workflow-runner-token"
+    shared, _ = _sessions_on_one_runner(db_uri, token)
+    runner = {**_headers(), RUNNER_TUNNEL_TOKEN_HEADER: token}
+    steps = {"steps": [{"id": "summarize", "name": "Summarize"}]}
+    created = await client.post(
+        "/v1/workflows",
+        json={"name": "Second", "description": "Second", **steps},
+        headers=runner,
+    )
+    changed = await client.patch(workflow_url, json=steps, headers=runner)
+    deleted = await client.delete(workflow_url, headers=runner)
+    assert [created.status_code, changed.status_code, deleted.status_code] == [403, 403, 403]
+    assert (await client.get(workflow_url, headers=_headers())).json() == before
+    # Once no session on the runner is shared for editing, its token-only writes pass.
+    SqlAlchemyPermissionStore(db_uri).revoke("bob@example.com", shared)
+    changed = await client.patch(workflow_url, json=steps, headers=runner)
+    assert changed.status_code == 200, changed.text
 
 
 @_SHARING
