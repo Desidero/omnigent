@@ -5114,6 +5114,7 @@ async def _save_server_timer(
         resp = await server_client.post(
             f"{_session_url(conversation_id)}/timers",
             json={"seconds": seconds, "repeat": repeat, "note": note},
+            headers={ORCHESTRATION_SOURCE_HEADER: conversation_id},
             timeout=30.0,
         )
         if resp.status_code < 400:
@@ -5257,7 +5258,9 @@ async def _execute_timer_cancel(
         return json.dumps({"timer_id": timer_id, "status": "not_found"})
     try:
         resp = await server_client.delete(
-            f"{_session_url(conversation_id)}/timers/{timer_id}", timeout=30.0
+            f"{_session_url(conversation_id)}/timers/{timer_id}",
+            headers={ORCHESTRATION_SOURCE_HEADER: conversation_id},
+            timeout=30.0,
         )
     except httpx.HTTPError as exc:
         return json.dumps({"error": f"sys_timer_cancel failed: {exc}"})
