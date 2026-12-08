@@ -23,8 +23,8 @@ logger = logging.getLogger("omnigent-app")
 #
 # The deploy ships the SPA outside the wheel as one archive beside this entry
 # point. Extract it before importing omnigent.server.app, which binds the
-# static-file directory at module import time. A loose directory is supported
-# for compatibility with deployments made by the earlier packaging scheme.
+# static-file directory at module import time. A gzip archive or a loose
+# directory is supported for deployments made by earlier packaging schemes.
 
 
 def _prepare_web_ui() -> None:
@@ -33,14 +33,16 @@ def _prepare_web_ui() -> None:
     import tempfile as _tempfile
 
     here = _Path(__file__).resolve().parent
-    archive = here / "web-ui.tar.gz"
+    archive = here / "web-ui.tar.xz"
+    if not archive.is_file():
+        archive = here / "web-ui.tar.gz"
     loose = here / "web-ui"
     if loose.is_dir() and not archive.is_file():
         os.environ.setdefault("OMNIGENT_WEB_UI_DIST", str(loose))
         logger.info("Web UI: serving legacy loose assets from %s", loose)
         return
     if not archive.is_file():
-        logger.info("Web UI: no archive at %s; using packaged assets", archive)
+        logger.info("Web UI: no archive in %s; using packaged assets", here)
         return
 
     extracted = _Path(_tempfile.mkdtemp(prefix="omnigent-web-ui-"))
