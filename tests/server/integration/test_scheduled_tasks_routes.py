@@ -7083,6 +7083,63 @@ async def test_runners_naming_no_session_change_automations_only_when_theirs_are
     assert states == ([] if allowed else ["active"])
 
 
+def _sessions_on_one_runner(db_uri: str, token: str) -> tuple[str, str]:
+    """Alice's session shared with Bob for editing, and her private one, on one runner."""
+    conversations = SqlAlchemyConversationStore(db_uri)
+    shared, private = _owned_session(db_uri), _owned_session(db_uri)
+    for session_id in (shared, private):
+        conversations.set_runner_id(session_id, token_bound_runner_id(token))
+    _make_user(db_uri, "bob@example.com")
+    SqlAlchemyPermissionStore(db_uri).grant("bob@example.com", shared, LEVEL_EDIT)
+    return shared, private
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize("named", [True, False], ids=["named", "token_only"])
+async def test_agents_reach_another_sessions_timers_only_from_private_sessions(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, named: bool
+) -> None:
+    token = "timer-runner-token"
+    shared, private = _sessions_on_one_runner(db_uri, token)
+
+    def agent(source: str) -> dict[str, str]:
+        named_source = {ORCHESTRATION_SOURCE_HEADER: source} if named else {}
+        return {**_headers(), RUNNER_TUNNEL_TOKEN_HEADER: token, **named_source}
+
+    loop = {"seconds": 300, "repeat": True, "note": "post the summary", "origin": "loop"}
+    private_url = f"/v1/sessions/{private}/timers"
+    owners = await auth_client.post(private_url, json=loop, headers=_headers())
+    assert owners.status_code == 201, owners.text
+    owners_loop = owners.json()["timer_id"]
+    statuses = [
+        (await auth_client.post(private_url, json=loop, headers=agent(shared))).status_code,
+        (
+            await auth_client.delete(private_url, params={"origin": "loop"}, headers=agent(shared))
+        ).status_code,
+        (
+            await auth_client.delete(f"{private_url}/{owners_loop}", headers=agent(shared))
+        ).status_code,
+    ]
+    assert statuses == [403, 403, 403]
+    timers = SqlAlchemyScheduledTaskStore(db_uri).list(kinds=("timer",))
+    assert [(task.id, task.session_id) for task in timers] == [(owners_loop, private)]
+    # A session's own timers stay its own business, shared or not.
+    own = await auth_client.post(
+        f"/v1/sessions/{shared}/timers", json={"seconds": 300}, headers=agent(shared)
+    )
+    assert own.status_code == 201, own.text
+    cancelled = await auth_client.delete(
+        f"/v1/sessions/{shared}/timers/{own.json()['timer_id']}", headers=agent(shared)
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    if named:
+        # A private session may still reach its owner's other sessions, as orchestration may.
+        reached = await auth_client.post(
+            f"/v1/sessions/{shared}/timers", json={"seconds": 300}, headers=agent(private)
+        )
+        assert reached.status_code == 201, reached.text
+
+
 @_SHARING
 @pytest.mark.parametrize(
     "field",

@@ -60,7 +60,10 @@ from omnigent.server.proactive_agent import (
     is_proactive_task,
     reject_proactive_agent_id,
 )
-from omnigent.server.routes._agent_origin import require_agent_origin
+from omnigent.server.routes._agent_origin import (
+    require_agent_origin,
+    require_agent_session_target,
+)
 from omnigent.server.routes._auth_helpers import require_access_and_level, require_user
 from omnigent.server.routes._host_launch import resolve_host_owner
 from omnigent.server.routes._session_create_validation import (
@@ -2922,6 +2925,18 @@ def create_scheduled_tasks_router(
             raise OmnigentError("Session not found", code=ErrorCode.NOT_FOUND)
         return (None if user_id == RESERVED_USER_LOCAL else user_id), conv
 
+    def _require_timer_source(request: Request, owner: str | None, conv: Conversation) -> None:
+        """Let an agent change another session's timers only from a private session."""
+        require_agent_session_target(
+            request,
+            conv.id,
+            action="Agent timer changes",
+            owner=owner,
+            auth_provider=auth_provider,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+        )
+
     # A session remembers its running /loop in a label holding its timer's id,
     # changed by compare-and-swap, so clients arming or stopping at once, on any
     # replica, agree on which loop runs without listing timers.
@@ -3052,6 +3067,7 @@ def create_scheduled_tasks_router(
             return JSONResponse(
                 {"durable": False, "reason": "a sub-agent's or side chat's timers aren't saved"}
             )
+        await asyncio.to_thread(_require_timer_source, request, user_id, conv)
         agent_id = conv.agent_id
         interval = max(1, math.ceil(seconds))
         fire_at = math.ceil(time.time() + seconds)
@@ -3167,7 +3183,8 @@ def create_scheduled_tasks_router(
         """
         if origin != "loop":
             raise OmnigentError("origin must be 'loop'", code=ErrorCode.INVALID_INPUT)
-        _, conv = await _timer_session(request, session_id, label_keys=())
+        user_id, conv = await _timer_session(request, session_id, label_keys=())
+        await asyncio.to_thread(_require_timer_source, request, user_id, conv)
         label = LOOP_TIMER_LABEL_KEY
         # Clear the label only while it still names the loop read, then cancel that loop;
         # an arm that moved the label meanwhile keeps its loop and the stop looks again.
@@ -3220,6 +3237,7 @@ def create_scheduled_tasks_router(
         if origin not in (None, "loop"):
             raise OmnigentError("origin must be 'loop'", code=ErrorCode.INVALID_INPUT)
         user_id, conv = await _timer_session(request, session_id)
+        await asyncio.to_thread(_require_timer_source, request, user_id, conv)
         task = await asyncio.to_thread(store.get, timer_id)
         if (
             task is None
