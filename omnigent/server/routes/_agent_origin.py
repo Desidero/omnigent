@@ -411,6 +411,33 @@ def require_agent_origin(
     return verified_id
 
 
+def require_private_unnamed_runner(
+    request: Request,
+    *,
+    action: str,
+    owner: str | None,
+    auth_provider: AuthProvider | None,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+) -> None:
+    """Refuse a token-only runner request unless every open session it serves is private.
+
+    Requests that name a source session, or carry no runner token, are left to the
+    caller's own checks, as are servers without per-user sharing.
+    """
+    if (
+        auth_provider is None
+        or owner is None
+        or owner == RESERVED_USER_LOCAL
+        or ORCHESTRATION_SOURCE_HEADER in request.headers
+        or RUNNER_TUNNEL_TOKEN_HEADER not in request.headers
+    ):
+        return
+    _require_private_runner(
+        request, action, owner, auth_provider, conversation_store, permission_store
+    )
+
+
 def require_agent_session_target(
     request: Request,
     target_id: str,
