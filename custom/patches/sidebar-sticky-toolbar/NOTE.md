@@ -1,7 +1,7 @@
 # sidebar-sticky-toolbar
 
 Needs: none
-Covers: 7f4da8e47218c4db
+Covers: 0c91bb2bd57a2cb8
 
 The sidebar's filter, Select sessions and bulk-action bar sit in a toolbar row
 above the session list, so they stay in view however far the list scrolls.
@@ -12,9 +12,9 @@ above the session list, so they stay in view however far the list scrolls.
 
 ## Must hold
 
-- The filter (funnel) and Select sessions are in a row between the primary nav and the scrolling session list, outside the scroll container, labelled with the current Display choice (My sessions, All sessions, ...). Scrolling the list never moves them.
+- The filter (funnel) and Select sessions are in a row between the primary nav and the scrolling session list, outside the scroll container, labelled with the current Owner choice ("Owner: Me", "Owner: Others", ..., plus "· Archived" when Archived is on). Scrolling the list never moves them.
 - While selecting, the bulk-action bar sits in the same toolbar under that row, Select hides and the filter stays; there is exactly one bulk bar whichever scope started the selection (the toolbar's Select, or the Projects menu's Select sessions).
-- It is the same in every layout: `sidebar_grouping_ui` on or off, any grouping, and Display → Shared with me. No section header shows the filter or Select; the Sessions (or first group's, or Shared with me) header keeps New session.
+- It is the same in every layout: `sidebar_grouping_ui` on or off, any grouping, and Owner → Others only. No section header shows the filter or Select; the Sessions (or first group's, or Shared with me) header keeps New session.
 - An empty list still shows the toolbar, so a filter that hides everything can be changed.
 - The section headers' `persistentHeaderAction` and `afterHeader` slots stay in the code unused; nothing may start passing the filter or bulk bar to them again.
 

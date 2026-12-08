@@ -72,25 +72,23 @@ Docs: none (no documented behavior changes; ticket activity now reaches routers 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- omnigent/server/startup_inputs.py          | 207 +++++++++-
+ omnigent/server/startup_inputs.py          | 206 +++++++++-
  tests/server/test_session_turn_delivery.py | 422 ++++++++++++++++++++-
- 2 files changed, 612 insertions(+), 17 deletions(-)
+ 2 files changed, 611 insertions(+), 17 deletions(-)
 
 diff --git a/omnigent/server/startup_inputs.py b/omnigent/server/startup_inputs.py
-index 067294c7a987909ec43517112155376156896e1c..4b22642b5b8546129bccaf83605c70753504e193 100644
+index 8f698a385d5a748639d7bd6cb7cc3ff50550d7b1..4a613a1e917dbb74ec7e62f753d69c70dda64580 100644
 --- a/omnigent/server/startup_inputs.py
 +++ b/omnigent/server/startup_inputs.py
-@@ -5,7 +5,9 @@ from __future__ import annotations
+@@ -5,6 +5,7 @@ from __future__ import annotations
  import asyncio
  import contextlib
  import logging
 +import random
  import re
-+import time
+ import time
  import weakref
- from collections.abc import Awaitable, Callable, Coroutine
- from dataclasses import dataclass
-@@ -76,6 +78,11 @@ _UNCONFIRMED_INPUT_NOTE = (
+@@ -79,6 +80,11 @@ _UNCONFIRMED_INPUT_NOTE = (
  # How many transcript items on each side of an undelivered input its snapshot names.
  # Not every item renders, so clients place the message next to the nearest one they show.
  _NEIGHBOR_ITEM_LIMIT = 20
@@ -102,7 +100,7 @@ index 067294c7a987909ec43517112155376156896e1c..4b22642b5b8546129bccaf83605c7075
  
  
  def _settled_startup(conv: Conversation) -> str | None:
-@@ -235,19 +242,27 @@ async def deliver_turn_result(
+@@ -295,19 +301,27 @@ async def deliver_turn_result(
  ) -> Literal["delivering", "saved", False] | None:
      """Save *text* as the session's next user turn and start delivering it.
  
@@ -134,7 +132,7 @@ index 067294c7a987909ec43517112155376156896e1c..4b22642b5b8546129bccaf83605c7075
          flags = getattr(app.state, "feature_flags", None)
          if not (
              getattr(app.state, "host_sharded", False)
-@@ -258,7 +273,10 @@ async def deliver_turn_result(
+@@ -318,7 +332,10 @@ async def deliver_turn_result(
          host_store = getattr(app.state, "host_store", None)
          remote = False
          if conv.host_id and inputs.hosts.get(conv.host_id) is None and host_store is not None:
@@ -146,8 +144,8 @@ index 067294c7a987909ec43517112155376156896e1c..4b22642b5b8546129bccaf83605c7075
          if not remote and conv.runner_id:
              liveness = await asyncio.to_thread(inputs.conversations.get_runner_liveness, conv.id)
              remote = (
-@@ -292,6 +310,34 @@ async def deliver_turn_result(
-     return "delivering" if await inputs.deliver_pending(app, conv.id) else None
+@@ -361,6 +378,34 @@ async def deliver_turn_result(
+     return "delivering" if started else None
  
  
 +@dataclass(frozen=True)
@@ -181,7 +179,7 @@ index 067294c7a987909ec43517112155376156896e1c..4b22642b5b8546129bccaf83605c7075
  class ManagedStartupInputs:
      """Recover pending conversation items on the replica connected to their host."""
  
-@@ -308,6 +354,9 @@ class ManagedStartupInputs:
+@@ -377,6 +422,9 @@ class ManagedStartupInputs:
          self._receipt_watches: dict[tuple[int, str, str], asyncio.Task[None]] = {}
          # Sessions without a managed host, each drained by its own task while it has inputs.
          self._drains: dict[tuple[int, str], tuple[asyncio.Task[None], asyncio.Event]] = {}
@@ -191,7 +189,7 @@ index 067294c7a987909ec43517112155376156896e1c..4b22642b5b8546129bccaf83605c7075
          #: The session access the server's projects confer. Saved inputs are delivered
          #: with it, as requests are, since their senders may be projects' members.
          self.session_access: ProjectSessionAccess | None = None
-@@ -593,7 +642,7 @@ class ManagedStartupInputs:
+@@ -785,7 +833,7 @@ class ManagedStartupInputs:
                  wake.set()
                  return
              worker.cancel()
@@ -200,7 +198,7 @@ index 067294c7a987909ec43517112155376156896e1c..4b22642b5b8546129bccaf83605c7075
              return
          wake = asyncio.Event()
  
-@@ -619,7 +668,30 @@ class ManagedStartupInputs:
+@@ -811,7 +859,30 @@ class ManagedStartupInputs:
                      await asyncio.wait_for(wake.wait(), timeout=delay)
                  wake.clear()
  
@@ -232,7 +230,7 @@ index 067294c7a987909ec43517112155376156896e1c..4b22642b5b8546129bccaf83605c7075
          self._workers[key] = (connection, task, wake)
  
          def remove_worker(done: asyncio.Task[None]) -> None:
-@@ -656,6 +728,8 @@ class ManagedStartupInputs:
+@@ -848,6 +919,8 @@ class ManagedStartupInputs:
                      for conv in conversations:
                          if tunnels.get(runner_id) is not connection:
                              return
@@ -241,7 +239,7 @@ index 067294c7a987909ec43517112155376156896e1c..4b22642b5b8546129bccaf83605c7075
                          if not self.drains_here(app, conv):
                              continue
                          await restore_pending_inputs(self.conversations, conv.id)
-@@ -680,15 +754,27 @@ class ManagedStartupInputs:
+@@ -872,15 +945,27 @@ class ManagedStartupInputs:
  
          task.add_done_callback(remove_worker)
  
@@ -274,7 +272,7 @@ index 067294c7a987909ec43517112155376156896e1c..4b22642b5b8546129bccaf83605c7075
          tunnels = getattr(app.state, "tunnel_registry", None)
          return (
              conv.runner_id is not None
-@@ -696,6 +782,97 @@ class ManagedStartupInputs:
+@@ -888,6 +973,97 @@ class ManagedStartupInputs:
              and bool(tunnels.get(conv.runner_id))
          )
  
@@ -370,9 +368,9 @@ index 067294c7a987909ec43517112155376156896e1c..4b22642b5b8546129bccaf83605c7075
 +        )
 +
      async def deliver_pending(
-         self, app: Any, session_id: str, conv: Conversation | None = None
-     ) -> bool:
-@@ -724,6 +901,10 @@ class ManagedStartupInputs:
+         self,
+         app: Any,
+@@ -923,6 +1099,10 @@ class ManagedStartupInputs:
                      return not conv.archived
          if not self.drains_here(app, conv):
              return False
@@ -382,8 +380,8 @@ index 067294c7a987909ec43517112155376156896e1c..4b22642b5b8546129bccaf83605c7075
 +            return True
          wake = asyncio.Event()
          task = asyncio.create_task(
-             self._drain(app, key, wake), name=f"session-inputs-{session_id}"
-@@ -1156,9 +1337,11 @@ class ManagedStartupInputs:
+             self._drain(
+@@ -1416,9 +1596,11 @@ class ManagedStartupInputs:
              *(task for task, _ in self._drains.values()),
              *self._deliveries.values(),
              *self._receipt_watches.values(),
