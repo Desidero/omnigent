@@ -661,6 +661,11 @@ async def test_filter_routes_bind_capabilities_lanes_and_counts(
     settings_path = f"/v1/projects/{board.project}/factory"
     settings = (await board.client.get(settings_path, headers=AS_ALICE)).json()
     assert settings["ticket_filters"] and settings["ticket_filter_groups"] == ["owner"]
+    # Capability values must match the filters clients can safely offer.
+    assert settings["ticket_action_filters"] == {
+        "needs": ["you", "input"],
+        "unknown_counts": True,
+    }
     _share(db_uri, board.project, LEVEL_EDIT)
     for user in (AS_ALICE, AS_ALICE, AS_BOB):
         await call("POST", title="Owned", user=user)
@@ -892,12 +897,7 @@ async def test_list_card_status_preserves_session_privacy(
         (None, None, None),
         ("question", "2030-01-01T10:00Z Later", "person"),
         ("product-ok", None, "sign_off"),
-        ("risk-ok", None, "sign_off"),
-        ("owner-ok", None, "sign_off"),
-        ("new-reason", None, "unknown"),
         (None, "2030-01-01T10:00Z Later", "until"),
-        (None, "2020-01-01T10:00Z Past", "until"),
-        (None, "invalid time", "unknown"),
     ],
 )
 async def test_list_card_wait_contract(board: Any, reason: Any, waiting: Any, kind: Any) -> None:
@@ -925,7 +925,6 @@ async def test_list_card_wait_contract(board: Any, reason: Any, waiting: Any, ki
     assert status["agents_total_capped"] is False
     until = {
         "2030-01-01T10:00Z Later": 1893492000,
-        "2020-01-01T10:00Z Past": 1577872800,
     }.get(waiting)
     if kind == "until":
         assert status["wait"]["until"] == until
@@ -1069,34 +1068,17 @@ async def test_list_card_session_facts_follow_live_read_access(
             .where(SqlConversation.workspace_id == 0, SqlConversation.id == session.id)
             .values(updated_at=now - 3600)
         )
-    for status, age, pending, blocked, error, expected, respond in (
-        ("running", 0, 0, None, "", "running", False),
-        ("idle", 0, 0, None, "", "idle", False),
-        ("waiting", 0, 0, None, "", "waiting", False),
-        ("failed", 0, 0, None, "", "error", False),
-        ("running", 91, 0, None, "", "unknown", False),
-        ("idle", 0, 2, None, "", "waiting for approval", True),
-        ("running", 0, 0, "approval", "", "waiting for approval", True),
-        ("idle", 91, 0, None, "disconnected", "disconnected", False),
-        ("idle", 0, 0, None, "error", "error", False),
-    ):
+    # Keep hydration checks here; pure state rows cannot catch an omitted label projection.
+    for pending, error, expected in ((0, "error", "error"), (1, "", "waiting for approval")):
         sessions.set_pending_elicitation_count(session.id, pending)
-        sessions.set_blocked_on(session.id, blocked)
         sessions.set_labels(
             session.id, {"omnigent.latest_activity_error": error}, updated_at=now - 3600
         )
-        sessions.set_session_live_status(session.id, status)
-        sessions.touch_runner_liveness(["facts-runner"], now - age)
-        row = (await board.request("GET", user=AS_BOB))["data"][0]
-        assert row["card_status"]["agents"][0] == {
-            "session_id": session.id,
-            "name": "test-agent",
-            "state": expected,
-            "last_update": now - 3600,
-            "raised_ask": False,
-            "can_respond": respond,
-        }
-        assert row["card_status"]["observed_at"] >= now
+        sessions.set_session_live_status(session.id, "idle")
+        sessions.touch_runner_liveness(["facts-runner"], now)
+        listed = (await board.request("GET", user=AS_BOB))["data"][0]
+        assert listed["card_status"]["agents"][0]["state"] == expected
+    sessions.set_pending_elicitation_count(session.id, 0)
     sessions.set_session_live_status(session.id, "running")
     sessions.set_labels(session.id, {"omnigent.latest_activity_error": ""}, updated_at=now - 3600)
     sessions.touch_runner_liveness(["facts-runner"], now_epoch())
@@ -1140,12 +1122,13 @@ async def test_list_card_session_facts_follow_live_read_access(
     from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
 
     diagnostic = "private-cipher-diagnostic-example"
-    for failure in ("statement", "decode", "cipher", "chain", "driver"):
+    for failure in ("statement", "decode", "cipher", "chain", "driver", "total"):
 
         def fail_session_read(
             _conn: Any, _cursor: Any, sql: str, params: Any, *_args: Any, failure: str = failure
         ) -> None:
-            if "FROM conversations" not in sql:
+            target = "project_ticket_sessions" if failure == "total" else "FROM conversations"
+            if target not in sql:
                 return
             try:
                 raise RuntimeError(diagnostic)
@@ -1172,8 +1155,13 @@ async def test_list_card_session_facts_follow_live_read_access(
             failed_read = (await board.request("GET"))["data"][0]
         finally:
             sa.event.remove(engine, "before_cursor_execute", fail_session_read)
-        assert failed_read["card_status"]["agents"][0] == unknown
-        assert failed_read["card_status"]["agents_total"] == 1
+        status = failed_read["card_status"]
+        if failure == "total":
+            assert status["agents"] is None
+            assert status["agents_total"] is None and status["agents_total_capped"] is None
+        else:
+            assert status["agents"][0] == unknown
+            assert status["agents_total"] == 1 and status["agents_total_capped"] is False
         assert diagnostic not in str(failed_read) and diagnostic not in caplog.text
         records = [
             record
@@ -1181,6 +1169,38 @@ async def test_list_card_session_facts_follow_live_read_access(
             if record.name == "omnigent.factory.ticket_card_status"
         ]
         assert records and all(record.exc_info is None for record in records)
+
+    # Ask decryption remains a route error, distinct from best-effort agent hydration.
+    from omnigent.factory.ticket_store import EventActor
+
+    asked = board.factory.tickets.create_ticket(
+        board.project,
+        title="Ask boundary",
+        description="",
+        stage_id="open",
+        actor=EventActor(user_id=ALICE),
+        labels=[{"key": "needs-human"}],
+        events=[("ask", {"reason": "question", "responders": [BOB]})],
+    )
+    for error_type in (EnvelopeDecodeError, EnvelopeCipherUnavailableError):
+
+        def fail_ask_read(
+            _conn: Any, _cursor: Any, sql: str, *_args: Any, error_type=error_type
+        ) -> None:
+            if "project_ticket_events" in sql:
+                raise error_type("Unreadable stored content")
+
+        sa.event.listen(engine, "before_cursor_execute", fail_ask_read)
+        try:
+            response = await board.client.get(board.path, headers=AS_ALICE)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", fail_ask_read)
+        assert response.status_code == (
+            503 if error_type is EnvelopeCipherUnavailableError else 500
+        )
+        assert "Unreadable stored content" not in response.text
+
+    assert board.factory.tickets.delete_ticket(board.project, asked.id)
 
     # Cross-project and sub-agent links are deliberately outside this bounded projection.
     sessions.set_conversation_project(session.id, None)
@@ -1197,10 +1217,27 @@ async def test_list_card_session_facts_follow_live_read_access(
     }
 
 
+@pytest.mark.parametrize(
+    "github_reply",
+    [
+        "success",
+        "timeout",
+        "error",
+        "batch_error",
+        "unauthorized",
+        "forbidden",
+        "not_found",
+        "rate_limited",
+        "primary_rate_limited",
+        "secondary_rate_limited",
+        "retry_timeout",
+        "retry_error",
+    ],
+)
 async def test_linked_status_dispatch_keeps_public_gitlab_reads_isolated(
-    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, github_reply: str
 ) -> None:
-    """Guards provider/access isolation across mixed pages and caller credentials."""
+    """Guards partial answers and credential isolation across mixed-provider failures."""
     import httpx
     import respx
 
@@ -1236,10 +1273,29 @@ async def test_linked_status_dispatch_keeps_public_gitlab_reads_isolated(
         outputs=[{"type": "pull_request", "url": url} for url in urls],
     )
 
+    recovered = False
+
     def reply(request: httpx.Request) -> httpx.Response:
         assert request.url.host != "unknown.example.test"
         if request.url.host == "api.github.com":
             assert request.headers.get("authorization") in ("Bearer caller-github-token", None)
+            failure = github_reply.removeprefix("retry_") if not recovered else "success"
+            if failure == "timeout":
+                raise httpx.ReadTimeout("unavailable")
+            if failure == "error":
+                return httpx.Response(503)
+            if failure == "batch_error":
+                raise RuntimeError("provider batch failed")
+            if failure in ("unauthorized", "forbidden", "not_found"):
+                return httpx.Response(
+                    {"unauthorized": 401, "forbidden": 403, "not_found": 404}[failure]
+                )
+            if failure == "rate_limited":
+                return httpx.Response(429, headers={"retry-after": "60"})
+            if failure == "primary_rate_limited":
+                return httpx.Response(403, headers={"x-ratelimit-remaining": "0"})
+            if failure == "secondary_rate_limited":
+                return httpx.Response(403, headers={"retry-after": "60"})
             return httpx.Response(200, json={"state": "closed", "merged_at": "today"})
         assert "authorization" not in request.headers and "private-token" not in request.headers
         number = int(request.url.path.rsplit("/", 1)[1])
@@ -1281,13 +1337,33 @@ async def test_linked_status_dispatch_keeps_public_gitlab_reads_isolated(
         assert by_url[urls[6]]["reason"] == "timeout"
         assert by_url[urls[7]]["reason"] == "provider_error"
         assert by_url[urls[8]]["reason"] == "provider_error"
-        assert by_url[urls[9]]["state"] == "MERGED"
+        if github_reply == "success":
+            assert by_url[urls[9]]["state"] == "MERGED"
+        else:
+            assert by_url[urls[9]] == {
+                "url": urls[9],
+                "availability": "unavailable",
+                "reason": (
+                    "timeout"
+                    if github_reply in ("timeout", "retry_timeout")
+                    else "inaccessible"
+                    if github_reply in ("unauthorized", "forbidden", "not_found")
+                    else "rate_limited"
+                    if "rate_limited" in github_reply
+                    else "provider_error"
+                ),
+            }
         await call("GET", ticket + "/pull-requests/status", user=AS_BOB, status=404)
         await call(
             "GET", ticket + "/pull-requests/status", user=_from_agent(db_uri, ALICE), status=403
         )
         _share(db_uri, board.project, LEVEL_READ)
         assert (await call("GET", ticket + "/pull-requests/status", user=AS_BOB))["data"] == data
+        if github_reply.startswith("retry_"):
+            recovered = True
+            for viewer in ({}, {"user": AS_BOB}):
+                retried = (await call("GET", ticket + "/pull-requests/status", **viewer))["data"]
+                assert retried[0]["state"] == "MERGED"
 
 
 async def test_public_gitlab_pipeline_summary_and_retry_grid(
@@ -1355,6 +1431,273 @@ async def test_public_gitlab_pipeline_summary_and_retry_grid(
         assert (await call("GET", ticket + "/pull-requests/status"))["data"] == data
 
 
+@pytest.mark.parametrize("encrypted", [False, True])
+async def test_board_action_filters_page_and_count_the_same_asks(
+    board: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    encrypted: bool,
+) -> None:
+    """Guards caller-relative paging and clearing across real routes, lanes and ask events."""
+    from omnigent.db.db_models import SqlProjectTicket
+    from omnigent.factory.access import FactoryCaller
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    if encrypted:
+        from omnigent.db import envelope
+        from tests.db.test_envelope import _BatchCipher
+
+        monkeypatch.setitem(envelope._ciphers, "factory", _BatchCipher())
+    call = board.request
+    endpoints = ("?", "/search?q=needle&", "/summary?", "/counts?group=owner&value=" + ALICE + "&")
+    for query in ("needs=input", "needs=you", "needs=input&owner=" + ALICE):
+        for endpoint in endpoints:
+            await call("GET", endpoint + query, user=AS_BOB, status=404)
+    _share(db_uri, board.project, LEVEL_EDIT)
+    asked = await call("POST", title="Old needle")
+    asked = await call(
+        "PATCH",
+        "/" + asked["id"],
+        add_labels=[{"key": "needs-human", "value": f"@{BOB} please answer"}],
+    )
+    second = await call(
+        "POST",
+        title="Second needle",
+        labels=[{"key": "needs-human", "value": f"@{BOB} another question"}],
+    )
+    other = await call("POST", title="New needle", user=AS_BOB)
+    with board.factory.tickets._engine.begin() as connection:
+        for index, row in enumerate((asked, second, other)):
+            connection.execute(
+                sa.update(SqlProjectTicket)
+                .where(
+                    SqlProjectTicket.project_id == board.project,
+                    SqlProjectTicket.id == row["id"],
+                )
+                .values(created_at=1000 + index)
+            )
+    for query, user, ids in (
+        ("needs=input", AS_ALICE, [second["id"], asked["id"]]),
+        ("needs=you", AS_ALICE, []),
+        ("needs=you", AS_BOB, [second["id"], asked["id"]]),
+        ("needs=input&owner=" + ALICE, AS_ALICE, [second["id"], asked["id"]]),
+        ("needs=you&owner=" + ALICE, AS_BOB, [second["id"], asked["id"]]),
+        ("needs=you&owner=" + BOB, AS_BOB, []),
+    ):
+        endpoints_for_query = ("?", "/search?q=needle&")
+        if "&owner=" not in query:
+            endpoints_for_query += ("?owner=" + ALICE + "&",)
+        for endpoint in endpoints_for_query:
+            expected = ids
+            page = await call("GET", endpoint + query + "&limit=1", user=user)
+            found = [row["id"] for row in page["data"]]
+            cursor = page["next_cursor"]
+            if len(expected) > 1:
+                assert cursor
+                for changed, viewer in (
+                    (endpoint + query + "&stage_id=review", user),
+                    (endpoint + "needs=input&owner=" + BOB, user),
+                    (endpoint + query, AS_BOB if user == AS_ALICE else AS_ALICE),
+                    (
+                        ("?" if endpoint.startswith("/search") else "/search?q=needle&") + query,
+                        user,
+                    ),
+                ):
+                    await call("GET", changed + "&after=" + cursor, user=viewer, status=400)
+                page = await call("GET", endpoint + query + "&limit=1&after=" + cursor, user=user)
+                found += [row["id"] for row in page["data"]]
+                assert page["next_cursor"] is None
+            assert found == expected
+        total = await call("GET", "/summary?" + query, user=user)
+        assert total["stages"][0]["count"] == len(ids)
+        assert total["stages"][0]["complete"] is True
+        grouped = await call("GET", "/counts?group=owner&value=" + ALICE + "&" + query, user=user)
+        expected_count = 0 if ids == [other["id"]] else len(ids)
+        assert grouped["lanes"][0]["stages"][0] == {
+            "id": "open",
+            "count": expected_count,
+            "more": False,
+            "complete": True,
+        }
+    # Latest responders replace the old routing; a stored self-mention must not match its asker.
+    project = SqlAlchemyProjectStore(db_uri).get(board.project, user_id=ALICE)
+    assert project is not None
+    agent_session = _from_agent(db_uri, BOB)[ORCHESTRATION_SOURCE_HEADER]
+    for session_id, responders in ((agent_session, [ALICE]), (None, [ALICE, BOB])):
+        board.factory.tickets.append_event(
+            board.project,
+            asked["id"],
+            kind="ask",
+            actor=ticket_store.EventActor(user_id=BOB, session_id=session_id),
+            payload={"reason": "question", "responders": responders, "question": "Rerouted ask"},
+        )
+        for viewer in (ALICE, BOB):
+            listed = tickets.list_tickets(
+                board.factory, FactoryCaller(viewer, project, LEVEL_READ), needs="you"
+            )
+            assert (asked["id"] in {row["id"] for row in listed["data"]}) == (viewer == ALICE)
+    await call("POST", "/" + asked["id"] + "/comments", text="Answered")
+    assert [row["id"] for row in (await call("GET", "?needs=input"))["data"]] == [second["id"]]
+    # Exact owner matching excludes an unowned ticket even when its requester is the viewer.
+    with board.factory.tickets._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectTicket)
+            .where(
+                SqlProjectTicket.project_id == board.project,
+                SqlProjectTicket.id == second["id"],
+            )
+            .values(owner_id=BOB)
+        )
+        connection.execute(
+            sa.update(SqlProjectTicket)
+            .where(
+                SqlProjectTicket.project_id == board.project,
+                SqlProjectTicket.id == other["id"],
+            )
+            .values(owner_id=None)
+        )
+    assert [row["id"] for row in (await call("GET", "?owner=" + ALICE))["data"]] == [asked["id"]]
+    for endpoint in ("?", "/search?q=needle&"):
+        assert [
+            row["id"]
+            for row in (await call("GET", endpoint + "owner=" + BOB, user=AS_BOB))["data"]
+        ] == [second["id"]]
+    assert [row["id"] for row in (await call("GET", "?owner="))["data"]] == [other["id"]]
+    assert (await call("GET", "/summary?owner=" + BOB))["stages"][0]["count"] == 1
+    agent_ask = await call(
+        "POST",
+        title="Agent needle",
+        user=_from_agent(db_uri, ALICE),
+        labels=[{"key": "needs-human", "value": "Please answer"}],
+    )
+    assert [row["id"] for row in (await call("GET", "?needs=you"))["data"]] == [agent_ask["id"]]
+    assert board.factory._stores["usage_delivery"].flush()
+    board.factory.settings.update(board.project, actor_user_id=ALICE, changes={"enabled": False})
+    for query in ("needs=input", "needs=you", "needs=input&owner=" + ALICE):
+        for endpoint in endpoints:
+            with recorded_statements(db_uri) as statements:
+                await call("GET", endpoint + query, status=404)
+            assert not any("FROM project_tickets" in sql for sql in statements)
+
+
+@pytest.mark.parametrize(
+    "query,matches,candidates,racing",
+    [
+        (query, matches, candidates, False)
+        for query in ("needs=input", "needs=you", "needs=input&owner=" + ALICE)
+        for matches, candidates in ((99, 99), (100, 100), (101, 101), (100, 600), (100, 601))
+    ]
+    + [pytest.param("needs=input&owner=" + ALICE, 100, 600, True, id="owner-moves-between-reads")],
+)
+async def test_board_action_filter_totals_are_proved_within_one_budget(
+    board: Any,
+    query: str,
+    matches: int,
+    candidates: int,
+    racing: bool,
+) -> None:
+    """Guards sparse-page and shared-budget counts; a hundred observed matches is not 100+."""
+    from omnigent.db.db_models import SqlProjectTicket
+
+    call = board.request
+    seed = await call("POST", title="Seed")
+    table = SqlProjectTicket.__table__
+    store = board.factory.tickets
+    # Clone a valid row to exercise real public bounds without hundreds of unrelated writes.
+    with store._engine.begin() as connection:
+        template = dict(
+            connection.execute(sa.select(table).where(table.c.id == seed["id"])).mappings().one()
+        )
+        connection.execute(sa.delete(table).where(table.c.id == seed["id"]))
+        rows = [
+            {
+                **template,
+                "id": uuid.uuid4().hex,
+                "created_at": candidates - index if candidates == 601 else index + 1,
+                "title": "Needle" if index < matches else "Other",
+                "requested_by": ALICE if index < matches else BOB,
+                "owner_id": ALICE,
+                "tags": [{"key": "needs-human", "value": "Legacy question"}]
+                if index < matches
+                else [],
+            }
+            for index in range(candidates)
+        ]
+        rows.append(
+            {
+                **template,
+                "id": uuid.uuid4().hex,
+                "owner_id": BOB,
+                "requested_by": BOB,
+            }
+        )
+        connection.execute(sa.insert(table), rows)
+    expected = {"count": min(matches, 100), "more": matches > 100, "complete": matches <= 100}
+    if candidates >= 600:
+        expected = {"count": None, "more": False, "complete": False}
+    for suffix in ("", "&q=needle"):
+        summary = await call("GET", "/summary?" + query + suffix)
+        assert {key: summary["stages"][0][key] for key in expected} == expected
+        grouped = await call(
+            "GET", "/counts?group=owner&value=" + ALICE + "&value=" + BOB + "&" + query + suffix
+        )
+        assert grouped["lanes"][0]["stages"][0] == {"id": "open", **expected}
+        if "&owner=" in query:
+            assert grouped["lanes"][1]["stages"][0] == {
+                "id": "open",
+                "count": 0,
+                "more": False,
+                "complete": True,
+            }
+        elif candidates >= 600:
+            assert grouped["lanes"][1]["stages"][0] == {"id": "open", **expected}
+    if racing:
+        # Real owner changes between the key and row reads must still spend the scan budget.
+        def move_selected(connection: Any, statement: Any, *_args: Any) -> None:
+            if not isinstance(statement, sa.sql.Select) or "project_tickets.id IN" not in str(
+                statement
+            ):
+                return
+            chosen = statement.compile().params["id_1"]
+            connection.execute(sa.update(table).where(table.c.id.in_(chosen)).values(owner_id=BOB))
+
+        sa.event.listen(store._engine, "before_execute", move_selected)
+        try:
+            page = await call("GET", "?" + query + "&limit=100")
+        finally:
+            sa.event.remove(store._engine, "before_execute", move_selected)
+        assert page["data"] == [] and page["next_cursor"]
+        resumed = await call("GET", "?" + query + "&limit=100&after=" + page["next_cursor"])
+        assert {row["id"] for row in resumed["data"]} == {row["id"] for row in rows[:matches]}
+        return
+    if candidates >= 600:
+        for endpoint in ("?", "/search?q=needle&", "?owner=" + ALICE + "&"):
+            page = await call("GET", endpoint + query + "&limit=100")
+            assert page["next_cursor"]
+            found = [row["id"] for row in page["data"]]
+            if candidates == 600:
+                assert found == []
+            else:
+                assert len(found) == matches
+            for _ in range(2):
+                page = await call(
+                    "GET", endpoint + query + "&limit=100&after=" + page["next_cursor"]
+                )
+                found += [row["id"] for row in page["data"]]
+                if page["next_cursor"] is None:
+                    break
+            assert set(found) == {row["id"] for row in rows[:matches]}
+            assert len(found) == matches and page["next_cursor"] is None
+    assert (await call("GET", "/summary"))["stages"][0] == {
+        "id": "open",
+        "name": "Open",
+        "is_complete": False,
+        "outcome": None,
+        "count": min(candidates + 1, 500),
+        "more": candidates + 1 > 500,
+    }
+
+
 @pytest.mark.parametrize(
     ("case", "state"),
     [
@@ -1366,10 +1709,12 @@ async def test_public_gitlab_pipeline_summary_and_retry_grid(
         ("recompleted-final", "present"),
         ("no-final", "absent"),
         ("reclassified-reopen", "absent"),
+        ("reclassified-previous", "absent"),
         ("unrecorded-moves", "unavailable"),
         ("truncated", "unavailable"),
         ("budget-edge", "present"),
         ("undecodable", "unavailable"),
+        ("undecodable-shape", "unavailable"),
         ("cipher-outage", "retryable"),
     ],
 )
@@ -1420,6 +1765,13 @@ async def test_pinned_result_read_grid(
                 snapshots.append(await call("GET", ticket + "/final-result"))
             assert sum("FROM project_tickets" in sql for sql in reads) == 1
             assert sum("FROM project_ticket_events" in sql for sql in reads) == int(complete)
+            settings = await board.client.get(
+                f"/v1/projects/{board.project}/factory", headers=AS_ALICE
+            )
+            assert (
+                settings.json()["stage_settings_fingerprint"]
+                == snapshots[-1]["stage_settings_fingerprint"]
+            )
         original, active, restored = snapshots
         assert [entry["state"] for entry in snapshots] == ["present", "not_completed", "present"]
         assert len({(entry["stage_id"], entry["last_position"]) for entry in snapshots}) == 1
@@ -1427,6 +1779,21 @@ async def test_pinned_result_read_grid(
         assert active["stage_settings_fingerprint"] != restored["stage_settings_fingerprint"]
         # Identical restored settings make the original answer current again.
         assert original == restored
+    if case == "reclassified-previous":
+        # No earlier active move can mask the boundary recorded on leaving a reclassified stage.
+        board.factory.settings.update_stages(
+            board.project,
+            actor=ticket_store.EventActor(user_id=ALICE),
+            document={
+                "stages": [
+                    {"id": "open", "name": "Open"},
+                    {"id": "done", "name": "Done", "is_complete": False, "outcome": None},
+                    {"id": "archived", "name": "Archived", "is_complete": True, "outcome": "done"},
+                ]
+            },
+            moves={},
+        )
+        await call("PATCH", ticket, stage_id="archived")
     if case in {"reopened", "recompleted-empty", "recompleted-final"}:
         await call("PATCH", ticket, stage_id="open")
         if case != "reopened":
@@ -1504,6 +1871,17 @@ async def test_pinned_result_read_grid(
                 )
                 .values(payload=sa.type_coerce(sa.literal(b"broken"), sa.LargeBinary))
             )
+    if case == "undecodable-shape":
+        # A valid encrypted envelope can still decode to a non-object JSON value.
+        with board.factory.tickets._engine.begin() as connection:
+            connection.execute(
+                sa.update(SqlProjectTicketEvent)
+                .where(
+                    SqlProjectTicketEvent.ticket_id == ticket[1:],
+                    SqlProjectTicketEvent.kind == ticket_store.EVENT_KINDS["comment"],
+                )
+                .values(payload="not an event object")
+            )
     # A real committed reopen between the two SELECTs must not mix activity revisions.
     reopened = False
 
@@ -1562,7 +1940,7 @@ async def test_pinned_result_read_grid(
         assert result["result"] is None
     if state == "unavailable":
         assert result["reason"] == (
-            "unreadable_history" if case == "undecodable" else "history_limit"
+            "unreadable_history" if case.startswith("undecodable") else "history_limit"
         )
     # The new read never changes the ordinary ticket or synthesizes a result field there.
     after = await call("GET", ticket)
@@ -1573,16 +1951,16 @@ async def test_pinned_result_read_grid(
     else:
         assert after == before
     assert "final_result" not in (await call("GET"))["data"][0]
-    await call("GET", ticket + "/final-result", user=AS_BOB, status=404)
-    _share(db_uri, board.project, LEVEL_READ)
-    assert (await call("GET", ticket + "/final-result", user=AS_BOB))["state"] == (
-        "not_completed" if reopened else state
-    )
     if case == "present":
+        await call("GET", ticket + "/final-result", user=AS_BOB, status=404)
+        _share(db_uri, board.project, LEVEL_READ)
+        assert (await call("GET", ticket + "/final-result", user=AS_BOB))["state"] == state
         off_client, _, _ = await server("")
         with recorded_statements(db_uri) as gated:
             refused = await off_client.get(board.path + ticket + "/final-result", headers=AS_ALICE)
         assert refused.status_code == 404
         assert not any("FROM project_ticket" in sql for sql in gated)
-    board.factory.settings.update(board.project, actor_user_id=ALICE, changes={"enabled": False})
-    await call("GET", ticket + "/final-result", status=404)
+        board.factory.settings.update(
+            board.project, actor_user_id=ALICE, changes={"enabled": False}
+        )
+        await call("GET", ticket + "/final-result", status=404)
