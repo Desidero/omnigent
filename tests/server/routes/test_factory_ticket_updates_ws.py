@@ -7,14 +7,17 @@ import time
 import uuid
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 import omnigent.factory.ticket_updates as ticket_updates
 from omnigent.db.db_models import current_workspace_id
+from omnigent.factory.access import FactoryAccess
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore, TicketChange
 from omnigent.factory.work_rules import work_rules_fingerprint
@@ -1306,3 +1309,42 @@ def test_factory_turned_off_removes_watched_tickets_without_a_read(
         _until(lambda: not sweep.running)
     finally:
         socket.__exit__(None, None, None)
+
+
+class _DroppedSocket:
+    """A Factory updates socket whose client is gone: every receive, send and close fails."""
+
+    def __init__(self) -> None:
+        runtime = SimpleNamespace(
+            may_be_enabled=lambda: True, watch_ticket_activity=lambda listener, tickets: None
+        )
+        self.app = SimpleNamespace(state=SimpleNamespace(factory=runtime))
+        self.headers: dict[str, str] = {}
+        self.closes = 0
+
+    async def accept(self) -> None:
+        pass
+
+    async def receive_text(self) -> str:
+        raise WebSocketDisconnect(code=1001)
+
+    async def send_text(self, text: str) -> None:
+        raise WebSocketDisconnect(code=1006)
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        self.closes += 1
+        raise WebSocketDisconnect(code=1006)
+
+
+@pytest.mark.asyncio
+async def test_closing_a_socket_the_client_already_dropped_is_quiet() -> None:
+    # TestClient cancels the handler when its client leaves, so drive the endpoint itself.
+    router = ticket_updates.create_updates_router(
+        FactoryAccess(auth_provider=None, conversation_store=None, permission_store=None)
+    )
+    [route] = [route for route in router.routes if route.path == "/factory/updates"]
+    socket = _DroppedSocket()
+
+    await route.endpoint(socket)
+
+    assert socket.closes == 1
