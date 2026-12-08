@@ -43,6 +43,7 @@ _ROLE_CREATE_FIELDS = frozenset(
         "workspace",
         "git",
         "host_id",
+        "host_type",
         "model_override",
         "reasoning_effort",
         "harness_override",
@@ -51,6 +52,8 @@ _ROLE_CREATE_FIELDS = frozenset(
         "cost_control_mode_override",
         "subagent_routing_override",
         "mcp_registry_services",
+        "sandbox_provider",
+        "workspaces",
     }
 )
 
