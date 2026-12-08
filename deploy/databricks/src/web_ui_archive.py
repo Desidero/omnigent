@@ -2,19 +2,50 @@
 
 from __future__ import annotations
 
+import gzip
 import tarfile
+import zlib
 from pathlib import Path
 
-# These bounds apply after gzip expansion. The compressed archive is separately
-# checked against Databricks Apps' 10 MiB source-file limit by deploy.py.
+try:
+    from lzma import LZMAError
+except ImportError:  # Without lzma, tarfile refuses .tar.xz with a TarError.
+
+    class LZMAError(Exception):  # type: ignore[no-redef]
+        """Stands in for lzma's error, which this Python can't raise."""
+
+
+# These bounds apply after decompression. The compressed archive is separately
+# checked against Databricks Apps' 10 MB source-file limit by deploy.py.
 MAX_MEMBERS = 4096
 MAX_MEMBER_BYTES = 10 * 1024 * 1024
 MAX_EXTRACTED_BYTES = 100 * 1024 * 1024
 
+# Archive name suffix -> tarfile read mode. deploy.py ships ``.tar.xz``;
+# ``.tar.gz`` is what earlier deploys shipped.
+_READ_MODES = {".xz": "r:xz", ".gz": "r:gz"}
+# What a damaged compressed stream raises while it is read.
+_DAMAGED_STREAM_ERRORS = (EOFError, LZMAError, zlib.error, gzip.BadGzipFile)
+
 
 def extract_web_ui_archive(archive: Path, destination: Path) -> None:
-    """Safely extract a bounded web UI archive into ``destination``."""
-    with tarfile.open(archive, "r:gz") as tar:
+    """Safely extract a bounded web UI archive into ``destination``.
+
+    :raises ValueError: For an archive of another type, a damaged compressed
+        stream, or one past the bounds above.
+    :raises tarfile.TarError: For a member the data filter refuses.
+    """
+    mode = _READ_MODES.get(archive.suffix)
+    if mode is None:
+        raise ValueError(f"unsupported web UI archive {archive.name}")
+    try:
+        _extract_bounded(archive, mode, destination)
+    except _DAMAGED_STREAM_ERRORS as exc:
+        raise ValueError(f"damaged web UI archive {archive.name}: {exc}") from exc
+
+
+def _extract_bounded(archive: Path, mode: str, destination: Path) -> None:
+    with tarfile.open(archive, mode) as tar:
         members = []
         total_size = 0
         # Iterate headers and validate each one before advancing over its data.

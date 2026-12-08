@@ -42,11 +42,15 @@ if TYPE_CHECKING:
     from databricks.sdk import WorkspaceClient
 
 # Databricks Apps rejects any single source file over 10 MB. Keep wheels and
-# the externalized SPA archive under the same limit.
-_WORKSPACE_FILE_LIMIT_BYTES = 10 * 1024 * 1024
+# the externalized SPA archive under the same limit. The Apps docs don't say
+# whether that MB is decimal or binary, so check against the smaller of the two.
+_WORKSPACE_FILE_LIMIT_BYTES = 10_000_000
 _WORKSPACE_WHEEL_LIMIT_BYTES = _WORKSPACE_FILE_LIMIT_BYTES
 _WEB_UI_DIR_NAME = "web-ui"
-_WEB_UI_ARCHIVE_NAME = "web-ui.tar.gz"
+_WEB_UI_ARCHIVE_NAME = "web-ui.tar.xz"
+# The gzip archive earlier builds made. A --skip-build deploy still ships one
+# left in dist/, and src/app.py still reads it.
+_LEGACY_WEB_UI_ARCHIVE_NAME = "web-ui.tar.gz"
 _APP_REQUIRES_PYTHON = ">=3.12,<3.13"
 # Public PyPI by default; UV_INDEX_URL selects a deployment-accessible mirror.
 _UV_DEFAULT_INDEX_URL = "https://pypi.org/simple"
@@ -278,8 +282,17 @@ def _clean_build_artifacts() -> None:
 
 
 def _dist_web_ui_archive() -> Path:
-    """Return the SPA archive produced outside the Python wheel."""
-    return _repo_root() / "dist" / _WEB_UI_ARCHIVE_NAME
+    """Return the SPA archive produced outside the Python wheel.
+
+    That is ``dist/web-ui.tar.xz``, or the ``dist/web-ui.tar.gz`` an earlier
+    build left when only that one is there.
+    """
+    dist = _repo_root() / "dist"
+    archive = dist / _WEB_UI_ARCHIVE_NAME
+    legacy = dist / _LEGACY_WEB_UI_ARCHIVE_NAME
+    if not archive.is_file() and legacy.is_file():
+        return legacy
+    return archive
 
 
 def _build_wheels(skip_web_ui: bool) -> list[Path]:
@@ -431,12 +444,12 @@ def _stage_web_ui(skip_web_ui: bool) -> Path | None:
         shutil.rmtree(stale_dir)
         _log(f"removed stale {stale_dir.relative_to(_repo_root())}")
 
-    destination = src / _WEB_UI_ARCHIVE_NAME
-    if destination.exists():
-        if destination.is_dir():
-            shutil.rmtree(destination)
-        else:
-            destination.unlink()
+    # Only one archive ships: app.py would serve whichever it finds first.
+    for stale in (src / _WEB_UI_ARCHIVE_NAME, src / _LEGACY_WEB_UI_ARCHIVE_NAME):
+        if stale.is_dir():
+            shutil.rmtree(stale)
+        elif stale.exists():
+            stale.unlink()
 
     if skip_web_ui:
         _log("--skip-web-ui: deploying without the SPA (API-only)")
@@ -447,6 +460,7 @@ def _stage_web_ui(skip_web_ui: bool) -> Path | None:
         _log(f"no externalized SPA at {source.relative_to(_repo_root())}; skipping web UI staging")
         return None
 
+    destination = src / source.name
     shutil.copy2(source, destination)
     _log(
         f"copy SPA archive {source.relative_to(_repo_root())} → "
@@ -465,10 +479,11 @@ def _assert_app_files_under_limit() -> None:
     ]
     if offenders:
         listing = ", ".join(
-            f"{path.relative_to(src)} ({size / 1024 / 1024:.2f} MB)" for path, size in offenders
+            f"{path.relative_to(src)} ({size:,} bytes)" for path, size in offenders
         )
         raise SystemExit(
-            f"app source files exceed the Databricks Apps 10 MB per-file cap: {listing}"
+            "app source files exceed the Databricks Apps 10 MB per-file cap "
+            f"({_WORKSPACE_FILE_LIMIT_BYTES:,} bytes): {listing}"
         )
 
 

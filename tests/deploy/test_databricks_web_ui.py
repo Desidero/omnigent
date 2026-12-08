@@ -4,8 +4,10 @@ Databricks Apps uploads the app source directory as Workspace files, and the
 Workspace import API rejects any single file over 10 MB. The built SPA is ~25 MB
 of assets, which takes the main wheel over that cap and fails the deploy before
 anything is uploaded. So ``build.sh`` moves the SPA out of the wheel's package
-data and the deploy ships it as one archive in ``src/web-ui.tar.gz``, which
+data and the deploy ships it as one xz archive in ``src/web-ui.tar.xz``, which
 ``src/app.py`` extracts and points the server at via ``OMNIGENT_WEB_UI_DIST``.
+Under gzip the SPA is about as large as that cap, so xz it is; ``app.py`` still
+reads the ``web-ui.tar.gz`` an earlier deploy staged.
 
 These tests pin each link in that chain, including the env var itself — the
 server reads it at import time, so it is checked in a subprocess.
@@ -13,13 +15,16 @@ server reads it at import time, so it is checked in a subprocess.
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import io
+import logging
 import os
 import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 from pathlib import Path
 from types import ModuleType
 
@@ -50,10 +55,10 @@ def _make_spa(root: Path, *, asset_bytes: int = 32) -> Path:
     return spa
 
 
-def _make_spa_archive(root: Path, *, asset_bytes: int = 32) -> Path:
+def _make_spa_archive(root: Path, *, asset_bytes: int = 32, compression: str = "xz") -> Path:
     spa = _make_spa(root, asset_bytes=asset_bytes)
-    archive = root / "web-ui.tar.gz"
-    with tarfile.open(archive, "w:gz") as tar:
+    archive = root / f"web-ui.tar.{compression}"
+    with tarfile.open(archive, f"w:{compression}") as tar:
         for path in spa.rglob("*"):
             tar.add(path, arcname=path.relative_to(spa))
     shutil.rmtree(spa)
@@ -92,14 +97,17 @@ def test_app_py_extracts_web_ui_before_importing_server() -> None:
     prepare_at = source.rindex("_prepare_web_ui()")
     import_at = source.index("from omnigent.server.app import create_app")
     assert prepare_at < import_at, "web UI setup is too late to take effect"
-    assert 'archive = here / "web-ui.tar.gz"' in source
+    assert 'archive = here / "web-ui.tar.xz"' in source
+    # An archive staged by an earlier deploy is still served.
+    assert source.index('here / "web-ui.tar.xz"') < source.index('here / "web-ui.tar.gz"')
     assert "from web_ui_archive import extract_web_ui_archive" in source
     assert 'loose = here / "web-ui"' in source
 
 
-def test_app_extractor_extracts_normal_archive(tmp_path: Path) -> None:
+@pytest.mark.parametrize("compression", ["xz", "gz"])
+def test_app_extractor_extracts_normal_archive(tmp_path: Path, compression: str) -> None:
     extractor, _ = _load_archive_extractor()
-    archive = _make_spa_archive(tmp_path)
+    archive = _make_spa_archive(tmp_path, compression=compression)
     destination = tmp_path / "extracted"
     destination.mkdir()
 
@@ -109,13 +117,16 @@ def test_app_extractor_extracts_normal_archive(tmp_path: Path) -> None:
     assert (destination / "assets" / "index-abc123.js").is_file()
 
 
-def test_app_extractor_rejects_oversize_expansion_before_writing(tmp_path: Path) -> None:
+@pytest.mark.parametrize("compression", ["xz", "gz"])
+def test_app_extractor_rejects_oversize_expansion_before_writing(
+    tmp_path: Path, compression: str
+) -> None:
     extractor, module = _load_archive_extractor()
-    archive = tmp_path / "web-ui.tar.gz"
+    archive = tmp_path / f"web-ui.tar.{compression}"
     payload = b"x" * (module.MAX_MEMBER_BYTES + 1)
     info = tarfile.TarInfo("assets/bomb.js")
     info.size = len(payload)
-    with tarfile.open(archive, "w:gz") as tar:
+    with tarfile.open(archive, f"w:{compression}") as tar:
         tar.addfile(info, io.BytesIO(payload))
     destination = tmp_path / "extracted"
     destination.mkdir()
@@ -143,10 +154,13 @@ def test_app_extractor_rejects_aggregate_expansion_before_writing(tmp_path: Path
     assert not any(destination.iterdir())
 
 
-def test_app_extractor_rejects_too_many_members_before_writing(tmp_path: Path) -> None:
+@pytest.mark.parametrize("compression", ["xz", "gz"])
+def test_app_extractor_rejects_too_many_members_before_writing(
+    tmp_path: Path, compression: str
+) -> None:
     extractor, module = _load_archive_extractor()
-    archive = tmp_path / "web-ui.tar.gz"
-    with tarfile.open(archive, "w:gz") as tar:
+    archive = tmp_path / f"web-ui.tar.{compression}"
+    with tarfile.open(archive, f"w:{compression}") as tar:
         for index in range(module.MAX_MEMBERS + 1):
             tar.addfile(tarfile.TarInfo(f"assets/chunk-{index}.js"))
     destination = tmp_path / "extracted"
@@ -157,12 +171,13 @@ def test_app_extractor_rejects_too_many_members_before_writing(tmp_path: Path) -
     assert not any(destination.iterdir())
 
 
-def test_app_extractor_rejects_traversal(tmp_path: Path) -> None:
+@pytest.mark.parametrize("compression", ["xz", "gz"])
+def test_app_extractor_rejects_traversal(tmp_path: Path, compression: str) -> None:
     extractor, _ = _load_archive_extractor()
-    archive = tmp_path / "web-ui.tar.gz"
+    archive = tmp_path / f"web-ui.tar.{compression}"
     info = tarfile.TarInfo("../escaped.js")
     info.size = 1
-    with tarfile.open(archive, "w:gz") as tar:
+    with tarfile.open(archive, f"w:{compression}") as tar:
         tar.addfile(info, io.BytesIO(b"x"))
     destination = tmp_path / "extracted"
     destination.mkdir()
@@ -172,9 +187,118 @@ def test_app_extractor_rejects_traversal(tmp_path: Path) -> None:
     assert not (tmp_path / "escaped.js").exists()
 
 
+def _damaged_archive(root: Path, compression: str, damage: str) -> Path:
+    """An SPA archive whose compressed stream is cut short or has bytes flipped.
+
+    The asset is incompressible, so the damage lands in its data rather than
+    in the few bytes repeated content would compress to.
+    """
+    archive = root / f"web-ui.tar.{compression}"
+    with tarfile.open(archive, f"w:{compression}") as tar:
+        for name, payload in (
+            ("index.html", b"<html></html>"),
+            ("assets/a.js", os.urandom(1 << 18)),
+        ):
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            tar.addfile(info, io.BytesIO(payload))
+    data = bytearray(archive.read_bytes())
+    middle = len(data) // 2
+    if damage == "truncated":
+        del data[middle:]
+    else:
+        data[middle : middle + 64] = bytes(byte ^ 0xFF for byte in data[middle : middle + 64])
+    archive.write_bytes(bytes(data))
+    return archive
+
+
+_DAMAGES = ("truncated", "flipped")
+
+
+@pytest.mark.parametrize("damage", _DAMAGES)
+@pytest.mark.parametrize("compression", ["xz", "gz"])
+def test_app_extractor_reports_a_damaged_stream_as_invalid(
+    tmp_path: Path, compression: str, damage: str
+) -> None:
+    extractor, _ = _load_archive_extractor()
+    archive = _damaged_archive(tmp_path, compression, damage)
+    destination = tmp_path / "extracted"
+    destination.mkdir()
+
+    with pytest.raises(ValueError, match="damaged web UI archive"):
+        extractor(archive, destination)
+
+
+def _load_prepare_web_ui(app_dir: Path) -> tuple[object, dict[str, object]]:
+    """Load ``_prepare_web_ui`` alone: importing app.py would start the app."""
+    tree = ast.parse(_APP_PY.read_text())
+    [function] = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_prepare_web_ui"
+    ]
+    extractor, _ = _load_archive_extractor()
+    namespace: dict[str, object] = {
+        "__file__": str(app_dir / "app.py"),
+        "os": os,
+        "_Path": Path,
+        "logger": logging.getLogger("test-prepare-web-ui"),
+        "_extract_web_ui_archive": extractor,
+    }
+    exec(compile(ast.Module([function], []), str(_APP_PY), "exec"), namespace)
+    return namespace["_prepare_web_ui"], namespace
+
+
+@pytest.mark.parametrize("compression", ["xz", "gz"])
+def test_app_serves_an_extracted_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compression: str
+) -> None:
+    _make_spa_archive(tmp_path, compression=compression)
+    monkeypatch.delenv("OMNIGENT_WEB_UI_DIST", raising=False)
+    prepare, _ = _load_prepare_web_ui(tmp_path)
+
+    prepare()  # type: ignore[operator]
+
+    served = Path(os.environ["OMNIGENT_WEB_UI_DIST"])
+    assert (served / "assets" / "index-abc123.js").is_file()
+    shutil.rmtree(served)
+
+
+@pytest.mark.parametrize("damage", _DAMAGES)
+@pytest.mark.parametrize("compression", ["xz", "gz"])
+def test_app_falls_back_to_packaged_assets_on_a_damaged_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compression: str, damage: str
+) -> None:
+    """Startup goes on without the SPA archive and leaves no extraction dir behind."""
+    _damaged_archive(tmp_path, compression, damage)
+    extraction = tmp_path / "extraction"
+    monkeypatch.setattr(tempfile, "mkdtemp", lambda prefix: str(extraction.mkdir() or extraction))
+    monkeypatch.delenv("OMNIGENT_WEB_UI_DIST", raising=False)
+    prepare, _ = _load_prepare_web_ui(tmp_path)
+
+    prepare()  # type: ignore[operator]
+
+    assert "OMNIGENT_WEB_UI_DIST" not in os.environ
+    assert not extraction.exists()
+
+
+def test_app_extractor_rejects_an_unknown_archive_type(tmp_path: Path) -> None:
+    """Only the two names a deploy stages are read; nothing is guessed from content."""
+    extractor, _ = _load_archive_extractor()
+    archive = tmp_path / "web-ui.tar.bz2"
+    with tarfile.open(archive, "w:bz2") as tar:
+        tar.addfile(tarfile.TarInfo("index.html"))
+    destination = tmp_path / "extracted"
+    destination.mkdir()
+
+    with pytest.raises(ValueError, match="unsupported web UI archive"):
+        extractor(archive, destination)
+    assert not any(destination.iterdir())
+
+
 def test_build_sh_archives_spa_out_of_the_wheel() -> None:
     source = _BUILD_SH.read_text()
-    assert 'tar -czf "${REPO_ROOT}/dist/web-ui.tar.gz"' in source
+    assert 'tar -cJf "${REPO_ROOT}/dist/web-ui.tar.xz"' in source
     # The archive has to be created while the SPA build is in scope, before uv build.
     assert source.index("EXTERNALIZE_WEB_UI") < source.index("uv build --wheel --out-dir dist/ .")
 
@@ -240,9 +364,9 @@ def test_build_sh_archives_the_spa_and_opts_out_when_run_for_real(tmp_path: Path
     subprocess.run(["bash", str(script)], cwd=repo, env=env, check=True)
 
     # The SPA moved out of the package tree into one archive.
-    archive = repo / "dist" / "web-ui.tar.gz"
+    archive = repo / "dist" / "web-ui.tar.xz"
     assert archive.is_file()
-    with tarfile.open(archive, "r:gz") as tar:
+    with tarfile.open(archive, "r:xz") as tar:
         names = {name.lstrip("./") for name in tar.getnames()}
         assert {"assets/index-abc.js", "index.html"} <= names
     assert not (repo / "omnigent" / "server" / "static" / "web-ui").exists()
@@ -256,8 +380,8 @@ def test_build_sh_archives_the_spa_and_opts_out_when_run_for_real(tmp_path: Path
 def test_build_sh_uses_a_fixed_archive_destination() -> None:
     """The archive path is fixed, so no caller-controlled path is destructive."""
     source = _BUILD_SH.read_text()
-    assert "dist/web-ui.tar.gz" in source
-    assert 'rm -rf "${REPO_ROOT}/dist/web-ui" "${REPO_ROOT}/dist/web-ui.tar.gz"' in source
+    assert "dist/web-ui.tar.xz" in source
+    assert 'rm -rf "${REPO_ROOT}/dist/web-ui" "${REPO_ROOT}/dist/web-ui.tar.xz"' in source
     assert "WEB_UI_OUT_NAME" not in source
 
 
@@ -385,7 +509,7 @@ def test_stage_web_ui_copies_archive(
 
     staged = deploy_mod._stage_web_ui(skip_web_ui=False)
 
-    assert staged == src / "web-ui.tar.gz"
+    assert staged == src / "web-ui.tar.xz"
     assert staged is not None and staged.read_bytes() == archive.read_bytes()
 
 
@@ -405,7 +529,67 @@ def test_stage_web_ui_replaces_a_stale_loose_copy(
     deploy_mod._stage_web_ui(skip_web_ui=False)
 
     assert not (src / "web-ui").exists()
-    assert (src / "web-ui.tar.gz").read_bytes() == archive.read_bytes()
+    assert (src / "web-ui.tar.xz").read_bytes() == archive.read_bytes()
+
+
+def test_stage_web_ui_replaces_an_earlier_gzip_archive(
+    deploy_mod: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Only the new archive ships: app.py would otherwise serve whichever it finds first."""
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    archive = _make_spa_archive(dist)
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "web-ui.tar.gz").write_bytes(b"stale")
+    monkeypatch.setattr(deploy_mod, "_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(deploy_mod, "_src_dir", lambda: src)
+
+    deploy_mod._stage_web_ui(skip_web_ui=False)
+
+    assert not (src / "web-ui.tar.gz").exists()
+    assert (src / "web-ui.tar.xz").read_bytes() == archive.read_bytes()
+
+
+def test_stage_web_ui_ships_an_earlier_gzip_build(
+    deploy_mod: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """--skip-build over a build from before xz still ships its SPA, and size-checks it."""
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    archive = _make_spa_archive(dist, compression="gz")
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "web-ui.tar.xz").write_bytes(b"stale")
+    monkeypatch.setattr(deploy_mod, "_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(deploy_mod, "_src_dir", lambda: src)
+
+    staged = deploy_mod._stage_web_ui(skip_web_ui=False)
+
+    assert staged == src / "web-ui.tar.gz"
+    assert staged.read_bytes() == archive.read_bytes()
+    assert not (src / "web-ui.tar.xz").exists()
+    with staged.open("r+b") as handle:
+        handle.truncate(deploy_mod._WORKSPACE_FILE_LIMIT_BYTES + 1)
+    with pytest.raises(SystemExit, match=r"web-ui\.tar\.gz"):
+        deploy_mod._assert_app_files_under_limit()
+
+
+def test_stage_web_ui_prefers_the_xz_build(
+    deploy_mod: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "web-ui.tar.gz").write_bytes(b"older build")
+    archive = _make_spa_archive(dist)
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.setattr(deploy_mod, "_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(deploy_mod, "_src_dir", lambda: src)
+
+    assert deploy_mod._stage_web_ui(skip_web_ui=False) == src / "web-ui.tar.xz"
+    assert (src / "web-ui.tar.xz").read_bytes() == archive.read_bytes()
+    assert not (src / "web-ui.tar.gz").exists()
 
 
 def test_stage_web_ui_skip_web_ui_clears_assets(
@@ -416,16 +600,18 @@ def test_stage_web_ui_skip_web_ui_clears_assets(
     src.mkdir()
     _make_spa_archive(tmp_path / "dist")
     (src / "web-ui").mkdir()
+    (src / "web-ui.tar.xz").write_bytes(b"stale")
     (src / "web-ui.tar.gz").write_bytes(b"stale")
     monkeypatch.setattr(deploy_mod, "_repo_root", lambda: tmp_path)
     monkeypatch.setattr(deploy_mod, "_src_dir", lambda: src)
 
     # Even if --skip-build leaves an old archive in dist/, API-only staging
     # must clear both forms from the app source and not copy it back.
-    assert deploy_mod._dist_web_ui_archive() == tmp_path / "dist" / "web-ui.tar.gz"
+    assert deploy_mod._dist_web_ui_archive() == tmp_path / "dist" / "web-ui.tar.xz"
     deploy_mod._stage_web_ui(skip_web_ui=True)
 
     assert not (src / "web-ui").exists()
+    assert not (src / "web-ui.tar.xz").exists()
     assert not (src / "web-ui.tar.gz").exists()
 
 
@@ -461,3 +647,23 @@ def test_oversize_archive_fails_before_upload(
     with pytest.raises(SystemExit, match="exceed the Databricks Apps 10 MB"):
         deploy_mod._assert_app_files_under_limit()
     assert not (src / "web-ui").exists()
+
+
+def test_file_cap_is_checked_as_decimal_megabytes(
+    deploy_mod: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The Apps docs say 10 MB without saying which MB, so 10,000,000 bytes is the cap."""
+    assert deploy_mod._WORKSPACE_FILE_LIMIT_BYTES == 10_000_000
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.setattr(deploy_mod, "_src_dir", lambda: src)
+    archive = src / "web-ui.tar.xz"
+    with archive.open("wb") as handle:
+        handle.truncate(10_000_000)
+    deploy_mod._assert_app_files_under_limit()
+
+    # Under 10 MiB but over 10,000,000 bytes, like a gzip SPA archive can be.
+    with archive.open("r+b") as handle:
+        handle.truncate(10_000_001)
+    with pytest.raises(SystemExit, match=r"web-ui\.tar\.xz"):
+        deploy_mod._assert_app_files_under_limit()

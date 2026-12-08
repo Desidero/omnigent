@@ -134,7 +134,7 @@ uv run python deploy/databricks/deploy.py \
     --volume-name main.omnigent.artifacts
 ```
 
-The script builds wheels, archives the SPA as `dist/web-ui.tar.gz`, copies the
+The script builds wheels, archives the SPA as `dist/web-ui.tar.xz`, copies the
 wheels and the single UI archive into `src/`, regenerates `src/pyproject.toml`
 and `src/uv.lock`, runs `databricks bundle deploy --target prod`, runs
 `databricks bundle run omnigent --target prod`, and polls `/health`
@@ -143,12 +143,17 @@ prebuilt Omnigent extension wheels alongside the server; `--skip-web-ui`
 remains API-only.
 
 Databricks Apps rejects any single source file over 10 MB. The SPA is
-therefore shipped as one `src/web-ui.tar.gz` archive instead of inside the
-main wheel; `src/app.py` extracts it at startup and points the server at the
-extracted directory via `OMNIGENT_WEB_UI_DIST`. The archive is checked against
-the same 10 MB limit before upload. If a Python wheel still exceeds it, reduce
-the Python payload or use `--skip-web-ui`; uv lockfiles cannot point at UC
-Volume wheel paths because `uv lock` validates path sources locally.
+therefore shipped as one xz-compressed `src/web-ui.tar.xz` archive instead of
+inside the main wheel (gzip leaves it at about the limit); `src/app.py`
+extracts it at startup and points the server at the extracted directory via
+`OMNIGENT_WEB_UI_DIST`. It still reads a `web-ui.tar.gz`, which a
+`--skip-build` deploy ships when `dist/` holds only that from an earlier
+build. A damaged archive is logged and the app serves the packaged assets
+instead. Before upload every file in `src/` is checked against 10,000,000
+bytes, since the Apps docs don't say whether their MB is decimal or binary. If
+a Python wheel still exceeds it, reduce the Python payload or use
+`--skip-web-ui`; uv lockfiles cannot point at UC Volume wheel paths because
+`uv lock` validates path sources locally.
 
 Re-running is safe — every step is idempotent.
 
@@ -379,9 +384,10 @@ reconnects. Otherwise, or to remove it sooner, a workspace admin deletes it by i
 | `schema "dbos" already exists` | Same for the DBOS schema | `DROP SCHEMA dbos CASCADE` and redeploy |
 | `permission denied for schema public` | App SP missing schema grants | Run `grant_sp_perms.py` (one-time) |
 | `Field 'spec.role' cannot be empty` | Lakebase requires explicit role for extra databases | Use the project's default database; don't create extras |
-| Deploy refuses because a wheel is over 10 MB | Workspace files cap at 10 MB and uv needs local wheel path sources | Rebuild with `--skip-web-ui` or reduce wheel size |
-| Deploy refuses because the SPA archive is over 10 MB | The compressed UI archive crossed the Workspace file cap | Split the chunk in `web/`, or use `--skip-web-ui` |
-| App serves the API-only landing page | `src/web-ui.tar.gz` was not included, or deploy used `--skip-web-ui` | Redeploy without `--skip-web-ui` and without `--skip-build` |
+| Deploy refuses because a wheel is over 10 MB | Apps source files cap at 10 MB (checked as 10,000,000 bytes) and uv needs local wheel path sources | Rebuild with `--skip-web-ui` or reduce wheel size |
+| Deploy refuses because the SPA archive is over 10 MB | The xz-compressed UI archive (`src/web-ui.tar.xz`) crossed the Apps file cap | Rebuild without `--skip-build` so `build.sh` packs a fresh xz archive; if it is still over, trim the bundle in `web/`, or use `--skip-web-ui` |
+| App serves the API-only landing page | `src/web-ui.tar.xz` was not included, or deploy used `--skip-web-ui` | Redeploy without `--skip-web-ui` and without `--skip-build` |
+| Logs say "Web UI: failed to extract" and the app serves packaged assets | The archive is damaged or unsafe, or the Python build lacks the stdlib `lzma` module that `.tar.xz` needs | Redeploy to restage the archive; on a runtime without `lzma`, use a Python built with it |
 | App starts cleanly but the first agent request 403s on the artifact volume | App SP has `WRITE_VOLUME` on the leaf but no `USE_CATALOG` / `USE_SCHEMA` on the parents | `deploy.py` grants both automatically — for a fresh catalog, redeploy or grant manually via `databricks grants update` |
 
 ## Files in this directory

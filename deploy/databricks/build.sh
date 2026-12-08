@@ -11,7 +11,7 @@
 #   dist/omnigent-<version>-py3-none-any.whl
 #   dist/omnigent_client-<version>-py3-none-any.whl
 #   dist/omnigent_ui_sdk-<version>-py3-none-any.whl
-#   dist/web-ui.tar.gz    SPA archive, when EXTERNALIZE_WEB_UI=1
+#   dist/web-ui.tar.xz    SPA archive, when EXTERNALIZE_WEB_UI=1
 
 set -euo pipefail
 
@@ -36,11 +36,12 @@ if [[ "${SKIP_WEB_UI:-}" != "1" ]]; then
     if [[ "${EXTERNALIZE_WEB_UI:-}" == "1" ]]; then
         # One archive avoids a Workspace round-trip for every one of the
         # SPA's hundreds of hashed chunks. The fixed destination also means
-        # no caller-controlled path is ever passed to rm or mv.
-        echo "==> Packing SPA into dist/web-ui.tar.gz (excluded from wheel)"
+        # no caller-controlled path is ever passed to rm or mv. xz, because
+        # the SPA under gzip is about as large as the 10 MB Apps file cap.
+        echo "==> Packing SPA into dist/web-ui.tar.xz (excluded from wheel)"
         mkdir -p "${REPO_ROOT}/dist"
-        rm -rf "${REPO_ROOT}/dist/web-ui" "${REPO_ROOT}/dist/web-ui.tar.gz"
-        tar -czf "${REPO_ROOT}/dist/web-ui.tar.gz" \
+        rm -rf "${REPO_ROOT}/dist/web-ui" "${REPO_ROOT}/dist/web-ui.tar.xz"
+        tar -cJf "${REPO_ROOT}/dist/web-ui.tar.xz" \
             -C "${REPO_ROOT}/omnigent/server/static/web-ui" .
         rm -rf "${REPO_ROOT}/omnigent/server/static/web-ui"
         # Prevent setup.py from putting the archived SPA back into the wheel.
