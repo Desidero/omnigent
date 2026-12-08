@@ -26,6 +26,7 @@ from omnigent.server.routes.runner_tunnel import _expected_runner_id_from_header
 from omnigent.server.session_orchestration import require_owned_session
 from omnigent.stores import ConversationStore, PermissionStore
 from omnigent.stores.conversation_store import Conversation
+from omnigent.util.session_lifecycle import is_session_closed
 from omnigent.util.uuid import normalize_uuid
 
 # A request that carries only a runner token is checked against at most this many of the
@@ -272,6 +273,81 @@ def runner_hosts_session(
     return True
 
 
+def _require_private_source(
+    session_id: str,
+    action: str,
+    owner: str,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+) -> None:
+    """Refuse a verified source session that collaborators can add input to."""
+    try:
+        if permission_store is None:
+            raise OmnigentError("no permission store", code=ErrorCode.FORBIDDEN)
+        # A stopped ancestor leaves its open descendants on the runner.
+        require_owned_session(
+            session_id,
+            owner,
+            conversation_store,
+            permission_store,
+            private=True,
+            allow_inactive=True,
+        )
+    except OmnigentError as exc:
+        raise OmnigentError(
+            f"{action} require an owned source session that is not shared with edit access",
+            code=ErrorCode.FORBIDDEN,
+        ) from exc
+
+
+def _require_private_runner(
+    request: Request,
+    action: str,
+    owner: str,
+    auth_provider: AuthProvider | None,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+) -> None:
+    """Refuse a runner that names no source session unless all it serves are private.
+
+    Older runners send only their tunnel token, so the calling session is one of
+    the open sessions bound to that runner. A runner the token does not identify
+    (an allow-listed token), one with more sessions than the resolver reads, or
+    one serving no open session, is refused.
+    """
+    refusal = OmnigentError(
+        f"{action} from a runner require that none of its sessions is shared with edit access",
+        code=ErrorCode.FORBIDDEN,
+    )
+    if permission_store is None:
+        raise refusal
+    origin = resolve_agent_origin(
+        request,
+        owner=owner,
+        auth_provider=auth_provider,
+        conversation_store=conversation_store,
+        permission_store=permission_store,
+    )
+    if origin.overflow:
+        raise refusal
+    served = [
+        session
+        for session_id in origin.session_ids
+        if (session := conversation_store.get_conversation(session_id)) is not None
+        and not session.archived
+        and not is_session_closed(session.labels, session.title)
+    ]
+    if not served:
+        raise refusal
+    for session in served:
+        try:
+            _require_private_source(
+                session.id, action, owner, conversation_store, permission_store
+            )
+        except OmnigentError as exc:
+            raise refusal from exc
+
+
 def require_agent_origin(
     request: Request,
     *,
@@ -282,6 +358,7 @@ def require_agent_origin(
     permission_store: PermissionStore | None,
     required: bool = False,
     extra_label_keys: tuple[str, ...] = (),
+    private: bool = False,
 ) -> str | None:
     """Bind a runner-marked request to the owner's source session and runner.
 
@@ -294,6 +371,10 @@ def require_agent_origin(
     :param required: Reject requests without a verified source session,
         including on servers without auth. Otherwise UI/API callers and older
         runners, which never send the header, skip verification.
+    :param private: Also refuse a source session that collaborators can add
+        input to: one shared with edit access, directly or through its parent
+        or side-chat source. A runner that sends its tunnel token without the
+        source header is then checked against every open session it serves.
     :returns: The source session's canonical id, or ``None`` when verification
         was skipped.
     :raises OmnigentError: 403 when verification fails.
@@ -303,6 +384,10 @@ def require_agent_origin(
         raise OmnigentError(f"{action} require a source session", code=ErrorCode.FORBIDDEN)
     auth_off = auth_provider is None or owner == RESERVED_USER_LOCAL
     if not required and (auth_off or ORCHESTRATION_SOURCE_HEADER not in request.headers):
+        if private and not auth_off and RUNNER_TUNNEL_TOKEN_HEADER in request.headers:
+            _require_private_runner(
+                request, action, owner, auth_provider, conversation_store, permission_store
+            )
         return None
     origin = resolve_agent_origin(
         request,
@@ -316,4 +401,6 @@ def require_agent_origin(
     if origin.missing is not None:
         raise OmnigentError(f"{action} require {origin.missing}", code=ErrorCode.FORBIDDEN)
     (verified_id,) = origin.session_ids
+    if private and not auth_off:
+        _require_private_source(verified_id, action, owner, conversation_store, permission_store)
     return verified_id
