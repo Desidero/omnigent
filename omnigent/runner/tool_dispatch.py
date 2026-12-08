@@ -5782,7 +5782,11 @@ _REMINDER_SESSION_PARAMS = {
 
 
 async def _reminder_schedule_mismatch(
-    server_client: httpx.AsyncClient, task: _JsonObject, when: datetime
+    server_client: httpx.AsyncClient,
+    task: _JsonObject,
+    when: datetime,
+    *,
+    headers: dict[str, str],
 ) -> str | None:
     """
     An error for a reminder the server scheduled at another time, or ``None``.
@@ -5807,7 +5811,7 @@ async def _reminder_schedule_mismatch(
     if task_url is None:
         return json.dumps({"error": f"{problem}; it returned no task id to delete"})
     try:
-        deleted = await server_client.delete(task_url, timeout=30.0)
+        deleted = await server_client.delete(task_url, headers=headers, timeout=30.0)
         removed = deleted.status_code < 400
     except Exception:  # noqa: BLE001
         removed = False
@@ -5930,7 +5934,9 @@ async def _execute_reminder_set(
     except ValueError:
         # Accepted, but the body can't be read: the reminder likely exists.
         return _reminder_may_exist(tool_name, "the server's reply to the create was unreadable")
-    mismatch = await _reminder_schedule_mismatch(server_client, task, when)
+    mismatch = await _reminder_schedule_mismatch(
+        server_client, task, when, headers={ORCHESTRATION_SOURCE_HEADER: conversation_id}
+    )
     if mismatch is not None:
         return mismatch
     return json.dumps(
@@ -6103,7 +6109,7 @@ async def _execute_scheduled_task_tool(
                     }
                 )
             if tool_name == "sys_scheduled_task_delete":
-                resp = await server_client.delete(task_url, timeout=30.0)
+                resp = await server_client.delete(task_url, headers=mutation_headers, timeout=30.0)
             else:
                 payload = {k: args[k] for k in _SCHEDULED_TASK_UPDATE_FIELDS if k in args}
                 refusal = await _scheduled_task_session_fields_refusal(

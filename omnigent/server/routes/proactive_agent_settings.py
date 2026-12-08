@@ -17,6 +17,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider, local_single_user_enabled
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_ID
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.stores import PermissionStore
 from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
 
@@ -44,6 +45,14 @@ class ProactiveAgentToggle(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool
+
+
+def require_person(request: Request) -> None:
+    """Refuse a runner's request: an agent must not steer the proactive agent."""
+    if request_from_agent(request):
+        raise OmnigentError(
+            "Agents cannot change or run the proactive agent", code=ErrorCode.FORBIDDEN
+        )
 
 
 def create_proactive_agent_settings_router(
@@ -94,7 +103,11 @@ def create_proactive_agent_settings_router(
     async def read_settings(request: Request) -> ProactiveAgentSettings:
         return await _settings(_caller(request))
 
-    @router.put("/proactive-agent/settings/me", response_model=ProactiveAgentSettings)
+    @router.put(
+        "/proactive-agent/settings/me",
+        response_model=ProactiveAgentSettings,
+        dependencies=[Depends(require_person)],
+    )
     async def set_user_setting(
         request: Request, body: ProactiveAgentToggle
     ) -> ProactiveAgentSettings:
@@ -102,7 +115,11 @@ def create_proactive_agent_settings_router(
         await asyncio.to_thread(store.set_user_enabled, user_id, body.enabled)
         return await _settings(user_id)
 
-    @router.put("/proactive-agent/settings/workspace", response_model=ProactiveAgentSettings)
+    @router.put(
+        "/proactive-agent/settings/workspace",
+        response_model=ProactiveAgentSettings,
+        dependencies=[Depends(require_person)],
+    )
     async def set_workspace_setting(
         request: Request, body: ProactiveAgentToggle
     ) -> ProactiveAgentSettings:
