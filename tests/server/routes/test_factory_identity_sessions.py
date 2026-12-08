@@ -3715,6 +3715,132 @@ async def test_a_sandbox_role_without_a_default_agent_requests_agent_selection(
     assert app.state.factory.conversation_store.list_conversations().data == []
 
 
+def _offer_sandboxes(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Configure one sandbox provider and record managed launches instead of running them."""
+    from unittest.mock import AsyncMock
+
+    from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+    from omnigent.server.routes import sessions
+    from tests.server.helpers import FakeSandboxLauncher
+
+    app.state.sandbox_config = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            server_url="https://sandbox.example.test",
+            launcher_factory=FakeSandboxLauncher,
+            token_ttl_s=3600,
+            provider="modal",
+        )
+    )
+    launch = AsyncMock()
+    monkeypatch.setattr(sessions.routes_core, "_run_managed_launch", launch)
+    return launch
+
+
+@pytest.mark.parametrize("form", ["inprocess", "http"])
+@pytest.mark.parametrize(
+    "placement",
+    [{"host_type": "managed"}, {"host_id": "__sandbox__", "sandbox_provider": "modal"}],
+    ids=["managed", "sandbox-choice"],
+)
+async def test_a_sandbox_projects_roles_start_in_a_new_sandbox(
+    client_for: Any, monkeypatch: pytest.MonkeyPatch, placement: dict[str, str], form: str
+) -> None:
+    """A role of a project that runs on sandboxes gets one; a role's own host still wins."""
+    client = client_for("factory")
+    app = client._transport.app
+    launch = _offer_sandboxes(app, monkeypatch)
+    repository = "https://git.example.test/team/app.git"
+    created = await client.post(
+        "/v1/projects",
+        json={
+            "name": "Sandboxed",
+            "config": {
+                **placement,
+                "agent_id": PROJECT_AGENT_ID,
+                "repository": {"url": repository},
+            },
+        },
+        headers=HEADERS,
+    )
+    assert created.status_code == 200, created.text
+    pid = created.json()["id"]
+    enabled = await client.put(
+        f"/v1/projects/{pid}/factory", json={"enabled": True}, headers=HEADERS
+    )
+    assert enabled.status_code == 200, enabled.text
+    _use_role_form(client, form)
+    started = await _start(client, pid, "orchestrator")
+    assert started.status_code == 200, started.text
+    session_id = started.json()["session_id"]
+    store = app.state.factory.conversation_store
+    session = store.get_conversation(session_id)
+    assert session is not None and session.agent_id == PROJECT_AGENT_ID
+    # The sandbox binds its host and workspace once it is up.
+    assert session.host_id is None and session.workspace is None
+    launch.assert_called_once()
+    assert launch.call_args.kwargs["session_id"] == session_id
+    assert launch.call_args.kwargs["owner"] == ALICE
+    assert launch.call_args.kwargs["agent_id"] == PROJECT_AGENT_ID
+    assert launch.call_args.kwargs["provider"] == placement.get("sandbox_provider")
+    assert [repo.url for repo in launch.call_args.kwargs["repos"]] == [repository]
+
+    host_id = _online_host(app, monkeypatch)
+    role = await client.post(
+        f"/v1/projects/{pid}/identities",
+        json={
+            "name": "Developer",
+            "session_overrides": {"host_id": host_id, "workspace": "/work/dev"},
+        },
+        headers=HEADERS,
+    )
+    assert role.status_code == 200, role.text
+    placed = await _start(client, pid, role.json()["id"])
+    assert placed.status_code == 200, placed.text
+    session = store.get_conversation(placed.json()["session_id"])
+    assert session is not None and session.host_id == host_id
+    launch.assert_called_once()
+
+    # A role saved on sandboxes gets one in a host project, without the host's settings.
+    hosted = await client.post(
+        "/v1/projects",
+        json={
+            "name": "Hosted",
+            "config": {
+                "agent_id": PROJECT_AGENT_ID,
+                "host_id": host_id,
+                "workspace": "/work/p",
+                "use_worktree": True,
+                "base_branch": "main",
+            },
+        },
+        headers=HEADERS,
+    )
+    assert hosted.status_code == 200, hosted.text
+    hosted_id = hosted.json()["id"]
+    enabled = await client.put(
+        f"/v1/projects/{hosted_id}/factory", json={"enabled": True}, headers=HEADERS
+    )
+    assert enabled.status_code == 200, enabled.text
+    role = await client.post(
+        f"/v1/projects/{hosted_id}/identities",
+        json={"name": "Sandboxed", "session_overrides": {"host_id": "__sandbox__"}},
+        headers=HEADERS,
+    )
+    assert role.status_code == 200, role.text
+    sandboxed = await _start(client, hosted_id, role.json()["id"])
+    assert sandboxed.status_code == 200, sandboxed.text
+    session = store.get_conversation(sandboxed.json()["session_id"])
+    assert session is not None
+    assert (session.host_id, session.workspace, session.git_branch) == (None, None, None)
+    assert launch.call_count == 2
+    assert launch.call_args.kwargs["session_id"] == session.id
+    assert launch.call_args.kwargs["repos"] == []
+    again = await _start(client, hosted_id, role.json()["id"])
+    assert again.status_code == 200, again.text
+    assert (again.json()["session_id"], again.json()["created"]) == (session.id, False)
+    assert launch.call_count == 2
+
+
 @pytest.mark.parametrize("saved_agent", [False, True], ids=["absent", "deleted"])
 @pytest.mark.parametrize(
     "project_default", [False, True], ids=["native-default", "project-default"]
@@ -3725,6 +3851,7 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
     """A deleted saved selection requires repair while existing project defaults still apply."""
     client = client_for("factory")
     app = client._transport.app
+    _offer_sandboxes(app, monkeypatch)
     config = {"host_type": "managed"}
     if project_default:
         config["agent_id"] = PROJECT_AGENT_ID

@@ -304,7 +304,26 @@ async def authorize_role_continuation(
     return source
 
 
-def _saved_managed_repository(config: dict[str, Any]) -> str | None:
+def saved_sandbox_fields(
+    config: Mapping[str, Any], launchable_sandbox_providers: Collection[str]
+) -> dict[str, Any]:
+    """The create fields a new sandbox takes from a project's saved *config*.
+
+    As :func:`resolve_project_session_create` applies them to a new chat: the saved
+    repository is cloned into it, and the saved provider is used when it is one of
+    *launchable_sandbox_providers*.
+    """
+    fields: dict[str, Any] = {}
+    repository = _saved_managed_repository(config)
+    if repository is not None:
+        fields["workspaces"] = [repository]
+    provider = config.get("sandbox_provider")
+    if isinstance(provider, str) and provider in launchable_sandbox_providers:
+        fields["sandbox_provider"] = provider
+    return fields
+
+
+def _saved_managed_repository(config: Mapping[str, Any]) -> str | None:
     """The project's saved repository as a managed workspace, or ``None``.
 
     A malformed saved value is ignored rather than failing the create, since
