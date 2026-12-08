@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Tue, 8 Dec 2026 22:18:35 +0000
+Subject: [PATCH] fix(deploy): install greenlet in the Databricks App for SQL
+ tracing
+
+The App installs from a src/uv.lock that deploy.py resolves at deploy
+time, not from the repository lock. With sqlalchemy>=2.0,<3 that lock
+now picks SQLAlchemy 2.1, which moved greenlet from its dependencies
+to its asyncio extra. Nothing else in omnigent[databricks,tracing]
+pulls greenlet in, so under opentelemetry-instrument the SQLAlchemy
+instrumentor fails to import ("requires that the Python 'greenlet'
+library is installed") and no SQL spans are recorded.
+
+The App's generated pyproject now also depends on sqlalchemy[asyncio],
+which adds greenlet whichever SQLAlchemy release the lock picks. The
+tracing extra is installed on every deploy, --no-otel included, so it
+is always added. The repository's dependency floors are unchanged.
+
+Not upstream yet: not proposed; an upstream issue is drafted in
+custom/proposals/databricks-apps-greenlet/issue.md.
+
+Docs: none (no setting or behavior to document; SQL spans now record as the tracing docs describe)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ deploy/databricks/deploy.py                   |  3 +
+ .../test_databricks_app_dependencies.py       | 55 +++++++++++++++++++
+ 2 files changed, 58 insertions(+)
+ create mode 100644 tests/deploy/test_databricks_app_dependencies.py
+
+diff --git a/deploy/databricks/deploy.py b/deploy/databricks/deploy.py
+index 54d597419a3f941b04621b1186d8f7c062db488e..0e5e8b8c8f268b745471ce732283f6df1daa318f 100644
+--- a/deploy/databricks/deploy.py
++++ b/deploy/databricks/deploy.py
+@@ -583,6 +583,9 @@ def build_uv_pyproject(
+     for wheel in extension_wheels:
+         package_name, version = _wheel_name_version(wheel)
+         dependencies.append(f'"{package_name}=={version}"')
++    # The tracing extra instruments SQLAlchemy, whose asyncio module needs greenlet;
++    # from SQLAlchemy 2.1 greenlet comes only with its asyncio extra.
++    dependencies.append('"sqlalchemy[asyncio]"')
+     return (
+         "[project]\n"
+         'name = "omnigent-databricks-app"\n'
+diff --git a/tests/deploy/test_databricks_app_dependencies.py b/tests/deploy/test_databricks_app_dependencies.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..45b8412fdba574f9c24d1f59f9a8a650cde4ea19
+--- /dev/null
++++ b/tests/deploy/test_databricks_app_dependencies.py
+@@ -0,0 +1,55 @@
++"""The Databricks App's generated dependencies install what its tracing needs."""
++
++from __future__ import annotations
++
++import importlib.metadata
++import importlib.util
++import sys
++import tomllib
++from pathlib import Path
++from types import ModuleType
++
++import pytest
++from packaging.requirements import Requirement
++
++_ROOT = Path(__file__).resolve().parents[2]
++_DEPLOY_PY = _ROOT / "deploy" / "databricks" / "deploy.py"
++
++
++@pytest.fixture(scope="module")
++def deploy_mod() -> ModuleType:
++    spec = importlib.util.spec_from_file_location("_databricks_deploy_dependencies", _DEPLOY_PY)
++    assert spec and spec.loader
++    module = importlib.util.module_from_spec(spec)
++    sys.modules[spec.name] = module
++    spec.loader.exec_module(module)
++    return module
++
++
++def test_app_installs_greenlet_for_the_sqlalchemy_instrumentor(
++    deploy_mod: ModuleType, tmp_path: Path
++) -> None:
++    """SQLAlchemy 2.1 dropped greenlet from its plain dependencies, which the
++    deploy-time lock picks; the instrumentor's asyncio import still needs it."""
++    main = tmp_path / "omnigent-0.13.0-py3-none-any.whl"
++    client = tmp_path / "omnigent_client-0.13.0-py3-none-any.whl"
++    ui_sdk = tmp_path / "omnigent_ui_sdk-0.13.0-py3-none-any.whl"
++    for wheel in (main, client, ui_sdk):
++        wheel.write_bytes(b"wheel")
++
++    pyproject = tomllib.loads(
++        deploy_mod.build_uv_pyproject(main, [main, client, ui_sdk], [], "0.13.0")
++    )
++
++    requirements = [Requirement(line) for line in pyproject["project"]["dependencies"]]
++    [omnigent] = [r for r in requirements if r.name == "omnigent"]
++    assert "tracing" in omnigent.extras
++    [sqlalchemy] = [r for r in requirements if r.name == "sqlalchemy"]
++    assert sqlalchemy.extras == {"asyncio"}
++    # The asyncio extra is the one that carries greenlet.
++    asyncio_needs = [
++        Requirement(line).name
++        for line in importlib.metadata.requires("sqlalchemy") or []
++        if 'extra == "asyncio"' in line
++    ]
++    assert "greenlet" in asyncio_needs
