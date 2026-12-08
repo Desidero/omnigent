@@ -583,6 +583,9 @@ def build_uv_pyproject(
     for wheel in extension_wheels:
         package_name, version = _wheel_name_version(wheel)
         dependencies.append(f'"{package_name}=={version}"')
+    # The tracing extra instruments SQLAlchemy, whose asyncio module needs greenlet;
+    # from SQLAlchemy 2.1 greenlet comes only with its asyncio extra.
+    dependencies.append('"sqlalchemy[asyncio]"')
     return (
         "[project]\n"
         'name = "omnigent-databricks-app"\n'
