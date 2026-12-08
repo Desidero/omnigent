@@ -43,6 +43,7 @@ from omnigent.stores.project_store.access import (
     session_level_via_project,
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests._helpers.statements import recorded_statements
 
 ALICE = "alice@example.com"
@@ -201,6 +202,7 @@ def _build_app(
     *,
     project_store: SqlAlchemyProjectStore | None = None,
     plane: str | None = None,
+    scheduled_task_store: SqlAlchemyScheduledTaskStore | None = None,
 ) -> FastAPI:
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
@@ -218,6 +220,7 @@ def _build_app(
             else resolve_feature_flags({"OMNIGENT_FEATURES": features})
         ),
         project_access_provider=provider,
+        scheduled_task_store=scheduled_task_store,
         **({"plane": plane} if plane is not None else {}),
     )
 

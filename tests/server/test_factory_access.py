@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -20,6 +22,11 @@ from omnigent.errors import OmnigentError
 from omnigent.factory import runtime as runtime_module
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_MANAGE,
@@ -33,6 +40,7 @@ from omnigent.server.session_orchestration import require_owned_session
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests.server.test_factory_lifecycle import FACTORY_TABLES
 from tests.server.test_project_access_provider import (
     _PROVIDER_METHODS,
@@ -402,6 +410,58 @@ async def test_a_session_a_project_shares_for_editing_counts_as_shared_for_agent
     )
     with project_session_access_scope(app.state.factory), refusal:
         require_owned_session(session_id, ALICE, conversations, permissions, private=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("granted", "refused"), [(LEVEL_READ, False), (LEVEL_EDIT, True)])
+@pytest.mark.parametrize("named", [True, False], ids=["named", "token_only"])
+async def test_a_session_a_project_shares_for_editing_cannot_change_its_owners_automations(
+    runtime_init: None, db_uri: str, tmp_path: Path, granted: int, refused: bool, named: bool
+) -> None:
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    app = _build_app(
+        db_uri, tmp_path, _RecordingShares(db_uri), "factory", scheduled_task_store=tasks
+    )
+    started: list[str] = []
+
+    class _Scheduler:
+        async def run_now(self, task: Any, **kwargs: Any) -> Any:
+            started.append(task.id)
+            return SimpleNamespace(id=uuid.uuid4().hex)
+
+    app.state.scheduled_task_scheduler = _Scheduler()
+    token = "project-runner-token"
+    async with _client(app) as client:
+        # Shared through the project only: the session itself has no grant but Alice's.
+        session_id, _ = await _seed(db_uri, client, opted_in=True, level=granted)
+        SqlAlchemyConversationStore(db_uri).set_runner_id(session_id, token_bound_runner_id(token))
+        task = tasks.create(
+            uuid.uuid4().hex,
+            "Digest",
+            "Summarize the queue",
+            "FREQ=DAILY",
+            ALICE,
+            AGENT_ID,
+            "UTC",
+            session_mode="continue",
+            session_id=session_id,
+        )
+        agent = {
+            **AS_ALICE,
+            RUNNER_TUNNEL_TOKEN_HEADER: token,
+            **({ORCHESTRATION_SOURCE_HEADER: session_id} if named else {}),
+        }
+        ran = await client.post(f"/v1/scheduled-tasks/{task.id}/run", headers=agent)
+        deleted = await client.delete(f"/v1/scheduled-tasks/{task.id}", headers=agent)
+    if refused:
+        assert [ran.status_code, deleted.status_code] == [403, 403], (ran.text, deleted.text)
+        assert "shared with edit access" in ran.text
+        assert started == []
+        stored = tasks.get(task.id)
+        assert stored is not None and stored.state == "active"
+    else:
+        assert [ran.status_code, deleted.status_code] == [202, 200], (ran.text, deleted.text)
+        assert started == [task.id]
 
 
 @pytest.mark.asyncio

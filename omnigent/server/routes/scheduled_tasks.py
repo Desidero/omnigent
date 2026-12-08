@@ -853,6 +853,23 @@ def create_scheduled_tasks_router(
         user_id = require_user(request, auth_provider)
         return user_id if user_id is not None else RESERVED_USER_LOCAL
 
+    def _require_private_agent_origin(request: Request, owner: str) -> None:
+        """Refuse an agent's change from a session collaborators can add input to.
+
+        The automation would run as the owner, so only the owner may steer the
+        agent that creates, changes, runs or deletes it. Callers that name no
+        source session, such as the web UI, are left alone.
+        """
+        require_agent_origin(
+            request,
+            action=_AGENT_AUTOMATION_ACTION,
+            owner=owner,
+            auth_provider=auth_provider,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+            private=True,
+        )
+
     def _scheduler(request: Request) -> Any | None:
         """The live scheduler off app state, or ``None`` if not running."""
         return getattr(request.app.state, "scheduled_task_scheduler", None)
@@ -1698,15 +1715,7 @@ def create_scheduled_tasks_router(
     ) -> dict[str, Any]:
         """Create a task from *body*; a clone may copy *cloned_from*'s source copy and pause."""
         owner = _owner(request)
-        await asyncio.to_thread(
-            require_agent_origin,
-            request,
-            action=_AGENT_AUTOMATION_ACTION,
-            owner=owner,
-            auth_provider=auth_provider,
-            conversation_store=conversation_store,
-            permission_store=permission_store,
-        )
+        await asyncio.to_thread(_require_private_agent_origin, request, owner)
         await require_automation_scope(request, body.session_id, body.project_id, rrule=body.rrule)
         _reject_proactive_agent(body.agent_id)
         workflow: Workflow | None = None
@@ -2489,6 +2498,7 @@ def create_scheduled_tasks_router(
         The database scheduler also returns ``run_id`` to identify the queued run.
         """
         owner = _owner(request)
+        await asyncio.to_thread(_require_private_agent_origin, request, owner)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         task = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
         _refuse_timer(task)
@@ -2538,15 +2548,7 @@ def create_scheduled_tasks_router(
     ) -> dict[str, Any]:
         """Update mutable fields of a task and re-sync the scheduler."""
         owner = _owner(request)
-        await asyncio.to_thread(
-            require_agent_origin,
-            request,
-            action=_AGENT_AUTOMATION_ACTION,
-            owner=owner,
-            auth_provider=auth_provider,
-            conversation_store=conversation_store,
-            permission_store=permission_store,
-        )
+        await asyncio.to_thread(_require_private_agent_origin, request, owner)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         stored = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
         await require_automation_scope(
@@ -2940,6 +2942,7 @@ def create_scheduled_tasks_router(
         Remove the timer after deletion.
         """
         owner = _owner(request)
+        await asyncio.to_thread(_require_private_agent_origin, request, owner)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         task = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
         await require_automation_scope(request, task.session_id, task.project_id)

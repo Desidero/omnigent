@@ -37,6 +37,7 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
+from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ, SharingMode
@@ -58,6 +59,9 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
@@ -66,6 +70,7 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
     SqlAlchemyScheduledTaskStore,
 )
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests.budgets import budget
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.conftest import ControllableMockClient
@@ -739,6 +744,7 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
     mode: str,
     expected_status: int,
 ) -> None:
+    auth_app.state.scheduled_task_run_now = _started_run
     token = "scheduled-approval-token"
     conversations = SqlAlchemyConversationStore(db_uri)
     source = conversations.create_conversation()
@@ -789,6 +795,12 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
         assert updated.status_code == expected_status, updated.text
         stored = await auth_client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
         assert stored.json()["state"] == ("paused" if expected_status == 200 else "active")
+        ran = await client.post(f"/v1/scheduled-tasks/{task_id}/run", headers=headers)
+        assert ran.status_code == (202 if expected_status == 200 else 403), ran.text
+        deleted = await client.delete(f"/v1/scheduled-tasks/{task_id}", headers=headers)
+        assert deleted.status_code == expected_status, deleted.text
+        listed = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
+        assert len(listed.json()["scheduled_tasks"]) == (0 if expected_status == 200 else 1)
 
 
 async def test_automations_gate_is_checked_per_request(
@@ -1273,14 +1285,26 @@ async def test_database_scheduler_accepts_a_one_time_rule(
 
 
 @pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
+@pytest.mark.parametrize("origin", ["person", "automation_run"])
 async def test_the_reminder_tools_request_continues_its_session(
-    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, origin: str
 ) -> None:
     from datetime import UTC, datetime
 
     from omnigent.tools.builtins.scheduled_tasks import reminder_name, reminder_prompt
 
     session_id = _owned_session(db_uri)
+    origin_headers: dict[str, str] = {}
+    if origin == "automation_run":
+        # The run's own session names itself from its bound runner, as the tool does.
+        token = "reminder-runner-token"
+        conversations = SqlAlchemyConversationStore(db_uri)
+        conversations.set_labels(session_id, {SCHEDULED_TASK_ORIGIN_LABEL_KEY: uuid.uuid4().hex})
+        conversations.set_runner_id(session_id, token_bound_runner_id(token))
+        origin_headers = {
+            ORCHESTRATION_SOURCE_HEADER: session_id,
+            RUNNER_TUNNEL_TOKEN_HEADER: token,
+        }
     rule, fire_at = _one_time_rule_in(hours=2)
     when = datetime.fromtimestamp(fire_at, UTC)
     # The request body sys_reminder_set sends: no host or workspace, the session's own
@@ -1299,7 +1323,7 @@ async def test_the_reminder_tools_request_continues_its_session(
             "kind": "reminder",
             "first_run_at": fire_at,
         },
-        headers={**_headers(), "x-omnigent-automation-source": "agent"},
+        headers={**_headers(), **origin_headers, "x-omnigent-automation-source": "agent"},
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["kind"] == "reminder"
@@ -7189,6 +7213,11 @@ async def test_agents_cannot_reach_an_automations_permissions(
     assert _task_grantees(db_uri, task_id) == ["bob@example.com"]
 
 
+async def _started_run(_workspace_id: str | None, _task_id: str) -> bool:
+    """Stands in for the scheduler's run-now, reporting a started run."""
+    return True
+
+
 def _agent_headers(db_uri: str) -> dict[str, str]:
     """Headers of an agent tool call from a session Alice owns, on its bound runner."""
     token = "scheduled-approval-token"
@@ -7365,6 +7394,215 @@ async def test_manual_agent_runs_preserve_the_authorized_target(
             run = store.get_run(response.json()["run_id"])
             snapshot, _ = store.claim_pending_run(run, now=run.scheduled_at + 1, lease_seconds=60)
             assert snapshot.session_id == target
+
+
+@pytest.mark.parametrize(
+    ("caller", "level", "allowed"),
+    [
+        ("source", None, True),
+        ("source", 1, True),
+        ("source", 2, False),
+        ("child", 1, True),
+        ("child", 2, False),
+        ("side_chat", 2, False),
+        # A run's own session is shared read-only with the automation's grantees.
+        ("automation_run", 1, True),
+    ],
+)
+async def test_agents_change_automations_only_from_sessions_without_editors(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    caller: str,
+    level: int | None,
+    allowed: bool,
+) -> None:
+    auth_app.state.scheduled_task_run_now = _started_run
+    task_id = await _create_task(auth_client)
+    task_url = f"/v1/scheduled-tasks/{task_id}"
+    agent = _agent_headers(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    source_id = agent[ORCHESTRATION_SOURCE_HEADER]
+    if level is not None:
+        _make_user(db_uri, "bob@example.com")
+        SqlAlchemyPermissionStore(db_uri).grant("bob@example.com", source_id, level)
+    if caller == "automation_run":
+        conversations.set_labels(source_id, {SCHEDULED_TASK_ORIGIN_LABEL_KEY: task_id})
+    elif caller != "source":
+        if caller == "child":
+            derived = conversations.create_conversation(parent_conversation_id=source_id)
+        else:
+            derived = conversations.create_conversation()
+            SqlAlchemyPermissionStore(db_uri).grant("alice@example.com", derived.id, 4)
+            conversations.set_labels(
+                derived.id, {SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: source_id}
+            )
+        conversations.set_runner_id(
+            derived.id, conversations.get_conversation(source_id).runner_id
+        )
+        agent[ORCHESTRATION_SOURCE_HEADER] = derived.id
+    caller_id = agent[ORCHESTRATION_SOURCE_HEADER]
+    auth_client.headers.update(
+        {key: value for key, value in agent.items() if key != ORCHESTRATION_SOURCE_HEADER}
+    )
+
+    async def call(tool_name: str, **arguments: object) -> dict[str, Any]:
+        return json.loads(
+            await execute_tool(
+                tool_name=tool_name,
+                arguments=json.dumps(arguments),
+                server_client=auth_client,
+                conversation_id=caller_id,
+            )
+        )
+
+    async def stored() -> dict[str, str]:
+        listed = await auth_client.get("/v1/scheduled-tasks")
+        return {task["id"]: task["state"] for task in listed.json()["scheduled_tasks"]}
+
+    refusal = "require an owned source session that is not shared with edit access"
+    # No project, so the create reaches the automation route rather than project filing.
+    created = await call(
+        "sys_scheduled_task_create", **_create_body(), permission_mode=None, project_id=None
+    )
+    updated = await call(
+        "sys_scheduled_task_update",
+        scheduled_task_id=task_id,
+        prompt="triage the queue",
+        permission_mode=None,
+        state="paused",
+    )
+    ran = await auth_client.post(f"{task_url}/run", headers=agent)
+    if allowed:
+        assert await stored() == {task_id: "paused", created["id"]: "active"}
+        assert updated["state"] == "paused"
+        assert ran.status_code == 202, ran.text
+        assert (await call("sys_scheduled_task_delete", scheduled_task_id=task_id))["deleted"]
+        assert await stored() == {created["id"]: "active"}
+        return
+    for result in (
+        created,
+        updated,
+        await call("sys_scheduled_task_delete", scheduled_task_id=task_id),
+    ):
+        assert result["error"] == "server returned 403", result
+        assert refusal in result["details"]
+    assert ran.status_code == 403 and refusal in ran.text
+    assert await stored() == {task_id: "active"}
+    # The owner's own requests name no session or runner, so they still work.
+    del auth_client.headers[RUNNER_TUNNEL_TOKEN_HEADER]
+    assert (await auth_client.patch(task_url, json={"state": "paused"})).status_code == 200
+    assert (await auth_client.post(f"{task_url}/run")).status_code == 202
+    assert (await auth_client.delete(task_url)).status_code == 200
+    assert await stored() == {}
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize(("level", "status"), [(None, 200), (1, 200), (2, 403)])
+async def test_agents_clone_automations_only_from_sessions_without_editors(
+    auth_client: httpx.AsyncClient, db_uri: str, level: int | None, status: int
+) -> None:
+    task_id = await _create_task(auth_client)
+    agent = _agent_headers(db_uri)
+    if level is not None:
+        _make_user(db_uri, "bob@example.com")
+        SqlAlchemyPermissionStore(db_uri).grant(
+            "bob@example.com", agent[ORCHESTRATION_SOURCE_HEADER], level
+        )
+    cloned = await auth_client.post(f"/v1/scheduled-tasks/{task_id}/clone", headers=agent)
+    assert cloned.status_code == status, cloned.text
+    listed = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
+    assert len(listed.json()["scheduled_tasks"]) == (2 if status == 200 else 1)
+
+
+@pytest.mark.parametrize(
+    ("served", "allowed"),
+    [
+        ("private", True),
+        ("viewer", True),
+        ("editor", False),
+        ("private_and_editor", False),
+        ("private_and_archived_editor", True),
+        ("none", False),
+        ("allow_listed", False),
+        # An open session under a stopped one is still served by the runner.
+        ("closed_child", True),
+        ("archived_child", True),
+        ("closed_child_and_editor", False),
+        ("archived_child_and_editor", False),
+        ("archived_root", True),
+        ("archived_root_and_editor", False),
+        # A closed side chat takes no input, but an open session under it inherits
+        # its source's editors, whichever runner serves the source.
+        ("closed_side_chat_of_shared_source", True),
+        ("under_closed_side_chat_of_shared_source", False),
+    ],
+)
+async def test_runners_naming_no_session_change_automations_only_when_theirs_are_private(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, served: str, allowed: bool
+) -> None:
+    auth_app.state.scheduled_task_run_now = _started_run
+    task_url = f"/v1/scheduled-tasks/{await _create_task(auth_client)}"
+    agent = _agent_headers(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    source = conversations.get_conversation(agent.pop(ORCHESTRATION_SOURCE_HEADER))
+    _make_user(db_uri, "bob@example.com")
+    if served in ("viewer", "editor"):
+        permissions.grant("bob@example.com", source.id, 1 if served == "viewer" else 2)
+    elif served.startswith("private_and_"):
+        other = _owned_session(db_uri, archived=served.endswith("archived_editor"))
+        conversations.set_runner_id(other, source.runner_id)
+        permissions.grant("bob@example.com", other, 2)
+    elif served == "none":
+        agent[RUNNER_TUNNEL_TOKEN_HEADER] = "token-of-no-session"
+    elif "_child" in served:
+        child = conversations.create_conversation(parent_conversation_id=source.id)
+        grandchild = conversations.create_conversation(parent_conversation_id=child.id)
+        if served.startswith("archived"):
+            conversations.update_conversation(child.id, archived=True)
+        else:
+            conversations.set_labels(child.id, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+        for session in (child, grandchild):
+            conversations.set_runner_id(session.id, source.runner_id)
+        if served.endswith("_editor"):
+            permissions.grant("bob@example.com", source.id, 2)
+    elif served == "allow_listed":
+        auth_app.state.runner_tunnel_tokens = frozenset({agent[RUNNER_TUNNEL_TOKEN_HEADER]})
+    elif served.startswith("archived_root"):
+        child = conversations.create_conversation(parent_conversation_id=source.id)
+        conversations.set_runner_id(child.id, source.runner_id)
+        conversations.update_conversation(source.id, archived=True)
+        if served.endswith("_editor"):
+            permissions.grant("bob@example.com", source.id, 2)
+    elif served.endswith("closed_side_chat_of_shared_source"):
+        shared = _owned_session(db_uri)
+        conversations.set_runner_id(shared, token_bound_runner_id("another-runner-token"))
+        permissions.grant("bob@example.com", shared, 2)
+        side_chat = conversations.create_conversation()
+        permissions.grant("alice@example.com", side_chat.id, 4)
+        conversations.set_labels(
+            side_chat.id,
+            {
+                SIDE_CHAT_LABEL_KEY: "1",
+                SIDE_CHAT_SOURCE_LABEL_KEY: shared,
+                CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE,
+            },
+        )
+        conversations.set_runner_id(side_chat.id, source.runner_id)
+        if served.startswith("under_"):
+            child = conversations.create_conversation(parent_conversation_id=side_chat.id)
+            conversations.set_runner_id(child.id, source.runner_id)
+
+    statuses = [
+        (await auth_client.patch(task_url, json={"state": "paused"}, headers=agent)).status_code,
+        (await auth_client.post(f"{task_url}/run", headers=agent)).status_code,
+        (await auth_client.delete(task_url, headers=agent)).status_code,
+    ]
+    assert statuses == ([200, 202, 200] if allowed else [403, 403, 403])
+    listed = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
+    states = [task["state"] for task in listed.json()["scheduled_tasks"]]
+    assert states == ([] if allowed else ["active"])
 
 
 @_SHARING
