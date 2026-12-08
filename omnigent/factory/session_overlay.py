@@ -39,6 +39,16 @@ def _invalid(message: str) -> OmnigentError:
     return OmnigentError(message, code=ErrorCode.INVALID_INPUT)
 
 
+def runs_on_sandbox(overrides: Mapping[str, Any], config: Mapping[str, Any]) -> bool:
+    """Whether an identity with *overrides* starts on a new sandbox in a project with *config*.
+
+    The identity's own saved host decides; without one, the project's does.
+    """
+    if overrides.get("host_id") is not None:
+        return overrides["host_id"] == SANDBOX_HOST_CHOICE
+    return config.get("host_type") == "managed" or config.get("host_id") == SANDBOX_HOST_CHOICE
+
+
 def with_project_defaults(
     overrides: Mapping[str, Any], config: Mapping[str, Any], *, managed: bool = False
 ) -> dict[str, Any]:
