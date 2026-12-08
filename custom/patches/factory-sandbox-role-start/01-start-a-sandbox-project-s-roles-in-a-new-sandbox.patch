@@ -1,0 +1,337 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Tue, 8 Dec 2026 22:23:09 +0000
+Subject: [PATCH] fix(factory): start a sandbox project's roles in a new
+ sandbox
+
+A Factory project whose saved host is Sandbox (`host_id: "__sandbox__"`, or
+`host_type: "managed"`) started its Lead and its other roles with no host.
+The role start built its create request without `host_type`, and the
+project plane's role-create fields would have dropped it anyway, so the
+session was created idle with no host and no runner and never ran. A new
+chat in the same project asks for a managed host and runs.
+
+A role start now asks for a new sandbox when the role runs on sandboxes:
+its own saved host is the sandbox choice, or it has none and the project's
+is. Like a new chat in the project, the start takes the project's saved
+repository to clone and its saved sandbox provider when the server offers
+it, and none of a host's directory or worktree settings. The launch runs as
+the project owner, who starts every role, so the sandbox is provisioned
+with the owner's connected credentials, as an automation's sandbox is. A
+role with its own connected host keeps it.
+
+The agent check that already treated these projects as sandboxed now uses
+the same rule, so a role's own host wins there too.
+
+Not upstream yet: proposed from fix/factory-sandbox-role-start; drop this copy once it merges.
+
+Signed-off-by: Desidero <desidero@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ feature-map/sessions.md                       |   4 +-
+ omnigent/factory/identity_sessions.py         |  25 +++-
+ omnigent/factory/session_overlay.py           |  10 ++
+ omnigent/planes/inprocess.py                  |   3 +
+ .../routes/_session_create_validation.py      |  21 ++-
+ .../routes/test_factory_identity_sessions.py  | 127 ++++++++++++++++++
+ 6 files changed, 184 insertions(+), 6 deletions(-)
+
+diff --git a/feature-map/sessions.md b/feature-map/sessions.md
+index dc89af1da88bfca3aac960007f6b064e4b9e6df3..f250f93b454e11c3bead9fd2ec31ad19f182d733 100644
+--- a/feature-map/sessions.md
++++ b/feature-map/sessions.md
+@@ -255,7 +255,9 @@ the header menu), and each place is a separate entry point.
+   from a role template (**Blank**, **Reviewer**, **Designer**, **PM**,
+   **Engineer**) that fills in its name and instructions, then **Add member**.
+   A member's name is edited in its header, and its agent and session settings
+-  fold under **Agent & model**, marked **Project defaults** or **Custom**. With
++  fold under **Agent & model**, marked **Project defaults** or **Custom**.
++  In a project that runs on sandboxes, starting a role without a host of its own
++  launches its session in a new sandbox, as the project's new chats do. With
+   beta available, a selected role other than the Lead also shows its own KPI
+   values over the last seven completed days, or says it has none yet.
+   Under **Routing**, **Receives routed events** picks the router, and under
+diff --git a/omnigent/factory/identity_sessions.py b/omnigent/factory/identity_sessions.py
+index bc99af8ec6ee0c5e3152287bb63862007066c7e2..ecbe6d4e71cce3f0d000f7d7fe7011d81854ca5d 100644
+--- a/omnigent/factory/identity_sessions.py
++++ b/omnigent/factory/identity_sessions.py
+@@ -26,7 +26,11 @@ from omnigent.factory.agent_rules import require_agent_keeps_approval, usable_by
+ from omnigent.factory.identity_store import ProjectIdentity, api_identity_id
+ from omnigent.factory.module import gate
+ from omnigent.factory.runtime import FactoryRuntime, IdentityStart
+-from omnigent.factory.session_overlay import identity_start_key, with_project_defaults
++from omnigent.factory.session_overlay import (
++    identity_start_key,
++    runs_on_sandbox,
++    with_project_defaults,
++)
+ from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
+ from omnigent.planes.api import (
+     RoleSessionAuthority,
+@@ -219,15 +223,27 @@ async def start_identity_session(
+     snapshot = await asyncio.to_thread(check_existing_start)
+ 
+     def settings_for(identity: ProjectIdentity) -> tuple[IdentityStart, Agent | None]:
++        # A sandbox makes its own workspace, so a host's directory or worktree doesn't apply.
++        sandbox = runs_on_sandbox(identity.session_overrides, project.config)
++        explicit = {"project_id", "project_identity_id", "title"}
+         start, agent = factory.identity_session_settings(
+             project,
+             identity.id,
+-            explicit={"project_id", "project_identity_id", "title"},
++            explicit=explicit | {"workspace", "git"} if sandbox else explicit,
+             source_session_id=caller.source_session_id,
++            managed=sandbox,
+             identity=identity,
+             check_live=False,
+         )
+         fields = dict(start.fields)
++        if sandbox:
++            from omnigent.server.routes._session_create_validation import (
++                saved_sandbox_fields,
++                server_sandbox_providers,
++            )
++
++            fields["host_type"] = "managed"
++            fields.update(saved_sandbox_fields(project.config, server_sandbox_providers(request)))
+         configured = fields.get("agent_id") or project.config.get("agent_id")
+         if not configured:
+             if identity.agent_id is not None:
+@@ -236,7 +252,6 @@ async def start_identity_session(
+                     code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
+                 )
+             saved_host = identity.session_overrides.get("host_id") or project.config.get("host_id")
+-            sandbox = saved_host == "__sandbox__" or project.config.get("host_type") == "managed"
+             hosts = request.app.state.host_store
+             if saved_host and not sandbox and hosts is not None:
+                 from omnigent.server.routes._host_launch import resolve_host_owner
+@@ -329,7 +344,9 @@ async def start_identity_session(
+         ):
+             raise OmnigentError("The role settings changed; retry", code=ErrorCode.CONFLICT)
+         fields = dict(validated[0].fields)
+-        for field in ("agent_id", "workspace", "git"):
++        managed = fields.get("host_type") == "managed"
++        inherited = ("agent_id",) if managed else ("agent_id", "workspace", "git")
++        for field in inherited:
+             if field not in fields and field in project.config:
+                 fields[field] = project.config[field]
+         if not fields.get("agent_id"):
+diff --git a/omnigent/factory/session_overlay.py b/omnigent/factory/session_overlay.py
+index b84618324caaa0bd861180bca8c324bce5666d5c..47a83a9b8d4c8b6e3c06573df2cd283a2d3b5796 100644
+--- a/omnigent/factory/session_overlay.py
++++ b/omnigent/factory/session_overlay.py
+@@ -39,6 +39,16 @@ def _invalid(message: str) -> OmnigentError:
+     return OmnigentError(message, code=ErrorCode.INVALID_INPUT)
+ 
+ 
++def runs_on_sandbox(overrides: Mapping[str, Any], config: Mapping[str, Any]) -> bool:
++    """Whether an identity with *overrides* starts on a new sandbox in a project with *config*.
++
++    The identity's own saved host decides; without one, the project's does.
++    """
++    if overrides.get("host_id") is not None:
++        return overrides["host_id"] == SANDBOX_HOST_CHOICE
++    return config.get("host_type") == "managed" or config.get("host_id") == SANDBOX_HOST_CHOICE
++
++
+ def with_project_defaults(
+     overrides: Mapping[str, Any], config: Mapping[str, Any], *, managed: bool = False
+ ) -> dict[str, Any]:
+diff --git a/omnigent/planes/inprocess.py b/omnigent/planes/inprocess.py
+index 94951066571bd06de064667bc9b1f0fb7b0b1af3..4864f4997593e093ec7c666d8f85250d99830a0d 100644
+--- a/omnigent/planes/inprocess.py
++++ b/omnigent/planes/inprocess.py
+@@ -38,6 +38,7 @@ _ROLE_CREATE_FIELDS = frozenset(
+         "workspace",
+         "git",
+         "host_id",
++        "host_type",
+         "model_override",
+         "reasoning_effort",
+         "harness_override",
+@@ -46,6 +47,8 @@ _ROLE_CREATE_FIELDS = frozenset(
+         "cost_control_mode_override",
+         "subagent_routing_override",
+         "mcp_registry_services",
++        "sandbox_provider",
++        "workspaces",
+     }
+ )
+ 
+diff --git a/omnigent/server/routes/_session_create_validation.py b/omnigent/server/routes/_session_create_validation.py
+index 60b2f320ac52ab2d438db54819c51c908be36eac..632b8d5b7c9b9930ce1140d623a62c8169b06009 100644
+--- a/omnigent/server/routes/_session_create_validation.py
++++ b/omnigent/server/routes/_session_create_validation.py
+@@ -304,7 +304,26 @@ async def authorize_role_continuation(
+     return source
+ 
+ 
+-def _saved_managed_repository(config: dict[str, Any]) -> str | None:
++def saved_sandbox_fields(
++    config: Mapping[str, Any], launchable_sandbox_providers: Collection[str]
++) -> dict[str, Any]:
++    """The create fields a new sandbox takes from a project's saved *config*.
++
++    As :func:`resolve_project_session_create` applies them to a new chat: the saved
++    repository is cloned into it, and the saved provider is used when it is one of
++    *launchable_sandbox_providers*.
++    """
++    fields: dict[str, Any] = {}
++    repository = _saved_managed_repository(config)
++    if repository is not None:
++        fields["workspaces"] = [repository]
++    provider = config.get("sandbox_provider")
++    if isinstance(provider, str) and provider in launchable_sandbox_providers:
++        fields["sandbox_provider"] = provider
++    return fields
++
++
++def _saved_managed_repository(config: Mapping[str, Any]) -> str | None:
+     """The project's saved repository as a managed workspace, or ``None``.
+ 
+     A malformed saved value is ignored rather than failing the create, since
+diff --git a/tests/server/routes/test_factory_identity_sessions.py b/tests/server/routes/test_factory_identity_sessions.py
+index c27f22737766f68ee9a137d8288e01ee71922f36..8649067e072ce824b0234be703a706bd3f366cb6 100644
+--- a/tests/server/routes/test_factory_identity_sessions.py
++++ b/tests/server/routes/test_factory_identity_sessions.py
+@@ -3715,6 +3715,132 @@ async def test_a_sandbox_role_without_a_default_agent_requests_agent_selection(
+     assert app.state.factory.conversation_store.list_conversations().data == []
+ 
+ 
++def _offer_sandboxes(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> Any:
++    """Configure one sandbox provider and record managed launches instead of running them."""
++    from unittest.mock import AsyncMock
++
++    from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
++    from omnigent.server.routes import sessions
++    from tests.server.helpers import FakeSandboxLauncher
++
++    app.state.sandbox_config = ManagedSandboxDeployment.single(
++        ManagedSandboxConfig(
++            server_url="https://sandbox.example.test",
++            launcher_factory=FakeSandboxLauncher,
++            token_ttl_s=3600,
++            provider="modal",
++        )
++    )
++    launch = AsyncMock()
++    monkeypatch.setattr(sessions.routes_core, "_run_managed_launch", launch)
++    return launch
++
++
++@pytest.mark.parametrize("form", ["inprocess", "http"])
++@pytest.mark.parametrize(
++    "placement",
++    [{"host_type": "managed"}, {"host_id": "__sandbox__", "sandbox_provider": "modal"}],
++    ids=["managed", "sandbox-choice"],
++)
++async def test_a_sandbox_projects_roles_start_in_a_new_sandbox(
++    client_for: Any, monkeypatch: pytest.MonkeyPatch, placement: dict[str, str], form: str
++) -> None:
++    """A role of a project that runs on sandboxes gets one; a role's own host still wins."""
++    client = client_for("factory")
++    app = client._transport.app
++    launch = _offer_sandboxes(app, monkeypatch)
++    repository = "https://git.example.test/team/app.git"
++    created = await client.post(
++        "/v1/projects",
++        json={
++            "name": "Sandboxed",
++            "config": {
++                **placement,
++                "agent_id": PROJECT_AGENT_ID,
++                "repository": {"url": repository},
++            },
++        },
++        headers=HEADERS,
++    )
++    assert created.status_code == 200, created.text
++    pid = created.json()["id"]
++    enabled = await client.put(
++        f"/v1/projects/{pid}/factory", json={"enabled": True}, headers=HEADERS
++    )
++    assert enabled.status_code == 200, enabled.text
++    _use_role_form(client, form)
++    started = await _start(client, pid, "orchestrator")
++    assert started.status_code == 200, started.text
++    session_id = started.json()["session_id"]
++    store = app.state.factory.conversation_store
++    session = store.get_conversation(session_id)
++    assert session is not None and session.agent_id == PROJECT_AGENT_ID
++    # The sandbox binds its host and workspace once it is up.
++    assert session.host_id is None and session.workspace is None
++    launch.assert_called_once()
++    assert launch.call_args.kwargs["session_id"] == session_id
++    assert launch.call_args.kwargs["owner"] == ALICE
++    assert launch.call_args.kwargs["agent_id"] == PROJECT_AGENT_ID
++    assert launch.call_args.kwargs["provider"] == placement.get("sandbox_provider")
++    assert [repo.url for repo in launch.call_args.kwargs["repos"]] == [repository]
++
++    host_id = _online_host(app, monkeypatch)
++    role = await client.post(
++        f"/v1/projects/{pid}/identities",
++        json={
++            "name": "Developer",
++            "session_overrides": {"host_id": host_id, "workspace": "/work/dev"},
++        },
++        headers=HEADERS,
++    )
++    assert role.status_code == 200, role.text
++    placed = await _start(client, pid, role.json()["id"])
++    assert placed.status_code == 200, placed.text
++    session = store.get_conversation(placed.json()["session_id"])
++    assert session is not None and session.host_id == host_id
++    launch.assert_called_once()
++
++    # A role saved on sandboxes gets one in a host project, without the host's settings.
++    hosted = await client.post(
++        "/v1/projects",
++        json={
++            "name": "Hosted",
++            "config": {
++                "agent_id": PROJECT_AGENT_ID,
++                "host_id": host_id,
++                "workspace": "/work/p",
++                "use_worktree": True,
++                "base_branch": "main",
++            },
++        },
++        headers=HEADERS,
++    )
++    assert hosted.status_code == 200, hosted.text
++    hosted_id = hosted.json()["id"]
++    enabled = await client.put(
++        f"/v1/projects/{hosted_id}/factory", json={"enabled": True}, headers=HEADERS
++    )
++    assert enabled.status_code == 200, enabled.text
++    role = await client.post(
++        f"/v1/projects/{hosted_id}/identities",
++        json={"name": "Sandboxed", "session_overrides": {"host_id": "__sandbox__"}},
++        headers=HEADERS,
++    )
++    assert role.status_code == 200, role.text
++    sandboxed = await _start(client, hosted_id, role.json()["id"])
++    assert sandboxed.status_code == 200, sandboxed.text
++    session = store.get_conversation(sandboxed.json()["session_id"])
++    assert session is not None
++    assert (session.host_id, session.workspace, session.git_branch) == (None, None, None)
++    assert launch.call_count == 2
++    assert launch.call_args.kwargs["session_id"] == session.id
++    assert launch.call_args.kwargs["repos"] == []
++    again = await _start(client, hosted_id, role.json()["id"])
++    assert again.status_code == 200, again.text
++    assert (again.json()["session_id"], again.json()["created"]) == (session.id, False)
++    assert launch.call_count == 2
++
++
+ @pytest.mark.parametrize("saved_agent", [False, True], ids=["absent", "deleted"])
+ @pytest.mark.parametrize(
+     "project_default", [False, True], ids=["native-default", "project-default"]
+@@ -3725,6 +3851,7 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
+     """A deleted saved selection requires repair while existing project defaults still apply."""
+     client = client_for("factory")
+     app = client._transport.app
++    _offer_sandboxes(app, monkeypatch)
+     config = {"host_type": "managed"}
+     if project_default:
+         config["agent_id"] = PROJECT_AGENT_ID
