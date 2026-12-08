@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Tue, 8 Dec 2026 23:33:05 +0000
+Subject: [PATCH] fix(workflows): check token-only runner writes against the
+ private-session rule
+
+Automations load a saved workflow's steps when they run, so a workflow
+write changes what an automation does. Workflow writes already refuse
+a named source session that is shared with edit access
+(require_named_source_private), but a request that carries the runner
+token without naming a session skipped that check.
+
+require_private_unnamed_runner checks such a request against every open
+session the runner serves, as the automation routes do, and the
+workflow create, update and delete routes call it after the named-
+source check. Requests without runner headers keep their existing rules.
+
+Not proposed upstream yet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ docs/session-journal.md                       |  2 +-
+ omnigent/server/routes/_agent_origin.py       | 27 +++++++++++++++++++
+ omnigent/server/workflows.py                  | 12 +++++++++
+ .../test_scheduled_tasks_routes.py            | 26 ++++++++++++++++++
+ 4 files changed, 66 insertions(+), 1 deletion(-)
+
+diff --git a/docs/session-journal.md b/docs/session-journal.md
+index eedbc544e92c6e5d4728d410001e7691d3c518cb..ecdd96df05df1a80cd64c28a58451fe8bf2d1bd4 100644
+--- a/docs/session-journal.md
++++ b/docs/session-journal.md
+@@ -121,7 +121,7 @@ spec can drop it with `tool_groups.journal: false` (see
+ | `sys_journal_write_status(status, step?, text?)`                    | Records a step's status. `step` may be left out when the plan has one step. Every status needs every step it depends on to be done first; otherwise the write fails with `step_not_ready`, naming them.                                                                         |
+ | `sys_journal_write_note(body, step?)`                               | Adds a note.                                                                                                                                                                                                                                                                    |
+ | `sys_workflow_request_input(step, questions)`                      | Asks the user about a task in the current plan and waits a few minutes for the answer. It marks the task `needs_input` with the first question, raises the questions as an elicitation in the Inbox with the options as buttons, and returns `{answered, answers}`, or `{answered: false, still_open: true}` when no answer came in time; a later answer reaches the session as a message. |
+-| `sys_workflow_save(name, description, steps)` | Saves a reusable workflow for the session's owner through `POST /v1/workflows`, and returns `{id, name}`, or `name_taken`. The session's current plan is then written again naming the workflow, with no new chat line. The `save-workflow` skill says how to make the steps generic. A save from a session shared with edit access is refused. |
++| `sys_workflow_save(name, description, steps)` | Saves a reusable workflow for the session's owner through `POST /v1/workflows`, and returns `{id, name}`, or `name_taken`. The session's current plan is then written again naming the workflow, with no new chat line. The `save-workflow` skill says how to make the steps generic. A save from a session shared with edit access is refused. Automations load a workflow's steps when they run, so workflows follow the same rule for a runner that names no calling session: its create, change or delete of a workflow is refused while any open session it serves is shared with edit access. |
+ | `sys_workflow_load(workflow)` | Loads one of the owner's saved workflows by ID or name, with its steps. A name with no exact match returns `workflow_not_found` with the closest names. |
+ | `sys_workflow_list(cursor?, limit?)` | Lists the owner's saved workflows by name, 20 at a time unless `limit` says otherwise (at most 50): each one's ID, name and the start of its description, without steps. `next_cursor` pages to the rest. |
+ 
+diff --git a/omnigent/server/routes/_agent_origin.py b/omnigent/server/routes/_agent_origin.py
+index cdf79425707c6e99e65798278e0a4a39a472b790..883d901ac7334a8f6880a08468e9c074ba76e4a6 100644
+--- a/omnigent/server/routes/_agent_origin.py
++++ b/omnigent/server/routes/_agent_origin.py
+@@ -411,6 +411,33 @@ def require_agent_origin(
+     return verified_id
+ 
+ 
++def require_private_unnamed_runner(
++    request: Request,
++    *,
++    action: str,
++    owner: str | None,
++    auth_provider: AuthProvider | None,
++    conversation_store: ConversationStore,
++    permission_store: PermissionStore | None,
++) -> None:
++    """Refuse a token-only runner request unless every open session it serves is private.
++
++    Requests that name a source session, or carry no runner token, are left to the
++    caller's own checks, as are servers without per-user sharing.
++    """
++    if (
++        auth_provider is None
++        or owner is None
++        or owner == RESERVED_USER_LOCAL
++        or ORCHESTRATION_SOURCE_HEADER in request.headers
++        or RUNNER_TUNNEL_TOKEN_HEADER not in request.headers
++    ):
++        return
++    _require_private_runner(
++        request, action, owner, auth_provider, conversation_store, permission_store
++    )
++
++
+ def require_agent_session_target(
+     request: Request,
+     target_id: str,
+diff --git a/omnigent/server/workflows.py b/omnigent/server/workflows.py
+index 8e1eeabf2cacdc1a5dcad24e1ab964feb687e514..9774564500a4a506815a6b3e50cd15328c11b1b6 100644
+--- a/omnigent/server/workflows.py
++++ b/omnigent/server/workflows.py
+@@ -39,6 +39,7 @@ from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
+ from omnigent.server.feature_flags import Feature, FeatureFlags
+ from omnigent.server.permissions import check_session_access
+ from omnigent.server.proactive_agent import is_proactive_task
++from omnigent.server.routes._agent_origin import require_private_unnamed_runner
+ from omnigent.server.routes._auth_helpers import require_user
+ from omnigent.server.routes._sessions.helpers import (
+     _session_sandbox_status_cache,
+@@ -353,6 +354,17 @@ def create_workflows_router(
+         await asyncio.to_thread(
+             require_named_source_private, request, user_id, conversation_store, permission_store
+         )
++        # Automations load a workflow's steps when they run, so a runner that names no
++        # session may change workflows only when every session it serves is private.
++        await asyncio.to_thread(
++            require_private_unnamed_runner,
++            request,
++            action="Agent workflow changes",
++            owner=user_id,
++            auth_provider=auth_provider,
++            conversation_store=conversation_store,
++            permission_store=permission_store,
++        )
+         return user_id
+ 
+     @router.get("/workflows", response_model=WorkflowList)
+diff --git a/tests/server/integration/test_scheduled_tasks_routes.py b/tests/server/integration/test_scheduled_tasks_routes.py
+index 8b45c201ac3476a57fa8a45c20501403d7a97acb..068fcc81030adb0865075f359ddebf5955a6cb32 100644
+--- a/tests/server/integration/test_scheduled_tasks_routes.py
++++ b/tests/server/integration/test_scheduled_tasks_routes.py
+@@ -7140,6 +7140,32 @@ async def test_agents_reach_another_sessions_timers_only_from_private_sessions(
+         assert reached.status_code == 201, reached.text
+ 
+ 
++async def test_runners_naming_no_session_change_workflows_only_when_theirs_are_private(
++    workflows_client: httpx.AsyncClient, db_uri: str
++) -> None:
++    client = workflows_client
++    workflow_id = await _save_workflow(client)
++    workflow_url = f"/v1/workflows/{workflow_id}"
++    before = (await client.get(workflow_url, headers=_headers())).json()
++    token = "workflow-runner-token"
++    shared, _ = _sessions_on_one_runner(db_uri, token)
++    runner = {**_headers(), RUNNER_TUNNEL_TOKEN_HEADER: token}
++    steps = {"steps": [{"id": "summarize", "name": "Summarize"}]}
++    created = await client.post(
++        "/v1/workflows",
++        json={"name": "Second", "description": "Second", **steps},
++        headers=runner,
++    )
++    changed = await client.patch(workflow_url, json=steps, headers=runner)
++    deleted = await client.delete(workflow_url, headers=runner)
++    assert [created.status_code, changed.status_code, deleted.status_code] == [403, 403, 403]
++    assert (await client.get(workflow_url, headers=_headers())).json() == before
++    # Once no session on the runner is shared for editing, its token-only writes pass.
++    SqlAlchemyPermissionStore(db_uri).revoke("bob@example.com", shared)
++    changed = await client.patch(workflow_url, json=steps, headers=runner)
++    assert changed.status_code == 200, changed.text
++
++
+ @_SHARING
+ @pytest.mark.parametrize(
+     "field",
