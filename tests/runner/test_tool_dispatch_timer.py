@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.tool_dispatch import execute_tool
 
 
@@ -217,10 +218,12 @@ class _TimerServer:
         self.reply = reply or {"durable": True, "timer_id": "t1", "status": "scheduled"}
         self.lost_reply_path = lost_reply_path
         self.requests: list[tuple[str, str, Any]] = []
+        self.sources: list[str | None] = []
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content) if request.content else None
         self.requests.append((request.method, request.url.path, body))
+        self.sources.append(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
         if request.url.path == self.lost_reply_path:
             raise httpx.ReadTimeout("timed out", request=request)
         if request.url.path == "/v1/info":
@@ -256,6 +259,8 @@ async def test_timer_set_saves_a_timer_of_two_minutes_or_more_on_the_server() ->
             {"seconds": 300.0, "repeat": False, "note": "check build"},
         ),
     ]
+    # The save names the calling session, so the server can tell it from its siblings.
+    assert server.sources[-1] == "conv_parent"
 
 
 @pytest.mark.asyncio
@@ -329,6 +334,7 @@ async def test_timer_cancel_deletes_a_saved_timer_on_the_server(
         result = await _call(client, "sys_timer_cancel", {"timer_id": "t1"})
     assert result == {"timer_id": "t1", "status": status}
     assert server.requests == [("DELETE", "/v1/sessions/conv_parent/timers/t1", None)]
+    assert server.sources == ["conv_parent"]
 
 
 @pytest.mark.asyncio
