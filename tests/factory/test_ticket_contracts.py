@@ -511,12 +511,13 @@ def test_singleton_recipient_on_retry(
         ("bug", None, "bug"),
         ("private prose", None, None),
         ("private prose", ["private prose"], None),
+        ("bug", ["private prose"], None),
         ("Bug", None, None),
         (" bug ", None, None),
         ("a" * 65, None, None),
         ("incident", ["incident"], "incident"),
         ("b" * 64, ["b" * 64], "b" * 64),
-        ("bug", ["incident"], None),
+        ("unlisted", ["incident"], None),
         ("none", ["none"], "none"),
         ("none", ["incident"], None),
     ],
@@ -532,16 +533,17 @@ def test_safe_filter_projections(
     """Guards the critical writer-by-kind privacy grid across encrypted tags and ORM hooks."""
     from omnigent.db.db_models import SqlProject, SqlProjectTicket
     from omnigent.factory.session_ids import UUID_SESSION_IDS
+    from omnigent.factory.work_rules import default_work_rules
     from omnigent.stores.project_store.sqlalchemy_store import encode_config
 
     role = "a" * 32
     labels = [{"key": "assignee", "value": "identity:" + role}, {"key": "kind", "value": kind}]
     if custom is not None:
+        rules = default_work_rules().document()
+        rules["kinds"].extend({"id": value, "name": value} for value in custom)
         with store._session_immediate("configure_test_kinds") as session:
             row = session.get(SqlProject, (0, project))
-            row.config = encode_config(
-                {"factory": {"kinds": [{"id": value, "name": value} for value in custom]}}
-            )
+            row.config = encode_config({"factory": {"work_rules": rules}})
     ticket = None
     if writer != "create":
         ticket = _create(store, project, labels=labels, requested_by="BuildBot")
@@ -579,6 +581,18 @@ def test_safe_filter_projections(
         expected,
     )
     assert store.get_ticket(project, ticket.id).labels == labels
+
+
+def test_legacy_custom_kind_is_persisted_on_create(store: Any, project: str) -> None:
+    """Guards legacy allowlisting through the ORM create path, beyond the helper contract."""
+    from omnigent.db.db_models import SqlProject
+    from omnigent.stores.project_store.sqlalchemy_store import encode_config
+
+    with store._session_immediate("configure_legacy_test_kind") as session:
+        row = session.get(SqlProject, (0, project))
+        row.config = encode_config({"factory": {"kinds": ["incident"]}})
+    ticket = _create(store, project, labels=[{"key": "kind", "value": "incident"}])
+    assert _filter_columns(store, ticket, "kind") == ("incident",)
 
 
 @pytest.mark.parametrize("assignee", ["Role name", "person@example.test"])
@@ -1224,7 +1238,7 @@ def test_notification_rollback_cleanup(store: Any, project: str, gate: str) -> N
                 assert ticket_store.notification_batch(store.notification_event(event)) == batch
 
 
-@pytest.mark.parametrize("operation", ["create", "update", "batch"])
+@pytest.mark.parametrize("operation", ["create", "update", "batch", "creation-comment"])
 def test_failed_seals_leave_no_partial_writes(
     store: Any, project: str, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
@@ -1244,13 +1258,21 @@ def test_failed_seals_leave_no_partial_writes(
     cipher = FaultCipher()
     monkeypatch.setitem(envelope._ciphers, "factory", cipher)
     filed = _create(store, project)
-    events = sorted(
-        [_digest_event(store, project, filed) for _ in range(2)], key=lambda event: event.id
-    )
-    # Put the failure in the final member, so an incremental seal must roll back earlier ones.
+    if operation == "creation-comment":
+        events = [
+            store.first_event(project, filed.id, "created"),
+            store.append_event(
+                project, filed.id, kind="comment", actor=ACTOR, payload={"text": "@Lead triage"}
+            ),
+        ]
+    else:
+        events = [_digest_event(store, project, filed) for _ in range(2)]
+    # Put the failure in the final locked member, so earlier writes must roll back.
     with store._session_immediate("prepare_cipher_fault") as session:
         row = ticket_store.get_envelope_row(
-            session, SqlProjectTicketEvent, (0, project, filed.id, events[-1].id)
+            session,
+            SqlProjectTicketEvent,
+            (0, project, filed.id, max(events, key=lambda event: event.id).id),
         )
         row.payload = {"fail_seal": True}
         ticket_store.flush_envelope_rows(session)
@@ -1273,7 +1295,12 @@ def test_failed_seals_leave_no_partial_writes(
                 payload={"fail_seal": True},
             )
         else:
-            store.reserve_notification_batch(events, session_id="recipient", text="Frozen")
+            store.reserve_notification_batch(
+                events,
+                session_id="recipient",
+                text="Frozen",
+                creation_comment=operation == "creation-comment",
+            )
     cipher.armed = False
     assert store.get_ticket(project, filed.id) == before
     assert store.list_events(project, filed.id) == history

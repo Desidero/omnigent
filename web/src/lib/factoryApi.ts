@@ -1,12 +1,14 @@
 // Typed client for Factory board routes. Callers must pass the server feature and project gates.
 
 import { authenticatedFetch } from "./identity";
+import { managerSetupFetch } from "./managerRouting";
 import { getApiBasePath } from "./basePath";
 import { getOmnigentServerIdentity } from "./host";
 import { formatSessionCostUsd } from "./formatCost";
 import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
 import { ApiError, apiErrorFromResponse } from "./sessionsApi";
 import type { Comment } from "@/hooks/useComments";
+import { observeFactoryRoleResource } from "./factoryRoleAccess";
 
 /**
  * Whether the caller's `permission_level` may file, edit, comment on and move tickets:
@@ -73,20 +75,20 @@ export interface FactorySettings {
   work_rules_error?: string;
   /** Returned only to the project owner; absence does not mean no readers. */
   board_readers?: string[];
-  /** Whether this server filters tickets by owner; older servers omit it. */
+  /** Whether this server offers indexed ticket filters; older servers omit it. */
   ticket_filters?: boolean;
   ticket_action_filters?: { needs: string[]; unknown_counts: boolean };
   /**
-   * The groups this server's database compares exactly: Owner only once owner ids do.
+   * The indexed groups the server can safely page and compare exactly.
    * Older servers omit it.
    */
   ticket_filter_groups?: string[];
 }
 
 /** What the board can split its stage columns into lanes by. */
-export type TicketGroup = "owner";
+export type TicketGroup = "owner" | "kind";
 
-const TICKET_GROUPS: readonly TicketGroup[] = ["owner"];
+const TICKET_GROUPS: readonly TicketGroup[] = ["owner", "kind"];
 
 /**
  * The groupings the board may offer: only those the server lists as compared exactly, since
@@ -174,6 +176,8 @@ export interface FactoryKpiValues {
   partial: boolean;
   skipped: number;
   skipped_by_source: Record<string, number>;
+  /** On a role's read, how its values are attributed; null or absent for the project's. */
+  role_scope?: string | null;
 }
 
 export interface FactoryMergedPr {
@@ -420,6 +424,8 @@ export interface TicketGroupLane {
   /** Empty only for the `no_value` lane. */
   value: string;
   no_value?: boolean;
+  /** Display text only; lane identity and requests always use value. */
+  label?: string;
 }
 
 /** `GET …/tickets/lanes`: one page of a grouping's lanes; the `no_value` lane ends the last. */
@@ -473,8 +479,11 @@ export const factoryKeys = {
     ["factory", projectId, "ticket-spend", ticketId, days] as const,
   telemetry: (projectId: string, days: number) =>
     ["factory", projectId, "telemetry", days] as const,
-  kpiValues: (projectId: string, days: number) =>
-    ["factory", projectId, "kpi-values", days] as const,
+  /** A project's values, or one role's when *identityId* names it. */
+  kpiValues: (projectId: string, days: number, identityId?: string) =>
+    identityId === undefined
+      ? (["factory", projectId, "kpi-values", days] as const)
+      : (["factory", projectId, "kpi-values", days, identityId] as const),
   kpiValuesAll: (projectId: string) => ["factory", projectId, "kpi-values"] as const,
   kpiValuesRefusal: (projectId: string) => ["factory", projectId, "kpi-values-refusal"] as const,
   mergedPrs: (projectId: string) => ["factory", projectId, "merged-prs"] as const,
@@ -532,6 +541,13 @@ export const factoryKeys = {
 
 /** One owner-managed Slack channel link for a Factory project. */
 export interface SlackLink {
+  manager_task_id?: string;
+  retiring_manager_task_id?: string;
+  created_manager_task_id?: string | null;
+  desired_state?: "active" | "paused";
+  manager_operation_pending?: boolean;
+  manager_state?: "active" | "paused" | "needs_repair" | "lead_not_started";
+  manager_reason?: string;
   id: string;
   channel_id: string;
   team_id: string | null;
@@ -589,18 +605,37 @@ function query(
 
 export { request as factoryRequest };
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await authenticatedFetch(path, init);
-  if (!res.ok) throw await apiErrorFromResponse(res);
-  return (await res.json()) as T;
+async function request<T>(
+  path: string,
+  init?: RequestInit,
+  managerSetup = false,
+  observer?: ReturnType<typeof observeFactoryRoleResource>,
+): Promise<T> {
+  try {
+    const res =
+      managerSetup && init
+        ? await managerSetupFetch(path, init)
+        : await authenticatedFetch(path, init);
+    if (!res.ok) throw await apiErrorFromResponse(res);
+    const value = (await res.json()) as T;
+    observer?.succeeded();
+    return value;
+  } catch (error) {
+    observer?.failed(error);
+    throw error;
+  }
 }
 
-function send<T>(path: string, method: string, body: unknown): Promise<T> {
-  return request<T>(path, {
-    method,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+function send<T>(path: string, method: string, body: unknown, managerSetup = false): Promise<T> {
+  return request<T>(
+    path,
+    {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+    managerSetup,
+  );
 }
 
 export interface TicketOwnerChange {
@@ -628,7 +663,12 @@ export function listTicketOwnerCandidates(
 }
 
 export function getFactorySettings(projectId: string): Promise<FactorySettings> {
-  return request(projectPath(projectId, "/factory"));
+  return request(
+    projectPath(projectId, "/factory"),
+    undefined,
+    false,
+    observeFactoryRoleResource(projectId, "settings"),
+  );
 }
 
 export function getFactorySpend(projectId: string, days: number): Promise<FactorySpend> {
@@ -668,12 +708,17 @@ export function getFactoryTelemetry(projectId: string, days: number): Promise<Fa
   return request(projectPath(projectId, `/telemetry${query({ days })}`));
 }
 
+/** A project's KPI values, or one role's own when *identityId* names it. */
 export function getFactoryKpiValues(
   projectId: string,
   days: number,
   signal?: AbortSignal,
+  identityId?: string,
 ): Promise<FactoryKpiValues> {
-  return request(projectPath(projectId, `/kpis/values${query({ days })}`), { signal });
+  return request(
+    projectPath(projectId, `/kpis/values${query({ days, identity_id: identityId })}`),
+    { signal },
+  );
 }
 
 export function listFactoryMergedPrs(
@@ -763,7 +808,33 @@ export function listSlackLinks(
 
 /** Link a Slack channel to a Factory project (owner only). */
 export function linkSlackChannel(projectId: string, link: SlackLinkInput): Promise<SlackLink> {
-  return send(projectPath(projectId, "/slack/links"), "POST", link);
+  return send(projectPath(projectId, "/slack/links"), "POST", link, true);
+}
+
+/** Repair the owner's automation for a linked Slack channel. */
+export function repairSlackManager(projectId: string, linkId: string): Promise<SlackLink> {
+  return send(
+    projectPath(projectId, `/slack/links/${encodeURIComponent(linkId)}/repair`),
+    "POST",
+    {},
+    true,
+  );
+}
+
+/** Change the desired watcher state through its owning channel link. */
+export function setSlackWatcherPaused(
+  projectId: string,
+  linkId: string,
+  paused: boolean,
+): Promise<SlackLink> {
+  return send(
+    projectPath(
+      projectId,
+      `/slack/links/${encodeURIComponent(linkId)}/${paused ? "pause" : "resume"}`,
+    ),
+    "POST",
+    {},
+  );
 }
 
 /** Unlink a Slack channel from a Factory project (owner only). */
@@ -833,14 +904,14 @@ export function listTickets(
   );
 }
 
-/** Tickets a page in one cell; a stage's column holds a cell per open lane. */
+/** One page of tickets in a stage's lane. */
 const CELL_PAGE = 10;
 
 /**
  * One page of a board cell, a stage's tickets in one lane, newest first. Its cursor
  * continues only this cell, and a page can be short while more remain.
  */
-export function listCellTickets(
+export async function listCellTickets(
   projectId: string,
   stageId: string,
   filter: TicketFilter,
@@ -849,8 +920,8 @@ export function listCellTickets(
   actions: TicketActions = {},
 ): Promise<Page<Ticket>> {
   // An Owner lane and Yours intersect only when their exact owner ids match.
-  if (actions.owner !== undefined && filter.value !== actions.owner) {
-    return Promise.resolve({ data: [], next_cursor: null });
+  if (filter.group === "owner" && actions.owner !== undefined && filter.value !== actions.owner) {
+    return { data: [], next_cursor: null };
   }
   const params = {
     stage_id: stageId,
@@ -859,7 +930,13 @@ export function listCellTickets(
     limit: CELL_PAGE,
     ...actionParams(actions),
   };
-  return ticketPage(projectPath(projectId, `/tickets${query(params)}`), signal);
+  const page = await ticketPage(projectPath(projectId, `/tickets${query(params)}`), signal);
+  if (filter.group === "kind") {
+    const applied = page as Page<Ticket> & { group?: unknown; value?: unknown };
+    if (applied.group !== "kind" || applied.value !== filter.value)
+      throw new ApiError("This server does not support grouping by Kind.", 409, null);
+  }
+  return page;
 }
 
 /** One page of the lanes the board splits into when grouped by *group*. */
@@ -1174,11 +1251,19 @@ export async function listIdentities(
   projectId: string,
   { after = null, signal }: { after?: string | null; signal?: AbortSignal } = {},
 ): Promise<IdentityPage> {
-  const page = await request<IdentityPage>(
-    projectPath(projectId, `/identities${query({ after, limit: IDENTITY_PAGE })}`),
-    { signal },
-  );
-  return { ...page, data: page.data.map(normalizeIdentity) };
+  const observer = observeFactoryRoleResource(projectId, "identities", signal);
+  try {
+    const page = await request<IdentityPage>(
+      projectPath(projectId, `/identities${query({ after, limit: IDENTITY_PAGE })}`),
+      { signal },
+    );
+    const value = { ...page, data: page.data.map(normalizeIdentity) };
+    observer.succeeded();
+    return value;
+  } catch (error) {
+    observer.failed(error);
+    throw error;
+  }
 }
 
 function normalizeIdentity(identity: ProjectIdentity): ProjectIdentity {
