@@ -5,12 +5,15 @@ from __future__ import annotations
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 import omnigent.factory.ticket_updates as ticket_updates
+from omnigent.factory.access import FactoryAccess
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore, TicketChange
 from omnigent.server.auth import LEVEL_READ
@@ -213,3 +216,42 @@ def test_watch_without_tickets_preserves_shared_viewer_subscription(
             == 200
         )
         assert _next_ticket(socket, deadline=deadline)["position"] == initial["position"] + 1
+
+
+class _DroppedSocket:
+    """A Factory updates socket whose client is gone: every receive, send and close fails."""
+
+    def __init__(self) -> None:
+        runtime = SimpleNamespace(
+            may_be_enabled=lambda: True, on_ticket_events=lambda listener: lambda: None
+        )
+        self.app = SimpleNamespace(state=SimpleNamespace(factory=runtime))
+        self.headers: dict[str, str] = {}
+        self.closes = 0
+
+    async def accept(self) -> None:
+        pass
+
+    async def receive_text(self) -> str:
+        raise WebSocketDisconnect(code=1001)
+
+    async def send_text(self, text: str) -> None:
+        raise WebSocketDisconnect(code=1006)
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        self.closes += 1
+        raise WebSocketDisconnect(code=1006)
+
+
+@pytest.mark.asyncio
+async def test_closing_a_socket_the_client_already_dropped_is_quiet() -> None:
+    # TestClient cancels the handler when its client leaves, so drive the endpoint itself.
+    router = ticket_updates.create_updates_router(
+        FactoryAccess(auth_provider=None, conversation_store=None, permission_store=None)
+    )
+    [route] = router.routes
+    socket = _DroppedSocket()
+
+    await route.endpoint(socket)
+
+    assert socket.closes == 1
