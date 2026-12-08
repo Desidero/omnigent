@@ -11,7 +11,7 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 
-from omnigent.server.auth import LEVEL_OWNER
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.scheduled import session_triggers
 from omnigent.server.scheduled.session_triggers import EVENT_TRIGGER_RULE
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -409,6 +409,72 @@ async def test_continued_session_can_edit_only_its_own_omnigent_trigger_subscrip
         headers=_headers(),
     )
     assert not_event.status_code == 400, not_event.text
+
+
+@pytest.mark.parametrize(
+    ("level", "allowed"), [(None, True), (LEVEL_READ, True), (LEVEL_EDIT, False)]
+)
+async def test_an_agent_changes_event_triggers_only_from_a_session_others_cannot_edit(
+    client: httpx.AsyncClient, db_uri: str, level: int | None, allowed: bool
+) -> None:
+    """Event triggers follow the private-session rule for an agent's automation changes.
+
+    The trigger runs its owner's automation, so an agent in a session shared with edit
+    access can't create one, switch a task to events, or edit the subscription of the
+    trigger that continues its own session; read-only sharing does not count.
+    """
+    from omnigent.runner.identity import (
+        ORCHESTRATION_SOURCE_HEADER,
+        RUNNER_TUNNEL_TOKEN_HEADER,
+        token_bound_runner_id,
+    )
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    body = _trigger_body()
+    source = conversations.create_conversation(
+        agent_id=str(body["agent_id"]), host_id=_HOST, workspace=body.get("workspace")
+    )
+    token = "guarded-runner-token"
+    conversations.set_runner_id(source.id, token_bound_runner_id(token))
+    permissions.grant("alice@example.com", source.id, LEVEL_OWNER)
+    trigger = await client.post(
+        "/v1/scheduled-tasks",
+        json=_trigger_body(session_mode="continue", session_id=source.id),
+        headers=_headers(),
+    )
+    assert trigger.status_code == 200, trigger.text
+    scheduled = await client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    assert scheduled.status_code == 200, scheduled.text
+    if level is not None:
+        _make_user(db_uri, "bob@example.com")
+        permissions.grant("bob@example.com", source.id, level)
+    agent = {
+        **_headers(),
+        ORCHESTRATION_SOURCE_HEADER: source.id,
+        RUNNER_TUNNEL_TOKEN_HEADER: token,
+    }
+
+    muted = await client.patch(
+        f"/v1/scheduled-tasks/{trigger.json()['id']}/trigger-subscription",
+        json={"mute_session_ids": ["s_noisy"]},
+        headers=agent,
+    )
+    created = await client.post("/v1/scheduled-tasks", json=_trigger_body(), headers=agent)
+    switched = await client.patch(
+        f"/v1/scheduled-tasks/{scheduled.json()['id']}",
+        json={"trigger_config": _TRIGGER},
+        headers=agent,
+    )
+
+    for response in (muted, created, switched):
+        assert response.status_code == (200 if allowed else 403), response.text
+        if not allowed:
+            assert "not shared with edit access" in response.text
+    kept = await client.get(f"/v1/scheduled-tasks/{trigger.json()['id']}", headers=_headers())
+    assert kept.json()["trigger_config"].get("muted_session_ids") == (
+        ["s_noisy"] if allowed else None
+    )
 
 
 async def test_a_subscription_update_merges_into_a_concurrent_edit(

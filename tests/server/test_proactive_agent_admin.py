@@ -15,6 +15,7 @@ import pytest
 import pytest_asyncio
 import yaml
 
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_ID, proactive_task_id
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
@@ -252,6 +253,20 @@ async def test_admin_routes_require_an_admin(
         runs = await client.post("/v1/proactive-agent/runs", json={"users": ["*"]}, headers=user)
         assert runs.status_code == 403
         assert (await client.get("/v1/proactive-agent/prompt", headers=admin)).status_code == 200
+        # A runner's request for an agent tool is refused even as an administrator.
+        for header in (ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER):
+            agent = {**admin, header: "agent-value"}
+            prompt = await client.put(
+                "/v1/proactive-agent/prompt", json={"prompt": "Post one item."}, headers=agent
+            )
+            runs = await client.post(
+                "/v1/proactive-agent/runs", json={"users": ["*"]}, headers=agent
+            )
+            assert (prompt.status_code, runs.status_code) == (403, 403)
+        shown = await client.get("/v1/proactive-agent/prompt", headers=admin)
+        assert shown.json()["overridden"] is False
+        runs = await client.post("/v1/proactive-agent/runs", json={"users": ["*"]}, headers=admin)
+        assert runs.status_code != 403
 
 
 async def test_admin_routes_authenticate_without_a_permission_store(

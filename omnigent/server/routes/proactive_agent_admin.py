@@ -18,6 +18,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider, local_single_user_enabled
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_ID, find_proactive_task
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes.proactive_agent_settings import require_person
 from omnigent.stores import PermissionStore
 from omnigent.stores.proactive_agent_settings_store import (
     MAX_PROMPT_OVERRIDE_BYTES,
@@ -133,7 +134,11 @@ def create_proactive_agent_admin_router(
     async def read_prompt() -> ProactiveAgentPrompt:
         return await _prompt()
 
-    @router.put("/proactive-agent/prompt", response_model=ProactiveAgentPrompt)
+    @router.put(
+        "/proactive-agent/prompt",
+        response_model=ProactiveAgentPrompt,
+        dependencies=[Depends(require_person)],
+    )
     async def set_prompt(request: Request, body: SetProactiveAgentPrompt) -> ProactiveAgentPrompt:
         prompt = body.prompt if body.prompt and body.prompt.strip() else None
         actor = require_user(request, auth_provider) or RESERVED_USER_LOCAL
@@ -152,7 +157,11 @@ def create_proactive_agent_admin_router(
         await asyncio.to_thread(request.app.state.reseed_proactive_agent)
         return await _prompt()
 
-    @router.post("/proactive-agent/runs", response_model=ProactiveAgentRuns)
+    @router.post(
+        "/proactive-agent/runs",
+        response_model=ProactiveAgentRuns,
+        dependencies=[Depends(require_person)],
+    )
     async def run_now(request: Request, body: RunProactiveAgent) -> ProactiveAgentRuns:
         tasks_store = getattr(request.app.state, "scheduled_task_store", None)
         if tasks_store is None:
