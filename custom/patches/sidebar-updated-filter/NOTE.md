@@ -1,7 +1,7 @@
 # sidebar-updated-filter
 
 Needs: none
-Covers: c86858899a2abee5
+Covers: 4ca00ab78824c82c
 
 A sidebar filter for sessions updated recently (**Updated**: 24 hours, 3, 7
 or 30 days), with a chip beside the filter button while it is on.
@@ -15,7 +15,7 @@ or 30 days), with a chip beside the filter button while it is on.
 
 ## Must hold
 
-- The filter menu offers Updated with Any time, Last 24 hours, Last 3 days, Last 7 days and Last 30 days, as rolling windows from now. With `sidebar_grouping_ui` on it is a submenu directly under Display that shows the current window and, on phones, opens in place under a Back row; with the flag off it follows the Display list.
+- The filter menu offers Updated with Any time, Last 24 hours, Last 3 days, Last 7 days and Last 30 days, as rolling windows from now. With `sidebar_grouping_ui` on it is a submenu directly under Owner that shows the current window and, on phones, opens in place under a Back row; with the flag off it follows the Owner submenu and the Archived switch.
 - With a window chosen, the session lists and project folders show only sessions updated inside it. Pinned sessions and the open session always stay listed.
 - A project folder with no match is hidden, except the folder the new-session composer targets and the folder of an open project home.
 - While the filter is on, the filter button is highlighted and a chip (24h, 3d, 7d, 30d) sits beside it; activating the chip clears the filter, and from the keyboard focus lands on the filter button.
@@ -35,5 +35,5 @@ or 30 days), with a chip beside the filter button while it is on.
 - `web/src/shell/sidebarNav.test.ts::matchesSidebarFocus`
 - `web/src/shell/Sidebar.test.tsx::Updated keeps recent sessions and hides folders with none`
 - `web/src/shell/Sidebar.test.tsx::shows a removable chip for the Updated filter beside the filter button`
-- `web/src/shell/Sidebar.test.tsx::lists Updated under Display in the filter menu, with its current window`
+- `web/src/shell/Sidebar.test.tsx::lists Updated under Owner in the filter menu, with its current window`
 - `web/src/shell/Sidebar.test.tsx::opens the Updated submenu in place on a mobile viewport`

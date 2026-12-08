@@ -92,6 +92,12 @@ class TicketCreate(BaseModel):
     stage_id: Id | None = None
     labels: list[Label] = Field(default_factory=list, max_length=tickets.LABELS_MAX)
     related_ids: list[Id] = Field(default_factory=list, max_length=RELATED_IDS_MAX)
+    external_ref: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=OUTPUT_URL_MAX_CHARS,
+        description="Optional HTTP or HTTPS URL saved as a link on the new ticket.",
+    )
 
 
 class TicketEdit(BaseModel):
@@ -158,6 +164,7 @@ TicketId = Annotated[str, Path(max_length=_ID_MAX_CHARS)]
 SessionId = Annotated[str, Path(max_length=_ID_MAX_CHARS)]
 Cursor = Annotated[str | None, Query(max_length=_CURSOR_MAX_CHARS)]
 StageFilter = Annotated[str | None, Query(max_length=_ID_MAX_CHARS)]
+NeedsFilter = Literal["you", "input"]
 _EMPTY_HINT = "; present but empty for tickets without one."
 OwnerFilter = Annotated[
     str | None,
@@ -166,7 +173,7 @@ OwnerFilter = Annotated[
         description="The exact user id responsible for the ticket" + _EMPTY_HINT,
     ),
 ]
-Group = Literal["owner"]
+Group = Literal["owner", "kind"]
 LaneValues = Annotated[
     list[Annotated[str, Field(max_length=OWNER_ID_MAX_CHARS)]],
     Query(alias="value", min_length=1, max_length=FILTER_COUNT_LANES_MAX),
@@ -252,6 +259,10 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         caller: reader,
         stage_id: StageFilter = None,
         owner: OwnerFilter = None,
+        kind: Annotated[
+            str | None, Query(max_length=64, description="The indexed kind ID" + _EMPTY_HINT)
+        ] = None,
+        needs: NeedsFilter | None = None,
         after: Cursor = None,
         limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
         completed_since: int | None = Query(default=None, ge=0, le=COMPLETED_SINCE_MAX),
@@ -263,6 +274,13 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         without an owner; otherwise it matches exactly. The two don't combine (400). A
         cursor from a different owner or stage is refused (400), and an owner filter gets
         409 where the database doesn't compare owner ids exactly.
+
+        ``needs=input`` selects open asks; ``needs=you`` selects asks routed to the
+        authenticated viewer, excluding their own questions. These combine with stage
+        and owner, but not completed_since. ``kind`` selects a kind lane; empty selects
+        No kind. Kind can combine with owner or needs through the same bounded scan.
+        Reads examine at most 500 candidates; an empty page can still have a continuation
+        cursor. Action cursors bind the viewer, filters and endpoint.
         """
         page = await run(
             request,
@@ -270,13 +288,18 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             tickets.list_tickets,
             stage_id=stage_id,
             owner=owner,
+            kind=kind,
             after=after,
             limit=limit,
             completed_since=completed_since,
+            needs=needs,
         )
         factory = factory_for(request, caller.project.user_id)
         page = await asyncio.to_thread(enrich_ticket_page, factory, caller, access, page)
-        return _listing(page)
+        listing = _listing(page)
+        if kind is not None:
+            listing.update(group="kind", value=kind)
+        return listing
 
     @router.post(tickets_path)
     async def create_ticket(
@@ -292,6 +315,8 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         request: Request,
         caller: reader,
         q: str = Query(min_length=1, max_length=_QUERY_MAX_CHARS),
+        needs: NeedsFilter | None = None,
+        owner: OwnerFilter = None,
         stage_id: StageFilter = None,
         after: Cursor = None,
         limit: int = Query(default=tickets.SEARCH_PAGE_DEFAULT, ge=1, le=TICKET_PAGE_MAX),
@@ -305,6 +330,8 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             caller,
             tickets.search_tickets,
             q,
+            needs=needs,
+            owner=owner,
             stage_id=stage_id,
             after=after,
             limit=limit,
@@ -312,10 +339,24 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         return _listing(page)
 
     @router.get(tickets_path + "/summary")
-    async def ticket_summary(request: Request, caller: reader) -> dict[str, Any]:
+    async def ticket_summary(
+        request: Request,
+        caller: reader,
+        needs: NeedsFilter | None = None,
+        owner: OwnerFilter = None,
+        q: str | None = Query(default=None, max_length=_QUERY_MAX_CHARS),
+    ) -> dict[str, Any]:
         """How many tickets each stage holds, counted up to a bound per stage, with the
-        delivered and cancelled totals of the end stages."""
-        return await run(request, caller, tickets.ticket_summary)
+        delivered and cancelled totals of the end stages.
+
+        With ``needs``, ``owner`` or ``q``, all stages share a 500-candidate budget.
+        ``complete=true`` proves an exact count; ``count=100, more=true`` proves
+        at least 101 matches. Otherwise ``count=null, complete=false`` means unknown.
+        Unfiltered summaries retain their existing 500 cap per stage.
+        """
+        return await run(
+            request, caller, tickets.ticket_summary, needs=needs, owner=owner, query=q
+        )
 
     @router.get(tickets_path + "/lanes")
     async def ticket_lanes(
@@ -338,12 +379,32 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
 
     @router.get(tickets_path + "/counts")
     async def ticket_counts(
-        request: Request, caller: reader, group: Group, values: LaneValues
+        request: Request,
+        caller: reader,
+        group: Group,
+        values: LaneValues,
+        needs: NeedsFilter | None = None,
+        owner: OwnerFilter = None,
+        q: str | None = Query(default=None, max_length=_QUERY_MAX_CHARS),
     ) -> dict[str, Any]:
         """How many tickets each ``value`` lane of ``group`` holds in each stage, counted
         up to a bound per cell; an empty ``value`` counts tickets without one. Owner counts
-        are refused (409) where the database doesn't compare owner ids exactly."""
-        return await run(request, caller, tickets.ticket_counts, group, values)
+        are refused (409) where the database doesn't compare owner ids exactly.
+
+        ``needs``, ``owner`` and ``q`` use the same predicates as listing and search.
+        All requested cells share 500 candidates: counts are exact when complete,
+        capped at 100 only after 101 matches, or null when the total is unknown.
+        """
+        return await run(
+            request,
+            caller,
+            tickets.ticket_counts,
+            group,
+            values,
+            needs=needs,
+            owner=owner,
+            query=q,
+        )
 
     @router.get(tickets_path + "/owner-candidates")
     async def list_owner_candidates(
@@ -461,6 +522,13 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             if isinstance(batch, list)
             for status in batch
         }
+        for batch, provider_urls in zip(
+            batches, (github_urls, [url for url in urls if url not in github_urls]), strict=True
+        ):
+            if isinstance(batch, BaseException):
+                reason = "timeout" if isinstance(batch, TimeoutError) else "provider_error"
+                for url in provider_urls:
+                    by_url[url] = {"url": url, "availability": "unavailable", "reason": reason}
         statuses = [by_url[url] for url in urls if url in by_url]
         return {"object": "list", "data": statuses}
 

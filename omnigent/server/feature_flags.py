@@ -71,15 +71,20 @@ class Feature(StrEnum):
     FLOATING_COMPOSER = "floating_composer"
     WORKSPACE_SIDEBAR_V2 = "workspace_sidebar_v2"
     SIDEBAR_SAVED_VIEWS = "sidebar_saved_views"
+    CHROME_BROWSER = "chrome_browser"
     FLOATING_PANES = "floating_panes"
     SPACES = "spaces"
+    SPACE_SHARING = "space_sharing"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
     PULL_REQUESTS_V2 = "pull_requests_v2"
+    PULL_REQUEST_OPEN_IN_OMNIGENT = "pull_request_open_in_omnigent"
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
+    FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
     FACTORY_OWNER_HANDOFFS = "factory_owner_handoffs"
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
+    WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
 
 
 class FeatureIntent(StrEnum):
@@ -434,6 +439,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.27.0",
     ),
     FeatureDefinition(
+        feature=Feature.SPACE_SHARING,
+        description=(
+            "Sharing spaces and their templates with people and groups. Off refuses new grants "
+            "and hides template links; existing grants, listing and revoking still work"
+        ),
+        owner="server",
+        review_by_release="0.33.0",
+        frontend_visible=False,
+        default_enabled=True,
+    ),
+    FeatureDefinition(
         feature=Feature.QUICK_PICK_PALETTE,
         description="Run the ⌘K command palette on the fuzzy-matching QuickPick list",
         owner="web",
@@ -458,6 +474,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.28.0",
     ),
     FeatureDefinition(
+        feature=Feature.CHROME_BROWSER,
+        description="Show a Chrome running on the session's host live in the workspace",
+        owner="server",
+        review_by_release="0.28.0",
+    ),
+    FeatureDefinition(
         feature=Feature.FLOATING_PANES,
         description="Float the session's panes as rounded cards on the sidebar's color",
         owner="web",
@@ -475,6 +497,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Show pull requests on the new page and list in the tabs sidebar",
         owner="web",
         review_by_release="0.29.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.PULL_REQUEST_OPEN_IN_OMNIGENT,
+        description="Open a pull request link in the chat's workspace sidebar on a plain click",
+        owner="web",
+        review_by_release="0.29.0",
+        follows=Feature.PULL_REQUESTS_V2,
     ),
     FeatureDefinition(
         feature=Feature.FACTORY_DIGEST_WRITES,
@@ -498,6 +527,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
+        feature=Feature.FACTORY_FORWARDED_TURN_CAPS,
+        description=(
+            "Cap Slack-forwarded Factory turns at Editor until their own end events. "
+            "Read for the whole deployment, with no user"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
         feature=Feature.FACTORY,
         description="Factory projects (beta): ticket boards, sharing and the project Lead",
         owner="server",
@@ -514,6 +553,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Take files pasted or dropped on a terminal instead of losing them",
         owner="web",
         review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.WORKING_COPY_SNAPSHOT,
+        description=(
+            "Capture each checkout's uncommitted work as a commit in a host-private Git store, "
+            "and serve the Diffs page's working-copy comparisons from it"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
     ),
 )
 

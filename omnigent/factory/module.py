@@ -26,10 +26,19 @@ from omnigent.factory.access import (
 )
 from omnigent.factory.project_settings import FactorySettingsSnapshot, factory_turned_on
 from omnigent.factory.share_provider import SHARE_PAGE_MAX
-from omnigent.factory.stages import STAGES_MAX, Stage, project_stages, review_stage
+from omnigent.factory.stages import (
+    STAGES_MAX,
+    Stage,
+    project_stages,
+    review_stage,
+    stage_settings_fingerprint,
+)
 from omnigent.factory.work_rules import WorkRules, project_work_rules
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, canonical_grantee_id
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes._session_create_validation import (
+    validate_factory_project_runtime_config,
+)
 from omnigent.server.routes.projects import shared_project_response
 from omnigent.server.session_sharing import is_reserved_grantee
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
@@ -99,12 +108,14 @@ def settings_view(
         "ticket_owner_handoffs": factory_turned_on(snapshot) and owner_handoffs_available,
         "mandate": mandate if isinstance(mandate, str) else "",
         "stages": stages.view(),
+        "stage_settings_fingerprint": stage_settings_fingerprint(stages),
         "review_stage": reviewed.id if reviewed is not None else None,
         "work_rules": rules.document(),
         "permission_level": caller.level,
         # This server filters tickets; ticket_filter_groups names the fields it compares
         # exactly here, which leaves out owner on MySQL until that column is exact.
         "ticket_filters": True,
+        "ticket_action_filters": {"needs": ["you", "input"], "unknown_counts": True},
         "ticket_filter_groups": list(filter_groups()),
     }
     if error := rules.error:
@@ -170,11 +181,18 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         Turning it on creates the project's Lead. Turning it off keeps the data.
         """
         factory = factory_for(request, caller.project.user_id)
+        if body.enabled:
+            await validate_factory_project_runtime_config(
+                caller.project.config,
+                user_id=caller.user_id,
+                host_store=getattr(request.app.state, "host_store", None),
+            )
         project = await asyncio.to_thread(
             factory.settings.update,
             caller.project.id,
             actor_user_id=caller.user_id,
             changes={"enabled": body.enabled},
+            expected_config=caller.project.config if body.enabled else None,
         )
         if project is None:
             raise not_found()

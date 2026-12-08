@@ -1,7 +1,7 @@
 # factory-wake-idle-router
 
 Needs: none
-Covers: 95a8ebdd96ca815d
+Covers: 8f996a60849e8a9e
 
 Factory ticket activity reaches a project's Lead (its router session) on a
 person's own host even after the Lead's runner shut down while idle: when the

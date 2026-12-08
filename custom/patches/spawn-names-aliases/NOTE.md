@@ -1,7 +1,7 @@
 # spawn-names-aliases
 
 Needs: none
-Covers: 55c2f91339a13315
+Covers: 9346901d1eeb8db9
 
 Agents that start other sessions can pass the inputs they would naturally
 try. `sys_session_create` takes a built-in agent's name in `agent_id` (exact,
@@ -35,3 +35,4 @@ points to `sys_list_models`, which now says it serves create as well as send.
 - `tests/runner/test_runner_dispatch.py::test_sys_session_create_accepts_agent_names`
 - `tests/runner/test_runner_dispatch.py::test_sys_session_create_matches_no_name_in_a_partly_read_agent_list`
 - `tests/test_model_override.py::TestModelFamilyMismatch`
+- `tests/runner/test_session_orchestration.py::test_independent_creation_does_not_fall_back_on_unsupported_server`
