@@ -23,7 +23,13 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
-from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL, UnifiedAuthProvider
+from omnigent.server.auth import (
+    LEVEL_EDIT,
+    LEVEL_OWNER,
+    LEVEL_READ,
+    RESERVED_USER_LOCAL,
+    UnifiedAuthProvider,
+)
 from omnigent.server.routes import _agent_origin
 from omnigent.server.routes._agent_origin import (
     AgentOrigin,
@@ -31,6 +37,7 @@ from omnigent.server.routes._agent_origin import (
     resolve_agent_origin,
 )
 from omnigent.server.session_orchestration import require_owned_session
+from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -700,3 +707,72 @@ def test_token_origins_memoize_ancestor_reads(
     assert selects <= main_selects
     if ancestry.startswith("shared_"):
         assert selects < main_selects
+
+
+@pytest.mark.parametrize(
+    ("sharing", "refused"),
+    [
+        ("private", False),
+        ("viewer", False),
+        ("editor", True),
+        ("parent_editor", True),
+        ("side_chat_source_editor", True),
+    ],
+)
+@pytest.mark.parametrize("named", [True, False], ids=["named", "token_only"])
+def test_a_private_origin_refuses_a_source_others_can_edit(
+    db_uri: str, sharing: str, refused: bool, named: bool
+) -> None:
+    """``private=True`` refuses a source session someone else may add input to.
+
+    Shared with edit access directly, through its parent, or through the session a
+    side chat was opened from; read-only sharing does not count. Pinned here, at the
+    helper every agent automation, timer and workflow check goes through, so a
+    change in how ``require_owned_session`` treats editors shows up as a failure.
+    """
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(_BOB, is_admin=False)
+    shared = conversations.create_conversation()
+    permissions.grant(_ALICE, shared.id, LEVEL_OWNER)
+    source = conversations.create_conversation(
+        parent_conversation_id=shared.id if sharing == "parent_editor" else None,
+        runner_id=_RUNNERS["token"],
+    )
+    permissions.grant(_ALICE, source.id, LEVEL_OWNER)
+    if sharing == "side_chat_source_editor":
+        conversations.set_labels(
+            source.id, {SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: shared.id}
+        )
+    if sharing in ("viewer", "editor"):
+        permissions.grant(_BOB, source.id, LEVEL_READ if sharing == "viewer" else LEVEL_EDIT)
+    elif sharing != "private":
+        permissions.grant(_BOB, shared.id, LEVEL_EDIT)
+    headers = {RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
+    if named:
+        headers[ORCHESTRATION_SOURCE_HEADER] = source.id
+
+    def call() -> str | None:
+        return require_agent_origin(
+            _connection(headers),
+            action="Agent automation changes",
+            owner=_ALICE,
+            auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+            conversation_store=conversations,
+            permission_store=permissions,
+            private=True,
+        )
+
+    if not refused:
+        assert call() == (source.id if named else None)
+        return
+    with pytest.raises(OmnigentError) as refusal:
+        call()
+    assert refusal.value.code == ErrorCode.FORBIDDEN
+    assert refusal.value.message == (
+        "Agent automation changes require an owned source session that is not shared "
+        "with edit access"
+        if named
+        else "Agent automation changes from a runner require that none of its sessions is "
+        "shared with edit access"
+    )

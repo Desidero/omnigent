@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.app import create_app
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.feature_flags import resolve_feature_flags
@@ -110,6 +111,21 @@ async def test_both_settings_start_on(db_uri: str, tmp_path: Path) -> None:
         assert (await client.get("/v1/info", headers=_ALICE)).json()[
             "proactive_agent_available"
         ] is True
+
+
+@pytest.mark.parametrize("header", [ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER])
+async def test_agents_cannot_change_either_setting(
+    db_uri: str, tmp_path: Path, header: str
+) -> None:
+    async with _client(db_uri, tmp_path) as client:
+        for setting, caller in (("me", _ALICE), ("workspace", _ADMIN)):
+            refused = await client.put(
+                f"/v1/proactive-agent/settings/{setting}",
+                json={"enabled": False},
+                headers={**caller, header: "agent-value"},
+            )
+            assert refused.status_code == 403, refused.text
+        assert (await _settings(client, _ALICE))["enabled"] is True
 
 
 async def test_a_user_can_turn_it_off_for_themselves_only(db_uri: str, tmp_path: Path) -> None:
