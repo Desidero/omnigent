@@ -1223,7 +1223,8 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            with contextlib.suppress(RuntimeError):
+            # RuntimeError: already closed; WebSocketDisconnect: the client already dropped.
+            with contextlib.suppress(RuntimeError, WebSocketDisconnect):
                 await websocket.close(code=close_code)
 
     return router
