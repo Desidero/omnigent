@@ -26,7 +26,11 @@ from omnigent.factory.agent_rules import require_agent_keeps_approval, usable_by
 from omnigent.factory.identity_store import ProjectIdentity, api_identity_id
 from omnigent.factory.module import gate
 from omnigent.factory.runtime import FactoryRuntime, IdentityStart
-from omnigent.factory.session_overlay import identity_start_key, with_project_defaults
+from omnigent.factory.session_overlay import (
+    identity_start_key,
+    runs_on_sandbox,
+    with_project_defaults,
+)
 from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
 from omnigent.planes.api import (
     RoleSessionAuthority,
@@ -219,15 +223,27 @@ async def start_identity_session(
     snapshot = await asyncio.to_thread(check_existing_start)
 
     def settings_for(identity: ProjectIdentity) -> tuple[IdentityStart, Agent | None]:
+        # A sandbox makes its own workspace, so a host's directory or worktree doesn't apply.
+        sandbox = runs_on_sandbox(identity.session_overrides, project.config)
+        explicit = {"project_id", "project_identity_id", "title"}
         start, agent = factory.identity_session_settings(
             project,
             identity.id,
-            explicit={"project_id", "project_identity_id", "title"},
+            explicit=explicit | {"workspace", "git"} if sandbox else explicit,
             source_session_id=caller.source_session_id,
+            managed=sandbox,
             identity=identity,
             check_live=False,
         )
         fields = dict(start.fields)
+        if sandbox:
+            from omnigent.server.routes._session_create_validation import (
+                saved_sandbox_fields,
+                server_sandbox_providers,
+            )
+
+            fields["host_type"] = "managed"
+            fields.update(saved_sandbox_fields(project.config, server_sandbox_providers(request)))
         configured = fields.get("agent_id") or project.config.get("agent_id")
         if not configured:
             if identity.agent_id is not None:
@@ -236,7 +252,6 @@ async def start_identity_session(
                     code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
                 )
             saved_host = identity.session_overrides.get("host_id") or project.config.get("host_id")
-            sandbox = saved_host == "__sandbox__" or project.config.get("host_type") == "managed"
             hosts = request.app.state.host_store
             if saved_host and not sandbox and hosts is not None:
                 from omnigent.server.routes._host_launch import resolve_host_owner
@@ -329,7 +344,9 @@ async def start_identity_session(
         ):
             raise OmnigentError("The role settings changed; retry", code=ErrorCode.CONFLICT)
         fields = dict(validated[0].fields)
-        for field in ("agent_id", "workspace", "git"):
+        managed = fields.get("host_type") == "managed"
+        inherited = ("agent_id",) if managed else ("agent_id", "workspace", "git")
+        for field in inherited:
             if field not in fields and field in project.config:
                 fields[field] = project.config[field]
         if not fields.get("agent_id"):
