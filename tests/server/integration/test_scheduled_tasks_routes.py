@@ -7666,6 +7666,32 @@ async def test_agents_reach_another_sessions_timers_only_from_private_sessions(
         assert reached.status_code == 201, reached.text
 
 
+async def test_runners_naming_no_session_change_workflows_only_when_theirs_are_private(
+    workflows_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    client = workflows_client
+    workflow_id = await _save_workflow(client)
+    workflow_url = f"/v1/workflows/{workflow_id}"
+    before = (await client.get(workflow_url, headers=_headers())).json()
+    token = "workflow-runner-token"
+    shared, _ = _sessions_on_one_runner(db_uri, token)
+    runner = {**_headers(), RUNNER_TUNNEL_TOKEN_HEADER: token}
+    steps = {"steps": [{"id": "summarize", "name": "Summarize"}]}
+    created = await client.post(
+        "/v1/workflows",
+        json={"name": "Second", "description": "Second", **steps},
+        headers=runner,
+    )
+    changed = await client.patch(workflow_url, json=steps, headers=runner)
+    deleted = await client.delete(workflow_url, headers=runner)
+    assert [created.status_code, changed.status_code, deleted.status_code] == [403, 403, 403]
+    assert (await client.get(workflow_url, headers=_headers())).json() == before
+    # Once no session on the runner is shared for editing, its token-only writes pass.
+    SqlAlchemyPermissionStore(db_uri).revoke("bob@example.com", shared)
+    changed = await client.patch(workflow_url, json=steps, headers=runner)
+    assert changed.status_code == 200, changed.text
+
+
 @_SHARING
 @pytest.mark.parametrize(
     "field",

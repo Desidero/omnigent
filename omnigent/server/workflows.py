@@ -39,6 +39,7 @@ from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.permissions import check_session_access
 from omnigent.server.proactive_agent import is_proactive_task
+from omnigent.server.routes._agent_origin import require_private_unnamed_runner
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._sessions.helpers import (
     _session_sandbox_status_cache,
@@ -352,6 +353,17 @@ def create_workflows_router(
         user_id = require_user(request, auth_provider)
         await asyncio.to_thread(
             require_named_source_private, request, user_id, conversation_store, permission_store
+        )
+        # Automations load a workflow's steps when they run, so a runner that names no
+        # session may change workflows only when every session it serves is private.
+        await asyncio.to_thread(
+            require_private_unnamed_runner,
+            request,
+            action="Agent workflow changes",
+            owner=user_id,
+            auth_provider=auth_provider,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
         )
         return user_id
 
