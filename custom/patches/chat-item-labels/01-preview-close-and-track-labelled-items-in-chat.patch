@@ -56,19 +56,19 @@ Signed-off-by: Desidero <desidero@gmail.com>
  ...pp_sessions_native_terminals_autocreate.py |  47 ++-
  ...t_app_sessions_native_terminals_runtime.py |   8 +-
  tests/runner/test_runner_dispatch.py          |   8 +-
- tests/runtime/test_prompt.py                  |  45 +-
+ tests/runtime/test_prompt.py                  |  47 ++-
  tests/spec/test_resolve_agent_bundle.py       |   8 +-
  .../blocks/ChatMarkdown.itemLabels.test.tsx   | 162 +++++++
  web/src/components/blocks/ChatMarkdown.tsx    | 211 ++++++++-
  .../components/chat/OpenItemsPanel.test.tsx   | 128 ++++++
  web/src/components/chat/OpenItemsPanel.tsx    | 182 ++++++++
- web/src/components/chat/Transcript.tsx        | 325 +++++++-------
+ web/src/components/chat/Transcript.tsx        | 317 +++++++-------
  web/src/components/chat/chatBubbleParts.tsx   |  69 ++-
  web/src/hooks/useHoverPopover.test.tsx        | 130 ++++++
  web/src/hooks/useHoverPopover.ts              |  95 +++++
  web/src/lib/itemLabels.test.ts                | 276 ++++++++++++
  web/src/lib/itemLabels.ts                     | 399 ++++++++++++++++++
- 23 files changed, 2132 insertions(+), 250 deletions(-)
+ 23 files changed, 2128 insertions(+), 248 deletions(-)
  create mode 100644 docs/chat-item-labels.md
  create mode 100644 tests/e2e_ui/chat/test_item_label_chips.py
  create mode 100644 web/src/components/blocks/ChatMarkdown.itemLabels.test.tsx
@@ -135,10 +135,10 @@ index 0000000000000000000000000000000000000000..7d17b0fbb15e16807bee59f365bd3637
 +- **Open items:** a bar above the thread lists the open labels as chips.
 +  Expand it for every item with its title, closed ones under **Closed (N)**.
 diff --git a/omnigent/runtime/prompt.py b/omnigent/runtime/prompt.py
-index 76f4b8d9dfa7db53ebbc85d7a8d7a3cbdb540a45..a982fb1c10c259b6a42e3a7ec89705166ad5dd69 100644
+index 5b38cffe2cc2d74ac2f1acfaf070e452dfd1599e..05f655b719918bcc5a9e993f59afac63a2a69eb9 100644
 --- a/omnigent/runtime/prompt.py
 +++ b/omnigent/runtime/prompt.py
-@@ -74,6 +74,32 @@ SIDE_REFERENCE_ONLY_INSTRUCTIONS = (
+@@ -78,6 +78,32 @@ SIDE_REFERENCE_ONLY_INSTRUCTIONS = (
      "for this side conversation. Only messages after this boundary are active."
  )
  
@@ -171,7 +171,7 @@ index 76f4b8d9dfa7db53ebbc85d7a8d7a3cbdb540a45..a982fb1c10c259b6a42e3a7ec8970516
  
  def _framework_instructions_for(spec: AgentSpec) -> list[str]:
      """
-@@ -88,7 +114,9 @@ def _framework_instructions_for(spec: AgentSpec) -> list[str]:
+@@ -92,7 +118,9 @@ def _framework_instructions_for(spec: AgentSpec) -> list[str]:
      The embedded-browser priority guidance follows the ``browser_*``
      registration gate (``ToolManager._register_browser_tools``): every
      agent unless the spec sets ``tool_groups.browser: false``, in which
@@ -182,7 +182,7 @@ index 76f4b8d9dfa7db53ebbc85d7a8d7a3cbdb540a45..a982fb1c10c259b6a42e3a7ec8970516
  
      :param spec: The parsed AgentSpec.
      :returns: The applicable spec-level framework instructions.
-@@ -100,6 +128,7 @@ def _framework_instructions_for(spec: AgentSpec) -> list[str]:
+@@ -104,6 +132,7 @@ def _framework_instructions_for(spec: AgentSpec) -> list[str]:
      if spec.tool_groups.browser:
          instructions.append(EMBEDDED_BROWSER_PRIORITY_INSTRUCTION)
      instructions.append(WORKSPACE_IMAGE_INSTRUCTION)
@@ -190,7 +190,7 @@ index 76f4b8d9dfa7db53ebbc85d7a8d7a3cbdb540a45..a982fb1c10c259b6a42e3a7ec8970516
      return instructions
  
  
-@@ -238,19 +267,17 @@ def raw_author_instructions(spec: AgentSpec) -> str | None:
+@@ -252,19 +281,17 @@ def raw_author_instructions(spec: AgentSpec) -> str | None:
  
  
  def build_native_startup_instructions(spec: AgentSpec | None) -> str:
@@ -213,7 +213,7 @@ index 76f4b8d9dfa7db53ebbc85d7a8d7a3cbdb540a45..a982fb1c10c259b6a42e3a7ec8970516
 +    return append_framework_instructions(authored, framework) or "\n\n".join(framework)
  
  
- def _strip_output_annotations(
+ # Harnesses whose executor reads the wire ``instructions`` field itself, so
 diff --git a/tests/e2e_ui/chat/test_item_label_chips.py b/tests/e2e_ui/chat/test_item_label_chips.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..d4bb89de6735438a06e1e6413e3c197783361cd1
@@ -601,7 +601,7 @@ index 9833aa9ae5f932f7f082c629b93c9d73cc399dae..92a54aef57f7de3ef2cc34af221e3c70
      assert resp.status_code == 200, resp.text
      assert resp.json()["name"] == "re-created", (
 diff --git a/tests/runner/test_app_sessions_native_terminals_autocreate.py b/tests/runner/test_app_sessions_native_terminals_autocreate.py
-index 97eeb445e55a12938574953a68b8c76b8b8ba4c2..eb3aacffed6f9d14c13f22fa0723e83df0b0be2f 100644
+index aa2bc9abcd68d23a98b43bdf78b493e150fa8acc..19bfd3f713e1a33310b0221a7b6359a6042931ce 100644
 --- a/tests/runner/test_app_sessions_native_terminals_autocreate.py
 +++ b/tests/runner/test_app_sessions_native_terminals_autocreate.py
 @@ -81,7 +81,11 @@ from omnigent.runner.resource_registry import (
@@ -617,7 +617,7 @@ index 97eeb445e55a12938574953a68b8c76b8b8ba4c2..eb3aacffed6f9d14c13f22fa0723e83d
  from omnigent.spec.types import AgentSpec, ExecutorSpec, ToolGroupsConfig
  from omnigent.stores.conversation_store import FORK_CARRY_HISTORY_LABEL_KEY, SIDE_CHAT_LABEL_KEY
  from omnigent.terminals import TerminalRegistry
-@@ -173,6 +177,17 @@ def _load_claude_invocation_settings(args: list[str]) -> dict[str, Any]:
+@@ -174,6 +178,17 @@ def _load_claude_invocation_settings(args: list[str]) -> dict[str, Any]:
      return json.loads(settings_path.read_text(encoding="utf-8"))
  
  
@@ -635,7 +635,7 @@ index 97eeb445e55a12938574953a68b8c76b8b8ba4c2..eb3aacffed6f9d14c13f22fa0723e83d
  def test_read_relay_policy_config_returns_coords_from_tool_relay_json(
      tmp_path: Path,
  ) -> None:
-@@ -419,9 +434,9 @@ async def test_auto_create_pi_terminal_launches_required_terminal(
+@@ -420,9 +435,9 @@ async def test_auto_create_pi_terminal_launches_required_terminal(
          path.parent == Path(captured["spec"].env[pi_native_bridge.PI_NATIVE_CONFIG_ENV_VAR]).parent
      )
      expected = (
@@ -647,7 +647,7 @@ index 97eeb445e55a12938574953a68b8c76b8b8ba4c2..eb3aacffed6f9d14c13f22fa0723e83d
      )
      if memory_guidance is not None:
          expected = f"{expected}\n\n{memory_guidance}"
-@@ -1577,9 +1592,9 @@ async def test_devin_image_guidance_leaves_the_rule_for_authored_sessions(
+@@ -1578,9 +1593,9 @@ async def test_devin_image_guidance_leaves_the_rule_for_authored_sessions(
              bridge.bridge_dir_for_session_id(session_id)
          )
          expected = (
@@ -659,7 +659,7 @@ index 97eeb445e55a12938574953a68b8c76b8b8ba4c2..eb3aacffed6f9d14c13f22fa0723e83d
          )
          if session_instructions:
              expected += f"\n\n{session_instructions}"
-@@ -2585,7 +2600,7 @@ async def test_auto_create_claude_terminal_passes_startup_instructions(
+@@ -2586,7 +2601,7 @@ async def test_auto_create_claude_terminal_passes_startup_instructions(
  ) -> None:
      """
      Host-spawned launch emits ``--append-system-prompt`` with the agent's
@@ -668,7 +668,7 @@ index 97eeb445e55a12938574953a68b8c76b8b8ba4c2..eb3aacffed6f9d14c13f22fa0723e83d
  
      The managed-host wiring in ``runner/native/orchestration.py``
      (``augment_claude_args(..., append_system_prompt=
-@@ -2652,11 +2667,9 @@ async def test_auto_create_claude_terminal_passes_startup_instructions(
+@@ -2654,11 +2669,9 @@ async def test_auto_create_claude_terminal_passes_startup_instructions(
          agent_spec=agent_spec,
      )
  
@@ -683,7 +683,7 @@ index 97eeb445e55a12938574953a68b8c76b8b8ba4c2..eb3aacffed6f9d14c13f22fa0723e83d
      )
  
  
-@@ -3973,7 +3986,7 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
+@@ -3979,7 +3992,7 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
          # A fork's rebuild starts its own count.
          assert synth_costs == [None] * int(fork_carry_history)
  
@@ -692,7 +692,7 @@ index 97eeb445e55a12938574953a68b8c76b8b8ba4c2..eb3aacffed6f9d14c13f22fa0723e83d
      # resumed conversation can replay its recorded system prompt, so a resume
      # gets the guidance through SessionStart instead of the flag.
      resumed = snapshot_external_id is not None and resume_transcript_available
-@@ -3982,11 +3995,11 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
+@@ -3988,11 +4001,11 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
      startup_context = bridge_dir / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
      if resumed:
          assert "--append-system-prompt" not in launched_args
@@ -706,7 +706,7 @@ index 97eeb445e55a12938574953a68b8c76b8b8ba4c2..eb3aacffed6f9d14c13f22fa0723e83d
          )
          assert not startup_context.exists()
  
-@@ -7419,7 +7432,7 @@ async def test_auto_create_claude_terminal_registers_permission_hook(
+@@ -7431,7 +7444,7 @@ async def test_auto_create_claude_terminal_registers_permission_hook(
      # early no longer cascades into "no server running" (#540).
      assert spec.keep_alive_after_exit is True
      args = spec.args
@@ -715,7 +715,7 @@ index 97eeb445e55a12938574953a68b8c76b8b8ba4c2..eb3aacffed6f9d14c13f22fa0723e83d
      settings = _load_claude_invocation_settings(args)
      assert "PermissionRequest" in settings["hooks"]
      permission_hook = settings["hooks"]["PermissionRequest"][0]["hooks"][0]
-@@ -7645,7 +7658,7 @@ async def test_a_routed_claude_native_launch_keeps_the_spawn_gate_and_the_pin(
+@@ -7658,7 +7671,7 @@ async def test_a_routed_claude_native_launch_keeps_the_spawn_gate_and_the_pin(
      )
      # A pinned session's spawns stay on the claude family, so it gets neither
      # the routed-spawn note nor the pre-approvals the cross-family hop needs.
@@ -724,7 +724,7 @@ index 97eeb445e55a12938574953a68b8c76b8b8ba4c2..eb3aacffed6f9d14c13f22fa0723e83d
  
  
  async def test_an_auto_harness_launch_without_a_cost_control_stamp_is_still_routed(
-@@ -7674,7 +7687,7 @@ async def test_an_auto_harness_launch_without_a_cost_control_stamp_is_still_rout
+@@ -7687,7 +7700,7 @@ async def test_an_auto_harness_launch_without_a_cost_control_stamp_is_still_rout
      # The custom-slot pin tracks the launched 1M-capable Opus and carries [1m].
      assert spec.env["ANTHROPIC_CUSTOM_MODEL_OPTION"] == "databricks-claude-opus-4-7[1m]"
      # And the auto-harness extras, which only make sense alongside the router.
@@ -793,7 +793,7 @@ index 8f9bdd80695b3192707aa29c0f60fef0c33db1d7..2b76ea624a0e6200c5ff3187bdde1862
  
  
 diff --git a/tests/runtime/test_prompt.py b/tests/runtime/test_prompt.py
-index 9ca6cf3754a1132ff78833960d07b603c3f30119..61d849f621bcbf80a84c477df2434c73d0a8d5d8 100644
+index 87b8aa182bebc82344b2ed841ce34a19105423a8..3deaa382730196b998280aac4b2175195a39c05b 100644
 --- a/tests/runtime/test_prompt.py
 +++ b/tests/runtime/test_prompt.py
 @@ -1,6 +1,7 @@
@@ -804,7 +804,7 @@ index 9ca6cf3754a1132ff78833960d07b603c3f30119..61d849f621bcbf80a84c477df2434c73
  from types import SimpleNamespace
  from typing import cast
  
-@@ -13,6 +14,7 @@ from omnigent.runner.subagent_work import (
+@@ -14,6 +15,7 @@ from omnigent.runner.subagent_work import (
  from omnigent.runtime.mcp_tool_result import encode_mcp_image_result
  from omnigent.runtime.prompt import (
      EMBEDDED_BROWSER_PRIORITY_INSTRUCTION,
@@ -812,8 +812,8 @@ index 9ca6cf3754a1132ff78833960d07b603c3f30119..61d849f621bcbf80a84c477df2434c73
      SUBAGENT_WAKE_NOTICE_INSTRUCTION,
      SUBAGENT_WAKE_NOTICE_SHAPE,
      WORKSPACE_IMAGE_INSTRUCTION,
-@@ -26,9 +28,9 @@ from omnigent.runtime.prompt import (
- from omnigent.spec import AgentSpec
+@@ -29,9 +31,9 @@ from omnigent.spec import AgentSpec
+ from omnigent.spec.types import SkillSpec
  from tests._image_fixtures import _TINY_PNG_BASE64
  
 -_DEFAULT_FRAMEWORK_INSTRUCTIONS = (
@@ -825,7 +825,7 @@ index 9ca6cf3754a1132ff78833960d07b603c3f30119..61d849f621bcbf80a84c477df2434c73
  _SAMPLE_FRAMEWORK_INSTRUCTION = "Framework instruction for testing build_instructions_nullable."
  
  
-@@ -382,14 +384,15 @@ def test_subagent_wake_instruction_added_for_dispatching_agents(
+@@ -385,14 +387,15 @@ def test_subagent_wake_instruction_added_for_dispatching_agents(
      )
  
  
@@ -844,7 +844,7 @@ index 9ca6cf3754a1132ff78833960d07b603c3f30119..61d849f621bcbf80a84c477df2434c73
      """
      authored = _spec("Agent prompt")
      assert build_instructions(authored, None, []) == (
-@@ -444,12 +447,9 @@ def test_browser_guidance_omitted_when_browser_group_disabled() -> None:
+@@ -447,12 +450,9 @@ def test_browser_guidance_omitted_when_browser_group_disabled() -> None:
      """
      spec = _spec("You are a helpful assistant.", browser=False)
      assert build_instructions_nullable(spec, None, []) == (
@@ -859,7 +859,7 @@ index 9ca6cf3754a1132ff78833960d07b603c3f30119..61d849f621bcbf80a84c477df2434c73
  
  
  def test_browser_group_disabled_keeps_wake_notice_for_spawning_agent() -> None:
-@@ -457,15 +457,28 @@ def test_browser_group_disabled_keeps_wake_notice_for_spawning_agent() -> None:
+@@ -460,18 +460,18 @@ def test_browser_group_disabled_keeps_wake_notice_for_spawning_agent() -> None:
      wake notice still rides its own dispatch gate."""
      spec = _spec(None, spawn=True, browser=False)
      result = build_instructions_nullable(spec, None, [])
@@ -880,6 +880,22 @@ index 9ca6cf3754a1132ff78833960d07b603c3f30119..61d849f621bcbf80a84c477df2434c73
      assert SUBAGENT_WAKE_NOTICE_INSTRUCTION not in result
 -    assert build_native_startup_instructions(None) == WORKSPACE_IMAGE_INSTRUCTION
 +    assert build_native_startup_instructions(None) == _STABLE_GUIDANCE
+ 
+ 
+ @pytest.mark.parametrize(
+@@ -495,7 +495,7 @@ def test_native_startup_instructions_keep_only_stable_image_guidance() -> None:
+         (
+             "claude-native",
+             InstructionDelivery.AGENT_STARTUP_ADDITIVE,
+-            f"Agent prompt\n\n{WORKSPACE_IMAGE_INSTRUCTION}",
++            f"Agent prompt\n\n{_STABLE_GUIDANCE}",
+         ),
+         ("cursor-native", InstructionDelivery.NOT_DELIVERED, None),
+         # An in-process harness that declares no mode is still handed the instructions.
+@@ -558,3 +558,16 @@ def test_delivered_instructions_report_the_skill_listing_only_when_injected() ->
+     # A startup channel carries no listing whatever the turn's tools.
+     startup = compose_delivered_instructions(spec, "claude-native", tool_schemas=load_skill)
+     assert startup.skill_listing is None
 +
 +
 +def test_item_label_examples_match_the_chat_label_shape() -> None:
@@ -1088,7 +1104,7 @@ index 0000000000000000000000000000000000000000..57e24ef66227603143d69c6cb48ce29b
 +  });
 +});
 diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
-index 7d0c07aae5810e42eb977a106d1d010b26e9cff5..94083be302e6aeead8df9f5448b8ad4610938d01 100644
+index 08cbf791335a3629d8db1dda75c3815787fca7ed..321684ad52fa9c51ef5def6c8cc2a5f3aad3adca 100644
 --- a/web/src/components/blocks/ChatMarkdown.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.tsx
 @@ -1,18 +1,19 @@
@@ -1111,7 +1127,7 @@ index 7d0c07aae5810e42eb977a106d1d010b26e9cff5..94083be302e6aeead8df9f5448b8ad46
  import { useInRouterContext } from "react-router-dom";
 -import { Link } from "@/lib/routing";
 +import { Link, useSearchParams } from "@/lib/routing";
- import { createContext, useContext, useMemo, useState } from "react";
+ import { cloneElement, createContext, useContext, useId, useMemo, useState } from "react";
  import { createPortal } from "react-dom";
  import {
 @@ -53,11 +54,25 @@ import {
@@ -1140,7 +1156,7 @@ index 7d0c07aae5810e42eb977a106d1d010b26e9cff5..94083be302e6aeead8df9f5448b8ad46
  import { cn } from "@/lib/utils";
  import { parseMentionPillTitle } from "@/lib/mentionPills";
  import {
-@@ -887,6 +902,163 @@ function citesSamePlace(
+@@ -963,6 +978,163 @@ function citesSamePlace(
    );
  }
  
@@ -1304,7 +1320,7 @@ index 7d0c07aae5810e42eb977a106d1d010b26e9cff5..94083be302e6aeead8df9f5448b8ad46
  // Markdown images open in the shared lightbox on click, matching uploaded and
  // generated images. (Remote `src`s are still gated by Streamdown's image
  // security; this only adds the zoom affordance to whatever does render.)
-@@ -1034,7 +1206,7 @@ function SessionPillContent({
+@@ -1110,7 +1282,7 @@ function SessionPillContent({
  const FILE_PATH_AWARE_COMPONENTS = {
    inlineCode: WorkspacePathInlineCode,
    img: ZoomableMarkdownImage,
@@ -1313,7 +1329,7 @@ index 7d0c07aae5810e42eb977a106d1d010b26e9cff5..94083be302e6aeead8df9f5448b8ad46
  };
  
  function LeadingCommandToken({ children }: WithHastNode<React.ComponentPropsWithoutRef<"kbd">>) {
-@@ -1164,6 +1336,8 @@ function remarkHtmlAsText() {
+@@ -1240,6 +1412,8 @@ function remarkHtmlAsText() {
   * `<pre>` wrapper and Shiki highlighting. Overriding `code` here would replace
   * block rendering too, stripping `<pre>` and collapsing whitespace.
   *
@@ -1322,7 +1338,7 @@ index 7d0c07aae5810e42eb977a106d1d010b26e9cff5..94083be302e6aeead8df9f5448b8ad46
   * When `breaks` is set, single newlines render as `<br>` (remark-breaks)
   * instead of collapsing to spaces per CommonMark. Used for user bubbles,
   * where people type multi-line messages without blank-line paragraph
-@@ -1203,23 +1377,20 @@ export function FilePathAwareMessageResponse({
+@@ -1279,23 +1453,20 @@ export function FilePathAwareMessageResponse({
    }, [leadingCommand, componentOverrides]);
    const [videoRow, setVideoRow] = useState<HTMLElement | null>(null);
  
@@ -1682,7 +1698,7 @@ index 0000000000000000000000000000000000000000..77a05f5690427b3656f637ae80a03073
 +  );
 +}
 diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
-index 4acd6f8b5f4898f06e910ac55880527eea92dbef..6dd43a6446b1e2210e91a34317a6a2c9fbd1e094 100644
+index 8436574fb39d648664feaf273692cd1552bca55b..4c2fe0e989c9a58e575efd4ac770514b5cecb2fc 100644
 --- a/web/src/components/chat/Transcript.tsx
 +++ b/web/src/components/chat/Transcript.tsx
 @@ -41,12 +41,14 @@ import { useSessionTasks } from "@/hooks/useSessionTasks";
@@ -1708,7 +1724,7 @@ index 4acd6f8b5f4898f06e910ac55880527eea92dbef..6dd43a6446b1e2210e91a34317a6a2c9
    HistoryAutoLoader,
    HistoryLoadingIndicator,
    JumpToTopButton,
-@@ -472,176 +475,194 @@ function TranscriptImpl({
+@@ -465,173 +468,189 @@ function TranscriptImpl({
  
    const showWorkingIndicator =
      !sandboxFailed && shouldShowWorkingIndicator(display.showsWorking, display.bubbles);
@@ -1896,10 +1912,7 @@ index 4acd6f8b5f4898f06e910ac55880527eea92dbef..6dd43a6446b1e2210e91a34317a6a2c9
 -                    data-message-id={item.elicitationId}
 -                  >
 -                    <MessageContent className="w-full">
--                      <ElicitationCard
--                        item={item}
--                        keyboardActive={item.elicitationId === display.keyboardActiveElicitationId}
--                      />
+-                      <ElicitationCard item={item} />
 -                    </MessageContent>
 -                  </Message>
 -                ))}
@@ -1920,12 +1933,7 @@ index 4acd6f8b5f4898f06e910ac55880527eea92dbef..6dd43a6446b1e2210e91a34317a6a2c9
 +                      data-message-id={item.elicitationId}
 +                    >
 +                      <MessageContent className="w-full">
-+                        <ElicitationCard
-+                          item={item}
-+                          keyboardActive={
-+                            item.elicitationId === display.keyboardActiveElicitationId
-+                          }
-+                        />
++                        <ElicitationCard item={item} />
 +                      </MessageContent>
 +                    </Message>
 +                  ))}
@@ -2056,10 +2064,10 @@ index 4acd6f8b5f4898f06e910ac55880527eea92dbef..6dd43a6446b1e2210e91a34317a6a2c9
    );
  }
 diff --git a/web/src/components/chat/chatBubbleParts.tsx b/web/src/components/chat/chatBubbleParts.tsx
-index bd3838ad8aeccc80b4a6c57c62c822037a679dd3..35b2cd2f62bce6f094242784e27f012283b1df3b 100644
+index bce6568dbd38c698cfbd9b2f0ccb1bf1a7d6f721..1e422686a0501101db586d327307f7490584300e 100644
 --- a/web/src/components/chat/chatBubbleParts.tsx
 +++ b/web/src/components/chat/chatBubbleParts.tsx
-@@ -124,6 +124,15 @@ import { FailedAttachment, PendingAttachment } from "./PendingAttachment";
+@@ -123,6 +123,15 @@ import { FailedAttachment, PendingAttachment } from "./PendingAttachment";
  import { UndeliveredMessageNotice } from "@/components/chat/UndeliveredMessageNotice";
  import { EditSentMessageContext } from "@/components/chat/editSentMessage";
  import { buildMessageDeepLink } from "@/lib/messageDeepLink";
@@ -2075,7 +2083,7 @@ index bd3838ad8aeccc80b4a6c57c62c822037a679dd3..35b2cd2f62bce6f094242784e27f0122
  import { copyText } from "@/lib/clipboard";
  import { copyMarkdown } from "@/lib/copyMarkdown";
  import { codexAsyncQuestionReplyText } from "@/lib/codexAsyncQuestionReply";
-@@ -258,6 +267,42 @@ export function collectBubbleMarkdown(items: RenderItem[]): string {
+@@ -257,6 +266,42 @@ export function collectBubbleMarkdown(items: RenderItem[]): string {
      .trim();
  }
  
@@ -2118,7 +2126,7 @@ index bd3838ad8aeccc80b4a6c57c62c822037a679dd3..35b2cd2f62bce6f094242784e27f0122
  const TABLE_SEPARATOR_RE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/;
  const DISPLAY_MATH_RE = /(^|\n)\s*(\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\])/;
  const MERMAID_FENCE_RE = /^ {0,3}(?:`{3,}|~{3,})mermaid(?:\s|$)/im;
-@@ -1006,7 +1051,13 @@ export const BubbleView = memo(
+@@ -993,7 +1038,13 @@ export const BubbleView = memo(
      /** Hide retry/recovery controls when the surrounding session is sealed. */
      recoveryDisabled?: boolean;
    }) {
@@ -2133,7 +2141,7 @@ index bd3838ad8aeccc80b4a6c57c62c822037a679dd3..35b2cd2f62bce6f094242784e27f0122
      if (bubble.kind === "compaction_loading") {
        return <CompactionLoadingIndicator createdAtS={bubble.createdAtS} />;
      }
-@@ -1026,13 +1077,15 @@ export const BubbleView = memo(
+@@ -1013,13 +1064,15 @@ export const BubbleView = memo(
        );
      }
      return (
