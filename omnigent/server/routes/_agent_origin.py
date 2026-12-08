@@ -307,13 +307,16 @@ def _require_private_runner(
     auth_provider: AuthProvider | None,
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
+    *,
+    exempt: str | None = None,
 ) -> None:
     """Refuse a runner that names no source session unless all it serves are private.
 
     Older runners send only their tunnel token, so the calling session is one of
     the open sessions bound to that runner. A runner the token does not identify
     (an allow-listed token), one with more sessions than the resolver reads, or
-    one serving no open session, is refused.
+    one serving no open session, is refused. ``exempt`` names a served session
+    whose own sharing doesn't count, for a call that acts on that session.
     """
     refusal = OmnigentError(
         f"{action} from a runner require that none of its sessions is shared with edit access",
@@ -340,6 +343,8 @@ def _require_private_runner(
     if not served:
         raise refusal
     for session in served:
+        if session.id == exempt:
+            continue
         try:
             _require_private_source(
                 session.id, action, owner, conversation_store, permission_store
@@ -404,3 +409,49 @@ def require_agent_origin(
     if private and not auth_off:
         _require_private_source(verified_id, action, owner, conversation_store, permission_store)
     return verified_id
+
+
+def require_agent_session_target(
+    request: Request,
+    target_id: str,
+    *,
+    action: str,
+    owner: str | None,
+    auth_provider: AuthProvider | None,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+) -> None:
+    """Let an agent's request act on a session other than its own only from a private one.
+
+    A verified source session may act on itself whatever its sharing. A runner that
+    names no source passes when no open session it serves, besides the target, is
+    shared with edit access. Requests without runner headers are left alone.
+    """
+    if (
+        auth_provider is None
+        or owner is None
+        or owner == RESERVED_USER_LOCAL
+        or not is_agent_connection(request)
+    ):
+        return
+    if ORCHESTRATION_SOURCE_HEADER in request.headers:
+        source_id = require_agent_origin(
+            request,
+            action=action,
+            owner=owner,
+            auth_provider=auth_provider,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+        )
+        if source_id is not None and source_id != normalize_uuid(target_id):
+            _require_private_source(source_id, action, owner, conversation_store, permission_store)
+        return
+    _require_private_runner(
+        request,
+        action,
+        owner,
+        auth_provider,
+        conversation_store,
+        permission_store,
+        exempt=normalize_uuid(target_id),
+    )
