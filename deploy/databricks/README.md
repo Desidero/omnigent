@@ -244,16 +244,21 @@ on new connections.
 | Agent bundles, executor snapshots | UC Volumes | Binary blob storage |
 | DBOS workflow state | Lakebase (same DB) | Workflow recovery |
 | Executor working dirs | Local ephemeral disk | Cache (restored from UC Volumes) |
-| Spaces (opt-in) | Local ephemeral disk | Off unless the server config sets `space_location` |
+| Spaces | Lakebase (same DB, schema `omx_spaces`) | Space metadata and files, when `spaces` is on |
 
-Spaces are opt-in on Databricks Apps. The only bundled space store keeps files on
-the app's local disk, which doesn't survive a restart or redeploy, so the app
-passes a space store to the server only when the server config sets
-`space_location`, and logs a warning saying where. Turn them on with both
-`space_location` and `spaces` in `OMNIGENT_FEATURES`, for trials where losing
-spaces on the next deploy is acceptable. Durable spaces on an app need a
-`SpaceStore` backed by persistent storage (see
-[Spaces](../../designs/SPACES.md#extension-points)).
+Spaces are kept in the app's Lakebase database, since the app's local disk
+doesn't survive a restart or redeploy. Turn them on with `spaces` in
+`OMNIGENT_FEATURES`; nothing else is needed. Their tables live in the schema
+`omx_spaces`, apart from the main migration chain (see
+[side stores](../../docs/extending/side_schemas.md)), and are created the first
+time a space is used. The app's database role needs `CREATE` on the database
+for that, or an operator creates `omx_spaces` and grants the role `USAGE` and
+`CREATE` on it. How the store maps files to rows:
+[Spaces: database store](../../designs/SPACES.md#database-store).
+
+To keep spaces as files instead, set `space_location` (or `space_store: files`)
+in the server config; the app then logs a warning, because those files are lost
+on the next restart or redeploy.
 
 ## Configuration reference
 

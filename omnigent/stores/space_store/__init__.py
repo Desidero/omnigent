@@ -9,9 +9,10 @@ of their sessions), and what they keep for each space they worked on (drafts,
 their records of its viewer collections, their space session).
 
 The default implementation keeps everything under ``<data_dir>/spaces``
-(:class:`~omnigent.stores.space_store.local.LocalSpaceStore`). A deployment
-can pass another implementation to ``create_app(space_store=...)``; ``designs/SPACES.md``
-describes what a database-backed one maps each operation to.
+(:class:`~omnigent.stores.space_store.local.LocalSpaceStore`);
+:class:`~omnigent.stores.space_store.sql.SqlSpaceStore` keeps it in the server's database
+(``space_store: database``). A deployment can pass another implementation to
+``create_app(space_store=...)``; ``designs/SPACES.md`` describes both.
 
 Paths given to :class:`SpaceFiles` are relative POSIX paths such as
 ``"data/cards/c1/00000001.json"``; implementations reject absolute paths,

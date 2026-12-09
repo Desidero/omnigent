@@ -322,25 +322,37 @@ def test_registry_catalog_is_applied_during_databricks_boot(
         assert list(create_app.call_args.kwargs["mcp_registry"].services) == ["tracker"]
 
 
-@pytest.mark.parametrize("configured", [True, False])
-def test_space_store_only_with_a_configured_location(
+@pytest.mark.parametrize(
+    ("config_kind", "expected"),
+    [("none", "database"), ("location", "files"), ("database", "database")],
+)
+def test_space_store_defaults_to_the_database(
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    configured: bool,
+    config_kind: str,
+    expected: str,
 ) -> None:
-    """Spaces stay off unless the config names where to keep them: local disk is ephemeral."""
+    """Spaces live in the app's database unless the config asks for files: local disk is
+    ephemeral. Building the store touches no database."""
     from omnigent.stores.space_store.local import LocalSpaceStore
+    from omnigent.stores.space_store.sql import SqlSpaceStore
 
     exit_codes = request.getfixturevalue("boot_exit_codes")
     location = tmp_path / "spaces"
-    config = {"space_location": str(location)} if configured else {}
+    config: dict[str, object] = {
+        "none": {},
+        "location": {"space_location": str(location)},
+        "database": {"space_store": "database", "space_location": str(location)},
+    }[config_kind]
     create_app = _boot_with_config(monkeypatch, tmp_path, config)
 
     assert exit_codes == []
     space_store = create_app.call_args.kwargs["space_store"]
-    if configured:
+    if expected == "files":
         assert isinstance(space_store, LocalSpaceStore)
         assert space_store.storage_location == str(location)
     else:
-        assert space_store is None
+        assert isinstance(space_store, SqlSpaceStore)
+        assert space_store.storage_location.startswith("postgresql+psycopg://")
+        assert not location.exists()

@@ -391,6 +391,27 @@ def test_space_default_follows_a_relative_artifact_dir(
     assert space_store.storage_location == str(working_dir / "artifacts" / "spaces")
 
 
+def test_space_store_database_keeps_spaces_in_the_database(
+    _entrypoint_env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``space_store: database`` opts the container into the database store; the artifact
+    dir gets no spaces directory."""
+    from omnigent.stores.space_store.sql import SqlSpaceStore
+
+    create_app_kwargs = _record_create_app_kwargs(monkeypatch)
+    monkeypatch.setenv("OMNIGENT_FEATURES", "spaces")
+
+    app = _build_app_from_config(monkeypatch, tmp_path, "space_store: database\n")
+
+    space_store = create_app_kwargs["space_store"]
+    assert isinstance(space_store, SqlSpaceStore)
+    assert space_store.storage_location == f"sqlite:///{tmp_path / 'entrypoint.db'}"
+    created = space_store.create("alice@example.com", "Board")
+    assert space_store.get(created.id) == created
+    assert app.state.spaces_available() is True
+    assert not (tmp_path / "artifacts" / "spaces").exists()
+
+
 @pytest.mark.parametrize(
     ("cfg", "expected_timeout"),
     [

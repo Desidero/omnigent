@@ -30,7 +30,8 @@ Configuration is via environment variables:
                         mount point used by docker-compose).
 
 Spaces are kept under the config file's ``space_location``, else in
-``<artifact dir>/spaces``, so they persist wherever the artifacts do.
+``<artifact dir>/spaces``, so they persist wherever the artifacts do; with
+``space_store: database`` they are kept in the database instead.
   HOST, PORT            Bind address. Default ``0.0.0.0:8000``.
 """
 
@@ -479,7 +480,10 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
     # the one directory every bundled deployment keeps on a persistent volume.
     config_path = resolve_config_path()
     space_store = _create_space_store(
-        cfg, str(config_path) if config_path else None, str(artifact_dir.resolve() / "spaces")
+        cfg,
+        str(config_path) if config_path else None,
+        str(artifact_dir.resolve() / "spaces"),
+        database_uri=database_url,
     )
     logger.info("Spaces: %s", space_store.storage_location)
 
