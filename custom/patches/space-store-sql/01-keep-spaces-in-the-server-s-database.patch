@@ -1,0 +1,2166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Wed, 9 Dec 2026 13:50:45 +0000
+Subject: [PATCH] feat(spaces): keep spaces in the server's database
+
+A deployment whose only durable storage is its database, such as a
+Databricks App whose local disk does not survive a restart or redeploy,
+had no space store that kept anything: the app passed one only for a
+configured `space_location`, and those files were lost on the next deploy.
+
+`SqlSpaceStore` implements `SpaceStore` on the server's database, as a side
+store named `spaces` (schema `omx_spaces` on PostgreSQL),
+so its tables never touch the main migration chain. The file tree is
+rows keyed by parent directory and name; a file's JSON is cut into pieces
+under the 16 KiB column limit and written in the create's transaction.
+`create_json` is a create-only insert, `list_page` an index range,
+`delete_tree` the delete of one row with the subtree emptied a bounded
+number of rows at a time, and `exclusive` a transaction-scoped advisory
+lock on PostgreSQL or a lock file beside a SQLite database, held for the
+whole block. Other databases are refused before anything is created.
+
+`space_store: database` in the server config selects it. A Databricks App
+uses it unless its config asks for files; Docker and `omnigent server` keep
+the file store unless the config opts in. `migrate-accounts-to-oidc`
+refuses a config that selects it, since it checks only space directories.
+
+Not proposed upstream: it needs the side-schemas series.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ deploy/README.md                              |   5 +-
+ deploy/databricks/README.md                   |  25 +-
+ deploy/databricks/src/app.py                  |  19 +-
+ deploy/docker/README.md                       |   8 +
+ deploy/docker/config.yaml.example             |   3 +
+ deploy/docker/entrypoint.py                   |   8 +-
+ designs/FEATURE_FLAGS.md                      |   2 +-
+ designs/SPACES.md                             |  73 +-
+ omnigent/cli.py                               |  62 +-
+ omnigent/stores/space_store/__init__.py       |   7 +-
+ omnigent/stores/space_store/sql.py            | 849 ++++++++++++++++++
+ .../spaces0001_create_tables.py               | 100 +++
+ .../test_databricks_app_sandbox_config.py     |  26 +-
+ tests/deploy/test_docker_entrypoint_import.py |  21 +
+ tests/server/routes/test_spaces_routes_sql.py |  43 +
+ tests/server/test_identity_migration.py       |  24 +
+ tests/stores/test_space_store_sql.py          | 585 ++++++++++++
+ 17 files changed, 1814 insertions(+), 46 deletions(-)
+ create mode 100644 omnigent/stores/space_store/sql.py
+ create mode 100644 omnigent/stores/space_store/sql_migrations/spaces0001_create_tables.py
+ create mode 100644 tests/server/routes/test_spaces_routes_sql.py
+ create mode 100644 tests/stores/test_space_store_sql.py
+
+diff --git a/deploy/README.md b/deploy/README.md
+index 7e40e5f003eb98be3c18e3e1f748c13a76131769..a0bbf174833cdec64ee90f1e0947c9c191d891ef 100644
+--- a/deploy/README.md
++++ b/deploy/README.md
+@@ -677,7 +677,10 @@ config sets `space_location`), so the command can refuse users who own
+ spaces instead of cutting them off. A `--config` whose file sets
+ `space_location` works too; pass `--no-spaces` instead for a server that
+ never kept any. Without any of these it checks only this machine's default
+-space directory, and warns when there is none.
++space directory, and warns when there is none. It can't check spaces kept in
++the database (`space_store: database`, the default on Databricks Apps) and
++refuses a `--config` that selects it: hand off or delete those users' spaces
++first, then run it with `--no-spaces`.
+ 
+ For the provider-specific walkthroughs (GitHub OAuth, Google Workspace,
+ generic OIDC), see
+diff --git a/deploy/databricks/README.md b/deploy/databricks/README.md
+index b353e513b4387deb0c4e420a350ae1a1bdec94b2..ff1a2fec0d99538b5b66c7d954a67c948de21622 100644
+--- a/deploy/databricks/README.md
++++ b/deploy/databricks/README.md
+@@ -244,16 +244,21 @@ on new connections.
+ | Agent bundles, executor snapshots | UC Volumes | Binary blob storage |
+ | DBOS workflow state | Lakebase (same DB) | Workflow recovery |
+ | Executor working dirs | Local ephemeral disk | Cache (restored from UC Volumes) |
+-| Spaces (opt-in) | Local ephemeral disk | Off unless the server config sets `space_location` |
+-
+-Spaces are opt-in on Databricks Apps. The only bundled space store keeps files on
+-the app's local disk, which doesn't survive a restart or redeploy, so the app
+-passes a space store to the server only when the server config sets
+-`space_location`, and logs a warning saying where. Turn them on with both
+-`space_location` and `spaces` in `OMNIGENT_FEATURES`, for trials where losing
+-spaces on the next deploy is acceptable. Durable spaces on an app need a
+-`SpaceStore` backed by persistent storage (see
+-[Spaces](../../designs/SPACES.md#extension-points)).
++| Spaces | Lakebase (same DB, schema `omx_spaces`) | Space metadata and files, when `spaces` is on |
++
++Spaces are kept in the app's Lakebase database, since the app's local disk
++doesn't survive a restart or redeploy. Turn them on with `spaces` in
++`OMNIGENT_FEATURES`; nothing else is needed. Their tables live in the schema
++`omx_spaces`, apart from the main migration chain (see
++[side stores](../../docs/extending/side_schemas.md)), and are created the first
++time a space is used. The app's database role needs `CREATE` on the database
++for that, or an operator creates `omx_spaces` and grants the role `USAGE` and
++`CREATE` on it. How the store maps files to rows:
++[Spaces: database store](../../designs/SPACES.md#database-store).
++
++To keep spaces as files instead, set `space_location` (or `space_store: files`)
++in the server config; the app then logs a warning, because those files are lost
++on the next restart or redeploy.
+ 
+ ## Configuration reference
+ 
+diff --git a/deploy/databricks/src/app.py b/deploy/databricks/src/app.py
+index 38a5ba3ce1a03eaacfa81053f93f4c595a4e122f..183f829b9c268636ae6920947033406214eff5cf 100644
+--- a/deploy/databricks/src/app.py
++++ b/deploy/databricks/src/app.py
+@@ -208,6 +208,7 @@ try:
+     from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
+         SqlAlchemyScheduledTaskStore,
+     )
++    from omnigent.stores.space_store.local import LocalSpaceStore
+ 
+     DB_URI = f"postgresql+psycopg://{PGUSER}@{PGHOST}:{PGPORT}/{PGDATABASE}"
+     ARTIFACT_URI = f"dbfs:{VOLUME_PATH}"
+@@ -333,17 +334,23 @@ try:
+ 
+             databricks_store = DatabricksConnectionStore(DB_URI, dbx_cipher)
+ 
+-    # Spaces are opt-in here: the only space store keeps files on local disk, and an
+-    # app's local disk doesn't survive a restart or redeploy.
+-    space_store = None
+-    if cfg.get("space_location"):
+-        config_path = resolve_config_path()
+-        space_store = _create_space_store(cfg, str(config_path) if config_path else None)
++    # Spaces are kept in the app's database, the only storage that survives a restart or
++    # redeploy, unless the config asks for files (`space_store: files` or `space_location`).
++    config_path = resolve_config_path()
++    space_store = _create_space_store(
++        cfg,
++        str(config_path) if config_path else None,
++        database_uri=DB_URI,
++        default_kind="files" if cfg.get("space_location") else "database",
++    )
++    if isinstance(space_store, LocalSpaceStore):
+         logger.warning(
+             "Spaces are kept on local disk at %s; they are lost when the app restarts "
+             "or is redeployed",
+             space_store.storage_location,
+         )
++    else:
++        logger.info("Spaces are kept in the app's database")
+ 
+     app = create_app(
+         host_session_recovery=True,
+diff --git a/deploy/docker/README.md b/deploy/docker/README.md
+index 60644d4fa6a5aec74ffc99bb861f8a822f45574e..ca42808236d968fa472794c723cc722aa66eb204 100644
+--- a/deploy/docker/README.md
++++ b/deploy/docker/README.md
+@@ -76,6 +76,14 @@ one shared directory (see [Spaces](../../designs/SPACES.md#extension-points)).
+ `/v1/info` reports `"spaces": true` once the flag and the store are both in
+ place.
+ 
++To keep spaces in the server's database instead, set `space_store: database`
++in the server config (`space_location` is then ignored). Their tables live in
++a schema of their own (`omx_spaces` on PostgreSQL), apart from the main
++migration chain, so replicas share them without a shared directory. It runs on
++PostgreSQL, or SQLite for a single container. See
++[Spaces: database store](../../designs/SPACES.md#database-store). Spaces kept
++as files are not moved into the database.
++
+ ## Extra built-in agents
+ 
+ `OMNIGENT_BUILTIN_AGENT_DIRS` seeds extra agents that are always available
+diff --git a/deploy/docker/config.yaml.example b/deploy/docker/config.yaml.example
+index e3e98b4be43cc255251aab94adc1a4fa388052cb..2831025f20310838edcef19c5128b41f09d8cf58 100644
+--- a/deploy/docker/config.yaml.example
++++ b/deploy/docker/config.yaml.example
+@@ -42,6 +42,9 @@ allowed_domains:
+ # relative paths are resolved against this file's directory). Must be on
+ # a persistent volume.
+ # space_location: /data/artifacts/spaces
++# Or keep spaces in the database above, in tables of their own (schema
++# omx_spaces on PostgreSQL); space_location is then ignored.
++# space_store: database
+ 
+ # Extra Python modules scanned for POLICY_REGISTRY lists at startup.
+ # policy_modules:
+diff --git a/deploy/docker/entrypoint.py b/deploy/docker/entrypoint.py
+index 7f1fdee7a3bd914aaa4a5adf8356b7ff8a2a0d68..c26b3b52c0cac1a8ce77f9029ec443380fe3aee8 100644
+--- a/deploy/docker/entrypoint.py
++++ b/deploy/docker/entrypoint.py
+@@ -30,7 +30,8 @@ Configuration is via environment variables:
+                         mount point used by docker-compose).
+ 
+ Spaces are kept under the config file's ``space_location``, else in
+-``<artifact dir>/spaces``, so they persist wherever the artifacts do.
++``<artifact dir>/spaces``, so they persist wherever the artifacts do; with
++``space_store: database`` they are kept in the database instead.
+   HOST, PORT            Bind address. Default ``0.0.0.0:8000``.
+ """
+ 
+@@ -471,7 +472,10 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
+     # the one directory every bundled deployment keeps on a persistent volume.
+     config_path = resolve_config_path()
+     space_store = _create_space_store(
+-        cfg, str(config_path) if config_path else None, str(artifact_dir.resolve() / "spaces")
++        cfg,
++        str(config_path) if config_path else None,
++        str(artifact_dir.resolve() / "spaces"),
++        database_uri=database_url,
+     )
+     logger.info("Spaces: %s", space_store.storage_location)
+ 
+diff --git a/designs/FEATURE_FLAGS.md b/designs/FEATURE_FLAGS.md
+index 062f9de6a0a492737190db9493b92aa3cfd45721..fec474530bf5c2006b8b37d7d7c3c68f6837fe04 100644
+--- a/designs/FEATURE_FLAGS.md
++++ b/designs/FEATURE_FLAGS.md
+@@ -67,7 +67,7 @@ when people should be able to try it before it ramps;
+ | `project_repository_creation` | On | Web | 0.25.0 | Adds **Run on** and a **Folder / Repository** choice to New project. On a connected host, Repository clones a URL and optional branch into a new folder before saving the project; on a sandbox provider, the project saves the repository for new sessions. Hosts without clone support are told to update. Append `-project_repository_creation` to keep the folder-only dialog. Servers that don't advertise the feature also keep it folder-only. |
+ | `workspace_api_server_access` | Off | Server | 0.27.0 | Serves the workspace API (`omnigent.api.workspace.v1alpha1`) at `/v1/sessions/{id}/workspace/{service}/{method}` over Connect, gRPC-Web and gRPC, answered by the session's host over its tunnel. Same read access as the file routes; unconfined sessions only. The web app reads files through it when on. See `docs/workspace-fast-track.md`. |
+ | `workspace_direct_access` | Off | Server | 0.27.0 | Lets a session's owner read its workspace straight from the host's local socket with a short-lived token the server issues (`POST /v1/sessions/{id}/workspace/direct-access`). Server-side only: every host with `omnigent[workspace-api]` opens the socket, and this flag decides whether the server issues tokens for it. Unconfined sessions only. The desktop app reads files this way when on. See `docs/workspace-fast-track.md`. |
+-| `spaces` | Off | Server | 0.27.0 | Gates spaces: the `/v1/spaces` routes, their sharing routes, the web UI and the `sys_space_*` agent tools. The server must also have a space store (`omnigent server` keeps them under `<data_dir>/spaces`, the Docker image under `<artifact dir>/spaces`, or either under the config file's `space_location`; a Databricks App has one only when its config sets `space_location`). Runners keep the tools only when the server says spaces are on. See [Spaces](SPACES.md). |
++| `spaces` | Off | Server | 0.27.0 | Gates spaces: the `/v1/spaces` routes, their sharing routes, the web UI and the `sys_space_*` agent tools. The server must also have a space store (`omnigent server` keeps them under `<data_dir>/spaces`, the Docker image under `<artifact dir>/spaces`, or either under the config file's `space_location`, or in the database with `space_store: database`; a Databricks App keeps them in its database unless its config sets `space_location`). Runners keep the tools only when the server says spaces are on. See [Spaces](SPACES.md). |
+ | `space_sharing` | On | Server | 0.33.0 | Sharing spaces and their templates with people and groups. Append `-space_sharing` to turn it off: `PUT /v1/spaces/{id}/permissions` is then refused and `/v1/info` reports `space_sharing` and `space_template_links` false, so no Share control or template link is offered. Existing grants keep working, owners can still list and revoke them through the API, and owners still create and use their own templates. Needs `spaces`. |
+ | `quick_pick_palette` | Off | Web | 0.24.0 | Runs ⌘K and the session switcher on the QuickPick list: the same sessions, message matches and commands, with fuzzy-ranked commands, highlighted matches and Page Up/Down. Off keeps the current palette. |
+ | `floating_composer` | Off | Web | 0.27.0 | Serves `/compose/floating` in the desktop app: a floating New Agent panel with New Chat's composer, offering the online hosts, this Mac and new sandboxes (offline hosts stay in the main window), which starts the session, opens it in a main window and sends the first message. The macOS app opens it with Shift+Cmd+Space once the shell change that registers the shortcut lands. Off leaves `/compose/floating` not found. |
+diff --git a/designs/SPACES.md b/designs/SPACES.md
+index 052a056dd9ffdd2059463707c0e13f36cfcad87f..019a76f08db2027757ef4dec22b90ac756633b25 100644
+--- a/designs/SPACES.md
++++ b/designs/SPACES.md
+@@ -51,14 +51,15 @@ A deployment can replace three pieces without forking:
+ 
+ | Piece | Default | Interface |
+ | --- | --- | --- |
+-| Storage | JSON files under `<data_dir>/spaces` | `SpaceStore` (`omnigent/stores/space_store`) — space metadata plus a small create-only JSON file interface the record store is built on |
++| Storage | JSON files under `<data_dir>/spaces`; the server's database with `space_store: database` ([Database store](#database-store)) | `SpaceStore` (`omnigent/stores/space_store`) — space metadata plus a small create-only JSON file interface the record store is built on |
+ | Access | owner plus grants in the `PermissionStore`, like sessions and workflows; the bundled SQL store keeps none yet, so spaces stay private to their owners | `SpaceAccess` — a viewer's `read` / `write_data` / `publish` / `manage` on a space, and the spaces shared with them |
+ | Frame | sandboxed `srcdoc` iframe | the web host config's space frame, for hosts that serve spaces from an isolated origin |
+ 
+ `create_app(space_store=..., space_access=...)` takes custom implementations; the CLI passes
+ the defaults. The default store is a local directory: replicas that serve the same spaces need one shared directory that supports its
+ atomic file operations (create-only `link`, `rename`) and file locks that hold across hosts
+-(writers and removers of a record coordinate through them), or a shared custom store.
++(writers and removers of a record coordinate through them), or a shared store such as the
++[database store](#database-store).
+ 
+ ### Why a document store, not the relational stores
+ 
+@@ -83,11 +84,10 @@ action ledger, rule state, and each viewer's shelf) is a revisioned JSON documen
+ - **Deployments replace it whole.** The default keeps files under `<data_dir>/spaces`; a
+   deployment that stores user content elsewhere (for example in a workspace file system,
+   where spaces inherit that system's permissions and quotas) implements `SpaceStore` without
+-  touching the server's database. A database-backed `SpaceFiles` is a table of
+-  `(scope, path, value)` rows with a unique key: `create_json` is an insert that fails on a
+-  duplicate key, `list_page` an index range from `after`, `delete_tree` a delete of the rows
+-  under a path, and a value over a payload column's size goes to artifact storage with the row
+-  keeping its reference.
++  touching the server's database. The bundled [database store](#database-store) maps the
++  same calls onto rows with a unique key: `create_json` is an insert that fails on a
++  duplicate key, `list_page` an index range from `after`, and `delete_tree` the delete of one
++  directory row.
+ - **Every read and write is bounded.** Documents are at most 32 KiB, HTML at most 1 MiB,
+   collections and records are capped, and a collection pages through a numbered order of its
+   records, reading a fixed number of entries per call however large it grows; a rule's
+@@ -151,6 +151,65 @@ This is a new persistence path beside the relational stores, so it asks for a ma
+ design review before it is relied on; the `SpaceStore` interface keeps the choice
+ replaceable either way.
+ 
++### Database store
++
++`space_store: database` in the server config keeps spaces in the server's own database
++(`omnigent/stores/space_store/sql.py`), for a deployment whose only durable storage is its
++database: a Databricks App's local disk does not survive a restart or redeploy, so the
++Databricks App uses this store unless its config asks for files. Docker and `omnigent
++server` keep the file store unless the config selects this one. It runs on PostgreSQL and, for
++a single machine or tests, SQLite; other databases are refused before anything is created.
++Nothing moves spaces from one store to the other.
++
++The tables are a [side store](../docs/extending/side_schemas.md) named `spaces`: the schema
++`omx_spaces` on PostgreSQL, `spaces_*` tables beside the main ones on SQLite,
++with their own migration lineage, so the main `alembic_version` and the main chain never see
++them and a build without the store starts against a database that holds them. They are
++created on first use.
++
++| Table | Key | Holds |
++| --- | --- | --- |
++| `spaces_spaces` | space ID | Owner, owner registration, name, creation time; `ix_spaces_spaces_owner` (owner key, creation time, ID) pages an owner's spaces in creation order |
++| `spaces_entries` | parent directory ID, name | One row per file or directory. A directory's row carries a random ID its children use as their parent; a file's carries the ID of its pieces and its length |
++| `spaces_chunks` | file ID, piece number | A file's UTF-8 JSON, cut into pieces of at most 16,000 bytes |
++| `spaces_trash` | directory ID | Directories a deletion detached, still to be emptied |
++
++- **Scopes.** A space's files hang under a root directory named by its ID, a user's under the
++  same key the file store uses (a hash of the user ID and registration). Creating a space
++  writes its row and its root in one transaction; deleting it removes both.
++- **Paths.** A call resolves its path in one statement that joins the directories from the
++  scope's root by `(parent, name)`, the primary key, so its cost grows with the path's depth
++  (at most 32), never with what a directory holds. Names compare by code point (collation `C`
++  on PostgreSQL, SQLite's default elsewhere), so listings come back in the order the file
++  store sorts.
++- **Creates.** `create_json` share-locks every directory on the path (`FOR SHARE`; SQLite
++  serializes writers), inserts the file's row and its pieces in the same transaction, and
++  turns a duplicate key into `Conflict(reason="already_exists")`. A deletion of any of those
++  directories waits for it, and a create after the deletion finds the path gone and fails with
++  `NotFound`. `mkdirs` makes a missing directory with an insert that skips an existing one,
++  then reads it back locked, and tries again if a deletion removed it in between.
++- **Size.** The database guide keeps every column value under 16 KiB, so a file of up to
++  `MAX_FILE_BYTES` (2 MiB) takes up to 132 piece rows, written in its create's transaction
++  and read back in one ordered range. Unlike a file whose large value goes to the artifact
++  store, a create never leaves a row without its value or a value without its row, and the
++  pieces need no store but the database.
++- **Deletes.** `delete_tree` removes the one entry row (a file goes with its pieces), so the
++  whole tree disappears at once; a directory goes to `spaces_trash`, and what was under it is
++  removed later, at most 2,000 rows per call, after each deletion and on a server's first use.
++  Concurrent cleanups skip each other's directories (`SKIP LOCKED` on PostgreSQL).
++- **Locks.** `exclusive(name)` holds for exactly as long as its block runs. On PostgreSQL it
++  is a transaction-scoped advisory lock (`pg_try_advisory_xact_lock` on a hash of the scope and
++  name) in a transaction kept open for the block: it works through a transaction-mode
++  connection pooler, and a holder whose connection drops releases it. On SQLite it is one of
++  1,024 lock files in `<database>.space-locks/`, as the file store's locks are. Both wait up
++  to five seconds, as the file store does, then report the lock not held.
++
++What does not hold:
++
++- `omnigent debug migrate-accounts-to-oidc` checks only space directories, and refuses a
++  config that selects this store.
++- A space's rows are not tied to a workspace, as the file store's directories are not.
++
+ ## Lifetime limits
+ 
+ What a space keeps, and how long:
+diff --git a/omnigent/cli.py b/omnigent/cli.py
+index 5540cee9222cb97f78f0c316956545ae4704b1b3..34876461cc57383964a046c1844449e547453b86 100644
+--- a/omnigent/cli.py
++++ b/omnigent/cli.py
+@@ -147,6 +147,7 @@ if TYPE_CHECKING:
+     from omnigent.smart_routing_cli import ArmedSession
+     from omnigent.spec.types import LLMConfig
+     from omnigent.stores.space_store.local import LocalSpaceStore
++    from omnigent.stores.space_store.sql import SqlSpaceStore
+     from omnigent.update_check import _InstalledWheelInfo
+ 
+ 
+@@ -1440,28 +1441,65 @@ def _space_location(
+     return location
+ 
+ 
++SPACE_STORE_KINDS = ("files", "database")
++
++
++def _space_store_kind(cfg: dict[str, Any], default: str = "files") -> str:  # type: ignore[explicit-any]
++    """Which space store the config's ``space_store`` selects.
++
++    :param cfg: The server config.
++    :param default: The kind when the config sets none.
++    :returns: ``"files"`` or ``"database"``.
++    :raises click.ClickException: For any other value.
++    """
++    kind = cfg.get("space_store") or default
++    if kind not in SPACE_STORE_KINDS:
++        raise click.ClickException(
++            f"space_store must be one of {', '.join(SPACE_STORE_KINDS)}, not {kind!r}"
++        )
++    return kind
++
++
+ def _create_space_store(
+     cfg: dict[str, Any],  # type: ignore[explicit-any]
+     config_path: str | None,
+     default: str | None = None,
+-) -> LocalSpaceStore:
++    *,
++    database_uri: str | None = None,
++    default_kind: str = "files",
++) -> LocalSpaceStore | SqlSpaceStore:
+     """The space store ``omnigent server`` and the deploy entrypoints pass to ``create_app``.
+ 
+-    With spaces off the store does no cleanup and touches nothing until a deleted account
+-    notes its spaces' cleanup, which waits until spaces are on again.
++    ``space_store: database`` keeps spaces in the server's database, in tables of their
++    own; otherwise they are files at :func:`_space_location`. With spaces off the store
++    does no cleanup and touches nothing until a deleted account notes its spaces' cleanup,
++    which waits until spaces are on again.
+ 
+     :param cfg: The server config.
+     :param config_path: The config file it came from, or ``None``.
+     :param default: Passed to :func:`_space_location`.
+-    :returns: A filesystem store at the resolved location.
++    :param database_uri: The server's main database, for the database store.
++    :param default_kind: The store when the config sets no ``space_store``.
++    :returns: The configured store.
++    :raises click.ClickException: For an unknown ``space_store``, or the database store
++        without a database.
+     """
+     from omnigent.server.feature_flags import Feature, resolve_feature_flags
++
++    maintain = resolve_feature_flags().enabled(Feature.SPACES)
++    if _space_store_kind(cfg, default_kind) == "database":
++        if not database_uri:
++            raise click.ClickException("space_store: database needs the server's database")
++        if cfg.get("space_location"):
++            logging.getLogger(__name__).warning(
++                "space_location is ignored: space_store is database"
++            )
++        from omnigent.stores.space_store.sql import SqlSpaceStore
++
++        return SqlSpaceStore(database_uri, maintain=maintain)
+     from omnigent.stores.space_store.local import LocalSpaceStore
+ 
+-    return LocalSpaceStore(
+-        _space_location(cfg, config_path, default),
+-        maintain=resolve_feature_flags().enabled(Feature.SPACES),
+-    )
++    return LocalSpaceStore(_space_location(cfg, config_path, default), maintain=maintain)
+ 
+ 
+ def _default_artifact_location() -> str:
+@@ -5297,7 +5335,7 @@ def server(
+ 
+     memory_store = _create_memory_store(memory_backend, db_uri, cfg.get("memory"), **schema_kwargs)
+     artifact_store = _create_artifact_store(art_loc)
+-    space_store = _create_space_store(cfg, config_path)
++    space_store = _create_space_store(cfg, config_path, database_uri=db_uri)
+ 
+     # Initialize the runtime with store references so workflow code
+     # can access them via getter functions (get_agent_cache(), etc.).
+@@ -13628,6 +13666,12 @@ def _migration_space_location(
+         return space_dir
+     if config_path is not None:
+         cfg = _load_config(config_path)
++        if _space_store_kind(cfg) == "database":
++            raise click.UsageError(
++                "the config keeps spaces in the database (space_store: database), which "
++                "this command doesn't check: hand off or delete the spaces of the users it "
++                "remaps first, then run it with --no-spaces instead of --config"
++            )
+         if cfg.get("space_location"):
+             # Warns about a retired gadget_location alongside resolving the location.
+             location = _space_location(cfg, config_path)
+diff --git a/omnigent/stores/space_store/__init__.py b/omnigent/stores/space_store/__init__.py
+index 027513c236fb771c656a082788dd639b0292b787..32b095e1da47914244517099e119e602672a4d69 100644
+--- a/omnigent/stores/space_store/__init__.py
++++ b/omnigent/stores/space_store/__init__.py
+@@ -9,9 +9,10 @@ of their sessions), and what they keep for each space they worked on (drafts,
+ their records of its viewer collections, their space session).
+ 
+ The default implementation keeps everything under ``<data_dir>/spaces``
+-(:class:`~omnigent.stores.space_store.local.LocalSpaceStore`). A deployment
+-can pass another implementation to ``create_app(space_store=...)``; ``designs/SPACES.md``
+-describes what a database-backed one maps each operation to.
++(:class:`~omnigent.stores.space_store.local.LocalSpaceStore`);
++:class:`~omnigent.stores.space_store.sql.SqlSpaceStore` keeps it in the server's database
++(``space_store: database``). A deployment can pass another implementation to
++``create_app(space_store=...)``; ``designs/SPACES.md`` describes both.
+ 
+ Paths given to :class:`SpaceFiles` are relative POSIX paths such as
+ ``"data/cards/c1/00000001.json"``; implementations reject absolute paths,
+diff --git a/omnigent/stores/space_store/sql.py b/omnigent/stores/space_store/sql.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e93a358bb16bb7a50490c1d05161a5ed284d07d8
+--- /dev/null
++++ b/omnigent/stores/space_store/sql.py
+@@ -0,0 +1,849 @@
++"""Database implementation of :class:`~omnigent.stores.space_store.SpaceStore`.
++
++Spaces kept in the server's own database, for a deployment whose only durable storage is
++its database (a Databricks App's local disk does not survive a redeploy). The tables are
++the ``spaces`` side store (``docs/extending/side_schemas.md``): the schema ``omx_spaces``
++on PostgreSQL, ``spaces_*`` tables on SQLite, outside the main migration chain. Other
++databases are refused. Tables:
++
++- ``spaces_spaces``: one row per space; ``ix_spaces_spaces_owner`` pages an owner's spaces
++  in creation order.
++- ``spaces_entries``: the file tree, one row per file or directory keyed by its parent
++  directory's ID and its name. A directory's row holds the random ID its children use, so a
++  scope's root is a directory under a fixed parent: a space's named by the space ID, a
++  user's by the key the file store uses.
++- ``spaces_chunks``: a file's JSON, UTF-8, in numbered pieces of at most
++  :data:`CHUNK_BYTES`, so no column value reaches 16 KiB.
++- ``spaces_trash``: directories a deletion detached. Deleting removes one row, so the
++  whole tree disappears at once; what was under it goes a bounded number of rows per step.
++
++A path is resolved in one statement that joins its directories from the scope's root.
++Writes take a share lock on that chain (PostgreSQL ``FOR SHARE``; SQLite serializes
++writers), so a deletion of any directory on it waits for the write and a write after it
++finds the path gone.
++
++:meth:`SpaceFiles.exclusive` holds a lock for exactly as long as its block runs: on
++PostgreSQL a transaction-scoped advisory lock in a transaction kept open for the block, on
++SQLite a lock file beside the database, as the file store's locks are.
++"""
++
++from __future__ import annotations
++
++import contextlib
++import hashlib
++import json
++import logging
++import math
++import re
++import threading
++import time
++import uuid
++from collections.abc import Iterable, Iterator, Sequence
++from itertools import batched
++from pathlib import Path
++from typing import Any
++
++from filelock import FileLock, Timeout
++from sqlalchemy import (
++    BigInteger,
++    Boolean,
++    Index,
++    Integer,
++    LargeBinary,
++    String,
++    and_,
++    delete,
++    insert,
++    literal,
++    select,
++    text,
++    tuple_,
++    update,
++)
++from sqlalchemy.dialects.postgresql import insert as pg_insert
++from sqlalchemy.dialects.sqlite import insert as sqlite_insert
++from sqlalchemy.engine import URL, make_url
++from sqlalchemy.exc import ArgumentError, IntegrityError
++from sqlalchemy.orm import DeclarativeBase, Mapped, Session, aliased, mapped_column
++from sqlalchemy.orm import join as orm_join
++
++from omnigent.db.db_models import Uuid16
++from omnigent.db.side_schemas import SideStore, register_side_store, side_metadata
++from omnigent.db.utils import (
++    NamedManagedSessionMaker,
++    make_named_managed_session_maker,
++    run_write_transaction,
++)
++from omnigent.stores.space_store import (
++    MAX_FILE_BYTES,
++    MAX_OWNED_PAGE_SIZE,
++    MAX_SPACE_NAME_CHARS,
++    SPACE_ID_PATTERN,
++    CapacityExceeded,
++    Conflict,
++    CorruptData,
++    InvalidInput,
++    NotFound,
++    Space,
++    SpaceFiles,
++    SpaceStore,
++    validate_relative_path,
++)
++from omnigent.stores.space_store.local import _encode, _reject_nonfinite, _user_key
++
++_logger = logging.getLogger(__name__)
++
++# The largest piece of a file one row holds; below the 16 KiB a column value may reach.
++CHUNK_BYTES = 16_000
++# A file's most pieces, from the largest file a space keeps.
++_MAX_CHUNKS = math.ceil(MAX_FILE_BYTES / CHUNK_BYTES)
++MAX_NAME_CHARS = 255
++MAX_PATH_DEPTH = 32
++_MAX_USER_ID_CHARS = 1024
++_MAX_REGISTRATION_CHARS = 255
++# The most names list_paths returns before it refuses: a record directory holds its first
++# 1,000 revisions and up to 10,000 segment directories.
++MAX_LISTING = 20_000
++# Rows (entries plus file pieces) one cleanup call removes from the trash.
++TRASH_ROWS_PER_CALL = 2000
++# Rows one cleanup transaction removes.
++_TRASH_ROWS_PER_TRANSACTION = 500
++_TRASH_DIRS_PER_TRANSACTION = 8
++_GET_MANY_BATCH = 500
++# How long exclusive() waits for a lock another holder has, as the file store does.
++EXCLUSIVE_WAIT_S = 5.0
++_LOCK_POLL_S = 0.05
++# Lock files beside a SQLite database; two names in one stripe just wait for each other.
++_LOCK_STRIPES = 1024
++# How often _make_dir tries again when a directory it found or made is deleted meanwhile.
++_MKDIR_ATTEMPTS = 5
++_QUERY_NAME_PREFIX = "omnigent.space_store"
++_SQLITE_FAMILY = frozenset({"sqlite"})
++_SUPPORTED_BACKENDS = frozenset({"postgresql", "sqlite"})
++
++# The fixed parents of each scope's root directory.
++_SPACES_ROOT = f"{1:032x}"
++_USERS_ROOT = f"{2:032x}"
++_OWNER_CURSOR = re.compile(rf"([0-9]{{1,19}})\.({SPACE_ID_PATTERN.pattern})")
++# The locks each thread holds, per store, with how deeply.
++_HELD_LOCKS = threading.local()
++
++
++def _name_type(length: int) -> String:
++    """A name column that sorts and compares by code point, as the file store's names do."""
++    return String(length).with_variant(String(length, collation="C"), "postgresql")
++
++
++class _SpacesBase(DeclarativeBase):
++    metadata = side_metadata("spaces")
++
++
++class SqlSpace(_SpacesBase):
++    """One space's metadata."""
++
++    __tablename__ = "spaces_spaces"
++
++    space_id: Mapped[str] = mapped_column(_name_type(64), primary_key=True)
++    # _user_key of the owner and their registration.
++    owner_key: Mapped[str] = mapped_column(_name_type(32), nullable=False)
++    owner_id: Mapped[str] = mapped_column(String(_MAX_USER_ID_CHARS), nullable=False)
++    owner_registration: Mapped[str | None] = mapped_column(
++        String(_MAX_REGISTRATION_CHARS), nullable=True
++    )
++    name: Mapped[str] = mapped_column(String(MAX_SPACE_NAME_CHARS), nullable=False)
++    # Microseconds since the epoch.
++    created_at_us: Mapped[int] = mapped_column(BigInteger, nullable=False)
++
++    __table_args__ = (Index("ix_spaces_spaces_owner", "owner_key", "created_at_us", "space_id"),)
++
++
++class SqlSpaceEntry(_SpacesBase):
++    """A file or directory, under its parent directory's ID."""
++
++    __tablename__ = "spaces_entries"
++
++    parent_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
++    name: Mapped[str] = mapped_column(_name_type(MAX_NAME_CHARS), primary_key=True)
++    # A directory's children's parent_id; a file's pieces' file_id.
++    entry_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
++    is_dir: Mapped[bool] = mapped_column(Boolean, nullable=False)
++    # A file's length in bytes; 0 for a directory.
++    size: Mapped[int] = mapped_column(Integer, nullable=False)
++
++
++class SqlSpaceChunk(_SpacesBase):
++    """One piece of a file's UTF-8 JSON."""
++
++    __tablename__ = "spaces_chunks"
++
++    file_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
++    seq: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
++    data: Mapped[bytes] = mapped_column(LargeBinary(CHUNK_BYTES), nullable=False)
++
++
++class SqlSpaceTrash(_SpacesBase):
++    """A detached directory whose contents are still to be removed."""
++
++    __tablename__ = "spaces_trash"
++
++    dir_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
++
++
++SPACES_SIDE_STORE = register_side_store(
++    SideStore("spaces", _SpacesBase.metadata, Path(__file__).parent / "sql_migrations")
++)
++
++
++def _now_us() -> int:
++    return time.time_ns() // 1000
++
++
++def _decode(raw: bytes) -> dict:
++    if len(raw) > MAX_FILE_BYTES:
++        raise CorruptData("Space file exceeds its size limit")
++    try:
++        value = json.loads(raw, parse_constant=_reject_nonfinite)
++    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
++        raise CorruptData("Space file is not valid JSON") from exc
++    if not isinstance(value, dict):
++        raise CorruptData("Space file must hold a JSON object")
++    return value
++
++
++def _parts(path: str) -> tuple[str, ...]:
++    parts = validate_relative_path(path)
++    if len(parts) > MAX_PATH_DEPTH or any(len(part) > MAX_NAME_CHARS for part in parts):
++        raise InvalidInput("Space file path is too long")
++    return parts
++
++
++def _display_location(database_uri: str) -> str:
++    """The database URI without its password or query, which can carry credentials too,
++    for logs and ``storage_location``."""
++    try:
++        url = make_url(database_uri)
++    except ArgumentError:
++        return "database"
++    shown = URL.create(
++        url.drivername, username=url.username, host=url.host, port=url.port, database=url.database
++    )
++    return shown.render_as_string(hide_password=False)
++
++
++class SqlSpaceFiles(SpaceFiles):
++    """Create-only JSON files under one root directory of :class:`SqlSpaceStore`."""
++
++    supports_delete = True
++
++    def __init__(
++        self, store: SqlSpaceStore, root_parent: str, root_name: str, *, create_root: bool
++    ) -> None:
++        """
++        :param store: The store whose tables hold the files.
++        :param root_parent: The fixed parent of the scope's root directory.
++        :param root_name: The root's name: a space ID or a user key.
++        :param create_root: Create the root on :meth:`mkdirs`, as for a user's scope.
++            ``False`` for a space's scope, which exists while the space does.
++        """
++        self._store = store
++        self._root_parent = root_parent
++        self._root_name = root_name
++        self._create_root = create_root
++
++    # ── Path resolution ───────────────────────────────
++
++    def _walk(self, segments: Sequence[str]) -> tuple[list[Any], Any, list[Any]]:
++        """Aliases of the root and each segment's entry, their join, and the root's filter."""
++        root = aliased(SqlSpaceEntry, name="e0")
++        aliases = [root]
++        joined: Any = root
++        for index, segment in enumerate(segments, 1):
++            child = aliased(SqlSpaceEntry, name=f"e{index}")
++            joined = orm_join(
++                joined,
++                child,
++                and_(child.parent_id == aliases[-1].entry_id, child.name == segment),
++            )
++            aliases.append(child)
++        where = [root.parent_id == self._root_parent, root.name == self._root_name]
++        return aliases, joined, where
++
++    def _locate_dir(self, session: Session, segments: Sequence[str], *, lock: bool) -> str | None:
++        """The ID of the directory at *segments* (the root for none), or ``None``.
++
++        :param lock: Share-lock every directory on the way, so none is deleted before the
++            caller's transaction ends.
++        """
++        aliases, joined, where = self._walk(segments)
++        statement = (
++            select(aliases[-1].entry_id)
++            .select_from(joined)
++            .where(*where, *(alias.is_dir.is_(True) for alias in aliases))
++        )
++        if lock:
++            statement = statement.with_for_update(read=True)
++        return session.execute(statement).scalar_one_or_none()
++
++    def _missing(self, session: Session, segments: Sequence[str]) -> NotFound:
++        """The error for a directory that isn't there: the scope's, or the directory's."""
++        if segments and self._locate_dir(session, (), lock=False) is not None:
++            return NotFound("Space directory not found")
++        if self._create_root:
++            return NotFound("Space directory not found")
++        return NotFound("Space not found")
++
++    # ── SpaceFiles ────────────────────────────────────
++
++    def read_json(self, path: str) -> dict:
++        parts = _parts(path)
++        aliases, joined, where = self._walk(parts)
++        leaf = aliases[-1]
++        statement = (
++            select(leaf.is_dir, leaf.size, SqlSpaceChunk.data)
++            .select_from(
++                orm_join(
++                    joined, SqlSpaceChunk, SqlSpaceChunk.file_id == leaf.entry_id, isouter=True
++                )
++            )
++            .where(*where, *(alias.is_dir.is_(True) for alias in aliases[:-1]))
++            .order_by(SqlSpaceChunk.seq)
++            .limit(_MAX_CHUNKS + 1)
++        )
++        with self._store._reads("read_json") as session:
++            rows = session.execute(statement).all()
++        if not rows:
++            raise NotFound("Space file not found")
++        if rows[0].is_dir:
++            raise CorruptData("Expected a space file, found a directory")
++        raw = b"".join(bytes(row.data) for row in rows if row.data is not None)
++        if len(raw) != rows[0].size:
++            raise CorruptData("Space file is incomplete")
++        return _decode(raw)
++
++    def create_json(self, path: str, value: dict) -> None:
++        parts = _parts(path)
++        encoded = _encode(value)
++        file_id = uuid.uuid4().hex
++
++        def write(session: Session) -> None:
++            parent = self._locate_dir(session, parts[:-1], lock=True)
++            if parent is None:
++                raise self._missing(session, parts[:-1])
++            try:
++                session.execute(
++                    insert(SqlSpaceEntry).values(
++                        parent_id=parent,
++                        name=parts[-1],
++                        entry_id=file_id,
++                        is_dir=False,
++                        size=len(encoded),
++                    )
++                )
++            except IntegrityError:
++                raise Conflict("Space file already exists", reason="already_exists") from None
++            session.execute(
++                insert(SqlSpaceChunk),
++                [
++                    {"file_id": file_id, "seq": seq, "data": encoded[start : start + CHUNK_BYTES]}
++                    for seq, start in enumerate(range(0, len(encoded), CHUNK_BYTES))
++                ],
++            )
++
++        run_write_transaction(self._store._writes, "create_json", write)
++
++    def _make_dir(self, session: Session, parent: str, name: str) -> str:
++        """The directory *name* under *parent*, created if missing; share-locked."""
++        statement = (
++            select(SqlSpaceEntry.entry_id, SqlSpaceEntry.is_dir)
++            .where(SqlSpaceEntry.parent_id == parent, SqlSpaceEntry.name == name)
++            .with_for_update(read=True)
++        )
++        for _ in range(_MKDIR_ATTEMPTS):
++            found = session.execute(statement).first()
++            if found is None:
++                self._store._insert_ignore(
++                    session,
++                    SqlSpaceEntry,
++                    {
++                        "parent_id": parent,
++                        "name": name,
++                        "entry_id": uuid.uuid4().hex,
++                        "is_dir": True,
++                        "size": 0,
++                    },
++                )
++                # Another writer may have made it first and a deletion removed it since.
++                found = session.execute(statement).first()
++            if found is not None:
++                if not found.is_dir:
++                    raise InvalidInput("A space file is in the way of that directory")
++                return found.entry_id
++        raise Conflict("The space directory keeps changing; try again", reason="busy")
++
++    def mkdirs(self, path: str) -> None:
++        parts = _parts(path)
++
++        def write(session: Session) -> None:
++            if self._locate_dir(session, parts, lock=True) is not None:
++                return
++            current = self._locate_dir(session, (), lock=True)
++            if current is None:
++                if not self._create_root:
++                    raise NotFound("Space not found")
++                current = self._make_dir(session, self._root_parent, self._root_name)
++            for part in parts:
++                current = self._make_dir(session, current, part)
++
++        run_write_transaction(self._store._writes, "mkdirs", write)
++
++    def _children(self, path: str, *, after: str | None, limit: int) -> list[str]:
++        parts = _parts(path)
++        aliases, joined, where = self._walk(parts)
++        directory = aliases[-1]
++        child = aliased(SqlSpaceEntry, name="child")
++        condition = child.parent_id == directory.entry_id
++        if after is not None:
++            condition = and_(condition, child.name > after)
++        statement = (
++            select(directory.entry_id, child.name)
++            .select_from(orm_join(joined, child, condition, isouter=True))
++            .where(*where, *(alias.is_dir.is_(True) for alias in aliases))
++            .order_by(child.name)
++            .limit(limit)
++        )
++        with self._store._reads("list_children") as session:
++            rows = session.execute(statement).all()
++        if not rows:
++            raise NotFound("Space directory not found")
++        return [row.name for row in rows if row.name is not None]
++
++    def list_paths(self, path: str) -> list[str]:
++        names = self._children(path, after=None, limit=MAX_LISTING + 1)
++        if len(names) > MAX_LISTING:
++            raise CapacityExceeded("Space directory has too many entries to list")
++        return names
++
++    def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
++        names = self._children(path, after=after, limit=limit + 1)
++        return names[:limit], len(names) > limit
++
++    def delete_tree(self, path: str) -> None:
++        parts = _parts(path)
++
++        def write(session: Session) -> bool:
++            parent = self._locate_dir(session, parts[:-1], lock=True)
++            if parent is None:
++                return False
++            return self._store._detach(session, parent, parts[-1])
++
++        if run_write_transaction(self._store._writes, "delete_tree", write):
++            self._store._drain_trash()
++
++    @contextlib.contextmanager
++    def exclusive(self, name: str) -> Iterator[bool]:
++        scope = json.dumps([self._root_parent, self._root_name, name], ensure_ascii=False)
++        with self._store._exclusive(hashlib.sha256(scope.encode()).hexdigest()) as held:
++            yield held
++
++
++class SqlSpaceStore(SpaceStore):
++    """Spaces in the server's database (see module docstring)."""
++
++    def __init__(self, database_uri: str, *, maintain: bool = True) -> None:
++        """
++        :param database_uri: The server's main database, as the other stores take it,
++            e.g. ``"postgresql+psycopg://omnigent@db:5432/omnigent"``. Its tables are
++            created on first use.
++        :param maintain: Remove a bounded part of the trash on first use. ``False`` for a
++            server with spaces off: nothing is read or written until something is.
++        """
++        super().__init__(_display_location(database_uri))
++        self._database_uri = database_uri
++        self._maintain = maintain
++        self._init_lock = threading.Lock()
++        self._makers: tuple[NamedManagedSessionMaker, ...] | None = None
++        self._dialect = ""
++
++    # ── Sessions, locks and the trash ─────────────────
++
++    def _sessions(self) -> tuple[NamedManagedSessionMaker, ...]:
++        if self._makers is None:
++            with self._init_lock:
++                if self._makers is None:
++                    backend = make_url(self._database_uri).get_backend_name()
++                    if backend not in _SUPPORTED_BACKENDS:
++                        raise RuntimeError(
++                            "The database space store supports PostgreSQL and SQLite, not "
++                            f"{backend}; use the file store (space_store: files) instead"
++                        )
++                    reads = SPACES_SIDE_STORE.session_maker(
++                        self._database_uri, query_name_prefix=_QUERY_NAME_PREFIX
++                    )
++                    writes = SPACES_SIDE_STORE.session_maker(
++                        self._database_uri, query_name_prefix=_QUERY_NAME_PREFIX, immediate=True
++                    )
++                    # A lock's transaction stays open while its holder works, so it must
++                    # never be a shared read session.
++                    locks = make_named_managed_session_maker(
++                        writes.engine,
++                        query_name_prefix=_QUERY_NAME_PREFIX,
++                        reuse_shared_reads=False,
++                    )
++                    self._dialect = writes.engine.dialect.name
++                    self._makers = (reads, writes, locks)
++                    if self._maintain:
++                        try:
++                            self._drain_trash()
++                        except Exception:
++                            _logger.warning("Space trash cleanup failed", exc_info=True)
++        return self._makers
++
++    @property
++    def _reads(self) -> NamedManagedSessionMaker:
++        return self._sessions()[0]
++
++    @property
++    def _writes(self) -> NamedManagedSessionMaker:
++        return self._sessions()[1]
++
++    @property
++    def _advisory_locks(self) -> bool:
++        self._sessions()
++        return self._dialect == "postgresql"
++
++    def _insert_ignore(self, session: Session, model: Any, values: dict[str, Any]) -> None:
++        """Insert a row unless one with its key exists."""
++        if self._dialect in _SQLITE_FAMILY:
++            statement: Any = sqlite_insert(model).values(**values).on_conflict_do_nothing()
++        else:
++            statement = pg_insert(model).values(**values).on_conflict_do_nothing()
++        session.execute(statement)
++
++    def _detach(self, session: Session, parent: str, name: str) -> bool:
++        """Remove the entry *name* under *parent*: a file with its pieces, a directory into
++        the trash. Returns whether a directory went to the trash."""
++        found = session.execute(
++            select(SqlSpaceEntry.entry_id, SqlSpaceEntry.is_dir)
++            .where(SqlSpaceEntry.parent_id == parent, SqlSpaceEntry.name == name)
++            .with_for_update()
++        ).first()
++        if found is None:
++            return False
++        session.execute(
++            delete(SqlSpaceEntry).where(
++                SqlSpaceEntry.parent_id == parent, SqlSpaceEntry.name == name
++            )
++        )
++        if found.is_dir:
++            self._insert_ignore(session, SqlSpaceTrash, {"dir_id": found.entry_id})
++            return True
++        session.execute(delete(SqlSpaceChunk).where(SqlSpaceChunk.file_id == found.entry_id))
++        return False
++
++    def _drain_step(self, session: Session, budget: int) -> int:
++        """Remove up to about *budget* rows under trashed directories; how many went."""
++        trashed = (
++            session.execute(
++                select(SqlSpaceTrash.dir_id)
++                .order_by(SqlSpaceTrash.dir_id)
++                .limit(_TRASH_DIRS_PER_TRANSACTION)
++                .with_for_update(skip_locked=True)
++            )
++            .scalars()
++            .all()
++        )
++        removed = 0
++        for dir_id in trashed:
++            if removed >= budget:
++                break
++            children = session.execute(
++                select(
++                    SqlSpaceEntry.name,
++                    SqlSpaceEntry.entry_id,
++                    SqlSpaceEntry.is_dir,
++                    SqlSpaceEntry.size,
++                )
++                .where(SqlSpaceEntry.parent_id == dir_id)
++                .order_by(SqlSpaceEntry.name)
++                .limit(budget - removed)
++            ).all()
++            if not children:
++                session.execute(delete(SqlSpaceTrash).where(SqlSpaceTrash.dir_id == dir_id))
++                removed += 1
++                continue
++            taken = []
++            for child in children:
++                cost = 1 if child.is_dir else 1 + max(1, math.ceil(child.size / CHUNK_BYTES))
++                if taken and removed + cost > budget:
++                    break
++                taken.append(child)
++                removed += cost
++            files = [child.entry_id for child in taken if not child.is_dir]
++            if files:
++                session.execute(delete(SqlSpaceChunk).where(SqlSpaceChunk.file_id.in_(files)))
++            session.execute(
++                delete(SqlSpaceEntry).where(
++                    SqlSpaceEntry.parent_id == dir_id,
++                    SqlSpaceEntry.name.in_([child.name for child in taken]),
++                )
++            )
++            for child in taken:
++                if child.is_dir:
++                    self._insert_ignore(session, SqlSpaceTrash, {"dir_id": child.entry_id})
++        return removed
++
++    def _drain_trash(self, budget: int | None = None) -> int:
++        """Remove up to about *budget* (default :data:`TRASH_ROWS_PER_CALL`) rows of detached
++        trees, a transaction at a time; how many went."""
++        budget = TRASH_ROWS_PER_CALL if budget is None else budget
++        removed = 0
++        while removed < budget:
++            step = min(_TRASH_ROWS_PER_TRANSACTION, budget - removed)
++            done = run_write_transaction(
++                self._writes,
++                "drain_trash",
++                lambda session, step=step: self._drain_step(session, step),
++            )
++            if done == 0:
++                break
++            removed += done
++        return removed
++
++    @contextlib.contextmanager
++    def _exclusive(self, key: str) -> Iterator[bool]:
++        """Hold the lock *key* across every process on this database for the whole block,
++        waiting up to :data:`EXCLUSIVE_WAIT_S`; yields whether it is held. Nested holds of
++        one lock in a thread share the outer hold."""
++        if self._advisory_locks:
++            held = _HELD_LOCKS.__dict__.setdefault("keys", {})
++            mine: tuple[int, str] = (id(self), key)
++        else:
++            # SQLite: one of a fixed set of lock files beside the database.
++            held = _HELD_LOCKS.__dict__.setdefault("files", {})
++            stripe = int(key[:8], 16) % _LOCK_STRIPES
++            mine = (0, str(self._lock_dir() / f"x{stripe:04d}.lock"))
++        if held.get(mine):
++            held[mine] += 1
++            try:
++                yield True
++            finally:
++                held[mine] -= 1
++            return
++        with contextlib.ExitStack() as stack:
++            if self._advisory_locks:
++                # The lock ends with this transaction, so it lasts exactly as long as the
++                # block and never outlives a holder that stopped.
++                session = stack.enter_context(self._sessions()[2]("exclusive"))
++                if not self._wait_for_advisory_lock(session, key):
++                    yield False
++                    return
++            else:
++                lock = FileLock(mine[1], timeout=EXCLUSIVE_WAIT_S)
++                try:
++                    lock.acquire()
++                except Timeout:
++                    yield False
++                    return
++                stack.callback(lock.release)
++            held[mine] = 1
++            try:
++                yield True
++            finally:
++                held.pop(mine, None)
++
++    def _lock_dir(self) -> Path:
++        """The directory of a SQLite database's lock files, created on first use."""
++        database = make_url(self._database_uri).database
++        if not database or database == ":memory:":
++            raise RuntimeError("The database space store needs a SQLite database file")
++        # The real path, so stores opening one database through a symlink share each lock.
++        directory = Path(f"{Path(database).resolve()}.space-locks")
++        directory.mkdir(parents=True, exist_ok=True)
++        return directory
++
++    @staticmethod
++    def _wait_for_advisory_lock(session: Session, key: str) -> bool:
++        number = int.from_bytes(
++            hashlib.sha256(f"omnigent.spaces\n{key}".encode()).digest()[:8], "big", signed=True
++        )
++        deadline = time.monotonic() + EXCLUSIVE_WAIT_S
++        while True:
++            if session.execute(
++                text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": number}
++            ).scalar():
++                return True
++            if time.monotonic() >= deadline:
++                return False
++            time.sleep(_LOCK_POLL_S)
++
++    # ── SpaceStore ────────────────────────────────────
++
++    @staticmethod
++    def _to_space(row: SqlSpace) -> Space:
++        return Space(
++            id=row.space_id,
++            owner_id=row.owner_id,
++            name=row.name,
++            created_at=row.created_at_us / 1_000_000,
++            owner_registration=row.owner_registration,
++        )
++
++    @staticmethod
++    def _check_name(name: str) -> None:
++        if not isinstance(name, str) or not 1 <= len(name) <= MAX_SPACE_NAME_CHARS:
++            raise InvalidInput(f"A space name is 1 to {MAX_SPACE_NAME_CHARS} characters")
++
++    def create(self, owner_id: str, name: str, *, owner_registration: str | None = None) -> Space:
++        self._check_name(name)
++        if len(owner_id) > _MAX_USER_ID_CHARS or (
++            owner_registration is not None and len(owner_registration) > _MAX_REGISTRATION_CHARS
++        ):
++            raise InvalidInput("The owner's ID is too long for the space store")
++        created_at_us = _now_us()
++        space = Space(
++            id=uuid.uuid4().hex,
++            owner_id=owner_id,
++            name=name,
++            created_at=created_at_us / 1_000_000,
++            owner_registration=owner_registration,
++        )
++
++        def write(session: Session) -> None:
++            session.execute(
++                insert(SqlSpace).values(
++                    space_id=space.id,
++                    owner_key=_user_key(owner_id, owner_registration),
++                    owner_id=owner_id,
++                    owner_registration=owner_registration,
++                    name=name,
++                    created_at_us=created_at_us,
++                )
++            )
++            session.execute(
++                insert(SqlSpaceEntry).values(
++                    parent_id=_SPACES_ROOT,
++                    name=space.id,
++                    entry_id=uuid.uuid4().hex,
++                    is_dir=True,
++                    size=0,
++                )
++            )
++
++        run_write_transaction(self._writes, "create_space", write)
++        return space
++
++    def get(self, space_id: str) -> Space | None:
++        if not isinstance(space_id, str) or SPACE_ID_PATTERN.fullmatch(space_id) is None:
++            return None
++        with self._reads("get_space") as session:
++            row = session.get(SqlSpace, space_id)
++            return None if row is None else self._to_space(row)
++
++    def get_many(self, space_ids: Iterable[str]) -> dict[str, Space]:
++        wanted = [
++            space_id
++            for space_id in dict.fromkeys(space_ids)
++            if isinstance(space_id, str) and SPACE_ID_PATTERN.fullmatch(space_id)
++        ]
++        found: dict[str, Space] = {}
++        for batch in batched(wanted, _GET_MANY_BATCH):
++            with self._reads("get_spaces") as session:
++                rows = session.execute(select(SqlSpace).where(SqlSpace.space_id.in_(batch)))
++                found.update((row.space_id, self._to_space(row)) for row in rows.scalars())
++        return found
++
++    def list_owned_page(
++        self,
++        owner_id: str,
++        *,
++        limit: int,
++        after: str | None = None,
++        owner_registration: str | None = None,
++    ) -> tuple[list[Space], str | None]:
++        if type(limit) is not int or not 1 <= limit <= MAX_OWNED_PAGE_SIZE:
++            raise InvalidInput(f"limit must be an integer in 1..{MAX_OWNED_PAGE_SIZE}")
++        statement = select(SqlSpace).where(
++            SqlSpace.owner_key == _user_key(owner_id, owner_registration)
++        )
++        if after is not None:
++            match = _OWNER_CURSOR.fullmatch(after) if isinstance(after, str) else None
++            if match is None:
++                raise InvalidInput("Invalid cursor")
++            statement = statement.where(
++                tuple_(SqlSpace.created_at_us, SqlSpace.space_id)
++                > tuple_(literal(int(match.group(1))), literal(match.group(2)))
++            )
++        statement = statement.order_by(SqlSpace.created_at_us, SqlSpace.space_id).limit(limit + 1)
++        with self._reads("list_owned_spaces") as session:
++            rows = session.execute(statement).scalars().all()
++        page = rows[:limit]
++        owned = [
++            self._to_space(row)
++            for row in page
++            if row.owner_id == owner_id and row.owner_registration == owner_registration
++        ]
++        cursor = f"{page[-1].created_at_us}.{page[-1].space_id}" if len(rows) > limit else None
++        return owned, cursor
++
++    def rename(self, space_id: str, name: str) -> Space | None:
++        self._check_name(name)
++        if not isinstance(space_id, str) or SPACE_ID_PATTERN.fullmatch(space_id) is None:
++            return None
++
++        def write(session: Session) -> Space | None:
++            row = session.execute(
++                select(SqlSpace).where(SqlSpace.space_id == space_id).with_for_update()
++            ).scalar_one_or_none()
++            if row is None:
++                return None
++            session.execute(
++                update(SqlSpace).where(SqlSpace.space_id == space_id).values(name=name)
++            )
++            renamed = self._to_space(row)
++            return Space(
++                renamed.id,
++                renamed.owner_id,
++                name,
++                renamed.created_at,
++                renamed.owner_registration,
++            )
++
++        return run_write_transaction(self._writes, "rename_space", write)
++
++    def delete(self, space_id: str) -> bool:
++        if not isinstance(space_id, str) or SPACE_ID_PATTERN.fullmatch(space_id) is None:
++            return False
++
++        def write(session: Session) -> bool:
++            found = session.execute(
++                select(SqlSpace.space_id).where(SqlSpace.space_id == space_id).with_for_update()
++            ).first()
++            if found is None:
++                return False
++            session.execute(delete(SqlSpace).where(SqlSpace.space_id == space_id))
++            self._detach(session, _SPACES_ROOT, space_id)
++            return True
++
++        deleted = run_write_transaction(self._writes, "delete_space", write)
++        if deleted:
++            self._drain_trash()
++        return deleted
++
++    def space_files(self, space_id: str) -> SpaceFiles:
++        if not isinstance(space_id, str) or SPACE_ID_PATTERN.fullmatch(space_id) is None:
++            raise NotFound("Space not found")
++        return SqlSpaceFiles(self, _SPACES_ROOT, space_id, create_root=False)
++
++    def user_files(self, user_id: str, *, owner_registration: str | None = None) -> SpaceFiles:
++        return SqlSpaceFiles(
++            self, _USERS_ROOT, _user_key(user_id, owner_registration), create_root=True
++        )
++
++    def delete_user_files(self, user_id: str, *, owner_registration: str | None = None) -> None:
++        key = _user_key(user_id, owner_registration)
++        if run_write_transaction(
++            self._writes,
++            "delete_user_files",
++            lambda session: self._detach(session, _USERS_ROOT, key),
++        ):
++            self._drain_trash()
+diff --git a/omnigent/stores/space_store/sql_migrations/spaces0001_create_tables.py b/omnigent/stores/space_store/sql_migrations/spaces0001_create_tables.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..83f0716b61b37edad1fef3c8e88e493f1af1bc36
+--- /dev/null
++++ b/omnigent/stores/space_store/sql_migrations/spaces0001_create_tables.py
+@@ -0,0 +1,100 @@
++"""create the space store tables
++
++Revision ID: spaces0001
++Revises:
++"""
++
++from __future__ import annotations
++
++import sqlalchemy as sa
++from alembic import op
++
++from omnigent.db.db_models import Uuid16
++from omnigent.db.side_schemas import migration_schema
++
++revision: str = "spaces0001"
++down_revision: str | None = None
++branch_labels: str | None = None
++depends_on: str | None = None
++
++_CHUNK_BYTES = 16_000
++_SQLITE_FAMILY = frozenset({"sqlite"})
++
++
++def _name(length: int) -> sa.String:
++    # Code-point order, as the file store sorts names; SQLite's default is already that.
++    return sa.String(length).with_variant(sa.String(length, collation="C"), "postgresql")
++
++
++def _sqlite_checks(*checks: tuple[str, str]) -> list[sa.CheckConstraint]:
++    # SQLite enforces neither declared lengths nor types; these bound what it stores.
++    if op.get_bind().dialect.name not in _SQLITE_FAMILY:
++        return []
++    return [sa.CheckConstraint(expression, name=name) for expression, name in checks]
++
++
++def upgrade() -> None:
++    schema = migration_schema()
++    op.create_table(
++        "spaces_spaces",
++        sa.Column("space_id", _name(64), nullable=False),
++        sa.Column("owner_key", _name(32), nullable=False),
++        sa.Column("owner_id", sa.String(1024), nullable=False),
++        sa.Column("owner_registration", sa.String(255), nullable=True),
++        sa.Column("name", sa.String(120), nullable=False),
++        sa.Column("created_at_us", sa.BigInteger(), nullable=False),
++        sa.PrimaryKeyConstraint("space_id", name="pk_spaces_spaces"),
++        *_sqlite_checks(
++            ("length(CAST(owner_id AS BLOB)) <= 4096", "ck_spaces_spaces_owner_id_bytes"),
++            (
++                "owner_registration IS NULL OR length(CAST(owner_registration AS BLOB)) <= 1020",
++                "ck_spaces_spaces_owner_registration_bytes",
++            ),
++            ("length(CAST(name AS BLOB)) <= 480", "ck_spaces_spaces_name_bytes"),
++        ),
++        schema=schema,
++    )
++    op.create_index(
++        "ix_spaces_spaces_owner",
++        "spaces_spaces",
++        ["owner_key", "created_at_us", "space_id"],
++        schema=schema,
++    )
++    op.create_table(
++        "spaces_entries",
++        sa.Column("parent_id", Uuid16(), nullable=False),
++        sa.Column("name", _name(255), nullable=False),
++        sa.Column("entry_id", Uuid16(), nullable=False),
++        sa.Column("is_dir", sa.Boolean(), nullable=False),
++        sa.Column("size", sa.Integer(), nullable=False),
++        sa.PrimaryKeyConstraint("parent_id", "name", name="pk_spaces_entries"),
++        *_sqlite_checks(("length(CAST(name AS BLOB)) <= 1020", "ck_spaces_entries_name_bytes")),
++        schema=schema,
++    )
++    op.create_table(
++        "spaces_chunks",
++        sa.Column("file_id", Uuid16(), nullable=False),
++        sa.Column("seq", sa.Integer(), nullable=False),
++        # BYTEA or BLOB; the application cuts every piece to the cap.
++        sa.Column("data", sa.LargeBinary(), nullable=False),
++        sa.PrimaryKeyConstraint("file_id", "seq", name="pk_spaces_chunks"),
++        *_sqlite_checks(
++            (f"length(data) <= {_CHUNK_BYTES}", "ck_spaces_chunks_data_bytes"),
++        ),
++        schema=schema,
++    )
++    op.create_table(
++        "spaces_trash",
++        sa.Column("dir_id", Uuid16(), nullable=False),
++        sa.PrimaryKeyConstraint("dir_id", name="pk_spaces_trash"),
++        schema=schema,
++    )
++
++
++def downgrade() -> None:
++    schema = migration_schema()
++    op.drop_table("spaces_trash", schema=schema)
++    op.drop_table("spaces_chunks", schema=schema)
++    op.drop_table("spaces_entries", schema=schema)
++    op.drop_index("ix_spaces_spaces_owner", "spaces_spaces", schema=schema)
++    op.drop_table("spaces_spaces", schema=schema)
+diff --git a/tests/deploy/test_databricks_app_sandbox_config.py b/tests/deploy/test_databricks_app_sandbox_config.py
+index 41062ca033717e13879a2406ac80bcbe99570594..9b80c48b07be700f823a20585385f25143c966b7 100644
+--- a/tests/deploy/test_databricks_app_sandbox_config.py
++++ b/tests/deploy/test_databricks_app_sandbox_config.py
+@@ -271,25 +271,37 @@ def test_registry_catalog_is_applied_during_databricks_boot(
+         assert list(create_app.call_args.kwargs["mcp_registry"].services) == ["tracker"]
+ 
+ 
+-@pytest.mark.parametrize("configured", [True, False])
+-def test_space_store_only_with_a_configured_location(
++@pytest.mark.parametrize(
++    ("config_kind", "expected"),
++    [("none", "database"), ("location", "files"), ("database", "database")],
++)
++def test_space_store_defaults_to_the_database(
+     request: pytest.FixtureRequest,
+     monkeypatch: pytest.MonkeyPatch,
+     tmp_path: Path,
+-    configured: bool,
++    config_kind: str,
++    expected: str,
+ ) -> None:
+-    """Spaces stay off unless the config names where to keep them: local disk is ephemeral."""
++    """Spaces live in the app's database unless the config asks for files: local disk is
++    ephemeral. Building the store touches no database."""
+     from omnigent.stores.space_store.local import LocalSpaceStore
++    from omnigent.stores.space_store.sql import SqlSpaceStore
+ 
+     exit_codes = request.getfixturevalue("boot_exit_codes")
+     location = tmp_path / "spaces"
+-    config = {"space_location": str(location)} if configured else {}
++    config: dict[str, object] = {
++        "none": {},
++        "location": {"space_location": str(location)},
++        "database": {"space_store": "database", "space_location": str(location)},
++    }[config_kind]
+     create_app = _boot_with_config(monkeypatch, tmp_path, config)
+ 
+     assert exit_codes == []
+     space_store = create_app.call_args.kwargs["space_store"]
+-    if configured:
++    if expected == "files":
+         assert isinstance(space_store, LocalSpaceStore)
+         assert space_store.storage_location == str(location)
+     else:
+-        assert space_store is None
++        assert isinstance(space_store, SqlSpaceStore)
++        assert space_store.storage_location.startswith("postgresql+psycopg://")
++        assert not location.exists()
+diff --git a/tests/deploy/test_docker_entrypoint_import.py b/tests/deploy/test_docker_entrypoint_import.py
+index aa485c981638ec355a5b0ddd971527c05d161670..a6345b6d8530d7a56b2bbfa9b00199b0295fbabd 100644
+--- a/tests/deploy/test_docker_entrypoint_import.py
++++ b/tests/deploy/test_docker_entrypoint_import.py
+@@ -342,6 +342,27 @@ def test_space_default_follows_a_relative_artifact_dir(
+     assert space_store.storage_location == str(working_dir / "artifacts" / "spaces")
+ 
+ 
++def test_space_store_database_keeps_spaces_in_the_database(
++    _entrypoint_env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
++) -> None:
++    """``space_store: database`` opts the container into the database store; the artifact
++    dir gets no spaces directory."""
++    from omnigent.stores.space_store.sql import SqlSpaceStore
++
++    create_app_kwargs = _record_create_app_kwargs(monkeypatch)
++    monkeypatch.setenv("OMNIGENT_FEATURES", "spaces")
++
++    app = _build_app_from_config(monkeypatch, tmp_path, "space_store: database\n")
++
++    space_store = create_app_kwargs["space_store"]
++    assert isinstance(space_store, SqlSpaceStore)
++    assert space_store.storage_location == f"sqlite:///{tmp_path / 'entrypoint.db'}"
++    created = space_store.create("alice@example.com", "Board")
++    assert space_store.get(created.id) == created
++    assert app.state.spaces_available() is True
++    assert not (tmp_path / "artifacts" / "spaces").exists()
++
++
+ @pytest.mark.parametrize(
+     ("cfg", "expected_timeout"),
+     [
+diff --git a/tests/server/routes/test_spaces_routes_sql.py b/tests/server/routes/test_spaces_routes_sql.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6677cb27d22a0e9df765dd3d40d4f7fc353f9dea
+--- /dev/null
++++ b/tests/server/routes/test_spaces_routes_sql.py
+@@ -0,0 +1,43 @@
++"""The ``/v1/spaces`` routes' main scenarios, run unchanged on the database space store.
++
++The scenarios are imported from ``test_spaces_routes``; this module's ``stores`` fixture
++gives them a :class:`SqlSpaceStore` on the test database instead of the file store.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Iterator
++from types import SimpleNamespace
++
++import pytest
++
++from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
++from omnigent.stores.space_store.sql import SqlSpaceStore
++from tests.server.routes.test_spaces_routes import (  # noqa: F401 — the scenarios and their fixture
++    ALICE,
++    BOB,
++    client,
++    test_a_viewer_copies_a_shared_space_with_its_data,
++    test_an_owner_builds_publishes_and_uses_a_space,
++    test_deleting_a_space_deletes_who_it_was_shared_with,
++    test_sharing_follows_the_grant_levels,
++)
++from tests.spaces.grant_store import SpaceGrantStore
++from tests.stores.test_space_store_sql import clear_sql_spaces
++
++pytestmark = pytest.mark.asyncio
++
++
++@pytest.fixture()
++def stores(db_uri: str) -> Iterator[SimpleNamespace]:
++    permissions = SpaceGrantStore(db_uri)
++    for user in (ALICE, BOB):
++        permissions.ensure_user(user)
++    spaces = SqlSpaceStore(db_uri)
++    yield SimpleNamespace(
++        db_uri=db_uri,
++        conversations=SqlAlchemyConversationStore(db_uri),
++        permissions=permissions,
++        spaces=spaces,
++    )
++    clear_sql_spaces(spaces)
+diff --git a/tests/server/test_identity_migration.py b/tests/server/test_identity_migration.py
+index eedcfc9ce549d2087f502e4ed4b89e51673489e4..9c420310d7c721c1dde06abfa6d8ad81dbe02363 100644
+--- a/tests/server/test_identity_migration.py
++++ b/tests/server/test_identity_migration.py
+@@ -829,6 +829,30 @@ def test_cli_refuses_no_spaces_with_a_space_location(db_uri: str, tmp_path) -> N
+     assert "--no-spaces" in result.output
+ 
+ 
++def test_cli_refuses_a_config_that_keeps_spaces_in_the_database(db_uri: str, tmp_path) -> None:
++    """Spaces in the database aren't checked, so the command stops before remapping anyone."""
++    account_store = SqlAlchemyAccountStore(db_uri)
++    account_store.create_user_with_password("alice", hash_password("password123"))
++    config = tmp_path / "config.yaml"
++    config.write_text("space_store: database\n")
++    result = CliRunner().invoke(
++        cli,
++        [
++            "debug",
++            "migrate-accounts-to-oidc",
++            db_uri,
++            "--domain",
++            "example.com",
++            "--config",
++            str(config),
++            "--commit",
++        ],
++    )
++    assert result.exit_code != 0
++    assert "space_store: database" in result.output
++    assert account_store.get_user("alice") is not None
++
++
+ def test_cli_requires_a_mapping(db_uri: str) -> None:
+     """With neither --domain nor --map, the command errors (nothing to do)."""
+     result = CliRunner().invoke(cli, ["debug", "migrate-accounts-to-oidc", db_uri])
+diff --git a/tests/stores/test_space_store_sql.py b/tests/stores/test_space_store_sql.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a86807191a2668f5472f398d483c39961606e76c
+--- /dev/null
++++ b/tests/stores/test_space_store_sql.py
+@@ -0,0 +1,585 @@
++"""SqlSpaceStore: the space store contract on both stores, and what the database store adds.
++
++The contract tests run on the file store and on the database store, on SQLite and, with
++``OMNIGENT_TEST_DB_URI`` set, on that database too.
++"""
++
++from __future__ import annotations
++
++import threading
++from collections.abc import Iterator
++from pathlib import Path
++
++import pytest
++from sqlalchemy import delete, func, inspect, select
++
++import omnigent.stores.space_store.local as local_module
++import omnigent.stores.space_store.sql as sql_module
++from omnigent.db.utils import (
++    _get_current_db_revision,
++    _get_head_db_revision,
++    get_or_create_engine,
++)
++from omnigent.stores.space_store import (
++    MAX_FILE_BYTES,
++    CapacityExceeded,
++    Conflict,
++    CorruptData,
++    InvalidInput,
++    NotFound,
++    SpaceStore,
++)
++from omnigent.stores.space_store.local import LocalSpaceStore
++from omnigent.stores.space_store.sql import (
++    CHUNK_BYTES,
++    SPACES_SIDE_STORE,
++    SqlSpace,
++    SqlSpaceChunk,
++    SqlSpaceEntry,
++    SqlSpaceStore,
++    SqlSpaceTrash,
++)
++
++ALICE = "alice@example.com"
++BOB = "bob@example.com"
++_TABLES = {
++    "spaces_spaces",
++    "spaces_entries",
++    "spaces_chunks",
++    "spaces_trash",
++    "spaces_alembic_version",
++}
++
++
++def clear_sql_spaces(store: SqlSpaceStore) -> None:
++    """Empty the store's tables, which the shared test database keeps between tests."""
++    with store._writes("test_cleanup") as session:
++        for model in (SqlSpaceChunk, SqlSpaceEntry, SqlSpaceTrash, SqlSpace):
++            session.execute(delete(model))
++
++
++@pytest.fixture
++def sql_store(db_uri: str) -> Iterator[SqlSpaceStore]:
++    store = SqlSpaceStore(db_uri)
++    yield store
++    clear_sql_spaces(store)
++
++
++@pytest.fixture(params=["files", "database"])
++def store(request: pytest.FixtureRequest, tmp_path: Path) -> SpaceStore:
++    if request.param == "files":
++        return LocalSpaceStore(str(tmp_path / "spaces"))
++    return request.getfixturevalue("sql_store")
++
++
++def _rows(store: SqlSpaceStore, model: type) -> int:
++    with store._reads("test_count") as session:
++        return session.execute(select(func.count()).select_from(model)).scalar_one()
++
++
++# ── The contract, on both stores ───────────────────────
++
++
++def test_spaces_are_created_listed_renamed_and_deleted_per_owner(store: SpaceStore) -> None:
++    first = store.create(ALICE, "Board")
++    second = store.create(ALICE, "Report")
++    other = store.create(BOB, "Tracker")
++    assert len(first.id) == 32 and first.owner_id == ALICE
++    assert store.get(first.id) == first
++
++    assert sorted(space.id for space in store.iter_owned(ALICE)) == sorted([first.id, second.id])
++    assert [space.id for space in store.iter_owned(BOB)] == [other.id]
++    assert list(store.iter_owned("carol@example.com")) == []
++    assert store.get_many([first.id, "f" * 32, other.id]) == {first.id: first, other.id: other}
++
++    renamed = store.rename(first.id, "Launch board")
++    assert renamed is not None and renamed.name == "Launch board"
++    assert store.get(first.id) == renamed
++    assert store.rename("f" * 32, "Nothing") is None
++
++    store.space_files(first.id).mkdirs("data/cards")
++    store.space_files(first.id).create_json("data/cards/one.json", {"title": "Ship"})
++    assert store.delete(first.id) is True
++    assert store.get(first.id) is None
++    assert store.delete(first.id) is False
++    assert [space.id for space in store.iter_owned(ALICE)] == [second.id]
++    with pytest.raises(NotFound):
++        store.space_files(first.id).read_json("data/cards/one.json")
++
++
++@pytest.mark.parametrize("space_id", ["", "../x", "A" * 32, "-a", "a" * 65, 7])
++def test_malformed_ids_name_no_space(store: SpaceStore, space_id: object) -> None:
++    assert store.get(space_id) is None  # type: ignore[arg-type]
++
++
++def test_files_are_create_only_and_read_back(store: SpaceStore) -> None:
++    files = store.space_files(store.create(ALICE, "Board").id)
++    with pytest.raises(NotFound):
++        files.create_json("data/x.json", {"n": 1})
++    files.mkdirs("data")
++    files.mkdirs("data")
++    files.create_json("data/x.json", {"n": 1})
++    with pytest.raises(Conflict) as conflict:
++        files.create_json("data/x.json", {"n": 2})
++    assert conflict.value.reason == "already_exists"
++    assert files.read_json("data/x.json") == {"n": 1}
++    files.mkdirs("data/sub")
++    assert files.list_paths("data") == ["sub", "x.json"]
++    # A directory and a file can't share a name, either way round.
++    with pytest.raises(Conflict):
++        files.create_json("data/sub", {"n": 3})
++    with pytest.raises(InvalidInput):
++        files.mkdirs("data/x.json/deeper")
++    with pytest.raises(CorruptData):
++        files.read_json("data/sub")
++    with pytest.raises(NotFound):
++        files.list_paths("missing")
++    with pytest.raises(NotFound):
++        files.list_paths("data/x.json")
++    with pytest.raises(NotFound):
++        files.read_json("data/missing.json")
++    with pytest.raises(NotFound):
++        files.read_json("data/x.json/inner.json")
++
++
++def test_concurrent_creates_of_one_file_have_exactly_one_winner(store: SpaceStore) -> None:
++    files = store.space_files(store.create(ALICE, "Board").id)
++    files.mkdirs("slots")
++    outcomes: list[str] = []
++    start = threading.Barrier(8)
++
++    def write(index: int) -> None:
++        start.wait()
++        try:
++            files.create_json("slots/00000001.json", {"writer": index})
++            outcomes.append("won")
++        except Conflict:
++            outcomes.append("lost")
++
++    threads = [threading.Thread(target=write, args=(index,)) for index in range(8)]
++    for thread in threads:
++        thread.start()
++    for thread in threads:
++        thread.join()
++    assert sorted(outcomes) == ["lost"] * 7 + ["won"]
++    assert files.list_paths("slots") == ["00000001.json"]
++
++
++@pytest.mark.parametrize(
++    "path", ["/etc/passwd", "../escape.json", "data/../x.json", "data//x.json", "a\\b", "./x", ""]
++)
++def test_unsafe_paths_are_refused(store: SpaceStore, path: str) -> None:
++    files = store.space_files(store.create(ALICE, "Board").id)
++    with pytest.raises(InvalidInput):
++        files.read_json(path)
++    with pytest.raises(InvalidInput):
++        files.mkdirs(path)
++
++
++def test_a_file_up_to_the_size_limit_round_trips_and_a_larger_one_is_refused(
++    store: SpaceStore,
++) -> None:
++    files = store.space_files(store.create(ALICE, "Board").id)
++    files.mkdirs("code")
++    # Multi-byte text, so pieces split inside characters.
++    largest = {"html": "é" * ((MAX_FILE_BYTES - 16) // 2)}
++    files.create_json("code/page.json", largest)
++    assert files.read_json("code/page.json") == largest
++    with pytest.raises(CapacityExceeded):
++        files.create_json("code/big.json", {"text": "x" * MAX_FILE_BYTES})
++    with pytest.raises(InvalidInput):
++        files.create_json("code/inf.json", {"n": float("inf")})
++    assert files.list_paths("code") == ["page.json"]
++
++
++def test_each_user_and_registration_has_their_own_files(store: SpaceStore) -> None:
++    for user in (ALICE, BOB, "../odd/user"):
++        store.user_files(user).mkdirs("shelf")
++        store.user_files(user).create_json("shelf/pins.json", {"owner": user})
++    assert store.user_files(ALICE).read_json("shelf/pins.json") == {"owner": ALICE}
++    assert store.user_files("../odd/user").read_json("shelf/pins.json") == {"owner": "../odd/user"}
++    with pytest.raises(NotFound):
++        store.user_files(ALICE, owner_registration="r2").read_json("shelf/pins.json")
++    with pytest.raises(NotFound):
++        store.user_files("carol@example.com").create_json("pins.json", {})
++
++
++def test_writes_after_a_deletion_fail_and_never_bring_its_files_back(store: SpaceStore) -> None:
++    space = store.create(ALICE, "Board")
++    files = store.space_files(space.id)
++    files.mkdirs("data/cards")
++    assert store.delete(space.id) is True
++
++    with pytest.raises(NotFound, match="Space not found"):
++        files.mkdirs("data/cards/c1")
++    with pytest.raises(NotFound, match="Space not found"):
++        files.create_json("data/cards/x.json", {"a": 1})
++    with pytest.raises(NotFound):
++        files.list_paths("data")
++    assert store.rename(space.id, "Renamed") is None
++
++
++def test_delete_tree_removes_a_file_or_a_directory_at_once(store: SpaceStore) -> None:
++    files = store.space_files(store.create(ALICE, "Board").id)
++    files.mkdirs("data/cards/c1")
++    files.create_json("data/cards/c1/00000001.json", {"n": 1})
++    files.create_json("data/top.json", {"n": 2})
++    files.delete_tree("data/top.json")
++    with pytest.raises(NotFound):
++        files.read_json("data/top.json")
++    files.delete_tree("data/cards")
++    assert files.list_paths("data") == []
++    with pytest.raises(NotFound):
++        files.read_json("data/cards/c1/00000001.json")
++    files.delete_tree("data/missing")
++    files.delete_tree("nowhere/at/all")
++    # The same path starts empty when made again.
++    files.mkdirs("data/cards/c1")
++    assert files.list_paths("data/cards/c1") == []
++    files.create_json("data/cards/c1/00000001.json", {"n": 3})
++    assert files.read_json("data/cards/c1/00000001.json") == {"n": 3}
++
++
++def test_listings_page_in_code_point_order(store: SpaceStore) -> None:
++    files = store.space_files(store.create(ALICE, "Board").id)
++    files.mkdirs("d")
++    names = ["b", "B", "a", "é", "Z", "_", "00000010.json", "00000002.json", "aa"]
++    for name in names:
++        files.create_json(f"d/{name}", {})
++    assert files.list_paths("d") == sorted(names)
++    pages, after, more = [], None, True
++    while more:
++        page, more = files.list_page("d", after=after, limit=4)
++        pages.append(page)
++        after = page[-1] if page else after
++    assert pages == [sorted(names)[:4], sorted(names)[4:8], sorted(names)[8:]]
++    assert files.list_page("d", after=max(names), limit=4) == ([], False)
++    with pytest.raises(NotFound):
++        files.list_page("missing", after=None, limit=4)
++
++
++def test_owned_spaces_page_through_once_and_deletions_do_not_move_the_cursor(
++    store: SpaceStore,
++) -> None:
++    made = {store.create(ALICE, f"Board {n}").id for n in range(7)}
++    store.create(ALICE, "Other account", owner_registration="r2")
++    seen: list[str] = []
++    page, cursor = store.list_owned_page(ALICE, limit=3)
++    seen += [space.id for space in page]
++    # Deleting spaces already returned leaves the rest to come.
++    for space_id in seen[:2]:
++        store.delete(space_id)
++    while cursor is not None:
++        page, cursor = store.list_owned_page(ALICE, limit=3, after=cursor)
++        seen += [space.id for space in page]
++    assert sorted(seen) == sorted(made)
++    assert store.owns_any(ALICE) and store.owns_any(ALICE, owner_registration="r2")
++    assert not store.owns_any(BOB)
++    for bad in ("nope", 7):
++        with pytest.raises(InvalidInput):
++            store.list_owned_page(ALICE, limit=3, after=bad)  # type: ignore[arg-type]
++    with pytest.raises(InvalidInput):
++        store.list_owned_page(ALICE, limit=0)
++
++
++def test_deleting_a_users_files_empties_their_scope(store: SpaceStore) -> None:
++    files = store.user_files(ALICE)
++    files.mkdirs("spaces/one")
++    files.create_json("spaces/one/draft.json", {"n": 1})
++    store.user_files(BOB).mkdirs("shelf")
++    store.delete_user_files(ALICE)
++    with pytest.raises(NotFound):
++        files.read_json("spaces/one/draft.json")
++    with pytest.raises(NotFound):
++        files.list_paths("spaces")
++    store.delete_user_files(ALICE)
++    files.mkdirs("spaces")
++    assert files.list_paths("spaces") == []
++    assert store.user_files(BOB).list_paths("shelf") == []
++
++
++def test_exclusive_holds_against_other_threads_and_nests_in_one(
++    store: SpaceStore, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setattr(local_module, "_EXCLUSIVE_WAIT_S", 0.3)
++    monkeypatch.setattr(sql_module, "EXCLUSIVE_WAIT_S", 0.3)
++    space = store.create(ALICE, "Board")
++    files = store.space_files(space.id)
++    results: list[bool] = []
++
++    def other_thread(name: str) -> None:
++        with store.space_files(space.id).exclusive(name) as held:
++            results.append(held)
++
++    with files.exclusive("record") as held:
++        assert held
++        with files.exclusive("record") as nested:
++            assert nested
++        waiter = threading.Thread(target=other_thread, args=("record",))
++        waiter.start()
++        waiter.join()
++        other = threading.Thread(target=other_thread, args=("another",))
++        other.start()
++        other.join()
++    assert results == [False, True]
++    after = threading.Thread(target=other_thread, args=("record",))
++    after.start()
++    after.join()
++    assert results == [False, True, True]
++
++
++# ── The database store ─────────────────────────────────
++
++
++def test_tables_live_in_their_own_schema_and_leave_the_main_chain_alone(db_uri: str) -> None:
++    engine = get_or_create_engine(db_uri)
++    with engine.connect() as connection:
++        main_versions = connection.exec_driver_sql("SELECT version_num FROM alembic_version").all()
++
++    store = SqlSpaceStore(db_uri)
++    try:
++        store.create(ALICE, "Board")
++        schema = SPACES_SIDE_STORE.schema_on(engine.dialect.name)
++        inspector = inspect(engine)
++        if schema is None:
++            assert set(inspector.get_table_names()) >= _TABLES
++        else:
++            assert schema == "omx_spaces"
++            assert set(inspector.get_table_names(schema=schema)) == _TABLES
++            assert not _TABLES & set(inspector.get_table_names())
++        with engine.connect() as connection:
++            assert (
++                connection.exec_driver_sql("SELECT version_num FROM alembic_version").all()
++                == main_versions
++            )
++        assert _get_current_db_revision(engine) == _get_head_db_revision(db_uri)
++    finally:
++        clear_sql_spaces(store)
++
++
++def test_a_store_with_spaces_off_touches_nothing_until_used(tmp_path: Path) -> None:
++    db_uri = f"sqlite:///{tmp_path / 'off.db'}"
++    store = SqlSpaceStore(db_uri, maintain=False)
++    assert not (tmp_path / "off.db").exists()
++    assert store.get("f" * 32) is None
++    assert "spaces_spaces" in inspect(get_or_create_engine(db_uri)).get_table_names()
++
++
++@pytest.mark.parametrize(
++    "uri",
++    [
++        "postgresql+psycopg://user:s3cret@db.example.com:5432/omnigent",
++        "postgresql+psycopg://user@db.example.com:5432/omnigent?password=s3cret&sslmode=require",
++    ],
++)
++def test_the_location_never_shows_the_password(uri: str) -> None:
++    store = SqlSpaceStore(uri)
++    assert store.storage_location == "postgresql+psycopg://user@db.example.com:5432/omnigent"
++
++
++def test_a_file_is_kept_in_pieces_below_the_column_limit(sql_store: SqlSpaceStore) -> None:
++    files = sql_store.space_files(sql_store.create(ALICE, "Board").id)
++    files.mkdirs("code")
++    files.create_json("code/page.json", {"html": "x" * (5 * CHUNK_BYTES)})
++    with sql_store._reads("test_pieces") as session:
++        sizes = session.execute(select(func.length(SqlSpaceChunk.data))).scalars().all()
++    assert len(sizes) == 6 and max(sizes) == CHUNK_BYTES
++
++
++def test_a_file_missing_a_piece_is_corrupt(sql_store: SqlSpaceStore) -> None:
++    files = sql_store.space_files(sql_store.create(ALICE, "Board").id)
++    files.mkdirs("code")
++    files.create_json("code/page.json", {"html": "x" * (2 * CHUNK_BYTES)})
++    with sql_store._writes("test_damage") as session:
++        session.execute(delete(SqlSpaceChunk).where(SqlSpaceChunk.seq == 1))
++    with pytest.raises(CorruptData):
++        files.read_json("code/page.json")
++
++
++def test_a_deleted_tree_goes_at_once_and_its_rows_a_bounded_number_at_a_time(
++    sql_store: SqlSpaceStore, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    space = sql_store.create(ALICE, "Board")
++    files = sql_store.space_files(space.id)
++    for record in range(6):
++        files.mkdirs(f"data/cards/c{record}/s00000002")
++        for revision in range(4):
++            files.create_json(f"data/cards/c{record}/{revision:08d}.json", {"n": revision})
++    files.create_json("data/cards/c0/s00000002/00001001.json", {"n": 1001})
++    entries_before = _rows(sql_store, SqlSpaceEntry)
++
++    monkeypatch.setattr(sql_module, "TRASH_ROWS_PER_CALL", 10)
++    files.delete_tree("data/cards")
++    # Gone at once, though most of its rows remain until later steps remove them.
++    assert files.list_paths("data") == []
++    with pytest.raises(NotFound):
++        files.read_json("data/cards/c1/00000001.json")
++    assert _rows(sql_store, SqlSpaceEntry) > entries_before - 15
++
++    steps = 0
++    while sql_store._drain_trash():
++        steps += 1
++        assert steps < 50
++    assert steps > 2
++    # Only the space's root and data/ are left, and no piece of a removed file.
++    assert _rows(sql_store, SqlSpaceEntry) == 2
++    assert _rows(sql_store, SqlSpaceChunk) == 0
++    assert _rows(sql_store, SqlSpaceTrash) == 0
++
++
++def test_deletion_racing_renames_and_writes_leaves_nothing_behind(
++    sql_store: SqlSpaceStore,
++) -> None:
++    for trial in range(4):
++        space = sql_store.create(ALICE, "Board")
++        files = sql_store.space_files(space.id)
++        start = threading.Barrier(13)
++        failures: list[BaseException] = []
++
++        def rename(
++            number: int, space_id: str = space.id, barrier=start, failures=failures
++        ) -> None:
++            barrier.wait()
++            try:
++                sql_store.rename(space_id, f"Name {number}")
++            except BaseException as exc:
++                failures.append(exc)
++
++        def write(number: int, scope=files, barrier=start, failures=failures) -> None:
++            barrier.wait()
++            try:
++                scope.mkdirs(f"data/cards/c{number}")
++                scope.create_json(f"data/cards/c{number}/00000001.json", {"n": number})
++            except NotFound:
++                pass  # Deleted first: refused, as it should be.
++            except BaseException as exc:
++                failures.append(exc)
++
++        threads = [threading.Thread(target=rename, args=(n,)) for n in range(6)]
++        threads += [threading.Thread(target=write, args=(n,)) for n in range(6)]
++        for thread in threads:
++            thread.start()
++        start.wait()
++        sql_store.delete(space.id)
++        for thread in threads:
++            thread.join()
++        assert failures == [], (trial, failures)
++        assert sql_store.get(space.id) is None
++    while sql_store._drain_trash():
++        pass
++    assert _rows(sql_store, SqlSpaceEntry) == 0
++    assert _rows(sql_store, SqlSpaceChunk) == 0
++
++
++def test_a_lock_holds_for_its_whole_block_however_long(
++    sql_store: SqlSpaceStore, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """No lease runs out under a slow holder: another store on the same database waits."""
++    monkeypatch.setattr(sql_module, "EXCLUSIVE_WAIT_S", 0.2)
++    space = sql_store.create(ALICE, "Board")
++    other = SqlSpaceStore(sql_store._database_uri)
++    results: list[bool] = []
++
++    def contend() -> None:
++        with other.space_files(space.id).exclusive("record") as held:
++            results.append(held)
++
++    with sql_store.space_files(space.id).exclusive("record") as held:
++        assert held
++        for _ in range(3):
++            waiter = threading.Thread(target=contend)
++            waiter.start()
++            waiter.join()
++    assert results == [False, False, False]
++    contend()
++    assert results[-1] is True
++
++
++def test_stores_opening_one_sqlite_database_through_a_symlink_share_its_locks(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setattr(sql_module, "EXCLUSIVE_WAIT_S", 0.2)
++    real = tmp_path / "real"
++    real.mkdir()
++    (tmp_path / "alias").symlink_to(real)
++    first = SqlSpaceStore(f"sqlite:///{real / 'spaces.db'}")
++    space = first.create(ALICE, "Board")
++    second = SqlSpaceStore(f"sqlite:///{tmp_path / 'alias' / 'spaces.db'}")
++    results: list[bool] = []
++
++    def contend() -> None:
++        with second.space_files(space.id).exclusive("record") as held:
++            results.append(held)
++
++    with first.space_files(space.id).exclusive("record") as held:
++        assert held
++        waiter = threading.Thread(target=contend)
++        waiter.start()
++        waiter.join()
++    assert results == [False]
++
++
++def test_a_directory_deleted_while_mkdirs_makes_it_is_made_again(
++    sql_store: SqlSpaceStore, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    files = sql_store.space_files(sql_store.create(ALICE, "Board").id)
++    files.mkdirs("data")
++    real_insert = sql_store._insert_ignore
++    removed: list[str] = []
++
++    def insert_then_lose_it(session, model, values):  # type: ignore[no-untyped-def]
++        real_insert(session, model, values)
++        if not removed:
++            # Another writer's deletion lands between the insert and the locking read.
++            removed.append(values["name"])
++            session.execute(
++                delete(SqlSpaceEntry).where(
++                    SqlSpaceEntry.parent_id == values["parent_id"],
++                    SqlSpaceEntry.name == values["name"],
++                )
++            )
++
++    monkeypatch.setattr(sql_store, "_insert_ignore", insert_then_lose_it)
++    files.mkdirs("data/cards")
++    assert removed == ["cards"]
++    assert files.list_paths("data") == ["cards"]
++
++
++def test_other_databases_are_refused_before_anything_is_created() -> None:
++    store = SqlSpaceStore("mysql+pymysql://user@db.example.com/omnigent")
++    with pytest.raises(RuntimeError, match="PostgreSQL and SQLite"):
++        store.get("f" * 32)
++
++
++def test_another_store_on_the_same_database_sees_the_same_spaces(db_uri: str) -> None:
++    first = SqlSpaceStore(db_uri)
++    try:
++        created = first.create(ALICE, "Board")
++        first.space_files(created.id).mkdirs("code")
++        second = SqlSpaceStore(db_uri)
++        assert second.get(created.id) == created
++        assert second.space_files(created.id).list_paths("code") == []
++    finally:
++        clear_sql_spaces(first)
++
++
++def test_the_server_config_chooses_the_store(tmp_path: Path) -> None:
++    import click
++
++    from omnigent.cli import _create_space_store
++
++    database = f"sqlite:///{tmp_path / 'chosen.db'}"
++    files = _create_space_store({}, None, str(tmp_path / "spaces"), database_uri=database)
++    assert isinstance(files, LocalSpaceStore)
++    chosen = _create_space_store({"space_store": "database"}, None, database_uri=database)
++    assert isinstance(chosen, SqlSpaceStore) and chosen.storage_location == database
++    defaulted = _create_space_store({}, None, database_uri=database, default_kind="database")
++    assert isinstance(defaulted, SqlSpaceStore)
++    explicit = _create_space_store(
++        {"space_store": "files"}, None, str(tmp_path / "spaces"), default_kind="database"
++    )
++    assert isinstance(explicit, LocalSpaceStore)
++    with pytest.raises(click.ClickException, match="space_store must be"):
++        _create_space_store({"space_store": "s3"}, None, database_uri=database)
++    with pytest.raises(click.ClickException, match="needs the server's database"):
++        _create_space_store({"space_store": "database"}, None)
