@@ -65,14 +65,15 @@ A deployment can replace three pieces without forking:
 
 | Piece | Default | Interface |
 | --- | --- | --- |
-| Storage | JSON files under `<data_dir>/spaces` | `SpaceStore` (`omnigent/stores/space_store`) — space metadata plus a small create-only JSON file interface the record store is built on |
+| Storage | JSON files under `<data_dir>/spaces`; the server's database with `space_store: database` ([Database store](#database-store)) | `SpaceStore` (`omnigent/stores/space_store`) — space metadata plus a small create-only JSON file interface the record store is built on |
 | Access | owner plus grants in the `PermissionStore`, like sessions and workflows; the bundled SQL store keeps none yet, so spaces stay private to their owners | `SpaceAccess` — a viewer's `read` / `write_data` / `publish` / `manage` on a space, and the spaces shared with them |
 | Frame | sandboxed `srcdoc` iframe | the web host config's space frame, for hosts that serve spaces from an isolated origin |
 
 `create_app(space_store=..., space_access=...)` takes custom implementations; the CLI passes
 the defaults. The default store is a local directory: replicas that serve the same spaces need one shared directory that supports its
 atomic file operations (create-only `link`, `rename`) and file locks that hold across hosts
-(writers and removers of a record coordinate through them), or a shared custom store.
+(writers and removers of a record coordinate through them), or a shared store such as the
+[database store](#database-store).
 
 ### Why a document store, not the relational stores
 
@@ -97,11 +98,10 @@ action ledger, rule state, and each viewer's shelf) is a revisioned JSON documen
 - **Deployments replace it whole.** The default keeps files under `<data_dir>/spaces`; a
   deployment that stores user content elsewhere (for example in a workspace file system,
   where spaces inherit that system's permissions and quotas) implements `SpaceStore` without
-  touching the server's database. A database-backed `SpaceFiles` is a table of
-  `(scope, path, value)` rows with a unique key: `create_json` is an insert that fails on a
-  duplicate key, `list_page` an index range from `after`, `delete_tree` a delete of the rows
-  under a path, and a value over a payload column's size goes to artifact storage with the row
-  keeping its reference.
+  touching the server's database. The bundled [database store](#database-store) maps the
+  same calls onto rows with a unique key: `create_json` is an insert that fails on a
+  duplicate key, `list_page` an index range from `after`, and `delete_tree` the delete of one
+  directory row.
 - **Every read and write is bounded.** Documents are at most 32 KiB, HTML at most 1 MiB,
   collections and records are capped, and a collection pages through a numbered order of its
   records, reading a fixed number of entries per call however large it grows; a rule's
@@ -164,6 +164,65 @@ Alternatives considered:
 This is a new persistence path beside the relational stores, so it asks for a maintainer
 design review before it is relied on; the `SpaceStore` interface keeps the choice
 replaceable either way.
+
+### Database store
+
+`space_store: database` in the server config keeps spaces in the server's own database
+(`omnigent/stores/space_store/sql.py`), for a deployment whose only durable storage is its
+database: a Databricks App's local disk does not survive a restart or redeploy, so the
+Databricks App uses this store unless its config asks for files. Docker and `omnigent
+server` keep the file store unless the config selects this one. It runs on PostgreSQL and, for
+a single machine or tests, SQLite; other databases are refused before anything is created.
+Nothing moves spaces from one store to the other.
+
+The tables are a [side store](../docs/extending/side_schemas.md) named `spaces`: the schema
+`omx_spaces` on PostgreSQL, `spaces_*` tables beside the main ones on SQLite,
+with their own migration lineage, so the main `alembic_version` and the main chain never see
+them and a build without the store starts against a database that holds them. They are
+created on first use.
+
+| Table | Key | Holds |
+| --- | --- | --- |
+| `spaces_spaces` | space ID | Owner, owner registration, name, creation time; `ix_spaces_spaces_owner` (owner key, creation time, ID) pages an owner's spaces in creation order |
+| `spaces_entries` | parent directory ID, name | One row per file or directory. A directory's row carries a random ID its children use as their parent; a file's carries the ID of its pieces and its length |
+| `spaces_chunks` | file ID, piece number | A file's UTF-8 JSON, cut into pieces of at most 16,000 bytes |
+| `spaces_trash` | directory ID | Directories a deletion detached, still to be emptied |
+
+- **Scopes.** A space's files hang under a root directory named by its ID, a user's under the
+  same key the file store uses (a hash of the user ID and registration). Creating a space
+  writes its row and its root in one transaction; deleting it removes both.
+- **Paths.** A call resolves its path in one statement that joins the directories from the
+  scope's root by `(parent, name)`, the primary key, so its cost grows with the path's depth
+  (at most 32), never with what a directory holds. Names compare by code point (collation `C`
+  on PostgreSQL, SQLite's default elsewhere), so listings come back in the order the file
+  store sorts.
+- **Creates.** `create_json` share-locks every directory on the path (`FOR SHARE`; SQLite
+  serializes writers), inserts the file's row and its pieces in the same transaction, and
+  turns a duplicate key into `Conflict(reason="already_exists")`. A deletion of any of those
+  directories waits for it, and a create after the deletion finds the path gone and fails with
+  `NotFound`. `mkdirs` makes a missing directory with an insert that skips an existing one,
+  then reads it back locked, and tries again if a deletion removed it in between.
+- **Size.** The database guide keeps every column value under 16 KiB, so a file of up to
+  `MAX_FILE_BYTES` (2 MiB) takes up to 132 piece rows, written in its create's transaction
+  and read back in one ordered range. Unlike a file whose large value goes to the artifact
+  store, a create never leaves a row without its value or a value without its row, and the
+  pieces need no store but the database.
+- **Deletes.** `delete_tree` removes the one entry row (a file goes with its pieces), so the
+  whole tree disappears at once; a directory goes to `spaces_trash`, and what was under it is
+  removed later, at most 2,000 rows per call, after each deletion and on a server's first use.
+  Concurrent cleanups skip each other's directories (`SKIP LOCKED` on PostgreSQL).
+- **Locks.** `exclusive(name)` holds for exactly as long as its block runs. On PostgreSQL it
+  is a transaction-scoped advisory lock (`pg_try_advisory_xact_lock` on a hash of the scope and
+  name) in a transaction kept open for the block: it works through a transaction-mode
+  connection pooler, and a holder whose connection drops releases it. On SQLite it is one of
+  1,024 lock files in `<database>.space-locks/`, as the file store's locks are. Both wait up
+  to five seconds, as the file store does, then report the lock not held.
+
+What does not hold:
+
+- `omnigent debug migrate-accounts-to-oidc` checks only space directories, and refuses a
+  config that selects this store.
+- A space's rows are not tied to a workspace, as the file store's directories are not.
 
 ## Lifetime limits
 
