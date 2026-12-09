@@ -677,7 +677,10 @@ config sets `space_location`), so the command can refuse users who own
 spaces instead of cutting them off. A `--config` whose file sets
 `space_location` works too; pass `--no-spaces` instead for a server that
 never kept any. Without any of these it checks only this machine's default
-space directory, and warns when there is none.
+space directory, and warns when there is none. It can't check spaces kept in
+the database (`space_store: database`, the default on Databricks Apps) and
+refuses a `--config` that selects it: hand off or delete those users' spaces
+first, then run it with `--no-spaces`.
 
 For the provider-specific walkthroughs (GitHub OAuth, Google Workspace,
 generic OIDC), see

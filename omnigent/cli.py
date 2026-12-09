@@ -151,6 +151,7 @@ if TYPE_CHECKING:
     from omnigent.stores.preference_store import PreferenceStore
     from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
     from omnigent.stores.space_store.local import LocalSpaceStore
+    from omnigent.stores.space_store.sql import SqlSpaceStore
     from omnigent.update_check import _InstalledWheelInfo
 
 
@@ -1437,28 +1438,65 @@ def _space_location(
     return location
 
 
+SPACE_STORE_KINDS = ("files", "database")
+
+
+def _space_store_kind(cfg: dict[str, Any], default: str = "files") -> str:  # type: ignore[explicit-any]
+    """Which space store the config's ``space_store`` selects.
+
+    :param cfg: The server config.
+    :param default: The kind when the config sets none.
+    :returns: ``"files"`` or ``"database"``.
+    :raises click.ClickException: For any other value.
+    """
+    kind = cfg.get("space_store") or default
+    if kind not in SPACE_STORE_KINDS:
+        raise click.ClickException(
+            f"space_store must be one of {', '.join(SPACE_STORE_KINDS)}, not {kind!r}"
+        )
+    return kind
+
+
 def _create_space_store(
     cfg: dict[str, Any],  # type: ignore[explicit-any]
     config_path: str | None,
     default: str | None = None,
-) -> LocalSpaceStore:
+    *,
+    database_uri: str | None = None,
+    default_kind: str = "files",
+) -> LocalSpaceStore | SqlSpaceStore:
     """The space store ``omnigent server`` and the deploy entrypoints pass to ``create_app``.
 
-    With spaces off the store does no cleanup and touches nothing until a deleted account
-    notes its spaces' cleanup, which waits until spaces are on again.
+    ``space_store: database`` keeps spaces in the server's database, in tables of their
+    own; otherwise they are files at :func:`_space_location`. With spaces off the store
+    does no cleanup and touches nothing until a deleted account notes its spaces' cleanup,
+    which waits until spaces are on again.
 
     :param cfg: The server config.
     :param config_path: The config file it came from, or ``None``.
     :param default: Passed to :func:`_space_location`.
-    :returns: A filesystem store at the resolved location.
+    :param database_uri: The server's main database, for the database store.
+    :param default_kind: The store when the config sets no ``space_store``.
+    :returns: The configured store.
+    :raises click.ClickException: For an unknown ``space_store``, or the database store
+        without a database.
     """
     from omnigent.server.feature_flags import Feature, resolve_feature_flags
+
+    maintain = resolve_feature_flags().enabled(Feature.SPACES)
+    if _space_store_kind(cfg, default_kind) == "database":
+        if not database_uri:
+            raise click.ClickException("space_store: database needs the server's database")
+        if cfg.get("space_location"):
+            logging.getLogger(__name__).warning(
+                "space_location is ignored: space_store is database"
+            )
+        from omnigent.stores.space_store.sql import SqlSpaceStore
+
+        return SqlSpaceStore(database_uri, maintain=maintain)
     from omnigent.stores.space_store.local import LocalSpaceStore
 
-    return LocalSpaceStore(
-        _space_location(cfg, config_path, default),
-        maintain=resolve_feature_flags().enabled(Feature.SPACES),
-    )
+    return LocalSpaceStore(_space_location(cfg, config_path, default), maintain=maintain)
 
 
 def _default_artifact_location() -> str:
@@ -5351,7 +5389,7 @@ def server(
 
     memory_store = _create_memory_store(memory_backend, db_uri, cfg.get("memory"), **schema_kwargs)
     artifact_store = _create_artifact_store(art_loc)
-    space_store = _create_space_store(cfg, config_path)
+    space_store = _create_space_store(cfg, config_path, database_uri=db_uri)
 
     # Initialize the runtime with store references so workflow code
     # can access them via getter functions (get_agent_cache(), etc.).
@@ -13682,6 +13720,12 @@ def _migration_space_location(
         return space_dir
     if config_path is not None:
         cfg = _load_config(config_path)
+        if _space_store_kind(cfg) == "database":
+            raise click.UsageError(
+                "the config keeps spaces in the database (space_store: database), which "
+                "this command doesn't check: hand off or delete the spaces of the users it "
+                "remaps first, then run it with --no-spaces instead of --config"
+            )
         if cfg.get("space_location"):
             # Warns about a retired gadget_location alongside resolving the location.
             location = _space_location(cfg, config_path)
