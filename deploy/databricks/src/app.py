@@ -172,7 +172,11 @@ try:
     from omnigent.server.auth import create_auth_provider, warn_if_single_user_exposed
     from omnigent.server.managed_hosts import parse_sandbox_config
     from omnigent.server.mcp_registry import build_mcp_registry_from_env
-    from omnigent.server.server_config import config_str_list, load_server_config
+    from omnigent.server.server_config import (
+        config_str_list,
+        load_server_config,
+        resolve_config_path,
+    )
     from omnigent.util.tunnel_limits import uvicorn_tunnel_kwargs
 
     # OTel: the Databricks Apps platform auto-injects
@@ -249,6 +253,7 @@ try:
 
     from omnigent.cli import (
         _build_routing_backends,
+        _create_space_store,
         _parse_native_hook_allow_cache_seconds,
         parse_routing_settings,
     )
@@ -328,6 +333,18 @@ try:
 
             databricks_store = DatabricksConnectionStore(DB_URI, dbx_cipher)
 
+    # Spaces are opt-in here: the only space store keeps files on local disk, and an
+    # app's local disk doesn't survive a restart or redeploy.
+    space_store = None
+    if cfg.get("space_location"):
+        config_path = resolve_config_path()
+        space_store = _create_space_store(cfg, str(config_path) if config_path else None)
+        logger.warning(
+            "Spaces are kept on local disk at %s; they are lost when the app restarts "
+            "or is redeployed",
+            space_store.storage_location,
+        )
+
     app = create_app(
         host_session_recovery=True,
         agent_store=agent_store,
@@ -350,6 +367,7 @@ try:
         databricks_config=databricks_config,
         databricks_store=databricks_store,
         mcp_registry=build_mcp_registry_from_env(DB_URI),
+        space_store=space_store,
     )
 
     if __name__ == "__main__":

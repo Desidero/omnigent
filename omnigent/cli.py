@@ -146,6 +146,7 @@ if TYPE_CHECKING:
     from omnigent.server.smart_routing import LLMRoutingClient
     from omnigent.smart_routing_cli import ArmedSession
     from omnigent.spec.types import LLMConfig
+    from omnigent.stores.space_store.local import LocalSpaceStore
     from omnigent.update_check import _InstalledWheelInfo
 
 
@@ -1416,20 +1417,51 @@ def _warn_retired_gadget_location(cfg: dict[str, Any]) -> None:  # type: ignore[
         )
 
 
-def _space_location(cfg: dict[str, Any], config_path: str | None) -> str:  # type: ignore[explicit-any]
+def _space_location(
+    cfg: dict[str, Any],  # type: ignore[explicit-any]
+    config_path: str | None,
+    default: str | None = None,
+) -> str:
     """Where ``omnigent server`` keeps spaces for this config.
 
     The config's ``space_location``, relative to the config file, or the default.
 
     :param cfg: The server config, as :func:`_load_config` reads it.
     :param config_path: The config file it came from, or ``None``.
+    :param default: The location when the config sets none, e.g.
+        ``"/data/artifacts/spaces"`` for a container; ``None`` uses
+        :func:`_default_space_location`.
     :returns: e.g. ``"/srv/omnigent/spaces"``.
     """
     _warn_retired_gadget_location(cfg)
-    location = cfg.get("space_location") or _default_space_location()
+    location = cfg.get("space_location") or default or _default_space_location()
     if config_path and not Path(location).is_absolute():
         location = str(Path(config_path).parent / location)
     return location
+
+
+def _create_space_store(
+    cfg: dict[str, Any],  # type: ignore[explicit-any]
+    config_path: str | None,
+    default: str | None = None,
+) -> LocalSpaceStore:
+    """The space store ``omnigent server`` and the deploy entrypoints pass to ``create_app``.
+
+    With spaces off the store does no cleanup and touches nothing until a deleted account
+    notes its spaces' cleanup, which waits until spaces are on again.
+
+    :param cfg: The server config.
+    :param config_path: The config file it came from, or ``None``.
+    :param default: Passed to :func:`_space_location`.
+    :returns: A filesystem store at the resolved location.
+    """
+    from omnigent.server.feature_flags import Feature, resolve_feature_flags
+    from omnigent.stores.space_store.local import LocalSpaceStore
+
+    return LocalSpaceStore(
+        _space_location(cfg, config_path, default),
+        maintain=resolve_feature_flags().enabled(Feature.SPACES),
+    )
 
 
 def _default_artifact_location() -> str:
@@ -5265,16 +5297,7 @@ def server(
 
     memory_store = _create_memory_store(memory_backend, db_uri, cfg.get("memory"), **schema_kwargs)
     artifact_store = _create_artifact_store(art_loc)
-    from omnigent.stores.space_store.local import LocalSpaceStore
-
-    space_location = _space_location(cfg, config_path)
-    # With spaces off the store does no cleanup and touches nothing until a deleted account
-    # notes its spaces' cleanup, which waits until spaces are on again.
-    from omnigent.server.feature_flags import Feature, resolve_feature_flags
-
-    space_store = LocalSpaceStore(
-        space_location, maintain=resolve_feature_flags().enabled(Feature.SPACES)
-    )
+    space_store = _create_space_store(cfg, config_path)
 
     # Initialize the runtime with store references so workflow code
     # can access them via getter functions (get_agent_cache(), etc.).

@@ -278,6 +278,70 @@ def test_build_app_wires_both_routing_backends(
     assert caps.native_hook_allow_cache_seconds is None
 
 
+def _record_create_app_kwargs(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    """Let ``create_app`` run and return the keyword arguments it receives."""
+    from omnigent.server import app as server_app
+
+    create_app_kwargs: dict[str, object] = {}
+    real_create_app = server_app.create_app
+
+    def _recording_create_app(**kwargs: object) -> FastAPI:
+        create_app_kwargs.update(kwargs)
+        return real_create_app(**kwargs)
+
+    monkeypatch.setattr(server_app, "create_app", _recording_create_app)
+    return create_app_kwargs
+
+
+@pytest.mark.parametrize(
+    ("config_yaml", "features", "expected_location", "spaces_on"),
+    [
+        # A relative space_location resolves against the config file, as for the CLI.
+        ("space_location: my-spaces\n", "spaces", "my-spaces", True),
+        # Unset, spaces default into the artifact dir; with the flag off nothing is created.
+        ("{}\n", "", "artifacts/spaces", False),
+    ],
+)
+def test_build_app_passes_a_space_store(
+    _entrypoint_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    config_yaml: str,
+    features: str,
+    expected_location: str,
+    spaces_on: bool,
+) -> None:
+    from omnigent.stores.space_store.local import LocalSpaceStore
+
+    create_app_kwargs = _record_create_app_kwargs(monkeypatch)
+    monkeypatch.setenv("OMNIGENT_FEATURES", features)
+
+    app = _build_app_from_config(monkeypatch, tmp_path, config_yaml)
+
+    space_store = create_app_kwargs["space_store"]
+    assert isinstance(space_store, LocalSpaceStore)
+    location = tmp_path / expected_location
+    assert space_store.storage_location == str(location)
+    assert location.is_dir() is spaces_on
+    assert app.state.spaces_available() is spaces_on
+
+
+def test_space_default_follows_a_relative_artifact_dir(
+    _entrypoint_env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A relative ARTIFACT_DIR is relative to the working directory, not the config file."""
+    create_app_kwargs = _record_create_app_kwargs(monkeypatch)
+    working_dir = tmp_path / "workdir"
+    working_dir.mkdir()
+    monkeypatch.chdir(working_dir)
+    monkeypatch.setenv("ARTIFACT_DIR", "artifacts")
+
+    _build_app_from_config(monkeypatch, tmp_path, "{}\n")
+
+    space_store = create_app_kwargs["space_store"]
+    assert space_store.storage_location == str(working_dir / "artifacts" / "spaces")
+
+
 @pytest.mark.parametrize(
     ("cfg", "expected_timeout"),
     [

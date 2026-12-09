@@ -28,6 +28,9 @@ Configuration is via environment variables:
   ARTIFACT_DIR          Directory for the local artifact store.
                         Defaults to ``/data/artifacts`` (the volume
                         mount point used by docker-compose).
+
+Spaces are kept under the config file's ``space_location``, else in
+``<artifact dir>/spaces``, so they persist wherever the artifacts do.
   HOST, PORT            Bind address. Default ``0.0.0.0:8000``.
 """
 
@@ -307,7 +310,7 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
     them explicitly after config resolution and before store construction.
     """
     from omnigent.server.app import create_app
-    from omnigent.server.server_config import config_str_list
+    from omnigent.server.server_config import config_str_list, resolve_config_path
 
     if resolved_config is None:
         resolved_config = _resolve_config()
@@ -373,6 +376,7 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
     # built-in judge are built as a pair, not as alternatives.
     from omnigent.cli import (
         _build_routing_backends,
+        _create_space_store,
         _parse_native_hook_allow_cache_seconds,
         parse_routing_settings,
     )
@@ -463,6 +467,14 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
 
     mcp_registry = build_mcp_registry_from_env(database_url)
 
+    # Spaces: same store as `omnigent server`. The default sits in the artifact dir,
+    # the one directory every bundled deployment keeps on a persistent volume.
+    config_path = resolve_config_path()
+    space_store = _create_space_store(
+        cfg, str(config_path) if config_path else None, str(artifact_dir.resolve() / "spaces")
+    )
+    logger.info("Spaces: %s", space_store.storage_location)
+
     app = create_app(
         host_session_recovery=True,
         agent_store=agent_store,
@@ -493,6 +505,7 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
         mcp_registry=mcp_registry,
         databricks_config=databricks_config,
         databricks_store=databricks_store,
+        space_store=space_store,
     )
 
     log_capabilities(sandbox_config, github_config, github_store)
