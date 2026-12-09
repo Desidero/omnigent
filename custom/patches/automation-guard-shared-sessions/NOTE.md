@@ -1,7 +1,7 @@
 # automation-guard-shared-sessions
 
 Needs: none
-Covers: e9f6a1862cfd0c96
+Covers: e3bd081132dcd13c
 
 Automations follow the same private-session rule as orchestration: a session
 shared with edit access can't change its owner's automations. An agent in

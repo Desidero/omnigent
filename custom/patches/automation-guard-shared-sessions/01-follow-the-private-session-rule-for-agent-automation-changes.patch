@@ -41,17 +41,17 @@ Signed-off-by: Desidero <desidero@gmail.com>
  omnigent/server/routes/_agent_origin.py       |  87 +++++++
  .../server/routes/proactive_agent_admin.py    |  13 +-
  .../server/routes/proactive_agent_settings.py |  21 +-
- omnigent/server/routes/scheduled_tasks.py     |  37 +--
+ omnigent/server/routes/scheduled_tasks.py     |  39 +--
  .../test_scheduled_task_tool_dispatch.py      |  18 +-
  .../test_scheduled_tasks_routes.py            | 242 +++++++++++++++++-
  .../test_proactive_agent_settings_routes.py   |  16 ++
  tests/server/test_factory_access.py           |  60 +++++
  tests/server/test_proactive_agent_admin.py    |  15 ++
  tests/server/test_project_access_provider.py  |   3 +
- 12 files changed, 499 insertions(+), 29 deletions(-)
+ 12 files changed, 499 insertions(+), 31 deletions(-)
 
 diff --git a/docs/AUTOMATIONS.md b/docs/AUTOMATIONS.md
-index 67313d3bafefdd54eba155946baca7e052fec98a..c1a79b6d7a4427cf72bc29986c617bdaa60c143d 100644
+index 741f52066e481d0e2d65b787c0d386ee76ea7de1..1a16c2dcdc0dabfa7b34c7c2061209d0bb95026b 100644
 --- a/docs/AUTOMATIONS.md
 +++ b/docs/AUTOMATIONS.md
 @@ -175,6 +175,8 @@ prompt, host and permission settings in that request. This also applies when
@@ -332,10 +332,10 @@ index 4ae2362d5d6578cad56e2a3681b0fa6a93972ca7..0b3dfbea11ff581ef6235a9bb8671c7a
          request: Request, body: ProactiveAgentToggle
      ) -> ProactiveAgentSettings:
 diff --git a/omnigent/server/routes/scheduled_tasks.py b/omnigent/server/routes/scheduled_tasks.py
-index 929de2dd29453d58715a4a2cc3ea66d301e9764e..0ee0b90c1219c5016f18a71eb75b1908384a4783 100644
+index dbcc304771b928925370e63421b9f840a82a0640..fc2d999dcde826ff8b92a9fae996b2c6b9ae40f7 100644
 --- a/omnigent/server/routes/scheduled_tasks.py
 +++ b/omnigent/server/routes/scheduled_tasks.py
-@@ -852,6 +852,23 @@ def create_scheduled_tasks_router(
+@@ -853,6 +853,23 @@ def create_scheduled_tasks_router(
          user_id = require_user(request, auth_provider)
          return user_id if user_id is not None else RESERVED_USER_LOCAL
  
@@ -359,11 +359,12 @@ index 929de2dd29453d58715a4a2cc3ea66d301e9764e..0ee0b90c1219c5016f18a71eb75b1908
      def _scheduler(request: Request) -> Any | None:
          """The live scheduler off app state, or ``None`` if not running."""
          return getattr(request.app.state, "scheduled_task_scheduler", None)
-@@ -1661,14 +1678,7 @@ def create_scheduled_tasks_router(
+@@ -1698,15 +1715,7 @@ def create_scheduled_tasks_router(
      ) -> dict[str, Any]:
          """Create a task from *body*; a clone may copy *cloned_from*'s source copy and pause."""
          owner = _owner(request)
--        require_agent_origin(
+-        await asyncio.to_thread(
+-            require_agent_origin,
 -            request,
 -            action=_AGENT_AUTOMATION_ACTION,
 -            owner=owner,
@@ -371,23 +372,24 @@ index 929de2dd29453d58715a4a2cc3ea66d301e9764e..0ee0b90c1219c5016f18a71eb75b1908
 -            conversation_store=conversation_store,
 -            permission_store=permission_store,
 -        )
-+        _require_private_agent_origin(request, owner)
++        await asyncio.to_thread(_require_private_agent_origin, request, owner)
          await require_automation_scope(request, body.session_id, body.project_id, rrule=body.rrule)
          _reject_proactive_agent(body.agent_id)
          workflow: Workflow | None = None
-@@ -2404,6 +2414,7 @@ def create_scheduled_tasks_router(
+@@ -2489,6 +2498,7 @@ def create_scheduled_tasks_router(
          The database scheduler also returns ``run_id`` to identify the queued run.
          """
          owner = _owner(request)
-+        _require_private_agent_origin(request, owner)
++        await asyncio.to_thread(_require_private_agent_origin, request, owner)
          owner_id = None if owner == RESERVED_USER_LOCAL else owner
-         task = _require_owned(scheduled_task_id, owner_id)
+         task = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
          _refuse_timer(task)
-@@ -2453,14 +2464,7 @@ def create_scheduled_tasks_router(
+@@ -2538,15 +2548,7 @@ def create_scheduled_tasks_router(
      ) -> dict[str, Any]:
          """Update mutable fields of a task and re-sync the scheduler."""
          owner = _owner(request)
--        require_agent_origin(
+-        await asyncio.to_thread(
+-            require_agent_origin,
 -            request,
 -            action=_AGENT_AUTOMATION_ACTION,
 -            owner=owner,
@@ -395,17 +397,17 @@ index 929de2dd29453d58715a4a2cc3ea66d301e9764e..0ee0b90c1219c5016f18a71eb75b1908
 -            conversation_store=conversation_store,
 -            permission_store=permission_store,
 -        )
-+        _require_private_agent_origin(request, owner)
++        await asyncio.to_thread(_require_private_agent_origin, request, owner)
          owner_id = None if owner == RESERVED_USER_LOCAL else owner
-         stored = _require_owned(scheduled_task_id, owner_id)
+         stored = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
          await require_automation_scope(
-@@ -2824,6 +2828,7 @@ def create_scheduled_tasks_router(
-         The ownership lookup remains synchronous; remove the timer after deletion.
+@@ -2940,6 +2942,7 @@ def create_scheduled_tasks_router(
+         Remove the timer after deletion.
          """
          owner = _owner(request)
-+        _require_private_agent_origin(request, owner)
++        await asyncio.to_thread(_require_private_agent_origin, request, owner)
          owner_id = None if owner == RESERVED_USER_LOCAL else owner
-         task = _require_owned(scheduled_task_id, owner_id)
+         task = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
          await require_automation_scope(request, task.session_id, task.project_id)
 diff --git a/tests/runner/test_scheduled_task_tool_dispatch.py b/tests/runner/test_scheduled_task_tool_dispatch.py
 index aa9c494e553e27c77bb0fca00600b1ea84db720a..3697b5c2aa502ecd4f54ca7c09b33246c020dc21 100644
@@ -469,10 +471,10 @@ index aa9c494e553e27c77bb0fca00600b1ea84db720a..3697b5c2aa502ecd4f54ca7c09b33246
              raise httpx.ConnectError("server unreachable")
  
 diff --git a/tests/server/integration/test_scheduled_tasks_routes.py b/tests/server/integration/test_scheduled_tasks_routes.py
-index 30de426099e03f96142b850a15e1ccb6fcfb63f1..6a534029b6347bfeeb9e894e51b6c8ff226dd161 100644
+index 8cb90cc2d5f45c4ffaff336f92afebfe191c56d1..b3a238e2448ffbb56af243658582e6346d82a6a5 100644
 --- a/tests/server/integration/test_scheduled_tasks_routes.py
 +++ b/tests/server/integration/test_scheduled_tasks_routes.py
-@@ -36,6 +36,7 @@ from omnigent.runner.identity import (
+@@ -37,6 +37,7 @@ from omnigent.runner.identity import (
      RUNNER_TUNNEL_TOKEN_HEADER,
      token_bound_runner_id,
  )
@@ -480,7 +482,7 @@ index 30de426099e03f96142b850a15e1ccb6fcfb63f1..6a534029b6347bfeeb9e894e51b6c8ff
  from omnigent.runtime.agent_cache import AgentCache
  from omnigent.server.app import create_app
  from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ, SharingMode
-@@ -57,6 +58,9 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
+@@ -58,6 +59,9 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
  from omnigent.stores.conversation_store import (
      LOOP_TIMER_LABEL_KEY,
      LOOP_TIMER_SUPERSEDED_LABEL_KEY,
@@ -490,7 +492,7 @@ index 30de426099e03f96142b850a15e1ccb6fcfb63f1..6a534029b6347bfeeb9e894e51b6c8ff
  )
  from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
  from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
-@@ -65,6 +69,7 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
+@@ -66,6 +70,7 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
  from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
      SqlAlchemyScheduledTaskStore,
  )
@@ -498,7 +500,7 @@ index 30de426099e03f96142b850a15e1ccb6fcfb63f1..6a534029b6347bfeeb9e894e51b6c8ff
  from tests.budgets import budget
  from tests.debug_log_helpers import capture_debug_rows
  from tests.server.conftest import ControllableMockClient
-@@ -387,6 +392,7 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
+@@ -739,6 +744,7 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
      mode: str,
      expected_status: int,
  ) -> None:
@@ -506,7 +508,7 @@ index 30de426099e03f96142b850a15e1ccb6fcfb63f1..6a534029b6347bfeeb9e894e51b6c8ff
      token = "scheduled-approval-token"
      conversations = SqlAlchemyConversationStore(db_uri)
      source = conversations.create_conversation()
-@@ -437,6 +443,12 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
+@@ -789,6 +795,12 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
          assert updated.status_code == expected_status, updated.text
          stored = await auth_client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
          assert stored.json()["state"] == ("paused" if expected_status == 200 else "active")
@@ -519,7 +521,7 @@ index 30de426099e03f96142b850a15e1ccb6fcfb63f1..6a534029b6347bfeeb9e894e51b6c8ff
  
  
  async def test_automations_gate_is_checked_per_request(
-@@ -921,14 +933,26 @@ async def test_database_scheduler_accepts_a_one_time_rule(
+@@ -1273,14 +1285,26 @@ async def test_database_scheduler_accepts_a_one_time_rule(
  
  
  @pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
@@ -547,7 +549,7 @@ index 30de426099e03f96142b850a15e1ccb6fcfb63f1..6a534029b6347bfeeb9e894e51b6c8ff
      rule, fire_at = _one_time_rule_in(hours=2)
      when = datetime.fromtimestamp(fire_at, UTC)
      # The request body sys_reminder_set sends: no host or workspace, the session's own
-@@ -947,7 +971,7 @@ async def test_the_reminder_tools_request_continues_its_session(
+@@ -1299,7 +1323,7 @@ async def test_the_reminder_tools_request_continues_its_session(
              "kind": "reminder",
              "first_run_at": fire_at,
          },
@@ -556,7 +558,7 @@ index 30de426099e03f96142b850a15e1ccb6fcfb63f1..6a534029b6347bfeeb9e894e51b6c8ff
      )
      assert resp.status_code == 200, resp.text
      assert resp.json()["kind"] == "reminder"
-@@ -6667,6 +6691,11 @@ async def test_agents_cannot_reach_an_automations_permissions(
+@@ -7189,6 +7213,11 @@ async def test_agents_cannot_reach_an_automations_permissions(
      assert _task_grantees(db_uri, task_id) == ["bob@example.com"]
  
  
@@ -568,7 +570,7 @@ index 30de426099e03f96142b850a15e1ccb6fcfb63f1..6a534029b6347bfeeb9e894e51b6c8ff
  def _agent_headers(db_uri: str) -> dict[str, str]:
      """Headers of an agent tool call from a session Alice owns, on its bound runner."""
      token = "scheduled-approval-token"
-@@ -6845,6 +6874,215 @@ async def test_manual_agent_runs_preserve_the_authorized_target(
+@@ -7367,6 +7396,215 @@ async def test_manual_agent_runs_preserve_the_authorized_target(
              assert snapshot.session_id == target
  
  
