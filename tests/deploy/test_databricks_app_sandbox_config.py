@@ -382,3 +382,27 @@ def test_databricks_boot_fails_loud_on_invalid_memory_config(
     assert exit_codes == [1]
     assert expected_message in capsys.readouterr().err
     sys.modules.pop(_APP_MODULE, None)
+
+
+@pytest.mark.parametrize("configured", [True, False])
+def test_space_store_only_with_a_configured_location(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    configured: bool,
+) -> None:
+    """Spaces stay off unless the config names where to keep them: local disk is ephemeral."""
+    from omnigent.stores.space_store.local import LocalSpaceStore
+
+    exit_codes = request.getfixturevalue("boot_exit_codes")
+    location = tmp_path / "spaces"
+    config = {"space_location": str(location)} if configured else {}
+    create_app = _boot_with_config(monkeypatch, tmp_path, config)
+
+    assert exit_codes == []
+    space_store = create_app.call_args.kwargs["space_store"]
+    if configured:
+        assert isinstance(space_store, LocalSpaceStore)
+        assert space_store.storage_location == str(location)
+    else:
+        assert space_store is None
