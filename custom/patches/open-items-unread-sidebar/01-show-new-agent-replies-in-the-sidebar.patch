@@ -21,13 +21,16 @@ open_items_unread frames: after a snapshot for the sessions that have any,
 then whenever a count changes, so an idle stream stays quiet.
 
 In the web:
-- a sidebar row with such items shows a blue pill with their number;
-- the row opens the session with its Open items panel open
-  (?open-items=new), where New replies lead;
+- a sidebar row with such items shows a small blue dot after its title,
+  the size of the row's unseen-messages dot, with the number in its name
+  and tooltip; the open session's row leaves it off, since its header
+  shows them;
+- the row opens the session on its chat like any row: landing on the Open
+  items panel hid the chat, which on a phone is a sheet over it;
 - the collapsed sidebar's button, which is the phone's menu button, shows
   a blue dot while another session has some;
 - while a session's header shows, its count sets its row's count, so
-  reading a thread clears the pill at once.
+  reading a thread clears the dot at once.
 
 Not upstream yet: it follows the open items store, proposed with it;
 drop this copy once it merges.
@@ -35,7 +38,7 @@ drop this copy once it merges.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- docs/open-items.md                            |  10 +-
+ docs/open-items.md                            |  11 +-
  feature-map/open-items.md                     |   3 +-
  omnigent/server/API.md                        |  18 +++
  omnigent/server/open_items.py                 |  93 ++++++++++-
@@ -45,20 +48,20 @@ Signed-off-by: Desidero <desidero@gmail.com>
  tests/server/routes/test_open_items_routes.py |  63 ++++++++
  .../server/routes/test_session_updates_ws.py  |  33 ++++
  tests/stores/test_open_items_store.py         | 113 ++++++++++++-
- web/src/components/chat/OpenItemsUnread.tsx   |  39 ++++-
- .../components/chat/SessionItemsButton.tsx    |  19 ++-
- .../chat/StoredOpenItemsPanel.test.tsx        |  18 ++-
+ web/src/components/chat/OpenItemsUnread.tsx   |  41 ++++-
+ .../components/chat/SessionItemsButton.tsx    |   3 +
+ .../chat/StoredOpenItemsPanel.test.tsx        |  20 ++-
  web/src/hooks/SessionUpdatesProvider.tsx      |   9 ++
  web/src/hooks/useOpenItemsUnread.ts           |  45 ++++++
- web/src/lib/openItemsUnread.test.ts           |  40 +++++
- web/src/lib/openItemsUnread.ts                |  79 +++++++++
+ web/src/lib/openItemsUnread.test.ts           |  37 +++++
+ web/src/lib/openItemsUnread.ts                |  69 ++++++++
  web/src/lib/sessionUpdatesSocket.ts           |   2 +
- .../shell/Sidebar.openItemsUnread.test.tsx    |  59 +++++++
- web/src/shell/Sidebar.tsx                     |   8 +-
+ .../shell/Sidebar.openItemsUnread.test.tsx    |  69 ++++++++
+ web/src/shell/Sidebar.tsx                     |   6 +
  web/src/shell/SidebarOpenButton.test.tsx      |  32 ++++
  web/src/shell/SidebarOpenButton.tsx           |  23 ++-
  web/src/test/sidebarTestHelpers.tsx           |   2 +-
- 23 files changed, 941 insertions(+), 26 deletions(-)
+ 23 files changed, 927 insertions(+), 24 deletions(-)
  create mode 100644 omnigent/stores/open_items_migrations/open_items0005_last_agent_reply.py
  create mode 100644 web/src/hooks/useOpenItemsUnread.ts
  create mode 100644 web/src/lib/openItemsUnread.test.ts
@@ -67,23 +70,24 @@ Signed-off-by: Desidero <desidero@gmail.com>
  create mode 100644 web/src/shell/SidebarOpenButton.test.tsx
 
 diff --git a/docs/open-items.md b/docs/open-items.md
-index 0d6f05a957d28ecf061fbb2c252c12305bc4b6b3..a0d050596ef843cc5ee88de9a43f64691a34076f 100644
+index 91c419ae5f10c2b4891443d46f6fb24b38075a31..3bebb26b208d18f094016da7a65fc46db8159cb8 100644
 --- a/docs/open-items.md
 +++ b/docs/open-items.md
-@@ -191,6 +191,12 @@ stays current as the agent raises and closes them.
+@@ -193,6 +193,13 @@ stays current as the agent raises and closes them.
    your own replies count as reading the thread up to them. Threads you never
    opened nor replied to (such as items only someone else commented on) are
    never marked.
-+- **New replies in the sidebar:** a session with such items shows a blue
-+  pill with their number on its sidebar row, and opening the session from
-+  that row opens its Open items panel, where they lead. While any session
-+  but the open one has some, the collapsed sidebar's button (the phone's
-+  menu button) carries a blue dot. The counts come with the session list's
++- **New replies in the sidebar:** a session with such items shows a small
++  blue dot after its title on its sidebar row (its tooltip says how many),
++  except the open session, whose header shows them. The row opens the
++  session on its chat, as any row does; the Open items panel opens only
++  from the header. While any session but the open one has some, the
++  collapsed sidebar's button (the phone's menu button) carries a blue dot. The counts come with the session list's
 +  live updates; the open session's row follows its header.
  - **Chat-only items** keep their dismiss button; dismissals are still stored
    as the `omnigent.items_dismissed` session label, which is read for chat-only
    items and never written for stored ones.
-@@ -216,10 +222,12 @@ On a server without open items the panel reads the chat alone, exactly as
+@@ -218,10 +225,12 @@ On a server without open items the panel reads the chat alone, exactly as
  | `POST /sessions/{id}/open-items/import` | edit access | Store items written in the chat under their own labels, closed if the chat closed them. |
  | `GET /sessions/{id}/open-items/reads` | read access | When you last saw each item's thread (by label), counting your own replies. |
  | `POST /sessions/{id}/open-items/reads` | read access | Record that you saw threads up to a reply's time; a time only moves forward. |
@@ -98,14 +102,14 @@ index 0d6f05a957d28ecf061fbb2c252c12305bc4b6b3..a0d050596ef843cc5ee88de9a43f6469
  [`omnigent/server/API.md`](../omnigent/server/API.md#open-items).
  
 diff --git a/feature-map/open-items.md b/feature-map/open-items.md
-index 5bd48efc6a2115bf97437cf74eb13dd2ec0e4df0..9ab7e218109b3aaaea770ea397899ce35ddccedc 100644
+index 1ef28230eb7feca66d312e2e290c55a0807087f0..faea976f4979785278b685b9e85a3cf0ccdb2484 100644
 --- a/feature-map/open-items.md
 +++ b/feature-map/open-items.md
 @@ -19,6 +19,7 @@ A session's agent creates the questions, risks, findings and follow-ups it raise
  - `items-card`: a stored item's chip opens a card that leads with the stored item (raised time, title, a link item's URL as a link, detail, links), then the store's thread and resolution, each once, then the chat excerpt folded; a chat-only label's chip shows its chat block and offers **Record**.
- - `items-reply-in-card`: a stored item's card and its expanded panel row end with a reply box under the thread; typing saves the item's comment draft as it goes, shown under the thread as pending until the composer's send takes it along; the box never takes focus on its own and stays in view above a phone keyboard.
- - `items-unread`: per person, the server keeps when each item's thread was last seen (`…/open-items/reads`; own replies count); an agent reply after that is unread. The header button keeps its count and gains a blue dot (name and tooltip: N new replies); the panel leads with **New replies** (blue dot, bold title), offers a **New** chip and **Mark all read**, and chat chips get a blue corner dot. Expanding a row or opening the card (not a hover preview) marks it read, with a **New** rule over its new replies until it folds. Threads never opened or replied to are not marked.
-+- `items-unread-sidebar`: a sidebar row whose session has items with unread agent replies shows a blue pill with their number (`GET /v1/open-items/unread`; `open_items_unread` frames on `WS /v1/sessions/updates`) and opens the session with its Open items panel open (`?open-items=new`); the collapsed sidebar's button (phone menu button) has a blue dot while any other session has some.
+ - `items-reply-in-card`: a stored item's card and its expanded panel row end with a reply box under the thread; typing saves the item's comment draft as it goes, shown under the thread as pending until the composer's send takes it along; in a card the box comes last (after the folded chat excerpt) and stays at the card's bottom, takes focus when a mouse click or key opens or pins the card (never a hover preview, a tap, or a panel row), and Reply closes the card; the box stays in view above a phone keyboard.
+ - `items-unread`: per person, the server keeps when each item's thread was last seen (`…/open-items/reads`; own replies count); an agent reply after that is unread. The header button's count turns blue (an empty blue dot when nothing is open; name and tooltip: N new replies); the panel leads with **New replies** (blue dot, bold title), offers a **New** chip and **Mark all read**, and chat chips get a blue corner dot. Expanding a row or opening the card (not a hover preview) marks it read, with a **New** rule over its new replies until it folds. Threads never opened or replied to are not marked.
++- `items-unread-sidebar`: a sidebar row whose session has items with unread agent replies shows a small blue dot after its title (their number in its name and tooltip; `GET /v1/open-items/unread`; `open_items_unread` frames on `WS /v1/sessions/updates`), except the open session's row, whose header shows them; the row opens the session on its chat, never on the Open items panel. The collapsed sidebar's button (phone menu button) has a blue dot while any other session has some.
  - `items-comment-close`: **Comment and close**, chosen per item (beside Reply in the card and the panel row once there is a reply, the comment-mode header card, tray ✓), marks the item's heading `(closed by me)` and, before the message goes, closes it as the user with the comment as its resolution; only on stored items that are not closed.
  
  ## How to get to it (user POV)
@@ -113,8 +117,8 @@ index 5bd48efc6a2115bf97437cf74eb13dd2ec0e4df0..9ab7e218109b3aaaea770ea397899ce3
  - Store (labels under concurrency, retries, imported labels, caps, close and reopen, reply threads, list filters, session delete, the migration that drops the retired chat notes table): `tests/stores/test_open_items_store.py`. Set `OMNIGENT_TEST_DB_URI` to run it on PostgreSQL or CockroachDB.
  - Routes, permissions, the live event, `/v1/info` and the bundle header, and the runner's tool handlers through the real routes: `tests/server/routes/test_open_items_routes.py::test_the_agents_tools_raise_update_and_list_through_the_runner`.
  - Answers from comments (web): `web/src/lib/openItemAnswers.test.ts`, `web/src/hooks/useItemCommentMode.test.tsx`; the reply box under the thread: `web/src/components/blocks/ChatMarkdown.storedItems.test.tsx`, `web/src/components/chat/StoredOpenItemsPanel.test.tsx`. Human check: with an open stored item, type a reply in the box under the thread of its chip's card or its expanded panel row, tap **Reply**, close the card, and press the composer's send with nothing typed; the item moves to **Answered** with your text under it, and the badge drops by one. With **Comment and close** on, the row says **closes when sent** before sending and the item moves to **Closed** with your comment as its resolution after. On a phone, opening a card leaves the keyboard down until you tap the box, and the box stays above the keyboard.
--- Unread replies: `tests/stores/test_open_items_store.py::test_seen_threads_are_kept_per_person_and_only_move_forward`, `tests/server/routes/test_open_items_routes.py::test_each_reader_marks_threads_seen_and_their_own_replies_count`, `web/src/lib/openItemReads.test.ts`, and the panel and card tests above. Human check: reply to an item, let the agent answer it with `sys_open_items_update`; the bookmark keeps its count and gets a blue dot on its other corner, the panel lists the item under **New replies** with a blue dot, and its chip in the chat has a blue corner dot. Expand it: a **New** rule sits above the answer and the dot goes; fold it and it moves back to its group. Reload on another device or browser: no marker.
-+- Unread replies: `tests/stores/test_open_items_store.py::test_seen_threads_are_kept_per_person_and_only_move_forward`, `tests/server/routes/test_open_items_routes.py::test_each_reader_marks_threads_seen_and_their_own_replies_count`, `web/src/lib/openItemReads.test.ts`, and the panel and card tests above. Human check: reply to an item, let the agent answer it with `sys_open_items_update`; the bookmark keeps its count and gets a blue dot on its other corner, the panel lists the item under **New replies** with a blue dot, and its chip in the chat has a blue corner dot. Expand it: a **New** rule sits above the answer and the dot goes; fold it and it moves back to its group. Reload on another device or browser: no marker. Sidebar: `tests/stores/test_open_items_store.py::test_unread_counts_threads_with_agent_replies_after_each_person_last_looked`, `tests/server/routes/test_open_items_routes.py::test_unread_counts_cover_readable_sessions_and_the_updates_frames_say_what_changed`, `tests/server/routes/test_session_updates_ws.py::test_unread_agent_replies_reach_the_stream_as_counts`, `web/src/shell/Sidebar.openItemsUnread.test.tsx`. Human check: with that session not open, the agent's answer puts a blue pill with 1 on its sidebar row within seconds; on a phone the menu button has a blue dot. Tap the row: the session opens with the panel on **New replies**; expand the item and the pill goes.
+-- Unread replies: `tests/stores/test_open_items_store.py::test_seen_threads_are_kept_per_person_and_only_move_forward`, `tests/server/routes/test_open_items_routes.py::test_each_reader_marks_threads_seen_and_their_own_replies_count`, `web/src/lib/openItemReads.test.ts`, and the panel and card tests above. Human check: reply to an item, let the agent answer it with `sys_open_items_update`; the bookmark's count turns blue (no second dot), the panel lists the item under **New replies** with a blue dot, and its chip in the chat has a blue corner dot. Expand it: a **New** rule sits above the answer and the dot goes; fold it and it moves back to its group. Reload on another device or browser: no marker.
++- Unread replies: `tests/stores/test_open_items_store.py::test_seen_threads_are_kept_per_person_and_only_move_forward`, `tests/server/routes/test_open_items_routes.py::test_each_reader_marks_threads_seen_and_their_own_replies_count`, `web/src/lib/openItemReads.test.ts`, and the panel and card tests above. Human check: reply to an item, let the agent answer it with `sys_open_items_update`; the bookmark's count turns blue (no second dot), the panel lists the item under **New replies** with a blue dot, and its chip in the chat has a blue corner dot. Expand it: a **New** rule sits above the answer and the dot goes; fold it and it moves back to its group. Reload on another device or browser: no marker. Sidebar: `tests/stores/test_open_items_store.py::test_unread_counts_threads_with_agent_replies_after_each_person_last_looked`, `tests/server/routes/test_open_items_routes.py::test_unread_counts_cover_readable_sessions_and_the_updates_frames_say_what_changed`, `tests/server/routes/test_session_updates_ws.py::test_unread_agent_replies_reach_the_stream_as_counts`, `web/src/shell/Sidebar.openItemsUnread.test.tsx`. Human check: with that session not open, the agent's answer puts a small blue dot after its title on its sidebar row within seconds; on a phone the menu button has a blue dot. Tap the row: the session opens on its chat with the panel closed, and the row's dot hides while it is open; expand the item in the panel and the header's count turns back from blue.
  - Registration, the native relay and an older server: `tests/runner/test_open_items_tool_dispatch.py`, `tests/runner/test_tool_groups_surface.py`, `tests/runner/test_runner_entry.py::test_runner_keeps_open_items_tools_only_when_the_server_stores_them`.
  - Codex approval: `tests/harnesses/codex_native/app_server/test_session_profiles.py::test_the_open_items_tools_run_without_a_prompt_and_no_other_tool_is_added`.
  - Instruction text: `tests/runtime/test_prompt.py::test_stored_items_guidance_follows_the_open_items_tool_group`, `::test_stored_items_guidance_names_the_tools_and_never_strikes_labels`.
@@ -955,23 +959,21 @@ index 844a7fa7f463421baf2275be915217c7e08aee3a..ff07140ec639d42aa0814381a5e29ebd
  
  def test_the_reads_table_comes_with_the_store_and_a_downgrade_drops_it(tmp_path: Path) -> None:
 diff --git a/web/src/components/chat/OpenItemsUnread.tsx b/web/src/components/chat/OpenItemsUnread.tsx
-index e4fd489f5d158459648e53f0e418873b83b6e781..ef10eec3afe60282e0abf21952d7b78001773a8e 100644
+index fc8b0031be6292341efd535f6a558f2cad2f6e2d..d95eb97f3bd593011c1e9e2ee8e4c2110ef195eb 100644
 --- a/web/src/components/chat/OpenItemsUnread.tsx
 +++ b/web/src/components/chat/OpenItemsUnread.tsx
-@@ -1,9 +1,10 @@
- // How unread agent replies on open items look: the header button's dot, an
+@@ -1,7 +1,7 @@
+ // How unread agent replies on open items look: the header button's badge, an
 -// item row's marker, the chat chip's dot, a new reply's highlight and the
 -// panel's "New" chip. Kept in one place so the look can change without
+-// touching the read-state logic. Blue (`session-active`) is theirs: amber
 +// item row's marker, the chat chip's dot, a new reply's highlight, the
-+// panel's "New" chip, and the sidebar's row pill and button dot. Kept in one place so the look can change without
- // touching the read-state logic. Blue (`session-active`) is theirs: amber
++// panel's "New" chip, and the sidebar's row dot and button dot. Kept in one
++// place so the look can change without touching the read-state logic. Blue (`session-active`) is theirs: amber
  // already marks the latest reply's items and drafts, pink the open count.
  
-+import { ReplyIcon } from "lucide-react";
  import { cn } from "@/lib/utils";
- 
- /** "N new replies", as the header button's name and tooltip say it. */
-@@ -137,3 +138,37 @@ export function UnreadHeadingNote({ count }: { count: number }) {
+@@ -137,3 +137,38 @@ export function UnreadHeadingNote({ count }: { count: number }) {
  }
  
  export const MARK_ALL_READ_LABEL = "Mark all read";
@@ -981,8 +983,12 @@ index e4fd489f5d158459648e53f0e418873b83b6e781..ef10eec3afe60282e0abf21952d7b780
 +  return `${count} ${count === 1 ? "thread" : "threads"} with new replies`;
 +}
 +
-+/** A sidebar row's pill: how many of the session's items have new agent replies. */
-+export function SidebarUnreadPill({ count }: { count: number }) {
++/**
++ * A sidebar row's dot after the title while some of the session's items have
++ * new agent replies; how many is in its name and tooltip. The size of the
++ * row's unseen-messages dot, in the replies' blue.
++ */
++export function SidebarUnreadDot({ count }: { count: number }) {
 +  if (count === 0) return null;
 +  const text = threadsWithNewRepliesText(count);
 +  return (
@@ -991,11 +997,8 @@ index e4fd489f5d158459648e53f0e418873b83b6e781..ef10eec3afe60282e0abf21952d7b780
 +      aria-label={text}
 +      title={text}
 +      data-testid="session-row-unread"
-+      className="ml-1.5 inline-flex h-4 shrink-0 items-center gap-0.5 rounded-full bg-session-active px-1.5 text-[10px] leading-none font-semibold text-background tabular-nums"
-+    >
-+      <ReplyIcon aria-hidden="true" className="size-2.5" />
-+      {count > 9 ? "9+" : count}
-+    </span>
++      className="ml-1.5 size-1.5 shrink-0 rounded-full bg-session-active"
++    />
 +  );
 +}
 +
@@ -1010,10 +1013,10 @@ index e4fd489f5d158459648e53f0e418873b83b6e781..ef10eec3afe60282e0abf21952d7b780
 +  );
 +}
 diff --git a/web/src/components/chat/SessionItemsButton.tsx b/web/src/components/chat/SessionItemsButton.tsx
-index df0723ae142701fb92395500f6c02cb306ae278f..90692ad455de8519833ebc5454b0b65bd175df98 100644
+index df0723ae142701fb92395500f6c02cb306ae278f..ee5886b079bf684d2801b7984caa3521101abc4a 100644
 --- a/web/src/components/chat/SessionItemsButton.tsx
 +++ b/web/src/components/chat/SessionItemsButton.tsx
-@@ -19,11 +19,13 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
+@@ -19,6 +19,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
  import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
  import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
  import { useUnreadOpenItems } from "@/hooks/useOpenItemReads";
@@ -1021,14 +1024,7 @@ index df0723ae142701fb92395500f6c02cb306ae278f..90692ad455de8519833ebc5454b0b65b
  import { useItemCommentRequest } from "@/lib/itemCommentDrafts";
  import { ItemLabelIndexContext, ItemLabelSessionContext } from "@/lib/itemLabels";
  import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
- import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
--import { useSearchParams } from "@/lib/routing";
-+import { NEW_REPLIES_QUERY_VALUE, OPEN_ITEMS_QUERY_PARAM } from "@/lib/openItemsUnread";
-+import { useReplaceSearchParams, useSearchParams } from "@/lib/routing";
- import type { SessionLink } from "@/lib/sessionLinks";
- import { cn } from "@/lib/utils";
- import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
-@@ -124,9 +126,22 @@ export function SessionItemsButton({
+@@ -124,6 +125,8 @@ export function SessionItemsButton({
    const sessionId = useContext(ItemLabelSessionContext);
    const unread = useUnreadOpenItems(sessionId, useStoredOpenItems(sessionId));
    const newReplyCount = [...unread.values()].reduce((sum, count) => sum + count, 0);
@@ -1037,31 +1033,8 @@ index df0723ae142701fb92395500f6c02cb306ae278f..90692ad455de8519833ebc5454b0b65b
    const [open, setOpen] = useState(false);
    // "Show in conversation" in an item's preview jumps to a message: get out of its way.
    const [searchParams] = useSearchParams();
-+  const replaceSearchParams = useReplaceSearchParams();
-+  // A sidebar row with new replies opens the session on its panel, where they lead.
-+  const landOnNewReplies = searchParams.get(OPEN_ITEMS_QUERY_PARAM) === NEW_REPLIES_QUERY_VALUE;
-+  const shown = trackedItems(index).length > 0 || links.length > 0;
-+  useEffect(() => {
-+    if (!landOnNewReplies || !shown) return;
-+    setOpen(true);
-+    const rest = new URLSearchParams(searchParams);
-+    rest.delete(OPEN_ITEMS_QUERY_PARAM);
-+    replaceSearchParams(rest);
-+  }, [landOnNewReplies, shown, searchParams, replaceSearchParams]);
-   const jumpTarget = searchParams.get(MESSAGE_QUERY_PARAM);
-   useEffect(() => {
-     if (jumpTarget) setOpen(false);
-@@ -136,7 +151,7 @@ export function SessionItemsButton({
-   useEffect(() => {
-     if (commentRequest) setOpen(false);
-   }, [commentRequest]);
--  if (trackedItems(index).length === 0 && links.length === 0) return null;
-+  if (!shown) return null;
- 
-   const trigger = (
-     <MobileHeaderButton
 diff --git a/web/src/components/chat/StoredOpenItemsPanel.test.tsx b/web/src/components/chat/StoredOpenItemsPanel.test.tsx
-index 0504a637b0db1237f9925f76e8169c36b7408e71..93349a8971b9da43983d4c9ce0899c2e34653d66 100644
+index a8396eeb5fa67248830e12cbeecec82c86711e66..d1e1ac914f58521a15612f4911ece12309570b10 100644
 --- a/web/src/components/chat/StoredOpenItemsPanel.test.tsx
 +++ b/web/src/components/chat/StoredOpenItemsPanel.test.tsx
 @@ -33,6 +33,7 @@ import {
@@ -1089,25 +1062,27 @@ index 0504a637b0db1237f9925f76e8169c36b7408e71..93349a8971b9da43983d4c9ce0899c2e
            <TooltipProvider>
              <SessionItemsHeaderSlot sessionId="conv_1" />
              <TranscriptItems sources={sources} />
-@@ -373,6 +375,20 @@ describe("the Open items panel on a server that stores them", () => {
+@@ -374,6 +376,22 @@ describe("the Open items panel on a server that stores them", () => {
      localStorage.clear();
    });
  
-+  it("opens on New replies from a sidebar row, and gives the row the header's count", async () => {
++  it("gives the sidebar row the header's count, and never opens the panel by itself", async () => {
 +    const replies = [{ author: "agent" as const, text: "Yes, nightly", at: 1_764_100_200 }];
 +    const queryClient = renderPanel(
 +      [ITEMS],
 +      [storedItem("Q1", { replies }), storedItem("Q2")],
 +      {},
 +      { Q1: 1_764_100_100, Q2: 1_764_100_100 },
++      // A link from before rows stopped opening the panel: the chat shows, not the panel.
 +      "/c/conv_1?open-items=new",
 +    );
-+    const panel = await screen.findByTestId("session-items-panel");
-+    expect(within(panel).getByRole("button", { name: "New replies (1)" })).toBeTruthy();
-+    expect(queryClient.getQueryData(OPEN_ITEMS_UNREAD_KEY)).toEqual({ conv_1: 1 });
++    await waitFor(() =>
++      expect(queryClient.getQueryData(OPEN_ITEMS_UNREAD_KEY)).toEqual({ conv_1: 1 }),
++    );
++    expect(screen.queryByTestId("session-items-panel")).toBeNull();
 +  });
 +
-   it("adds a new-replies dot beside the count and marks a thread read when it is expanded", async () => {
+   it("turns the count blue for new replies and marks a thread read when it is expanded", async () => {
      const replies = [
        { author: "user" as const, text: "Nightly?", at: 1_764_100_100 },
 diff --git a/web/src/hooks/SessionUpdatesProvider.tsx b/web/src/hooks/SessionUpdatesProvider.tsx
@@ -1197,10 +1172,10 @@ index 0000000000000000000000000000000000000000..c8b3fec3d14d10f4f575f1134537ca50
 +}
 diff --git a/web/src/lib/openItemsUnread.test.ts b/web/src/lib/openItemsUnread.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..6a455e2668ffcc65c72fa165296f97e55f45e5da
+index 0000000000000000000000000000000000000000..797ad3e2e0f89f00b40eb85399a06cc2500858e9
 --- /dev/null
 +++ b/web/src/lib/openItemsUnread.test.ts
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,37 @@
 +import { QueryClient } from "@tanstack/react-query";
 +import { describe, expect, it } from "vitest";
 +import {
@@ -1208,7 +1183,6 @@ index 0000000000000000000000000000000000000000..6a455e2668ffcc65c72fa165296f97e5
 +  applyUnreadFrame,
 +  clearUnreadFor,
 +  othersHaveUnread,
-+  sessionPathWithUnread,
 +  showUnreadInHeader,
 +  withUnreadCounts,
 +} from "./openItemsUnread";
@@ -1233,20 +1207,18 @@ index 0000000000000000000000000000000000000000..6a455e2668ffcc65c72fa165296f97e5
 +    expect(counts()).toEqual({ a: 1 });
 +  });
 +
-+  it("tell whether another session has new replies, and where a row leads", () => {
++  it("tell whether another session has new replies", () => {
 +    expect(othersHaveUnread({ a: 1 }, "a")).toBe(false);
 +    expect(othersHaveUnread({ a: 1, b: 2 }, "a")).toBe(true);
 +    expect(othersHaveUnread(undefined, undefined)).toBe(false);
-+    expect(sessionPathWithUnread("/c/a", 0)).toBe("/c/a");
-+    expect(sessionPathWithUnread("/c/a", 2)).toBe("/c/a?open-items=new");
 +  });
 +});
 diff --git a/web/src/lib/openItemsUnread.ts b/web/src/lib/openItemsUnread.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..4ad19ada1ef9cef5ab4a8cd396d55db2a8af954b
+index 0000000000000000000000000000000000000000..721bcf615d177b9b34794a9b30d49a10f27779b2
 --- /dev/null
 +++ b/web/src/lib/openItemsUnread.ts
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,69 @@
 +// How many open items per session have agent replies the viewer has not
 +// read, for the sidebar. The updates socket sends the counts
 +// (`open_items_unread` frames), except for a session whose header is showing:
@@ -1258,10 +1230,6 @@ index 0000000000000000000000000000000000000000..4ad19ada1ef9cef5ab4a8cd396d55db2
 +export type UnreadBySession = Readonly<Record<string, number>>;
 +
 +export const OPEN_ITEMS_UNREAD_KEY = ["open-items-unread"] as const;
-+
-+/** The URL query that opens the session's Open items panel on its New replies. */
-+export const OPEN_ITEMS_QUERY_PARAM = "open-items";
-+export const NEW_REPLIES_QUERY_VALUE = "new";
 +
 +const NONE: UnreadBySession = {};
 +
@@ -1320,12 +1288,6 @@ index 0000000000000000000000000000000000000000..4ad19ada1ef9cef5ab4a8cd396d55db2
 +): boolean {
 +  return Object.entries(counts ?? NONE).some(([id, count]) => id !== exceptId && count > 0);
 +}
-+
-+/** Where a sidebar row leads: the session, on its New replies when it has some. */
-+export function sessionPathWithUnread(path: string, unread: number): string {
-+  if (unread === 0) return path;
-+  return `${path}?${OPEN_ITEMS_QUERY_PARAM}=${NEW_REPLIES_QUERY_VALUE}`;
-+}
 diff --git a/web/src/lib/sessionUpdatesSocket.ts b/web/src/lib/sessionUpdatesSocket.ts
 index 34e9700a4d3d5ce397b4e14d07ec61c50b4065bf..a14aea9449c3d96273c5a777bc38f2cd0db3d3dc 100644
 --- a/web/src/lib/sessionUpdatesSocket.ts
@@ -1341,14 +1303,14 @@ index 34e9700a4d3d5ce397b4e14d07ec61c50b4065bf..a14aea9449c3d96273c5a777bc38f2cd
    | { type: "ticket_subscriptions_reset" }
 diff --git a/web/src/shell/Sidebar.openItemsUnread.test.tsx b/web/src/shell/Sidebar.openItemsUnread.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..9e8debfb59f0480a40a05188024ac20f72efd74e
+index 0000000000000000000000000000000000000000..0a5e73c9eca296348c7f2a05db8eaa670ff3e4c2
 --- /dev/null
 +++ b/web/src/shell/Sidebar.openItemsUnread.test.tsx
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,69 @@
 +import { renderSidebar } from "@/test/sidebarTestHelpers";
 +import { conversationPage } from "@/test/sidebarMockHelpers";
 +// A sidebar row whose session has open items with agent replies the viewer
-+// hasn't read shows how many, and opens the session on its New replies.
++// hasn't read shows a dot (how many in its name), but not the open session's.
 +
 +import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 +import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1388,41 +1350,51 @@ index 0000000000000000000000000000000000000000..9e8debfb59f0480a40a05188024ac20f
 +afterEach(() => cleanup());
 +
 +describe("sidebar rows with new open-item replies", () => {
-+  it("show a count and open on the panel's New replies until they are read", async () => {
++  it("show a small blue dot, with the count in its name, until they are read", async () => {
 +    const { queryClient } = renderSidebar();
 +    expect(screen.queryByTestId("session-row-unread")).toBeNull();
 +
 +    act(() => applyUnreadFrame(queryClient, { conv_a: 2 }));
-+    const pill = await within(rowLink("Session Alpha")).findByTestId("session-row-unread");
-+    expect(pill.getAttribute("aria-label")).toBe("2 threads with new replies");
-+    expect(rowLink("Session Alpha").getAttribute("href")).toBe("/c/conv_a?open-items=new");
++    const dot = await within(rowLink("Session Alpha")).findByTestId("session-row-unread");
++    expect(dot.getAttribute("aria-label")).toBe("2 threads with new replies");
++    expect(dot.textContent).toBe("");
++    // The row opens the session's chat, never its Open items panel.
++    expect(rowLink("Session Alpha").getAttribute("href")).toBe("/c/conv_a");
 +    expect(within(rowLink("Session Beta")).queryByTestId("session-row-unread")).toBeNull();
-+    expect(rowLink("Session Beta").getAttribute("href")).toBe("/c/conv_b");
 +
 +    act(() => applyUnreadFrame(queryClient, { conv_a: 0 }));
 +    await waitFor(() => expect(screen.queryByTestId("session-row-unread")).toBeNull());
-+    expect(rowLink("Session Alpha").getAttribute("href")).toBe("/c/conv_a");
++  });
++
++  it("leave the dot off the open session's row, whose header shows it", async () => {
++    const { queryClient } = renderSidebar({
++      route: "/c/conv_a",
++      routePattern: "/c/:conversationId",
++    });
++    act(() => applyUnreadFrame(queryClient, { conv_a: 1, conv_b: 1 }));
++    await within(rowLink("Session Beta")).findByTestId("session-row-unread");
++    expect(within(rowLink("Session Alpha")).queryByTestId("session-row-unread")).toBeNull();
 +  });
 +});
 diff --git a/web/src/shell/Sidebar.tsx b/web/src/shell/Sidebar.tsx
-index d35e8c67b3e8ce3b9c14c8846748cc951104b4ac..c1c0f133fd641e953aa1ff5710cb1f74159d3a84 100644
+index d35e8c67b3e8ce3b9c14c8846748cc951104b4ac..5f5047f4e0eed6fd85dd271a17946417d01d0789 100644
 --- a/web/src/shell/Sidebar.tsx
 +++ b/web/src/shell/Sidebar.tsx
-@@ -286,6 +286,9 @@ import { consumeProjectRename, useProjectActionStore } from "./projectCommands/p
+@@ -286,6 +286,8 @@ import { consumeProjectRename, useProjectActionStore } from "./projectCommands/p
  import { ProjectRowIcon } from "./ProjectPicker";
  import { EmojiPicker } from "@/components/ProjectIconPicker";
  import { SessionStateBadge } from "@/components/SessionStateBadge";
-+import { SidebarUnreadPill } from "@/components/chat/OpenItemsUnread";
++import { SidebarUnreadDot } from "@/components/chat/OpenItemsUnread";
 +import { useSessionUnreadThreads } from "@/hooks/useOpenItemsUnread";
-+import { sessionPathWithUnread } from "@/lib/openItemsUnread";
  import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
  import { useActiveRootSessionId } from "@/hooks/useSession";
  import { stateAsOf } from "@/hooks/useSessionPullRequests";
-@@ -6999,6 +7002,8 @@ function ConversationRowImpl({
+@@ -6999,6 +7001,9 @@ function ConversationRowImpl({
      isActive,
    );
    const canMarkUnread = !unread;
-+  // Items with agent replies the viewer hasn't read: a pill, and the row opens on them.
++  // Items with agent replies the viewer hasn't read: a dot, but not on the
++  // open session's row, whose header already shows them.
 +  const unreadThreads = useSessionUnreadThreads(conversation.id);
    // Drafts share the row's trailing indicator slot, but the active session's
    // composer already makes its draft visible. Live session state wins while
@@ -1431,19 +1403,10 @@ index d35e8c67b3e8ce3b9c14c8846748cc951104b4ac..c1c0f133fd641e953aa1ff5710cb1f74
            {label}
            {hasUnseenMessages && <span className="sr-only"> (unread)</span>}
          </span>
-+        <SidebarUnreadPill count={unreadThreads} />
++        <SidebarUnreadDot count={isActive ? 0 : unreadThreads} />
        </div>
        {/* Row 2: the "Show" metadata, each part omitted when it has no value. */}
        <SessionMetaLine
-@@ -7265,7 +7271,7 @@ function ConversationRowImpl({
-     </>
-   );
- 
--  let rowHref = `/c/${conversation.id}`;
-+  let rowHref = sessionPathWithUnread(`/c/${conversation.id}`, unreadThreads);
-   if (selectionMode) rowHref = "#";
-   else if (conversation.nested_draft_source_id) {
-     rowHref = `/?sibling=${encodeURIComponent(conversation.nested_draft_source_id)}`;
 diff --git a/web/src/shell/SidebarOpenButton.test.tsx b/web/src/shell/SidebarOpenButton.test.tsx
 new file mode 100644
 index 0000000000000000000000000000000000000000..7aba52d6f4b5fc39c42453995ccc725c03ab7d4b

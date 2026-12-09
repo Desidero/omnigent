@@ -4,13 +4,13 @@ Date: Wed, 2 Dec 2026 05:31:57 +0000
 Subject: [PATCH] feat(web): reply to a stored open item under its thread
 
 A stored item's card reads as a thread: the item, then the store's
-replies. With chat-item-comments' reply box, the reply belongs right
-under that thread, before the folded chat excerpt, rather than at the end
-of the card, and the expanded panel row needs the same box instead of
-links that moved to the composer.
+replies. With chat-item-comments' reply box, the reply continues that
+thread, and the expanded panel row needs the same box instead of links
+that moved to the composer.
 
-The card puts the item's pending replies and the reply box after the
-stored thread. The expanded row in the Open items panel shows them too,
+The card puts the item's pending replies and the reply box last, after the
+stored thread and the folded chat excerpt, so the box stays pinned to the
+bottom of the card even with the excerpt expanded. The expanded row in the Open items panel shows them too,
 in place of its Comment and "Comment and close" links (its paperclip still
 takes a comment to the composer). Comment and close sits beside Reply,
 once the item has a reply to send, on a stored item that is not closed; a
@@ -24,25 +24,25 @@ drop this copy once it merges.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- docs/open-items.md                            | 23 +++++---
+ docs/open-items.md                            | 25 +++++---
  feature-map/open-items.md                     |  5 +-
- .../blocks/ChatMarkdown.storedItems.test.tsx  | 57 ++++++++++++++++++-
- web/src/components/blocks/ChatMarkdown.tsx    | 32 ++++++-----
+ .../blocks/ChatMarkdown.storedItems.test.tsx  | 64 ++++++++++++++++++-
+ web/src/components/blocks/ChatMarkdown.tsx    | 34 +++++-----
  web/src/components/chat/ItemReplyBox.tsx      |  9 ++-
- .../components/chat/ItemReplyCloseToggle.tsx  | 41 +++++++++++++
- .../chat/StoredOpenItemsPanel.test.tsx        | 44 ++++++++++----
- .../components/chat/StoredOpenItemsPanel.tsx  | 36 +++++-------
+ .../components/chat/ItemReplyCloseToggle.tsx  | 41 ++++++++++++
+ .../chat/StoredOpenItemsPanel.test.tsx        | 44 +++++++++----
+ .../components/chat/StoredOpenItemsPanel.tsx  | 36 ++++-------
  web/src/hooks/useItemCommentMode.test.tsx     |  2 +-
  web/src/hooks/useItemCommentMode.ts           |  8 +--
  web/src/lib/itemCommentDrafts.ts              |  2 -
- 11 files changed, 192 insertions(+), 67 deletions(-)
+ 11 files changed, 201 insertions(+), 69 deletions(-)
  create mode 100644 web/src/components/chat/ItemReplyCloseToggle.tsx
 
 diff --git a/docs/open-items.md b/docs/open-items.md
-index 94749c3d8a783ff32cb8018be5255c3e1f0772b6..91f41fdc333714bc50fe7f33349c9dbd1535163d 100644
+index 94749c3d8a783ff32cb8018be5255c3e1f0772b6..332a5c5c16c456be49d28abe26669c719ce733ea 100644
 --- a/docs/open-items.md
 +++ b/docs/open-items.md
-@@ -120,8 +120,14 @@ stays current as the agent raises and closes them.
+@@ -120,8 +120,15 @@ stays current as the agent raises and closes them.
    as closed by a person with the resolution "Closed from the Open items panel";
    expanded, you can write the resolution yourself, **Reopen** a closed item, or
    **Set topic**. The agent sees every change in `sys_open_items_list`.
@@ -53,21 +53,23 @@ index 94749c3d8a783ff32cb8018be5255c3e1f0772b6..91f41fdc333714bc50fe7f33349c9dbd
 +  box under the thread. What you type there is saved as you go as a comment
 +  draft on the item (closing the card or the panel keeps it) and shows under
 +  the thread as pending, **sent with your next message**; **Reply** finishes
-+  it. The composer's send takes every pending reply along with whatever you
-+  typed, or alone when you typed nothing.
++  it, and in a card also closes the card (the panel row stays open). The
++  composer's send takes every pending reply along with whatever you typed, or
++  alone when you typed nothing.
 +- **Comments join the thread:** when you send a "Comments on N
    items" message, the browser first records each stored item's comments in
    its thread (`POST …/open-items/replies`, named after the message so sending
    it again records nothing new), then sends the message as one turn: an open
-@@ -134,17 +140,18 @@ stays current as the agent raises and closes them.
+@@ -134,17 +141,19 @@ stays current as the agent raises and closes them.
    link item (as a link that opens the way the Links list does), its detail and
    links. Then come its thread from the store (your comments and the agent's
    replies, each once) and how it was closed, the resolution left out when it
 -  only repeats the last reply, and last, folded under **In the conversation**,
 -  the chat block where its label first appears in the loaded messages.
-+  only repeats the last reply, then your pending replies and the reply box,
-+  and last, folded under **In the conversation**, the chat block where its
-+  label first appears in the loaded messages.
++  only repeats the last reply, then, folded under **In the conversation**,
++  the chat block where its label first appears in the loaded messages, and
++  last your pending replies and the reply box, which stays at the bottom of
++  the card as it scrolls.
    Replies and closing sentences in the chat text are not read for it.
  - **Record:** a chip of a label written only in the chat (one the server does
    not hold, of a letter it uses) says so and offers **Record** to a person who
@@ -85,7 +87,7 @@ index 94749c3d8a783ff32cb8018be5255c3e1f0772b6..91f41fdc333714bc50fe7f33349c9dbd
    with a heading ending `(closed by me)`; just before it goes, the comment is
    recorded and the item is closed by you (`PATCH …/open-items`, `closed_by`
 diff --git a/feature-map/open-items.md b/feature-map/open-items.md
-index 4e1904b899fefe0a9ad725d54d25075e8ec5b76b..da64beac1a91f20f46921138a6b6624d8885642c 100644
+index 4e1904b899fefe0a9ad725d54d25075e8ec5b76b..fc16ad78db0e67e5048c5f971b62f3c7361487f6 100644
 --- a/feature-map/open-items.md
 +++ b/feature-map/open-items.md
 @@ -16,7 +16,8 @@ A session's agent creates the questions, risks, findings and follow-ups it raise
@@ -93,7 +95,7 @@ index 4e1904b899fefe0a9ad725d54d25075e8ec5b76b..da64beac1a91f20f46921138a6b6624d
  - `items-comment-replies`: sending a "Comments on N items" message first records each stored item's comments in its thread (once per message), so it shows answered; a failed or slow record never holds or changes the message.
  - `items-card`: a stored item's chip opens a card that leads with the stored item (raised time, title, a link item's URL as a link, detail, links), then the store's thread and resolution, each once, then the chat excerpt folded; a chat-only label's chip shows its chat block and offers **Record**.
 -- `items-comment-close`: **Comment and close**, chosen per item in comment mode (header card, tray ✓, panel row), marks the item's heading `(closed by me)` and, before the message goes, closes it as the user with the comment as its resolution; only on stored items that are not closed.
-+- `items-reply-in-card`: a stored item's card and its expanded panel row end with a reply box under the thread; typing saves the item's comment draft as it goes, shown under the thread as pending until the composer's send takes it along; the box never takes focus on its own and stays in view above a phone keyboard.
++- `items-reply-in-card`: a stored item's card and its expanded panel row end with a reply box under the thread; typing saves the item's comment draft as it goes, shown under the thread as pending until the composer's send takes it along; in a card the box comes last (after the folded chat excerpt) and stays at the card's bottom, takes focus when a mouse click or key opens or pins the card (never a hover preview, a tap, or a panel row), and Reply closes the card; the box stays in view above a phone keyboard.
 +- `items-comment-close`: **Comment and close**, chosen per item (beside Reply in the card and the panel row once there is a reply, the comment-mode header card, tray ✓), marks the item's heading `(closed by me)` and, before the message goes, closes it as the user with the comment as its resolution; only on stored items that are not closed.
  
  ## How to get to it (user POV)
@@ -108,7 +110,7 @@ index 4e1904b899fefe0a9ad725d54d25075e8ec5b76b..da64beac1a91f20f46921138a6b6624d
  - Codex approval: `tests/harnesses/codex_native/app_server/test_session_profiles.py::test_the_open_items_tools_run_without_a_prompt_and_no_other_tool_is_added`.
  - Instruction text: `tests/runtime/test_prompt.py::test_stored_items_guidance_follows_the_open_items_tool_group`, `::test_stored_items_guidance_names_the_tools_and_never_strikes_labels`.
 diff --git a/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx b/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx
-index 561d15d081ed68b90b3b3764e2f875c5b1b4a9b4..e80f2dfd95dc5923cdb2b2b3349453d23f8f14c7 100644
+index 561d15d081ed68b90b3b3764e2f875c5b1b4a9b4..785373a4dea022f20553dad62de5145719a9f37e 100644
 --- a/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx
 @@ -1,5 +1,6 @@
@@ -140,7 +142,7 @@ index 561d15d081ed68b90b3b3764e2f875c5b1b4a9b4..e80f2dfd95dc5923cdb2b2b3349453d2
  });
  
  const DEFINING: ItemLabelSource = {
-@@ -139,11 +144,59 @@ describe("a stored item's chip", () => {
+@@ -139,11 +144,66 @@ describe("a stored item's chip", () => {
      );
      const context = screen.getByTestId("item-chat-context") as HTMLDetailsElement;
      expect(context.open).toBe(false);
@@ -152,7 +154,7 @@ index 561d15d081ed68b90b3b3764e2f875c5b1b4a9b4..e80f2dfd95dc5923cdb2b2b3349453d2
      expect(context.textContent).toContain("for you to read");
    });
  
-+  it("continues the thread with a reply box, then the folded chat excerpt", async () => {
++  it("continues the thread, then the folded chat excerpt, then the reply box", async () => {
 +    const unregister = registerItemCommentComposer(SESSION_ID);
 +    const stored = storedItem("Q1", {
 +      replies: [{ author: "agent", text: "Per user, I think.", at: 1_764_100_200 }],
@@ -164,8 +166,9 @@ index 561d15d081ed68b90b3b3764e2f875c5b1b4a9b4..e80f2dfd95dc5923cdb2b2b3349453d2
 +    const thread = await screen.findByTestId("open-item-reply");
 +    const box = screen.getByRole("textbox", { name: "Reply to Q1" });
 +    const context = screen.getByTestId("item-chat-context");
-+    expect(thread.compareDocumentPosition(box) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-+    expect(box.compareDocumentPosition(context) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++    expect(thread.compareDocumentPosition(context) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++    // Last, so its sticky section stays at the card's bottom even with the excerpt expanded.
++    expect(context.compareDocumentPosition(box) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 +    expect(document.activeElement).not.toBe(box);
 +    // Comment and close shows once there is a reply to send.
 +    expect(screen.queryByRole("button", { name: "Comment and close" })).toBeNull();
@@ -173,8 +176,14 @@ index 561d15d081ed68b90b3b3764e2f875c5b1b4a9b4..e80f2dfd95dc5923cdb2b2b3349453d2
 +    fireEvent.change(box, { target: { value: "Yes, per user." } });
 +    fireEvent.click(screen.getByRole("button", { name: "Comment and close" }));
 +    fireEvent.click(screen.getByRole("button", { name: "Reply" }));
-+    const pending = screen.getByTestId("item-comment-draft");
-+    expect(pending.compareDocumentPosition(box) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++    // Reply closes the card; opened again, it lists the reply as pending above the box.
++    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Reply to Q1" })).toBeNull());
++    fireEvent.click(screen.getAllByRole("button", { name: /Show item Q1/ })[0]);
++    const pending = await screen.findByTestId("item-comment-draft");
++    const reopenedBox = screen.getByRole("textbox", { name: "Reply to Q1" });
++    expect(
++      pending.compareDocumentPosition(reopenedBox) & Node.DOCUMENT_POSITION_FOLLOWING,
++    ).toBeTruthy();
 +    expect(getItemCommentState(SESSION_ID).drafts).toMatchObject([
 +      { label: "Q1", text: "Yes, per user.", closes: true },
 +    ]);
@@ -202,10 +211,10 @@ index 561d15d081ed68b90b3b3764e2f875c5b1b4a9b4..e80f2dfd95dc5923cdb2b2b3349453d2
      const index = mergeStoredOpenItems(chatIndex(), [storedItem("Q1"), storedItem("R1")]);
      renderChip("Recap: [Q1].", index);
 diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
-index 948ce5578a0e9b6f1432bfa0dbacdb0d14640a59..b1685a818a2e2f99a9d15ff96d5c5d93f840aaa2 100644
+index 3a025f6b7d876e0e42206d66f6dfe86777106169..7fe527efb9b73e70d98843da3510f378bf4a17a5 100644
 --- a/web/src/components/blocks/ChatMarkdown.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.tsx
-@@ -81,6 +81,7 @@ import {
+@@ -89,6 +89,7 @@ import {
    useItemCommentState,
  } from "@/lib/itemCommentDrafts";
  import { ItemReplyBox, type ItemReplyBoxHandle } from "@/components/chat/ItemReplyBox";
@@ -213,23 +222,24 @@ index 948ce5578a0e9b6f1432bfa0dbacdb0d14640a59..b1685a818a2e2f99a9d15ff96d5c5d93
  import { getCurrentAuthorId } from "@/lib/identity";
  import { SessionImage } from "@/components/SessionImage";
  import { Button } from "@/components/ui/button";
-@@ -1205,7 +1206,8 @@ function RecordChatItem({ item, sessionId }: { item: ItemLabelEntry; sessionId:
+@@ -1215,8 +1216,8 @@ function RecordChatItem({ item, sessionId }: { item: ItemLabelEntry; sessionId:
   * then its replies and resolution, each once, then the chat block it came up
   * in, folded. A label only in the chat shows its defining block, the comments
   * sent on it (with the agent's reply to each) and how the chat closed it.
-- * Then this browser's pending replies and a box to write one.
-+ * This browser's pending replies and a box to write one follow a stored
-+ * item's thread, or come last.
+- * Then this browser's pending replies and a box to write one, kept at the
+- * bottom of the card as it scrolls.
++ * This browser's pending replies and a box to write one come last, so they
++ * can stay at the bottom of the card as it scrolls.
   */
- function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: () => void }) {
-   const { label, source, closedBy, comments } = item;
-@@ -1229,6 +1231,20 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
-     });
-   };
-   const replyBox = useRef<ItemReplyBoxHandle>(null);
-+  // A stored item's replies continue its thread; a chat-only label's come last.
+ function ItemLabelPreview({
+   item,
+@@ -1253,6 +1254,21 @@ function ItemLabelPreview({
+     // Before the popover's own autofocus, which then leaves focus here.
+     if (focusReply) replyBox.current?.focus({ preventScroll: true });
+   }, [focusReply]);
++  // Last in the card: a section above an expanded excerpt would scroll out of view.
 +  const reply = sessionId !== null && (canComment || itemDrafts.length > 0) && (
-+    <section aria-label="Reply" className={POPOVER_SECTION_CLASS}>
++    <section aria-label="Reply" className={cn(POPOVER_SECTION_CLASS, REPLY_SECTION_CLASS)}>
 +      <ItemReplyBox
 +        ref={replyBox}
 +        sessionId={sessionId}
@@ -237,6 +247,7 @@ index 948ce5578a0e9b6f1432bfa0dbacdb0d14640a59..b1685a818a2e2f99a9d15ff96d5c5d93
 +        title={itemCommentTitle(source.text, label)}
 +        canReply={canComment}
 +        onOpenInComposer={onClose}
++        onDone={onClose}
 +        actions={<ItemReplyCloseToggle sessionId={sessionId} label={label} />}
 +      />
 +    </section>
@@ -244,20 +255,12 @@ index 948ce5578a0e9b6f1432bfa0dbacdb0d14640a59..b1685a818a2e2f99a9d15ff96d5c5d93
    return (
      <div
        className="flex flex-col gap-2"
-@@ -1264,6 +1280,7 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
-           <StoredItemThread item={stored} messageId={source.messageId} markdown={threadMarkdown} />
-         </section>
-       )}
-+      {stored && reply}
-       {stored && (
-         <details data-testid="item-chat-context" className={POPOVER_SECTION_CLASS}>
-           <summary className="cursor-pointer text-xs text-muted-foreground">
-@@ -1339,18 +1356,7 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
+@@ -1363,19 +1379,7 @@ function ItemLabelPreview({
            )}
          </div>
        )}
 -      {sessionId !== null && (canComment || itemDrafts.length > 0) && (
--        <section aria-label="Reply" className={POPOVER_SECTION_CLASS}>
+-        <section aria-label="Reply" className={cn(POPOVER_SECTION_CLASS, REPLY_SECTION_CLASS)}>
 -          <ItemReplyBox
 -            ref={replyBox}
 -            sessionId={sessionId}
@@ -265,18 +268,19 @@ index 948ce5578a0e9b6f1432bfa0dbacdb0d14640a59..b1685a818a2e2f99a9d15ff96d5c5d93
 -            title={itemCommentTitle(source.text, label)}
 -            canReply={canComment}
 -            onOpenInComposer={onClose}
+-            onDone={onClose}
 -          />
 -        </section>
 -      )}
-+      {!stored && reply}
++      {reply}
      </div>
    );
  }
 diff --git a/web/src/components/chat/ItemReplyBox.tsx b/web/src/components/chat/ItemReplyBox.tsx
-index 587e780cd613399a44afc5faa347ff4b17fafd13..2b1a22e2118d5aea12dc1060d0cdb18df48ec94f 100644
+index e382aef50de3e713598571b1b7062ad2e9cb6f73..1c90297ff04ade6c48879b6e2915d9399f70e219 100644
 --- a/web/src/components/chat/ItemReplyBox.tsx
 +++ b/web/src/components/chat/ItemReplyBox.tsx
-@@ -148,7 +148,14 @@ export const ItemReplyBox = forwardRef<ItemReplyBoxHandle, ItemReplyBoxProps>(fu
+@@ -155,7 +155,14 @@ export const ItemReplyBox = forwardRef<ItemReplyBoxHandle, ItemReplyBoxProps>(fu
      }
      const id = editing?.id ?? newItemCommentDraftId();
      saveItemCommentDraft(sessionId, {

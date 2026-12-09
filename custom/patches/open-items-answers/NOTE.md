@@ -1,7 +1,7 @@
 # open-items-answers
 
 Needs: open-items-panel, chat-item-comments
-Covers: f708d33036a4579f
+Covers: 512f449adbd5fef9
 
 Comments on stored open items join each item's thread: just before a
 "Comments on N items" message is sent, the browser that sends it records each
@@ -31,7 +31,7 @@ item, as the user, with the comment as its resolution.
 - Each item's reply is its comments joined (an attachment-only comment names its files), cut to the store's 2,000 characters.
 - A stored item's chip preview leads with the stored record: raised time, title, the item's URL (a link item's) as a tappable link, detail and links. Then the store's replies and resolution, each once (no resolution that repeats the last reply), and none of the comments, "Agent replied" sentences or closing sentences the chat text gives; the chat block comes last, folded. A chat-only label's card is its chat block as before.
 - A chip of a chat-only label of a letter the store uses offers **Record** only where the server stores open items and the session's composer takes comments; it imports that one label under its own label. Nothing is recorded without that click.
-- A stored item's card and its expanded panel row show its pending replies and the reply box right after the store's thread (before the folded chat excerpt); the panel row has no Comment links.
+- A stored item's card shows its pending replies and the reply box last, after the store's thread and the folded chat excerpt, so the box stays at the card's bottom; its expanded panel row shows them right after the thread, has no Comment links, and its Reply keeps the row open where a card's closes.
 - Comment and close is offered per item (beside Reply once the item has a reply to send, comment-mode header card, tray toggle) only on a stored item that is not closed, never on a server without `open_items`; the default is a plain comment, a new reply follows the item's choice, and a close is never read from comment text. The tray and the panel row mark an item that sending closes.
 - A closing item's heading ends `(closed by me)`; before the message goes its reply is recorded and it is closed with `PATCH …/open-items` (`closed_by: user`, the comment as the resolution). A failed close leaves it open with its reply and says so in a toast; the message and drafts are untouched, and an undone send keeps the choice on the drafts.
 

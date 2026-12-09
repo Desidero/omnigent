@@ -1,13 +1,14 @@
 # open-items-unread-sidebar
 
 Needs: open-items-unread
-Covers: d5833a1865b6caf5
+Covers: 9efc93cee6de2471
 
 Shows, from the session list, which sessions have agent replies on open
-items you have not read. A sidebar row with such items carries a blue pill
-with their number and opens the session on its Open items panel, where they
-lead under **New replies**; the collapsed sidebar's button (the phone's menu
-button) has a blue dot while any other session has some. The server keeps
+items you have not read. A sidebar row with such items carries a small blue
+dot after its title (how many in its tooltip), left off the open session's
+row, and opens the session on its chat like any row; the collapsed
+sidebar's button (the phone's menu button) has a blue dot while any other
+session has some. The server keeps
 each item's last agent reply time in plain beside its (maybe encrypted)
 replies, records a person's own replies as reads, and counts per session in
 SQL: `GET /v1/open-items/unread` and `open_items_unread` frames on
@@ -28,8 +29,8 @@ SQL: `GET /v1/open-items/unread` and `open_items_unread` frames on
 - `GET /v1/open-items/unread` answers only sessions the caller can read, zeros included, at most 500.
 - The updates stream sends counts only after a snapshot (sessions with some) and when a count changes; a quiet stream stays quiet, and a failed count never breaks the stream.
 - The web drops a snapshot's sessions' counts until a frame restates them; while a session's header shows, its count is the row's and frames for it are ignored.
-- A row with new replies links to `/c/<id>?open-items=new`, which opens the panel once the items show and then drops the query.
-- The pill and dot use `session-active` blue and live in `OpenItemsUnread.tsx`.
+- A row with new replies shows a dot the size of its unseen-messages dot, its count only in the name and tooltip, and none on the active session's row; it links to plain `/c/<id>`, and opening a session never opens the Open items panel by itself.
+- The row dot and button dot use `session-active` blue and live in `OpenItemsUnread.tsx`.
 
 ## Key code
 
@@ -37,13 +38,13 @@ SQL: `GET /v1/open-items/unread` and `open_items_unread` frames on
 - `omnigent/stores/open_items_migrations/open_items0005_last_agent_reply.py`
 - `omnigent/server/open_items.py`: `count_unread_open_items`, `UnreadFrames`, `_readable`
 - `omnigent/server/routes/sessions/routes_core.py`: `unread_frames`
-- `web/src/lib/openItemsUnread.ts`: `applyUnreadFrame`, `clearUnreadFor`, `showUnreadInHeader`, `sessionPathWithUnread`
+- `web/src/lib/openItemsUnread.ts`: `applyUnreadFrame`, `clearUnreadFor`, `showUnreadInHeader`
 - `web/src/hooks/useOpenItemsUnread.ts`: `useSessionUnreadThreads`, `useOtherSessionsHaveUnread`, `useShowUnreadInHeader`
 - `web/src/hooks/SessionUpdatesProvider.tsx`: `open_items_unread`, `clearUnreadFor`
-- `web/src/components/chat/OpenItemsUnread.tsx`: `SidebarUnreadPill`, `SidebarButtonDot`
-- `web/src/shell/Sidebar.tsx`: `SidebarUnreadPill`, `sessionPathWithUnread`
+- `web/src/components/chat/OpenItemsUnread.tsx`: `SidebarUnreadDot`, `SidebarButtonDot`
+- `web/src/shell/Sidebar.tsx`: `SidebarUnreadDot`
 - `web/src/shell/SidebarOpenButton.tsx`: `SidebarButtonDot`
-- `web/src/components/chat/SessionItemsButton.tsx`: `landOnNewReplies`, `useShowUnreadInHeader`
+- `web/src/components/chat/SessionItemsButton.tsx`: `useShowUnreadInHeader`
 
 ## Tests
 
