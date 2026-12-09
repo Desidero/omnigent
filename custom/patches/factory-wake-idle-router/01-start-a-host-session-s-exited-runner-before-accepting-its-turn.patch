@@ -108,10 +108,10 @@ Signed-off-by: Desidero <desidero@gmail.com>
  3 files changed, 900 insertions(+), 25 deletions(-)
 
 diff --git a/feature-map/sessions.md b/feature-map/sessions.md
-index dc89af1da88bfca3aac960007f6b064e4b9e6df3..a4af793d4a0ee28886d68a795a7c6229cf7aedbb 100644
+index 8651cd75dc9ddeb0d089386a40433a2097794275..70a6e1943b17daebd484882d08cbcc4cfe650e2d 100644
 --- a/feature-map/sessions.md
 +++ b/feature-map/sessions.md
-@@ -261,6 +261,11 @@ the header menu), and each place is a separate entry point.
+@@ -265,6 +265,11 @@ the header menu), and each place is a separate entry point.
    Under **Routing**, **Receives routed events** picks the router, and under
    **Reviews changes**, the project owner can use **Add reviewer** and each
    role's **Remove** button to keep an ordered list of up to five reviewers.
@@ -122,9 +122,9 @@ index dc89af1da88bfca3aac960007f6b064e4b9e6df3..a4af793d4a0ee28886d68a795a7c6229
 +  isn't connected.
    Any selected reviewer can approve changes; tickets entering review go to the
    first listed role. Additional reviewers must be roles created by a person.
-   Removing one preserves the remaining order; removing all leaves review to the
+   Removing one preserves the remaining order. With an automatic review stage,
 diff --git a/omnigent/server/startup_inputs.py b/omnigent/server/startup_inputs.py
-index 8f698a385d5a748639d7bd6cb7cc3ff50550d7b1..417caa9ea414bbb836c567de2d99fe6d0debe73a 100644
+index c1bee9abf1b1084458eb33050d497eeb650a31db..3033aa02793998a1a34f0960f2beedb0e3f41962 100644
 --- a/omnigent/server/startup_inputs.py
 +++ b/omnigent/server/startup_inputs.py
 @@ -5,6 +5,7 @@ from __future__ import annotations
@@ -146,8 +146,8 @@ index 8f698a385d5a748639d7bd6cb7cc3ff50550d7b1..417caa9ea414bbb836c567de2d99fe6d
 +_RUNNER_WAKE_BACKOFF_CAP_S = 15 * 60.0
  
  
- def _settled_startup(conv: Conversation) -> str | None:
-@@ -295,30 +301,56 @@ async def deliver_turn_result(
+ def _feature_enabled(app: Any, feature: Feature) -> bool:
+@@ -302,30 +308,56 @@ async def deliver_turn_result(
  ) -> Literal["delivering", "saved", False] | None:
      """Save *text* as the session's next user turn and start delivering it.
  
@@ -217,7 +217,7 @@ index 8f698a385d5a748639d7bd6cb7cc3ff50550d7b1..417caa9ea414bbb836c567de2d99fe6d
          if not remote and conv.runner_id:
              liveness = await asyncio.to_thread(inputs.conversations.get_runner_liveness, conv.id)
              remote = (
-@@ -361,6 +393,34 @@ async def deliver_turn_result(
+@@ -368,6 +400,34 @@ async def deliver_turn_result(
      return "delivering" if started else None
  
  
@@ -252,7 +252,7 @@ index 8f698a385d5a748639d7bd6cb7cc3ff50550d7b1..417caa9ea414bbb836c567de2d99fe6d
  class ManagedStartupInputs:
      """Recover pending conversation items on the replica connected to their host."""
  
-@@ -377,6 +437,9 @@ class ManagedStartupInputs:
+@@ -384,6 +444,9 @@ class ManagedStartupInputs:
          self._receipt_watches: dict[tuple[int, str, str], asyncio.Task[None]] = {}
          # Sessions without a managed host, each drained by its own task while it has inputs.
          self._drains: dict[tuple[int, str], tuple[asyncio.Task[None], asyncio.Event]] = {}
@@ -262,7 +262,7 @@ index 8f698a385d5a748639d7bd6cb7cc3ff50550d7b1..417caa9ea414bbb836c567de2d99fe6d
          #: The session access the server's projects confer. Saved inputs are delivered
          #: with it, as requests are, since their senders may be projects' members.
          self.session_access: ProjectSessionAccess | None = None
-@@ -785,7 +848,7 @@ class ManagedStartupInputs:
+@@ -794,7 +857,7 @@ class ManagedStartupInputs:
                  wake.set()
                  return
              worker.cancel()
@@ -271,7 +271,7 @@ index 8f698a385d5a748639d7bd6cb7cc3ff50550d7b1..417caa9ea414bbb836c567de2d99fe6d
              return
          wake = asyncio.Event()
  
-@@ -811,7 +874,30 @@ class ManagedStartupInputs:
+@@ -822,7 +885,30 @@ class ManagedStartupInputs:
                      await asyncio.wait_for(wake.wait(), timeout=delay)
                  wake.clear()
  
@@ -303,7 +303,7 @@ index 8f698a385d5a748639d7bd6cb7cc3ff50550d7b1..417caa9ea414bbb836c567de2d99fe6d
          self._workers[key] = (connection, task, wake)
  
          def remove_worker(done: asyncio.Task[None]) -> None:
-@@ -848,6 +934,8 @@ class ManagedStartupInputs:
+@@ -865,6 +951,8 @@ class ManagedStartupInputs:
                      for conv in conversations:
                          if tunnels.get(runner_id) is not connection:
                              return
@@ -312,7 +312,7 @@ index 8f698a385d5a748639d7bd6cb7cc3ff50550d7b1..417caa9ea414bbb836c567de2d99fe6d
                          if not self.drains_here(app, conv):
                              continue
                          await restore_pending_inputs(self.conversations, conv.id)
-@@ -872,15 +960,27 @@ class ManagedStartupInputs:
+@@ -889,15 +977,27 @@ class ManagedStartupInputs:
  
          task.add_done_callback(remove_worker)
  
@@ -345,7 +345,7 @@ index 8f698a385d5a748639d7bd6cb7cc3ff50550d7b1..417caa9ea414bbb836c567de2d99fe6d
          tunnels = getattr(app.state, "tunnel_registry", None)
          return (
              conv.runner_id is not None
-@@ -888,6 +988,122 @@ class ManagedStartupInputs:
+@@ -905,6 +1005,122 @@ class ManagedStartupInputs:
              and bool(tunnels.get(conv.runner_id))
          )
  
@@ -468,7 +468,7 @@ index 8f698a385d5a748639d7bd6cb7cc3ff50550d7b1..417caa9ea414bbb836c567de2d99fe6d
      async def deliver_pending(
          self,
          app: Any,
-@@ -923,6 +1139,10 @@ class ManagedStartupInputs:
+@@ -940,6 +1156,10 @@ class ManagedStartupInputs:
                      return not conv.archived
          if not self.drains_here(app, conv):
              return False
@@ -479,7 +479,7 @@ index 8f698a385d5a748639d7bd6cb7cc3ff50550d7b1..417caa9ea414bbb836c567de2d99fe6d
          wake = asyncio.Event()
          task = asyncio.create_task(
              self._drain(
-@@ -1416,9 +1636,11 @@ class ManagedStartupInputs:
+@@ -1438,9 +1658,11 @@ class ManagedStartupInputs:
              *(task for task, _ in self._drains.values()),
              *self._deliveries.values(),
              *self._receipt_watches.values(),
@@ -492,7 +492,7 @@ index 8f698a385d5a748639d7bd6cb7cc3ff50550d7b1..417caa9ea414bbb836c567de2d99fe6d
          self._runner_workers.clear()
 +        self._runner_wakes.clear()
 diff --git a/tests/server/test_session_turn_delivery.py b/tests/server/test_session_turn_delivery.py
-index dbe2d635cef541c9bb8b7be28edb694542f830b3..e22657c1b5861642801bb4d8055b88ff5a0bb00f 100644
+index b409c77c9a0c0a850e13e1413038b85fe8704603..d2d54736652aa17985e893c7a1bf084dc93844cd 100644
 --- a/tests/server/test_session_turn_delivery.py
 +++ b/tests/server/test_session_turn_delivery.py
 @@ -4,35 +4,43 @@ with the session access projects confer."""
@@ -542,7 +542,7 @@ index dbe2d635cef541c9bb8b7be28edb694542f830b3..e22657c1b5861642801bb4d8055b88ff
  from tests._helpers.polling import poll_until_async
  from tests._helpers.statements import recorded_statements
  from tests.budgets import budget
-@@ -182,8 +190,14 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
+@@ -187,8 +195,14 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
              )
              if host_id is not None:
                  hosts.upsert_on_connect(host_id, "Remote host", "owner@example.com")
@@ -559,7 +559,7 @@ index dbe2d635cef541c9bb8b7be28edb694542f830b3..e22657c1b5861642801bb4d8055b88ff
              elsewhere.state.host_sharded = False
              with recorded_statements(db_uri) as single_server_statements:
                  assert (
-@@ -466,6 +480,538 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
+@@ -471,6 +485,538 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
              original_error.add_note(message)
  
  
@@ -1098,7 +1098,7 @@ index dbe2d635cef541c9bb8b7be28edb694542f830b3..e22657c1b5861642801bb4d8055b88ff
  @pytest.mark.asyncio
  @pytest.mark.parametrize("automatic", [None, "ticket_update"])
  @pytest.mark.parametrize("host_id", [None, "e" * 32], ids=["no-host", "reconnecting-host"])
-@@ -543,6 +1089,43 @@ async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
+@@ -548,6 +1094,43 @@ async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
          await runner.aclose()
  
  
@@ -1142,7 +1142,7 @@ index dbe2d635cef541c9bb8b7be28edb694542f830b3..e22657c1b5861642801bb4d8055b88ff
  class _Projects:
      """Project session access that gives *member* Editor access to every session."""
  
-@@ -589,6 +1172,71 @@ async def test_saved_inputs_are_delivered_with_the_access_projects_confer(
+@@ -594,6 +1177,71 @@ async def test_saved_inputs_are_delivered_with_the_access_projects_confer(
      assert seen == [("editor@example.com", levels)]
  
  
