@@ -1,7 +1,7 @@
 # side-schemas
 
 Needs: none
-Covers: 8417c10193880322
+Covers: b860ebec08407cdf
 
 Infrastructure for other series, nothing a user sees: a feature outside the
 main Alembic chain can keep its own tables as a side store, with its own
@@ -30,9 +30,10 @@ uses it yet; it adds no tables of its own.
   together migrate it once (lock on PostgreSQL and SQLite, retry on
   CockroachDB).
 - Delete isolation: a side store's cleanup runs only after the conversation
-  delete has committed. A cleanup that fails is logged, keeps that store's
-  rows and neither fails nor rolls back the delete; if the delete fails, no
-  side rows are touched.
+  delete has committed. A cleanup that fails is logged, keeps the rows its
+  committed batches had not deleted (each batch is its own transaction) and
+  neither fails nor rolls back the delete; if the delete fails, no side rows
+  are touched.
 - A store whose tables break the database guide's rules (foreign keys,
   auto-increment, JSON, enums, unbounded columns, unprefixed names) refuses
   to start.

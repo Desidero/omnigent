@@ -32,16 +32,16 @@ Not proposed upstream yet: upstream adds tables through its own chain.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- docs/extending/side_schemas.md                | 140 +++++
+ docs/extending/side_schemas.md                | 141 +++++
  omnigent/db/side_migrations/env.py            |  26 +
- omnigent/db/side_schemas.py                   | 424 +++++++++++++++
+ omnigent/db/side_schemas.py                   | 425 +++++++++++++++
  .../conversation_store/sqlalchemy_store.py    |   3 +
  tests/db/side_store_toy/__init__.py           |  81 +++
  tests/db/side_store_toy/__main__.py           |  10 +
  .../revisions/toy0001_create_notes.py         |  39 ++
  .../revisions/toy0002_add_pinned.py           |  27 +
  tests/db/test_migration_side_schemas.py       | 490 ++++++++++++++++++
- 9 files changed, 1240 insertions(+)
+ 9 files changed, 1242 insertions(+)
  create mode 100644 docs/extending/side_schemas.md
  create mode 100644 omnigent/db/side_migrations/env.py
  create mode 100644 omnigent/db/side_schemas.py
@@ -53,10 +53,10 @@ Signed-off-by: Desidero <desidero@gmail.com>
 
 diff --git a/docs/extending/side_schemas.md b/docs/extending/side_schemas.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..8880faf6bd22eb2303703219ff2ac10cb5b416f2
+index 0000000000000000000000000000000000000000..d8f92299f36b57066d9b846e7f91abe520bb597b
 --- /dev/null
 +++ b/docs/extending/side_schemas.md
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,141 @@
 +# Side stores
 +
 +A side store gives a feature its own database tables and its own Alembic
@@ -164,8 +164,9 @@ index 0000000000000000000000000000000000000000..8880faf6bd22eb2303703219ff2ac10c
 +- A store whose recorded revision this build doesn't know stops with an error
 +  on first use; the rest of the server runs.
 +- A cleanup that fails is logged and skipped: the conversation delete still
-+  succeeds, and that store keeps its rows. If the main delete fails, no
-+  cleanup runs and the side rows stay.
++  succeeds, and that store keeps the rows it had not deleted yet (each
++  transaction commits on its own). If the main delete fails, no cleanup runs
++  and the side rows stay.
 +
 +## What does not
 +
@@ -231,10 +232,10 @@ index 0000000000000000000000000000000000000000..dc59984096a8e0d1b9918703bd80651a
 +    context.run_migrations()
 diff --git a/omnigent/db/side_schemas.py b/omnigent/db/side_schemas.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..dae3a1733e1c39698e7409234b22f5eb57844016
+index 0000000000000000000000000000000000000000..5e8ff7346caec0344793c269a4befe09df8d59e7
 --- /dev/null
 +++ b/omnigent/db/side_schemas.py
-@@ -0,0 +1,424 @@
+@@ -0,0 +1,425 @@
 +"""Side stores: feature tables with a migration lineage of their own.
 +
 +A side store keeps a feature's tables apart from the main Alembic lineage in
@@ -619,7 +620,8 @@ index 0000000000000000000000000000000000000000..dae3a1733e1c39698e7409234b22f5eb
 +    """Tell every registered side store that these conversations are gone.
 +
 +    Runs after the main delete has committed and never raises: a store whose
-+    cleanup fails is logged and skipped, and keeps its rows.
++    cleanup fails is logged and skipped, and keeps the rows its committed
++    transactions had not deleted.
 +
 +    :param engine: The main database engine.
 +    :param conversation_ids: Ids of the deleted conversation and its descendants.
@@ -631,7 +633,7 @@ index 0000000000000000000000000000000000000000..dae3a1733e1c39698e7409234b22f5eb
 +            _run_cleanup(store, store.on_conversations_deleted, engine, conversation_ids)
 +        except Exception:
 +            _logger.exception(
-+                "Side store %r cleanup failed; its rows for %d deleted conversation(s) remain",
++                "Side store %r cleanup failed; rows for %d deleted conversation(s) may remain",
 +                store.name,
 +                len(conversation_ids),
 +            )
