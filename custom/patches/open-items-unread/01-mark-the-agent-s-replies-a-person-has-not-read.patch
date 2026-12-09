@@ -14,9 +14,9 @@ GET and POST /v1/sessions/{id}/open-items/reads with read access. A
 person's own reply counts as seeing the thread up to it, and an agent
 reply after that time is unread.
 
-While any item has an unread reply, the header button keeps its open count
-and gains a blue dot on the icon's other corner, which pulses once when a
-reply arrives. The panel lists those items first, under "New replies",
+While any item has an unread reply, the header button's open count turns
+blue (an empty blue dot in its place when nothing is open) and pulses once
+when a reply arrives: one badge, not a second dot beside the count. The panel lists those items first, under "New replies",
 with a dot and a bold title, adds a "New" filter chip, and offers "Mark all
 read". Their chips in the chat get a corner dot. Expanding a row or opening
 the item's card marks it read; a hover preview does not. A "New" rule then
@@ -42,12 +42,13 @@ Signed-off-by: Desidero <desidero@gmail.com>
  tests/server/routes/test_open_items_routes.py |  35 +++++
  tests/stores/test_open_items_store.py         |  71 ++++++++-
  .../blocks/ChatMarkdown.storedItems.test.tsx  |  52 ++++++-
- web/src/components/blocks/ChatMarkdown.tsx    |  41 +++++-
+ web/src/components/blocks/ChatMarkdown.tsx    |  30 +++-
  .../components/chat/OpenItemsFilterBar.tsx    |  17 ++-
+ .../components/chat/OpenItemsUnread.test.tsx  |  37 +++++
  web/src/components/chat/OpenItemsUnread.tsx   | 139 ++++++++++++++++++
  .../components/chat/SessionItemsButton.tsx    |  36 +++--
  web/src/components/chat/StoredItemThread.tsx  |  49 ++++--
- .../chat/StoredOpenItemsPanel.test.tsx        |  97 ++++++++++++
+ .../chat/StoredOpenItemsPanel.test.tsx        |  99 +++++++++++++
  .../components/chat/StoredOpenItemsPanel.tsx  |  97 ++++++++++--
  web/src/hooks/useOpenItemReads.test.tsx       |  61 ++++++++
  web/src/hooks/useOpenItemReads.ts             | 110 ++++++++++++++
@@ -56,8 +57,9 @@ Signed-off-by: Desidero <desidero@gmail.com>
  web/src/lib/openItemReads.test.ts             |  76 ++++++++++
  web/src/lib/openItemReads.ts                  |  99 +++++++++++++
  web/src/lib/openItems.ts                      |   3 +
- 24 files changed, 1285 insertions(+), 63 deletions(-)
+ 25 files changed, 1316 insertions(+), 60 deletions(-)
  create mode 100644 omnigent/stores/open_items_migrations/open_items0004_reads.py
+ create mode 100644 web/src/components/chat/OpenItemsUnread.test.tsx
  create mode 100644 web/src/components/chat/OpenItemsUnread.tsx
  create mode 100644 web/src/hooks/useOpenItemReads.test.tsx
  create mode 100644 web/src/hooks/useOpenItemReads.ts
@@ -65,7 +67,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  create mode 100644 web/src/lib/openItemReads.ts
 
 diff --git a/docs/open-items.md b/docs/open-items.md
-index 61f5a9ffd6c050244d70b8c5790926a05a3c9cd6..0d6f05a957d28ecf061fbb2c252c12305bc4b6b3 100644
+index cefa5b4b816ea00fb3eeb4ec10d1498ba4855dd7..91c419ae5f10c2b4891443d46f6fb24b38075a31 100644
 --- a/docs/open-items.md
 +++ b/docs/open-items.md
 @@ -28,7 +28,8 @@ decides whether an item is open. Agents without the tools keep writing
@@ -78,15 +80,15 @@ index 61f5a9ffd6c050244d70b8c5790926a05a3c9cd6..0d6f05a957d28ecf061fbb2c252c1230
  or a side chat starts with none, and session export and import leave them out;
  the forked transcript's labels still render as chat labels.
  
-@@ -173,6 +174,23 @@ stays current as the agent raises and closes them.
+@@ -175,6 +176,23 @@ stays current as the agent raises and closes them.
    `user`) with the comment as its resolution, cut to 2,000 characters. If the
    close fails, the item stays open with the comment and a toast says so. A
    close is never read from what a comment says.
 +- **New replies:** once you have opened an item's thread or replied to it,
 +  a later reply from the agent is new to you until you read it. While any
-+  item has one, the header button keeps its open count and gains a blue dot
-+  on the icon's other corner, which pulses once when a reply arrives; its
-+  name and tooltip say how many replies are new. In the panel those items
++  item has one, the header button's open count turns blue (an empty blue
++  dot in its place when nothing is open) and pulses once when a reply
++  arrives; its name and tooltip say how many replies are new. In the panel those items
 +  lead under **New replies** (in every grouping), each with a blue dot and a
 +  bold title, the heading says how many replies are new, and a **New** chip
 +  in the filter row keeps only them. Their chips in the chat carry a blue
@@ -102,7 +104,7 @@ index 61f5a9ffd6c050244d70b8c5790926a05a3c9cd6..0d6f05a957d28ecf061fbb2c252c1230
  - **Chat-only items** keep their dismiss button; dismissals are still stored
    as the `omnigent.items_dismissed` session label, which is read for chat-only
    items and never written for stored ones.
-@@ -196,9 +214,12 @@ On a server without open items the panel reads the chat alone, exactly as
+@@ -198,9 +216,12 @@ On a server without open items the panel reads the chat alone, exactly as
  | `PATCH /sessions/{id}/open-items` | the session's runner, or a person with edit access | Reply to, close, reopen, retitle, retopic or relink items. |
  | `POST /sessions/{id}/open-items/replies` | edit access | Record a person's replies (a `ref` makes a retry add nothing); an open item becomes answered. |
  | `POST /sessions/{id}/open-items/import` | edit access | Store items written in the chat under their own labels, closed if the chat closed them. |
@@ -117,14 +119,14 @@ index 61f5a9ffd6c050244d70b8c5790926a05a3c9cd6..0d6f05a957d28ecf061fbb2c252c1230
  [`omnigent/server/API.md`](../omnigent/server/API.md#open-items).
  
 diff --git a/feature-map/open-items.md b/feature-map/open-items.md
-index a6c7cef8906788cfbdf7ca04951955352b1065d9..5bd48efc6a2115bf97437cf74eb13dd2ec0e4df0 100644
+index 55dc0b6c70756b58adef2d8ba082bba9374fe76f..1ef28230eb7feca66d312e2e290c55a0807087f0 100644
 --- a/feature-map/open-items.md
 +++ b/feature-map/open-items.md
 @@ -18,6 +18,7 @@ A session's agent creates the questions, risks, findings and follow-ups it raise
  - `items-comment-replies`: sending a "Comments on N items" message first records each stored item's comments in its thread (once per message), so it shows answered; a failed or slow record never holds or changes the message.
  - `items-card`: a stored item's chip opens a card that leads with the stored item (raised time, title, a link item's URL as a link, detail, links), then the store's thread and resolution, each once, then the chat excerpt folded; a chat-only label's chip shows its chat block and offers **Record**.
- - `items-reply-in-card`: a stored item's card and its expanded panel row end with a reply box under the thread; typing saves the item's comment draft as it goes, shown under the thread as pending until the composer's send takes it along; the box never takes focus on its own and stays in view above a phone keyboard.
-+- `items-unread`: per person, the server keeps when each item's thread was last seen (`…/open-items/reads`; own replies count); an agent reply after that is unread. The header button keeps its count and gains a blue dot (name and tooltip: N new replies); the panel leads with **New replies** (blue dot, bold title), offers a **New** chip and **Mark all read**, and chat chips get a blue corner dot. Expanding a row or opening the card (not a hover preview) marks it read, with a **New** rule over its new replies until it folds. Threads never opened or replied to are not marked.
+ - `items-reply-in-card`: a stored item's card and its expanded panel row end with a reply box under the thread; typing saves the item's comment draft as it goes, shown under the thread as pending until the composer's send takes it along; in a card the box comes last (after the folded chat excerpt) and stays at the card's bottom, takes focus when a mouse click or key opens or pins the card (never a hover preview, a tap, or a panel row), and Reply closes the card; the box stays in view above a phone keyboard.
++- `items-unread`: per person, the server keeps when each item's thread was last seen (`…/open-items/reads`; own replies count); an agent reply after that is unread. The header button's count turns blue (an empty blue dot when nothing is open; name and tooltip: N new replies); the panel leads with **New replies** (blue dot, bold title), offers a **New** chip and **Mark all read**, and chat chips get a blue corner dot. Expanding a row or opening the card (not a hover preview) marks it read, with a **New** rule over its new replies until it folds. Threads never opened or replied to are not marked.
  - `items-comment-close`: **Comment and close**, chosen per item (beside Reply in the card and the panel row once there is a reply, the comment-mode header card, tray ✓), marks the item's heading `(closed by me)` and, before the message goes, closes it as the user with the comment as its resolution; only on stored items that are not closed.
  
  ## How to get to it (user POV)
@@ -132,7 +134,7 @@ index a6c7cef8906788cfbdf7ca04951955352b1065d9..5bd48efc6a2115bf97437cf74eb13dd2
  - Store (labels under concurrency, retries, imported labels, caps, close and reopen, reply threads, list filters, session delete, the migration that drops the retired chat notes table): `tests/stores/test_open_items_store.py`. Set `OMNIGENT_TEST_DB_URI` to run it on PostgreSQL or CockroachDB.
  - Routes, permissions, the live event, `/v1/info` and the bundle header, and the runner's tool handlers through the real routes: `tests/server/routes/test_open_items_routes.py::test_the_agents_tools_raise_update_and_list_through_the_runner`.
  - Answers from comments (web): `web/src/lib/openItemAnswers.test.ts`, `web/src/hooks/useItemCommentMode.test.tsx`; the reply box under the thread: `web/src/components/blocks/ChatMarkdown.storedItems.test.tsx`, `web/src/components/chat/StoredOpenItemsPanel.test.tsx`. Human check: with an open stored item, type a reply in the box under the thread of its chip's card or its expanded panel row, tap **Reply**, close the card, and press the composer's send with nothing typed; the item moves to **Answered** with your text under it, and the badge drops by one. With **Comment and close** on, the row says **closes when sent** before sending and the item moves to **Closed** with your comment as its resolution after. On a phone, opening a card leaves the keyboard down until you tap the box, and the box stays above the keyboard.
-+- Unread replies: `tests/stores/test_open_items_store.py::test_seen_threads_are_kept_per_person_and_only_move_forward`, `tests/server/routes/test_open_items_routes.py::test_each_reader_marks_threads_seen_and_their_own_replies_count`, `web/src/lib/openItemReads.test.ts`, and the panel and card tests above. Human check: reply to an item, let the agent answer it with `sys_open_items_update`; the bookmark keeps its count and gets a blue dot on its other corner, the panel lists the item under **New replies** with a blue dot, and its chip in the chat has a blue corner dot. Expand it: a **New** rule sits above the answer and the dot goes; fold it and it moves back to its group. Reload on another device or browser: no marker.
++- Unread replies: `tests/stores/test_open_items_store.py::test_seen_threads_are_kept_per_person_and_only_move_forward`, `tests/server/routes/test_open_items_routes.py::test_each_reader_marks_threads_seen_and_their_own_replies_count`, `web/src/lib/openItemReads.test.ts`, and the panel and card tests above. Human check: reply to an item, let the agent answer it with `sys_open_items_update`; the bookmark's count turns blue (no second dot), the panel lists the item under **New replies** with a blue dot, and its chip in the chat has a blue corner dot. Expand it: a **New** rule sits above the answer and the dot goes; fold it and it moves back to its group. Reload on another device or browser: no marker.
  - Registration, the native relay and an older server: `tests/runner/test_open_items_tool_dispatch.py`, `tests/runner/test_tool_groups_surface.py`, `tests/runner/test_runner_entry.py::test_runner_keeps_open_items_tools_only_when_the_server_stores_them`.
  - Codex approval: `tests/harnesses/codex_native/app_server/test_session_profiles.py::test_the_open_items_tools_run_without_a_prompt_and_no_other_tool_is_added`.
  - Instruction text: `tests/runtime/test_prompt.py::test_stored_items_guidance_follows_the_open_items_tool_group`, `::test_stored_items_guidance_names_the_tools_and_never_strikes_labels`.
@@ -661,7 +663,7 @@ index 0dc5ac2050eeff57a811a02ef7b16b9a1404a987..844a7fa7f463421baf2275be915217c7
 +    assert "open_items_reads" not in inspect(engine).get_table_names()
 +    assert "open_items_entries" in inspect(engine).get_table_names()
 diff --git a/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx b/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx
-index e80f2dfd95dc5923cdb2b2b3349453d23f8f14c7..c698e66510f9a958cea3ceca85b878aa6fffb5a8 100644
+index 785373a4dea022f20553dad62de5145719a9f37e..d7c2d5489b9ee251337446f22e3ebf765a3ecc45 100644
 --- a/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx
 @@ -21,7 +21,10 @@ import {
@@ -731,19 +733,19 @@ index e80f2dfd95dc5923cdb2b2b3349453d23f8f14c7..c698e66510f9a958cea3ceca85b878aa
      const mention: ItemLabelSource = {
        messageId: "resp_drafts",
 diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
-index b1685a818a2e2f99a9d15ff96d5c5d93f840aaa2..4e251d2d5e7448cc1262dafd89a0186136b44739 100644
+index 7fe527efb9b73e70d98843da3510f378bf4a17a5..e9400de52cc1adcc7034c369d93696a45b56253b 100644
 --- a/web/src/components/blocks/ChatMarkdown.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.tsx
-@@ -57,6 +57,8 @@ import {
+@@ -65,6 +65,8 @@ import {
  import { VideoPlayer, type VideoPlayerProps } from "@/components/VideoPlayer";
  import { isRemoteVideoUrl, isVideoFile } from "@/lib/video";
- import { useHoverPopover } from "@/hooks/useHoverPopover";
+ import { canHoverPreview, useHoverPopover } from "@/hooks/useHoverPopover";
 +import { useOpenItemReads, useSeenThread } from "@/hooks/useOpenItemReads";
 +import { unreadAgentReplies } from "@/lib/openItemReads";
  import { useThrottledValue } from "@/hooks/useThrottledValue";
  import { withBasePath } from "@/lib/basePath";
  import { copyText } from "@/lib/clipboard";
-@@ -89,6 +91,7 @@ import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
+@@ -97,6 +99,7 @@ import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
  import { relativeTime } from "@/lib/relativeTime";
  import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
  import { keyedAttachments } from "@/lib/blocks";
@@ -751,24 +753,21 @@ index b1685a818a2e2f99a9d15ff96d5c5d93f840aaa2..4e251d2d5e7448cc1262dafd89a01861
  import { StoredItemThread } from "@/components/chat/StoredItemThread";
  import { getCachedServerInfo } from "@/lib/capabilities";
  import {
-@@ -1209,13 +1212,24 @@ function RecordChatItem({ item, sessionId }: { item: ItemLabelEntry; sessionId:
-  * This browser's pending replies and a box to write one follow a stored
-  * item's thread, or come last.
-  */
--function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: () => void }) {
-+function ItemLabelPreview({
-+  item,
-+  onClose,
+@@ -1222,10 +1225,13 @@ function RecordChatItem({ item, sessionId }: { item: ItemLabelEntry; sessionId:
+ function ItemLabelPreview({
+   item,
+   onClose,
 +  pinned = true,
-+}: {
-+  item: ItemLabelEntry;
-+  onClose: () => void;
+   focusReply = false,
+ }: {
+   item: ItemLabelEntry;
+   onClose: () => void;
 +  /** Opened on purpose; a hover preview only looks, leaving the item unread. */
 +  pinned?: boolean;
-+}) {
-   const { label, source, closedBy, comments } = item;
-   const stored = storedItemOf(item);
-   // Only mounted inside a transcript, which always sits under a router.
+   /** Move to the reply box, for a card opened by a click where no on-screen keyboard rises. */
+   focusReply?: boolean;
+ }) {
+@@ -1235,6 +1241,8 @@ function ItemLabelPreview({
    const [, setSearchParams] = useSearchParams();
    const sessionId = useContext(ItemLabelSessionContext);
    const canComment = useCanCommentOnItems(sessionId);
@@ -777,7 +776,7 @@ index b1685a818a2e2f99a9d15ff96d5c5d93f840aaa2..4e251d2d5e7448cc1262dafd89a01861
    const { drafts } = useItemCommentState(sessionId);
    const itemDrafts = drafts.filter((draft) => draft.label === label);
    const closing = useMemo(
-@@ -1277,7 +1291,12 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
+@@ -1301,7 +1309,12 @@ function ItemLabelPreview({
        )}
        {stored && (stored.replies.length > 0 || stored.status === "closed") && (
          <section aria-label="Thread" className={POPOVER_SECTION_CLASS}>
@@ -790,26 +789,16 @@ index b1685a818a2e2f99a9d15ff96d5c5d93f840aaa2..4e251d2d5e7448cc1262dafd89a01861
 +          />
          </section>
        )}
-       {stored && reply}
-@@ -1374,7 +1393,7 @@ export function ItemLabelPopover({
-   openOnHover?: boolean;
-   children: React.ReactElement;
- }) {
--  const { open, onOpenChange, triggerProps, contentProps } = useHoverPopover(openOnHover);
-+  const { open, pinned, onOpenChange, triggerProps, contentProps } = useHoverPopover(openOnHover);
-   return (
-     <Popover open={open} onOpenChange={onOpenChange}>
-       <PopoverTrigger asChild {...triggerProps}>
-@@ -1385,7 +1404,7 @@ export function ItemLabelPopover({
-         className="max-h-[min(28rem,60vh)] w-[min(36rem,calc(100vw-2rem))] overflow-y-auto"
-         {...contentProps}
+       {stored && (
+@@ -1430,6 +1443,7 @@ export function ItemLabelPopover({
        >
--        <ItemLabelPreview item={item} onClose={() => onOpenChange(false)} />
-+        <ItemLabelPreview item={item} pinned={pinned} onClose={() => onOpenChange(false)} />
-       </PopoverContent>
-     </Popover>
-   );
-@@ -1404,9 +1423,13 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
+         <ItemLabelPreview
+           item={item}
++          pinned={pinned}
+           focusReply={pinned && replyOnClick}
+           onClose={() => onOpenChange(false)}
+         />
+@@ -1451,9 +1465,13 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
    const messageId = useContext(ItemLabelMessageContext);
    const sessionId = useContext(ItemLabelSessionContext);
    const draftCounts = useItemCommentDraftCounts(sessionId);
@@ -823,7 +812,7 @@ index b1685a818a2e2f99a9d15ff96d5c5d93f840aaa2..4e251d2d5e7448cc1262dafd89a01861
    const closed = item.closedBy !== null;
    const draftCount = draftCounts.get(label) ?? 0;
    const commentCount = item.comments.length;
-@@ -1415,17 +1438,19 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
+@@ -1462,17 +1480,19 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
      <ItemLabelPopover item={item} openOnHover>
        <button
          type="button"
@@ -906,13 +895,56 @@ index 24bf810f60dbebc8347ac396aa49c9a349298ff8..45051b5daa134b47999e754ad82b357d
          {(["open", "answered", "closed"] as OpenItemStatus[]).map((status) => (
            <FilterChip
              key={status}
+diff --git a/web/src/components/chat/OpenItemsUnread.test.tsx b/web/src/components/chat/OpenItemsUnread.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..e1ffa9ce03bf1d04d57a6af7210d0b30a3891368
+--- /dev/null
++++ b/web/src/components/chat/OpenItemsUnread.test.tsx
+@@ -0,0 +1,37 @@
++// The header button's one badge: the open count, blue while replies are new,
++// and an empty blue dot when only new replies are left.
++
++import { cleanup, render, screen } from "@testing-library/react";
++import { afterEach, describe, expect, it } from "vitest";
++import { OpenItemsBadge } from "./OpenItemsUnread";
++
++afterEach(() => cleanup());
++
++const badge = () => screen.queryByTestId("session-items-count");
++
++describe("OpenItemsBadge", () => {
++  it("shows the open count, and nothing when there is nothing to show", () => {
++    const { rerender } = render(<OpenItemsBadge openCount={3} newReplyCount={0} />);
++    expect(badge()?.textContent).toBe("3");
++    expect(badge()?.dataset.unread).toBeUndefined();
++    expect(badge()?.className).toContain("bg-primary");
++
++    rerender(<OpenItemsBadge openCount={0} newReplyCount={0} />);
++    expect(badge()).toBeNull();
++  });
++
++  it("turns the count blue while replies are new, with no second dot", () => {
++    const { container } = render(<OpenItemsBadge openCount={120} newReplyCount={2} />);
++    expect(badge()?.textContent).toBe("99+");
++    expect(badge()?.dataset.unread).toBe("true");
++    expect(badge()?.className).toContain("bg-session-active");
++    expect(container.children).toHaveLength(1);
++  });
++
++  it("is an empty blue dot when nothing is open but a reply is new", () => {
++    render(<OpenItemsBadge openCount={0} newReplyCount={1} />);
++    expect(badge()?.textContent).toBe("");
++    expect(badge()?.dataset.unread).toBe("true");
++    expect(badge()?.className).toContain("bg-session-active");
++  });
++});
 diff --git a/web/src/components/chat/OpenItemsUnread.tsx b/web/src/components/chat/OpenItemsUnread.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..e4fd489f5d158459648e53f0e418873b83b6e781
+index 0000000000000000000000000000000000000000..fc8b0031be6292341efd535f6a558f2cad2f6e2d
 --- /dev/null
 +++ b/web/src/components/chat/OpenItemsUnread.tsx
 @@ -0,0 +1,139 @@
-+// How unread agent replies on open items look: the header button's dot, an
++// How unread agent replies on open items look: the header button's badge, an
 +// item row's marker, the chat chip's dot, a new reply's highlight and the
 +// panel's "New" chip. Kept in one place so the look can change without
 +// touching the read-state logic. Blue (`session-active`) is theirs: amber
@@ -926,10 +958,11 @@ index 0000000000000000000000000000000000000000..e4fd489f5d158459648e53f0e418873b
 +}
 +
 +/**
-+ * The open-items button's badges: the open count on the icon's top right, as
-+ * always, and while any thread has agent replies the person has not read, a
-+ * blue dot on its top left, ringed in the background colour. The dot pulses
-+ * once each time the number of new replies grows.
++ * The open-items button's badge: the open count on the icon's top right,
++ * turned blue while any thread has agent replies the person has not read
++ * (an empty blue dot there when nothing is open). It pulses once each time
++ * the number of new replies grows; that number is in the button's name and
++ * tooltip.
 + */
 +export function OpenItemsBadge({
 +  openCount,
@@ -938,29 +971,28 @@ index 0000000000000000000000000000000000000000..e4fd489f5d158459648e53f0e418873b
 +  openCount: number;
 +  newReplyCount: number;
 +}) {
++  const unread = newReplyCount > 0;
++  if (openCount === 0 && !unread) return null;
 +  return (
-+    <>
-+      {newReplyCount > 0 && (
-+        <span
-+          // A new key replays the pulse.
-+          key={newReplyCount}
-+          data-testid="session-items-unread"
-+          aria-hidden="true"
-+          className="absolute -top-1.5 -left-1.5 flex size-2.5 rounded-full bg-session-active ring-2 ring-background max-md:size-3"
-+        >
-+          <span className="absolute inset-0 animate-ping rounded-full bg-session-active/70 [animation-iteration-count:1] motion-reduce:hidden" />
-+        </span>
++    <span
++      // A new key replays the pulse.
++      key={newReplyCount}
++      data-testid="session-items-count"
++      data-unread={unread ? "true" : undefined}
++      aria-hidden="true"
++      className={cn(
++        "absolute flex items-center justify-center rounded-full",
++        openCount > 0
++          ? "-top-1.5 -right-2 h-3.5 min-w-3.5 px-0.5 text-[10px] leading-none font-medium tabular-nums"
++          : "-top-1 -right-1 size-2.5 ring-2 ring-background max-md:size-3",
++        unread ? "bg-session-active text-background" : "bg-primary text-primary-foreground",
 +      )}
-+      {openCount > 0 && (
-+        <span
-+          data-testid="session-items-count"
-+          aria-hidden="true"
-+          className="absolute -top-1.5 -right-2 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-primary px-0.5 text-[10px] leading-none font-medium text-primary-foreground tabular-nums"
-+        >
-+          {openCount > 99 ? "99+" : openCount}
-+        </span>
++    >
++      {unread && (
++        <span className="absolute inset-0 animate-ping rounded-full bg-session-active/70 [animation-iteration-count:1] motion-reduce:hidden" />
 +      )}
-+    </>
++      {openCount > 0 && <span className="relative">{openCount > 99 ? "99+" : openCount}</span>}
++    </span>
 +  );
 +}
 +
@@ -1218,7 +1250,7 @@ index f5d76414a32a2917ec6d456b166d634ff76f57af..1a50029c050e7d39540b5a4b5286a86c
        )}
        {item.status === "closed" && (
 diff --git a/web/src/components/chat/StoredOpenItemsPanel.test.tsx b/web/src/components/chat/StoredOpenItemsPanel.test.tsx
-index 7931c1f8017c6f9b9d38fdfd995ebec0271c46e4..0504a637b0db1237f9925f76e8169c36b7408e71 100644
+index 7931c1f8017c6f9b9d38fdfd995ebec0271c46e4..a8396eeb5fa67248830e12cbeecec82c86711e66 100644
 --- a/web/src/components/chat/StoredOpenItemsPanel.test.tsx
 +++ b/web/src/components/chat/StoredOpenItemsPanel.test.tsx
 @@ -33,6 +33,7 @@ import {
@@ -1254,11 +1286,19 @@ index 7931c1f8017c6f9b9d38fdfd995ebec0271c46e4..0504a637b0db1237f9925f76e8169c36
    const info = (stored ? { open_items: true } : { open_items: false }) as ServerInfo;
    const sources = texts.map((text, position): ItemLabelSource => ({
      messageId: `m${position}`,
-@@ -362,6 +373,92 @@ describe("the Open items panel on a server that stores them", () => {
+@@ -104,6 +115,7 @@ function renderPanel(
+ 
+ const ITEMS = "- [Q1] **Backfill window.** Batch it?\n- [Q2] **Soft-deleted rows.** Copy or drop?";
+ const badge = () => screen.queryByTestId("session-items-count")?.textContent ?? null;
++const badgeUnread = () => screen.queryByTestId("session-items-count")?.dataset.unread === "true";
+ const openPanel = () => {
+   fireEvent.click(screen.getByTestId("session-items-trigger"));
+   return within(screen.getByTestId("session-items-panel")).getByTestId("open-items");
+@@ -362,6 +374,93 @@ describe("the Open items panel on a server that stores them", () => {
      localStorage.clear();
    });
  
-+  it("adds a new-replies dot beside the count and marks a thread read when it is expanded", async () => {
++  it("turns the count blue for new replies and marks a thread read when it is expanded", async () => {
 +    const replies = [
 +      { author: "user" as const, text: "Nightly?", at: 1_764_100_100 },
 +      { author: "agent" as const, text: "Yes, nightly", at: 1_764_100_200 },
@@ -1272,9 +1312,9 @@ index 7931c1f8017c6f9b9d38fdfd995ebec0271c46e4..0504a637b0db1237f9925f76e8169c36
 +      {},
 +      { Q1: 1_764_100_100, Q2: 1_764_100_100 },
 +    );
-+    // The open count stays; a separate dot says a reply is new.
++    // The open count stays, in blue while a reply is new: one badge, no second dot.
 +    expect(badge()).toBe("1");
-+    expect(screen.getByTestId("session-items-unread")).toBeTruthy();
++    expect(badgeUnread()).toBe(true);
 +    expect(screen.getByTestId("session-items-trigger").getAttribute("aria-label")).toBe(
 +      "Open items and links (1 open, 1 new reply)",
 +    );
@@ -1302,7 +1342,8 @@ index 7931c1f8017c6f9b9d38fdfd995ebec0271c46e4..0504a637b0db1237f9925f76e8169c36
 +      expect.stringContaining("Yes, nightly"),
 +    ]);
 +    expect(within(panel).getByTestId("open-item-new-divider")).toBeTruthy();
-+    await waitFor(() => expect(screen.queryByTestId("session-items-unread")).toBeNull());
++    await waitFor(() => expect(badgeUnread()).toBe(false));
++    expect(badge()).toBe("1");
 +    expect(within(panel).getByRole("button", { name: "New replies (1)" })).toBeTruthy();
 +    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
 +    expect([url, init.method, JSON.parse(init.body as string)]).toEqual([
@@ -1332,7 +1373,7 @@ index 7931c1f8017c6f9b9d38fdfd995ebec0271c46e4..0504a637b0db1237f9925f76e8169c36
 +      new Response(JSON.stringify({ seen: { Q1: 1_764_100_300, Q2: 1_764_100_300 } })),
 +    );
 +    fireEvent.click(within(panel).getByRole("button", { name: "Mark all read" }));
-+    await waitFor(() => expect(screen.queryByTestId("session-items-unread")).toBeNull());
++    await waitFor(() => expect(badgeUnread()).toBe(false));
 +    expect(within(panel).queryAllByTestId("open-item-unread")).toEqual([]);
 +    expect(
 +      JSON.parse((fetchMock.mock.calls[0] as [string, RequestInit])[1].body as string),

@@ -12,11 +12,15 @@ thread, the reply belongs in it, as in a comment thread on a document.
 The card (any item chip's popover) ends with a "Reply to Q2" box. What is
 typed there is saved as the item's comment draft as it is typed, the same
 draft the composer's tray holds, so closing the card (Escape, a tap
-outside) loses nothing. Reply, or Ctrl/Cmd+Enter, finishes it: the card
-lists it under the item as pending, sent with the next message, with Edit
-(back into the box) and Delete. The box never takes focus on its own, uses
-a 16px font on phones so focusing it does not zoom, and scrolls itself
-into view when focused and as a phone keyboard resizes the viewport. A
+outside) loses nothing. Reply, or Ctrl/Cmd+Enter, finishes it and closes
+the card, focus back on the chip; the card then lists it under the item as
+pending, sent with the next message, with Edit (back into the box) and
+Delete. A mouse click (or key) that opens or pins the card puts the cursor
+in the box, so a reply is one click away; a tap does not, since a phone
+keyboard would cover the card, and a hover preview never moves focus. The
+reply section stays at the bottom of a card that scrolls. The box uses a
+16px font on phones so focusing it does not zoom, and scrolls itself into
+view when focused and as a phone keyboard resizes the viewport. A
 paperclip beside Reply still opens the composer's comment mode for the
 item, which is where files, pastes and tags can go on a comment; the
 Comment button and its "C" shortcut are gone ("C" now moves to the box).
@@ -34,28 +38,28 @@ labelled-items renderer; drop this copy once it merges.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- docs/chat-item-labels.md                      |  48 ++--
- tests/e2e_ui/chat/test_item_label_chips.py    |  90 +++----
- .../blocks/ChatMarkdown.itemLabels.test.tsx   |  70 ++++-
- web/src/components/blocks/ChatMarkdown.tsx    |  92 ++-----
- web/src/components/chat/ItemReplyBox.test.tsx | 163 ++++++++++++
- web/src/components/chat/ItemReplyBox.tsx      | 248 ++++++++++++++++++
+ docs/chat-item-labels.md                      |  52 ++--
+ tests/e2e_ui/chat/test_item_label_chips.py    |  93 +++---
+ .../blocks/ChatMarkdown.itemLabels.test.tsx   | 125 ++++++++-
+ web/src/components/blocks/ChatMarkdown.tsx    | 150 +++++-----
+ web/src/components/chat/ItemReplyBox.test.tsx | 188 +++++++++++++
+ web/src/components/chat/ItemReplyBox.tsx      | 264 ++++++++++++++++++
  .../composer/ItemCommentTray.test.tsx         |  39 +--
  .../components/composer/ItemCommentTray.tsx   |  94 +------
  web/src/hooks/useItemCommentMode.test.tsx     |  34 ---
  web/src/hooks/useItemCommentMode.ts           |  23 +-
  web/src/lib/itemCommentDrafts.ts              |   5 +
- web/src/pages/ChatPage.composer.test.tsx      |  62 +----
+ web/src/pages/ChatPage.composer.test.tsx      |  62 +---
  web/src/pages/ChatPage.tsx                    |  34 +--
- 13 files changed, 601 insertions(+), 401 deletions(-)
+ 13 files changed, 757 insertions(+), 406 deletions(-)
  create mode 100644 web/src/components/chat/ItemReplyBox.test.tsx
  create mode 100644 web/src/components/chat/ItemReplyBox.tsx
 
 diff --git a/docs/chat-item-labels.md b/docs/chat-item-labels.md
-index dffbf892fc99a75f9d41490cf57d98ce62a72ea0..eeb5ec4c278d4ef2cf3ce57ff88aa8d164db08ca 100644
+index dffbf892fc99a75f9d41490cf57d98ce62a72ea0..4c80ece535ed8465974ff340f8011f573d48eb51 100644
 --- a/docs/chat-item-labels.md
 +++ b/docs/chat-item-labels.md
-@@ -59,33 +59,35 @@ you or the agent write them.
+@@ -59,33 +59,39 @@ you or the agent write them.
  
  ## Comment on items
  
@@ -80,14 +84,18 @@ index dffbf892fc99a75f9d41490cf57d98ce62a72ea0..eeb5ec4c278d4ef2cf3ce57ff88aa8d1
 -   typed it sends just the drafts. The tray's own **Send N comments** button
 -   does the same, also from comment mode. It queues like any message while the
 -   agent is busy, and a failed or cancelled send puts the drafts back.
-+   its own defining message). Its card ends with a **Reply to Q2…** box; it
-+   never takes focus by itself, so on a phone the keyboard stays down until
-+   you tap it, and the card keeps the box in view above the keyboard.
++   its own defining message). Its card ends with a **Reply to Q2…** box that
++   stays at the bottom of the card while the card scrolls. A mouse click (or
++   the keyboard) that opens the card, or pins a hover preview, puts the
++   cursor in the box; a tap leaves it alone, so on a phone the keyboard stays
++   down until you tap the box, and the card keeps the box in view above the
++   keyboard. A hover preview never moves focus.
 +2. Type the reply. It is saved as you type, as a comment draft on that item,
 +   so closing the card (Escape, or a tap outside) keeps it. **Reply** (or
-+   Ctrl/⌘+Enter) finishes it: the card lists it under the item as pending,
-+   **sent with your next message**, with **Edit** (back into the box) and
-+   **Delete** (with Undo). Enter adds a line.
++   Ctrl/⌘+Enter) finishes it and closes the card, with focus back on the
++   chip. Opened again, the card lists it under the item as pending, **sent
++   with your next message**, with **Edit** (back into the box) and **Delete**
++   (with Undo). Enter adds a line.
 +3. To attach files, paste, or tag files and sessions in a comment, use the
 +   paperclip beside **Reply**: the card closes and the composer switches to
 +   comment mode for that item. A card there names the item, and whatever you
@@ -115,7 +123,7 @@ index dffbf892fc99a75f9d41490cf57d98ce62a72ea0..eeb5ec4c278d4ef2cf3ce57ff88aa8d1
  The message is plain markdown that the agent is instructed to answer item by
  item:
 diff --git a/tests/e2e_ui/chat/test_item_label_chips.py b/tests/e2e_ui/chat/test_item_label_chips.py
-index 7769081c819bb117c0b84140f0f3f9d151e9791c..9b57954ee0843f67054c5cb6a125995b51ffeefa 100644
+index 7769081c819bb117c0b84140f0f3f9d151e9791c..2d17a0d34a5389e8a0e72f3a5c5c2c34de5bd77a 100644
 --- a/tests/e2e_ui/chat/test_item_label_chips.py
 +++ b/tests/e2e_ui/chat/test_item_label_chips.py
 @@ -156,12 +156,12 @@ def test_item_comments_submit_together_and_thread_in_popover(
@@ -137,14 +145,15 @@ index 7769081c819bb117c0b84140f0f3f9d151e9791c..9b57954ee0843f67054c5cb6a125995b
      """
      base_url, session_id = seeded_session
      run = uuid.uuid4().hex[:8]
-@@ -191,25 +191,24 @@ def test_item_comments_submit_together_and_thread_in_popover(
+@@ -191,25 +191,28 @@ def test_item_comments_submit_together_and_thread_in_popover(
      tray = page.get_by_test_id("item-comment-tray")
      status = page.locator(_ASSISTANT).nth(1)
  
 -    # Comment on Q2 from a later mention: its definition stays readable, and
 -    # Enter saves the comment to the drafts tray, which stays collapsed.
-+    # Reply to Q2 in its card, from a later mention: the reply is a draft as
-+    # it is typed, and Reply leaves it pending in the card.
++    # Reply to Q2 in its card, from a later mention: a mouse click puts the
++    # cursor in the reply box, the reply is a draft as it is typed, and Reply
++    # closes the card, leaving it pending there.
      status.get_by_role("button", name="Show item Q2").click()
 -    popover.get_by_role("button", name="Comment").click()
 -    expect(comment_mode).to_contain_text("Q2")
@@ -154,9 +163,12 @@ index 7769081c819bb117c0b84140f0f3f9d151e9791c..9b57954ee0843f67054c5cb6a125995b
 -    composer.press("Enter")
 -    expect(comment_mode).to_have_count(0)
 +    reply = popover.get_by_role("textbox", name="Reply to Q2")
-+    expect(reply).not_to_be_focused()
++    expect(reply).to_be_focused()
 +    reply.fill("Copy them as-is; the audit export needs them.")
 +    popover.get_by_role("button", name="Reply").click()
++    expect(popover).to_have_count(0)
++    expect(status.get_by_role("button", name="Show item Q2, 1 draft")).to_be_focused()
++    status.get_by_role("button", name="Show item Q2, 1 draft").click()
 +    expect(popover.get_by_test_id("item-comment-draft")).to_contain_text("Copy them as-is")
 +    page.keyboard.press("Escape")
      expect(tray).to_contain_text("1 comment · Q2")
@@ -173,7 +185,7 @@ index 7769081c819bb117c0b84140f0f3f9d151e9791c..9b57954ee0843f67054c5cb6a125995b
      expect(comment_mode).to_contain_text("R1")
      composer.fill("Keep the cascade; deleting an account should remove its events.")
      page.locator('form.chat-composer-form input[type="file"]').set_input_files(str(notes))
-@@ -218,9 +217,11 @@ def test_item_comments_submit_together_and_thread_in_popover(
+@@ -218,9 +221,11 @@ def test_item_comments_submit_together_and_thread_in_popover(
      expect(tray.get_by_test_id("item-comment-draft-row")).to_have_count(2)
      expect(tray).to_contain_text("Copy them as-is")
  
@@ -187,7 +199,7 @@ index 7769081c819bb117c0b84140f0f3f9d151e9791c..9b57954ee0843f67054c5cb6a125995b
      _settle(page, 3)
      review = page.locator(_USER).last
      expect(review).to_contain_text("Comments on 2 items")
-@@ -243,44 +244,27 @@ def test_item_comments_submit_together_and_thread_in_popover(
+@@ -243,44 +248,26 @@ def test_item_comments_submit_together_and_thread_in_popover(
      expect(popover).to_contain_text("I'll leave the cascade in place.")
      page.keyboard.press("Escape")
  
@@ -219,7 +231,6 @@ index 7769081c819bb117c0b84140f0f3f9d151e9791c..9b57954ee0843f67054c5cb6a125995b
 -    save.click()
 +    page.locator(_ASSISTANT).first.get_by_role("button", name="Show item Q3").click()
 +    reply = popover.get_by_role("textbox", name="Reply to Q3")
-+    expect(reply).not_to_be_focused()
 +    reply.click()
 +    reply.fill("Keep our naming.")
 +    expect(reply).to_be_in_viewport()
@@ -250,7 +261,7 @@ index 7769081c819bb117c0b84140f0f3f9d151e9791c..9b57954ee0843f67054c5cb6a125995b
 +        assert send_box is not None
 +        assert send_box["x"] + send_box["width"] <= width
 diff --git a/web/src/components/blocks/ChatMarkdown.itemLabels.test.tsx b/web/src/components/blocks/ChatMarkdown.itemLabels.test.tsx
-index 8ad97d4751527d12f9685d9549f25af3bacac881..ad441d78a02ca301ec42bc5b8ae53ca5ba386c99 100644
+index 8ad97d4751527d12f9685d9549f25af3bacac881..ecf15bba4af2fa2f7f5aada3930917a0cc7ae4be 100644
 --- a/web/src/components/blocks/ChatMarkdown.itemLabels.test.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.itemLabels.test.tsx
 @@ -1,6 +1,6 @@
@@ -275,7 +286,7 @@ index 8ad97d4751527d12f9685d9549f25af3bacac881..ad441d78a02ca301ec42bc5b8ae53ca5
      expect(screen.queryByRole("button", { name: "Comment" })).toBeNull();
      fireEvent.keyDown(screen.getByRole("button", { name: "Show in conversation" }), {
        key: "Escape",
-@@ -125,7 +126,45 @@ describe("item labels in chat markdown", () => {
+@@ -125,7 +126,50 @@ describe("item labels in chat markdown", () => {
      const unregister = registerItemCommentComposer(SESSION_ID);
      renderMarkdown("Still waiting on [Q2].", "resp_later");
      fireEvent.click(await screen.findByRole("button", { name: "Show item Q2" }));
@@ -286,7 +297,7 @@ index 8ad97d4751527d12f9685d9549f25af3bacac881..ad441d78a02ca301ec42bc5b8ae53ca5
 +    unregister();
 +  });
 +
-+  it("saves a reply typed in the card as the item's draft and shows it pending", async () => {
++  it("saves a reply typed in the card as the item's draft, and Reply closes the card", async () => {
 +    const unregister = registerItemCommentComposer(SESSION_ID);
 +    renderMarkdown("Still waiting on [Q2].", "resp_later");
 +    fireEvent.click(await screen.findByRole("button", { name: "Show item Q2" }));
@@ -300,13 +311,18 @@ index 8ad97d4751527d12f9685d9549f25af3bacac881..ad441d78a02ca301ec42bc5b8ae53ca5
 +      0,
 +    );
 +
++    expect(screen.getByText("Saved as a draft · Reply saves and closes")).toBeTruthy();
 +    fireEvent.click(screen.getByRole("button", { name: "Reply" }));
-+    expect(box).toHaveValue("");
-+    const pending = screen.getByTestId("item-comment-draft");
++    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Reply to Q2" })).toBeNull());
++    expect(getItemCommentState(SESSION_ID).drafts).toHaveLength(1);
++
++    // Reopened, the card lists it as pending.
++    fireEvent.click(screen.getAllByRole("button", { name: "Show item Q2, 1 draft" })[0]);
++    const pending = await screen.findByTestId("item-comment-draft");
 +    expect(pending.textContent).toContain("pending, sent with your next message");
 +    expect(pending.textContent).toContain("Per-user, capped at 1 GB.");
-+    // Escape closes the card; the reply stays a draft.
-+    fireEvent.keyDown(box, { key: "Escape" });
++    // Escape closes the card too; the reply stays a draft.
++    fireEvent.keyDown(screen.getByRole("textbox", { name: "Reply to Q2" }), { key: "Escape" });
 +    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Reply to Q2" })).toBeNull());
 +    expect(getItemCommentState(SESSION_ID).drafts).toHaveLength(1);
 +    unregister();
@@ -322,7 +338,7 @@ index 8ad97d4751527d12f9685d9549f25af3bacac881..ad441d78a02ca301ec42bc5b8ae53ca5
  
      expect(screen.getByTestId("comment-request").textContent).toBe(
        "Q2|Should the cache be per-user?|",
-@@ -179,13 +218,18 @@ describe("item labels in chat markdown", () => {
+@@ -179,13 +223,18 @@ describe("item labels in chat markdown", () => {
      expect(screen.getByText("Comments (1)")).toBeTruthy();
  
      const draft = screen.getByTestId("item-comment-draft");
@@ -345,7 +361,7 @@ index 8ad97d4751527d12f9685d9549f25af3bacac881..ad441d78a02ca301ec42bc5b8ae53ca5
      unregister();
    });
  
-@@ -260,17 +304,17 @@ describe("item labels in chat markdown", () => {
+@@ -260,17 +309,67 @@ describe("item labels in chat markdown", () => {
      const chip = await screen.findByRole("button", { name: "Show item Q2" });
  
      fireEvent.pointerEnter(chip, { pointerType: "mouse" });
@@ -365,23 +381,81 @@ index 8ad97d4751527d12f9685d9549f25af3bacac881..ad441d78a02ca301ec42bc5b8ae53ca5
      fireEvent.pointerLeave(popover, { pointerType: "mouse" });
 -    await waitFor(() => expect(screen.queryByRole("button", { name: "Comment" })).toBeNull());
 +    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Reply to Q2" })).toBeNull());
++    unregister();
++  });
++
++  it("moves to the reply box when a mouse click opens the card, and back to the chip when done", async () => {
++    stubHoverDevice();
++    const unregister = registerItemCommentComposer(SESSION_ID);
++    renderMarkdown("Still waiting on [Q2].", "resp_later");
++    const chip = await screen.findByRole("button", { name: "Show item Q2" });
++
++    fireEvent.pointerDown(chip, { pointerType: "mouse" });
++    fireEvent.click(chip);
++    const box = await screen.findByRole("textbox", { name: "Reply to Q2" });
++    expect(document.activeElement).toBe(box);
++    expect(box.closest("section")?.className).toContain("sticky");
++
++    fireEvent.change(box, { target: { value: "Per-user." } });
++    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
++    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Reply to Q2" })).toBeNull());
++    expect(getItemCommentState(SESSION_ID).drafts).toMatchObject([{ text: "Per-user." }]);
++    await waitFor(() =>
++      expect(document.activeElement?.getAttribute("aria-label")).toMatch(/^Show item Q2/),
++    );
++    unregister();
++  });
++
++  it("pins a hover preview on click and moves to its reply box", async () => {
++    stubHoverDevice();
++    const unregister = registerItemCommentComposer(SESSION_ID);
++    renderMarkdown("Still waiting on [Q2].", "resp_later");
++    const chip = await screen.findByRole("button", { name: "Show item Q2" });
++    fireEvent.pointerEnter(chip, { pointerType: "mouse" });
++    const box = await screen.findByRole("textbox", { name: "Reply to Q2" });
++    expect(document.activeElement).not.toBe(box);
++
++    fireEvent.pointerDown(chip, { pointerType: "mouse" });
++    fireEvent.click(chip);
++    await waitFor(() => expect(document.activeElement).toBe(box));
++    unregister();
++  });
++
++  it("leaves the reply box alone when a tap opens the card", async () => {
++    stubHoverDevice();
++    const unregister = registerItemCommentComposer(SESSION_ID);
++    renderMarkdown("Still waiting on [Q2].", "resp_later");
++    const chip = await screen.findByRole("button", { name: "Show item Q2" });
++
++    fireEvent.pointerDown(chip, { pointerType: "touch" });
++    fireEvent.click(chip);
++    const box = await screen.findByRole("textbox", { name: "Reply to Q2" });
++    expect(document.activeElement).not.toBe(box);
      unregister();
    });
  
 diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
-index f0a31aa2f43fbfeec80ad4b2e5609b16e4213553..4ea2b88fccffb0cc2633115b14c2ca2b04e8ed26 100644
+index f0a31aa2f43fbfeec80ad4b2e5609b16e4213553..be558eb7e0043fea3ba5610eef9d75fabff89ddc 100644
 --- a/web/src/components/blocks/ChatMarkdown.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.tsx
-@@ -15,7 +15,7 @@
+@@ -15,7 +15,15 @@
  import type React from "react";
  import { useInRouterContext } from "react-router-dom";
  import { Link, useSearchParams } from "@/lib/routing";
 -import { cloneElement, createContext, useContext, useMemo, useState } from "react";
-+import { cloneElement, createContext, useContext, useMemo, useRef, useState } from "react";
++import {
++  cloneElement,
++  createContext,
++  useContext,
++  useEffect,
++  useMemo,
++  useRef,
++  useState,
++} from "react";
  import { createPortal } from "react-dom";
  import {
    BotIcon,
-@@ -24,7 +24,6 @@ import {
+@@ -24,7 +32,6 @@ import {
    FolderIcon,
    GitPullRequestIcon,
    MessageSquareIcon,
@@ -389,7 +463,16 @@ index f0a31aa2f43fbfeec80ad4b2e5609b16e4213553..4ea2b88fccffb0cc2633115b14c2ca2b
    PaperclipIcon,
  } from "lucide-react";
  import { toast } from "sonner";
-@@ -77,15 +76,13 @@ import {
+@@ -57,7 +64,7 @@ import {
+ } from "@/components/ui/context-menu";
+ import { VideoPlayer, type VideoPlayerProps } from "@/components/VideoPlayer";
+ import { isRemoteVideoUrl, isVideoFile } from "@/lib/video";
+-import { useHoverPopover } from "@/hooks/useHoverPopover";
++import { canHoverPreview, useHoverPopover } from "@/hooks/useHoverPopover";
+ import { useThrottledValue } from "@/hooks/useThrottledValue";
+ import { withBasePath } from "@/lib/basePath";
+ import { copyText } from "@/lib/clipboard";
+@@ -77,15 +84,13 @@ import {
  } from "@/lib/itemLabels";
  import { itemCommentTitle } from "@/lib/itemComments";
  import {
@@ -406,17 +489,38 @@ index f0a31aa2f43fbfeec80ad4b2e5609b16e4213553..4ea2b88fccffb0cc2633115b14c2ca2b
  import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
  import { relativeTime } from "@/lib/relativeTime";
  import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-@@ -1100,7 +1097,8 @@ export function ItemLabelDefinition({ item }: { item: ItemLabelEntry }) {
+@@ -1085,6 +1090,8 @@ function ItemCommentAttachments({ files }: { files: readonly ItemLabelFile[] })
+ const POPOVER_SECTION_CLASS = "flex flex-col gap-2 border-t border-border pt-2";
+ const POPOVER_META_CLASS = "flex items-center justify-between gap-3 text-xs text-muted-foreground";
+ const POPOVER_ACTION_CLASS = "shrink-0 text-link hover:underline";
++// The reply box stays at the bottom of a card that scrolls, over what passes under it.
++const REPLY_SECTION_CLASS = "sticky bottom-0 z-10 -mb-2 bg-popover pb-2";
+ 
+ /** The block that defines an item, rendered as in its message (or the whole message). */
+ export function ItemLabelDefinition({ item }: { item: ItemLabelEntry }) {
+@@ -1100,9 +1107,19 @@ export function ItemLabelDefinition({ item }: { item: ItemLabelEntry }) {
  
  /**
   * The block that defined an item, the comments sent on it (with the agent's
 - * reply to each), this browser's unsent drafts, and how it was closed.
 + * reply to each), and how it was closed; then this browser's pending replies
-+ * and a box to write one.
++ * and a box to write one, kept at the bottom of the card as it scrolls.
   */
- function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: () => void }) {
+-function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: () => void }) {
++function ItemLabelPreview({
++  item,
++  onClose,
++  focusReply = false,
++}: {
++  item: ItemLabelEntry;
++  onClose: () => void;
++  /** Move to the reply box, for a card opened by a click where no on-screen keyboard rises. */
++  focusReply?: boolean;
++}) {
    const { label, source, closedBy, comments } = item;
-@@ -1122,24 +1120,17 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
+   // Only mounted inside a transcript, which always sits under a router.
+   const [, setSearchParams] = useSearchParams();
+@@ -1122,24 +1139,21 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
        return next;
      });
    };
@@ -430,6 +534,10 @@ index f0a31aa2f43fbfeec80ad4b2e5609b16e4213553..4ea2b88fccffb0cc2633115b14c2ca2b
 -    });
 -  };
 +  const replyBox = useRef<ItemReplyBoxHandle>(null);
++  useEffect(() => {
++    // Before the popover's own autofocus, which then leaves focus here.
++    if (focusReply) replyBox.current?.focus({ preventScroll: true });
++  }, [focusReply]);
    return (
      <div
        className="flex flex-col gap-2"
@@ -445,7 +553,7 @@ index f0a31aa2f43fbfeec80ad4b2e5609b16e4213553..4ea2b88fccffb0cc2633115b14c2ca2b
        }}
      >
        <div className={POPOVER_META_CLASS}>
-@@ -1197,47 +1188,6 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
+@@ -1197,47 +1211,6 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
            )}
          </section>
        )}
@@ -493,7 +601,7 @@ index f0a31aa2f43fbfeec80ad4b2e5609b16e4213553..4ea2b88fccffb0cc2633115b14c2ca2b
        {closedBy && (
          <div className={cn(POPOVER_SECTION_CLASS, "gap-1")}>
            <div className={POPOVER_META_CLASS}>
-@@ -1257,19 +1207,17 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
+@@ -1257,19 +1230,18 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
            )}
          </div>
        )}
@@ -511,7 +619,7 @@ index f0a31aa2f43fbfeec80ad4b2e5609b16e4213553..4ea2b88fccffb0cc2633115b14c2ca2b
 -          </Button>
 -        </div>
 +      {sessionId !== null && (canComment || itemDrafts.length > 0) && (
-+        <section aria-label="Reply" className={POPOVER_SECTION_CLASS}>
++        <section aria-label="Reply" className={cn(POPOVER_SECTION_CLASS, REPLY_SECTION_CLASS)}>
 +          <ItemReplyBox
 +            ref={replyBox}
 +            sessionId={sessionId}
@@ -519,12 +627,59 @@ index f0a31aa2f43fbfeec80ad4b2e5609b16e4213553..4ea2b88fccffb0cc2633115b14c2ca2b
 +            title={itemCommentTitle(source.text, label)}
 +            canReply={canComment}
 +            onOpenInComposer={onClose}
++            onDone={onClose}
 +          />
 +        </section>
        )}
      </div>
    );
-@@ -1307,7 +1255,7 @@ export function ItemLabelPopover({
+@@ -1288,10 +1260,30 @@ export function ItemLabelPopover({
+   openOnHover?: boolean;
+   children: React.ReactElement;
+ }) {
+-  const { open, onOpenChange, triggerProps, contentProps } = useHoverPopover(openOnHover);
++  const { open, pinned, onOpenChange, triggerProps, contentProps } = useHoverPopover(openOnHover);
++  // A click (or key) that opens or pins the card moves to its reply box,
++  // unless it came from touch or a pen, where a keyboard would cover the card.
++  const pointerType = useRef<React.PointerEvent["pointerType"] | null>(null);
++  const [replyOnClick, setReplyOnClick] = useState(false);
++  useEffect(() => {
++    if (!open) setReplyOnClick(false);
++  }, [open]);
+   return (
+     <Popover open={open} onOpenChange={onOpenChange}>
+-      <PopoverTrigger asChild {...triggerProps}>
++      <PopoverTrigger
++        asChild
++        {...triggerProps}
++        onPointerDown={(event: React.PointerEvent) => {
++          pointerType.current = event.pointerType;
++        }}
++        onClick={(event: React.MouseEvent) => {
++          setReplyOnClick(
++            !pinned && canHoverPreview({ pointerType: pointerType.current ?? "mouse" }),
++          );
++          pointerType.current = null;
++          triggerProps.onClick(event);
++        }}
++      >
+         {children}
+       </PopoverTrigger>
+       <PopoverContent
+@@ -1299,7 +1291,11 @@ export function ItemLabelPopover({
+         className="max-h-[min(28rem,60vh)] w-[min(36rem,calc(100vw-2rem))] overflow-y-auto"
+         {...contentProps}
+       >
+-        <ItemLabelPreview item={item} onClose={() => onOpenChange(false)} />
++        <ItemLabelPreview
++          item={item}
++          focusReply={pinned && replyOnClick}
++          onClose={() => onOpenChange(false)}
++        />
+       </PopoverContent>
+     </Popover>
+   );
+@@ -1307,7 +1303,7 @@ export function ItemLabelPopover({
  
  /**
   * Renders an item label as a chip whose popover previews the defining block,
@@ -535,13 +690,14 @@ index f0a31aa2f43fbfeec80ad4b2e5609b16e4213553..4ea2b88fccffb0cc2633115b14c2ca2b
   * comments. Until the transcript uses labels, or for a label with no loaded
 diff --git a/web/src/components/chat/ItemReplyBox.test.tsx b/web/src/components/chat/ItemReplyBox.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..072762c141800212c5a913c3e0f057abb37e5987
+index 0000000000000000000000000000000000000000..efffc460155c461e0aeff1d185176d047c31366f
 --- /dev/null
 +++ b/web/src/components/chat/ItemReplyBox.test.tsx
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,188 @@
 +// The item card's reply box: what is typed is the item's comment draft, a
-+// finished reply waits in the list as pending, and the box stays in view
-+// above a phone keyboard without ever taking focus by itself.
++// finished reply waits in the list as pending (or closes the card through
++// onDone), and the box stays in view above a phone keyboard without taking
++// focus by itself.
 +
 +import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 +import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -612,6 +768,30 @@ index 0000000000000000000000000000000000000000..072762c141800212c5a913c3e0f057ab
 +      expect.stringContaining("Second."),
 +    ]);
 +    expect(pending[0].textContent).toContain("You · pending, sent with your next message");
++  });
++
++  it("calls onDone once Reply or Mod+Enter keeps the reply, and says so", () => {
++    const onDone = vi.fn();
++    render(
++      <ItemReplyBox
++        sessionId={SESSION_ID}
++        label="Q2"
++        title="Cache scope"
++        canReply
++        onDone={onDone}
++      />,
++    );
++    fireEvent.keyDown(box(), { key: "Enter", ctrlKey: true });
++    expect(onDone).not.toHaveBeenCalled();
++
++    fireEvent.change(box(), { target: { value: "First." } });
++    expect(screen.getByText("Saved as a draft · Reply saves and closes")).toBeTruthy();
++    fireEvent.click(screen.getByRole("button", { name: "Reply" }));
++    fireEvent.change(box(), { target: { value: "Second." } });
++    fireEvent.keyDown(box(), { key: "Enter", metaKey: true });
++
++    expect(onDone).toHaveBeenCalledTimes(2);
++    expect(drafts().map((draft) => draft.text)).toEqual(["First.", "Second."]);
 +  });
 +
 +  it("keeps a plain Enter as a new line", () => {
@@ -704,10 +884,10 @@ index 0000000000000000000000000000000000000000..072762c141800212c5a913c3e0f057ab
 +});
 diff --git a/web/src/components/chat/ItemReplyBox.tsx b/web/src/components/chat/ItemReplyBox.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..587e780cd613399a44afc5faa347ff4b17fafd13
+index 0000000000000000000000000000000000000000..e382aef50de3e713598571b1b7062ad2e9cb6f73
 --- /dev/null
 +++ b/web/src/components/chat/ItemReplyBox.tsx
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,264 @@
 +// Replying to a labelled item from its card, like a comment thread in a
 +// document: what is typed is saved as the item's comment draft as it is
 +// typed, shows in the thread as a pending reply, and goes with the next
@@ -803,7 +983,7 @@ index 0000000000000000000000000000000000000000..587e780cd613399a44afc5faa347ff4b
 +}
 +
 +export interface ItemReplyBoxHandle {
-+  focus: () => void;
++  focus: (options?: FocusOptions) => void;
 +}
 +
 +interface ItemReplyBoxProps {
@@ -815,6 +995,8 @@ index 0000000000000000000000000000000000000000..587e780cd613399a44afc5faa347ff4b
 +  canReply: boolean;
 +  /** Called as the composer takes over a comment (to attach files), e.g. to close the card. */
 +  onOpenInComposer?: () => void;
++  /** Called after Reply (or Mod+Enter) keeps the reply, e.g. to close the card. */
++  onDone?: () => void;
 +  /** Controls shown beside Reply, e.g. "Comment and close". */
 +  actions?: ReactNode;
 +  className?: string;
@@ -823,11 +1005,12 @@ index 0000000000000000000000000000000000000000..587e780cd613399a44afc5faa347ff4b
 +/**
 + * An item's pending replies (this browser's comment drafts on it) and a box
 + * to write one. Typing saves the draft as it goes, so closing the card keeps
-+ * it; Reply (or Mod+Enter) finishes it, leaving it pending in the list. The
-+ * box never takes focus on its own, and stays in view above a phone keyboard.
++ * it; Reply (or Mod+Enter) finishes it, leaving it pending in the list, then
++ * calls `onDone`. The box takes focus only when asked, and stays in view
++ * above a phone keyboard.
 + */
 +export const ItemReplyBox = forwardRef<ItemReplyBoxHandle, ItemReplyBoxProps>(function ItemReplyBox(
-+  { sessionId, label, title, canReply, onOpenInComposer, actions, className },
++  { sessionId, label, title, canReply, onOpenInComposer, onDone, actions, className },
 +  ref,
 +) {
 +  const { drafts } = useItemCommentState(sessionId);
@@ -836,7 +1019,11 @@ index 0000000000000000000000000000000000000000..587e780cd613399a44afc5faa347ff4b
 +  const [field, setField] = useState<HTMLTextAreaElement | null>(null);
 +  const [focused, setFocused] = useState(false);
 +  const fieldRef = useRef<HTMLTextAreaElement | null>(null);
-+  useImperativeHandle(ref, () => ({ focus: () => fieldRef.current?.focus() }), []);
++  useImperativeHandle(
++    ref,
++    () => ({ focus: (options?: FocusOptions) => fieldRef.current?.focus(options) }),
++    [],
++  );
 +  useKeepInViewWhileFocused(field, focused);
 +
 +  const itemDrafts = drafts.filter((draft) => draft.label === label);
@@ -867,6 +1054,7 @@ index 0000000000000000000000000000000000000000..587e780cd613399a44afc5faa347ff4b
 +  const finish = () => {
 +    setDraftId(null);
 +    setText("");
++    onDone?.();
 +  };
 +  const edit = (draft: ItemCommentDraft) => {
 +    setDraftId(draft.id);
@@ -918,7 +1106,11 @@ index 0000000000000000000000000000000000000000..587e780cd613399a44afc5faa347ff4b
 +          />
 +          <div className="flex flex-wrap items-center justify-end gap-2">
 +            <span className="mr-auto text-xs text-muted-foreground">
-+              {draftId !== null ? "Saved as a draft · sent with your next message" : ""}
++              {draftId === null
++                ? ""
++                : onDone
++                  ? "Saved as a draft · Reply saves and closes"
++                  : "Saved as a draft · sent with your next message"}
 +            </span>
 +            {actions}
 +            <Button
@@ -945,7 +1137,11 @@ index 0000000000000000000000000000000000000000..587e780cd613399a44afc5faa347ff4b
 +              variant="outline"
 +              className="max-md:h-9"
 +              disabled={text.trim() === ""}
-+              title="Keep it with your drafts; it goes with your next message"
++              title={
++                onDone
++                  ? "Save it with your drafts and close; it goes with your next message"
++                  : "Keep it with your drafts; it goes with your next message"
++              }
 +              onClick={finish}
 +            >
 +              Reply

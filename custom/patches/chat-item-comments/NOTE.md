@@ -1,7 +1,7 @@
 # chat-item-comments
 
 Needs: chat-item-labels
-Covers: 1ce8504dec315f86
+Covers: 04d7c32f01762d01
 
 Reply to labelled items in their cards, like comments on a document, and send
 the replies together as one structured message the agent answers item by item.
@@ -17,7 +17,8 @@ with the typed message, or alone; commands and `!` shell inputs go alone.
 
 ## Must hold
 
-- An item's card ends with a reply box that never takes focus on its own; what is typed there is saved as that item's draft as it is typed (closing the card keeps it), Reply or Mod+Enter leaves it pending in the card with Edit and Delete, and the box scrolls into view when focused and as a phone keyboard resizes the viewport.
+- An item's card ends with a reply box, kept at the bottom of the card as it scrolls; what is typed there is saved as that item's draft as it is typed (closing the card keeps it). Reply or Mod+Enter leaves it pending (with Edit and Delete) and closes the card, focus back on the chip; elsewhere (`onDone` unset) the box stays. The box scrolls into view when focused and as a phone keyboard resizes the viewport.
+- A mouse click or key that opens the card, or pins its hover preview, focuses the reply box; a touch or pen tap and a hover preview never do, so a phone keyboard stays down.
 - The card's paperclip puts the composer in comment mode for that item (for files, pastes and tags): what was typed is set aside, and Enter saves the comment as a draft in the tray and never sends.
 - Outside comment mode the composer's send, its only send button, sends every draft and the typed message (as a `#### General` section) as one user message through the normal send path, so it queues like any message, and Mod+Enter with Always steer on queues it behind the turn; with nothing typed it sends just the drafts. Sections follow the order the items were defined, and comments are numbered only when an item has several.
 - A slash command, skill or `!` shell input goes alone and leaves the drafts in the tray. The tray has no send button.

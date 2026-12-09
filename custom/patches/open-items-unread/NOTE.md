@@ -1,12 +1,12 @@
 # open-items-unread
 
 Needs: open-items-answers, open-items-filters
-Covers: 3e8b0fd4035a5ead
+Covers: c17c4451481401e0
 
 Shows when the agent has answered in an item's thread and you have not read
 it yet. The server keeps, per person and item, when they last saw the thread
 (own replies count). While any item has a newer agent reply, the header's
-open-items button keeps its count and gains a blue dot on the other corner.
+open-items count turns blue (an empty blue dot when nothing is open).
 The Open items panel leads with those items under **New replies** (dot, bold
 title), offers a **New** chip and **Mark all read**, and their chat chips
 get a corner dot. Expanding the row or opening the card marks it read, with
@@ -23,7 +23,7 @@ a **New** rule over its new replies until it folds or closes.
 - Read state is per person (`"local"` in single-user mode) and per item, kept in the `open_items` side store (`open_items_reads`); a time only moves forward, is capped at the server's clock, and labels the session lacks are skipped. Deleting a session deletes it; a fork starts with none.
 - `GET …/open-items/reads` counts the caller's own replies as seeing the thread up to them; reading and marking need only read access, and marking publishes no event.
 - An item is unread when the agent replied after the person last saw its thread; a thread the person never opened nor replied to is never unread, and the person's own replies never are.
-- The open count badge is unchanged; while any item is unread a separate dot shows on the icon's other corner, pulsing once when the number of new replies grows, and the button's name and tooltip say "N new replies".
+- The header button has one badge: the open count, blue while any item is unread (an empty blue dot in its place when none is open) and pulsing once when the number of new replies grows; no second dot. The button's name and tooltip say "N new replies".
 - Unread items lead the panel under New replies in every grouping and leave their usual group; the New chip keeps only them and counts them under the other chips. An item expanded while new stays under New replies, marked, until it is folded.
 - A chat chip of an unread stored item carries a corner dot and says "new reply" in its name.
 - Expanding an item's row or opening its card (a click; a hover preview only highlights) marks its thread read up to its latest reply (or when it was raised, so a later agent reply shows); its replies newer than before it opened stay highlighted under a New rule while it stays open, and replies arriving meanwhile are marked read too.
@@ -55,5 +55,6 @@ a **New** rule over its new replies until it folds or closes.
 - `web/src/lib/openItemReads.test.ts`
 - `web/src/lib/openItemFilters.test.ts`
 - `web/src/hooks/useOpenItemReads.test.tsx`
+- `web/src/components/chat/OpenItemsUnread.test.tsx`
 - `web/src/components/chat/StoredOpenItemsPanel.test.tsx`
 - `web/src/components/blocks/ChatMarkdown.storedItems.test.tsx`

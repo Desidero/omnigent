@@ -47,7 +47,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  docs/open-items.md                            |  31 +++
  feature-map/open-items.md                     |   4 +
  .../blocks/ChatMarkdown.storedItems.test.tsx  | 179 +++++++++++++
- web/src/components/blocks/ChatMarkdown.tsx    | 148 ++++++++++-
+ web/src/components/blocks/ChatMarkdown.tsx    | 149 ++++++++++-
  .../chat/StoredOpenItemsPanel.test.tsx        |  64 +++++
  .../components/chat/StoredOpenItemsPanel.tsx  |  36 +++
  .../composer/ItemCommentTray.test.tsx         |  76 ++++++
@@ -59,16 +59,16 @@ Signed-off-by: Desidero <desidero@gmail.com>
  web/src/lib/openItemAnswers.test.ts           | 249 ++++++++++++++++++
  web/src/lib/openItemAnswers.ts                | 238 +++++++++++++++++
  web/src/pages/ChatPage.tsx                    |   7 +
- 16 files changed, 1323 insertions(+), 16 deletions(-)
+ 16 files changed, 1324 insertions(+), 16 deletions(-)
  create mode 100644 web/src/components/blocks/ChatMarkdown.storedItems.test.tsx
  create mode 100644 web/src/lib/openItemAnswers.test.ts
  create mode 100644 web/src/lib/openItemAnswers.ts
 
 diff --git a/docs/chat-item-labels.md b/docs/chat-item-labels.md
-index e781b6dd12c447c288e0dc3f209ec1c8030beee8..969635d107d1c4335d3f8dcb972cef7cbfea1f54 100644
+index db1730922e50108f8c480eeb9c614a97ab98437a..72c6e22c835c69183f774c75921e766aa553bf05 100644
 --- a/docs/chat-item-labels.md
 +++ b/docs/chat-item-labels.md
-@@ -166,4 +166,10 @@ next reply. A comment on a closed item leaves it closed.
+@@ -170,4 +170,10 @@ next reply. A comment on a closed item leaves it closed.
  
  Sent comments are read back from the transcript, so they show on every device.
  Drafts stay in this browser only (attachments included) and survive a reload;
@@ -330,10 +330,10 @@ index 0000000000000000000000000000000000000000..561d15d081ed68b90b3b3764e2f875c5
 +  });
 +});
 diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
-index 4ea2b88fccffb0cc2633115b14c2ca2b04e8ed26..948ce5578a0e9b6f1432bfa0dbacdb0d14640a59 100644
+index be558eb7e0043fea3ba5610eef9d75fabff89ddc..3a025f6b7d876e0e42206d66f6dfe86777106169 100644
 --- a/web/src/components/blocks/ChatMarkdown.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.tsx
-@@ -61,7 +61,7 @@ import { useThrottledValue } from "@/hooks/useThrottledValue";
+@@ -69,7 +69,7 @@ import { useThrottledValue } from "@/hooks/useThrottledValue";
  import { withBasePath } from "@/lib/basePath";
  import { copyText } from "@/lib/clipboard";
  import { absoluteWorkspacePath } from "@/lib/composerContext";
@@ -342,7 +342,7 @@ index 4ea2b88fccffb0cc2633115b14c2ca2b04e8ed26..948ce5578a0e9b6f1432bfa0dbacdb0d
  import {
    ITEM_LABEL_HREF_PREFIX,
    ItemLabelIndexContext,
-@@ -83,10 +83,21 @@ import {
+@@ -91,10 +91,21 @@ import {
  import { ItemReplyBox, type ItemReplyBoxHandle } from "@/components/chat/ItemReplyBox";
  import { getCurrentAuthorId } from "@/lib/identity";
  import { SessionImage } from "@/components/SessionImage";
@@ -364,7 +364,7 @@ index 4ea2b88fccffb0cc2633115b14c2ca2b04e8ed26..948ce5578a0e9b6f1432bfa0dbacdb0d
  import { cn } from "@/lib/utils";
  import { parseMentionPillTitle } from "@/lib/mentionPills";
  import {
-@@ -1095,13 +1106,110 @@ export function ItemLabelDefinition({ item }: { item: ItemLabelEntry }) {
+@@ -1105,10 +1116,107 @@ export function ItemLabelDefinition({ item }: { item: ItemLabelEntry }) {
    );
  }
  
@@ -424,7 +424,7 @@ index 4ea2b88fccffb0cc2633115b14c2ca2b04e8ed26..948ce5578a0e9b6f1432bfa0dbacdb0d
  /**
 - * The block that defined an item, the comments sent on it (with the agent's
 - * reply to each), and how it was closed; then this browser's pending replies
-- * and a box to write one.
+- * and a box to write one, kept at the bottom of the card as it scrolls.
 + * Stores a label written only in chat, under its own label, when a person
 + * asks; nothing is recorded from the chat on its own.
 + */
@@ -470,15 +470,20 @@ index 4ea2b88fccffb0cc2633115b14c2ca2b04e8ed26..948ce5578a0e9b6f1432bfa0dbacdb0d
 + * then its replies and resolution, each once, then the chat block it came up
 + * in, folded. A label only in the chat shows its defining block, the comments
 + * sent on it (with the agent's reply to each) and how the chat closed it.
-+ * Then this browser's pending replies and a box to write one.
++ * Then this browser's pending replies and a box to write one, kept at the
++ * bottom of the card as it scrolls.
   */
- function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: () => void }) {
+ function ItemLabelPreview({
+   item,
+@@ -1121,6 +1229,7 @@ function ItemLabelPreview({
+   focusReply?: boolean;
+ }) {
    const { label, source, closedBy, comments } = item;
 +  const stored = storedItemOf(item);
    // Only mounted inside a transcript, which always sits under a router.
    const [, setSearchParams] = useSearchParams();
    const sessionId = useContext(ItemLabelSessionContext);
-@@ -1136,7 +1244,7 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
+@@ -1159,7 +1268,7 @@ function ItemLabelPreview({
        <div className={POPOVER_META_CLASS}>
          <span>
            <span className="font-mono font-medium text-foreground">{label}</span>
@@ -487,7 +492,7 @@ index 4ea2b88fccffb0cc2633115b14c2ca2b04e8ed26..948ce5578a0e9b6f1432bfa0dbacdb0d
          </span>
          <button
            type="button"
-@@ -1146,8 +1254,25 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
+@@ -1169,8 +1278,25 @@ function ItemLabelPreview({
            Show in conversation
          </button>
        </div>
@@ -515,7 +520,7 @@ index 4ea2b88fccffb0cc2633115b14c2ca2b04e8ed26..948ce5578a0e9b6f1432bfa0dbacdb0d
          <section aria-label="Comments" className={POPOVER_SECTION_CLASS}>
            <div className="text-xs font-medium text-muted-foreground">
              Comments ({comments.length})
-@@ -1188,7 +1313,14 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
+@@ -1211,7 +1337,14 @@ function ItemLabelPreview({
            )}
          </section>
        )}
