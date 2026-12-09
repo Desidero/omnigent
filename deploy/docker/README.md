@@ -76,6 +76,14 @@ one shared directory (see [Spaces](../../designs/SPACES.md#extension-points)).
 `/v1/info` reports `"spaces": true` once the flag and the store are both in
 place.
 
+To keep spaces in the server's database instead, set `space_store: database`
+in the server config (`space_location` is then ignored). Their tables live in
+a schema of their own (`omx_spaces` on PostgreSQL), apart from the main
+migration chain, so replicas share them without a shared directory. It runs on
+PostgreSQL, or SQLite for a single container. See
+[Spaces: database store](../../designs/SPACES.md#database-store). Spaces kept
+as files are not moved into the database.
+
 ## Extra built-in agents
 
 `OMNIGENT_BUILTIN_AGENT_DIRS` seeds extra agents that are always available
