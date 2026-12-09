@@ -1,0 +1,435 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Wed, 9 Dec 2026 08:42:59 +0000
+Subject: [PATCH] fix(deploy): give the Docker and Databricks entrypoints a
+ space store
+
+Spaces need both the `spaces` feature and a space store passed to
+`create_app`. Only `omnigent server` built one, so the Docker image and
+the Databricks App reported `spaces: false` in `/v1/info` even with the
+flag on.
+
+The Docker entrypoint now builds the same `LocalSpaceStore` as the CLI,
+through a shared `_create_space_store` helper: the config's
+`space_location` (relative to the config file), else `spaces/` in the
+artifact directory, the one directory every bundled deployment keeps on
+a persistent volume, and cleanup only while the flag is on.
+
+The Databricks App builds one only when its config sets
+`space_location`: the bundled store keeps files on local disk, which an
+app loses on restart or redeploy, so spaces stay opt-in there and the
+app logs where they are kept.
+
+Not upstream yet: proposed from fix/docker-entrypoint-spaces; drop this copy once it merges.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ deploy/README.md                              |  7 +-
+ deploy/databricks/README.md                   | 10 +++
+ deploy/databricks/src/app.py                  | 20 +++++-
+ deploy/docker/README.md                       | 15 +++++
+ deploy/docker/config.yaml.example             |  6 ++
+ deploy/docker/entrypoint.py                   | 15 ++++-
+ designs/FEATURE_FLAGS.md                      |  2 +-
+ omnigent/cli.py                               | 47 ++++++++++----
+ .../test_databricks_app_sandbox_config.py     | 24 +++++++
+ tests/deploy/test_docker_entrypoint_import.py | 64 +++++++++++++++++++
+ 10 files changed, 192 insertions(+), 18 deletions(-)
+
+diff --git a/deploy/README.md b/deploy/README.md
+index c8b2f1b151284751de7a49c2af6cd0dbbfcfaf39..7e40e5f003eb98be3c18e3e1f748c13a76131769 100644
+--- a/deploy/README.md
++++ b/deploy/README.md
+@@ -668,11 +668,12 @@ across when you switch, so they keep their sessions and admin rights:
+ 
+ ```bash
+ omnigent debug migrate-accounts-to-oidc <database-url> --domain yourcompany.com \
+-  --space-dir /data/spaces
++  --space-dir /data/artifacts/spaces
+ ```
+ 
+-`--space-dir` is the server's space directory (`<data dir>/spaces` unless
+-the config sets `space_location`), so the command can refuse users who own
++`--space-dir` is the server's space directory (`<data dir>/spaces` for
++`omnigent server`, `<artifact dir>/spaces` in the Docker image, unless the
++config sets `space_location`), so the command can refuse users who own
+ spaces instead of cutting them off. A `--config` whose file sets
+ `space_location` works too; pass `--no-spaces` instead for a server that
+ never kept any. Without any of these it checks only this machine's default
+diff --git a/deploy/databricks/README.md b/deploy/databricks/README.md
+index 458620611979898ddb6caf365e5314909a4d4355..b353e513b4387deb0c4e420a350ae1a1bdec94b2 100644
+--- a/deploy/databricks/README.md
++++ b/deploy/databricks/README.md
+@@ -244,6 +244,16 @@ on new connections.
+ | Agent bundles, executor snapshots | UC Volumes | Binary blob storage |
+ | DBOS workflow state | Lakebase (same DB) | Workflow recovery |
+ | Executor working dirs | Local ephemeral disk | Cache (restored from UC Volumes) |
++| Spaces (opt-in) | Local ephemeral disk | Off unless the server config sets `space_location` |
++
++Spaces are opt-in on Databricks Apps. The only bundled space store keeps files on
++the app's local disk, which doesn't survive a restart or redeploy, so the app
++passes a space store to the server only when the server config sets
++`space_location`, and logs a warning saying where. Turn them on with both
++`space_location` and `spaces` in `OMNIGENT_FEATURES`, for trials where losing
++spaces on the next deploy is acceptable. Durable spaces on an app need a
++`SpaceStore` backed by persistent storage (see
++[Spaces](../../designs/SPACES.md#extension-points)).
+ 
+ ## Configuration reference
+ 
+diff --git a/deploy/databricks/src/app.py b/deploy/databricks/src/app.py
+index 09a5cdcf81b78ce079f09a3e569e546d363c414e..38a5ba3ce1a03eaacfa81053f93f4c595a4e122f 100644
+--- a/deploy/databricks/src/app.py
++++ b/deploy/databricks/src/app.py
+@@ -172,7 +172,11 @@ try:
+     from omnigent.server.auth import create_auth_provider, warn_if_single_user_exposed
+     from omnigent.server.managed_hosts import parse_sandbox_config
+     from omnigent.server.mcp_registry import build_mcp_registry_from_env
+-    from omnigent.server.server_config import config_str_list, load_server_config
++    from omnigent.server.server_config import (
++        config_str_list,
++        load_server_config,
++        resolve_config_path,
++    )
+     from omnigent.util.tunnel_limits import uvicorn_tunnel_kwargs
+ 
+     # OTel: the Databricks Apps platform auto-injects
+@@ -249,6 +253,7 @@ try:
+ 
+     from omnigent.cli import (
+         _build_routing_backends,
++        _create_space_store,
+         _parse_native_hook_allow_cache_seconds,
+         parse_routing_settings,
+     )
+@@ -328,6 +333,18 @@ try:
+ 
+             databricks_store = DatabricksConnectionStore(DB_URI, dbx_cipher)
+ 
++    # Spaces are opt-in here: the only space store keeps files on local disk, and an
++    # app's local disk doesn't survive a restart or redeploy.
++    space_store = None
++    if cfg.get("space_location"):
++        config_path = resolve_config_path()
++        space_store = _create_space_store(cfg, str(config_path) if config_path else None)
++        logger.warning(
++            "Spaces are kept on local disk at %s; they are lost when the app restarts "
++            "or is redeployed",
++            space_store.storage_location,
++        )
++
+     app = create_app(
+         host_session_recovery=True,
+         agent_store=agent_store,
+@@ -350,6 +367,7 @@ try:
+         databricks_config=databricks_config,
+         databricks_store=databricks_store,
+         mcp_registry=build_mcp_registry_from_env(DB_URI),
++        space_store=space_store,
+     )
+ 
+     if __name__ == "__main__":
+diff --git a/deploy/docker/README.md b/deploy/docker/README.md
+index 38955b5a7472e21932ef11db42da742f735a7180..60644d4fa6a5aec74ffc99bb861f8a822f45574e 100644
+--- a/deploy/docker/README.md
++++ b/deploy/docker/README.md
+@@ -61,6 +61,21 @@ back, add `-feature_name`, run `docker compose up -d` again, and reload the
+ web app. Runner overrides such as `-claude_osc_status` must also be set on
+ separately running hosts; restart their host/runners and launch fresh terminals.
+ 
++### Spaces
++
++With `spaces` in `OMNIGENT_FEATURES`, the server keeps spaces as files in
++`spaces/` under the artifact directory (`/data/artifacts/spaces` by default,
++or under `ARTIFACT_DIR` / `artifact_location`), so they sit on the same
++persistent volume as the artifacts. To keep them elsewhere, set
++`space_location` in the server config (`/data/config.yaml`); a relative path is
++resolved against the config file's directory, and it must be on a persistent
++volume or spaces are lost when the container is replaced. With an S3
++`artifact_store_uri` the artifact directory is only local scratch, so mount a
++volume there or set `space_location`. Replicas that serve the same spaces need
++one shared directory (see [Spaces](../../designs/SPACES.md#extension-points)).
++`/v1/info` reports `"spaces": true` once the flag and the store are both in
++place.
++
+ ## Extra built-in agents
+ 
+ `OMNIGENT_BUILTIN_AGENT_DIRS` seeds extra agents that are always available
+diff --git a/deploy/docker/config.yaml.example b/deploy/docker/config.yaml.example
+index 9e753457b21c90dc0b5bb3c0c6a7c5e2c933a923..e3e98b4be43cc255251aab94adc1a4fa388052cb 100644
+--- a/deploy/docker/config.yaml.example
++++ b/deploy/docker/config.yaml.example
+@@ -37,6 +37,12 @@ allowed_domains:
+ # artifact_location: /data/artifacts
+ # database_uri: postgresql+psycopg://user:pw@host:5432/omnigent
+ 
++# Where spaces are kept when the `spaces` feature is on (defaults to
++# <artifact dir>/spaces, /data/artifacts/spaces in the Docker stack;
++# relative paths are resolved against this file's directory). Must be on
++# a persistent volume.
++# space_location: /data/artifacts/spaces
++
+ # Extra Python modules scanned for POLICY_REGISTRY lists at startup.
+ # policy_modules:
+ #   - myorg.policies.safety
+diff --git a/deploy/docker/entrypoint.py b/deploy/docker/entrypoint.py
+index 44e3d0f84bc3adeafca6f297aaca2ff9bb0fbe12..7f1fdee7a3bd914aaa4a5adf8356b7ff8a2a0d68 100644
+--- a/deploy/docker/entrypoint.py
++++ b/deploy/docker/entrypoint.py
+@@ -28,6 +28,9 @@ Configuration is via environment variables:
+   ARTIFACT_DIR          Directory for the local artifact store.
+                         Defaults to ``/data/artifacts`` (the volume
+                         mount point used by docker-compose).
++
++Spaces are kept under the config file's ``space_location``, else in
++``<artifact dir>/spaces``, so they persist wherever the artifacts do.
+   HOST, PORT            Bind address. Default ``0.0.0.0:8000``.
+ """
+ 
+@@ -307,7 +310,7 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
+     them explicitly after config resolution and before store construction.
+     """
+     from omnigent.server.app import create_app
+-    from omnigent.server.server_config import config_str_list
++    from omnigent.server.server_config import config_str_list, resolve_config_path
+ 
+     if resolved_config is None:
+         resolved_config = _resolve_config()
+@@ -373,6 +376,7 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
+     # built-in judge are built as a pair, not as alternatives.
+     from omnigent.cli import (
+         _build_routing_backends,
++        _create_space_store,
+         _parse_native_hook_allow_cache_seconds,
+         parse_routing_settings,
+     )
+@@ -463,6 +467,14 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
+ 
+     mcp_registry = build_mcp_registry_from_env(database_url)
+ 
++    # Spaces: same store as `omnigent server`. The default sits in the artifact dir,
++    # the one directory every bundled deployment keeps on a persistent volume.
++    config_path = resolve_config_path()
++    space_store = _create_space_store(
++        cfg, str(config_path) if config_path else None, str(artifact_dir.resolve() / "spaces")
++    )
++    logger.info("Spaces: %s", space_store.storage_location)
++
+     app = create_app(
+         host_session_recovery=True,
+         agent_store=agent_store,
+@@ -493,6 +505,7 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
+         mcp_registry=mcp_registry,
+         databricks_config=databricks_config,
+         databricks_store=databricks_store,
++        space_store=space_store,
+     )
+ 
+     log_capabilities(sandbox_config, github_config, github_store)
+diff --git a/designs/FEATURE_FLAGS.md b/designs/FEATURE_FLAGS.md
+index 5fdb068033b2236a70db9a53ff992d12e0eaad17..062f9de6a0a492737190db9493b92aa3cfd45721 100644
+--- a/designs/FEATURE_FLAGS.md
++++ b/designs/FEATURE_FLAGS.md
+@@ -67,7 +67,7 @@ when people should be able to try it before it ramps;
+ | `project_repository_creation` | On | Web | 0.25.0 | Adds **Run on** and a **Folder / Repository** choice to New project. On a connected host, Repository clones a URL and optional branch into a new folder before saving the project; on a sandbox provider, the project saves the repository for new sessions. Hosts without clone support are told to update. Append `-project_repository_creation` to keep the folder-only dialog. Servers that don't advertise the feature also keep it folder-only. |
+ | `workspace_api_server_access` | Off | Server | 0.27.0 | Serves the workspace API (`omnigent.api.workspace.v1alpha1`) at `/v1/sessions/{id}/workspace/{service}/{method}` over Connect, gRPC-Web and gRPC, answered by the session's host over its tunnel. Same read access as the file routes; unconfined sessions only. The web app reads files through it when on. See `docs/workspace-fast-track.md`. |
+ | `workspace_direct_access` | Off | Server | 0.27.0 | Lets a session's owner read its workspace straight from the host's local socket with a short-lived token the server issues (`POST /v1/sessions/{id}/workspace/direct-access`). Server-side only: every host with `omnigent[workspace-api]` opens the socket, and this flag decides whether the server issues tokens for it. Unconfined sessions only. The desktop app reads files this way when on. See `docs/workspace-fast-track.md`. |
+-| `spaces` | Off | Server | 0.27.0 | Gates spaces: the `/v1/spaces` routes, their sharing routes, the web UI and the `sys_space_*` agent tools. The server must also have a space store (`omnigent server` keeps them under `<data_dir>/spaces`, or the config file's `space_location`). Runners keep the tools only when the server says spaces are on. See [Spaces](SPACES.md). |
++| `spaces` | Off | Server | 0.27.0 | Gates spaces: the `/v1/spaces` routes, their sharing routes, the web UI and the `sys_space_*` agent tools. The server must also have a space store (`omnigent server` keeps them under `<data_dir>/spaces`, the Docker image under `<artifact dir>/spaces`, or either under the config file's `space_location`; a Databricks App has one only when its config sets `space_location`). Runners keep the tools only when the server says spaces are on. See [Spaces](SPACES.md). |
+ | `space_sharing` | On | Server | 0.33.0 | Sharing spaces and their templates with people and groups. Append `-space_sharing` to turn it off: `PUT /v1/spaces/{id}/permissions` is then refused and `/v1/info` reports `space_sharing` and `space_template_links` false, so no Share control or template link is offered. Existing grants keep working, owners can still list and revoke them through the API, and owners still create and use their own templates. Needs `spaces`. |
+ | `quick_pick_palette` | Off | Web | 0.24.0 | Runs ⌘K and the session switcher on the QuickPick list: the same sessions, message matches and commands, with fuzzy-ranked commands, highlighted matches and Page Up/Down. Off keeps the current palette. |
+ | `floating_composer` | Off | Web | 0.27.0 | Serves `/compose/floating` in the desktop app: a floating New Agent panel with New Chat's composer, offering the online hosts, this Mac and new sandboxes (offline hosts stay in the main window), which starts the session, opens it in a main window and sends the first message. The macOS app opens it with Shift+Cmd+Space once the shell change that registers the shortcut lands. Off leaves `/compose/floating` not found. |
+diff --git a/omnigent/cli.py b/omnigent/cli.py
+index 2c893a89a6834ed147cf014dab688d7973129577..5540cee9222cb97f78f0c316956545ae4704b1b3 100644
+--- a/omnigent/cli.py
++++ b/omnigent/cli.py
+@@ -146,6 +146,7 @@ if TYPE_CHECKING:
+     from omnigent.server.smart_routing import LLMRoutingClient
+     from omnigent.smart_routing_cli import ArmedSession
+     from omnigent.spec.types import LLMConfig
++    from omnigent.stores.space_store.local import LocalSpaceStore
+     from omnigent.update_check import _InstalledWheelInfo
+ 
+ 
+@@ -1416,22 +1417,53 @@ def _warn_retired_gadget_location(cfg: dict[str, Any]) -> None:  # type: ignore[
+         )
+ 
+ 
+-def _space_location(cfg: dict[str, Any], config_path: str | None) -> str:  # type: ignore[explicit-any]
++def _space_location(
++    cfg: dict[str, Any],  # type: ignore[explicit-any]
++    config_path: str | None,
++    default: str | None = None,
++) -> str:
+     """Where ``omnigent server`` keeps spaces for this config.
+ 
+     The config's ``space_location``, relative to the config file, or the default.
+ 
+     :param cfg: The server config, as :func:`_load_config` reads it.
+     :param config_path: The config file it came from, or ``None``.
++    :param default: The location when the config sets none, e.g.
++        ``"/data/artifacts/spaces"`` for a container; ``None`` uses
++        :func:`_default_space_location`.
+     :returns: e.g. ``"/srv/omnigent/spaces"``.
+     """
+     _warn_retired_gadget_location(cfg)
+-    location = cfg.get("space_location") or _default_space_location()
++    location = cfg.get("space_location") or default or _default_space_location()
+     if config_path and not Path(location).is_absolute():
+         location = str(Path(config_path).parent / location)
+     return location
+ 
+ 
++def _create_space_store(
++    cfg: dict[str, Any],  # type: ignore[explicit-any]
++    config_path: str | None,
++    default: str | None = None,
++) -> LocalSpaceStore:
++    """The space store ``omnigent server`` and the deploy entrypoints pass to ``create_app``.
++
++    With spaces off the store does no cleanup and touches nothing until a deleted account
++    notes its spaces' cleanup, which waits until spaces are on again.
++
++    :param cfg: The server config.
++    :param config_path: The config file it came from, or ``None``.
++    :param default: Passed to :func:`_space_location`.
++    :returns: A filesystem store at the resolved location.
++    """
++    from omnigent.server.feature_flags import Feature, resolve_feature_flags
++    from omnigent.stores.space_store.local import LocalSpaceStore
++
++    return LocalSpaceStore(
++        _space_location(cfg, config_path, default),
++        maintain=resolve_feature_flags().enabled(Feature.SPACES),
++    )
++
++
+ def _default_artifact_location() -> str:
+     """Default artifact dir for ``omnigent server`` — ``<data_dir>/artifacts``.
+ 
+@@ -5265,16 +5297,7 @@ def server(
+ 
+     memory_store = _create_memory_store(memory_backend, db_uri, cfg.get("memory"), **schema_kwargs)
+     artifact_store = _create_artifact_store(art_loc)
+-    from omnigent.stores.space_store.local import LocalSpaceStore
+-
+-    space_location = _space_location(cfg, config_path)
+-    # With spaces off the store does no cleanup and touches nothing until a deleted account
+-    # notes its spaces' cleanup, which waits until spaces are on again.
+-    from omnigent.server.feature_flags import Feature, resolve_feature_flags
+-
+-    space_store = LocalSpaceStore(
+-        space_location, maintain=resolve_feature_flags().enabled(Feature.SPACES)
+-    )
++    space_store = _create_space_store(cfg, config_path)
+ 
+     # Initialize the runtime with store references so workflow code
+     # can access them via getter functions (get_agent_cache(), etc.).
+diff --git a/tests/deploy/test_databricks_app_sandbox_config.py b/tests/deploy/test_databricks_app_sandbox_config.py
+index 645484120d008dd748c39baa5e0a34482ee18167..41062ca033717e13879a2406ac80bcbe99570594 100644
+--- a/tests/deploy/test_databricks_app_sandbox_config.py
++++ b/tests/deploy/test_databricks_app_sandbox_config.py
+@@ -269,3 +269,27 @@ def test_registry_catalog_is_applied_during_databricks_boot(
+         create_app = _boot_with_config(monkeypatch, tmp_path, None)
+         assert exit_codes == []
+         assert list(create_app.call_args.kwargs["mcp_registry"].services) == ["tracker"]
++
++
++@pytest.mark.parametrize("configured", [True, False])
++def test_space_store_only_with_a_configured_location(
++    request: pytest.FixtureRequest,
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++    configured: bool,
++) -> None:
++    """Spaces stay off unless the config names where to keep them: local disk is ephemeral."""
++    from omnigent.stores.space_store.local import LocalSpaceStore
++
++    exit_codes = request.getfixturevalue("boot_exit_codes")
++    location = tmp_path / "spaces"
++    config = {"space_location": str(location)} if configured else {}
++    create_app = _boot_with_config(monkeypatch, tmp_path, config)
++
++    assert exit_codes == []
++    space_store = create_app.call_args.kwargs["space_store"]
++    if configured:
++        assert isinstance(space_store, LocalSpaceStore)
++        assert space_store.storage_location == str(location)
++    else:
++        assert space_store is None
+diff --git a/tests/deploy/test_docker_entrypoint_import.py b/tests/deploy/test_docker_entrypoint_import.py
+index 9d1d5a130964121b7dbc0a78ae701fcab4c70981..aa485c981638ec355a5b0ddd971527c05d161670 100644
+--- a/tests/deploy/test_docker_entrypoint_import.py
++++ b/tests/deploy/test_docker_entrypoint_import.py
+@@ -278,6 +278,70 @@ def test_build_app_wires_both_routing_backends(
+     assert caps.native_hook_allow_cache_seconds is None
+ 
+ 
++def _record_create_app_kwargs(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
++    """Let ``create_app`` run and return the keyword arguments it receives."""
++    from omnigent.server import app as server_app
++
++    create_app_kwargs: dict[str, object] = {}
++    real_create_app = server_app.create_app
++
++    def _recording_create_app(**kwargs: object) -> FastAPI:
++        create_app_kwargs.update(kwargs)
++        return real_create_app(**kwargs)
++
++    monkeypatch.setattr(server_app, "create_app", _recording_create_app)
++    return create_app_kwargs
++
++
++@pytest.mark.parametrize(
++    ("config_yaml", "features", "expected_location", "spaces_on"),
++    [
++        # A relative space_location resolves against the config file, as for the CLI.
++        ("space_location: my-spaces\n", "spaces", "my-spaces", True),
++        # Unset, spaces default into the artifact dir; with the flag off nothing is created.
++        ("{}\n", "", "artifacts/spaces", False),
++    ],
++)
++def test_build_app_passes_a_space_store(
++    _entrypoint_env: None,
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++    config_yaml: str,
++    features: str,
++    expected_location: str,
++    spaces_on: bool,
++) -> None:
++    from omnigent.stores.space_store.local import LocalSpaceStore
++
++    create_app_kwargs = _record_create_app_kwargs(monkeypatch)
++    monkeypatch.setenv("OMNIGENT_FEATURES", features)
++
++    app = _build_app_from_config(monkeypatch, tmp_path, config_yaml)
++
++    space_store = create_app_kwargs["space_store"]
++    assert isinstance(space_store, LocalSpaceStore)
++    location = tmp_path / expected_location
++    assert space_store.storage_location == str(location)
++    assert location.is_dir() is spaces_on
++    assert app.state.spaces_available() is spaces_on
++
++
++def test_space_default_follows_a_relative_artifact_dir(
++    _entrypoint_env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
++) -> None:
++    """A relative ARTIFACT_DIR is relative to the working directory, not the config file."""
++    create_app_kwargs = _record_create_app_kwargs(monkeypatch)
++    working_dir = tmp_path / "workdir"
++    working_dir.mkdir()
++    monkeypatch.chdir(working_dir)
++    monkeypatch.setenv("ARTIFACT_DIR", "artifacts")
++
++    _build_app_from_config(monkeypatch, tmp_path, "{}\n")
++
++    space_store = create_app_kwargs["space_store"]
++    assert space_store.storage_location == str(working_dir / "artifacts" / "spaces")
++
++
+ @pytest.mark.parametrize(
+     ("cfg", "expected_timeout"),
+     [
