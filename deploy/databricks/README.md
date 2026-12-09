@@ -244,6 +244,16 @@ on new connections.
 | Agent bundles, executor snapshots | UC Volumes | Binary blob storage |
 | DBOS workflow state | Lakebase (same DB) | Workflow recovery |
 | Executor working dirs | Local ephemeral disk | Cache (restored from UC Volumes) |
+| Spaces (opt-in) | Local ephemeral disk | Off unless the server config sets `space_location` |
+
+Spaces are opt-in on Databricks Apps. The only bundled space store keeps files on
+the app's local disk, which doesn't survive a restart or redeploy, so the app
+passes a space store to the server only when the server config sets
+`space_location`, and logs a warning saying where. Turn them on with both
+`space_location` and `spaces` in `OMNIGENT_FEATURES`, for trials where losing
+spaces on the next deploy is acceptable. Durable spaces on an app need a
+`SpaceStore` backed by persistent storage (see
+[Spaces](../../designs/SPACES.md#extension-points)).
 
 ## Configuration reference
 
