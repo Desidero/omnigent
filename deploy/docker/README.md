@@ -61,6 +61,21 @@ back, add `-feature_name`, run `docker compose up -d` again, and reload the
 web app. Runner overrides such as `-claude_osc_status` must also be set on
 separately running hosts; restart their host/runners and launch fresh terminals.
 
+### Spaces
+
+With `spaces` in `OMNIGENT_FEATURES`, the server keeps spaces as files in
+`spaces/` under the artifact directory (`/data/artifacts/spaces` by default,
+or under `ARTIFACT_DIR` / `artifact_location`), so they sit on the same
+persistent volume as the artifacts. To keep them elsewhere, set
+`space_location` in the server config (`/data/config.yaml`); a relative path is
+resolved against the config file's directory, and it must be on a persistent
+volume or spaces are lost when the container is replaced. With an S3
+`artifact_store_uri` the artifact directory is only local scratch, so mount a
+volume there or set `space_location`. Replicas that serve the same spaces need
+one shared directory (see [Spaces](../../designs/SPACES.md#extension-points)).
+`/v1/info` reports `"spaces": true` once the flag and the store are both in
+place.
+
 ## Extra built-in agents
 
 `OMNIGENT_BUILTIN_AGENT_DIRS` seeds extra agents that are always available
