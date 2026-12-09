@@ -88,6 +88,36 @@ export interface FactorySettings {
 /** What the board can split its stage columns into lanes by. */
 export type TicketGroup = "owner" | "kind";
 
+export interface FactorySessionDefaults {
+  host_type: string | null;
+  host_id: string | null;
+  host_name: string | null;
+  workspace: string | null;
+  use_worktree: boolean | null;
+  base_branch: string | null;
+  agent_id: string | null;
+  agent_name: string | null;
+  model: string | null;
+  effort: string | null;
+  can_edit: ("model" | "effort")[];
+  unavailable: Record<string, string>;
+}
+
+export function getFactorySessionDefaults(projectId: string): Promise<FactorySessionDefaults> {
+  return request(projectPath(projectId, "/factory/session-defaults"));
+}
+
+export function updateFactorySessionDefaults(
+  projectId: string,
+  body: {
+    model?: string | null;
+    effort?: string | null;
+    expected: { model: string | null; effort: string | null };
+  },
+): Promise<{ model: string | null; effort: string | null }> {
+  return send(projectPath(projectId, "/factory/session-defaults"), "PATCH", body);
+}
+
 const TICKET_GROUPS: readonly TicketGroup[] = ["owner", "kind"];
 
 /**
@@ -294,6 +324,8 @@ export interface TicketCardStatus {
     | {
         session_id: string;
         name: string | null;
+        /** The role the session is the current session of; older servers leave it out. */
+        identity_id?: string | null;
         state: string;
         last_update: number | null;
         raised_ask: boolean;
@@ -352,6 +384,12 @@ export interface TicketEvent {
 export interface TicketSession {
   session_id: string;
   involvement: string | null;
+}
+
+/** A linked session with its card name and role id, both null when the viewer can't read it. */
+export interface NamedTicketSession extends TicketSession {
+  name: string | null;
+  identity_id: string | null;
 }
 
 /**
@@ -581,6 +619,8 @@ export function factoryFilesUnsupported(error: unknown): boolean {
 }
 
 const PAGE = 50;
+/** Linked sessions an agent tooltip names; the server's largest ticket page. */
+const TICKET_SESSION_NAMES = 100;
 
 function projectPath(projectId: string, rest = ""): string {
   return `/v1/projects/${encodeURIComponent(projectId)}${rest}`;
@@ -1026,6 +1066,20 @@ export function listTicketSessions(
   return request(ticketPath(projectId, ticketId, `/sessions${query({ after, limit: PAGE })}`));
 }
 
+/** The first page of the ticket's linked sessions, named as its card names them. */
+export function listTicketSessionNames(
+  projectId: string,
+  ticketId: string,
+): Promise<Page<NamedTicketSession>> {
+  return request(
+    ticketPath(
+      projectId,
+      ticketId,
+      `/sessions${query({ limit: TICKET_SESSION_NAMES, names: "true" })}`,
+    ),
+  );
+}
+
 /** One page of the ticket's linked pull requests, newest first; a link can recur later. */
 export function listTicketPullRequests(
   projectId: string,
@@ -1153,6 +1207,8 @@ export interface ProjectIdentity {
   session_overrides: Record<string, unknown>;
   /** The session bound to the identity; it may have ended since. */
   active_session_id: string | null;
+  session_started_by?: string;
+  session_stopped_by?: string;
   /** Set when an agent created the identity. */
   created_by_session_id: string | null;
   /** Whether it receives the project's routed events. */
@@ -1169,6 +1225,8 @@ export interface ProjectIdentity {
 
 export interface IdentityPage extends Page<ProjectIdentity> {
   router_identity_id: string | null;
+  /** Manager Lead starts and Lead Stop are available only when explicitly supported. */
+  lead_session_controls?: boolean;
   reviewer_identity_id?: string | null;
   /** Ordered reviewers; older servers expose only `reviewer_identity_id`. */
   reviewer_identity_ids?: string[];
@@ -1344,6 +1402,14 @@ export function startIdentitySession(
   identityId: string,
 ): Promise<IdentitySessionStart> {
   return request(identityPath(projectId, identityId, "/session"), { method: "POST" });
+}
+
+export function stopIdentitySession(
+  projectId: string,
+  identityId: string,
+): Promise<{ session_id: string | null; stopped: boolean }> {
+  // Archive routing refusals precede writes, so the bounded setup replay is safe here too.
+  return request(identityPath(projectId, identityId, "/session/stop"), { method: "POST" }, true);
 }
 
 /** Route project events to a role; null restores the server's default. */
