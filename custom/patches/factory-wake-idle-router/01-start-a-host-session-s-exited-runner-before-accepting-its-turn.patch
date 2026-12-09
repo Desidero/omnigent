@@ -103,9 +103,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
  feature-map/sessions.md                    |   5 +
- omnigent/server/startup_inputs.py          | 265 ++++++++-
- tests/server/test_session_turn_delivery.py | 658 ++++++++++++++++++++-
- 3 files changed, 903 insertions(+), 25 deletions(-)
+ omnigent/server/startup_inputs.py          | 269 +++++++-
+ tests/server/test_session_turn_delivery.py | 702 ++++++++++++++++++++-
+ 3 files changed, 951 insertions(+), 25 deletions(-)
 
 diff --git a/feature-map/sessions.md b/feature-map/sessions.md
 index 8651cd75dc9ddeb0d089386a40433a2097794275..70a6e1943b17daebd484882d08cbcc4cfe650e2d 100644
@@ -124,7 +124,7 @@ index 8651cd75dc9ddeb0d089386a40433a2097794275..70a6e1943b17daebd484882d08cbcc4c
    first listed role. Additional reviewers must be roles created by a person.
    Removing one preserves the remaining order. With an automatic review stage,
 diff --git a/omnigent/server/startup_inputs.py b/omnigent/server/startup_inputs.py
-index c1bee9abf1b1084458eb33050d497eeb650a31db..0a4325264adef4354c71bac635fa307944c0b602 100644
+index c1bee9abf1b1084458eb33050d497eeb650a31db..b37419fb6d497a12aedfefc8aeda1a8a79509bd5 100644
 --- a/omnigent/server/startup_inputs.py
 +++ b/omnigent/server/startup_inputs.py
 @@ -5,6 +5,7 @@ from __future__ import annotations
@@ -348,7 +348,7 @@ index c1bee9abf1b1084458eb33050d497eeb650a31db..0a4325264adef4354c71bac635fa3079
          tunnels = getattr(app.state, "tunnel_registry", None)
          return (
              conv.runner_id is not None
-@@ -905,6 +1008,122 @@ class ManagedStartupInputs:
+@@ -905,6 +1008,126 @@ class ManagedStartupInputs:
              and bool(tunnels.get(conv.runner_id))
          )
  
@@ -456,8 +456,12 @@ index c1bee9abf1b1084458eb33050d497eeb650a31db..0a4325264adef4354c71bac635fa3079
 +        with contextlib.suppress(Exception):
 +            # A refused launch has rebound the session already.
 +            latest = await asyncio.to_thread(self.conversations.get_conversation, conv.id)
++        runner_id = (latest or conv).runner_id
++        if runner_id is not None and app.state.tunnel_registry.get(runner_id) is not None:
++            # Its runner connected during that read, which already ended the failures.
++            return
 +        self._failed_runner_wakes[key] = _FailedRunnerWake(
-+            failures, time.monotonic() + delay, (latest or conv).runner_id
++            failures, time.monotonic() + delay, runner_id
 +        )
 +        if len(self._failed_runner_wakes) > _FAILED_RUNNER_WAKES_MAX:
 +            self._failed_runner_wakes.pop(next(iter(self._failed_runner_wakes)))
@@ -471,7 +475,7 @@ index c1bee9abf1b1084458eb33050d497eeb650a31db..0a4325264adef4354c71bac635fa3079
      async def deliver_pending(
          self,
          app: Any,
-@@ -940,6 +1159,10 @@ class ManagedStartupInputs:
+@@ -940,6 +1163,10 @@ class ManagedStartupInputs:
                      return not conv.archived
          if not self.drains_here(app, conv):
              return False
@@ -482,7 +486,7 @@ index c1bee9abf1b1084458eb33050d497eeb650a31db..0a4325264adef4354c71bac635fa3079
          wake = asyncio.Event()
          task = asyncio.create_task(
              self._drain(
-@@ -1438,9 +1661,11 @@ class ManagedStartupInputs:
+@@ -1438,9 +1665,11 @@ class ManagedStartupInputs:
              *(task for task, _ in self._drains.values()),
              *self._deliveries.values(),
              *self._receipt_watches.values(),
@@ -495,7 +499,7 @@ index c1bee9abf1b1084458eb33050d497eeb650a31db..0a4325264adef4354c71bac635fa3079
          self._runner_workers.clear()
 +        self._runner_wakes.clear()
 diff --git a/tests/server/test_session_turn_delivery.py b/tests/server/test_session_turn_delivery.py
-index b409c77c9a0c0a850e13e1413038b85fe8704603..d2d54736652aa17985e893c7a1bf084dc93844cd 100644
+index b409c77c9a0c0a850e13e1413038b85fe8704603..98002471cd627f95a131f1a845dc8c732e1e4590 100644
 --- a/tests/server/test_session_turn_delivery.py
 +++ b/tests/server/test_session_turn_delivery.py
 @@ -4,35 +4,43 @@ with the session access projects confer."""
@@ -562,7 +566,7 @@ index b409c77c9a0c0a850e13e1413038b85fe8704603..d2d54736652aa17985e893c7a1bf084d
              elsewhere.state.host_sharded = False
              with recorded_statements(db_uri) as single_server_statements:
                  assert (
-@@ -471,6 +485,538 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
+@@ -471,6 +485,582 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
              original_error.add_note(message)
  
  
@@ -720,6 +724,50 @@ index b409c77c9a0c0a850e13e1413038b85fe8704603..d2d54736652aa17985e893c7a1bf084d
 +        await _settled(inputs, session.id, sent)
 +        assert sent == ["Update"]
 +        assert starts.calls == 1
++    finally:
++        await inputs.shutdown()
++
++
++@pytest.mark.asyncio
++async def test_a_runner_that_connects_while_a_failed_wake_is_recorded_leaves_no_backoff(
++    db_uri: str, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    conversations, session, inputs, _ = _connected_host_inputs(db_uri)
++    tunnels: dict[str, object] = {}
++    app = SimpleNamespace(state=SimpleNamespace(tunnel_registry=tunnels))
++    starts = _RunnerStarts(monkeypatch, tunnels)
++    starts.succeeds = False
++    read = conversations.get_conversation
++    reconnects: list[str] = []
++
++    def read_while_the_runner_connects(conversation_id: str, *args: Any, **kwargs: Any) -> Any:
++        if starts.release.is_set() and not reconnects:
++            # The runner comes up on its own while the failed wake reads the binding.
++            reconnects.append(conversation_id)
++            tunnels[RUNNER] = object()
++            inputs.runner_changed(app, RUNNER)
++        return read(conversation_id, *args, **kwargs)
++
++    monkeypatch.setattr(conversations, "get_conversation", read_while_the_runner_connects)
++    name = f"runner-wake-{session.id}"
++    try:
++        assert (
++            await deliver_turn(
++                app,
++                inputs,
++                conv=session,
++                text="Update",
++                user_id=None,
++                stable_id="b" * 32,
++                automatic="ticket_update",
++            )
++            is None
++        )
++        await poll_until_async(lambda: starts.calls == 1, timeout_s=5)
++        starts.release.set()
++        await poll_until_async(lambda: not _live_tasks(name), timeout_s=5)
++        assert reconnects == [session.id]
++        assert inputs._failed_runner_wakes == {}
 +    finally:
 +        await inputs.shutdown()
 +
@@ -1101,7 +1149,7 @@ index b409c77c9a0c0a850e13e1413038b85fe8704603..d2d54736652aa17985e893c7a1bf084d
  @pytest.mark.asyncio
  @pytest.mark.parametrize("automatic", [None, "ticket_update"])
  @pytest.mark.parametrize("host_id", [None, "e" * 32], ids=["no-host", "reconnecting-host"])
-@@ -548,6 +1094,43 @@ async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
+@@ -548,6 +1138,43 @@ async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
          await runner.aclose()
  
  
@@ -1145,7 +1193,7 @@ index b409c77c9a0c0a850e13e1413038b85fe8704603..d2d54736652aa17985e893c7a1bf084d
  class _Projects:
      """Project session access that gives *member* Editor access to every session."""
  
-@@ -594,6 +1177,71 @@ async def test_saved_inputs_are_delivered_with_the_access_projects_confer(
+@@ -594,6 +1221,71 @@ async def test_saved_inputs_are_delivered_with_the_access_projects_confer(
      assert seen == [("editor@example.com", levels)]
  
  
