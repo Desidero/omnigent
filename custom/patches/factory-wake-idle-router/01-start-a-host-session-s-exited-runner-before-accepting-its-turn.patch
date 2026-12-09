@@ -103,9 +103,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
  feature-map/sessions.md                    |   5 +
- omnigent/server/startup_inputs.py          | 262 +++++++-
+ omnigent/server/startup_inputs.py          | 265 ++++++++-
  tests/server/test_session_turn_delivery.py | 658 ++++++++++++++++++++-
- 3 files changed, 900 insertions(+), 25 deletions(-)
+ 3 files changed, 903 insertions(+), 25 deletions(-)
 
 diff --git a/feature-map/sessions.md b/feature-map/sessions.md
 index 8651cd75dc9ddeb0d089386a40433a2097794275..70a6e1943b17daebd484882d08cbcc4cfe650e2d 100644
@@ -124,7 +124,7 @@ index 8651cd75dc9ddeb0d089386a40433a2097794275..70a6e1943b17daebd484882d08cbcc4c
    first listed role. Additional reviewers must be roles created by a person.
    Removing one preserves the remaining order. With an automatic review stage,
 diff --git a/omnigent/server/startup_inputs.py b/omnigent/server/startup_inputs.py
-index c1bee9abf1b1084458eb33050d497eeb650a31db..3033aa02793998a1a34f0960f2beedb0e3f41962 100644
+index c1bee9abf1b1084458eb33050d497eeb650a31db..0a4325264adef4354c71bac635fa307944c0b602 100644
 --- a/omnigent/server/startup_inputs.py
 +++ b/omnigent/server/startup_inputs.py
 @@ -5,6 +5,7 @@ from __future__ import annotations
@@ -303,16 +303,19 @@ index c1bee9abf1b1084458eb33050d497eeb650a31db..3033aa02793998a1a34f0960f2beedb0
          self._workers[key] = (connection, task, wake)
  
          def remove_worker(done: asyncio.Task[None]) -> None:
-@@ -865,6 +951,8 @@ class ManagedStartupInputs:
-                     for conv in conversations:
-                         if tunnels.get(runner_id) is not connection:
-                             return
-+                        # Its runner is live, so earlier failures to start one are over.
-+                        self._failed_runner_wakes.pop((current_workspace_id(), conv.id), None)
-                         if not self.drains_here(app, conv):
-                             continue
-                         await restore_pending_inputs(self.conversations, conv.id)
-@@ -889,15 +977,27 @@ class ManagedStartupInputs:
+@@ -837,6 +923,11 @@ class ManagedStartupInputs:
+         tunnels = app.state.tunnel_registry
+         connection = tunnels.get(runner_id)
+         existing = self._runner_workers.get(key)
++        if connection is not None:
++            # Its runner is live, so earlier failures to start one are over.
++            for wake_key, failed in list(self._failed_runner_wakes.items()):
++                if wake_key[0] == key[0] and failed.runner_id == runner_id:
++                    self._failed_runner_wakes.pop(wake_key, None)
+         if not _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY):
+             if existing is not None:
+                 existing[1].cancel()
+@@ -889,15 +980,27 @@ class ManagedStartupInputs:
  
          task.add_done_callback(remove_worker)
  
@@ -345,7 +348,7 @@ index c1bee9abf1b1084458eb33050d497eeb650a31db..3033aa02793998a1a34f0960f2beedb0
          tunnels = getattr(app.state, "tunnel_registry", None)
          return (
              conv.runner_id is not None
-@@ -905,6 +1005,122 @@ class ManagedStartupInputs:
+@@ -905,6 +1008,122 @@ class ManagedStartupInputs:
              and bool(tunnels.get(conv.runner_id))
          )
  
@@ -468,7 +471,7 @@ index c1bee9abf1b1084458eb33050d497eeb650a31db..3033aa02793998a1a34f0960f2beedb0
      async def deliver_pending(
          self,
          app: Any,
-@@ -940,6 +1156,10 @@ class ManagedStartupInputs:
+@@ -940,6 +1159,10 @@ class ManagedStartupInputs:
                      return not conv.archived
          if not self.drains_here(app, conv):
              return False
@@ -479,7 +482,7 @@ index c1bee9abf1b1084458eb33050d497eeb650a31db..3033aa02793998a1a34f0960f2beedb0
          wake = asyncio.Event()
          task = asyncio.create_task(
              self._drain(
-@@ -1438,9 +1658,11 @@ class ManagedStartupInputs:
+@@ -1438,9 +1661,11 @@ class ManagedStartupInputs:
              *(task for task, _ in self._drains.values()),
              *self._deliveries.values(),
              *self._receipt_watches.values(),
