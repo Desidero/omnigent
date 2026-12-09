@@ -208,6 +208,7 @@ try:
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
         SqlAlchemyScheduledTaskStore,
     )
+    from omnigent.stores.space_store.local import LocalSpaceStore
 
     DB_URI = f"postgresql+psycopg://{PGUSER}@{PGHOST}:{PGPORT}/{PGDATABASE}"
     ARTIFACT_URI = f"dbfs:{VOLUME_PATH}"
@@ -340,17 +341,23 @@ try:
 
             databricks_store = DatabricksConnectionStore(DB_URI, dbx_cipher)
 
-    # Spaces are opt-in here: the only space store keeps files on local disk, and an
-    # app's local disk doesn't survive a restart or redeploy.
-    space_store = None
-    if cfg.get("space_location"):
-        config_path = resolve_config_path()
-        space_store = _create_space_store(cfg, str(config_path) if config_path else None)
+    # Spaces are kept in the app's database, the only storage that survives a restart or
+    # redeploy, unless the config asks for files (`space_store: files` or `space_location`).
+    config_path = resolve_config_path()
+    space_store = _create_space_store(
+        cfg,
+        str(config_path) if config_path else None,
+        database_uri=DB_URI,
+        default_kind="files" if cfg.get("space_location") else "database",
+    )
+    if isinstance(space_store, LocalSpaceStore):
         logger.warning(
             "Spaces are kept on local disk at %s; they are lost when the app restarts "
             "or is redeployed",
             space_store.storage_location,
         )
+    else:
+        logger.info("Spaces are kept in the app's database")
 
     app = create_app(
         host_session_recovery=True,

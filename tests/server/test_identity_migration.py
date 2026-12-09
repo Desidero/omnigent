@@ -829,6 +829,30 @@ def test_cli_refuses_no_spaces_with_a_space_location(db_uri: str, tmp_path) -> N
     assert "--no-spaces" in result.output
 
 
+def test_cli_refuses_a_config_that_keeps_spaces_in_the_database(db_uri: str, tmp_path) -> None:
+    """Spaces in the database aren't checked, so the command stops before remapping anyone."""
+    account_store = SqlAlchemyAccountStore(db_uri)
+    account_store.create_user_with_password("alice", hash_password("password123"))
+    config = tmp_path / "config.yaml"
+    config.write_text("space_store: database\n")
+    result = CliRunner().invoke(
+        cli,
+        [
+            "debug",
+            "migrate-accounts-to-oidc",
+            db_uri,
+            "--domain",
+            "example.com",
+            "--config",
+            str(config),
+            "--commit",
+        ],
+    )
+    assert result.exit_code != 0
+    assert "space_store: database" in result.output
+    assert account_store.get_user("alice") is not None
+
+
 def test_cli_requires_a_mapping(db_uri: str) -> None:
     """With neither --domain nor --map, the command errors (nothing to do)."""
     result = CliRunner().invoke(cli, ["debug", "migrate-accounts-to-oidc", db_uri])
