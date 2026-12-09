@@ -1,7 +1,7 @@
 # factory-wake-idle-router
 
 Needs: none
-Covers: 2088a7cf4c15bdfc
+Covers: 04f68a8f674191b2
 
 Factory ticket activity reaches a project's Lead (its router session) even
 after the Lead's runner shut down while idle, or its managed sandbox stopped:
@@ -36,6 +36,7 @@ first. The turn is saved and delivered on the notifier's next retry.
 - `tests/server/test_session_turn_delivery.py::test_a_turn_waits_for_the_runner_its_connected_host_starts`
 - `tests/server/test_session_turn_delivery.py::test_a_turn_waits_for_the_wake_of_its_stopped_sandbox`
 - `tests/server/test_session_turn_delivery.py::test_a_failed_runner_wake_is_retried_soon_then_less_often`
+- `tests/server/test_session_turn_delivery.py::test_a_runner_that_connects_while_a_failed_wake_is_recorded_leaves_no_backoff`
 - `tests/server/test_session_turn_delivery.py::test_a_sandbox_wake_without_the_owners_credential_backs_off_as_a_lasting_refusal`
 - `tests/server/test_session_turn_delivery.py::test_a_sandbox_one_replica_woke_is_not_resumed_again_by_another`
 - `tests/server/test_session_turn_delivery.py::test_a_saved_turn_resumes_when_the_host_of_an_exited_runner_reconnects`
