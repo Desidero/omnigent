@@ -1,7 +1,7 @@
 # open-items-answers
 
 Needs: open-items-panel, chat-item-comments
-Covers: 512f449adbd5fef9
+Covers: 05e0d297f7bcf73e
 
 Comments on stored open items join each item's thread: just before a
 "Comments on N items" message is sent, the browser that sends it records each
