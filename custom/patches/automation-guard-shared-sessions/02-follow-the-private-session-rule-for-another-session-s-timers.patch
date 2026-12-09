@@ -1,0 +1,325 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Tue, 8 Dec 2026 23:32:54 +0000
+Subject: [PATCH] fix(timers): follow the private-session rule for another
+ session's timers
+
+Session timers and loops are scheduled tasks that send into a session,
+so they follow the same private-session rule as orchestration: an
+agent may set or cancel its own session's timers whatever that
+session's sharing, but reaching another session's timers or loop needs
+a calling session that is not shared with edit access.
+
+- require_agent_session_target lets a verified source session act on
+  itself and otherwise requires it to be private. A runner that names
+  no session passes when no open session it serves, other than the
+  target, is shared with edit access.
+- The timer routes (set, stop the loop, cancel one timer) call it
+  after the session's edit access is checked and before anything is
+  saved or removed. Requests without runner headers, such as the web
+  composer's /loop, keep their existing rules.
+- The runner's sys_timer_set and sys_timer_cancel name the calling
+  session, so a session on a runner shared with other sessions is told
+  apart from them.
+
+Not proposed upstream yet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ docs/AUTOMATIONS.md                           |  2 +-
+ omnigent/runner/tool_dispatch.py              |  5 +-
+ omnigent/server/routes/_agent_origin.py       | 53 ++++++++++++++++-
+ omnigent/server/routes/scheduled_tasks.py     | 22 ++++++-
+ tests/runner/test_tool_dispatch_timer.py      |  6 ++
+ .../test_scheduled_tasks_routes.py            | 57 +++++++++++++++++++
+ 6 files changed, 140 insertions(+), 5 deletions(-)
+
+diff --git a/docs/AUTOMATIONS.md b/docs/AUTOMATIONS.md
+index c1a79b6d7a4427cf72bc29986c617bdaa60c143d..be53f207461b6c81395972245275c7e673fcd461 100644
+--- a/docs/AUTOMATIONS.md
++++ b/docs/AUTOMATIONS.md
+@@ -175,7 +175,7 @@ prompt, host and permission settings in that request. This also applies when
+ the call inherits defaults. Direct changes you make in the UI or REST API keep
+ their existing authorization rules.
+ 
+-**Sessions shared with edit access.** Automations follow the same private-session rule as orchestration: a session shared with edit access can't change its owner's automations. That covers a session shared directly, through its parent session, through the session a side chat was opened from, or through its project. From such a session `sys_scheduled_task_create`, `sys_scheduled_task_update` and `sys_scheduled_task_delete` fail with the server's 403 (`Agent automation changes require an owned source session that is not shared with edit access`), and so do a clone or a Run now (`POST /v1/scheduled-tasks/{id}/clone`, `POST /v1/scheduled-tasks/{id}/run`) sent for an agent. Read-only sharing does not count: an automation's own run session, which is shared read-only with the people the automation is shared with, can still manage automations. `sys_scheduled_task_list` is not affected, and neither is `sys_timer_set`, which is saved through the session's own timer route. `sys_reminder_set` uses the create route, so it is refused from a session shared with edit access even though a reminder only messages its own session; set the reminder from a session that is not shared that way, or use a timer. A runner that sends its tunnel token without naming the calling session, as runners from before this check do when deleting, is checked against every open session it serves: the call is refused when any of them is shared with edit access, when the runner serves no open session, and on a server with a runner tunnel token allow-list, where a token does not name its runner. One such session therefore blocks token-only calls from every session on that runner. Changes you make in the web UI or directly through the REST API carry neither the session nor the runner token and keep their existing rules. The proactive agent's own routes (`PUT /v1/proactive-agent/settings/me`, `PUT /v1/proactive-agent/settings/workspace`, `PUT /v1/proactive-agent/prompt` and `POST /v1/proactive-agent/runs`) refuse every request a runner sends for an agent, from private sessions too. There is no setting for any of this.
++**Sessions shared with edit access.** Automations follow the same private-session rule as orchestration: a session shared with edit access can't change its owner's automations. That covers a session shared directly, through its parent session, through the session a side chat was opened from, or through its project. From such a session `sys_scheduled_task_create`, `sys_scheduled_task_update` and `sys_scheduled_task_delete` fail with the server's 403 (`Agent automation changes require an owned source session that is not shared with edit access`), and so do a clone or a Run now (`POST /v1/scheduled-tasks/{id}/clone`, `POST /v1/scheduled-tasks/{id}/run`) sent for an agent. Read-only sharing does not count: an automation's own run session, which is shared read-only with the people the automation is shared with, can still manage automations. `sys_scheduled_task_list` is not affected, and neither are `sys_timer_set` and `sys_timer_cancel` on the calling session's own timers. Timers follow the same rule across sessions: an agent's request to set or cancel a timer or loop of another session (`POST /v1/sessions/{id}/timers`, `DELETE /v1/sessions/{id}/timers` and `DELETE /v1/sessions/{id}/timers/{timer_id}`) needs a calling session that is not shared with edit access. The runner names the calling session on its timer requests; a runner that names none is checked as below, except that the target session's own sharing does not count. `sys_reminder_set` uses the create route, so it is refused from a session shared with edit access even though a reminder only messages its own session; set the reminder from a session that is not shared that way, or use a timer. A runner that sends its tunnel token without naming the calling session, as runners from before this check do when deleting, is checked against every open session it serves: the call is refused when any of them is shared with edit access, when the runner serves no open session, and on a server with a runner tunnel token allow-list, where a token does not name its runner. One such session therefore blocks token-only calls from every session on that runner. Changes you make in the web UI or directly through the REST API carry neither the session nor the runner token and keep their existing rules. The proactive agent's own routes (`PUT /v1/proactive-agent/settings/me`, `PUT /v1/proactive-agent/settings/workspace`, `PUT /v1/proactive-agent/prompt` and `POST /v1/proactive-agent/runs`) refuse every request a runner sends for an agent, from private sessions too. There is no setting for any of this.
+ 
+ **New automation** starts with **Trigger type: Schedule**. Choose **Jira**, **Slack**, **GitHub**, **Linear**, **PagerDuty**, or **Google Calendar** in the same form to set up matching-item triggers (each option shows the service's logo); gallery templates preselect their integration. Choosing a type for the first time carries over your instructions. Switching back restores that type's draft until the dialog closes, including schedule settings and custom prompt edits. Integration choices require the same server capabilities as the template gallery. Existing automations keep their current editor.
+ 
+diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
+index cd33824e77af6abc7b4f92159776a077b6ff544c..ed363b1d4455c1314f8b8586df3b05749787e1ce 100644
+--- a/omnigent/runner/tool_dispatch.py
++++ b/omnigent/runner/tool_dispatch.py
+@@ -5068,6 +5068,7 @@ async def _save_server_timer(
+         resp = await server_client.post(
+             f"{_session_url(conversation_id)}/timers",
+             json={"seconds": seconds, "repeat": repeat, "note": note},
++            headers={ORCHESTRATION_SOURCE_HEADER: conversation_id},
+             timeout=30.0,
+         )
+         if resp.status_code < 400:
+@@ -5211,7 +5212,9 @@ async def _execute_timer_cancel(
+         return json.dumps({"timer_id": timer_id, "status": "not_found"})
+     try:
+         resp = await server_client.delete(
+-            f"{_session_url(conversation_id)}/timers/{timer_id}", timeout=30.0
++            f"{_session_url(conversation_id)}/timers/{timer_id}",
++            headers={ORCHESTRATION_SOURCE_HEADER: conversation_id},
++            timeout=30.0,
+         )
+     except httpx.HTTPError as exc:
+         return json.dumps({"error": f"sys_timer_cancel failed: {exc}"})
+diff --git a/omnigent/server/routes/_agent_origin.py b/omnigent/server/routes/_agent_origin.py
+index 0439f3442d374b42f9ad21e0b9c59ecb82b1c787..cdf79425707c6e99e65798278e0a4a39a472b790 100644
+--- a/omnigent/server/routes/_agent_origin.py
++++ b/omnigent/server/routes/_agent_origin.py
+@@ -307,13 +307,16 @@ def _require_private_runner(
+     auth_provider: AuthProvider | None,
+     conversation_store: ConversationStore,
+     permission_store: PermissionStore | None,
++    *,
++    exempt: str | None = None,
+ ) -> None:
+     """Refuse a runner that names no source session unless all it serves are private.
+ 
+     Older runners send only their tunnel token, so the calling session is one of
+     the open sessions bound to that runner. A runner the token does not identify
+     (an allow-listed token), one with more sessions than the resolver reads, or
+-    one serving no open session, is refused.
++    one serving no open session, is refused. ``exempt`` names a served session
++    whose own sharing doesn't count, for a call that acts on that session.
+     """
+     refusal = OmnigentError(
+         f"{action} from a runner require that none of its sessions is shared with edit access",
+@@ -340,6 +343,8 @@ def _require_private_runner(
+     if not served:
+         raise refusal
+     for session in served:
++        if session.id == exempt:
++            continue
+         try:
+             _require_private_source(
+                 session.id, action, owner, conversation_store, permission_store
+@@ -404,3 +409,49 @@ def require_agent_origin(
+     if private and not auth_off:
+         _require_private_source(verified_id, action, owner, conversation_store, permission_store)
+     return verified_id
++
++
++def require_agent_session_target(
++    request: Request,
++    target_id: str,
++    *,
++    action: str,
++    owner: str | None,
++    auth_provider: AuthProvider | None,
++    conversation_store: ConversationStore,
++    permission_store: PermissionStore | None,
++) -> None:
++    """Let an agent's request act on a session other than its own only from a private one.
++
++    A verified source session may act on itself whatever its sharing. A runner that
++    names no source passes when no open session it serves, besides the target, is
++    shared with edit access. Requests without runner headers are left alone.
++    """
++    if (
++        auth_provider is None
++        or owner is None
++        or owner == RESERVED_USER_LOCAL
++        or not is_agent_connection(request)
++    ):
++        return
++    if ORCHESTRATION_SOURCE_HEADER in request.headers:
++        source_id = require_agent_origin(
++            request,
++            action=action,
++            owner=owner,
++            auth_provider=auth_provider,
++            conversation_store=conversation_store,
++            permission_store=permission_store,
++        )
++        if source_id is not None and source_id != normalize_uuid(target_id):
++            _require_private_source(source_id, action, owner, conversation_store, permission_store)
++        return
++    _require_private_runner(
++        request,
++        action,
++        owner,
++        auth_provider,
++        conversation_store,
++        permission_store,
++        exempt=normalize_uuid(target_id),
++    )
+diff --git a/omnigent/server/routes/scheduled_tasks.py b/omnigent/server/routes/scheduled_tasks.py
+index 0ee0b90c1219c5016f18a71eb75b1908384a4783..7a32050c8f5d912c2e6b6e1afcef129b15a8ba6b 100644
+--- a/omnigent/server/routes/scheduled_tasks.py
++++ b/omnigent/server/routes/scheduled_tasks.py
+@@ -60,7 +60,10 @@ from omnigent.server.proactive_agent import (
+     is_proactive_task,
+     reject_proactive_agent_id,
+ )
+-from omnigent.server.routes._agent_origin import require_agent_origin
++from omnigent.server.routes._agent_origin import (
++    require_agent_origin,
++    require_agent_session_target,
++)
+ from omnigent.server.routes._auth_helpers import require_access_and_level, require_user
+ from omnigent.server.routes._host_launch import resolve_host_owner
+ from omnigent.server.routes._session_create_validation import (
+@@ -2922,6 +2925,18 @@ def create_scheduled_tasks_router(
+             raise OmnigentError("Session not found", code=ErrorCode.NOT_FOUND)
+         return (None if user_id == RESERVED_USER_LOCAL else user_id), conv
+ 
++    def _require_timer_source(request: Request, owner: str | None, conv: Conversation) -> None:
++        """Let an agent change another session's timers only from a private session."""
++        require_agent_session_target(
++            request,
++            conv.id,
++            action="Agent timer changes",
++            owner=owner,
++            auth_provider=auth_provider,
++            conversation_store=conversation_store,
++            permission_store=permission_store,
++        )
++
+     # A session remembers its running /loop in a label holding its timer's id,
+     # changed by compare-and-swap, so clients arming or stopping at once, on any
+     # replica, agree on which loop runs without listing timers.
+@@ -3052,6 +3067,7 @@ def create_scheduled_tasks_router(
+             return JSONResponse(
+                 {"durable": False, "reason": "a sub-agent's or side chat's timers aren't saved"}
+             )
++        await asyncio.to_thread(_require_timer_source, request, user_id, conv)
+         agent_id = conv.agent_id
+         interval = max(1, math.ceil(seconds))
+         fire_at = math.ceil(time.time() + seconds)
+@@ -3167,7 +3183,8 @@ def create_scheduled_tasks_router(
+         """
+         if origin != "loop":
+             raise OmnigentError("origin must be 'loop'", code=ErrorCode.INVALID_INPUT)
+-        _, conv = await _timer_session(request, session_id, label_keys=())
++        user_id, conv = await _timer_session(request, session_id, label_keys=())
++        await asyncio.to_thread(_require_timer_source, request, user_id, conv)
+         label = LOOP_TIMER_LABEL_KEY
+         # Clear the label only while it still names the loop read, then cancel that loop;
+         # an arm that moved the label meanwhile keeps its loop and the stop looks again.
+@@ -3220,6 +3237,7 @@ def create_scheduled_tasks_router(
+         if origin not in (None, "loop"):
+             raise OmnigentError("origin must be 'loop'", code=ErrorCode.INVALID_INPUT)
+         user_id, conv = await _timer_session(request, session_id)
++        await asyncio.to_thread(_require_timer_source, request, user_id, conv)
+         task = await asyncio.to_thread(store.get, timer_id)
+         if (
+             task is None
+diff --git a/tests/runner/test_tool_dispatch_timer.py b/tests/runner/test_tool_dispatch_timer.py
+index a22b102b679f70ed19f8f8c42314940724116eb0..b1a8850d07e458826d8ac116d0224f542bc66982 100644
+--- a/tests/runner/test_tool_dispatch_timer.py
++++ b/tests/runner/test_tool_dispatch_timer.py
+@@ -10,6 +10,7 @@ from typing import Any
+ import httpx
+ import pytest
+ 
++from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+ from omnigent.runner.tool_dispatch import execute_tool
+ 
+ 
+@@ -217,10 +218,12 @@ class _TimerServer:
+         self.reply = reply or {"durable": True, "timer_id": "t1", "status": "scheduled"}
+         self.lost_reply_path = lost_reply_path
+         self.requests: list[tuple[str, str, Any]] = []
++        self.sources: list[str | None] = []
+ 
+     async def __call__(self, request: httpx.Request) -> httpx.Response:
+         body = json.loads(request.content) if request.content else None
+         self.requests.append((request.method, request.url.path, body))
++        self.sources.append(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
+         if request.url.path == self.lost_reply_path:
+             raise httpx.ReadTimeout("timed out", request=request)
+         if request.url.path == "/v1/info":
+@@ -256,6 +259,8 @@ async def test_timer_set_saves_a_timer_of_two_minutes_or_more_on_the_server() ->
+             {"seconds": 300.0, "repeat": False, "note": "check build"},
+         ),
+     ]
++    # The save names the calling session, so the server can tell it from its siblings.
++    assert server.sources[-1] == "conv_parent"
+ 
+ 
+ @pytest.mark.asyncio
+@@ -329,6 +334,7 @@ async def test_timer_cancel_deletes_a_saved_timer_on_the_server(
+         result = await _call(client, "sys_timer_cancel", {"timer_id": "t1"})
+     assert result == {"timer_id": "t1", "status": status}
+     assert server.requests == [("DELETE", "/v1/sessions/conv_parent/timers/t1", None)]
++    assert server.sources == ["conv_parent"]
+ 
+ 
+ @pytest.mark.asyncio
+diff --git a/tests/server/integration/test_scheduled_tasks_routes.py b/tests/server/integration/test_scheduled_tasks_routes.py
+index 6a534029b6347bfeeb9e894e51b6c8ff226dd161..8b45c201ac3476a57fa8a45c20501403d7a97acb 100644
+--- a/tests/server/integration/test_scheduled_tasks_routes.py
++++ b/tests/server/integration/test_scheduled_tasks_routes.py
+@@ -7083,6 +7083,63 @@ async def test_runners_naming_no_session_change_automations_only_when_theirs_are
+     assert states == ([] if allowed else ["active"])
+ 
+ 
++def _sessions_on_one_runner(db_uri: str, token: str) -> tuple[str, str]:
++    """Alice's session shared with Bob for editing, and her private one, on one runner."""
++    conversations = SqlAlchemyConversationStore(db_uri)
++    shared, private = _owned_session(db_uri), _owned_session(db_uri)
++    for session_id in (shared, private):
++        conversations.set_runner_id(session_id, token_bound_runner_id(token))
++    _make_user(db_uri, "bob@example.com")
++    SqlAlchemyPermissionStore(db_uri).grant("bob@example.com", shared, LEVEL_EDIT)
++    return shared, private
++
++
++@pytest.mark.parametrize("auth_app", [True], indirect=True)
++@pytest.mark.parametrize("named", [True, False], ids=["named", "token_only"])
++async def test_agents_reach_another_sessions_timers_only_from_private_sessions(
++    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, named: bool
++) -> None:
++    token = "timer-runner-token"
++    shared, private = _sessions_on_one_runner(db_uri, token)
++
++    def agent(source: str) -> dict[str, str]:
++        named_source = {ORCHESTRATION_SOURCE_HEADER: source} if named else {}
++        return {**_headers(), RUNNER_TUNNEL_TOKEN_HEADER: token, **named_source}
++
++    loop = {"seconds": 300, "repeat": True, "note": "post the summary", "origin": "loop"}
++    private_url = f"/v1/sessions/{private}/timers"
++    owners = await auth_client.post(private_url, json=loop, headers=_headers())
++    assert owners.status_code == 201, owners.text
++    owners_loop = owners.json()["timer_id"]
++    statuses = [
++        (await auth_client.post(private_url, json=loop, headers=agent(shared))).status_code,
++        (
++            await auth_client.delete(private_url, params={"origin": "loop"}, headers=agent(shared))
++        ).status_code,
++        (
++            await auth_client.delete(f"{private_url}/{owners_loop}", headers=agent(shared))
++        ).status_code,
++    ]
++    assert statuses == [403, 403, 403]
++    timers = SqlAlchemyScheduledTaskStore(db_uri).list(kinds=("timer",))
++    assert [(task.id, task.session_id) for task in timers] == [(owners_loop, private)]
++    # A session's own timers stay its own business, shared or not.
++    own = await auth_client.post(
++        f"/v1/sessions/{shared}/timers", json={"seconds": 300}, headers=agent(shared)
++    )
++    assert own.status_code == 201, own.text
++    cancelled = await auth_client.delete(
++        f"/v1/sessions/{shared}/timers/{own.json()['timer_id']}", headers=agent(shared)
++    )
++    assert cancelled.status_code == 200, cancelled.text
++    if named:
++        # A private session may still reach its owner's other sessions, as orchestration may.
++        reached = await auth_client.post(
++            f"/v1/sessions/{shared}/timers", json={"seconds": 300}, headers=agent(private)
++        )
++        assert reached.status_code == 201, reached.text
++
++
+ @_SHARING
+ @pytest.mark.parametrize(
+     "field",
