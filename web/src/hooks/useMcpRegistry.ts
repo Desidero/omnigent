@@ -51,25 +51,64 @@ export function useMcpRegistryCatalog(enabled = true) {
   return { services, error, loading, refresh };
 }
 
-/** Keep preferences intact until an explicit toggle; filter only the launch payload. */
-export function useMcpRegistrySelection(draft: string[] | undefined, enabled: boolean) {
-  const [selected, setSelected] = useState(() => draft ?? readLastMcpServices());
+/** A project's saved services, or the user's last picks when it saves none. */
+function seededSelection(projectDefault: readonly string[] | null | undefined): string[] {
+  return projectDefault?.length ? [...projectDefault] : readLastMcpServices();
+}
+
+/**
+ * Keep preferences intact until an explicit toggle; filter only the launch payload.
+ *
+ * The selection starts from `draft` (restored for `project`), else the project's
+ * saved services (`projectDefault`: `undefined` while they load, `null` when there
+ * are none), else the last picks. A new project default (another project, or its
+ * settings saved) replaces the seed unless the user toggled a service, or the
+ * draft's project is still in view.
+ */
+export function useMcpRegistrySelection(
+  draft: string[] | undefined,
+  enabled: boolean,
+  projectDefault: readonly string[] | null | undefined,
+  project: string,
+) {
+  const [selected, setSelected] = useState(() => draft ?? seededSelection(projectDefault));
+  const [toggled, setToggled] = useState(false);
+  // A restored draft holds only while its project stays in view; once it
+  // leaves, the next project default reseeds, even the draft project's own.
+  const [draftProject, setDraftProject] = useState(draft === undefined ? null : project);
+  const draftLeft = draftProject !== null && draftProject !== project;
+  if (draftLeft) setDraftProject(null);
+  const chosen = toggled || (draftProject !== null && !draftLeft);
+  const seedKey =
+    projectDefault === undefined ? undefined : JSON.stringify([project, projectDefault]);
+  const [seededKey, setSeededKey] = useState<string | null | undefined>(seedKey);
+  const lastSeeded = draftLeft ? null : seededKey;
+  if (seedKey !== undefined && seedKey !== lastSeeded) {
+    setSeededKey(seedKey);
+    if (!chosen) setSelected(seededSelection(projectDefault));
+  } else if (draftLeft) {
+    setSeededKey(null);
+  }
   const catalog = useMcpRegistryCatalog(enabled);
   const toggle = (id: string, next: boolean) => {
+    setToggled(true);
     setSelected((current) => {
       const updated = next ? [...new Set([...current, id])] : current.filter((s) => s !== id);
       writeLastMcpServices(updated);
       return updated;
     });
   };
-  const selectionError =
-    enabled && selected.length > 0
-      ? catalog.loading
-        ? "Loading MCP services…"
-        : catalog.error
-          ? "Could not load MCP services. Open MCPs to retry or turn them off."
-          : null
-      : null;
+  const selectionError = !enabled
+    ? null
+    : !chosen && projectDefault === undefined
+      ? "Loading project defaults…"
+      : selected.length > 0
+        ? catalog.loading
+          ? "Loading MCP services…"
+          : catalog.error
+            ? "Could not load MCP services. Open MCPs to retry or turn them off."
+            : null
+        : null;
   return {
     selected,
     toggle,
