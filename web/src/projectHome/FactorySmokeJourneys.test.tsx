@@ -348,6 +348,8 @@ function serve({
       });
     if (path === "/v1/hosts/intake-host/worktrees") return json({ data: [] });
     if (path === "/v1/harnesses") return json({ data: [] });
+    // Project settings list the registry's services when INFO enables `mcp`.
+    if (path === "/v1/mcp-registry/services" && method === "GET") return json({ data: [] });
     if (path === "/v1/sessions") return json({ data: [], has_more: false, last_id: null });
     if (path === "/v1/projects") return json({ data: state.ownedProjects, has_more: false });
     if (path === "/v1/sessions/projects") return json(state.ownedProjects);
