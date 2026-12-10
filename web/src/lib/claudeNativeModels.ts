@@ -1,3 +1,5 @@
+import type { NativeModelOption } from "./types";
+
 /**
  * Claude-native model picker options: Claude Code's version-agnostic
  * aliases (not pinned IDs), so `/model opus` resolves to the latest
@@ -24,3 +26,20 @@ export const CLAUDE_NATIVE_MODELS = [
   { id: "sonnet_5", label: "Sonnet 5" },
   { id: "haiku", label: "Haiku" },
 ] as const;
+
+const CLAUDE_SEGMENTS = new Set(["claude", "fable", "opus", "sonnet", "haiku"]);
+
+/**
+ * Whether a picker row names a Claude model or family alias, e.g. ``sonnet_5``
+ * or ``system.ai.claude-opus-5-5[1m]``. Mirrors the server's ``names_claude_model``.
+ */
+export function isClaudeModelOption(option: Pick<NativeModelOption, "id" | "model">): boolean {
+  return [option.id, option.model].some(
+    (spelling) =>
+      !!spelling &&
+      spelling
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .some((segment) => CLAUDE_SEGMENTS.has(segment)),
+  );
+}
