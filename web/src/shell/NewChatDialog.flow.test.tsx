@@ -106,6 +106,7 @@ const hydrateLocalConversationMock = vi.fn();
 const removeLocalConversationMock = vi.fn();
 let searchParams = new URLSearchParams();
 let projects: { id: string | null; name: string }[] = [];
+let projectConfig: Record<string, unknown> | null = null;
 
 const RECENT_KEY = "omnigent:recent-workspaces";
 // Prompt history is scoped per conversation; the landing composer writes under
@@ -237,7 +238,7 @@ vi.mock("@/hooks/RunnerHealthProvider", () => ({
 vi.mock("@/hooks/useConversations", async (importOriginal) => ({
   ...(await importOriginal<typeof UseConversationsModule>()),
   useProjects: () => ({ data: projects }),
-  useProjectConfig: () => ({ data: null, isLoading: false }),
+  useProjectConfig: () => ({ data: projectConfig, isLoading: false }),
   // Same reason as useProjects above: the landing reads useConversations for
   // hasNoSessions, so stub it to avoid an authenticatedFetch skewing calls[0].
   useConversations: () => ({ data: undefined }),
@@ -474,6 +475,7 @@ beforeEach(() => {
   sessionStorage.clear();
   searchParams = new URLSearchParams();
   projects = [];
+  projectConfig = null;
   vi.mocked(useHostModelOptions).mockReturnValue({
     data: [
       { id: "opus", displayName: "Opus" },
@@ -1857,6 +1859,42 @@ describe("NewChatLandingScreen create flow", () => {
       expect(await screen.findByRole("switch", { name: "Tracker" })).not.toBeChecked();
     },
   );
+
+  it.each([
+    ["starts with the project's services over the last picks", false, ["tracker"]],
+    ["sends none when the user turns the project's services off", true, []],
+  ])("%s", async (_case, turnOff, expected) => {
+    searchParams = new URLSearchParams("project=Alpha");
+    projects = [{ id: "proj_alpha", name: "Alpha" }];
+    projectConfig = { mcp_services: ["tracker", "retired"] };
+    writeLastMcpServices(["wiki"]);
+    vi.mocked(registryRequest).mockResolvedValue({
+      data: [
+        { id: "tracker", title: "Tracker", auth: "none", connected: true },
+        { id: "wiki", title: "Wiki", auth: "none", connected: true },
+      ],
+    });
+    vi.mocked(authenticatedFetch).mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as Response);
+    renderLanding([], { enabled_connections: ["mcp"] });
+    await waitForWorkspaceSeed();
+    expect(await screen.findByRole("button", { name: "MCP services: 1 selected" })).toBeVisible();
+    if (turnOff) {
+      fireEvent.click(screen.getByTestId("new-chat-landing-mcp-registry-chip"));
+      fireEvent.click(await screen.findByRole("switch", { name: "Tracker" }));
+      fireEvent.click(await screen.findByRole("switch", { name: "retired" }));
+      fireEvent.keyDown(document, { key: "Escape" });
+    }
+    typeMessage("use the project tools");
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledOnce());
+    expect(
+      JSON.parse(vi.mocked(authenticatedFetch).mock.calls[0][1]!.body as string),
+    ).toMatchObject({ project_id: "proj_alpha", mcp_registry_services: expected });
+    expect(readLastMcpServices()).toEqual(turnOff ? [] : ["wiki"]);
+  });
 
   it("keeps project placement on the provisional and rekeyed conversation", async () => {
     searchParams = new URLSearchParams("project=Alpha");
