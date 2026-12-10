@@ -432,6 +432,40 @@ def canonical_claude_id(model_id: str) -> str | None:
     return comparable[index:] if index != -1 else None
 
 
+#: Segments that mark a picker value or model id as a Claude model.
+_CLAUDE_SEGMENTS: frozenset[str] = frozenset(("claude", *CLAUDE_MODEL_ALIASES))
+
+
+def names_claude_model(spelling: str) -> bool:
+    """Whether a picker value or model id names a Claude model or family alias.
+
+    :param spelling: e.g. ``"sonnet_5"``, ``"opus[1m]"`` or
+        ``"system.ai.claude-opus-5-5[1m]"`` (all ``True``), or
+        ``"system.ai.gpt-5-5"`` (``False``).
+    :returns: ``True`` when a segment of *spelling* is ``claude`` or a family alias.
+    """
+    return not _CLAUDE_SEGMENTS.isdisjoint(_SEGMENT_RE.split(spelling.strip().lower()))
+
+
+def claude_model_rows[Row: Mapping[str, Any]](rows: Iterable[Row]) -> list[Row]:
+    """The picker rows whose ``id`` or ``model`` names a Claude model.
+
+    A gateway-managed Claude Code picker lists every model the gateway serves,
+    including ones Claude Code cannot run through it (``system.ai.kimi-k3``).
+
+    :param rows: Picker rows, e.g. ``[{"id": "opus", "model": "system.ai.claude-opus-5-5"}]``.
+    :returns: The rows to offer Claude Code, in their original order.
+    """
+    return [
+        row
+        for row in rows
+        if any(
+            isinstance(row.get(key), str) and names_claude_model(row[key])
+            for key in ("id", "model")
+        )
+    ]
+
+
 def served_canonical_overrides(model_ids: Iterable[str]) -> dict[str, str]:
     """Map each canonical Claude id to the gateway's spelling of it.
 
