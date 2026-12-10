@@ -218,7 +218,7 @@ from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from functools import partial
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import click
 from fastapi import HTTPException
@@ -1208,20 +1208,9 @@ class ManagedSandboxDeployment:
                     # create, so the move route refuses it as a destination.
                     "accepts_session_move": not config.manages_profiles,
                 }
-                from omnigent.inference_config import parse_inference_config
-                from omnigent.server.inference_catalog import ambient_gateway_providers
-
-                try:
-                    bound = bool(parse_inference_config(config.host_config or {}))
-                except ValueError:
-                    # Startup rejects malformed YAML; a programmatic target advertises no catalog.
-                    bound = False
-                if bound:
-                    caps[config.provider]["inference_models"] = True
-                elif config.default_model_options is not None or ambient_gateway_providers(
-                    config.host_config, config.model_discovery
-                ):
-                    caps[config.provider]["default_models"] = True
+                catalog = _model_catalog_capability(config)
+                if catalog is not None:
+                    caps[config.provider][catalog] = True
         return caps
 
     def provider_automation_notices(self) -> dict[str, str]:
@@ -5017,6 +5006,60 @@ def _launcher_for_teardown(
     if launcher.provider != host.sandbox_provider:
         return None
     return launcher
+
+
+def _model_catalog_capability(
+    config: ManagedSandboxConfig,
+) -> Literal["inference_models", "default_models"] | None:
+    """
+    The model-catalog flag *config* advertises on ``GET /v1/info``.
+
+    :param config: One provider's sandbox config.
+    :returns: ``"inference_models"`` for a bound inference profile,
+        ``"default_models"`` for an unbound target with a provider catalog or
+        an ambient gateway listing, else ``None``.
+    """
+    from omnigent.inference_config import parse_inference_config
+    from omnigent.server.inference_catalog import ambient_gateway_providers
+
+    try:
+        bound = bool(parse_inference_config(config.host_config or {}))
+    except ValueError:
+        # Startup rejects malformed YAML; a programmatic target advertises no catalog.
+        bound = False
+    if bound:
+        return "inference_models"
+    if config.default_model_options is not None or ambient_gateway_providers(
+        config.host_config, config.model_discovery
+    ):
+        return "default_models"
+    return None
+
+
+def host_lists_default_models(
+    host: Host,
+    config: ManagedSandboxDeployment | None,
+) -> bool:
+    """
+    Whether *host* is a managed sandbox whose provider advertises ``default_models``.
+
+    Such a sandbox reaches its models through a gateway whose listing also
+    names models a harness may not run, e.g. Kimi for Claude Code.
+
+    :param host: The session's host.
+    :param config: The deployment's sandbox config, or ``None`` without one.
+    :returns: ``False`` for an external host or a provider no longer offered.
+    """
+    target = (
+        config.for_provider(host.sandbox_provider)
+        if config is not None and host.sandbox_provider is not None
+        else None
+    )
+    return (
+        target is not None
+        and target.managed_launch_supported
+        and _model_catalog_capability(target) == "default_models"
+    )
 
 
 def host_resume_supported(

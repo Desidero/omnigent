@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { isClaudeModelOption } from "@/lib/claudeNativeModels";
 import {
   parseModelCatalogCache,
   readModelCatalogCacheText,
@@ -30,11 +31,14 @@ export function useSavedSandboxSessionCatalog(
   const text = useSyncExternalStore(subscribeToSavedCatalogs, () => readModelCatalogCacheText(key));
   return useMemo(() => {
     const saved = parseModelCatalogCache(text, SANDBOX_SESSION_CATALOG_MAX_AGE_MS);
-    if (!saved || saved.models.length === 0) return undefined;
+    // A sandbox's Claude Code runs only Claude rows, also from a catalog an older server saved.
+    const models =
+      harness === "claude-native" ? saved?.models.filter(isClaudeModelOption) : saved?.models;
+    if (!models || models.length === 0) return undefined;
     // Like the gateway preview it replaces, mark no row default: the picker's
     // own Default row stands for the sandbox's default model.
-    return saved.models.map(({ isDefault: _default, ...model }) => model);
-  }, [text]);
+    return models.map(({ isDefault: _default, ...model }) => model);
+  }, [text, harness]);
 }
 
 /** Save the catalog a sandbox session reports, for the next new-session picker. */

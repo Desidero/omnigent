@@ -14,8 +14,10 @@ URL prefix.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from collections.abc import AsyncIterator
 from contextlib import suppress
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -432,6 +434,65 @@ async def test_host_model_options_returns_prelaunch_catalog(
         # A healthy catalog has no reason to report.
         "error": None,
     }
+
+
+@pytest.mark.parametrize(
+    ("sandbox_provider", "expected_models", "expected_routable"),
+    [
+        ("databricks", ["opus"], ["system.ai.claude-opus-5-5[1m]"]),
+        (
+            None,
+            ["opus", "system.ai.kimi-k3"],
+            ["system.ai.claude-opus-5-5[1m]", "system.ai.kimi-k3"],
+        ),
+    ],
+    ids=["default-models-sandbox", "external-host"],
+)
+async def test_host_model_options_keep_claude_rows_behind_a_sandbox_gateway(
+    fs_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    fs_setup: tuple[
+        FastAPI,
+        HostRegistry,
+        ApplicationCommunicator,
+        dict[str, dict[str, Any]],
+        asyncio.Task[None],
+    ],
+    monkeypatch: pytest.MonkeyPatch,
+    sandbox_provider: str | None,
+    expected_models: list[str],
+    expected_routable: list[str],
+) -> None:
+    """A default-models sandbox's gateway lists models Claude Code cannot run."""
+    app, _reg, _comm, replies, _drain = fs_setup
+    host_store = fs_app[2]
+    stored_host = host_store.get_host(_HOST_ID)
+    assert stored_host is not None
+    monkeypatch.setattr(
+        host_store,
+        "get_host",
+        lambda _host_id: dataclasses.replace(stored_host, sandbox_provider=sandbox_provider),
+    )
+    target = SimpleNamespace(
+        managed_launch_supported=True,
+        host_config=None,
+        model_discovery={},
+        default_model_options=object(),
+    )
+    app.state.sandbox_config = SimpleNamespace(for_provider=lambda _provider: target)
+    replies["model:claude-native"] = {
+        "models": [
+            {"id": "opus", "model": "system.ai.claude-opus-5-5[1m]"},
+            {"id": "system.ai.kimi-k3", "model": "system.ai.kimi-k3"},
+        ],
+        "routable_models": ["system.ai.claude-opus-5-5[1m]", "system.ai.kimi-k3"],
+    }
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get(f"/v1/hosts/{_HOST_ID}/harnesses/claude-native/model-options")
+
+    assert resp.status_code == 200, resp.text
+    assert [row["id"] for row in resp.json()["models"]] == expected_models
+    assert resp.json()["routable_models"] == expected_routable
 
 
 async def test_host_model_options_probe_failure_returns_bad_gateway(

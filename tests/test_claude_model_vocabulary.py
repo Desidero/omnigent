@@ -5,8 +5,10 @@ import pytest
 from omnigent.models.claude_model_vocabulary import (
     claude_model_alias,
     claude_model_command_arg,
+    claude_model_rows,
     model_id_with_1m_marker,
     model_vocabulary_env,
+    names_claude_model,
     normalized_model_id,
     picker_command_values,
     picker_value_for_model,
@@ -381,6 +383,35 @@ def test_served_canonical_overrides_keep_the_first_of_two_equal_spellings() -> N
     assert served_canonical_overrides(["databricks-claude-opus-4-8", "gw-claude-opus-4-8"]) == {
         "claude-opus-4-8": "databricks-claude-opus-4-8"
     }
+
+
+@pytest.mark.parametrize(
+    ("spelling", "expected"),
+    [
+        ("opus", True),
+        ("opus[1m]", True),
+        ("sonnet_5", True),
+        ("Fable", True),
+        ("system.ai.claude-opus-5-5[1m]", True),
+        ("us.anthropic.claude-haiku-4-5", True),
+        ("system.ai.gpt-5-5", False),
+        ("system.ai.kimi-k3", False),
+        ("system.ai.glm-5-3", False),
+        ("default", False),
+    ],
+)
+def test_names_claude_model(spelling: str, expected: bool) -> None:
+    assert names_claude_model(spelling) is expected
+
+
+def test_claude_model_rows_keeps_rows_naming_claude_in_id_or_model() -> None:
+    rows = [
+        {"id": "opus", "model": "system.ai.claude-opus-5-5[1m]"},
+        {"id": "custom", "model": "system.ai.claude-sonnet-5"},
+        {"id": "system.ai.kimi-k3", "model": "system.ai.kimi-k3"},
+        {"id": "haiku"},
+    ]
+    assert [row["id"] for row in claude_model_rows(rows)] == ["opus", "custom", "haiku"]
 
 
 # A gateway that manages the picker names every row by the id it serves,

@@ -80,6 +80,7 @@ from omnigent.host.frames import (
 )
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
+from omnigent.models.claude_model_vocabulary import claude_model_rows
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import (
     FailureContext,
@@ -178,6 +179,7 @@ from omnigent.server.managed_hosts import (
     ManagedLaunchTracker,
     ManagedSandboxDeployment,
     RepoWorkspace,
+    host_lists_default_models,
     host_resume_supported,
     host_sandbox_is_running,
     parse_repo_workspace,
@@ -16352,12 +16354,24 @@ async def _get_session_snapshot(
         getattr(request.app.state, "permission_store", None) if request is not None else None
     )
 
+    # Claude Code's catalog depends on its host, which a child may inherit.
+    app_state = request.app.state if request is not None else None
+    catalog_host_store = host_store or getattr(app_state, "host_store", None)
+    catalog_sandbox_config = sandbox_config or getattr(app_state, "sandbox_config", None)
+    filters_claude_rows = (
+        bool(model_options)
+        and not inference_configured
+        and conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY) == _CLAUDE_NATIVE_WRAPPER_LABEL_VALUE
+        and catalog_sandbox_config is not None
+    )
+
     def _read_overlays() -> tuple[
         dict[str, SessionLiveness] | None,
         dict[str, Any],
         Host | None,
         list[dict[str, Any]],
         dict[str, SessionFamily] | None,
+        Host | None,
     ]:
         # Independent reads share one worker-thread hop: each hop waits in the
         # default executor's queue, which dominates latency on a busy replica.
@@ -16388,11 +16402,23 @@ async def _get_session_snapshot(
             from omnigent.server.session_families import project_families
 
             _, families = project_families(conv_store, permission_store, [conv], viewer_id)
-        return liveness, usage, host, pending, families
+        catalog_host = None
+        if filters_claude_rows and catalog_host_store is not None:
+            catalog_host_id = conv.host_id or routing_host_id(conv, conv_store)
+            if host is not None and host.host_id == catalog_host_id:
+                catalog_host = host
+            elif catalog_host_id is not None:
+                catalog_host = catalog_host_store.get_host(catalog_host_id)
+        return liveness, usage, host, pending, families, catalog_host
 
-    liveness, subtree_usage, host_for_resume, pending_events, families = await asyncio.to_thread(
-        _read_overlays
-    )
+    (
+        liveness,
+        subtree_usage,
+        host_for_resume,
+        pending_events,
+        families,
+        catalog_host,
+    ) = await asyncio.to_thread(_read_overlays)
     runner_online: bool | None = None
     host_online: bool | None = None
     if liveness is not None:
@@ -16403,6 +16429,11 @@ async def _get_session_snapshot(
     host_resumable = False
     if host_for_resume is not None and sandbox_config is not None:
         host_resumable = host_resume_supported(host_for_resume, sandbox_config)
+    if catalog_host is not None and host_lists_default_models(
+        catalog_host, catalog_sandbox_config
+    ):
+        # The gateway's listing also names models Claude Code cannot run.
+        model_options = claude_model_rows(model_options)
     # A claude-native turn waiting on its background agent keeps the collapsed
     # ``running`` status: released headless ``-p`` clients stop polling on any
     # other value and would return before the agent's result. The agents ride
