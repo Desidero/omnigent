@@ -244,6 +244,7 @@ import {
   initialPrefillState,
   prefillDone,
   projectPrefillStep,
+  projectMcpServices,
   projectRepository,
   withProjectLaunchDefaults,
   type ProjectPrefillConfig,
@@ -2577,6 +2578,7 @@ function NewChatLandingContent({
           sandboxProvider: c.sandbox_provider,
           repository: projectRepository(c.repository),
           provider: c.provider,
+          mcpServices: projectMcpServices(c.mcp_services),
         }
       : {};
     return withProjectLaunchDefaults(stored, projectLaunch);
@@ -2970,7 +2972,13 @@ function NewChatLandingContent({
     catalog: mcpRegistryCatalog,
     selectionError: mcpSelectionError,
     servicesForLaunch: mcpServicesForLaunch,
-  } = useMcpRegistrySelection(restoredDraft?.mcpRegistryServices, mcpRegistryEnabled);
+  } = useMcpRegistrySelection(
+    // Like the location slots, another project's draft selection gives way to this one's.
+    landingDraft?.project === projectParam ? landingDraft.mcpRegistryServices : undefined,
+    mcpRegistryEnabled,
+    prefillConfig === undefined ? undefined : (prefillConfig.mcpServices ?? null),
+    projectParam,
+  );
   const smartRoutingEnabled = info !== "loading" && info.smart_routing_enabled;
   // Which router can answer a pick. The external AI-Gateway router only covers
   // a family the host runs through the gateway; the built-in judge covers any
@@ -6789,7 +6797,7 @@ function NewChatLandingContent({
             };
           }
         }
-        if (mcpServicesForLaunch.length) {
+        if (mcpServicesForLaunch.length || (mcpRegistryEnabled && createProjectId !== null)) {
           metadata.mcp_registry_services = mcpServicesForLaunch;
         }
         // A config-seeded workspace is omitted on a `project_id` create so the
@@ -6881,7 +6889,10 @@ function NewChatLandingContent({
           // Config-seeded agent on a `project_id` create: omitted so the
           // server default-fills it from the project config.
           ...(agentFromProjectConfig ? {} : { agent_id: effectiveAgentId }),
-          ...(mcpServicesForLaunch.length ? { mcp_registry_services: mcpServicesForLaunch } : {}),
+          // An empty list on a project create keeps the server from filling the project's.
+          ...(mcpServicesForLaunch.length || (mcpRegistryEnabled && createProjectId !== null)
+            ? { mcp_registry_services: mcpServicesForLaunch }
+            : {}),
           ...(createProjectId !== null ? { project_id: createProjectId } : {}),
           ...(sandboxSelected
             ? {
