@@ -367,26 +367,115 @@ async def test_non_http_failures_are_safe(registry, monkeypatch, caplog, error, 
 
 
 @pytest.mark.asyncio
-async def test_connection_test_preserves_safe_upstream_diagnosis(registry, monkeypatch):
+@pytest.mark.parametrize(
+    ("failure", "status"),
+    [
+        (McpUpstreamError("MCP service denied access (HTTP 403).", kind="http"), 502),
+        (McpUpstreamError("MCP connection test did not finish.", kind="timeout"), 504),
+    ],
+)
+async def test_connection_test_preserves_safe_upstream_diagnosis(
+    registry, monkeypatch, failure, status
+):
     app = FastAPI()
     app.include_router(create_mcp_registry_router(registry, TestIdentity()), prefix="/v1")
-    monkeypatch.setattr(
-        registry,
-        "execute",
-        AsyncMock(
-            side_effect=McpUpstreamError(
-                "MCP service denied access (HTTP 403).", kind="http", status_code=403
-            )
-        ),
-    )
+    monkeypatch.setattr(registry, "probe", AsyncMock(side_effect=failure))
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
         base_url="http://test",
         headers={"x-test-user": "alice"},
     ) as client:
         response = await client.post("/v1/mcp-registry/services/tracker/test")
-    assert response.status_code == 502
-    assert "HTTP 403" in response.json()["detail"]
+    assert response.status_code == status
+    assert response.json()["detail"] == str(failure)
+
+
+def _discovery_upstream(*hang: str, closes: list[httpx.Request] | None = None):
+    """An MCP upstream that lists ``read_ticket`` and never answers *hang* requests."""
+
+    async def upstream(request):
+        if request.method == "GET":
+            return httpx.Response(405)
+        if request.method == "DELETE" and closes is not None:
+            closes.append(request)
+        message = json.loads(request.content) if request.content else {}
+        if {request.method, message.get("method")} & set(hang):
+            await asyncio.Event().wait()
+        if request.method == "DELETE" or "id" not in message:
+            return httpx.Response(202)
+        result = (
+            {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "probe-test", "version": "1"},
+            }
+            if message["method"] == "initialize"
+            else {"tools": [{"name": "read_ticket", "inputSchema": {"type": "object"}}]}
+        )
+        return httpx.Response(
+            200,
+            json={"jsonrpc": "2.0", "id": message["id"], "result": result},
+            headers={"mcp-session-id": "probe-session"},
+        )
+
+    return upstream
+
+
+def _use_upstream(monkeypatch, upstream) -> None:
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: client_type(transport=httpx.MockTransport(upstream), **kwargs),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slow", ["credential", "tools/list", "tools/list+DELETE"])
+async def test_connection_test_budget_covers_credential_lookup_and_discovery(
+    registry, monkeypatch, slow
+):
+    from omnigent.server import mcp_registry
+
+    monkeypatch.setattr(mcp_registry, "PROBE_TIMEOUT_S", 0.2)
+    release = asyncio.Event()
+    lookups = []
+
+    async def token(*args):
+        lookups.append(asyncio.current_task())
+        if slow == "credential":
+            await release.wait()
+        return "private-test-token"
+
+    monkeypatch.setattr(registry, "token", token)
+    _use_upstream(monkeypatch, _discovery_upstream(*slow.split("+")))
+    with pytest.raises(McpUpstreamError, match=r"did not finish within 0\.2 seconds") as failure:
+        await asyncio.wait_for(registry.probe("tracker", "alice", SimpleNamespace()), budget(5))
+    assert failure.value.kind == "timeout"
+    assert "private-test-token" not in str(failure.value)
+    # A slow refresh keeps running so a rotated refresh token is still saved.
+    assert not lookups[0].cancelled()
+    release.set()
+    assert await lookups[0] == "private-test-token"
+    await asyncio.sleep(0)
+    assert not registry._token_lookups
+
+
+@pytest.mark.asyncio
+async def test_connection_test_keeps_discovered_tools_when_session_close_hangs(
+    registry, monkeypatch
+):
+    from omnigent.server import mcp_registry
+
+    monkeypatch.setattr(mcp_registry, "PROBE_CLOSE_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(registry, "token", AsyncMock(return_value="private-test-token"))
+    closes: list[httpx.Request] = []
+    _use_upstream(monkeypatch, _discovery_upstream("DELETE", closes=closes))
+    tools = await asyncio.wait_for(
+        registry.probe("tracker", "alice", SimpleNamespace()), budget(5)
+    )
+    assert [tool.name for tool in tools] == ["read_ticket"]
+    assert [close.headers["mcp-session-id"] for close in closes] == ["probe-session"]
 
 
 @pytest.mark.asyncio

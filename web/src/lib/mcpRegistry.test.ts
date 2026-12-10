@@ -1,5 +1,17 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { authorizeRegistryService, type RegistryService } from "./mcpRegistry";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { authenticatedFetch } from "./identity";
+import {
+  authorizeRegistryService,
+  REGISTRY_TEST_TIMEOUT_MS,
+  REGISTRY_TEST_UNKNOWN,
+  testRegistryService,
+  type RegistryService,
+} from "./mcpRegistry";
+
+vi.mock("./identity", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  authenticatedFetch: vi.fn(),
+}));
 
 const service: RegistryService = {
   id: "tracker",
@@ -103,4 +115,39 @@ it("requires a Databricks workspace and includes it in the existing provider flo
   const assertion = expect(result).rejects.toThrow("cancelled");
   controller.abort();
   await assertion;
+});
+
+describe("connection test", () => {
+  it("reports a proxy gateway failure or a stalled request as an unknown result", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce(
+      new Response("<html>Gateway Timeout</html>", { status: 504 }),
+    );
+    await expect(testRegistryService("tracker")).rejects.toThrow(REGISTRY_TEST_UNKNOWN);
+
+    vi.mocked(authenticatedFetch).mockImplementationOnce(
+      (_input, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("", "AbortError")));
+        }),
+    );
+    const stalled = expect(testRegistryService("tracker")).rejects.toThrow(REGISTRY_TEST_UNKNOWN);
+    await vi.advanceTimersByTimeAsync(REGISTRY_TEST_TIMEOUT_MS);
+    await stalled;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("shows the server's own diagnosis and returns discovered tools", async () => {
+    vi.mocked(authenticatedFetch)
+      .mockResolvedValueOnce(
+        Response.json({ detail: "MCP service denied access (HTTP 403)." }, { status: 502 }),
+      )
+      .mockResolvedValueOnce(Response.json({ tools: ["read_ticket"] }));
+    await expect(testRegistryService("tracker")).rejects.toThrow("HTTP 403");
+    await expect(testRegistryService("tracker")).resolves.toEqual({ tools: ["read_ticket"] });
+    expect(authenticatedFetch).toHaveBeenLastCalledWith(
+      "/v1/mcp-registry/services/tracker/test",
+      expect.objectContaining({ method: "POST", signal: expect.any(AbortSignal) }),
+    );
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });

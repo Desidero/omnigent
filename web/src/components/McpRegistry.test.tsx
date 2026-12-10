@@ -1,10 +1,11 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { McpRegistryConnections, McpRegistryPicker } from "./McpRegistry";
-import { authorizeRegistryService, registryRequest } from "@/lib/mcpRegistry";
+import { authorizeRegistryService, registryRequest, testRegistryService } from "@/lib/mcpRegistry";
 
 vi.mock("@/lib/mcpRegistry", () => ({
   registryRequest: vi.fn(),
+  testRegistryService: vi.fn(),
   authorizeRegistryService: vi.fn(),
 }));
 
@@ -48,8 +49,8 @@ describe("MCP account connections", () => {
     vi.mocked(registryRequest)
       .mockResolvedValueOnce({ data: [service] })
       .mockResolvedValueOnce({ connected: true })
-      .mockResolvedValueOnce({ data: [{ ...service, connected: true }] })
-      .mockResolvedValueOnce({ tools: ["read_ticket"] });
+      .mockResolvedValueOnce({ data: [{ ...service, connected: true }] });
+    vi.mocked(testRegistryService).mockResolvedValueOnce({ tools: ["read_ticket"] });
     render(<McpRegistryConnections />);
     fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
     const input = screen.getByLabelText("Token for Work tracker");
@@ -72,9 +73,8 @@ describe("MCP account connections", () => {
   });
 
   it("shows a connection failure and keeps the account controls usable", async () => {
-    vi.mocked(registryRequest)
-      .mockResolvedValueOnce({ data: [{ ...service, connected: true }] })
-      .mockRejectedValueOnce(new Error("Reconnect your account"));
+    vi.mocked(registryRequest).mockResolvedValueOnce({ data: [{ ...service, connected: true }] });
+    vi.mocked(testRegistryService).mockRejectedValueOnce(new Error("Reconnect your account"));
     render(<McpRegistryConnections />);
     fireEvent.click(await screen.findByRole("button", { name: "Test connection" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Reconnect your account");

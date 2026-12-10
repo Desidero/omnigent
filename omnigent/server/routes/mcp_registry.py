@@ -105,9 +105,9 @@ def create_mcp_registry_router(
     async def test_connection(request: Request, service_id: str) -> dict[str, Any]:
         entry = service(request, service_id)
         try:
-            tools = await registry.execute(entry.id, user(request), request.app.state)
+            tools = await registry.probe(entry.id, user(request), request.app.state)
         except McpUpstreamError as exc:
-            raise HTTPException(502, str(exc)) from None
+            raise HTTPException(504 if exc.kind == "timeout" else 502, str(exc)) from None
         except ConnectionError as exc:
             raise HTTPException(400, str(exc)) from exc
         except Exception as exc:

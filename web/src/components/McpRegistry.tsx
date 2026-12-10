@@ -5,7 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { useMcpRegistryCatalog, useRegistrySignIn } from "@/hooks/useMcpRegistry";
 import { withBasePath } from "@/lib/basePath";
-import { registryRequest, type RegistryService } from "@/lib/mcpRegistry";
+import { registryRequest, testRegistryService, type RegistryService } from "@/lib/mcpRegistry";
 import { cn } from "@/lib/utils";
 import { MCP_SERVICES_ENTRY } from "@/pages/settings/search/catalog/mcp";
 import { SettingsDataRegion } from "@/pages/settings/search/settingsOwnership";
@@ -161,9 +161,7 @@ function ServiceConnection({
             disabled={busy}
             onClick={() =>
               void run(async () => {
-                const result = await registryRequest<{ tools: string[] }>(`/${service.id}/test`, {
-                  method: "POST",
-                });
+                const result = await testRegistryService(service.id);
                 setNotice(
                   `Tool discovery succeeded. Tools: ${result.tools.join(", ") || "none"}. Individual calls may require additional permissions.`,
                 );

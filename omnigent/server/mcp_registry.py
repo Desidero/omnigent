@@ -31,6 +31,11 @@ from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
 
 _logger = logging.getLogger(__name__)
 
+# Connection tests answer well inside the 30-60 s request timeouts common in reverse
+# proxies and load balancers; agent tool calls keep the service's own timeout.
+PROBE_TIMEOUT_S = 25
+PROBE_CLOSE_TIMEOUT_S = 5
+
 
 @functools.cache
 def _bundled_tls_context() -> ssl.SSLContext:
@@ -201,6 +206,7 @@ class McpRegistry:
         self._locks: WeakValueDictionary[tuple[int, str, str], asyncio.Lock] = (
             WeakValueDictionary()
         )
+        self._token_lookups: set[asyncio.Future[Any]] = set()
         if any(s.auth in {"oauth", "bearer"} for s in config.services) and store is None:
             raise ValueError("MCP account connections require the existing KMS or Vault cipher")
         self.state_secret = os.environ.get("OMNIGENT_MCP_OAUTH_STATE_SECRET", "")
@@ -349,36 +355,84 @@ class McpRegistry:
         if tool is not None and tool not in service.tools:
             raise ConnectionError("Tool is not allowed by the MCP registry")
         token = await self.token(service, user_id, app_state)
+        return await self._request(
+            service, token, tool=tool, arguments=arguments, timeout=service.timeout
+        )
+
+    async def probe(self, service_id: str, user_id: str, app_state: Any) -> Any:
+        """List the allowed tools for an interactive connection test within one budget.
+
+        The budget covers the credential lookup, discovery and session close, so the
+        server answers before a reverse proxy in front of it gives up on the request.
+        """
+        service = self.service(service_id, user_id)
+        budget = min(service.timeout, PROBE_TIMEOUT_S)
+        deadline = asyncio.get_running_loop().time() + budget
+        # A cancelled refresh could lose a rotated refresh token, so it finishes unobserved.
+        lookup = asyncio.ensure_future(self.token(service, user_id, app_state))
+        self._token_lookups.add(lookup)
+        lookup.add_done_callback(self._settle_token_lookup)
+        try:
+            token = await asyncio.wait_for(asyncio.shield(lookup), budget)
+            return await self._request(
+                service,
+                token,
+                timeout=deadline - asyncio.get_running_loop().time(),
+                probe=True,
+            )
+        except (TimeoutError, McpUpstreamError) as exc:
+            if isinstance(exc, McpUpstreamError) and exc.kind != "timeout":
+                raise
+            raise McpUpstreamError(
+                f"MCP connection test did not finish within {budget} seconds, so the "
+                "connection status is unknown. Try again; if it keeps timing out, check "
+                "the service's availability.",
+                kind="timeout",
+            ) from None
+
+    def _settle_token_lookup(self, lookup: asyncio.Future[Any]) -> None:
+        self._token_lookups.discard(lookup)
+        if not lookup.cancelled():
+            lookup.exception()  # a lookup that outlived its probe has no one to report to
+
+    async def _request(
+        self,
+        service: McpService,
+        token: str | None,
+        *,
+        timeout: float,
+        tool: str | None = None,
+        arguments: dict[str, Any] | None = None,
+        probe: bool = False,
+    ) -> Any:
+        """Run one MCP operation on a fresh session; a probe bounds its own session close."""
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         try:
-            async with asyncio.timeout(service.timeout):
+            async with asyncio.timeout(timeout) as deadline:
                 tls = await _tls_context()
-                async with (
-                    httpx.AsyncClient(
-                        headers=headers,
-                        follow_redirects=False,
-                        timeout=service.timeout,
-                        verify=tls,
-                    ) as client,
-                    streamable_http_client(service.url, http_client=client) as (
-                        read,
-                        write,
-                        _,
-                    ),
-                    ClientSession(read, write) as session,
-                ):
-                    await session.initialize()
-                    if tool is not None:
-                        return await session.call_tool(tool, arguments or {})
-                    tools = []
-                    cursor = None
-                    for _ in range(100):
-                        result = await session.list_tools(cursor=cursor)
-                        tools.extend(t for t in result.tools if t.name in service.tools)
-                        cursor = result.nextCursor
-                        if not cursor:
-                            return tools
-                    raise ConnectionError("MCP tool catalog exceeded the pagination limit")
+                async with httpx.AsyncClient(
+                    headers=headers,
+                    follow_redirects=False,
+                    timeout=service.timeout,
+                    verify=tls,
+                ) as client:
+                    opened: dict[str, str | None] = {}
+                    try:
+                        async with (
+                            streamable_http_client(
+                                service.url, http_client=client, terminate_on_close=not probe
+                            ) as (read, write, session_id),
+                            ClientSession(read, write) as session,
+                        ):
+                            try:
+                                initialized = await session.initialize()
+                                opened["version"] = str(initialized.protocolVersion)
+                                return await self._operate(session, service, tool, arguments)
+                            finally:
+                                opened["id"] = session_id()
+                    finally:
+                        if probe:
+                            await _end_probe_session(client, service, opened, deadline)
         except ConnectionError:
             raise
         except Exception as exc:  # noqa: BLE001 — transport errors may contain credentials
@@ -391,6 +445,51 @@ class McpRegistry:
                 failure.status_code,
             )
             raise failure from None
+
+    @staticmethod
+    async def _operate(
+        session: ClientSession,
+        service: McpService,
+        tool: str | None,
+        arguments: dict[str, Any] | None,
+    ) -> Any:
+        if tool is not None:
+            return await session.call_tool(tool, arguments or {})
+        tools = []
+        cursor = None
+        for _ in range(100):
+            result = await session.list_tools(cursor=cursor)
+            tools.extend(t for t in result.tools if t.name in service.tools)
+            cursor = result.nextCursor
+            if not cursor:
+                return tools
+        raise ConnectionError("MCP tool catalog exceeded the pagination limit")
+
+
+async def _end_probe_session(
+    client: httpx.AsyncClient,
+    service: McpService,
+    opened: dict[str, str | None],
+    deadline: asyncio.Timeout,
+) -> None:
+    """Ask the upstream to drop a probe's session, within what is left of the probe's budget.
+
+    The SDK's own close would wait the service's full timeout, even after the budget ran out.
+    """
+    loop = asyncio.get_running_loop()
+    remaining = min((deadline.when() or loop.time()) - loop.time(), PROBE_CLOSE_TIMEOUT_S)
+    if not opened.get("id") or remaining <= 0:
+        return
+    # This close is bounded by itself, so the outer deadline cannot discard the answer.
+    deadline.reschedule(None)
+    headers = {"mcp-session-id": str(opened["id"])}
+    if opened.get("version"):
+        headers["mcp-protocol-version"] = str(opened["version"])
+    try:
+        async with asyncio.timeout(remaining):
+            await client.delete(service.url, headers=headers)
+    except Exception:  # noqa: BLE001 — the upstream expires a session left open
+        _logger.info("Registry MCP probe session close did not finish service=%s", service.id)
 
 
 def build_mcp_registry_from_env(db_uri: str) -> McpRegistry | None:
