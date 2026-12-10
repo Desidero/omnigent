@@ -17,10 +17,10 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-from omnigent.factory import gitlab_status, inbox, tickets
+from omnigent.factory import gitlab_status, inbox, sign_off_actions, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
 from omnigent.factory.module import gate
-from omnigent.factory.ticket_card_status import enrich_ticket_page
+from omnigent.factory.ticket_card_status import enrich_ticket_page, name_linked_sessions
 from omnigent.factory.ticket_outputs import OUTPUT_URL_MAX_CHARS, OUTPUTS_MAX
 from omnigent.factory.ticket_store import (
     DELETE_BATCH,
@@ -131,6 +131,14 @@ class TicketOwnerChange(BaseModel):
     expected_owner_id: str | None = Field(max_length=OWNER_ID_MAX_CHARS)
 
 
+class TicketSignOff(BaseModel):
+    """A human signs off on one requirement from the view they read."""
+
+    model_config = ConfigDict(extra="forbid")
+    key: Literal["product-ok", "risk-ok"]
+    snapshot: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class CommentCreate(BaseModel):
     """A comment on a ticket."""
 
@@ -161,6 +169,7 @@ class SessionLink(BaseModel):
 
 
 TicketId = Annotated[str, Path(max_length=_ID_MAX_CHARS)]
+TicketNumberReference = Annotated[str, Path(max_length=_ID_MAX_CHARS)]
 SessionId = Annotated[str, Path(max_length=_ID_MAX_CHARS)]
 Cursor = Annotated[str | None, Query(max_length=_CURSOR_MAX_CHARS)]
 StageFilter = Annotated[str | None, Query(max_length=_ID_MAX_CHARS)]
@@ -424,6 +433,13 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         return await run(request, caller, tickets.reassign_owner, ticket_id, **body.model_dump())
 
+    @router.get(tickets_path + "/numbers/{ticket_ref}")
+    async def get_ticket_by_number(
+        request: Request, ticket_ref: TicketNumberReference, caller: reader
+    ) -> dict[str, Any]:
+        """Resolve a T-number only inside the already-authorized project."""
+        return await run(request, caller, tickets.get_ticket_by_number, ticket_ref)
+
     @router.get(ticket_path)
     async def get_ticket(request: Request, ticket_id: TicketId, caller: reader) -> dict[str, Any]:
         """One ticket, with its open ask."""
@@ -480,6 +496,22 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             newest_first=newest_first,
         )
         return _listing(page)
+
+    @router.get(ticket_path + "/sign-offs")
+    async def get_sign_offs(
+        request: Request, ticket_id: TicketId, caller: reader
+    ) -> dict[str, Any]:
+        """Pending requirements and eligibility; stored commit SHAs are unverified."""
+        return await run(request, caller, sign_off_actions.get_sign_offs, ticket_id)
+
+    @router.post(ticket_path + "/sign-offs")
+    async def approve_sign_off(
+        request: Request, ticket_id: TicketId, body: TicketSignOff, caller: person
+    ) -> dict[str, Any]:
+        """Give a ticket-wide sign-off under the existing label policy; stale views get 409."""
+        return await run(
+            request, caller, sign_off_actions.approve_sign_off, ticket_id, **body.model_dump()
+        )
 
     @router.get(ticket_path + "/pull-requests")
     async def list_pull_requests(
@@ -539,11 +571,16 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         caller: reader,
         after: Cursor = None,
         limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
+        names: bool = False,
     ) -> dict[str, Any]:
-        """The sessions linked to a ticket."""
+        """The sessions linked to a ticket. *names* adds each one's card name and role id,
+        both null and ``redacted`` true for a session the caller can't read."""
         page = await run(
             request, caller, tickets.list_sessions, ticket_id, after=after, limit=limit
         )
+        if names:
+            factory = factory_for(request, caller.project.user_id)
+            page = await asyncio.to_thread(name_linked_sessions, factory, caller, access, page)
         return _listing(page)
 
     @router.put(ticket_path + "/sessions/{session_id}")
