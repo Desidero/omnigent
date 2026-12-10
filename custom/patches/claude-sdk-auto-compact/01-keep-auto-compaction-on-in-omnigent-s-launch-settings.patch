@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Thu, 10 Dec 2026 15:05:00 +0000
+Subject: [PATCH] fix(claude-sdk): keep auto-compaction on in Omnigent's launch
+ settings
+
+claude-sdk launches Claude Code with the user and project setting sources,
+and its invocation settings never set autoCompactEnabled. A user, project or
+machine setting of autoCompactEnabled: false therefore turns automatic
+compaction off for every claude-sdk session: once the context fills, each
+turn fails with "Prompt is too long" until someone runs /compact, which an
+unattended session or automation never does.
+
+Set autoCompactEnabled: true in the claude-sdk launch settings, as
+claude-native already does. Flag settings outrank user, project and local
+settings; DISABLE_AUTO_COMPACT and managed policy still take precedence, so
+an explicit opt-out keeps working. Document the behavior for both Claude
+harnesses in docs/session-compaction.md.
+
+Not upstream yet: proposed from fix/claude-sdk-auto-compact; drop this copy once it merges.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ docs/session-compaction.md              | 15 +++++++++++++--
+ omnigent/inner/claude_sdk_executor.py   | 12 +++++++-----
+ tests/inner/test_claude_sdk_executor.py | 17 +++++++++++++----
+ 3 files changed, 33 insertions(+), 11 deletions(-)
+
+diff --git a/docs/session-compaction.md b/docs/session-compaction.md
+index 22b6ca6175d5adbfcd29392e8e7e5bef867f7493..f5b70e82dc78d5200920b4409e283280da5b4cc0 100644
+--- a/docs/session-compaction.md
++++ b/docs/session-compaction.md
+@@ -3,8 +3,19 @@
+ Coding harnesses compact their own context when a conversation approaches the
+ model's context window: older messages are summarized into a single
+ continuation summary, and the live agent resumes from that summary rather than
+-from the full transcript. This note covers how compaction affects **importing**
+-a local harness session into Omnigent.
++from the full transcript. This note covers how Omnigent keeps Claude Code's
++automatic compaction on, and how compaction affects **importing** a local
++harness session into Omnigent.
++
++## Automatic compaction in Claude Code
++
++Omnigent launches Claude Code, for both claude-sdk and claude-native sessions,
++with `autoCompactEnabled: true` in its `--settings` flag settings. Those outrank
++user, project and local settings, so an `autoCompactEnabled: false` there does
++not apply inside Omnigent: otherwise a full context refuses every turn until
++someone runs `/compact`, which an unattended run never does. To keep
++auto-compaction off, set `DISABLE_AUTO_COMPACT=1` in the environment Claude Code
++starts with, or turn it off in managed policy; both still take precedence.
+ 
+ ## The compaction boundary
+ 
+diff --git a/omnigent/inner/claude_sdk_executor.py b/omnigent/inner/claude_sdk_executor.py
+index e2ae602f9fc8cc11030d9476038870f736a8758e..202ef28bb79a6c54e9814bab9e63303a405d3b2d 100644
+--- a/omnigent/inner/claude_sdk_executor.py
++++ b/omnigent/inner/claude_sdk_executor.py
+@@ -1768,24 +1768,26 @@ def _claude_settings_payload(
+     model_overrides: dict[str, str],
+     *,
+     disable_claude_ai_connectors: bool = False,
+-) -> str | None:
++) -> str:
+     """Serialize the invocation-local settings Claude Code launches with.
+ 
+     :param api_key_helper: The gateway ``apiKeyHelper`` command, or ``None``.
+     :param model_overrides: Canonical-to-served model id rewrites.
+     :param disable_claude_ai_connectors: Stop the CLI from auto-fetching the
+         logged-in account's claude.ai MCP connectors.
+-    :returns: Compact JSON for ``ClaudeAgentOptions.settings``, or ``None``
+-        when there is nothing to configure.
++    :returns: Compact JSON for ``ClaudeAgentOptions.settings``.
+     """
+-    settings: dict[str, Any] = {}
++    # With auto-compaction off, a full context refuses every turn until someone
++    # runs /compact, which an unattended run never does. This outranks the
++    # user's setting; DISABLE_AUTO_COMPACT and managed policy still win.
++    settings: dict[str, Any] = {"autoCompactEnabled": True}
+     if api_key_helper:
+         settings["apiKeyHelper"] = api_key_helper
+     if model_overrides:
+         settings["modelOverrides"] = model_overrides
+     if disable_claude_ai_connectors:
+         settings["disableClaudeAiConnectors"] = True
+-    return json.dumps(settings, separators=(",", ":")) if settings else None
++    return json.dumps(settings, separators=(",", ":"))
+ 
+ 
+ # The helper carries only a path; the client owns the private credential file.
+diff --git a/tests/inner/test_claude_sdk_executor.py b/tests/inner/test_claude_sdk_executor.py
+index 6257a3151aebb556b2aec0239133b1490ebb33b0..ef4915e91e9d0e4cffc9485dd488da6c0abb994b 100644
+--- a/tests/inner/test_claude_sdk_executor.py
++++ b/tests/inner/test_claude_sdk_executor.py
+@@ -2240,15 +2240,23 @@ class TestGatewayModelVocabulary(unittest.TestCase):
+     def test_settings_payload_carries_helper_and_rewrites(self):
+         from omnigent.inner.claude_sdk_executor import _claude_settings_payload
+ 
+-        self.assertIsNone(_claude_settings_payload(None, {}))
++        # Auto-compaction stays on even with nothing else to configure, so a
++        # user's ``autoCompactEnabled: false`` cannot strand a full context.
++        self.assertEqual(
++            json.loads(_claude_settings_payload(None, {})), {"autoCompactEnabled": True}
++        )
+         self.assertEqual(
+             json.loads(_claude_settings_payload("printf tok", {"claude-opus-4-8": "gw-opus"})),
+-            {"apiKeyHelper": "printf tok", "modelOverrides": {"claude-opus-4-8": "gw-opus"}},
++            {
++                "autoCompactEnabled": True,
++                "apiKeyHelper": "printf tok",
++                "modelOverrides": {"claude-opus-4-8": "gw-opus"},
++            },
+         )
+         # No credential helper, but a gateway that still needs the rewrites.
+         self.assertEqual(
+             json.loads(_claude_settings_payload(None, {"claude-opus-4-8": "gw-opus"})),
+-            {"modelOverrides": {"claude-opus-4-8": "gw-opus"}},
++            {"autoCompactEnabled": True, "modelOverrides": {"claude-opus-4-8": "gw-opus"}},
+         )
+         # The connector opt-out rides alongside gateway settings, or alone.
+         self.assertEqual(
+@@ -2260,6 +2268,7 @@ class TestGatewayModelVocabulary(unittest.TestCase):
+                 )
+             ),
+             {
++                "autoCompactEnabled": True,
+                 "apiKeyHelper": "printf tok",
+                 "modelOverrides": {"claude-opus-4-8": "gw-opus"},
+                 "disableClaudeAiConnectors": True,
+@@ -2267,7 +2276,7 @@ class TestGatewayModelVocabulary(unittest.TestCase):
+         )
+         self.assertEqual(
+             json.loads(_claude_settings_payload(None, {}, disable_claude_ai_connectors=True)),
+-            {"disableClaudeAiConnectors": True},
++            {"autoCompactEnabled": True, "disableClaudeAiConnectors": True},
+         )
+ 
+ 
