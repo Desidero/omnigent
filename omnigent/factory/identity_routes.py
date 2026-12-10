@@ -27,6 +27,7 @@ from omnigent.factory.identity_store import (
     SESSION_OVERRIDE_KEYS,
 )
 from omnigent.factory.module import gate
+from omnigent.factory.session_overlay import runs_on_sandbox
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.stores.conversation_store import (
     FACTORY_STARTED_BY_LABEL_KEY,
@@ -215,7 +216,12 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         created = await run(
             request, caller, identities.create_identity, **body.model_dump(exclude_unset=True)
         )
-        if caller.source_session_id is None and caller.level_cap is None:
+        # A sandbox is provisioned on the role's first Start, not when the role is added.
+        if (
+            caller.source_session_id is None
+            and caller.level_cap is None
+            and not runs_on_sandbox(body.session_overrides or {}, caller.project.config)
+        ):
             try:
                 started = await start_identity_session(
                     request,

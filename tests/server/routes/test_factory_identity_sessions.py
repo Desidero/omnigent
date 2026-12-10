@@ -4447,6 +4447,13 @@ async def test_a_sandbox_projects_roles_start_in_a_new_sandbox(
     assert launch.call_args.kwargs["agent_id"] == PROJECT_AGENT_ID
     assert launch.call_args.kwargs["provider"] == placement.get("sandbox_provider")
     assert [repo.url for repo in launch.call_args.kwargs["repos"]] == [repository]
+    # Adding a role doesn't provision a sandbox; its first Start does.
+    waiting = await client.post(
+        f"/v1/projects/{pid}/identities", json={"name": "Reviewer"}, headers=HEADERS
+    )
+    assert waiting.status_code == 200, waiting.text
+    assert waiting.json()["active_session_id"] is None
+    launch.assert_called_once()
 
     host_id = _online_host(app, monkeypatch)
     role = await client.post(
@@ -4460,6 +4467,8 @@ async def test_a_sandbox_projects_roles_start_in_a_new_sandbox(
     assert role.status_code == 200, role.text
     placed = await _start(client, pid, role.json()["id"])
     assert placed.status_code == 200, placed.text
+    # A role on its own host still starts when it is added.
+    assert placed.json()["session_id"] == role.json()["active_session_id"]
     session = store.get_conversation(placed.json()["session_id"])
     assert session is not None and session.host_id == host_id
     launch.assert_called_once()
@@ -4491,6 +4500,8 @@ async def test_a_sandbox_projects_roles_start_in_a_new_sandbox(
         headers=HEADERS,
     )
     assert role.status_code == 200, role.text
+    assert role.json()["active_session_id"] is None
+    launch.assert_called_once()
     sandboxed = await _start(client, hosted_id, role.json()["id"])
     assert sandboxed.status_code == 200, sandboxed.text
     session = store.get_conversation(sandboxed.json()["session_id"])
