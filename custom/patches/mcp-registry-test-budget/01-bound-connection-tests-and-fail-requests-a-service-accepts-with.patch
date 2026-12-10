@@ -1,0 +1,731 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Thu, 10 Dec 2026 18:31:52 +0000
+Subject: [PATCH] fix(mcp-registry): bound connection tests and fail requests a
+ service accepts with 202
+
+Two ways Test connection in Settings -> MCP kept the user waiting for a
+minute or more and then reported an unhelpful timeout:
+
+- A service answered initialize with an empty HTTP 202. Streamable HTTP
+  answers a JSON-RPC request with JSON or an event stream; 202 only
+  acknowledges notifications and responses. The MCP client returns
+  silently on a 202 to any POST, so the test waited out the service's
+  full timeout (60 s by default) and said "MCP request timed out;
+  completion is unknown". The registry's HTTP client now fails a POSTed
+  JSON-RPC request answered with 202 at once, as kind "unanswered":
+  "MCP service accepted the initialize request (HTTP 202) but never
+  answered it; ...". This applies to agent tool calls too.
+- Any other stall (token refresh, tools/list, the session-close DELETE)
+  ran for the service's timeout (up to 300 s), plus the credential
+  lookup, which ran before the timeout started, plus the SDK's close,
+  which waits the full timeout again. The test endpoint now runs through
+  McpRegistry.probe: one budget of the service's timeout capped at 25 s
+  covers the credential lookup, discovery and the session close. A probe
+  sends its own session close, bounded by what is left of the budget and
+  at most 5 s; a close that does not finish is abandoned and the
+  discovered tools are still returned. A token refresh still running when
+  the budget ends keeps running, so a rotated refresh token is not lost.
+  A probe that runs out of time returns 504 saying the status is
+  unknown. Agent tool calls keep the service's full timeout.
+
+Settings aborts the test request after 30 s and reports an abort or a
+gateway's non-JSON 504 as "Test timed out before the server answered;
+the result is unknown".
+
+Not upstream yet: proposed from fix/mcp-registry-test-budget; drop this copy once it merges.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ designs/MCP_REGISTRY_API.md             |  29 +++-
+ omnigent/server/mcp_registry.py         | 186 ++++++++++++++++++++----
+ omnigent/server/routes/mcp_registry.py  |   4 +-
+ tests/server/test_mcp_registry.py       | 136 +++++++++++++++--
+ web/src/components/McpRegistry.test.tsx |  27 ++--
+ web/src/components/McpRegistry.tsx      |   6 +-
+ web/src/lib/mcpRegistry.test.ts         |  52 ++++++-
+ web/src/lib/mcpRegistry.ts              |  33 +++++
+ 8 files changed, 407 insertions(+), 66 deletions(-)
+
+diff --git a/designs/MCP_REGISTRY_API.md b/designs/MCP_REGISTRY_API.md
+index c368b1292ccd9d818e5b89cdfc4fb6726eb4f083..662ec61c1484711d8af0dfa113c37b6896b6c718 100644
+--- a/designs/MCP_REGISTRY_API.md
++++ b/designs/MCP_REGISTRY_API.md
+@@ -133,12 +133,12 @@ its existing provider routes (`/v1/connections/{github|databricks}/connect`);
+ MCP Settings starts that flow from its Sign in button and links to the provider UI.
+ 
+ Unknown/disallowed service lookups return 404. Unsupported connection operations
+-return 400; the test endpoint returns 400 for missing/invalid connection state and
+-502 for upstream failures. When signing in again can fix the failure (no stored
+-account, a refused refresh, or HTTP 401 from the service), the body is
+-`{"detail": ..., "sign_in_required": true}`; the status stays 400 or 502, never
+-401. Schema validation normally returns 422. REST errors
+-use either FastAPI `{"detail": ...}` or the existing application
++return 400; the test endpoint returns 400 for missing/invalid connection state,
++502 for upstream failures and 504 when it runs out of time. When signing in
++again can fix the failure (no stored account, a refused refresh, or HTTP 401
++from the service), the body is `{"detail": ..., "sign_in_required": true}`; the
++status stays 400 or 502, never 401. Schema validation normally returns 422. REST
++errors use either FastAPI `{"detail": ...}` or the existing application
+ `{"error": {"code": ..., "message": ...}}` envelope.
+ 
+ When the service answers with a JSON-RPC error, the test's `detail` (and the
+@@ -152,6 +152,23 @@ reconnect a `bearer`/`oauth` account, authorize the connection with the service
+ or sign in to GitHub/Databricks again, or, for `auth: none`, ask the operator.
+ The server log records `failure=rpc` and the code, not the message.
+ 
++The test endpoint answers within one budget of the service's `timeout`, capped
++at 25 seconds, so a service that stalls does not keep Settings waiting for a
++minute or more. The budget covers the credential lookup, discovery and closing
++the upstream session; the close gets at most 5 seconds of what is left, and if
++it does not finish the discovered tools are still returned. A token refresh
++still in progress when the budget ends finishes in the background so a rotated
++grant is saved. Agent tool calls keep the service's full `timeout`. Settings
++waits 30 seconds and reports a request that times out, or a gateway's non-JSON
++504, as "Test timed out before the server answered; the result is unknown".
++
++Streamable HTTP answers a JSON-RPC request with JSON or an event stream; HTTP
++202 only acknowledges notifications and responses. When a service answers a
++request (such as `initialize` or `tools/list`) with 202, the MCP client would
++wait for an answer that never comes, so the registry fails the request at once
++("MCP service accepted the initialize request (HTTP 202) but never answered
++it") for tests and agent tool calls alike, and logs `failure=unanswered`.
++
+ ## Select services for a session
+ 
+ Add `mcp_registry_services` to the existing `POST /v1/sessions` JSON request:
+diff --git a/omnigent/server/mcp_registry.py b/omnigent/server/mcp_registry.py
+index 663256cac73f0ac8e25bb2eaca2e5d3262440fa3..9c9f6de210f60edfe69d55aa5043da6e2ede2fff 100644
+--- a/omnigent/server/mcp_registry.py
++++ b/omnigent/server/mcp_registry.py
+@@ -6,6 +6,7 @@ import asyncio
+ import base64
+ import functools
+ import hashlib
++import json
+ import logging
+ import math
+ import os
+@@ -33,6 +34,11 @@ from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
+ 
+ _logger = logging.getLogger(__name__)
+ 
++# An interactive connection test gives up well before a service's timeout (60 s by default);
++# agent tool calls keep the service's own timeout.
++PROBE_TIMEOUT_S = 25
++PROBE_CLOSE_TIMEOUT_S = 5
++
+ 
+ @functools.cache
+ def _bundled_tls_context() -> ssl.SSLContext:
+@@ -47,6 +53,30 @@ async def _tls_context() -> ssl.SSLContext:
+     return _bundled_tls_context()
+ 
+ 
++class _UnansweredRequest(Exception):
++    """The service acknowledged a JSON-RPC request with HTTP 202, so no answer will come."""
++
++    def __init__(self, method: str) -> None:
++        super().__init__(method)
++        self.method = method
++
++
++async def _reject_unanswered_request(response: httpx.Response) -> None:
++    """Fail a request the service accepted with 202; the SDK would wait for it until timeout.
++
++    Streamable HTTP answers a JSON-RPC request with JSON or an event stream; 202 only
++    acknowledges notifications and responses.
++    """
++    if response.status_code != 202 or response.request.method != "POST":
++        return
++    try:
++        message = json.loads(response.request.content)
++    except (ValueError, httpx.RequestNotRead):
++        return
++    if isinstance(message, dict) and "id" in message and isinstance(message.get("method"), str):
++        raise _UnansweredRequest(message["method"])
++
++
+ class McpUpstreamError(ConnectionError):
+     """Credential-safe diagnosis of an upstream request failure."""
+ 
+@@ -152,6 +182,13 @@ def _upstream_error(
+     for error in errors:
+         if isinstance(error, McpError):
+             return _rpc_error(error, auth, credential)
++        if isinstance(error, _UnansweredRequest):
++            return McpUpstreamError(
++                f"MCP service accepted the {error.method[:64]} request (HTTP 202) but never "
++                "answered it; completion is unknown. Try again; if it keeps happening, check "
++                "the service.",
++                kind="unanswered",
++            )
+     if any(isinstance(error, (TimeoutError, httpx.TimeoutException)) for error in errors):
+         return McpUpstreamError("MCP request timed out; completion is unknown.", kind="timeout")
+     if any(isinstance(error, httpx.RequestError) for error in errors):
+@@ -316,6 +353,7 @@ class McpRegistry:
+         self._locks: WeakValueDictionary[tuple[int, str, str], asyncio.Lock] = (
+             WeakValueDictionary()
+         )
++        self._token_lookups: set[asyncio.Future[Any]] = set()
+         if any(s.auth in {"oauth", "bearer"} for s in config.services) and store is None:
+             raise ValueError("MCP account connections require the existing KMS or Vault cipher")
+         self.state_secret = os.environ.get("OMNIGENT_MCP_OAUTH_STATE_SECRET", "")
+@@ -534,36 +572,85 @@ class McpRegistry:
+         if tool is not None and not service.allows_tool(tool):
+             raise ConnectionError("Tool is not allowed by the MCP registry")
+         token = await self.token(service, user_id, app_state)
++        return await self._request(
++            service, token, tool=tool, arguments=arguments, timeout=service.timeout
++        )
++
++    async def probe(self, service_id: str, user_id: str, app_state: Any) -> Any:
++        """List the allowed tools for an interactive connection test within one budget.
++
++        The budget covers the credential lookup, discovery and session close, so a stalled
++        service does not keep the user waiting for its full timeout.
++        """
++        service = self.service(service_id, user_id)
++        budget = min(service.timeout, PROBE_TIMEOUT_S)
++        deadline = asyncio.get_running_loop().time() + budget
++        # A cancelled refresh could lose a rotated refresh token, so it finishes unobserved.
++        lookup = asyncio.ensure_future(self.token(service, user_id, app_state))
++        self._token_lookups.add(lookup)
++        lookup.add_done_callback(self._settle_token_lookup)
++        try:
++            token = await asyncio.wait_for(asyncio.shield(lookup), budget)
++            return await self._request(
++                service,
++                token,
++                timeout=deadline - asyncio.get_running_loop().time(),
++                probe=True,
++            )
++        except (TimeoutError, McpUpstreamError) as exc:
++            if isinstance(exc, McpUpstreamError) and exc.kind != "timeout":
++                raise
++            raise McpUpstreamError(
++                f"MCP connection test did not finish within {budget} seconds, so the "
++                "connection status is unknown. Try again; if it keeps timing out, check "
++                "the service's availability.",
++                kind="timeout",
++            ) from None
++
++    def _settle_token_lookup(self, lookup: asyncio.Future[Any]) -> None:
++        self._token_lookups.discard(lookup)
++        if not lookup.cancelled():
++            lookup.exception()  # a lookup that outlived its probe has no one to report to
++
++    async def _request(
++        self,
++        service: McpService,
++        token: str | None,
++        *,
++        timeout: float,
++        tool: str | None = None,
++        arguments: dict[str, Any] | None = None,
++        probe: bool = False,
++    ) -> Any:
++        """Run one MCP operation on a fresh session; a probe bounds its own session close."""
+         headers = {"Authorization": f"Bearer {token}"} if token else {}
+         try:
+-            async with asyncio.timeout(service.timeout):
++            async with asyncio.timeout(timeout) as deadline:
+                 tls = await _tls_context()
+-                async with (
+-                    httpx.AsyncClient(
+-                        headers=headers,
+-                        follow_redirects=False,
+-                        timeout=service.timeout,
+-                        verify=tls,
+-                    ) as client,
+-                    streamable_http_client(service.url, http_client=client) as (
+-                        read,
+-                        write,
+-                        _,
+-                    ),
+-                    ClientSession(read, write) as session,
+-                ):
+-                    await session.initialize()
+-                    if tool is not None:
+-                        return await session.call_tool(tool, arguments or {})
+-                    tools = []
+-                    cursor = None
+-                    for _ in range(100):
+-                        result = await session.list_tools(cursor=cursor)
+-                        tools.extend(t for t in result.tools if service.allows_tool(t.name))
+-                        cursor = result.nextCursor
+-                        if not cursor:
+-                            return tools
+-                    raise ConnectionError("MCP tool catalog exceeded the pagination limit")
++                async with httpx.AsyncClient(
++                    headers=headers,
++                    follow_redirects=False,
++                    timeout=service.timeout,
++                    verify=tls,
++                    event_hooks={"response": [_reject_unanswered_request]},
++                ) as client:
++                    opened: dict[str, str | None] = {}
++                    try:
++                        async with (
++                            streamable_http_client(
++                                service.url, http_client=client, terminate_on_close=not probe
++                            ) as (read, write, session_id),
++                            ClientSession(read, write) as session,
++                        ):
++                            try:
++                                initialized = await session.initialize()
++                                opened["version"] = str(initialized.protocolVersion)
++                                return await self._operate(session, service, tool, arguments)
++                            finally:
++                                opened["id"] = session_id()
++                    finally:
++                        if probe:
++                            await _end_probe_session(client, service, opened, deadline)
+         except ConnectionError:
+             raise
+         except Exception as exc:  # noqa: BLE001 — transport errors may contain credentials
+@@ -579,6 +666,51 @@ class McpRegistry:
+             )
+             raise failure from None
+ 
++    @staticmethod
++    async def _operate(
++        session: ClientSession,
++        service: McpService,
++        tool: str | None,
++        arguments: dict[str, Any] | None,
++    ) -> Any:
++        if tool is not None:
++            return await session.call_tool(tool, arguments or {})
++        tools = []
++        cursor = None
++        for _ in range(100):
++            result = await session.list_tools(cursor=cursor)
++            tools.extend(t for t in result.tools if service.allows_tool(t.name))
++            cursor = result.nextCursor
++            if not cursor:
++                return tools
++        raise ConnectionError("MCP tool catalog exceeded the pagination limit")
++
++
++async def _end_probe_session(
++    client: httpx.AsyncClient,
++    service: McpService,
++    opened: dict[str, str | None],
++    deadline: asyncio.Timeout,
++) -> None:
++    """Ask the upstream to drop a probe's session, within what is left of the probe's budget.
++
++    The SDK's own close would wait the service's full timeout, even after the budget ran out.
++    """
++    loop = asyncio.get_running_loop()
++    remaining = min((deadline.when() or loop.time()) - loop.time(), PROBE_CLOSE_TIMEOUT_S)
++    if not opened.get("id") or remaining <= 0:
++        return
++    # This close is bounded by itself, so the outer deadline cannot discard the answer.
++    deadline.reschedule(None)
++    headers = {"mcp-session-id": str(opened["id"])}
++    if opened.get("version"):
++        headers["mcp-protocol-version"] = str(opened["version"])
++    try:
++        async with asyncio.timeout(remaining):
++            await client.delete(service.url, headers=headers)
++    except Exception:  # noqa: BLE001 — the upstream expires a session left open
++        _logger.info("Registry MCP probe session close did not finish service=%s", service.id)
++
+ 
+ def build_mcp_registry_from_env(db_uri: str) -> McpRegistry | None:
+     """Build the operator catalog named by ``OMNIGENT_MCP_REGISTRY``, or ``None`` when unset.
+diff --git a/omnigent/server/routes/mcp_registry.py b/omnigent/server/routes/mcp_registry.py
+index f0a429f4c552c66aa03c319c939f24d037918b9b..20646f0b096d93f4d32878696d5aea411d393284 100644
+--- a/omnigent/server/routes/mcp_registry.py
++++ b/omnigent/server/routes/mcp_registry.py
+@@ -122,13 +122,13 @@ def create_mcp_registry_router(
+     async def test_connection(request: Request, service_id: str) -> dict[str, Any] | JSONResponse:
+         entry = service(request, service_id)
+         try:
+-            tools = await registry.execute(entry.id, user(request), request.app.state)
++            tools = await registry.probe(entry.id, user(request), request.app.state)
+         except McpSignInRequired as exc:
+             return _sign_in_required(400, str(exc))
+         except McpUpstreamError as exc:
+             if exc.status_code == 401 and entry.auth != "none":
+                 return _sign_in_required(502, str(exc))
+-            raise HTTPException(502, str(exc)) from None
++            raise HTTPException(504 if exc.kind == "timeout" else 502, str(exc)) from None
+         except ConnectionError as exc:
+             raise HTTPException(400, str(exc)) from exc
+         except Exception as exc:
+diff --git a/tests/server/test_mcp_registry.py b/tests/server/test_mcp_registry.py
+index cce523f85226220ed6d1d35c9f263034709a104b..e6a9e52eaaaa7d16afc31ecba9ae15278d95e283 100644
+--- a/tests/server/test_mcp_registry.py
++++ b/tests/server/test_mcp_registry.py
+@@ -572,26 +572,136 @@ async def test_jsonrpc_error_message_is_trimmed_and_credential_values_are_remove
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_connection_test_preserves_safe_upstream_diagnosis(registry, monkeypatch):
++@pytest.mark.parametrize(
++    ("failure", "status"),
++    [
++        (McpUpstreamError("MCP service denied access (HTTP 403).", kind="http"), 502),
++        (McpUpstreamError("MCP connection test did not finish.", kind="timeout"), 504),
++    ],
++)
++async def test_connection_test_preserves_safe_upstream_diagnosis(
++    registry, monkeypatch, failure, status
++):
+     app = FastAPI()
+     app.include_router(create_mcp_registry_router(registry, TestIdentity()), prefix="/v1")
+-    monkeypatch.setattr(
+-        registry,
+-        "execute",
+-        AsyncMock(
+-            side_effect=McpUpstreamError(
+-                "MCP service denied access (HTTP 403).", kind="http", status_code=403
+-            )
+-        ),
+-    )
++    monkeypatch.setattr(registry, "probe", AsyncMock(side_effect=failure))
+     async with httpx.AsyncClient(
+         transport=httpx.ASGITransport(app=app),
+         base_url="http://test",
+         headers={"x-test-user": "alice"},
+     ) as client:
+         response = await client.post("/v1/mcp-registry/services/tracker/test")
+-    assert response.status_code == 502
+-    assert "HTTP 403" in response.json()["detail"]
++    assert response.status_code == status
++    assert response.json()["detail"] == str(failure)
++
++
++def _discovery_upstream(*hang: str, closes: list[httpx.Request] | None = None):
++    """An MCP upstream that lists ``read_ticket`` and never answers *hang* requests."""
++
++    async def upstream(request):
++        if request.method == "GET":
++            return httpx.Response(405)
++        if request.method == "DELETE" and closes is not None:
++            closes.append(request)
++        message = json.loads(request.content) if request.content else {}
++        if {request.method, message.get("method")} & set(hang):
++            await asyncio.Event().wait()
++        if request.method == "DELETE" or "id" not in message:
++            return httpx.Response(202)
++        result = (
++            {
++                "protocolVersion": "2025-11-25",
++                "capabilities": {"tools": {}},
++                "serverInfo": {"name": "probe-test", "version": "1"},
++            }
++            if message["method"] == "initialize"
++            else {"tools": [{"name": "read_ticket", "inputSchema": {"type": "object"}}]}
++        )
++        return httpx.Response(
++            200,
++            json={"jsonrpc": "2.0", "id": message["id"], "result": result},
++            headers={"mcp-session-id": "probe-session"},
++        )
++
++    return upstream
++
++
++def _use_upstream(monkeypatch, upstream) -> None:
++    client_type = httpx.AsyncClient
++    monkeypatch.setattr(
++        httpx,
++        "AsyncClient",
++        lambda **kwargs: client_type(transport=httpx.MockTransport(upstream), **kwargs),
++    )
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("slow", ["credential", "tools/list", "tools/list+DELETE"])
++async def test_connection_test_budget_covers_credential_lookup_and_discovery(
++    registry, monkeypatch, slow
++):
++    from omnigent.server import mcp_registry
++
++    monkeypatch.setattr(mcp_registry, "PROBE_TIMEOUT_S", 0.2)
++    release = asyncio.Event()
++    lookups = []
++
++    async def token(*args):
++        lookups.append(asyncio.current_task())
++        if slow == "credential":
++            await release.wait()
++        return "private-test-token"
++
++    monkeypatch.setattr(registry, "token", token)
++    _use_upstream(monkeypatch, _discovery_upstream(*slow.split("+")))
++    with pytest.raises(McpUpstreamError, match=r"did not finish within 0\.2 seconds") as failure:
++        await asyncio.wait_for(registry.probe("tracker", "alice", SimpleNamespace()), budget(5))
++    assert failure.value.kind == "timeout"
++    assert "private-test-token" not in str(failure.value)
++    # A slow refresh keeps running so a rotated refresh token is still saved.
++    assert not lookups[0].cancelled()
++    release.set()
++    assert await lookups[0] == "private-test-token"
++    await asyncio.sleep(0)
++    assert not registry._token_lookups
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("accepted", ["initialize", "tools/list"])
++async def test_request_accepted_without_an_answer_fails_without_waiting(
++    registry, monkeypatch, caplog, accepted
++):
++    monkeypatch.setattr(registry, "token", AsyncMock(return_value="private-test-token"))
++    answer = _discovery_upstream()
++
++    async def upstream(request):
++        if request.content and json.loads(request.content).get("method") == accepted:
++            return httpx.Response(202)
++        return await answer(request)
++
++    _use_upstream(monkeypatch, upstream)
++    with pytest.raises(McpUpstreamError) as failure:
++        await asyncio.wait_for(registry.probe("tracker", "alice", SimpleNamespace()), budget(5))
++    assert failure.value.kind == "unanswered"
++    assert f"accepted the {accepted} request (HTTP 202) but never answered" in str(failure.value)
++    assert "failure=unanswered" in caplog.text
++
++
++@pytest.mark.asyncio
++async def test_connection_test_keeps_discovered_tools_when_session_close_hangs(
++    registry, monkeypatch
++):
++    from omnigent.server import mcp_registry
++
++    monkeypatch.setattr(mcp_registry, "PROBE_CLOSE_TIMEOUT_S", 0.1)
++    monkeypatch.setattr(registry, "token", AsyncMock(return_value="private-test-token"))
++    closes: list[httpx.Request] = []
++    _use_upstream(monkeypatch, _discovery_upstream("DELETE", closes=closes))
++    tools = await asyncio.wait_for(
++        registry.probe("tracker", "alice", SimpleNamespace()), budget(5)
++    )
++    assert [tool.name for tool in tools] == ["read_ticket"]
++    assert [close.headers["mcp-session-id"] for close in closes] == ["probe-session"]
+ 
+ 
+ @pytest.mark.asyncio
+@@ -1136,7 +1246,7 @@ async def test_failed_connection_test_says_when_signing_in_fixes_it(
+ ):
+     app = FastAPI()
+     app.include_router(create_mcp_registry_router(registry, TestIdentity()), prefix="/v1")
+-    monkeypatch.setattr(registry, "execute", AsyncMock(side_effect=failure))
++    monkeypatch.setattr(registry, "probe", AsyncMock(side_effect=failure))
+     async with httpx.AsyncClient(
+         transport=httpx.ASGITransport(app=app),
+         base_url="http://test",
+diff --git a/web/src/components/McpRegistry.test.tsx b/web/src/components/McpRegistry.test.tsx
+index 60c3112139033d4eff93767305e53aaca8faeb00..b579d524a6b7ac96b49752c43a6ee77d722b2ade 100644
+--- a/web/src/components/McpRegistry.test.tsx
++++ b/web/src/components/McpRegistry.test.tsx
+@@ -1,11 +1,12 @@
+ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+ import { beforeEach, describe, expect, it, vi } from "vitest";
+ import { McpRegistryConnections, McpRegistryPicker } from "./McpRegistry";
+-import { authorizeRegistryService, registryRequest } from "@/lib/mcpRegistry";
++import { authorizeRegistryService, registryRequest, testRegistryService } from "@/lib/mcpRegistry";
+ import { RegistryRequestError } from "@/lib/mcpRegistrySignIn";
+ 
+ vi.mock("@/lib/mcpRegistry", () => ({
+   registryRequest: vi.fn(),
++  testRegistryService: vi.fn(),
+   authorizeRegistryService: vi.fn(),
+ }));
+ 
+@@ -58,8 +59,8 @@ describe("MCP account connections", () => {
+     vi.mocked(registryRequest)
+       .mockResolvedValueOnce({ data: [service] })
+       .mockResolvedValueOnce({ connected: true })
+-      .mockResolvedValueOnce({ data: [{ ...service, connected: true }] })
+-      .mockResolvedValueOnce({ tools: ["read_ticket"] });
++      .mockResolvedValueOnce({ data: [{ ...service, connected: true }] });
++    vi.mocked(testRegistryService).mockResolvedValueOnce({ tools: ["read_ticket"] });
+     render(<McpRegistryConnections />);
+     fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
+     const input = screen.getByLabelText("Token for Work tracker");
+@@ -82,9 +83,8 @@ describe("MCP account connections", () => {
+   });
+ 
+   it("shows a connection failure and keeps the account controls usable", async () => {
+-    vi.mocked(registryRequest)
+-      .mockResolvedValueOnce({ data: [{ ...service, connected: true }] })
+-      .mockRejectedValueOnce(new Error("Reconnect your account"));
++    vi.mocked(registryRequest).mockResolvedValueOnce({ data: [{ ...service, connected: true }] });
++    vi.mocked(testRegistryService).mockRejectedValueOnce(new Error("Reconnect your account"));
+     render(<McpRegistryConnections />);
+     fireEvent.click(await screen.findByRole("button", { name: "Test connection" }));
+     expect(await screen.findByRole("alert")).toHaveTextContent("Reconnect your account");
+@@ -329,8 +329,10 @@ describe("MCP sign-in state", () => {
+   it("turns a test that failed for want of sign-in into a Sign in button", async () => {
+     vi.mocked(registryRequest)
+       .mockResolvedValueOnce({ data: [{ ...oauth, connected: true, status: "connected" }] })
+-      .mockRejectedValueOnce(new RegistryRequestError("MCP service rejected the credential.", true))
+       .mockRejectedValueOnce(new Error("MCP request timed out."));
++    vi.mocked(testRegistryService).mockRejectedValueOnce(
++      new RegistryRequestError("MCP service rejected the credential.", true),
++    );
+     render(<McpRegistryConnections />);
+     fireEvent.click(await screen.findByRole("button", { name: "Test connection" }));
+     expect(await screen.findByRole("alert")).toHaveTextContent(
+@@ -344,11 +346,12 @@ describe("MCP sign-in state", () => {
+   });
+ 
+   it("keeps a failure signing in cannot fix as an error with a retry", async () => {
+-    vi.mocked(registryRequest)
+-      .mockResolvedValueOnce({ data: [{ ...oauth, connected: true, status: "connected" }] })
+-      .mockRejectedValueOnce(
+-        new RegistryRequestError("MCP service denied access (HTTP 403).", false),
+-      );
++    vi.mocked(registryRequest).mockResolvedValueOnce({
++      data: [{ ...oauth, connected: true, status: "connected" }],
++    });
++    vi.mocked(testRegistryService).mockRejectedValueOnce(
++      new RegistryRequestError("MCP service denied access (HTTP 403).", false),
++    );
+     render(<McpRegistryConnections />);
+     fireEvent.click(await screen.findByRole("button", { name: "Test connection" }));
+     expect(await screen.findByRole("alert")).toHaveTextContent("HTTP 403");
+diff --git a/web/src/components/McpRegistry.tsx b/web/src/components/McpRegistry.tsx
+index 0d9565fdf50f1172f35d23afdbe6bd7a34c501b7..8efca46682c39d44bce8ce75ab673cabe5a737a4 100644
+--- a/web/src/components/McpRegistry.tsx
++++ b/web/src/components/McpRegistry.tsx
+@@ -5,7 +5,7 @@ import { Input } from "@/components/ui/input";
+ import { Switch } from "@/components/ui/switch";
+ import { useMcpRegistryCatalog, useRegistrySignIn } from "@/hooks/useMcpRegistry";
+ import { withBasePath } from "@/lib/basePath";
+-import { registryRequest, type RegistryService } from "@/lib/mcpRegistry";
++import { registryRequest, testRegistryService, type RegistryService } from "@/lib/mcpRegistry";
+ import {
+   REGISTRY_STATUS_LABELS,
+   RegistryRequestError,
+@@ -219,9 +219,7 @@ function ServiceConnection({
+             onClick={() =>
+               void run(async () => {
+                 try {
+-                  const result = await registryRequest<{ tools: string[] }>(`/${service.id}/test`, {
+-                    method: "POST",
+-                  });
++                  const result = await testRegistryService(service.id);
+                   setTested(null);
+                   setNotice(
+                     `Tool discovery succeeded. Tools: ${result.tools.join(", ") || "none"}. Individual calls may require additional permissions.`,
+diff --git a/web/src/lib/mcpRegistry.test.ts b/web/src/lib/mcpRegistry.test.ts
+index c927cda2b3b20c3d00dafc42267ddb21293908c7..d31bb81adbda34ed736e431e5d722f3136ddf536 100644
+--- a/web/src/lib/mcpRegistry.test.ts
++++ b/web/src/lib/mcpRegistry.test.ts
+@@ -1,5 +1,17 @@
+-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+-import { authorizeRegistryService, type RegistryService } from "./mcpRegistry";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { authenticatedFetch } from "./identity";
++import {
++  authorizeRegistryService,
++  REGISTRY_TEST_TIMEOUT_MS,
++  REGISTRY_TEST_UNKNOWN,
++  testRegistryService,
++  type RegistryService,
++} from "./mcpRegistry";
++
++vi.mock("./identity", async (importOriginal) => ({
++  ...(await importOriginal<object>()),
++  authenticatedFetch: vi.fn(),
++}));
+ 
+ const service: RegistryService = {
+   id: "tracker",
+@@ -104,3 +116,39 @@ it("requires a Databricks workspace and includes it in the existing provider flo
+   controller.abort();
+   await assertion;
+ });
++
++describe("connection test", () => {
++  it("reports a gateway timeout or a stalled request as an unknown result", async () => {
++    vi.mocked(authenticatedFetch)
++      .mockResolvedValueOnce(new Response("<html>Gateway Timeout</html>", { status: 504 }))
++      .mockResolvedValueOnce(new Response("<html>Bad Gateway</html>", { status: 502 }));
++    await expect(testRegistryService("tracker")).rejects.toThrow(REGISTRY_TEST_UNKNOWN);
++    await expect(testRegistryService("tracker")).rejects.toThrow("MCP registry request failed");
++
++    vi.mocked(authenticatedFetch).mockImplementationOnce(
++      (_input, init) =>
++        new Promise((_resolve, reject) => {
++          init?.signal?.addEventListener("abort", () => reject(new DOMException("", "AbortError")));
++        }),
++    );
++    const stalled = expect(testRegistryService("tracker")).rejects.toThrow(REGISTRY_TEST_UNKNOWN);
++    await vi.advanceTimersByTimeAsync(REGISTRY_TEST_TIMEOUT_MS);
++    await stalled;
++    expect(vi.getTimerCount()).toBe(0);
++  });
++
++  it("shows the server's own diagnosis and returns discovered tools", async () => {
++    vi.mocked(authenticatedFetch)
++      .mockResolvedValueOnce(
++        Response.json({ detail: "MCP service denied access (HTTP 403)." }, { status: 502 }),
++      )
++      .mockResolvedValueOnce(Response.json({ tools: ["read_ticket"] }));
++    await expect(testRegistryService("tracker")).rejects.toThrow("HTTP 403");
++    await expect(testRegistryService("tracker")).resolves.toEqual({ tools: ["read_ticket"] });
++    expect(authenticatedFetch).toHaveBeenLastCalledWith(
++      "/v1/mcp-registry/services/tracker/test",
++      expect.objectContaining({ method: "POST", signal: expect.any(AbortSignal) }),
++    );
++    expect(vi.getTimerCount()).toBe(0);
++  });
++});
+diff --git a/web/src/lib/mcpRegistry.ts b/web/src/lib/mcpRegistry.ts
+index a5a6ba54b4e5054dcfb1bbda618d9b2e59c9c688..d26c21f49e5d38a6792aa4017d15944ea61f9c65 100644
+--- a/web/src/lib/mcpRegistry.ts
++++ b/web/src/lib/mcpRegistry.ts
+@@ -22,6 +22,11 @@ export interface RegistryService {
+   workspace_host?: string | null;
+ }
+ 
++/** A little above the server's 25-second connection-test budget. */
++export const REGISTRY_TEST_TIMEOUT_MS = 30_000;
++export const REGISTRY_TEST_UNKNOWN =
++  "Test timed out before the server answered; the result is unknown.";
++
+ export async function registryRequest<T>(path = "", init?: RequestInit): Promise<T> {
+   const response = await authenticatedFetch(`/v1/mcp-registry/services${path}`, init);
+   if (!response.ok) {
+@@ -34,6 +39,34 @@ export async function registryRequest<T>(path = "", init?: RequestInit): Promise
+   return response.json() as Promise<T>;
+ }
+ 
++/** List a service's tools; a gateway timeout or a stalled request has an unknown result. */
++export async function testRegistryService(serviceId: string): Promise<{ tools: string[] }> {
++  const controller = new AbortController();
++  const timer = window.setTimeout(() => controller.abort(), REGISTRY_TEST_TIMEOUT_MS);
++  try {
++    const response = await authenticatedFetch(
++      `/v1/mcp-registry/services/${encodeURIComponent(serviceId)}/test`,
++      { method: "POST", signal: controller.signal },
++    );
++    if (!response.ok) {
++      const body = await response.json().catch(() => null);
++      if (typeof body?.detail === "string") {
++        throw new RegistryRequestError(body.detail, body.sign_in_required === true);
++      }
++      // A gateway in front of the server answers a non-JSON 504 when it stops waiting.
++      throw new Error(
++        response.status === 504 ? REGISTRY_TEST_UNKNOWN : "MCP registry request failed",
++      );
++    }
++    return (await response.json()) as { tools: string[] };
++  } catch (error) {
++    if (controller.signal.aborted) throw new Error(REGISTRY_TEST_UNKNOWN, { cause: error });
++    throw error;
++  } finally {
++    window.clearTimeout(timer);
++  }
++}
++
+ export function authorizeRegistryService(
+   service: RegistryService,
+   signal: AbortSignal,
