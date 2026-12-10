@@ -243,4 +243,29 @@ describe("sandbox session catalog hooks", () => {
       readModelCatalogCache(sandboxSessionCatalogKey("arclet", "codex-native", "ag_private")),
     ).toBeNull();
   });
+
+  it.each([
+    {
+      name: "keeps only its Claude rows",
+      saved: [
+        { id: "opus", model: "system.ai.claude-opus-5-5[1m]" },
+        { id: "sonnet_5" },
+        { id: "system.ai.kimi-k3", model: "system.ai.kimi-k3" },
+      ],
+      expected: ["opus", "sonnet_5"],
+    },
+    {
+      name: "reads nothing without a Claude row",
+      saved: [{ id: "system.ai.gpt-5-5", model: "system.ai.gpt-5-5" }],
+      expected: undefined,
+    },
+  ])("from a saved Claude Code catalog, $name", ({ saved, expected }) => {
+    renderHook(() =>
+      useRememberSandboxSessionCatalog("modal", "claude-native", "ag_default", saved, true),
+    );
+    const { result } = renderHook(() =>
+      useSavedSandboxSessionCatalog("modal", "claude-native", "ag_default"),
+    );
+    expect(result.current?.map((row) => row.id)).toEqual(expected);
+  });
 });
