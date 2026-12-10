@@ -52,12 +52,12 @@ Signed-off-by: Desidero <desidero@gmail.com>
  .../components/composer/ItemCommentTray.tsx   |  94 +------
  web/src/hooks/useItemCommentMode.test.tsx     |  34 ---
  web/src/hooks/useItemCommentMode.ts           |  23 +-
- .../hooks/usePopoverAboveKeyboard.test.tsx    | 111 ++++++++
- web/src/hooks/usePopoverAboveKeyboard.ts      | 132 +++++++++
+ .../hooks/usePopoverAboveKeyboard.test.tsx    | 141 ++++++++++
+ web/src/hooks/usePopoverAboveKeyboard.ts      | 154 ++++++++++
  web/src/lib/itemCommentDrafts.ts              |   5 +
  web/src/pages/ChatPage.composer.test.tsx      |  62 +---
  web/src/pages/ChatPage.tsx                    |  34 +--
- 15 files changed, 1007 insertions(+), 407 deletions(-)
+ 15 files changed, 1059 insertions(+), 407 deletions(-)
  create mode 100644 web/src/components/chat/ItemReplyBox.test.tsx
  create mode 100644 web/src/components/chat/ItemReplyBox.tsx
  create mode 100644 web/src/hooks/usePopoverAboveKeyboard.test.tsx
@@ -1550,10 +1550,10 @@ index b8e8219cfa2d7651c1fcbc06035536103b3d137b..ce5ae97936ccc03f0c4a1320c28445a9
          const sendFiles = files.length > 0 ? files : undefined;
 diff --git a/web/src/hooks/usePopoverAboveKeyboard.test.tsx b/web/src/hooks/usePopoverAboveKeyboard.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..a2eb88c81c06c1af0ae38401e69b807e443401a6
+index 0000000000000000000000000000000000000000..47b0a84650cb18baafe247fbd22464b265d83719
 --- /dev/null
 +++ b/web/src/hooks/usePopoverAboveKeyboard.test.tsx
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,141 @@
 +import { act, cleanup, renderHook } from "@testing-library/react";
 +import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 +import {
@@ -1564,26 +1564,43 @@ index 0000000000000000000000000000000000000000..a2eb88c81c06c1af0ae38401e69b807e
 +
 +describe("keyboardVisibleBand", () => {
 +  it("is null while no keyboard covers the layout", () => {
-+    expect(keyboardVisibleBand(844, { offsetTop: 0, height: 844 }, 0)).toBeNull();
++    expect(keyboardVisibleBand(844, { offsetTop: 0, height: 844 }, 0, true)).toBeNull();
 +    // Browser chrome showing or hiding is not a keyboard.
-+    expect(keyboardVisibleBand(844, { offsetTop: 0, height: 790 }, 0)).toBeNull();
++    expect(keyboardVisibleBand(844, { offsetTop: 0, height: 790 }, 0, true)).toBeNull();
 +  });
 +
-+  it("follows the visual viewport in mobile Safari, panned or not", () => {
-+    expect(keyboardVisibleBand(844, { offsetTop: 0, height: 480 }, 0)).toEqual({
++  it("follows the visual viewport, in the client coordinates of the engine", () => {
++    expect(keyboardVisibleBand(844, { offsetTop: 0, height: 480 }, 0, true)).toEqual({
 +      top: 0,
 +      bottom: 480,
++      belowViewport: 0,
 +    });
-+    expect(keyboardVisibleBand(844, { offsetTop: 200, height: 480 }, 0)).toEqual({
++    // A panned WebKit viewport is the client origin; elsewhere the layout is.
++    expect(keyboardVisibleBand(844, { offsetTop: 200, height: 480 }, 0, true)).toEqual({
++      top: 0,
++      bottom: 480,
++      belowViewport: 0,
++    });
++    expect(keyboardVisibleBand(844, { offsetTop: 200, height: 480 }, 0, false)).toEqual({
 +      top: 200,
 +      bottom: 680,
++      belowViewport: 0,
 +    });
 +  });
 +
 +  it("takes the keyboard the iOS shell reports when WebKit's viewport stays full", () => {
-+    expect(keyboardVisibleBand(844, { offsetTop: 0, height: 844 }, 336)).toEqual({
++    expect(keyboardVisibleBand(844, { offsetTop: 0, height: 844 }, 336, true)).toEqual({
 +      top: 0,
 +      bottom: 508,
++      belowViewport: 336,
++    });
++  });
++
++  it("counts a keyboard the shrunk viewport already excludes once", () => {
++    expect(keyboardVisibleBand(844, { offsetTop: 0, height: 480 }, 364, true)).toEqual({
++      top: 0,
++      bottom: 480,
++      belowViewport: 0,
 +    });
 +  });
 +});
@@ -1646,6 +1663,7 @@ index 0000000000000000000000000000000000000000..a2eb88c81c06c1af0ae38401e69b807e
 +  }
 +
 +  it("leaves the popover alone until a keyboard rises, then fits and lifts it", () => {
++    vi.stubGlobal("CSS", { supports: () => true });
 +    const hook = openPopoverAt({ top: 400, bottom: 800 });
 +    expect(hook.result.current.style).toBeUndefined();
 +
@@ -1657,6 +1675,7 @@ index 0000000000000000000000000000000000000000..a2eb88c81c06c1af0ae38401e69b807e
 +      "--popover-visible-height": "464px",
 +      translate: "0 -328px",
 +    });
++    expect(hook.result.current.collisionPadding).toBeUndefined();
 +
 +    act(() => {
 +      viewport.height = 844;
@@ -1664,13 +1683,24 @@ index 0000000000000000000000000000000000000000..a2eb88c81c06c1af0ae38401e69b807e
 +    });
 +    expect(hook.result.current.style).toBeUndefined();
 +  });
++
++  it("leaves a card that fits a panned WebKit viewport where it is", () => {
++    vi.stubGlobal("CSS", { supports: () => true });
++    const hook = openPopoverAt({ top: 100, bottom: 450 });
++    act(() => {
++      Object.assign(viewport, { height: 480, offsetTop: 200 });
++      viewport.dispatchEvent(new Event("scroll"));
++    });
++    expect(hook.result.current.style).toMatchObject({ "--popover-visible-height": "464px" });
++    expect(hook.result.current.style?.translate).toBeUndefined();
++  });
 +});
 diff --git a/web/src/hooks/usePopoverAboveKeyboard.ts b/web/src/hooks/usePopoverAboveKeyboard.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..0adbcca1a7c4a652edf2347816c986e25599621b
+index 0000000000000000000000000000000000000000..2e40839ac8f76ac21d53fd2d7a79abfd8b31f425
 --- /dev/null
 +++ b/web/src/hooks/usePopoverAboveKeyboard.ts
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,154 @@
 +// Keeps an anchored popover inside the part of the screen a phone's on-screen
 +// keyboard leaves visible. iOS does not shrink the layout viewport for the
 +// keyboard, so a popover placed against it can end up under the keyboard.
@@ -1685,29 +1715,40 @@ index 0000000000000000000000000000000000000000..0adbcca1a7c4a652edf2347816c986e2
 +/** The element Radix's popper positions around a popover's content. */
 +const POPPER_WRAPPER_SELECTOR = "[data-radix-popper-content-wrapper]";
 +
-+/** The visible band of the layout viewport, in the layout's client coordinates. */
++/** The visible band, in the client coordinates `getBoundingClientRect` reports. */
 +export interface VisibleBand {
 +  top: number;
 +  bottom: number;
++  /** Keyboard above the visual viewport's bottom, which the popper does not already avoid. */
++  belowViewport: number;
++}
++
++/** Whether client coordinates are relative to the visual viewport (WebKit), as floating-ui decides. */
++export function clientRectsFollowVisualViewport(): boolean {
++  return typeof CSS !== "undefined" && !!CSS.supports?.("-webkit-backdrop-filter", "none");
 +}
 +
 +/**
-+ * The band the keyboard leaves visible: WebKit's visual viewport (mobile
-+ * Safari), cut further by the keyboard inset the iOS shell reports. `null`
-+ * when no keyboard covers part of the layout.
++ * The band the keyboard leaves visible: the visual viewport (which shrinks
++ * in mobile Safari), cut further by the keyboard inset the iOS shell
++ * reports. `null` when no keyboard covers part of the layout.
 + */
 +export function keyboardVisibleBand(
 +  layoutHeight: number,
 +  viewport: { offsetTop: number; height: number } | null,
 +  nativeInset: number,
++  clientIsVisual: boolean,
 +): VisibleBand | null {
-+  const top = viewport?.offsetTop ?? 0;
-+  const bottom = Math.min(
-+    viewport ? viewport.offsetTop + viewport.height : layoutHeight,
-+    layoutHeight - nativeInset,
-+  );
-+  if (layoutHeight - (bottom - top) < KEYBOARD_MIN_HEIGHT_PX) return null;
-+  return { top: Math.round(top), bottom: Math.round(bottom) };
++  const viewportTop = viewport?.offsetTop ?? 0;
++  const viewportBottom = viewport ? viewportTop + viewport.height : layoutHeight;
++  const bottom = Math.min(viewportBottom, layoutHeight - nativeInset);
++  if (layoutHeight - (bottom - viewportTop) < KEYBOARD_MIN_HEIGHT_PX) return null;
++  const origin = clientIsVisual ? viewportTop : 0;
++  return {
++    top: Math.round(viewportTop - origin),
++    bottom: Math.round(bottom - origin),
++    belowViewport: Math.round(viewportBottom - bottom),
++  };
 +}
 +
 +/**
@@ -1717,7 +1758,7 @@ index 0000000000000000000000000000000000000000..0adbcca1a7c4a652edf2347816c986e2
 + */
 +export function popoverShiftIntoBand(
 +  rect: { top: number; bottom: number },
-+  band: VisibleBand,
++  band: Pick<VisibleBand, "top" | "bottom">,
 +  margin: number,
 +): number {
 +  const roomBelow = band.bottom - margin - rect.bottom;
@@ -1732,7 +1773,8 @@ index 0000000000000000000000000000000000000000..0adbcca1a7c4a652edf2347816c986e2
 + * popover's content: a height cap that fits the visible band (as
 + * `--popover-visible-height`, for the content's own `max-h`), a shift that
 + * moves it into the band even when its anchor sits under the keyboard, and
-+ * collision padding for the keyboard the iOS shell reports. Put `markerRef`
++ * collision padding for keyboard the visual viewport does not exclude (the
++ * iOS shell's). Put `markerRef`
 + * on any element inside the content; the shift follows the positioned wrapper.
 + */
 +export function usePopoverAboveKeyboard(open: boolean): {
@@ -1752,9 +1794,18 @@ index 0000000000000000000000000000000000000000..0adbcca1a7c4a652edf2347816c986e2
 +    }
 +    const viewport = window.visualViewport ?? null;
 +    const sync = () => {
-+      const next = keyboardVisibleBand(window.innerHeight, viewport, nativeInset);
++      const next = keyboardVisibleBand(
++        window.innerHeight,
++        viewport,
++        nativeInset,
++        clientRectsFollowVisualViewport(),
++      );
 +      setBand((current) =>
-+        current?.top === next?.top && current?.bottom === next?.bottom ? current : next,
++        current?.top === next?.top &&
++        current?.bottom === next?.bottom &&
++        current?.belowViewport === next?.belowViewport
++          ? current
++          : next,
 +      );
 +    };
 +    sync();
@@ -1800,7 +1851,8 @@ index 0000000000000000000000000000000000000000..0adbcca1a7c4a652edf2347816c986e2
 +  return {
 +    markerRef: setMarker,
 +    style,
-+    collisionPadding: band === null || nativeInset === 0 ? undefined : { bottom: nativeInset },
++    collisionPadding:
++      band === null || band.belowViewport === 0 ? undefined : { bottom: band.belowViewport },
 +  };
 +}
 diff --git a/web/src/lib/itemCommentDrafts.ts b/web/src/lib/itemCommentDrafts.ts
