@@ -127,7 +127,15 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   agent chosen, and a configured agent that picker curation
   (`restrict_to_agent_names`, see `native-harnesses.md`) does not offer, which
   New Chat reports as unavailable until the user picks an offered agent while
-  project settings keeps storing it.
+  project settings keeps storing it. With the MCP registry on, Project settings
+  also store **MCP services**; New Chat in the project starts its MCP picker
+  from them (an unsent draft from the same project first, the browser's
+  remembered selection when the project saves none), and API creates with an
+  explicit `project_id` and no MCP services take them, minus services the
+  registry no longer offers; Factory role sessions drop those from their role's
+  or project's services too, so a removed service doesn't block a role start. Until the user toggles a service, switching
+  projects (or saving the project's settings) replaces the seeded selection;
+  after a toggle the user's selection stays.
 - `project-factory-slack-links`: Connections → **Manage channel links** shows
   **Slack channels · Beta** only to the project owner when Factory and beta storage
   are available. The owner can page through linked channels and link or unlink
@@ -224,7 +232,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   agents, and a connected host too old to start Codex in Plan mode (create refused).
 - `managed-mcp-picker`: choose administrator-configured services before launch
   on a host or sandbox. States: loading, empty, error/retry, selected, unavailable,
-  remembered selection, explicitly none, restored connection needing sign-in.
+  remembered selection, project default, explicitly none, restored connection
+  needing sign-in.
 - `managed-mcp-sign-in`: selecting an unconnected service opens inline sign-in;
   selection and launch wait for success. States: connected, pending, cancelled,
   failed, popup blocked, Databricks workspace prompt, bearer token needed.
@@ -868,6 +877,12 @@ and opens the composer with its prompt`).
   Reload to verify both remembered selections and choosing none.
   If the catalog fails, retry or turn off saved services by ID to launch without
   MCPs. The error itself leaves preferences intact.
+- With the MCP registry on, open a project's **Project settings**, turn services
+  on under **MCP services** and save. Click **New session in project**: **MCPs**
+  shows the project's services instead of your remembered ones. Turn them all
+  off and launch; the session starts with none. Remove a saved service from the
+  registry, then create a session with `project_id` through the API and no
+  `mcp_registry_services`; it starts with the remaining services.
 - Turn on an unconnected OAuth service to open its sign-in popup. Complete sign-in
   to select it; for Databricks, first enter the workspace URL and choose
   **Connect workspace**. Bearer-token services require **Manage MCP accounts**

@@ -715,6 +715,18 @@ already uploaded or registered an agent. The response is the full
     Bundled managed creates can also include `initial_input` in their metadata
     and `initial_files` alongside the agent bundle.
 
+  mcp_registry_services (array of strings, default `[]`)
+    MCP registry service ids the session starts with (see
+    `designs/MCP_REGISTRY_API.md`). Each must be offered to the caller by
+    the server's registry. A create that sets `project_id` explicitly and
+    leaves this field out takes the project's saved `mcp_services`
+    (`config.mcp_services`), keeping only the services the registry still
+    offers the caller; send `[]` to start with none. Child sessions
+    (`parent_session_id`), nested agents (`sibling_source_id`) and named
+    sub-agents don't take the project's list. A Factory role session
+    (`project_identity_id`) takes its role's saved services, or the
+    project's, filtered the same way.
+
   host_type (string, "external" | "managed", default "external")
     How the session's host is obtained. `"external"` (the default,
     and the pre-existing behavior): the session runs on
