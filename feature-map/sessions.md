@@ -266,6 +266,12 @@ the header menu), and each place is a separate entry point.
   Managers can also use that section for owner-authorized placement and
   agent repair; see [Factory rules](factory-rules.md#sub-features). The same path
   is available from the phone's project tool picker → Team → Edit team or No session.
+  There the project owner also picks a role's **Host**: **Project default**, the
+  sandbox option when the server offers sandboxes, or one of the owner's online
+  hosts. Moving a role to a host needs an absolute **Folder** there, typed or
+  picked with **Browse…**, before the role saves; changing the host clears the
+  folder, and the two refresh together. This lets the Lead run on a connected host while
+  the other roles run in sandboxes. The choice applies from the role's next session.
   In a project that runs on sandboxes, starting a role without a host of its own
   launches its session in a new sandbox, as the project's new chats do. **Add
   member** doesn't start such a role: its sandbox is made when the owner starts
