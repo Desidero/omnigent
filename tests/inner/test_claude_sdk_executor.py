@@ -2240,15 +2240,23 @@ class TestGatewayModelVocabulary(unittest.TestCase):
     def test_settings_payload_carries_helper_and_rewrites(self):
         from omnigent.inner.claude_sdk_executor import _claude_settings_payload
 
-        self.assertIsNone(_claude_settings_payload(None, {}))
+        # Auto-compaction stays on even with nothing else to configure, so a
+        # user's ``autoCompactEnabled: false`` cannot strand a full context.
+        self.assertEqual(
+            json.loads(_claude_settings_payload(None, {})), {"autoCompactEnabled": True}
+        )
         self.assertEqual(
             json.loads(_claude_settings_payload("printf tok", {"claude-opus-4-8": "gw-opus"})),
-            {"apiKeyHelper": "printf tok", "modelOverrides": {"claude-opus-4-8": "gw-opus"}},
+            {
+                "autoCompactEnabled": True,
+                "apiKeyHelper": "printf tok",
+                "modelOverrides": {"claude-opus-4-8": "gw-opus"},
+            },
         )
         # No credential helper, but a gateway that still needs the rewrites.
         self.assertEqual(
             json.loads(_claude_settings_payload(None, {"claude-opus-4-8": "gw-opus"})),
-            {"modelOverrides": {"claude-opus-4-8": "gw-opus"}},
+            {"autoCompactEnabled": True, "modelOverrides": {"claude-opus-4-8": "gw-opus"}},
         )
         # The connector opt-out rides alongside gateway settings, or alone.
         self.assertEqual(
@@ -2260,6 +2268,7 @@ class TestGatewayModelVocabulary(unittest.TestCase):
                 )
             ),
             {
+                "autoCompactEnabled": True,
                 "apiKeyHelper": "printf tok",
                 "modelOverrides": {"claude-opus-4-8": "gw-opus"},
                 "disableClaudeAiConnectors": True,
@@ -2267,7 +2276,7 @@ class TestGatewayModelVocabulary(unittest.TestCase):
         )
         self.assertEqual(
             json.loads(_claude_settings_payload(None, {}, disable_claude_ai_connectors=True)),
-            {"disableClaudeAiConnectors": True},
+            {"autoCompactEnabled": True, "disableClaudeAiConnectors": True},
         )
 
 
