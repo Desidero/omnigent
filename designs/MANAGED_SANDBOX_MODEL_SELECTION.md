@@ -50,6 +50,16 @@ choices travel as `model_override` and `reasoning_effort` without catalog
 validation, so the harness still validates them at launch, and efforts appear
 only when the listing itself reports reasoning metadata.
 
+Once such a sandbox runs Claude Code, the session's model list is Claude
+Code's own picker, which a gateway-managed Claude Code fills with every model
+the gateway serves. Claude Code cannot run the non-Claude ones there, so for a
+`claude-native` session on a `default_models` target without a bound profile,
+the session snapshot (`model_options`), the host's
+`GET /v1/hosts/{host_id}/harnesses/claude-native/model-options` and the catalog
+New Chat saves from the session keep only rows whose `id` or `model` names
+Claude or a family alias (`opus`, `sonnet_5`, `system.ai.claude-opus-5-5[1m]`).
+Laptop hosts and bound profiles list what their CLI or profile offers.
+
 ## Configuration
 
 Add providers and harness bindings to the existing `sandbox.host_config`.
