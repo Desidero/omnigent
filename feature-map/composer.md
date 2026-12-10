@@ -102,6 +102,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   ACP sessions (`acp:` agents and builtin ACP harnesses such as Antigravity ACP)
   list the deployment's curated models when there are any, else the models the
   agent itself offers, available after its first successful turn.
+  Claude Code in a `default_models` sandbox without a bound profile lists only
+  Claude rows, even though its own picker names the gateway's other models.
 - `effort-picker`: reasoning effort for harnesses that support it (Codex, Claude,
   Pi, Devin). States: available, unavailable placeholder, max/ultra levels, refused
   change (the pill keeps the applied level).
