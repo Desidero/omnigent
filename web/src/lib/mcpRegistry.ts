@@ -24,6 +24,11 @@ export interface RegistryService {
   workspace_host?: string | null;
 }
 
+/** A little above the server's 25-second connection-test budget. */
+export const REGISTRY_TEST_TIMEOUT_MS = 30_000;
+export const REGISTRY_TEST_UNKNOWN =
+  "Test timed out before the server answered; the result is unknown.";
+
 export async function registryRequest<T>(path = "", init?: RequestInit): Promise<T> {
   const response = await authenticatedFetch(`/v1/mcp-registry/services${path}`, init);
   if (!response.ok) {
@@ -34,6 +39,34 @@ export async function registryRequest<T>(path = "", init?: RequestInit): Promise
     );
   }
   return response.json() as Promise<T>;
+}
+
+/** List a service's tools; a gateway timeout or a stalled request has an unknown result. */
+export async function testRegistryService(serviceId: string): Promise<{ tools: string[] }> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), REGISTRY_TEST_TIMEOUT_MS);
+  try {
+    const response = await authenticatedFetch(
+      `/v1/mcp-registry/services/${encodeURIComponent(serviceId)}/test`,
+      { method: "POST", signal: controller.signal },
+    );
+    if (!response.ok) {
+      const body = await response.json().catch(() => null);
+      if (typeof body?.detail === "string") {
+        throw new RegistryRequestError(body.detail, body.sign_in_required === true);
+      }
+      // A gateway in front of the server answers a non-JSON 504 when it stops waiting.
+      throw new Error(
+        response.status === 504 ? REGISTRY_TEST_UNKNOWN : "MCP registry request failed",
+      );
+    }
+    return (await response.json()) as { tools: string[] };
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error(REGISTRY_TEST_UNKNOWN, { cause: error });
+    throw error;
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 export function authorizeRegistryService(
