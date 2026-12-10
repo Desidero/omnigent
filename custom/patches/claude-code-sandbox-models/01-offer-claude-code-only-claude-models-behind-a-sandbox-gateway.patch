@@ -1,0 +1,757 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Thu, 10 Dec 2026 18:27:28 +0000
+Subject: [PATCH] fix(server): offer Claude Code only Claude models behind a
+ sandbox gateway
+
+In a managed sandbox whose provider lists gateway models (default_models),
+a gateway-managed Claude Code fills its own /model picker with every model
+the gateway serves. The session's model menu, side chats and New Chat's
+saved catalog offered all of them, and a non-Claude pick (a Kimi model,
+say) left the turn spinning, since Claude Code cannot run it through that
+gateway.
+
+For claude-native on such a host without a bound inference profile, the
+session snapshot and the host's model-options route keep only rows whose
+id or model names Claude or a family alias. The filter runs on the server,
+so every viewer of the session gets the same list, including an editor of
+someone else's shared session, who cannot see the owner's host. New Chat
+drops non-Claude rows from a Claude Code catalog it saved earlier. Laptop
+hosts and bound profiles are unchanged.
+
+Not upstream yet: proposed from fix/claude-code-gateway-models; drop this copy once it merges.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ designs/MANAGED_SANDBOX_MODEL_SELECTION.md    |  10 ++
+ feature-map/composer.md                       |   2 +
+ omnigent/models/claude_model_vocabulary.py    |  34 ++++
+ omnigent/server/managed_hosts.py              |  73 +++++++--
+ .../server/routes/_sessions/orchestration.py  |  41 ++++-
+ omnigent/server/routes/hosts.py               |  34 ++--
+ .../integration/test_hosts_filesystem.py      |  61 ++++++++
+ tests/server/routes/test_sessions_snapshot.py | 148 ++++++++++++++++++
+ tests/test_claude_model_vocabulary.py         |  31 ++++
+ .../hooks/useSandboxSessionCatalog.test.ts    |  25 +++
+ web/src/hooks/useSandboxSessionCatalog.ts     |  10 +-
+ web/src/lib/claudeNativeModels.ts             |  19 +++
+ 12 files changed, 453 insertions(+), 35 deletions(-)
+
+diff --git a/designs/MANAGED_SANDBOX_MODEL_SELECTION.md b/designs/MANAGED_SANDBOX_MODEL_SELECTION.md
+index 1abd00904824f107be22c1259993dd1b97cd67e6..d9170fb2f123ecf183818ff9489ff9caba8410de 100644
+--- a/designs/MANAGED_SANDBOX_MODEL_SELECTION.md
++++ b/designs/MANAGED_SANDBOX_MODEL_SELECTION.md
+@@ -50,6 +50,16 @@ choices travel as `model_override` and `reasoning_effort` without catalog
+ validation, so the harness still validates them at launch, and efforts appear
+ only when the listing itself reports reasoning metadata.
+ 
++Once such a sandbox runs Claude Code, the session's model list is Claude
++Code's own picker, which a gateway-managed Claude Code fills with every model
++the gateway serves. Claude Code cannot run the non-Claude ones there, so for a
++`claude-native` session on a `default_models` target without a bound profile,
++the session snapshot (`model_options`), the host's
++`GET /v1/hosts/{host_id}/harnesses/claude-native/model-options` and the catalog
++New Chat saves from the session keep only rows whose `id` or `model` names
++Claude or a family alias (`opus`, `sonnet_5`, `system.ai.claude-opus-5-5[1m]`).
++Laptop hosts and bound profiles list what their CLI or profile offers.
++
+ ## Configuration
+ 
+ Add providers and harness bindings to the existing `sandbox.host_config`.
+diff --git a/feature-map/composer.md b/feature-map/composer.md
+index 8b1aaa3db5665bfe49adf7fd84f46d93693ce324..65bfcde4a2742455eb4a53198e36fc7d6f848070 100644
+--- a/feature-map/composer.md
++++ b/feature-map/composer.md
+@@ -99,6 +99,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
+   Equivalent model-ID spellings use the catalog's display name consistently,
+   including case, gateway-prefix, and version-punctuation differences; context
+   variants keep their own labels and checked rows, including in side chats.
++  Claude Code in a `default_models` sandbox without a bound profile lists only
++  Claude rows, even though its own picker names the gateway's other models.
+ - `effort-picker`: reasoning effort for harnesses that support it (Codex, Claude,
+   Pi, Devin). States: available, unavailable placeholder, max/ultra levels, refused
+   change (the pill keeps the applied level).
+diff --git a/omnigent/models/claude_model_vocabulary.py b/omnigent/models/claude_model_vocabulary.py
+index 14a45643253e4a71914451ee9b6708abcfd8f33a..d9e1d07f58b9715dc92e0b8f9c58336ae7d54f48 100644
+--- a/omnigent/models/claude_model_vocabulary.py
++++ b/omnigent/models/claude_model_vocabulary.py
+@@ -432,6 +432,40 @@ def canonical_claude_id(model_id: str) -> str | None:
+     return comparable[index:] if index != -1 else None
+ 
+ 
++#: Segments that mark a picker value or model id as a Claude model.
++_CLAUDE_SEGMENTS: frozenset[str] = frozenset(("claude", *CLAUDE_MODEL_ALIASES))
++
++
++def names_claude_model(spelling: str) -> bool:
++    """Whether a picker value or model id names a Claude model or family alias.
++
++    :param spelling: e.g. ``"sonnet_5"``, ``"opus[1m]"`` or
++        ``"system.ai.claude-opus-5-5[1m]"`` (all ``True``), or
++        ``"system.ai.gpt-5-5"`` (``False``).
++    :returns: ``True`` when a segment of *spelling* is ``claude`` or a family alias.
++    """
++    return not _CLAUDE_SEGMENTS.isdisjoint(_SEGMENT_RE.split(spelling.strip().lower()))
++
++
++def claude_model_rows[Row: Mapping[str, Any]](rows: Iterable[Row]) -> list[Row]:
++    """The picker rows whose ``id`` or ``model`` names a Claude model.
++
++    A gateway-managed Claude Code picker lists every model the gateway serves,
++    including ones Claude Code cannot run through it (``system.ai.kimi-k3``).
++
++    :param rows: Picker rows, e.g. ``[{"id": "opus", "model": "system.ai.claude-opus-5-5"}]``.
++    :returns: The rows to offer Claude Code, in their original order.
++    """
++    return [
++        row
++        for row in rows
++        if any(
++            isinstance(row.get(key), str) and names_claude_model(row[key])
++            for key in ("id", "model")
++        )
++    ]
++
++
+ def served_canonical_overrides(model_ids: Iterable[str]) -> dict[str, str]:
+     """Map each canonical Claude id to the gateway's spelling of it.
+ 
+diff --git a/omnigent/server/managed_hosts.py b/omnigent/server/managed_hosts.py
+index a46094733a6f26349308096196e4255937dcb82c..257de0da5832984d0fb1b0369e01b8f5d29c701a 100644
+--- a/omnigent/server/managed_hosts.py
++++ b/omnigent/server/managed_hosts.py
+@@ -217,7 +217,7 @@ from contextlib import contextmanager, nullcontext, suppress
+ from dataclasses import dataclass, replace
+ from dataclasses import field as dataclass_field
+ from functools import partial
+-from typing import TYPE_CHECKING, Any, Protocol, cast
++from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
+ 
+ import click
+ from fastapi import HTTPException
+@@ -1206,20 +1206,9 @@ class ManagedSandboxDeployment:
+                     # create, so the move route refuses it as a destination.
+                     "accepts_session_move": not config.manages_profiles,
+                 }
+-                from omnigent.inference_config import parse_inference_config
+-                from omnigent.server.inference_catalog import ambient_gateway_providers
+-
+-                try:
+-                    bound = bool(parse_inference_config(config.host_config or {}))
+-                except ValueError:
+-                    # Startup rejects malformed YAML; a programmatic target advertises no catalog.
+-                    bound = False
+-                if bound:
+-                    caps[config.provider]["inference_models"] = True
+-                elif config.default_model_options is not None or ambient_gateway_providers(
+-                    config.host_config, config.model_discovery
+-                ):
+-                    caps[config.provider]["default_models"] = True
++                catalog = _model_catalog_capability(config)
++                if catalog is not None:
++                    caps[config.provider][catalog] = True
+         return caps
+ 
+     def provider_automation_notices(self) -> dict[str, str]:
+@@ -5002,6 +4991,60 @@ def _launcher_for_teardown(
+     return launcher
+ 
+ 
++def _model_catalog_capability(
++    config: ManagedSandboxConfig,
++) -> Literal["inference_models", "default_models"] | None:
++    """
++    The model-catalog flag *config* advertises on ``GET /v1/info``.
++
++    :param config: One provider's sandbox config.
++    :returns: ``"inference_models"`` for a bound inference profile,
++        ``"default_models"`` for an unbound target with a provider catalog or
++        an ambient gateway listing, else ``None``.
++    """
++    from omnigent.inference_config import parse_inference_config
++    from omnigent.server.inference_catalog import ambient_gateway_providers
++
++    try:
++        bound = bool(parse_inference_config(config.host_config or {}))
++    except ValueError:
++        # Startup rejects malformed YAML; a programmatic target advertises no catalog.
++        bound = False
++    if bound:
++        return "inference_models"
++    if config.default_model_options is not None or ambient_gateway_providers(
++        config.host_config, config.model_discovery
++    ):
++        return "default_models"
++    return None
++
++
++def host_lists_default_models(
++    host: Host,
++    config: ManagedSandboxDeployment | None,
++) -> bool:
++    """
++    Whether *host* is a managed sandbox whose provider advertises ``default_models``.
++
++    Such a sandbox reaches its models through a gateway whose listing also
++    names models a harness may not run, e.g. Kimi for Claude Code.
++
++    :param host: The session's host.
++    :param config: The deployment's sandbox config, or ``None`` without one.
++    :returns: ``False`` for an external host or a provider no longer offered.
++    """
++    target = (
++        config.for_provider(host.sandbox_provider)
++        if config is not None and host.sandbox_provider is not None
++        else None
++    )
++    return (
++        target is not None
++        and target.managed_launch_supported
++        and _model_catalog_capability(target) == "default_models"
++    )
++
++
+ def host_resume_supported(
+     host: Host,
+     config: ManagedSandboxDeployment | None,
+diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
+index 1deceb4d591b57e71c5c11c2f748e1a0f15e4690..d32f4e182c3f9e6d16864095d940db8e85d0a24d 100644
+--- a/omnigent/server/routes/_sessions/orchestration.py
++++ b/omnigent/server/routes/_sessions/orchestration.py
+@@ -80,6 +80,7 @@ from omnigent.host.frames import (
+ )
+ from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
+ from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
++from omnigent.models.claude_model_vocabulary import claude_model_rows
+ from omnigent.models.model_metadata import concrete_reported_model
+ from omnigent.native.failure_telemetry import (
+     FailureContext,
+@@ -178,6 +179,7 @@ from omnigent.server.managed_hosts import (
+     ManagedLaunchTracker,
+     ManagedSandboxDeployment,
+     RepoWorkspace,
++    host_lists_default_models,
+     host_resume_supported,
+     host_sandbox_is_running,
+     parse_repo_workspace,
+@@ -16235,12 +16237,24 @@ async def _get_session_snapshot(
+         getattr(request.app.state, "permission_store", None) if request is not None else None
+     )
+ 
++    # Claude Code's catalog depends on its host, which a child may inherit.
++    app_state = request.app.state if request is not None else None
++    catalog_host_store = host_store or getattr(app_state, "host_store", None)
++    catalog_sandbox_config = sandbox_config or getattr(app_state, "sandbox_config", None)
++    filters_claude_rows = (
++        bool(model_options)
++        and not inference_configured
++        and conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY) == _CLAUDE_NATIVE_WRAPPER_LABEL_VALUE
++        and catalog_sandbox_config is not None
++    )
++
+     def _read_overlays() -> tuple[
+         dict[str, SessionLiveness] | None,
+         dict[str, Any],
+         Host | None,
+         list[dict[str, Any]],
+         dict[str, SessionFamily] | None,
++        Host | None,
+     ]:
+         # Independent reads share one worker-thread hop: each hop waits in the
+         # default executor's queue, which dominates latency on a busy replica.
+@@ -16271,11 +16285,23 @@ async def _get_session_snapshot(
+             from omnigent.server.session_families import project_families
+ 
+             _, families = project_families(conv_store, permission_store, [conv], viewer_id)
+-        return liveness, usage, host, pending, families
+-
+-    liveness, subtree_usage, host_for_resume, pending_events, families = await asyncio.to_thread(
+-        _read_overlays
+-    )
++        catalog_host = None
++        if filters_claude_rows and catalog_host_store is not None:
++            catalog_host_id = conv.host_id or routing_host_id(conv, conv_store)
++            if host is not None and host.host_id == catalog_host_id:
++                catalog_host = host
++            elif catalog_host_id is not None:
++                catalog_host = catalog_host_store.get_host(catalog_host_id)
++        return liveness, usage, host, pending, families, catalog_host
++
++    (
++        liveness,
++        subtree_usage,
++        host_for_resume,
++        pending_events,
++        families,
++        catalog_host,
++    ) = await asyncio.to_thread(_read_overlays)
+     runner_online: bool | None = None
+     host_online: bool | None = None
+     if liveness is not None:
+@@ -16286,6 +16312,11 @@ async def _get_session_snapshot(
+     host_resumable = False
+     if host_for_resume is not None and sandbox_config is not None:
+         host_resumable = host_resume_supported(host_for_resume, sandbox_config)
++    if catalog_host is not None and host_lists_default_models(
++        catalog_host, catalog_sandbox_config
++    ):
++        # The gateway's listing also names models Claude Code cannot run.
++        model_options = claude_model_rows(model_options)
+     # A claude-native turn waiting on its background agent keeps the collapsed
+     # ``running`` status: released headless ``-p`` clients stop polling on any
+     # other value and would return before the agent's result. The agents ride
+diff --git a/omnigent/server/routes/hosts.py b/omnigent/server/routes/hosts.py
+index 46ba5d638dee991185f96b6995b648c9b68e57d4..1ede8cbc2e04e2a1cdce9fe0b318f6afcfcc3be6 100644
+--- a/omnigent/server/routes/hosts.py
++++ b/omnigent/server/routes/hosts.py
+@@ -66,6 +66,7 @@ from omnigent.host.frames import (
+     optional_str_bool_map,
+     workspace_missing_message,
+ )
++from omnigent.models.claude_model_vocabulary import claude_model_rows, names_claude_model
+ from omnigent.onboarding.harness_install import (
+     ui_credential_configurable_harnesses,
+     ui_install_key,
+@@ -89,7 +90,7 @@ from omnigent.server.host_registry import (
+     HostRegistry,
+     update_harness_accounts,
+ )
+-from omnigent.server.managed_hosts import parse_project_repository
++from omnigent.server.managed_hosts import host_lists_default_models, parse_project_repository
+ from omnigent.server.routes._auth_helpers import require_user
+ from omnigent.server.routes._host_launch import (
+     LAUNCH_TIMEOUT_ENV_VAR,
+@@ -1224,10 +1225,11 @@ def create_hosts_router(
+             raise _host_absent_error(host)
+         _require_harness_setup_support(conn, "pre-launch model listing")
+ 
++        canonical_harness = canonicalize_harness(harness) or harness
+         result = await _proxy_model_options(
+             host_registry=host_registry,
+             host_conn=conn,
+-            harness=canonicalize_harness(harness) or harness,
++            harness=canonical_harness,
+         )
+         if result.get("status") != "ok":
+             raise HTTPException(
+@@ -1237,17 +1239,25 @@ def create_hosts_router(
+         models = result.get("models")
+         routable = result.get("routable_models")
+         error = result.get("error")
++        model_rows = (
++            [model for model in models if isinstance(model, dict)]
++            if isinstance(models, list)
++            else []
++        )
++        # Every id the harness's endpoint routes: the picker names one
++        # row per model, while a launch takes an exact id.
++        routable_ids = (
++            [m for m in routable if isinstance(m, str)] if isinstance(routable, list) else []
++        )
++        if canonical_harness == "claude-native" and host_lists_default_models(
++            host, getattr(request.app.state, "sandbox_config", None)
++        ):
++            # The gateway's listing also names models Claude Code cannot run.
++            model_rows = claude_model_rows(model_rows)
++            routable_ids = [model for model in routable_ids if names_claude_model(model)]
+         return HostModelOptionsResponse(
+-            models=(
+-                [model for model in models if isinstance(model, dict)]
+-                if isinstance(models, list)
+-                else []
+-            ),
+-            # Every id the harness's endpoint routes: the picker names one
+-            # row per model, while a launch takes an exact id.
+-            routable_models=(
+-                [m for m in routable if isinstance(m, str)] if isinstance(routable, list) else []
+-            ),
++            models=model_rows,
++            routable_models=routable_ids,
+             error=error if isinstance(error, str) and error else None,
+         )
+ 
+diff --git a/tests/server/integration/test_hosts_filesystem.py b/tests/server/integration/test_hosts_filesystem.py
+index 7cef276cbf89b7cdbb8a2c427ce4c52e0c794930..7f5f9a2a0dbebb01a0f795201ddb8aa820683923 100644
+--- a/tests/server/integration/test_hosts_filesystem.py
++++ b/tests/server/integration/test_hosts_filesystem.py
+@@ -14,8 +14,10 @@ URL prefix.
+ from __future__ import annotations
+ 
+ import asyncio
++import dataclasses
+ from collections.abc import AsyncIterator
+ from contextlib import suppress
++from types import SimpleNamespace
+ from typing import Any
+ 
+ import pytest
+@@ -434,6 +436,65 @@ async def test_host_model_options_returns_prelaunch_catalog(
+     }
+ 
+ 
++@pytest.mark.parametrize(
++    ("sandbox_provider", "expected_models", "expected_routable"),
++    [
++        ("databricks", ["opus"], ["system.ai.claude-opus-5-5[1m]"]),
++        (
++            None,
++            ["opus", "system.ai.kimi-k3"],
++            ["system.ai.claude-opus-5-5[1m]", "system.ai.kimi-k3"],
++        ),
++    ],
++    ids=["default-models-sandbox", "external-host"],
++)
++async def test_host_model_options_keep_claude_rows_behind_a_sandbox_gateway(
++    fs_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
++    fs_setup: tuple[
++        FastAPI,
++        HostRegistry,
++        ApplicationCommunicator,
++        dict[str, dict[str, Any]],
++        asyncio.Task[None],
++    ],
++    monkeypatch: pytest.MonkeyPatch,
++    sandbox_provider: str | None,
++    expected_models: list[str],
++    expected_routable: list[str],
++) -> None:
++    """A default-models sandbox's gateway lists models Claude Code cannot run."""
++    app, _reg, _comm, replies, _drain = fs_setup
++    host_store = fs_app[2]
++    stored_host = host_store.get_host(_HOST_ID)
++    assert stored_host is not None
++    monkeypatch.setattr(
++        host_store,
++        "get_host",
++        lambda _host_id: dataclasses.replace(stored_host, sandbox_provider=sandbox_provider),
++    )
++    target = SimpleNamespace(
++        managed_launch_supported=True,
++        host_config=None,
++        model_discovery={},
++        default_model_options=object(),
++    )
++    app.state.sandbox_config = SimpleNamespace(for_provider=lambda _provider: target)
++    replies["model:claude-native"] = {
++        "models": [
++            {"id": "opus", "model": "system.ai.claude-opus-5-5[1m]"},
++            {"id": "system.ai.kimi-k3", "model": "system.ai.kimi-k3"},
++        ],
++        "routable_models": ["system.ai.claude-opus-5-5[1m]", "system.ai.kimi-k3"],
++    }
++
++    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
++        resp = await client.get(f"/v1/hosts/{_HOST_ID}/harnesses/claude-native/model-options")
++
++    assert resp.status_code == 200, resp.text
++    assert [row["id"] for row in resp.json()["models"]] == expected_models
++    assert resp.json()["routable_models"] == expected_routable
++
++
+ async def test_host_model_options_probe_failure_returns_bad_gateway(
+     fs_setup: tuple[
+         FastAPI,
+diff --git a/tests/server/routes/test_sessions_snapshot.py b/tests/server/routes/test_sessions_snapshot.py
+index 30b3c2ead5c79ace584d39733febcd19e175e221..161b15528064fb1b8443f43457c882d99a3192ce 100644
+--- a/tests/server/routes/test_sessions_snapshot.py
++++ b/tests/server/routes/test_sessions_snapshot.py
+@@ -2195,6 +2195,154 @@ async def test_claude_session_snapshot_loads_launch_time_model_aliases(
+     ]
+ 
+ 
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    ("sandbox_provider", "provider_catalog", "expected"),
++    [
++        ("databricks", object(), ["opus", "sonnet_5", "system.ai.claude-haiku-4-5"]),
++        ("databricks", None, ["opus", "sonnet_5", "system.ai.claude-haiku-4-5", "kimi-k3"]),
++        (None, object(), ["opus", "sonnet_5", "system.ai.claude-haiku-4-5", "kimi-k3"]),
++    ],
++    ids=["default-models-sandbox", "sandbox-without-default-models", "external-host"],
++)
++async def test_claude_session_snapshot_offers_only_claude_rows_behind_a_sandbox_gateway(
++    monkeypatch: pytest.MonkeyPatch,
++    sandbox_provider: str | None,
++    provider_catalog: object | None,
++    expected: list[str],
++) -> None:
++    """A default-models sandbox's Claude Code picker drops gateway models it cannot run."""
++    from omnigent.server.routes import sessions as _mod
++    from omnigent.server.routes._sessions import orchestration
++
++    session_id = "conv_claude_sandbox_options"
++    _mod._session_status_cache.clear()
++    _mod._model_options_cache.clear()
++    _mod._model_options_cache[session_id] = [
++        {"id": "opus", "model": "system.ai.claude-opus-5-5[1m]"},
++        {"id": "sonnet_5"},
++        {"id": "system.ai.claude-haiku-4-5"},
++        {"id": "kimi-k3", "model": "system.ai.kimi-k3"},
++    ]
++    monkeypatch.setattr("omnigent.runtime.get_runner_client", lambda: None)
++    monkeypatch.setattr("omnigent.runtime.get_runner_router", lambda: None)
++    monkeypatch.setattr(orchestration, "host_resume_supported", lambda host, config: True)
++    conv = Conversation(
++        id=session_id,
++        created_at=1,
++        updated_at=1,
++        root_conversation_id=session_id,
++        agent_id="ag_test",
++        host_id="host_1",
++        labels={
++            _mod._CLAUDE_NATIVE_WRAPPER_LABEL_KEY: _mod._CLAUDE_NATIVE_WRAPPER_LABEL_VALUE,
++        },
++    )
++    conv_store = _ConversationStore(
++        [_message_item("item_1", "hi")],
++        conversations={session_id: conv},
++    )
++
++    class _HostStore:
++        def get_host(self, host_id: str) -> object:
++            return SimpleNamespace(host_id=host_id, sandbox_provider=sandbox_provider)
++
++    target = SimpleNamespace(
++        managed_launch_supported=True,
++        host_config=None,
++        model_discovery={},
++        default_model_options=provider_catalog,
++    )
++
++    try:
++        snapshot = await _get_session_snapshot(
++            conv_store,  # type: ignore[arg-type]
++            session_id,
++            conversation=conv,
++            host_store=_HostStore(),  # type: ignore[arg-type]
++            sandbox_config=SimpleNamespace(for_provider=lambda _provider: target),  # type: ignore[arg-type]
++        )
++    finally:
++        _mod._model_options_cache.clear()
++
++    assert [m.id for m in snapshot.model_options] == expected
++
++
++@pytest.mark.asyncio
++async def test_claude_child_snapshot_filters_rows_on_its_inherited_sandbox_host(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    """A child without its own host, read where only the app state holds the stores."""
++    from omnigent.server import session_families
++    from omnigent.server.routes import sessions as _mod
++    from omnigent.server.routes._sessions import orchestration
++
++    parent_id, child_id = "conv_claude_parent", "conv_claude_child"
++    _mod._session_status_cache.clear()
++    _mod._model_options_cache.clear()
++    _mod._model_options_cache[child_id] = [
++        {"id": "opus", "model": "system.ai.claude-opus-5-5[1m]"},
++        {"id": "kimi-k3", "model": "system.ai.kimi-k3"},
++    ]
++    monkeypatch.setattr("omnigent.runtime.get_runner_client", lambda: None)
++    monkeypatch.setattr("omnigent.runtime.get_runner_router", lambda: None)
++    monkeypatch.setattr(session_families, "project_families", lambda *_args: ({}, {}))
++    monkeypatch.setattr(orchestration, "session_inputs", lambda _app: None)
++    labels = {_mod._CLAUDE_NATIVE_WRAPPER_LABEL_KEY: _mod._CLAUDE_NATIVE_WRAPPER_LABEL_VALUE}
++    parent = Conversation(
++        id=parent_id,
++        created_at=1,
++        updated_at=1,
++        root_conversation_id=parent_id,
++        agent_id="ag_test",
++        host_id="host_1",
++        labels=labels,
++    )
++    child = Conversation(
++        id=child_id,
++        created_at=1,
++        updated_at=1,
++        root_conversation_id=parent_id,
++        parent_conversation_id=parent_id,
++        agent_id="ag_test",
++        kind="sub_agent",
++        labels=labels,
++    )
++    conv_store = _ConversationStore(
++        [_message_item("item_1", "hi")],
++        conversations={parent_id: parent, child_id: child},
++    )
++    target = SimpleNamespace(
++        managed_launch_supported=True,
++        host_config=None,
++        model_discovery={},
++        default_model_options=object(),
++    )
++    host_reads: list[str] = []
++
++    class _HostStore:
++        def get_host(self, host_id: str) -> object:
++            host_reads.append(host_id)
++            return SimpleNamespace(host_id=host_id, sandbox_provider="databricks")
++
++    state = SimpleNamespace(
++        host_store=_HostStore(),
++        sandbox_config=SimpleNamespace(for_provider=lambda _provider: target),
++    )
++    try:
++        snapshot = await _get_session_snapshot(
++            conv_store,  # type: ignore[arg-type]
++            child_id,
++            conversation=child,
++            request=SimpleNamespace(app=SimpleNamespace(state=state)),  # type: ignore[arg-type]
++        )
++    finally:
++        _mod._model_options_cache.clear()
++
++    assert host_reads == ["host_1"]
++    assert [m.id for m in snapshot.model_options] == ["opus"]
++
++
+ @pytest.mark.asyncio
+ async def test_session_snapshot_serves_pi_model_options_from_extension_push(
+     monkeypatch: pytest.MonkeyPatch,
+diff --git a/tests/test_claude_model_vocabulary.py b/tests/test_claude_model_vocabulary.py
+index c9f72e10ea22d2599f19afe5b222213273716134..60945192268aef49072fb600f35ca845a64b7ebc 100644
+--- a/tests/test_claude_model_vocabulary.py
++++ b/tests/test_claude_model_vocabulary.py
+@@ -5,8 +5,10 @@ import pytest
+ from omnigent.models.claude_model_vocabulary import (
+     claude_model_alias,
+     claude_model_command_arg,
++    claude_model_rows,
+     model_id_with_1m_marker,
+     model_vocabulary_env,
++    names_claude_model,
+     normalized_model_id,
+     picker_command_values,
+     picker_value_for_model,
+@@ -383,6 +385,35 @@ def test_served_canonical_overrides_keep_the_first_of_two_equal_spellings() -> N
+     }
+ 
+ 
++@pytest.mark.parametrize(
++    ("spelling", "expected"),
++    [
++        ("opus", True),
++        ("opus[1m]", True),
++        ("sonnet_5", True),
++        ("Fable", True),
++        ("system.ai.claude-opus-5-5[1m]", True),
++        ("us.anthropic.claude-haiku-4-5", True),
++        ("system.ai.gpt-5-5", False),
++        ("system.ai.kimi-k3", False),
++        ("system.ai.glm-5-3", False),
++        ("default", False),
++    ],
++)
++def test_names_claude_model(spelling: str, expected: bool) -> None:
++    assert names_claude_model(spelling) is expected
++
++
++def test_claude_model_rows_keeps_rows_naming_claude_in_id_or_model() -> None:
++    rows = [
++        {"id": "opus", "model": "system.ai.claude-opus-5-5[1m]"},
++        {"id": "custom", "model": "system.ai.claude-sonnet-5"},
++        {"id": "system.ai.kimi-k3", "model": "system.ai.kimi-k3"},
++        {"id": "haiku"},
++    ]
++    assert [row["id"] for row in claude_model_rows(rows)] == ["opus", "custom", "haiku"]
++
++
+ # A gateway that manages the picker names every row by the id it serves,
+ # family models and third-party models alike — the shape Claude Code's
+ # initialize response reports for a workspace-managed Claude Code.
+diff --git a/web/src/hooks/useSandboxSessionCatalog.test.ts b/web/src/hooks/useSandboxSessionCatalog.test.ts
+index 0a4b52bb47f1b243f840a2e64c309195e76a7cee..2cc937efa39e36bdeac85c0afe74d3ddd733aad3 100644
+--- a/web/src/hooks/useSandboxSessionCatalog.test.ts
++++ b/web/src/hooks/useSandboxSessionCatalog.test.ts
+@@ -243,4 +243,29 @@ describe("sandbox session catalog hooks", () => {
+       readModelCatalogCache(sandboxSessionCatalogKey("arclet", "codex-native", "ag_private")),
+     ).toBeNull();
+   });
++
++  it.each([
++    {
++      name: "keeps only its Claude rows",
++      saved: [
++        { id: "opus", model: "system.ai.claude-opus-5-5[1m]" },
++        { id: "sonnet_5" },
++        { id: "system.ai.kimi-k3", model: "system.ai.kimi-k3" },
++      ],
++      expected: ["opus", "sonnet_5"],
++    },
++    {
++      name: "reads nothing without a Claude row",
++      saved: [{ id: "system.ai.gpt-5-5", model: "system.ai.gpt-5-5" }],
++      expected: undefined,
++    },
++  ])("from a saved Claude Code catalog, $name", ({ saved, expected }) => {
++    renderHook(() =>
++      useRememberSandboxSessionCatalog("modal", "claude-native", "ag_default", saved, true),
++    );
++    const { result } = renderHook(() =>
++      useSavedSandboxSessionCatalog("modal", "claude-native", "ag_default"),
++    );
++    expect(result.current?.map((row) => row.id)).toEqual(expected);
++  });
+ });
+diff --git a/web/src/hooks/useSandboxSessionCatalog.ts b/web/src/hooks/useSandboxSessionCatalog.ts
+index a0e655f93e2bca5813a90a4fefddcdf910d9eb76..0abbc178ab75f9445e89cae9dcced687df25c731 100644
+--- a/web/src/hooks/useSandboxSessionCatalog.ts
++++ b/web/src/hooks/useSandboxSessionCatalog.ts
+@@ -1,4 +1,5 @@
+ import { useEffect, useMemo, useSyncExternalStore } from "react";
++import { isClaudeModelOption } from "@/lib/claudeNativeModels";
+ import {
+   parseModelCatalogCache,
+   readModelCatalogCacheText,
+@@ -30,11 +31,14 @@ export function useSavedSandboxSessionCatalog(
+   const text = useSyncExternalStore(subscribeToSavedCatalogs, () => readModelCatalogCacheText(key));
+   return useMemo(() => {
+     const saved = parseModelCatalogCache(text, SANDBOX_SESSION_CATALOG_MAX_AGE_MS);
+-    if (!saved || saved.models.length === 0) return undefined;
++    // A sandbox's Claude Code runs only Claude rows, also from a catalog an older server saved.
++    const models =
++      harness === "claude-native" ? saved?.models.filter(isClaudeModelOption) : saved?.models;
++    if (!models || models.length === 0) return undefined;
+     // Like the gateway preview it replaces, mark no row default: the picker's
+     // own Default row stands for the sandbox's default model.
+-    return saved.models.map(({ isDefault: _default, ...model }) => model);
+-  }, [text]);
++    return models.map(({ isDefault: _default, ...model }) => model);
++  }, [text, harness]);
+ }
+ 
+ /** Save the catalog a sandbox session reports, for the next new-session picker. */
+diff --git a/web/src/lib/claudeNativeModels.ts b/web/src/lib/claudeNativeModels.ts
+index af2e5e1a6f7e2dd07c7ef5ad25530581c49fa872..72bf64199fe335c3430e10ca6516589b866f6e8a 100644
+--- a/web/src/lib/claudeNativeModels.ts
++++ b/web/src/lib/claudeNativeModels.ts
+@@ -1,3 +1,5 @@
++import type { NativeModelOption } from "./types";
++
+ /**
+  * Claude-native model picker options: Claude Code's version-agnostic
+  * aliases (not pinned IDs), so `/model opus` resolves to the latest
+@@ -24,3 +26,20 @@ export const CLAUDE_NATIVE_MODELS = [
+   { id: "sonnet_5", label: "Sonnet 5" },
+   { id: "haiku", label: "Haiku" },
+ ] as const;
++
++const CLAUDE_SEGMENTS = new Set(["claude", "fable", "opus", "sonnet", "haiku"]);
++
++/**
++ * Whether a picker row names a Claude model or family alias, e.g. ``sonnet_5``
++ * or ``system.ai.claude-opus-5-5[1m]``. Mirrors the server's ``names_claude_model``.
++ */
++export function isClaudeModelOption(option: Pick<NativeModelOption, "id" | "model">): boolean {
++  return [option.id, option.model].some(
++    (spelling) =>
++      !!spelling &&
++      spelling
++        .toLowerCase()
++        .split(/[^a-z0-9]+/)
++        .some((segment) => CLAUDE_SEGMENTS.has(segment)),
++  );
++}
