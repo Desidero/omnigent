@@ -367,6 +367,19 @@ reconnects. Otherwise, or to remove it sooner, a workspace admin deletes it by i
 (logged as `Creating Databricks Sandbox '<id>'`):
 `databricks api delete /api/2.0/sandboxes/<id>`.
 
+**Several repositories.** A new session or a fork on a Databricks Sandbox can
+clone up to 10 repositories, as on Kubernetes. Each one is cloned as a sibling
+under `~/workspace/<name>` and the agent starts in `~/workspace`; with one
+repository it starts in that clone. The clones run one after another before the
+host starts, so each repository adds to the launch time;
+[`sandbox.git_clone`](../../docs/extending/sandbox_providers.md#faster-initial-git-clones) (for example
+`depth: 50`) shortens it. If any clone fails, the launch fails and the Sandbox
+is deleted. The checkouts live under `$HOME`, so a stopped Sandbox keeps them
+and its next turn does not clone again; a new Sandbox that replaces a lost one
+clones them all again. In the parent directory, features that need a single Git
+checkout (worktrees, the composer's branch, finding a pull request from the
+current branch) do not apply; the Changes panel lists each repository's changes.
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |

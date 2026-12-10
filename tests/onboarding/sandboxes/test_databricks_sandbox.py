@@ -21,6 +21,7 @@ from omnigent.host.identity import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR, HOST_TOKE
 from omnigent.onboarding.sandboxes import databricks_sandbox as mod
 from omnigent.onboarding.sandboxes.base import SandboxCapabilityError, SandboxGoneError
 from omnigent.onboarding.sandboxes.databricks_sandbox import DatabricksSandboxLauncher
+from omnigent.onboarding.sandboxes.types import RepoWorkspace
 from omnigent.util.proxy_bearer import PROXY_BEARER_FILE_ENV_VAR, PROXY_BEARER_SERVER_URL_ENV_VAR
 
 _EXEC_PREFIX = "/api/2.0/sandbox-exec/sandboxes/"
@@ -95,6 +96,7 @@ def test_capabilities_declare_managed_resumable_terminable() -> None:
     assert caps.managed_launch and caps.resume_stopped and caps.programmatic_terminate
     assert caps.streaming_exec and caps.foreground_exec
     assert not caps.cli_bootstrap and not caps.local_port_forward
+    assert caps.multi_repo
     assert DatabricksSandboxLauncher.provider == "databricks"
 
 
@@ -422,6 +424,72 @@ def test_host_launch_logs_under_home_and_holds_a_lock() -> None:
     assert 'mkdir -p "$HOME/.omnigent";' in launch
     assert 'setsid nohup flock -n "$HOME/.omnigent/host.lock" sh -c ' in launch
     assert '>> "$HOME/.omnigent/host.log"' in launch
+
+
+class _CloneApi(_FakeApi):
+    """Answers execs by command: the $HOME probe prints a home; one URL's clone fails."""
+
+    def __init__(self, failing_url: str | None = None) -> None:
+        super().__init__()
+        self.failing_url = failing_url
+
+    def do(self, method: str, path: str, **kw: Any) -> dict[str, Any]:
+        if method != "POST" or not path.startswith(_EXEC_PREFIX):
+            return super().do(method, path, **kw)
+        self.calls.append({"method": method, "path": path, "query": None, "body": kw["body"]})
+        command = kw["body"]["args"][1]
+        if self.failing_url and "git clone" in command and self.failing_url in command:
+            return {"status": "EXECUTE_COMMAND_STATUS_COMPLETED", "exit_code": 128, "stderr": "no"}
+        return _stdout("/home/u" if 'printf %s "$HOME"' in command else "")
+
+
+_TWO_REPOS = (
+    RepoWorkspace(url="https://github.com/org/api.git", branch=None, repo_name="api"),
+    RepoWorkspace(url="https://github.com/org/web.git", branch="dev", repo_name="web"),
+)
+
+
+def _start_with_repos(api: _CloneApi, stages: list[str]) -> str:
+    return _launcher(api).start_host(
+        "sb-1",
+        token="launch-token",
+        host_id="host-1",
+        host_name="managed-host-1",
+        server_url="https://omnigent.example.com",
+        repos=_TWO_REPOS,
+        on_stage=stages.append,
+    )
+
+
+def test_start_host_clones_several_repos_as_siblings_before_the_host() -> None:
+    api = _CloneApi()
+    stages: list[str] = []
+
+    workspace = _start_with_repos(api, stages)
+
+    # Several repos: the agent starts in the workspace root that holds them all.
+    assert workspace == "/home/u/workspace"
+    commands = [call["body"]["args"][1] for call in api.exec_calls()]
+    clones = [c for c in commands if "git clone" in c]
+    assert len(clones) == 2
+    assert clones[0].endswith("-- https://github.com/org/api.git /home/u/workspace/api")
+    assert "--branch dev" in clones[1]
+    assert clones[1].endswith("-- https://github.com/org/web.git /home/u/workspace/web")
+    launch = next(i for i, c in enumerate(commands) if "omnigent host --server" in c)
+    assert commands.index(clones[1]) < launch
+    assert "cloning" in stages
+
+
+def test_start_host_stops_before_the_host_when_one_of_several_clones_fails() -> None:
+    api = _CloneApi(failing_url="https://github.com/org/web.git")
+
+    with pytest.raises(click.ClickException) as raised:
+        _start_with_repos(api, [])
+
+    assert "failed to clone repository 'https://github.com/org/web.git'" in raised.value.message
+
+    commands = [call["body"]["args"][1] for call in api.exec_calls()]
+    assert not any("omnigent host --server" in c for c in commands)
 
 
 @pytest.mark.parametrize(

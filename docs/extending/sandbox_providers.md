@@ -410,6 +410,7 @@ Providers declare their feature set via a `capabilities` property returning
 | `file_copy` | Supports copying files into the sandbox |
 | `streaming_exec` | Supports streaming process execution |
 | `foreground_exec` | Supports a foreground exec with inherited stdio |
+| `multi_repo` | Clones up to 10 repositories as siblings under the workspace and starts the agent in their parent. Kubernetes, Agent Sandbox and Databricks Sandbox declare it; a provider without it is offered one repository |
 
 ## Provider-owned sandbox profiles
 
