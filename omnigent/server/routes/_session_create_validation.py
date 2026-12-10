@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -31,6 +32,7 @@ from omnigent.util.reasoning_effort import EFFORT_VALUES, validate_effort
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
     from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.server.mcp_registry import McpRegistry
     from omnigent.spec import AgentSpec
 
 _logger = logging.getLogger(__name__)
@@ -83,6 +85,7 @@ async def resolve_project_session_create(
     factory: FactoryRuntime | None = None,
     source_session_id: str | None = None,
     from_agent: bool = False,
+    mcp_registry: McpRegistry | None = None,
 ) -> ProjectCreateResolution:
     """Apply opt-in project defaults before any create-side validation.
 
@@ -98,6 +101,12 @@ async def resolve_project_session_create(
     *source_session_id* (the verified agent session a server route starts an
     identity's session for) and *from_agent* (whether a runner sent the request)
     decide which identities it may start.
+
+    The project's saved ``mcp_services`` fill ``mcp_registry_services`` for a
+    top-level session that doesn't name a sub-agent, and an identity's saved
+    services replace them. Saved services *mcp_registry* doesn't offer the user
+    are dropped, so a removed service can't block a start; without
+    *mcp_registry* none are kept.
     """
     fields_set = set(body.model_fields_set)
     project_id = getattr(body, "project_id", None)
@@ -166,6 +175,16 @@ async def resolve_project_session_create(
             updates[field] = config[field]
     if repository is not None and not {"workspace", "workspaces"} & fields_set:
         updates["workspaces"] = [repository]
+    _fill_saved_mcp_services(
+        body,
+        fields_set,
+        updates,
+        config,
+        mcp_registry,
+        user_id,
+        project_id=project_id,
+        identity_id=identity_id,
+    )
     saved_provider = config.get("sandbox_provider")
     if (
         managed
@@ -206,6 +225,88 @@ async def resolve_project_session_create(
         project_identity_id=identity_id,
         project_identity_active_session_id=identity_active,
     )
+
+
+def _fill_saved_mcp_services(
+    body: Any,
+    fields_set: set[str],
+    updates: dict[str, Any],
+    config: Mapping[str, Any],
+    registry: McpRegistry | None,
+    user_id: str | None,
+    *,
+    project_id: str,
+    identity_id: str | None,
+) -> None:
+    """Fill a create's MCP services from saved settings, keeping only offered ones.
+
+    A Factory role's services (already in *updates*) win over the project's. A
+    child session inherits its parent's instead, and a named sub-agent uses its
+    authored servers.
+    """
+    field = "mcp_registry_services"
+    if field in fields_set or field not in body.__class__.model_fields:
+        return
+    if field in updates:
+        source = f"role {identity_id}"
+        saved = updates.pop(field)
+    elif (
+        getattr(body, "sub_agent_name", None) is not None
+        or getattr(body, "parent_session_id", None) is not None
+    ):
+        return
+    else:
+        source = f"project {project_id}"
+        saved = config.get("mcp_services")
+    services = offered_mcp_services(saved, registry, user_id, source=source)
+    if services:
+        updates[field] = services
+
+
+def without_unoffered_role_mcp_services(
+    body: Any, registry: McpRegistry | None, user_id: str | None, identity_id: str
+) -> Any:
+    """*body* of a Factory role start, minus saved MCP services the registry doesn't offer."""
+    saved = body.mcp_registry_services
+    if not saved:
+        return body
+    services = offered_mcp_services(saved, registry, user_id, source=f"role {identity_id}")
+    if services == saved:
+        return body
+    return body.model_copy(update={"mcp_registry_services": services})
+
+
+def offered_mcp_services(
+    saved: Any, registry: McpRegistry | None, user_id: str | None, *, source: str
+) -> list[str]:
+    """The service ids in *saved* that *registry* offers *user_id*, in order, once each.
+
+    *saved* is untyped stored JSON, so anything but a list of valid ids yields
+    nothing. Without a registry no service is offered. Each dropped id is
+    logged with *source*, the saved setting it came from.
+    """
+    from omnigent.server.routes.connections_base import ConnectionError
+    from omnigent.server.schemas import MAX_MCP_REGISTRY_SERVICES, MCP_REGISTRY_SERVICE_ID_PATTERN
+
+    if not isinstance(saved, list):
+        return []
+    offered: list[str] = []
+    for service_id in dict.fromkeys(s for s in saved if isinstance(s, str)):
+        if not re.fullmatch(MCP_REGISTRY_SERVICE_ID_PATTERN, service_id):
+            continue
+        try:
+            if registry is None:
+                raise ConnectionError("MCP registry is not configured")
+            registry.service(service_id, user_id or RESERVED_USER_LOCAL)
+        except ConnectionError:
+            _logger.info(
+                "Dropped saved MCP service %s from %s: the registry doesn't offer it",
+                service_id,
+                source,
+            )
+            continue
+        offered.append(service_id)
+    return offered[:MAX_MCP_REGISTRY_SERVICES]
 
 
 async def authorize_role_continuation(

@@ -19,6 +19,7 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.managed_hosts import parse_sandbox_config
+from omnigent.server.mcp_registry import McpRegistry, McpRegistryConfig, McpService
 from omnigent.server.routes._session_create_validation import (
     resolve_project_session_create,
 )
@@ -1012,3 +1013,87 @@ async def test_legacy_string_repository_is_ignored_without_failing_the_create(db
         )
         assert resolved.body.workspaces is None
         assert resolved.body.sandbox_provider == "modal"
+
+
+def _registry(*offered: tuple[str, list[str] | None]) -> McpRegistry:
+    """A registry offering each ``(id, allowed_users)`` service, needing no account."""
+    return McpRegistry(
+        McpRegistryConfig(
+            services=[
+                McpService.model_validate(
+                    {
+                        "id": service_id,
+                        "title": service_id,
+                        "url": f"https://mcp.example.test/{service_id}",
+                        "tools": ["read"],
+                        "auth": "none",
+                        "allowed_users": allowed,
+                    }
+                )
+                for service_id, allowed in offered
+            ]
+        ),
+        None,
+    )
+
+
+MCP_PROJECT_CONFIG = {
+    "agent_id": CUSTOM_AGENT_ID,
+    "mcp_services": ["docs", "withdrawn", "docs", 7, "Not An Id", "private", "tracker"],
+}
+MCP_REGISTRY = _registry(("docs", None), ("tracker", None), ("private", [BOB]))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "registry", "expected"),
+    [
+        ({}, MCP_REGISTRY, ["docs", "tracker"]),
+        ({"mcp_registry_services": []}, MCP_REGISTRY, []),
+        ({"mcp_registry_services": ["tracker"]}, MCP_REGISTRY, ["tracker"]),
+        ({"sub_agent_name": "researcher"}, MCP_REGISTRY, []),
+        ({"parent_session_id": "conv_parent"}, MCP_REGISTRY, []),
+        ({}, None, []),
+        ({}, _registry(("private", [BOB])), []),
+    ],
+    ids=[
+        "offered-saved-services",
+        "explicit-none",
+        "explicit-list",
+        "sub-agent",
+        "child-session",
+        "no-registry",
+        "none-offered",
+    ],
+)
+async def test_saved_mcp_services_fill_only_offered_services(
+    db_uri: str,
+    overrides: dict[str, object],
+    registry: McpRegistry | None,
+    expected: list[str],
+) -> None:
+    """A create without MCP services takes the project's, minus any the registry doesn't offer."""
+    project_store = SqlAlchemyProjectStore(db_uri)
+    project = project_store.create(
+        "a87b7cb7ac30abf4debfaa578d052ec6", "mcp-defaults", ALICE, MCP_PROJECT_CONFIG
+    )
+    resolved = await resolve_project_session_create(
+        body=ProjectSessionCreateRequest(project_id=project.id, **overrides),
+        user_id=ALICE,
+        project_store=project_store,
+        mcp_registry=registry,
+    )
+    assert resolved.body.mcp_registry_services == expected
+
+
+async def test_scope_filed_create_takes_no_saved_mcp_services(db_uri: str) -> None:
+    """Filing by scope, without an explicit project_id, applies no saved MCP services."""
+    project_store = SqlAlchemyProjectStore(db_uri)
+    project = project_store.create(
+        "b87b7cb7ac30abf4debfaa578d052ec6", "mcp-scope", ALICE, MCP_PROJECT_CONFIG
+    )
+    body = SessionCreateRequest(agent_id=CUSTOM_AGENT_ID, project_id=project.id)
+    body.model_fields_set.discard("project_id")
+    resolved = await resolve_project_session_create(
+        body=body, user_id=ALICE, project_store=project_store, mcp_registry=MCP_REGISTRY
+    )
+    assert resolved.body.mcp_registry_services == []
