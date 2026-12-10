@@ -250,6 +250,24 @@ OAuth connection failures return to the UI as sign-in errors, with the storage-l
 diagnosis in the server log. A refresh response that omits a refresh token or returns
 null keeps the existing refresh token.
 
+## Project defaults
+
+A project can save the services its new sessions start with, as
+`mcp_services` in its config (`PATCH /v1/projects/{id}`; **Project settings ›
+MCP services** in the web UI, shown when the registry is on). The new-session
+composer opened in the project starts its picker from them, after an unsent
+draft and before the browser's remembered selection. A session create that
+sets `project_id` explicitly and omits `mcp_registry_services` takes the list
+too, so API and `sys_session_create` sessions filed in the project get it; `[]`
+starts with none. The server keeps only the ids the registry still offers the
+caller, so a service removed from the registry, or not offered to that user,
+is dropped instead of failing the create. A Factory role session takes its
+role's `mcp_services` or, without them, the project's, and drops the same way
+services the registry doesn't offer the owner; the server logs each dropped
+id with the project or role it came from. Child sessions,
+nested agents and named sub-agents don't take the project's list, and
+scheduled tasks keep their own saved selection.
+
 ## Sessions the server creates
 
 Two kinds of session are created for an owner rather than from the composer,

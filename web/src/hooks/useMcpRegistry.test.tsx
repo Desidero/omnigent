@@ -1,7 +1,8 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { authorizeRegistryService, type RegistryService } from "@/lib/mcpRegistry";
-import { useRegistrySignIn } from "./useMcpRegistry";
+import { authorizeRegistryService, registryRequest, type RegistryService } from "@/lib/mcpRegistry";
+import { writeLastMcpServices } from "@/lib/mcpPreferences";
+import { useMcpRegistrySelection, useRegistrySignIn } from "./useMcpRegistry";
 
 vi.mock("@/lib/mcpRegistry", () => ({
   registryRequest: vi.fn(),
@@ -137,5 +138,76 @@ describe("useRegistrySignIn", () => {
 
     act(() => result.current.clearError());
     expect(result.current.error).toBeNull();
+  });
+});
+
+describe("useMcpRegistrySelection", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    writeLastMcpServices(["wiki"]);
+    vi.mocked(registryRequest).mockResolvedValue({ data: [tracker, wiki] });
+  });
+  afterEach(cleanup);
+
+  type Default = readonly string[] | null | undefined;
+  const render = (draft: string[] | undefined, projectDefault: Default) =>
+    renderHook(({ value, project }) => useMcpRegistrySelection(draft, true, value, project), {
+      initialProps: { value: projectDefault, project: "Alpha" },
+    });
+
+  it.each([
+    ["a restored draft", ["tracker"], ["wiki"], ["tracker"]],
+    ["the project's services", undefined, ["tracker"], ["tracker"]],
+    ["the last picks without project services", undefined, null, ["wiki"]],
+    ["the last picks when the project saves none", undefined, [], ["wiki"]],
+  ] as const)("starts from %s", async (_case, draft, projectDefault, expected) => {
+    const { result } = render(draft ? [...draft] : undefined, projectDefault);
+    expect(result.current.selected).toEqual(expected);
+    await waitFor(() => expect(result.current.servicesForLaunch).toEqual(expected));
+  });
+
+  it("waits for the project's services before launching", async () => {
+    const { result, rerender } = render(undefined, undefined);
+    expect(result.current.selectionError).toBe("Loading project defaults…");
+    rerender({ value: ["tracker"], project: "Alpha" });
+    expect(result.current.selected).toEqual(["tracker"]);
+    await waitFor(() => expect(result.current.selectionError).toBeNull());
+  });
+
+  it("follows another project's services until the user toggles one", async () => {
+    const { result, rerender } = render(undefined, ["tracker"]);
+    rerender({ value: null, project: "Beta" });
+    expect(result.current.selected).toEqual(["wiki"]);
+    rerender({ value: ["tracker"], project: "Alpha" });
+    expect(result.current.selected).toEqual(["tracker"]);
+    act(() => result.current.toggle("wiki", true));
+    rerender({ value: undefined, project: "Beta" });
+    expect(result.current.selectionError).not.toBe("Loading project defaults…");
+    rerender({ value: ["wiki"], project: "Beta" });
+    expect(result.current.selected).toEqual(["tracker", "wiki"]);
+  });
+
+  it("keeps a restored draft for its own project only", () => {
+    const { result, rerender } = render(["tracker", "wiki"], undefined);
+    rerender({ value: ["tracker"], project: "Alpha" });
+    expect(result.current.selected).toEqual(["tracker", "wiki"]);
+    rerender({ value: undefined, project: "Beta" });
+    rerender({ value: ["tracker"], project: "Beta" });
+    expect(result.current.selected).toEqual(["tracker"]);
+    rerender({ value: null, project: "Alpha" });
+    expect(result.current.selected).toEqual(["wiki"]);
+  });
+
+  it("reseeds the draft's project after a switch away that never loaded", () => {
+    const { result, rerender } = render(["wiki"], ["tracker"]);
+    rerender({ value: undefined, project: "Beta" });
+    rerender({ value: ["tracker"], project: "Alpha" });
+    expect(result.current.selected).toEqual(["tracker"]);
+  });
+
+  it("launches only the saved services the catalog still offers", async () => {
+    const { result } = render(undefined, ["tracker", "retired"]);
+    expect(result.current.selected).toEqual(["tracker", "retired"]);
+    await waitFor(() => expect(result.current.servicesForLaunch).toEqual(["tracker"]));
   });
 });

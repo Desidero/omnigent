@@ -34,6 +34,18 @@ export function projectRepository(value: unknown): ProjectRepository | undefined
 }
 
 /**
+ * Read a stored project MCP service list: its string entries once each, or
+ * `undefined` when the value is not a list or holds none.
+ *
+ * @param value The raw `config.mcp_services` value, e.g. `["docs", "tracker"]`.
+ */
+export function projectMcpServices(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const services = [...new Set(value.filter((v): v is string => typeof v === "string"))];
+  return services.length ? services : undefined;
+}
+
+/**
  * A project's session defaults, as the composer consumes them: its stored
  * config overlaid with how its last session started (withProjectLaunchDefaults).
  * This is the ONLY project-driven prefill source: a set field seeds the
@@ -69,6 +81,9 @@ export interface ProjectPrefillConfig {
   /** Default account (provider name). Not seeded by this machine — the
    *  composer resolves it against the host's providers for the harness. */
   provider?: string;
+  /** MCP registry services the project starts sessions with; seeded by the
+   *  composer's MCP selection, not by this machine. */
+  mcpServices?: string[];
 }
 
 /**

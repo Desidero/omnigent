@@ -25,6 +25,7 @@ from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjec
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_overlay import identity_create_fields
+from omnigent.mcp_selection import MCP_SELECTION_PREFIX
 from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.planes.api import PLANE_API_VERSION, RoleSessionRequest
@@ -66,6 +67,7 @@ from tests._helpers.session import bundle_files
 from tests._helpers.statements import recorded_statements
 from tests.factory.test_session_ids import DECIMAL, OWNER, _project
 from tests.server.routes.test_factory_routes import AS_BOB, BOB, _from_agent, _share, _token_only
+from tests.server.routes.test_session_create_project_consistency import _registry
 
 pytestmark = pytest.mark.asyncio
 
@@ -2104,6 +2106,65 @@ async def test_the_owner_starts_an_identity_session_in_person_and_later_starts_r
     for headers in (_from_agent(db_uri, ALICE), _token_only(ALICE)):
         assert (await _start(client, project_id, identity_id, headers)).status_code == 403
     assert (await _start(client, project_id, "0" * 31 + "2")).status_code == 404
+
+
+@pytest.mark.parametrize("path", ["inprocess", "http", "session-create"])
+@pytest.mark.parametrize(
+    ("role_services", "expected"),
+    [(None, {"docs"}), (["private", "docs", "retired"], {"docs"}), (["private"], set())],
+    ids=["project-default", "role-picks", "none-offered"],
+)
+async def test_a_role_start_drops_saved_mcp_services_the_registry_does_not_offer(
+    client_for: Any,
+    db_uri: str,
+    caplog: pytest.LogCaptureFixture,
+    path: str,
+    role_services: list[str] | None,
+    expected: set[str],
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    client._transport.app.state.mcp_registry = _registry(("docs", None), ("private", [BOB]))
+    SqlAlchemyProjectStore(db_uri).update(
+        project_id,
+        user_id=ALICE,
+        config={
+            "agent_id": PROJECT_AGENT_ID,
+            "workspace": "/work/p",
+            "mcp_services": ["docs", "retired"],
+        },
+    )
+    if role_services is not None:
+        SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+            project_id,
+            identity_id,
+            actor_user_id=ALICE,
+            session_overrides={"workspace": "/work/reviewer", "mcp_services": role_services},
+        )
+    caplog.set_level("INFO", logger="omnigent.server.routes._session_create_validation")
+    if path == "session-create":
+        response = await client.post(
+            "/v1/sessions",
+            json={"project_id": project_id, "project_identity_id": identity_id},
+            headers=HEADERS,
+        )
+        assert response.status_code == 201, response.text
+        session_id = response.json()["id"]
+    else:
+        _use_role_form(client, path)
+        response = await _start(client, project_id, identity_id)
+        assert response.status_code == 200, response.text
+        session_id = response.json()["session_id"]
+    session = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert session is not None
+    selected = {
+        key.removeprefix(MCP_SELECTION_PREFIX)
+        for key in session.labels
+        if key.startswith(MCP_SELECTION_PREFIX)
+    }
+    assert selected == expected
+    dropped = "retired" if role_services is None else "private"
+    assert f"Dropped saved MCP service {dropped} from role {identity_id}" in caplog.text
 
 
 @pytest.mark.parametrize("form", ["inprocess", "http"])
