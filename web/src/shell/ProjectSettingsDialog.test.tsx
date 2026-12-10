@@ -15,6 +15,8 @@ import {
 } from "@/lib/projectLaunchPreferences";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import userEvent from "@testing-library/user-event";
+import { registryRequest, type RegistryService } from "@/lib/mcpRegistry";
+import type * as McpRegistryModule from "@/lib/mcpRegistry";
 
 const { factoryEnabledMock, serverInfoMock } = vi.hoisted(() => ({
   factoryEnabledMock: {
@@ -100,6 +102,11 @@ vi.mock("./WorkspacePicker", () => ({
       </button>
     </div>
   ),
+}));
+
+vi.mock("@/lib/mcpRegistry", async (importOriginal) => ({
+  ...(await importOriginal<typeof McpRegistryModule>()),
+  registryRequest: vi.fn(),
 }));
 
 const getProjectMock = vi.mocked(getProject);
@@ -1151,5 +1158,79 @@ describe("ProjectSettingsDialog", () => {
       expect(screen.getByText("Pick a host and an agent to list their accounts")).toBeVisible();
       expect(screen.getByTestId("project-settings-account")).toBeDisabled();
     });
+  });
+});
+
+describe("ProjectSettingsDialog MCP services", () => {
+  const service = (id: string): RegistryService => ({
+    id,
+    title: id,
+    description: "",
+    auth: "none",
+    connected: true,
+    tools: [],
+    connect_provider: `mcp-${id}`,
+  });
+  const withRegistry = () => {
+    serverInfoMock.value = {
+      ...serverInfoMock.value,
+      enabled_connections: ["mcp"],
+    } as typeof serverInfoMock.value;
+    vi.mocked(registryRequest).mockResolvedValue({ data: [service("docs"), service("tracker")] });
+  };
+  const saveEnabled = () =>
+    waitFor(() =>
+      expect((screen.getByTestId("project-settings-save") as HTMLButtonElement).disabled).toBe(
+        false,
+      ),
+    );
+
+  it("is hidden, and keeps a saved list, without an MCP registry", async () => {
+    getProjectMock.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { mcp_services: ["docs"] },
+    });
+    renderDialog();
+    await saveEnabled();
+    expect(screen.queryByTestId("project-settings-mcp-services")).toBeNull();
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() => expect(updateMock).toHaveBeenCalled());
+    expect(updateMock.mock.calls[0]![1]).toMatchObject({ mcp_services: ["docs"] });
+  });
+
+  it("seeds the saved services and saves the picker's choice", async () => {
+    withRegistry();
+    getProjectMock.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { mcp_services: ["docs"] },
+    });
+    renderDialog();
+    await saveEnabled();
+    const trigger = screen.getByTestId("project-settings-mcp-services");
+    expect(trigger).toHaveTextContent("1 selected");
+    fireEvent.click(trigger);
+    fireEvent.click(await screen.findByRole("switch", { name: "tracker" }));
+    expect(trigger).toHaveTextContent("2 selected");
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() => expect(updateMock).toHaveBeenCalled());
+    expect(updateMock.mock.calls[0]![1]).toMatchObject({ mcp_services: ["docs", "tracker"] });
+  });
+
+  it("clears the default when every service is turned off", async () => {
+    withRegistry();
+    getProjectMock.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { mcp_services: ["docs"] },
+    });
+    renderDialog();
+    await saveEnabled();
+    fireEvent.click(screen.getByTestId("project-settings-mcp-services"));
+    fireEvent.click(await screen.findByRole("switch", { name: "docs" }));
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() => expect(updateMock).toHaveBeenCalled());
+    expect(updateMock.mock.calls[0]![1]).not.toHaveProperty("mcp_services");
   });
 });
