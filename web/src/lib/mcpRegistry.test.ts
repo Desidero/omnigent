@@ -118,11 +118,12 @@ it("requires a Databricks workspace and includes it in the existing provider flo
 });
 
 describe("connection test", () => {
-  it("reports a proxy gateway failure or a stalled request as an unknown result", async () => {
-    vi.mocked(authenticatedFetch).mockResolvedValueOnce(
-      new Response("<html>Gateway Timeout</html>", { status: 504 }),
-    );
+  it("reports a gateway timeout or a stalled request as an unknown result", async () => {
+    vi.mocked(authenticatedFetch)
+      .mockResolvedValueOnce(new Response("<html>Gateway Timeout</html>", { status: 504 }))
+      .mockResolvedValueOnce(new Response("<html>Bad Gateway</html>", { status: 502 }));
     await expect(testRegistryService("tracker")).rejects.toThrow(REGISTRY_TEST_UNKNOWN);
+    await expect(testRegistryService("tracker")).rejects.toThrow("MCP registry request failed");
 
     vi.mocked(authenticatedFetch).mockImplementationOnce(
       (_input, init) =>

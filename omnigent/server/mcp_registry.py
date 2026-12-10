@@ -6,6 +6,7 @@ import asyncio
 import base64
 import functools
 import hashlib
+import json
 import logging
 import math
 import os
@@ -31,8 +32,8 @@ from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
 
 _logger = logging.getLogger(__name__)
 
-# Connection tests answer well inside the 30-60 s request timeouts common in reverse
-# proxies and load balancers; agent tool calls keep the service's own timeout.
+# An interactive connection test gives up well before a service's timeout (60 s by default);
+# agent tool calls keep the service's own timeout.
 PROBE_TIMEOUT_S = 25
 PROBE_CLOSE_TIMEOUT_S = 5
 
@@ -48,6 +49,30 @@ async def _tls_context() -> ssl.SSLContext:
     if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
         return await asyncio.to_thread(httpx.create_ssl_context)
     return _bundled_tls_context()
+
+
+class _UnansweredRequest(Exception):
+    """The service acknowledged a JSON-RPC request with HTTP 202, so no answer will come."""
+
+    def __init__(self, method: str) -> None:
+        super().__init__(method)
+        self.method = method
+
+
+async def _reject_unanswered_request(response: httpx.Response) -> None:
+    """Fail a request the service accepted with 202; the SDK would wait for it until timeout.
+
+    Streamable HTTP answers a JSON-RPC request with JSON or an event stream; 202 only
+    acknowledges notifications and responses.
+    """
+    if response.status_code != 202 or response.request.method != "POST":
+        return
+    try:
+        message = json.loads(response.request.content)
+    except (ValueError, httpx.RequestNotRead):
+        return
+    if isinstance(message, dict) and "id" in message and isinstance(message.get("method"), str):
+        raise _UnansweredRequest(message["method"])
 
 
 class McpUpstreamError(ConnectionError):
@@ -81,6 +106,14 @@ def _upstream_error(exc: Exception) -> McpUpstreamError:
                 "Check service configuration and availability.",
             )
             return McpUpstreamError(detail, kind="http", status_code=status)
+    for error in errors:
+        if isinstance(error, _UnansweredRequest):
+            return McpUpstreamError(
+                f"MCP service accepted the {error.method[:64]} request (HTTP 202) but never "
+                "answered it; completion is unknown. Try again; if it keeps happening, check "
+                "the service.",
+                kind="unanswered",
+            )
     if any(isinstance(error, (TimeoutError, httpx.TimeoutException)) for error in errors):
         return McpUpstreamError("MCP request timed out; completion is unknown.", kind="timeout")
     if any(isinstance(error, httpx.RequestError) for error in errors):
@@ -362,8 +395,8 @@ class McpRegistry:
     async def probe(self, service_id: str, user_id: str, app_state: Any) -> Any:
         """List the allowed tools for an interactive connection test within one budget.
 
-        The budget covers the credential lookup, discovery and session close, so the
-        server answers before a reverse proxy in front of it gives up on the request.
+        The budget covers the credential lookup, discovery and session close, so a stalled
+        service does not keep the user waiting for its full timeout.
         """
         service = self.service(service_id, user_id)
         budget = min(service.timeout, PROBE_TIMEOUT_S)
@@ -415,6 +448,7 @@ class McpRegistry:
                     follow_redirects=False,
                     timeout=service.timeout,
                     verify=tls,
+                    event_hooks={"response": [_reject_unanswered_request]},
                 ) as client:
                     opened: dict[str, str | None] = {}
                     try:

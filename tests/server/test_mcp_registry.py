@@ -462,6 +462,27 @@ async def test_connection_test_budget_covers_credential_lookup_and_discovery(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("accepted", ["initialize", "tools/list"])
+async def test_request_accepted_without_an_answer_fails_without_waiting(
+    registry, monkeypatch, caplog, accepted
+):
+    monkeypatch.setattr(registry, "token", AsyncMock(return_value="private-test-token"))
+    answer = _discovery_upstream()
+
+    async def upstream(request):
+        if request.content and json.loads(request.content).get("method") == accepted:
+            return httpx.Response(202)
+        return await answer(request)
+
+    _use_upstream(monkeypatch, upstream)
+    with pytest.raises(McpUpstreamError) as failure:
+        await asyncio.wait_for(registry.probe("tracker", "alice", SimpleNamespace()), budget(5))
+    assert failure.value.kind == "unanswered"
+    assert f"accepted the {accepted} request (HTTP 202) but never answered" in str(failure.value)
+    assert "failure=unanswered" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_connection_test_keeps_discovered_tools_when_session_close_hangs(
     registry, monkeypatch
 ):

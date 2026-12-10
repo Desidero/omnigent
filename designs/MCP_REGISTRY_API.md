@@ -121,15 +121,21 @@ normally returns 422. REST errors use either FastAPI `{"detail": ...}` or the
 existing application `{"error": {"code": ..., "message": ...}}` envelope.
 
 The test endpoint answers within one budget of the service's `timeout`, capped
-at 25 seconds, so it replies before a reverse proxy in front of the server
-(commonly 30-60 seconds) gives up. The budget covers the credential lookup,
-discovery and closing the upstream session; the close gets at most 5 seconds of
-what is left, and if it does not finish the discovered tools are still returned.
-A token refresh still in progress when the budget ends finishes in the
-background so a rotated grant is saved. Agent tool calls keep the service's full
-`timeout`. Settings waits 30 seconds and reports a request that times out, or a
-proxy's non-JSON 502/504, as "Test timed out before the server answered; the
-result is unknown".
+at 25 seconds, so a service that stalls does not keep Settings waiting for a
+minute or more. The budget covers the credential lookup, discovery and closing
+the upstream session; the close gets at most 5 seconds of what is left, and if
+it does not finish the discovered tools are still returned. A token refresh
+still in progress when the budget ends finishes in the background so a rotated
+grant is saved. Agent tool calls keep the service's full `timeout`. Settings
+waits 30 seconds and reports a request that times out, or a gateway's non-JSON
+504, as "Test timed out before the server answered; the result is unknown".
+
+Streamable HTTP answers a JSON-RPC request with JSON or an event stream; HTTP
+202 only acknowledges notifications and responses. When a service answers a
+request (such as `initialize` or `tools/list`) with 202, the MCP client would
+wait for an answer that never comes, so the registry fails the request at once
+("MCP service accepted the initialize request (HTTP 202) but never answered
+it") for tests and agent tool calls alike, and logs `failure=unanswered`.
 
 ## Select services for a session
 

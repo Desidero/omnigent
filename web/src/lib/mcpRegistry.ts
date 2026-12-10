@@ -42,11 +42,9 @@ export async function testRegistryService(serviceId: string): Promise<{ tools: s
     if (!response.ok) {
       const detail = await errorDetail(response);
       if (detail) throw new Error(detail);
-      // A proxy in front of the server answers 502/504 when it gives up waiting.
+      // A gateway in front of the server answers a non-JSON 504 when it stops waiting.
       throw new Error(
-        response.status === 502 || response.status === 504
-          ? REGISTRY_TEST_UNKNOWN
-          : "MCP registry request failed",
+        response.status === 504 ? REGISTRY_TEST_UNKNOWN : "MCP registry request failed",
       );
     }
     return (await response.json()) as { tools: string[] };
