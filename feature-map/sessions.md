@@ -260,6 +260,12 @@ the header menu), and each place is a separate entry point.
   **PM**, **Engineer**) that fills in its name and instructions, then **Add member**.
   A member's name is edited in its header, and its agent and session settings
   fold under **Agent & model**, marked **Project defaults** or **Custom**.
+  There the project owner also picks a role's **Host**: **Project default**, the
+  sandbox option when the server offers sandboxes, or one of the owner's online
+  hosts. Moving a role to a host needs an absolute **Folder** there, typed or
+  picked with **Browse…**, before the role saves; changing the host clears the
+  folder, and the two refresh together. This lets the Lead run on a connected host while
+  the other roles run in sandboxes. The choice applies from the role's next session.
   In a project that runs on sandboxes, starting a role without a host of its own
   launches its session in a new sandbox, as the project's new chats do. With
   beta available, a selected role other than the Lead also shows its own KPI
