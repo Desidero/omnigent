@@ -266,6 +266,12 @@ the header menu), and each place is a separate entry point.
   Managers can also use that section for owner-authorized placement and
   agent repair; see [Factory rules](factory-rules.md#sub-features). The same path
   is available from the phone's project tool picker → Team → Edit team or No session.
+  In **Agent & model**, the project owner also picks a role's **Host**: **Project default**, the
+  sandbox option when the server offers sandboxes, or one of the owner's online
+  hosts. Moving a role to a host needs an absolute **Folder** there, typed or
+  picked with **Browse…**, before the role saves; changing the host clears the
+  folder, and the two refresh together. This lets the Lead run on a connected host while
+  the other roles run in sandboxes. The choice applies from the role's next session.
   With beta available, a selected role other than the Lead also shows its own KPI
   values over the last seven completed days, or says it has none yet.
   Under **Routing**, **Receives routed events** picks the router, and under
