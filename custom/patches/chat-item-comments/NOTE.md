@@ -1,7 +1,7 @@
 # chat-item-comments
 
 Needs: chat-item-labels
-Covers: 04d7c32f01762d01
+Covers: 504598b06af12cd0
 
 Reply to labelled items in their cards, like comments on a document, and send
 the replies together as one structured message the agent answers item by item.
@@ -17,7 +17,7 @@ with the typed message, or alone; commands and `!` shell inputs go alone.
 
 ## Must hold
 
-- An item's card ends with a reply box, kept at the bottom of the card as it scrolls; what is typed there is saved as that item's draft as it is typed (closing the card keeps it). Reply or Mod+Enter leaves it pending (with Edit and Delete) and closes the card, focus back on the chip; elsewhere (`onDone` unset) the box stays. The box scrolls into view when focused and as a phone keyboard resizes the viewport.
+- An item's card ends with a reply box, kept at the bottom of the card as it scrolls; what is typed there is saved as that item's draft as it is typed (closing the card keeps it). Reply or Mod+Enter leaves it pending (with Edit and Delete) and closes the card, focus back on the chip; elsewhere (`onDone` unset) the box stays. The box scrolls into view when focused and as a phone keyboard resizes the viewport; while a phone keyboard is up (WebKit's visual viewport, or the iOS app's reported keyboard), the card fits the visible band and moves into it, so the box and its buttons are never under the keyboard.
 - A mouse click or key that opens the card, or pins its hover preview, focuses the reply box; a touch or pen tap and a hover preview never do, so a phone keyboard stays down.
 - The card's paperclip puts the composer in comment mode for that item (for files, pastes and tags): what was typed is set aside, and Enter saves the comment as a draft in the tray and never sends.
 - Outside comment mode the composer's send, its only send button, sends every draft and the typed message (as a `#### General` section) as one user message through the normal send path, so it queues like any message, and Mod+Enter with Always steer on queues it behind the turn; with nothing typed it sends just the drafts. Sections follow the order the items were defined, and comments are numbered only when an item has several.
@@ -34,6 +34,7 @@ with the typed message, or alone; commands and `!` shell inputs go alone.
 - `web/src/pages/ChatPage.tsx`: `sendsWithoutCommentDrafts`
 - `web/src/components/composer/ItemCommentTray.tsx`: `ItemCommentTray`, `ItemCommentModeHeader`
 - `web/src/components/chat/ItemReplyBox.tsx`: `ItemReplyBox`
+- `web/src/hooks/usePopoverAboveKeyboard.ts`: `usePopoverAboveKeyboard`, `keyboardVisibleBand`, `popoverShiftIntoBand`
 
 ## Tests
 
@@ -42,5 +43,6 @@ with the typed message, or alone; commands and `!` shell inputs go alone.
 - `web/src/pages/ChatPage.composer.test.tsx`
 - `web/src/lib/itemCommentDrafts.test.ts`
 - `web/src/components/chat/ItemReplyBox.test.tsx`
+- `web/src/hooks/usePopoverAboveKeyboard.test.tsx`
 - `web/src/components/blocks/ChatMarkdown.itemLabels.test.tsx`
 - `tests/e2e_ui/chat/test_item_label_chips.py::test_item_comments_submit_together_and_thread_in_popover`
