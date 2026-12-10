@@ -4407,7 +4407,11 @@ def _offer_sandboxes(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> Any:
     ids=["managed", "sandbox-choice"],
 )
 async def test_a_sandbox_projects_roles_start_in_a_new_sandbox(
-    client_for: Any, monkeypatch: pytest.MonkeyPatch, placement: dict[str, str], form: str
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    placement: dict[str, str],
+    form: str,
 ) -> None:
     """A role of a project that runs on sandboxes gets one; a role's own host still wins."""
     client = client_for("factory")
@@ -4447,12 +4451,14 @@ async def test_a_sandbox_projects_roles_start_in_a_new_sandbox(
     assert launch.call_args.kwargs["agent_id"] == PROJECT_AGENT_ID
     assert launch.call_args.kwargs["provider"] == placement.get("sandbox_provider")
     assert [repo.url for repo in launch.call_args.kwargs["repos"]] == [repository]
-    # Adding a role doesn't provision a sandbox; its first Start does.
-    waiting = await client.post(
-        f"/v1/projects/{pid}/identities", json={"name": "Reviewer"}, headers=HEADERS
-    )
-    assert waiting.status_code == 200, waiting.text
-    assert waiting.json()["active_session_id"] is None
+    # Adding a role doesn't provision a sandbox, whoever adds it; its first Start does.
+    _share(db_uri, pid, LEVEL_MANAGE)
+    for name, headers in (("Reviewer", HEADERS), ("Designer", AS_BOB)):
+        waiting = await client.post(
+            f"/v1/projects/{pid}/identities", json={"name": name}, headers=headers
+        )
+        assert waiting.status_code == 200, waiting.text
+        assert waiting.json()["active_session_id"] is None
     launch.assert_called_once()
 
     host_id = _online_host(app, monkeypatch)

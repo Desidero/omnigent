@@ -268,8 +268,9 @@ the header menu), and each place is a separate entry point.
   is available from the phone's project tool picker → Team → Edit team or No session.
   In a project that runs on sandboxes, starting a role without a host of its own
   launches its session in a new sandbox, as the project's new chats do. **Add
-  member** doesn't start such a role: its sandbox is made on its first Start, or
-  when an agent starts it. A role on a connected host starts when it is added.
+  member** doesn't start such a role: its sandbox is made when the owner starts
+  it, or when the owner's agents or the project's router do, so one a Manager
+  adds waits for them. A role on a connected host starts when it is added.
   With beta available, a selected role other than the Lead also shows its own KPI
   values over the last seven completed days, or says it has none yet.
   Under **Routing**, **Receives routed events** picks the router, and under
