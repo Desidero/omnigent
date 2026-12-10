@@ -1032,7 +1032,8 @@ class SysSessionCreateTool(Tool):
             "and a sending session that is private or shared read-only, including its "
             "side-chat source chain. "
             "project_name files an independent session in your project with that name, "
-            "or in a new one; the project's agent, workspace and git defaults don't apply. "
+            "or in a new one; the project's agent, workspace and git defaults don't apply, "
+            "but its MCP services do. "
             "A project_name other than this session's project makes a standalone "
             "session there, not a nested agent. "
             "An independent worker's optional "
@@ -1101,7 +1102,7 @@ class SysSessionCreateTool(Tool):
                             "description": (
                                 "Existing owned project ID for an independent session. "
                                 "Use project_id or project_name, not both. "
-                                "Project defaults do not apply."
+                                "Project defaults other than MCP services do not apply."
                             ),
                         },
                         "sandbox_provider": {
