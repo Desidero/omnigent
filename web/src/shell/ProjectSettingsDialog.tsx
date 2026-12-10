@@ -3,7 +3,7 @@
 // and effort for native harnesses, and the account — a host `providers:` entry —
 // new sessions run on), shown with the project's last start applied.
 
-import { ChevronDownIcon } from "lucide-react";
+import { ChevronDownIcon, PlugIcon } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
@@ -24,6 +24,9 @@ import {
 } from "@/components/ui/select";
 import { FactoryOptInField } from "@/projectHome/FactoryOptInField";
 import { Switch } from "@/components/ui/switch";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { McpRegistryPicker } from "@/components/McpRegistry";
+import { useMcpRegistryCatalog } from "@/hooks/useMcpRegistry";
 import { nativeEffortOptions } from "@/components/HarnessConfigControls";
 import { useProjectConfig, useUpdateProjectConfig } from "@/hooks/useConversations";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
@@ -55,6 +58,7 @@ import {
 } from "@/lib/projectLaunchPreferences";
 import { shouldGuardDialogDismiss } from "@/lib/dialogDismissGuard";
 import { AgentHarnessPicker } from "./NewChatDialog";
+import { projectMcpServices } from "./projectPrefill";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 
 /** Select sentinel for "no default" — Radix Select can't hold an empty value. */
@@ -135,6 +139,9 @@ export function ProjectSettingsDialog({
   // can only fail on create.
   const managedSandboxesEnabled = info !== "loading" && info.managed_sandboxes_enabled;
   const sandboxProvider = info !== "loading" ? info.sandbox_provider : null;
+  // Offered only where the composer offers MCP services: a server with a registry.
+  const mcpEnabled = info !== "loading" && !!info.enabled_connections?.includes("mcp");
+  const mcpCatalog = useMcpRegistryCatalog(open && mcpEnabled);
 
   // Draft fields. Seeded from the stored config each time the dialog opens (or
   // the fetched config arrives); local until saved.
@@ -168,6 +175,10 @@ export function ProjectSettingsDialog({
   const [runtimeIssue, setRuntimeIssue] = useState<FactoryRuntimeConfigIssue | null>(null);
   const [factoryPending, setFactoryPending] = useState(false);
   const [placementChanged, setPlacementChanged] = useState(false);
+  // Default MCP registry services; empty stores no default (the user's last picks).
+  const [mcpServices, setMcpServices] = useState<string[]>([]);
+  const [mcpOpen, setMcpOpen] = useState(false);
+  const [mcpAuthorizing, setMcpAuthorizing] = useState(false);
   const reportFactoryEnabled = useCallback(
     (enabled: boolean) => {
       if (projectId !== null) setFactoryStatus({ projectId, enabled });
@@ -228,6 +239,7 @@ export function ProjectSettingsDialog({
     setWorkspaceHostId(c.workspace ? (c.host_id ?? null) : null);
     setUseWorktree(c.use_worktree ?? readAlwaysUseWorktree());
     setBaseBranch(c.base_branch ?? "");
+    setMcpServices(projectMcpServices(c.mcp_services) ?? []);
     setAgentId(c.agent_id ?? null);
     setModel(c.model ?? NONE);
     // The server stores config untyped, so ignore a malformed effort.
@@ -285,6 +297,11 @@ export function ProjectSettingsDialog({
     const base = useWorktree ? trimOrUndef(baseBranch) : undefined;
     if (base) config.base_branch = base;
     else delete config.base_branch;
+    // Without a registry the field is hidden, so a saved list stays as it was.
+    if (mcpEnabled) {
+      if (mcpServices.length > 0) config.mcp_services = mcpServices;
+      else delete config.mcp_services;
+    }
     // A model default is only meaningful for an agent whose harness takes a
     // model override — drop it otherwise so a stale alias can't linger after
     // the default agent changes to one without a model choice. While the
@@ -815,6 +832,64 @@ export function ProjectSettingsDialog({
               </SelectContent>
             </Select>
           </Field>
+
+          {mcpEnabled && (
+            <Field label="MCP services" hint="Turned on for new sessions in this project">
+              <Popover
+                open={mcpOpen}
+                onOpenChange={(next) => {
+                  if (mcpAuthorizing) return;
+                  setMcpOpen(next);
+                  onDropdownOpenChange(next);
+                }}
+              >
+                <PopoverTrigger asChild>
+                  <button
+                    type="button"
+                    disabled={isLoading}
+                    data-testid="project-settings-mcp-services"
+                    className="flex h-8 w-full items-center justify-between gap-2 rounded-md border border-input bg-transparent px-3 text-ui outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <PlugIcon className="size-4 shrink-0 text-muted-foreground" />
+                      <span
+                        className={
+                          mcpServices.length ? "truncate" : "truncate text-muted-foreground"
+                        }
+                      >
+                        {mcpServices.length ? `${mcpServices.length} selected` : "No default"}
+                      </span>
+                    </span>
+                    <ChevronDownIcon className="size-4 shrink-0 opacity-50" />
+                  </button>
+                </PopoverTrigger>
+                <PopoverContent
+                  align="end"
+                  collisionPadding={12}
+                  className="flex max-h-[var(--radix-popover-content-available-height)] w-72 max-w-[calc(100vw-2rem)] flex-col p-0"
+                >
+                  <div className="shrink-0 border-b border-border px-3 py-2.5">
+                    <h3 className="text-sm font-medium">MCP services</h3>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      New sessions in this project start with these. You can still change them per
+                      session.
+                    </p>
+                  </div>
+                  <McpRegistryPicker
+                    attached={mcpServices}
+                    catalog={mcpCatalog}
+                    onToggle={(id, enabled) =>
+                      setMcpServices((current) =>
+                        enabled ? [...new Set([...current, id])] : current.filter((s) => s !== id),
+                      )
+                    }
+                    busy={updateConfig.isPending}
+                    onAuthorizingChange={setMcpAuthorizing}
+                  />
+                </PopoverContent>
+              </Popover>
+            </Field>
+          )}
 
           {projectId !== null && (
             <FactoryOptInField

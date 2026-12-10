@@ -60,6 +60,13 @@ export interface ProjectConfig {
    */
   base_branch?: string;
   /**
+   * MCP registry services new sessions start with (registry service ids). The
+   * composer seeds its MCP picker from them, and the server fills them into a
+   * create with an explicit `project_id` that names none, dropping any the
+   * registry no longer offers. Unset or empty = the user's last picks.
+   */
+  mcp_services?: string[];
+  /**
    * Default model for new sessions when the default agent is a native coding
    * harness with a model choice (e.g. Claude Code's version-agnostic "opus"
    * alias, or a Codex model id resolved on the host). Only meaningful

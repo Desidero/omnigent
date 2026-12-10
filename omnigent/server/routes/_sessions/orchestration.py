@@ -14183,12 +14183,21 @@ async def _create_session_from_existing_agent(
             # Only the start route's caller: an agent creating sessions itself is refused.
             source_session_id=identity_source_session_id,
             from_agent=request_from_agent(request),
+            mcp_registry=getattr(request.app.state, "mcp_registry", None),
         )
     else:
-        from omnigent.server.routes._session_create_validation import ProjectCreateResolution
+        from omnigent.server.routes._session_create_validation import (
+            ProjectCreateResolution,
+            without_unoffered_role_mcp_services,
+        )
 
         project_resolution = ProjectCreateResolution(
-            body=body,
+            body=without_unoffered_role_mcp_services(
+                body,
+                getattr(request.app.state, "mcp_registry", None),
+                user_id,
+                role_session.identity_id,
+            ),
             project_id=role_session.project_id,
             project_identity_id=role_session.identity_id,
         )
