@@ -366,6 +366,88 @@ async def test_non_http_failures_are_safe(registry, monkeypatch, caplog, error, 
     assert "private-" not in caplog.text + str(failure.value)
 
 
+def _use_upstream(monkeypatch, upstream) -> None:
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: client_type(transport=httpx.MockTransport(upstream), **kwargs),
+    )
+
+
+def _rpc_error_upstream(code: int, message: str):
+    """An MCP upstream that answers ``initialize`` with a JSON-RPC error."""
+
+    def upstream(request):
+        if request.method != "POST":
+            return httpx.Response(405)
+        rpc = json.loads(request.content)
+        error = {"code": code, "message": message, "data": None}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"], "error": error})
+
+    return upstream
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth", "hint"),
+    [
+        ("bearer", "Reconnect the account for this service"),
+        ("databricks", "Authorize this connection with the service (sign in to Databricks"),
+        ("none", "Ask the server operator"),
+    ],
+)
+async def test_jsonrpc_error_names_the_service_message_and_an_auth_hint(
+    db_uri, monkeypatch, caplog, auth, hint
+):
+    registry = McpRegistry(
+        McpRegistryConfig(services=[service(auth=auth)]), CredentialStore(db_uri, _FakeCipher())
+    )
+    monkeypatch.setattr(registry, "token", AsyncMock(return_value="private-token-secret"))
+    message = (
+        "BAD_REQUEST: The OAuth token exchange failed with HTTP status code 400 Bad Request. "
+        "The returned server response is: Map(error -> invalid_grant)"
+    )
+    _use_upstream(monkeypatch, _rpc_error_upstream(-32603, message))
+    with pytest.raises(McpUpstreamError) as failure:
+        await registry.execute("tracker", "alice", SimpleNamespace())
+    assert failure.value.kind == "rpc"
+    assert failure.value.rpc_code == -32603
+    assert str(failure.value).startswith(
+        f"MCP service returned an error (JSON-RPC -32603): {message}. {hint}"
+    )
+    assert "failure=rpc http_status=None rpc_code=-32603" in caplog.text
+    assert "invalid_grant" not in caplog.text
+    assert "private-" not in caplog.text + str(failure.value)
+
+
+@pytest.mark.asyncio
+async def test_jsonrpc_error_message_is_trimmed_and_credential_values_are_removed(
+    registry, monkeypatch
+):
+    monkeypatch.setattr(registry, "token", AsyncMock(return_value="short-private"))
+    message = (
+        "Method not found\nwith Bearer private-1 access_token=private-2 "
+        '"refresh_token": "private-3" eyJprivate.eyJ4.sig code=private-4&x '
+        + "A" * 48
+        + " tail 'short-private' "
+        + "word " * 100
+    )
+    _use_upstream(monkeypatch, _rpc_error_upstream(-32601, message))
+    with pytest.raises(McpUpstreamError) as failure:
+        await registry.execute("tracker", "alice", SimpleNamespace())
+    detail = str(failure.value)
+    assert detail.startswith(
+        "MCP service returned an error (JSON-RPC -32601): Method not found with Bearer "
+        '[redacted] access_token=[redacted] "refresh_token": "[redacted]" [redacted] '
+        "code=[redacted]&x [redacted] tail '[redacted]' word"
+    )
+    assert "private" not in detail
+    assert "A" * 40 not in detail
+    assert "…" in detail and len(detail) < 400
+    assert "Reconnect" not in detail
+
+
 @pytest.mark.asyncio
 async def test_connection_test_preserves_safe_upstream_diagnosis(registry, monkeypatch):
     app = FastAPI()

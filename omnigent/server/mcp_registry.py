@@ -9,6 +9,7 @@ import hashlib
 import logging
 import math
 import os
+import re
 import secrets
 import ssl
 import time
@@ -22,6 +23,7 @@ import httpx
 import yaml
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import McpError
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from omnigent.entities import ProviderConnection
@@ -48,13 +50,73 @@ async def _tls_context() -> ssl.SSLContext:
 class McpUpstreamError(ConnectionError):
     """Credential-safe diagnosis of an upstream request failure."""
 
-    def __init__(self, message: str, *, kind: str, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str,
+        status_code: int | None = None,
+        rpc_code: int | None = None,
+    ) -> None:
         super().__init__(message + " The operation was not retried.")
         self.kind = kind
         self.status_code = status_code
+        self.rpc_code = rpc_code
 
 
-def _upstream_error(exc: Exception) -> McpUpstreamError:
+_RPC_MESSAGE_LIMIT = 300
+# Credential-shaped values a service might echo back in its error message.
+_SECRET_IN_MESSAGE = re.compile(
+    r"(?i)(\bbearer\s+|\b(?:access_token|refresh_token|id_token|client_secret|password)"
+    r"[\"']?\s*[:=]\s*[\"']?|\bcode=)[^\s\"'&,;)}]+"
+    r"|\beyJ[\w-]+\.[\w-]+\.[\w-]*"
+    r"|[A-Za-z0-9_\-+/=]{40,}"
+)
+_AUTH_FAILURE = re.compile(
+    r"(?i)invalid_grant|invalid_token|token exchange|unauthori[sz]ed|not authori[sz]ed"
+    r"|access_denied|consent_required|login_required|interaction_required"
+)
+_PROVIDER_NAMES = {"github": "GitHub", "databricks": "Databricks"}
+
+
+def _auth_hint(auth: str) -> str:
+    """What the user can do when a service says it could not use their credential."""
+    if auth == "none":
+        return "Ask the server operator to check the service's own credentials."
+    if auth in _PROVIDER_NAMES:
+        return (
+            "Authorize this connection with the service (sign in to "
+            f"{_PROVIDER_NAMES[auth]} again if that sign-in lapsed), then try again."
+        )
+    return "Reconnect the account for this service, then try again."
+
+
+def _rpc_message(message: str, credential: str | None) -> str:
+    """A service's JSON-RPC error message, on one line, without credential-shaped values."""
+    if credential:
+        message = message.replace(credential, "[redacted]")
+    text = " ".join(_SECRET_IN_MESSAGE.sub(_redact, message).split())
+    if len(text) > _RPC_MESSAGE_LIMIT:
+        text = text[: _RPC_MESSAGE_LIMIT - 1].rstrip() + "…"
+    return text or "no message"
+
+
+def _redact(match: re.Match[str]) -> str:
+    return f"{match.group(1)}[redacted]" if match.group(1) else "[redacted]"
+
+
+def _rpc_error(error: McpError, auth: str, credential: str | None) -> McpUpstreamError:
+    code = error.error.code
+    message = _rpc_message(error.error.message, credential).rstrip(".")
+    detail = f"MCP service returned an error (JSON-RPC {code}): {message}."
+    if _AUTH_FAILURE.search(error.error.message):
+        detail = f"{detail} {_auth_hint(auth)}"
+    return McpUpstreamError(detail, kind="rpc", rpc_code=code)
+
+
+def _upstream_error(
+    exc: Exception, auth: str = "none", credential: str | None = None
+) -> McpUpstreamError:
     # MCP's task groups wrap HTTP failures, sometimes alongside closed-stream errors.
     errors = [exc]
     for error in errors:
@@ -76,6 +138,9 @@ def _upstream_error(exc: Exception) -> McpUpstreamError:
                 "Check service configuration and availability.",
             )
             return McpUpstreamError(detail, kind="http", status_code=status)
+    for error in errors:
+        if isinstance(error, McpError):
+            return _rpc_error(error, auth, credential)
     if any(isinstance(error, (TimeoutError, httpx.TimeoutException)) for error in errors):
         return McpUpstreamError("MCP request timed out; completion is unknown.", kind="timeout")
     if any(isinstance(error, httpx.RequestError) for error in errors):
@@ -382,13 +447,15 @@ class McpRegistry:
         except ConnectionError:
             raise
         except Exception as exc:  # noqa: BLE001 — transport errors may contain credentials
-            failure = _upstream_error(exc)
+            failure = _upstream_error(exc, service.auth, token)
             _logger.warning(
-                "Registry MCP request failed service=%s tool=%s failure=%s http_status=%s",
+                "Registry MCP request failed service=%s tool=%s failure=%s http_status=%s "
+                "rpc_code=%s",
                 service.id,
                 tool or "tools/list",
                 failure.kind,
                 failure.status_code,
+                failure.rpc_code,
             )
             raise failure from None
 

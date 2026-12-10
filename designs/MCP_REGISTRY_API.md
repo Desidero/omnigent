@@ -120,6 +120,17 @@ return 400; the test endpoint returns 400 for missing/invalid connection state a
 use either FastAPI `{"detail": ...}` or the existing application
 `{"error": {"code": ..., "message": ...}}` envelope.
 
+When the service answers with a JSON-RPC error, the test's `detail` (and the
+error an agent's tool call returns) names its code and message: the message on
+one line, cut to 300 characters, with the request's own credential, bearer
+tokens, JWTs, `access_token`-style values and other long opaque strings replaced
+by `[redacted]`. A message that looks like an authorization failure
+(`invalid_grant`, `invalid_token`, a failed token exchange, `unauthorized`,
+`consent_required` and similar) adds what to do for the service's `auth`:
+reconnect a `bearer`/`oauth` account, authorize the connection with the service
+or sign in to GitHub/Databricks again, or, for `auth: none`, ask the operator.
+The server log records `failure=rpc` and the code, not the message.
+
 ## Select services for a session
 
 Add `mcp_registry_services` to the existing `POST /v1/sessions` JSON request:
