@@ -253,7 +253,11 @@ class DatabricksSandboxLauncher(SandboxLauncher):
 
     @property
     def capabilities(self) -> SandboxCapabilities:
-        """Managed launch + resume + terminate + non-PTY streaming exec."""
+        """Managed launch + resume + terminate + non-PTY streaming exec.
+
+        ``multi_repo``: several repositories clone as siblings under
+        ``$HOME/workspace``, which survives a stop, so a wake keeps them.
+        """
         return SandboxCapabilities(
             cli_bootstrap=self.supports_cli_bootstrap,
             managed_launch=True,
@@ -263,6 +267,7 @@ class DatabricksSandboxLauncher(SandboxLauncher):
             file_copy=True,
             streaming_exec=True,
             foreground_exec=True,
+            multi_repo=True,
             git_clone_options=True,
         )
 
