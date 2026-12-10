@@ -2196,6 +2196,154 @@ async def test_claude_session_snapshot_loads_launch_time_model_aliases(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sandbox_provider", "provider_catalog", "expected"),
+    [
+        ("databricks", object(), ["opus", "sonnet_5", "system.ai.claude-haiku-4-5"]),
+        ("databricks", None, ["opus", "sonnet_5", "system.ai.claude-haiku-4-5", "kimi-k3"]),
+        (None, object(), ["opus", "sonnet_5", "system.ai.claude-haiku-4-5", "kimi-k3"]),
+    ],
+    ids=["default-models-sandbox", "sandbox-without-default-models", "external-host"],
+)
+async def test_claude_session_snapshot_offers_only_claude_rows_behind_a_sandbox_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+    sandbox_provider: str | None,
+    provider_catalog: object | None,
+    expected: list[str],
+) -> None:
+    """A default-models sandbox's Claude Code picker drops gateway models it cannot run."""
+    from omnigent.server.routes import sessions as _mod
+    from omnigent.server.routes._sessions import orchestration
+
+    session_id = "conv_claude_sandbox_options"
+    _mod._session_status_cache.clear()
+    _mod._model_options_cache.clear()
+    _mod._model_options_cache[session_id] = [
+        {"id": "opus", "model": "system.ai.claude-opus-5-5[1m]"},
+        {"id": "sonnet_5"},
+        {"id": "system.ai.claude-haiku-4-5"},
+        {"id": "kimi-k3", "model": "system.ai.kimi-k3"},
+    ]
+    monkeypatch.setattr("omnigent.runtime.get_runner_client", lambda: None)
+    monkeypatch.setattr("omnigent.runtime.get_runner_router", lambda: None)
+    monkeypatch.setattr(orchestration, "host_resume_supported", lambda host, config: True)
+    conv = Conversation(
+        id=session_id,
+        created_at=1,
+        updated_at=1,
+        root_conversation_id=session_id,
+        agent_id="ag_test",
+        host_id="host_1",
+        labels={
+            _mod._CLAUDE_NATIVE_WRAPPER_LABEL_KEY: _mod._CLAUDE_NATIVE_WRAPPER_LABEL_VALUE,
+        },
+    )
+    conv_store = _ConversationStore(
+        [_message_item("item_1", "hi")],
+        conversations={session_id: conv},
+    )
+
+    class _HostStore:
+        def get_host(self, host_id: str) -> object:
+            return SimpleNamespace(host_id=host_id, sandbox_provider=sandbox_provider)
+
+    target = SimpleNamespace(
+        managed_launch_supported=True,
+        host_config=None,
+        model_discovery={},
+        default_model_options=provider_catalog,
+    )
+
+    try:
+        snapshot = await _get_session_snapshot(
+            conv_store,  # type: ignore[arg-type]
+            session_id,
+            conversation=conv,
+            host_store=_HostStore(),  # type: ignore[arg-type]
+            sandbox_config=SimpleNamespace(for_provider=lambda _provider: target),  # type: ignore[arg-type]
+        )
+    finally:
+        _mod._model_options_cache.clear()
+
+    assert [m.id for m in snapshot.model_options] == expected
+
+
+@pytest.mark.asyncio
+async def test_claude_child_snapshot_filters_rows_on_its_inherited_sandbox_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A child without its own host, read where only the app state holds the stores."""
+    from omnigent.server import session_families
+    from omnigent.server.routes import sessions as _mod
+    from omnigent.server.routes._sessions import orchestration
+
+    parent_id, child_id = "conv_claude_parent", "conv_claude_child"
+    _mod._session_status_cache.clear()
+    _mod._model_options_cache.clear()
+    _mod._model_options_cache[child_id] = [
+        {"id": "opus", "model": "system.ai.claude-opus-5-5[1m]"},
+        {"id": "kimi-k3", "model": "system.ai.kimi-k3"},
+    ]
+    monkeypatch.setattr("omnigent.runtime.get_runner_client", lambda: None)
+    monkeypatch.setattr("omnigent.runtime.get_runner_router", lambda: None)
+    monkeypatch.setattr(session_families, "project_families", lambda *_args: ({}, {}))
+    monkeypatch.setattr(orchestration, "session_inputs", lambda _app: None)
+    labels = {_mod._CLAUDE_NATIVE_WRAPPER_LABEL_KEY: _mod._CLAUDE_NATIVE_WRAPPER_LABEL_VALUE}
+    parent = Conversation(
+        id=parent_id,
+        created_at=1,
+        updated_at=1,
+        root_conversation_id=parent_id,
+        agent_id="ag_test",
+        host_id="host_1",
+        labels=labels,
+    )
+    child = Conversation(
+        id=child_id,
+        created_at=1,
+        updated_at=1,
+        root_conversation_id=parent_id,
+        parent_conversation_id=parent_id,
+        agent_id="ag_test",
+        kind="sub_agent",
+        labels=labels,
+    )
+    conv_store = _ConversationStore(
+        [_message_item("item_1", "hi")],
+        conversations={parent_id: parent, child_id: child},
+    )
+    target = SimpleNamespace(
+        managed_launch_supported=True,
+        host_config=None,
+        model_discovery={},
+        default_model_options=object(),
+    )
+    host_reads: list[str] = []
+
+    class _HostStore:
+        def get_host(self, host_id: str) -> object:
+            host_reads.append(host_id)
+            return SimpleNamespace(host_id=host_id, sandbox_provider="databricks")
+
+    state = SimpleNamespace(
+        host_store=_HostStore(),
+        sandbox_config=SimpleNamespace(for_provider=lambda _provider: target),
+    )
+    try:
+        snapshot = await _get_session_snapshot(
+            conv_store,  # type: ignore[arg-type]
+            child_id,
+            conversation=child,
+            request=SimpleNamespace(app=SimpleNamespace(state=state)),  # type: ignore[arg-type]
+        )
+    finally:
+        _mod._model_options_cache.clear()
+
+    assert host_reads == ["host_1"]
+    assert [m.id for m in snapshot.model_options] == ["opus"]
+
+
+@pytest.mark.asyncio
 async def test_session_snapshot_serves_pi_model_options_from_extension_push(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

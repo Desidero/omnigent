@@ -66,6 +66,7 @@ from omnigent.host.frames import (
     optional_str_bool_map,
     workspace_missing_message,
 )
+from omnigent.models.claude_model_vocabulary import claude_model_rows, names_claude_model
 from omnigent.onboarding.harness_install import (
     ui_credential_configurable_harnesses,
     ui_install_key,
@@ -89,7 +90,7 @@ from omnigent.server.host_registry import (
     HostRegistry,
     update_harness_accounts,
 )
-from omnigent.server.managed_hosts import parse_project_repository
+from omnigent.server.managed_hosts import host_lists_default_models, parse_project_repository
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._host_launch import (
     LAUNCH_TIMEOUT_ENV_VAR,
@@ -1224,10 +1225,11 @@ def create_hosts_router(
             raise _host_absent_error(host)
         _require_harness_setup_support(conn, "pre-launch model listing")
 
+        canonical_harness = canonicalize_harness(harness) or harness
         result = await _proxy_model_options(
             host_registry=host_registry,
             host_conn=conn,
-            harness=canonicalize_harness(harness) or harness,
+            harness=canonical_harness,
         )
         if result.get("status") != "ok":
             raise HTTPException(
@@ -1237,17 +1239,25 @@ def create_hosts_router(
         models = result.get("models")
         routable = result.get("routable_models")
         error = result.get("error")
+        model_rows = (
+            [model for model in models if isinstance(model, dict)]
+            if isinstance(models, list)
+            else []
+        )
+        # Every id the harness's endpoint routes: the picker names one
+        # row per model, while a launch takes an exact id.
+        routable_ids = (
+            [m for m in routable if isinstance(m, str)] if isinstance(routable, list) else []
+        )
+        if canonical_harness == "claude-native" and host_lists_default_models(
+            host, getattr(request.app.state, "sandbox_config", None)
+        ):
+            # The gateway's listing also names models Claude Code cannot run.
+            model_rows = claude_model_rows(model_rows)
+            routable_ids = [model for model in routable_ids if names_claude_model(model)]
         return HostModelOptionsResponse(
-            models=(
-                [model for model in models if isinstance(model, dict)]
-                if isinstance(models, list)
-                else []
-            ),
-            # Every id the harness's endpoint routes: the picker names one
-            # row per model, while a launch takes an exact id.
-            routable_models=(
-                [m for m in routable if isinstance(m, str)] if isinstance(routable, list) else []
-            ),
+            models=model_rows,
+            routable_models=routable_ids,
             error=error if isinstance(error, str) and error else None,
         )
 
