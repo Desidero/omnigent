@@ -2,7 +2,7 @@
 // Managers change how its sessions think and spend; only the owner changes
 // what runs with their credentials and where, and no mode that skips approval.
 
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -16,7 +16,11 @@ import {
 import { useProjectConfig } from "@/hooks/useConversations";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import type { ProjectIdentity } from "@/lib/factoryApi";
+import { isAbsoluteHostPath } from "@/hooks/useHostWorktrees";
+import { useHosts } from "@/hooks/useHosts";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
+import { sandboxOptionLabel } from "@/lib/capabilities";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { CLAUDE_NATIVE_PERMISSION_MODES } from "@/lib/claudePermissionMode";
 import {
   AGY_NATIVE_SKIP_MODES,
@@ -29,13 +33,14 @@ import {
   nativePermissionOptions,
 } from "@/lib/nativeHarnessModes";
 import { BRAIN_HARNESS_LABELS, useFactoryRoleModes } from "@/lib/agentLabels";
-import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isSubagentRoutingSession } from "@/components/CostRoutingControl";
 import {
   nativeCodingAgentForHarness,
   nativeCodingAgentForAvailableAgent,
 } from "@/lib/nativeCodingAgents";
+import { SANDBOX_HOST_CHOICE } from "@/lib/hostPreferences";
 import { cn } from "@/lib/utils";
+import { WorkspacePickerDialog } from "@/shell/WorkspacePickerDialog";
 
 export type SessionOverrides = Record<string, unknown>;
 
@@ -126,11 +131,34 @@ function withOverride(overrides: SessionOverrides, key: string, value: unknown):
 /** Normalize free-text settings at submission, including keyboard submission without blur. */
 export function normalizedOverrides(overrides: SessionOverrides): SessionOverrides {
   let normalized = overrides;
-  for (const key of ["model", "effort"]) {
+  for (const key of ["model", "effort", "workspace"]) {
     if (typeof overrides[key] === "string")
       normalized = withOverride(normalized, key, overrides[key].trim());
   }
   return normalized;
+}
+
+/** The connected host a role's own placement names, or null for the project's host or a sandbox. */
+function ownHost(overrides: SessionOverrides): string | null {
+  const hostId = overrides.host_id;
+  return typeof hostId === "string" && hostId && hostId !== SANDBOX_HOST_CHOICE ? hostId : null;
+}
+
+/** A role's own host and the folder on it: one choice, saved and refreshed together. */
+export const PLACEMENT_OVERRIDE_KEYS = ["host_id", "workspace"];
+
+/**
+ * Whether *overrides* move the role onto a connected host, away from *saved*, without an
+ * absolute folder there. A saved host without a folder takes the project's, so it stays as is.
+ */
+export function placementIncomplete(
+  overrides: SessionOverrides,
+  saved: SessionOverrides = {},
+): boolean {
+  if (ownHost(overrides) === null) return false;
+  if (PLACEMENT_OVERRIDE_KEYS.every((key) => overrides[key] === saved[key])) return false;
+  const workspace = typeof overrides.workspace === "string" ? overrides.workspace.trim() : "";
+  return !isAbsoluteHostPath(workspace);
 }
 
 /** Whether two overlays hold the same settings, whatever their key order. */
@@ -192,6 +220,7 @@ export function IdentitySessionSettings({
   owner,
   canEdit,
   className,
+  savedOverrides,
 }: {
   projectId: string;
   overrides: SessionOverrides;
@@ -205,6 +234,8 @@ export function IdentitySessionSettings({
   owner: boolean;
   canEdit: boolean;
   className?: string;
+  /** The role's stored overlay, or none for a role not created yet. */
+  savedOverrides?: SessionOverrides;
 }) {
   const info = useServerInfo();
   const project = useProjectConfig(owner ? projectId : null);
@@ -345,6 +376,7 @@ export function IdentitySessionSettings({
           canEdit={canEdit}
           modelFields={modelFields}
           routingFields={routingFields}
+          savedOverrides={savedOverrides ?? {}}
         />
       )}
     </fieldset>
@@ -493,6 +525,7 @@ function OwnerSettings({
   canEdit,
   modelFields,
   routingFields,
+  savedOverrides,
 }: {
   permission?: IdentityPermissionView;
   ownerSet: string[];
@@ -505,6 +538,7 @@ function OwnerSettings({
   canEdit: boolean;
   modelFields: ReactNode;
   routingFields: (harness: string) => ReactNode;
+  savedOverrides: SessionOverrides;
 }) {
   const projectConfig = project.data;
   const roleModes = useFactoryRoleModes();
@@ -598,8 +632,14 @@ function OwnerSettings({
   }
   const canRemoveMode =
     APPROVAL_SKIPPING_MODES.has(mode) || unsupportedMode || (resolved && modes.length === 0);
+  // Host and its folder have their own controls; a folder without a host stays listed.
+  const placed = ownHost(overrides) !== null;
   const others = OWNER_ONLY_OVERRIDE_KEYS.filter(
-    (key) => (key !== "permission_mode" || canRemoveMode) && key in overrides,
+    (key) =>
+      (key !== "permission_mode" || canRemoveMode) &&
+      key !== "host_id" &&
+      (key !== "workspace" || !placed) &&
+      key in overrides,
   );
   function chooseAgent(next: string) {
     if (!resolved || !agentSelectionSupported) return;
@@ -655,6 +695,12 @@ function OwnerSettings({
             harness}
         </p>
       )}
+      <HostSetting
+        overrides={overrides}
+        savedOverrides={savedOverrides}
+        onChange={onChange}
+        canEdit={canEdit}
+      />
       {!agentSelectionSupported && (
         <p className="text-muted-foreground">Agent selection is unavailable on this server.</p>
       )}
@@ -698,6 +744,101 @@ function OwnerSettings({
             </li>
           ))}
         </ul>
+      )}
+    </div>
+  );
+}
+
+/** Where the role's sessions run: the project's host, a new sandbox, or one of the owner's hosts. */
+function HostSetting({
+  overrides,
+  savedOverrides,
+  onChange,
+  canEdit,
+}: {
+  overrides: SessionOverrides;
+  savedOverrides: SessionOverrides;
+  onChange: (next: SessionOverrides) => void;
+  canEdit: boolean;
+}) {
+  const [browsing, setBrowsing] = useState(false);
+  const hosts = useHosts();
+  const info = useServerInfo();
+  const sandboxes = info !== "loading" && info.managed_sandboxes_enabled;
+  const stored = typeof overrides.host_id === "string" ? overrides.host_id : "";
+  const hostId = ownHost(overrides);
+  const online = (hosts.data ?? []).filter((host) => host.status === "online");
+  const options = [
+    { value: INHERIT, label: "Project default" },
+    ...(sandboxes || stored === SANDBOX_HOST_CHOICE
+      ? [
+          {
+            value: SANDBOX_HOST_CHOICE,
+            label: sandboxOptionLabel(info !== "loading" ? info.sandbox_provider : null),
+          },
+        ]
+      : []),
+    ...online.map((host) => ({ value: host.host_id, label: host.name })),
+  ];
+  if (hostId && !online.some((host) => host.host_id === hostId)) {
+    const known = hosts.data?.find((host) => host.host_id === hostId);
+    options.push({ value: hostId, label: `${known?.name ?? hostId} (offline)` });
+  }
+  const workspace = typeof overrides.workspace === "string" ? overrides.workspace : "";
+  const setWorkspace = (next: string) => onChange(withOverride(overrides, "workspace", next));
+  // Only an online host can be browsed; any host takes a typed path.
+  const browsable = hostId !== null && online.some((host) => host.host_id === hostId);
+  // A folder belongs to one host, so it goes when the host changes.
+  const chooseHost = (next: string) =>
+    onChange(withOverride(withOverride(overrides, "workspace", undefined), "host_id", next));
+  return (
+    <div className="grid gap-3 sm:grid-cols-2">
+      <SettingSelect
+        label="Host"
+        value={stored}
+        disabled={!canEdit}
+        onChange={(next) => {
+          if (next !== stored) chooseHost(next);
+        }}
+        options={options}
+      />
+      {hostId && (
+        <div className="flex flex-col gap-1">
+          <span>Folder</span>
+          <div className="flex gap-2">
+            <Input
+              aria-label="Folder"
+              value={workspace}
+              readOnly={!canEdit}
+              placeholder="/absolute/path on the host"
+              onChange={(event) => setWorkspace(event.target.value)}
+              onBlur={() => {
+                if (canEdit && workspace !== workspace.trim()) setWorkspace(workspace.trim());
+              }}
+            />
+            {browsable && canEdit && (
+              <Button type="button" variant="outline" onClick={() => setBrowsing(true)}>
+                Browse…
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+      {browsable && hostId && (
+        <WorkspacePickerDialog
+          open={browsing}
+          onOpenChange={setBrowsing}
+          hostId={hostId}
+          initialPath={workspace}
+          title="Select the role’s folder"
+          description="Choose the folder this role works in on the host."
+          onConfirm={setWorkspace}
+        />
+      )}
+      {placementIncomplete(overrides, savedOverrides) && (
+        <p role="alert" className="text-destructive sm:col-span-2">
+          Enter an absolute folder on this host to save the role’s host.
+        </p>
       )}
     </div>
   );

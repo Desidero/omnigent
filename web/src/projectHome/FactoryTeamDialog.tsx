@@ -60,6 +60,8 @@ import {
   IdentitySessionSettings,
   sameOverrides,
   normalizedOverrides,
+  placementIncomplete,
+  PLACEMENT_OVERRIDE_KEYS,
   type SessionOverrides,
 } from "./FactoryIdentitySettings";
 import { FactoryIdentityPlacement } from "./FactoryIdentityPlacement";
@@ -738,6 +740,7 @@ function NewMemberForm({
   const [agentId, setAgentId] = useState<string | null>(null);
   const submittedOverrides = normalizedOverrides(overrides);
   const tooLarge = instructionsTooLong(instructions);
+  const incomplete = placementIncomplete(overrides);
   const create = useMutation({
     mutationFn: () =>
       createIdentity(projectId, {
@@ -756,7 +759,7 @@ function NewMemberForm({
   });
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (!create.isPending && name.trim() && !tooLarge) create.mutate();
+    if (!create.isPending && name.trim() && !tooLarge && !incomplete) create.mutate();
   }
   return (
     <form onSubmit={submit} className="flex flex-col gap-3">
@@ -797,7 +800,7 @@ function NewMemberForm({
           type="submit"
           size="sm"
           loading={create.isPending}
-          disabled={!name.trim() || tooLarge}
+          disabled={!name.trim() || tooLarge || incomplete}
         >
           Add member
         </Button>
@@ -1005,13 +1008,15 @@ function refreshedOverrides(
 ): SessionOverrides {
   const comparableDraft = normalizedOverrides(draft);
   const comparableBaseline = normalizedOverrides(baseline);
+  const changed = (key: string) =>
+    JSON.stringify(comparableDraft[key]) !== JSON.stringify(comparableBaseline[key]);
+  // A folder belongs to its host, so a local change to either keeps both.
+  const placementChanged = PLACEMENT_OVERRIDE_KEYS.some(changed);
   const keys = new Set([...Object.keys(latest), ...Object.keys(draft), ...Object.keys(baseline)]);
   return Object.fromEntries(
     [...keys].flatMap((key) => {
-      const source =
-        JSON.stringify(comparableDraft[key]) === JSON.stringify(comparableBaseline[key])
-          ? latest
-          : draft;
+      const local = PLACEMENT_OVERRIDE_KEYS.includes(key) ? placementChanged : changed(key);
+      const source = local ? draft : latest;
       return key in source ? [[key, source[key]]] : [];
     }),
   );
@@ -1068,6 +1073,9 @@ function IdentityPane({
     edit.session_overrides !== undefined &&
     typeof overrides.permission_mode === "string" &&
     APPROVAL_SKIPPING_MODES.has(overrides.permission_mode);
+  const incompletePlacement =
+    edit.session_overrides !== undefined &&
+    placementIncomplete(overrides, identity.session_overrides);
   const tooLarge = instructionsTooLong(instructions);
   // The agent the role itself was given — the copy of the project's default,
   // whose id the role derives — is no choice at all, so it reads as the
@@ -1104,6 +1112,7 @@ function IdentityPane({
     if (
       canStartWrite() &&
       !blockedSettings &&
+      !incompletePlacement &&
       !tooLarge &&
       Object.keys(edit).length > 0 &&
       name.trim()
@@ -1175,6 +1184,7 @@ function IdentityPane({
             owner={access.owner}
             canEdit={canEdit && !busy}
             className="border-0 p-0"
+            savedOverrides={identity.session_overrides}
           />
         </AgentAndModel>
         {identity.retired && (
@@ -1218,6 +1228,11 @@ function IdentityPane({
             An agent created this role, so agents can edit it too.
           </p>
         )}
+        {incompletePlacement && !blockedSettings && !settingsOpen && (
+          <p className="text-sm text-muted-foreground">
+            Enter the role’s folder under Agent & model to save its host.
+          </p>
+        )}
         {blockedSettings && !settingsOpen && (
           <p className="text-sm text-muted-foreground">
             {access.owner
@@ -1234,6 +1249,7 @@ function IdentityPane({
               disabled={
                 busy ||
                 blockedSettings ||
+                incompletePlacement ||
                 tooLarge ||
                 Object.keys(edit).length === 0 ||
                 !name.trim()
