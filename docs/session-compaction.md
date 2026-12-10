@@ -3,8 +3,19 @@
 Coding harnesses compact their own context when a conversation approaches the
 model's context window: older messages are summarized into a single
 continuation summary, and the live agent resumes from that summary rather than
-from the full transcript. This note covers how compaction affects **importing**
-a local harness session into Omnigent.
+from the full transcript. This note covers how Omnigent keeps Claude Code's
+automatic compaction on, and how compaction affects **importing** a local
+harness session into Omnigent.
+
+## Automatic compaction in Claude Code
+
+Omnigent launches Claude Code, for both claude-sdk and claude-native sessions,
+with `autoCompactEnabled: true` in its `--settings` flag settings. Those outrank
+user, project and local settings, so an `autoCompactEnabled: false` there does
+not apply inside Omnigent: otherwise a full context refuses every turn until
+someone runs `/compact`, which an unattended run never does. To keep
+auto-compaction off, set `DISABLE_AUTO_COMPACT=1` in the environment Claude Code
+starts with, or turn it off in managed policy; both still take precedence.
 
 ## The compaction boundary
 
