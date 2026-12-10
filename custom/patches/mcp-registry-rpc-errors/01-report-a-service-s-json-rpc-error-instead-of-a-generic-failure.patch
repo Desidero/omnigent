@@ -1,0 +1,279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Thu, 10 Dec 2026 18:19:15 +0000
+Subject: [PATCH] fix(mcp-registry): report a service's JSON-RPC error instead
+ of a generic failure
+
+When a registry MCP service answers a request with a JSON-RPC error, the
+SDK raises McpError. _upstream_error recognised only HTTP status errors,
+timeouts and transport errors, so the error fell through as "unexpected":
+Test connection showed "MCP request failed. Ask the server operator to
+check diagnostics.", an agent's tool call got the same text, and the log
+said failure=unexpected. The service's own message, which often says what
+to fix (for example that its OAuth token exchange failed with
+invalid_grant because the user has not authorized the connection), was
+dropped.
+
+McpError now maps to kind "rpc" with the code and the service's message:
+on one line, cut to 300 characters, with the request's own credential,
+bearer tokens, JWTs, access_token-style values and long opaque strings
+redacted. A message that looks like an authorization failure
+(invalid_grant, invalid_token, a failed token exchange, unauthorized,
+consent_required, ...) gets a hint for the service's auth mode:
+reconnect a bearer/oauth account, authorize the connection or sign in to
+GitHub/Databricks again, or ask the operator for auth: none. The warning
+log records failure=rpc and the code, not the message.
+
+Not upstream yet: proposed from fix/mcp-registry-rpc-errors; drop this copy once it merges.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ designs/MCP_REGISTRY_API.md       | 11 +++++
+ omnigent/server/mcp_registry.py   | 73 +++++++++++++++++++++++++--
+ tests/server/test_mcp_registry.py | 82 +++++++++++++++++++++++++++++++
+ 3 files changed, 162 insertions(+), 4 deletions(-)
+
+diff --git a/designs/MCP_REGISTRY_API.md b/designs/MCP_REGISTRY_API.md
+index 381415f221acec4aac41f7a97c338d935391f4b6..c368b1292ccd9d818e5b89cdfc4fb6726eb4f083 100644
+--- a/designs/MCP_REGISTRY_API.md
++++ b/designs/MCP_REGISTRY_API.md
+@@ -141,6 +141,17 @@ account, a refused refresh, or HTTP 401 from the service), the body is
+ use either FastAPI `{"detail": ...}` or the existing application
+ `{"error": {"code": ..., "message": ...}}` envelope.
+ 
++When the service answers with a JSON-RPC error, the test's `detail` (and the
++error an agent's tool call returns) names its code and message: the message on
++one line, cut to 300 characters, with the request's own credential, bearer
++tokens, JWTs, `access_token`-style values and other long opaque strings replaced
++by `[redacted]`. A message that looks like an authorization failure
++(`invalid_grant`, `invalid_token`, a failed token exchange, `unauthorized`,
++`consent_required` and similar) adds what to do for the service's `auth`:
++reconnect a `bearer`/`oauth` account, authorize the connection with the service
++or sign in to GitHub/Databricks again, or, for `auth: none`, ask the operator.
++The server log records `failure=rpc` and the code, not the message.
++
+ ## Select services for a session
+ 
+ Add `mcp_registry_services` to the existing `POST /v1/sessions` JSON request:
+diff --git a/omnigent/server/mcp_registry.py b/omnigent/server/mcp_registry.py
+index 20350e4ea5cd7a8fcb250d71b83fe94ba2e56a15..c826364f8b4756ceea7080495ea91a7b575407c0 100644
+--- a/omnigent/server/mcp_registry.py
++++ b/omnigent/server/mcp_registry.py
+@@ -9,6 +9,7 @@ import hashlib
+ import logging
+ import math
+ import os
++import re
+ import secrets
+ import ssl
+ import time
+@@ -22,6 +23,7 @@ import httpx
+ import yaml
+ from mcp import ClientSession
+ from mcp.client.streamable_http import streamable_http_client
++from mcp.shared.exceptions import McpError
+ from pydantic import BaseModel, ConfigDict, Field, model_validator
+ 
+ from omnigent.entities import ProviderConnection
+@@ -48,10 +50,18 @@ async def _tls_context() -> ssl.SSLContext:
+ class McpUpstreamError(ConnectionError):
+     """Credential-safe diagnosis of an upstream request failure."""
+ 
+-    def __init__(self, message: str, *, kind: str, status_code: int | None = None) -> None:
++    def __init__(
++        self,
++        message: str,
++        *,
++        kind: str,
++        status_code: int | None = None,
++        rpc_code: int | None = None,
++    ) -> None:
+         super().__init__(message + " The operation was not retried.")
+         self.kind = kind
+         self.status_code = status_code
++        self.rpc_code = rpc_code
+ 
+ 
+ class McpSignInRequired(ConnectionError):
+@@ -66,8 +76,58 @@ _PROVIDER_LABELS = {"github": "GitHub", "databricks": "Databricks"}
+ # Bounds the token refresh a status check may make, so one slow provider cannot stall the catalog.
+ _STATUS_CHECK_TIMEOUT_S = 15
+ 
++_RPC_MESSAGE_LIMIT = 300
++# Credential-shaped values a service might echo back in its error message.
++_SECRET_IN_MESSAGE = re.compile(
++    r"(?i)(\bbearer\s+|\b(?:access_token|refresh_token|id_token|client_secret|password)"
++    r"[\"']?\s*[:=]\s*[\"']?|\bcode=)[^\s\"'&,;)}]+"
++    r"|\beyJ[\w-]+\.[\w-]+\.[\w-]*"
++    r"|[A-Za-z0-9_\-+/=]{40,}"
++)
++_AUTH_FAILURE = re.compile(
++    r"(?i)invalid_grant|invalid_token|token exchange|unauthori[sz]ed|not authori[sz]ed"
++    r"|access_denied|consent_required|login_required|interaction_required"
++)
++
++
++def _auth_hint(auth: str) -> str:
++    """What the user can do when a service says it could not use their credential."""
++    if auth == "none":
++        return "Ask the server operator to check the service's own credentials."
++    if auth in _PROVIDER_LABELS:
++        return (
++            "Authorize this connection with the service (sign in to "
++            f"{_PROVIDER_LABELS[auth]} again if that sign-in lapsed), then try again."
++        )
++    return "Reconnect the account for this service, then try again."
++
++
++def _rpc_message(message: str, credential: str | None) -> str:
++    """A service's JSON-RPC error message, on one line, without credential-shaped values."""
++    if credential:
++        message = message.replace(credential, "[redacted]")
++    text = " ".join(_SECRET_IN_MESSAGE.sub(_redact, message).split())
++    if len(text) > _RPC_MESSAGE_LIMIT:
++        text = text[: _RPC_MESSAGE_LIMIT - 1].rstrip() + "…"
++    return text or "no message"
++
+ 
+-def _upstream_error(exc: Exception) -> McpUpstreamError:
++def _redact(match: re.Match[str]) -> str:
++    return f"{match.group(1)}[redacted]" if match.group(1) else "[redacted]"
++
++
++def _rpc_error(error: McpError, auth: str, credential: str | None) -> McpUpstreamError:
++    code = error.error.code
++    message = _rpc_message(error.error.message, credential).rstrip(".")
++    detail = f"MCP service returned an error (JSON-RPC {code}): {message}."
++    if _AUTH_FAILURE.search(error.error.message):
++        detail = f"{detail} {_auth_hint(auth)}"
++    return McpUpstreamError(detail, kind="rpc", rpc_code=code)
++
++
++def _upstream_error(
++    exc: Exception, auth: str = "none", credential: str | None = None
++) -> McpUpstreamError:
+     # MCP's task groups wrap HTTP failures, sometimes alongside closed-stream errors.
+     errors = [exc]
+     for error in errors:
+@@ -89,6 +149,9 @@ def _upstream_error(exc: Exception) -> McpUpstreamError:
+                 "Check service configuration and availability.",
+             )
+             return McpUpstreamError(detail, kind="http", status_code=status)
++    for error in errors:
++        if isinstance(error, McpError):
++            return _rpc_error(error, auth, credential)
+     if any(isinstance(error, (TimeoutError, httpx.TimeoutException)) for error in errors):
+         return McpUpstreamError("MCP request timed out; completion is unknown.", kind="timeout")
+     if any(isinstance(error, httpx.RequestError) for error in errors):
+@@ -462,13 +525,15 @@ class McpRegistry:
+         except ConnectionError:
+             raise
+         except Exception as exc:  # noqa: BLE001 — transport errors may contain credentials
+-            failure = _upstream_error(exc)
++            failure = _upstream_error(exc, service.auth, token)
+             _logger.warning(
+-                "Registry MCP request failed service=%s tool=%s failure=%s http_status=%s",
++                "Registry MCP request failed service=%s tool=%s failure=%s http_status=%s "
++                "rpc_code=%s",
+                 service.id,
+                 tool or "tools/list",
+                 failure.kind,
+                 failure.status_code,
++                failure.rpc_code,
+             )
+             raise failure from None
+ 
+diff --git a/tests/server/test_mcp_registry.py b/tests/server/test_mcp_registry.py
+index df1674aa65b124ed631daf05f66facbbc5d32932..b03bc46dd6ca34d9bed846746c470c7a9dd190e6 100644
+--- a/tests/server/test_mcp_registry.py
++++ b/tests/server/test_mcp_registry.py
+@@ -368,6 +368,88 @@ async def test_non_http_failures_are_safe(registry, monkeypatch, caplog, error,
+     assert "private-" not in caplog.text + str(failure.value)
+ 
+ 
++def _use_upstream(monkeypatch, upstream) -> None:
++    client_type = httpx.AsyncClient
++    monkeypatch.setattr(
++        httpx,
++        "AsyncClient",
++        lambda **kwargs: client_type(transport=httpx.MockTransport(upstream), **kwargs),
++    )
++
++
++def _rpc_error_upstream(code: int, message: str):
++    """An MCP upstream that answers ``initialize`` with a JSON-RPC error."""
++
++    def upstream(request):
++        if request.method != "POST":
++            return httpx.Response(405)
++        rpc = json.loads(request.content)
++        error = {"code": code, "message": message, "data": None}
++        return httpx.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"], "error": error})
++
++    return upstream
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    ("auth", "hint"),
++    [
++        ("bearer", "Reconnect the account for this service"),
++        ("databricks", "Authorize this connection with the service (sign in to Databricks"),
++        ("none", "Ask the server operator"),
++    ],
++)
++async def test_jsonrpc_error_names_the_service_message_and_an_auth_hint(
++    db_uri, monkeypatch, caplog, auth, hint
++):
++    registry = McpRegistry(
++        McpRegistryConfig(services=[service(auth=auth)]), CredentialStore(db_uri, _FakeCipher())
++    )
++    monkeypatch.setattr(registry, "token", AsyncMock(return_value="private-token-secret"))
++    message = (
++        "BAD_REQUEST: The OAuth token exchange failed with HTTP status code 400 Bad Request. "
++        "The returned server response is: Map(error -> invalid_grant)"
++    )
++    _use_upstream(monkeypatch, _rpc_error_upstream(-32603, message))
++    with pytest.raises(McpUpstreamError) as failure:
++        await registry.execute("tracker", "alice", SimpleNamespace())
++    assert failure.value.kind == "rpc"
++    assert failure.value.rpc_code == -32603
++    assert str(failure.value).startswith(
++        f"MCP service returned an error (JSON-RPC -32603): {message}. {hint}"
++    )
++    assert "failure=rpc http_status=None rpc_code=-32603" in caplog.text
++    assert "invalid_grant" not in caplog.text
++    assert "private-" not in caplog.text + str(failure.value)
++
++
++@pytest.mark.asyncio
++async def test_jsonrpc_error_message_is_trimmed_and_credential_values_are_removed(
++    registry, monkeypatch
++):
++    monkeypatch.setattr(registry, "token", AsyncMock(return_value="short-private"))
++    message = (
++        "Method not found\nwith Bearer private-1 access_token=private-2 "
++        '"refresh_token": "private-3" eyJprivate.eyJ4.sig code=private-4&x '
++        + "A" * 48
++        + " tail 'short-private' "
++        + "word " * 100
++    )
++    _use_upstream(monkeypatch, _rpc_error_upstream(-32601, message))
++    with pytest.raises(McpUpstreamError) as failure:
++        await registry.execute("tracker", "alice", SimpleNamespace())
++    detail = str(failure.value)
++    assert detail.startswith(
++        "MCP service returned an error (JSON-RPC -32601): Method not found with Bearer "
++        '[redacted] access_token=[redacted] "refresh_token": "[redacted]" [redacted] '
++        "code=[redacted]&x [redacted] tail '[redacted]' word"
++    )
++    assert "private" not in detail
++    assert "A" * 40 not in detail
++    assert "…" in detail and len(detail) < 400
++    assert "Reconnect" not in detail
++
++
+ @pytest.mark.asyncio
+ async def test_connection_test_preserves_safe_upstream_diagnosis(registry, monkeypatch):
+     app = FastAPI()

@@ -1,7 +1,12 @@
-# [Bug] MCP registry "Test connection" can outlast a reverse proxy's timeout and shows a false failure
+# [Bug] MCP registry "Test connection" waits the full timeout when a service answers a request with 202, and has no bound of its own
 
-In Settings → MCP, testing one registry service that is slow to answer leaves its card busy for up to the service's `timeout` (60 s by default, up to 300 s). The credential lookup and the session-close `DELETE` add to that. If a second service is tested meanwhile behind a reverse proxy with a 30–60 s request timeout, the second request can wait behind the first. The proxy then returns its own non-JSON 502/504, and the card shows "MCP registry request failed" even though the second service works.
+In Settings → MCP, **Test connection** on a registry service sometimes spins for the service's whole `timeout` (60 s by default, up to 300 s) and then fails with "MCP request timed out; completion is unknown."
 
-Code path: `POST /v1/mcp-registry/services/{id}/test` → `McpRegistry.execute`. `token()` runs before `asyncio.timeout(service.timeout)`, and the SDK's `terminate_on_close` `DELETE` uses the client's per-request timeout. `registryRequest` in `web/src/lib/mcpRegistry.ts` has no client timeout and maps any non-JSON error to the generic message.
+One case we traced: the only reply to `initialize` was HTTP 202 with no body, after about a second. A retry a minute later got the normal sequence (`initialize` 200, `notifications/initialized` 202, `tools/list` 200) and passed in under a second.
 
-Expected: a connection test answers within a bound shorter than common proxy timeouts. When the answer never arrives, the UI says the result is unknown rather than reporting a failure.
+Cause:
+
+- Streamable HTTP answers a JSON-RPC request with JSON or an event stream; 202 is only for notifications and responses. The MCP Python client (`mcp/client/streamable_http.py`, `_handle_post_request`) returns silently on a 202 to any POST, including a request, and then waits for a response that never arrives. `asyncio.timeout(service.timeout)` in `McpRegistry.execute` is the only bound.
+- More generally, `POST /v1/mcp-registry/services/{id}/test` has no bound shorter than the service's `timeout`. `token()` (a possible OAuth refresh) runs before that timeout starts, and the SDK's `terminate_on_close` `DELETE` can wait the client timeout again after discovery. `registryRequest` in `web/src/lib/mcpRegistry.ts` has no client timeout.
+
+Expected: a service that accepts a request without answering fails at once with a message that says so. Any other stall ends an interactive test within a short, fixed bound, and the UI says the result is unknown.
