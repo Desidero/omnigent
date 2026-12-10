@@ -1,6 +1,7 @@
 // Guards Factory Team editing, permissions and role-session navigation.
 import type * as NewChatModule from "@/shell/NewChatDialog";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -15,6 +16,8 @@ import {
   OWNER_ONLY_OVERRIDE_KEYS,
   identityPermissionModes,
   IdentitySessionSettings,
+  placementIncomplete,
+  type SessionOverrides,
 } from "./FactoryIdentitySettings";
 import { useFactoryProject } from "./useFactoryProject";
 import { FactoryOptInField } from "./FactoryOptInField";
@@ -551,7 +554,11 @@ describe("a role's session settings", () => {
     const custom = screen.getByRole("option", { name: "Custom agent" });
     expect(custom.querySelector("svg.lucide-bot")).toHaveAttribute("aria-hidden", "true");
     expect(screen.getAllByRole("option")).toHaveLength(8);
-    expect(recorded.map((call) => [call.method, call.path])).toEqual([["GET", PROJECT]]);
+    // Icons add no requests: the owner's settings read only the project and the Host choices.
+    expect(recorded.map((call) => [call.method, call.path]).sort()).toEqual([
+      ["GET", "/v1/hosts"],
+      ["GET", PROJECT],
+    ]);
   });
 
   it.each([{}, { agent_id: "ag_missing" }])(
@@ -776,6 +783,196 @@ describe("a role's session settings", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(writes(recorded)).toHaveLength(2));
     expect(JSON.parse(writes(recorded)[1].body!)).toMatchObject({ agent_id: null });
+  });
+
+  it("needs an absolute folder only to move a role onto a connected host", () => {
+    expect(placementIncomplete({})).toBe(false);
+    expect(placementIncomplete({ host_id: "__sandbox__" })).toBe(false);
+    expect(placementIncomplete({ workspace: "relative" })).toBe(false);
+    expect(placementIncomplete({ host_id: "host-1" })).toBe(true);
+    expect(placementIncomplete({ host_id: "host-1", workspace: "work/app" })).toBe(true);
+    expect(placementIncomplete({ host_id: "host-1", workspace: " /work/app " })).toBe(false);
+    expect(placementIncomplete({ host_id: "host-1", workspace: "C:\\work" })).toBe(false);
+    // A saved host without a folder takes the project's, and stays saveable.
+    expect(placementIncomplete({ host_id: "host-1" }, { host_id: "host-1" })).toBe(false);
+    expect(placementIncomplete({ host_id: "host-2" }, { host_id: "host-1" })).toBe(true);
+  });
+
+  it("lets the owner put a role on the project's host, a new sandbox, or one of their hosts", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const path = new URL(String(input), "http://localhost").pathname;
+        const reply =
+          path === "/v1/hosts"
+            ? {
+                hosts: [
+                  { host_id: "host-1", name: "Build box", owner: "alice", status: "online" },
+                  { host_id: "host-2", name: "Old box", owner: "alice", status: "offline" },
+                  {
+                    host_id: "sbx-1",
+                    name: "sandbox",
+                    owner: "alice",
+                    status: "online",
+                    sandbox_provider: "modal",
+                  },
+                ],
+              }
+            : { id: PROJECT_ID, name: "Payments", config: { agent_id: "ag_codex" } };
+        return new Response(JSON.stringify(reply), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+    const changes: SessionOverrides[] = [];
+    function Settings({ initial }: { initial: SessionOverrides }) {
+      const [overrides, setOverrides] = useState(initial);
+      return (
+        <IdentitySessionSettings
+          projectId={PROJECT_ID}
+          agentId={null}
+          overrides={overrides}
+          onChange={(next) => {
+            changes.push(next);
+            setOverrides(next);
+          }}
+          onAgentChange={vi.fn()}
+          agentSelectionSupported
+          owner
+          canEdit
+        />
+      );
+    }
+    const view = render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <CapabilitiesProvider
+          info={{
+            ...FALLBACK_SERVER_INFO,
+            managed_sandboxes_enabled: true,
+            sandbox_provider: null,
+          }}
+        >
+          <Settings initial={{ host_id: "host-2", workspace: "/old", model: "gpt-5" }} />
+        </CapabilitiesProvider>
+      </QueryClientProvider>,
+    );
+    const settings = view.container;
+    // A saved host that is offline stays selected, and its folder is edited beside it.
+    await waitFor(() =>
+      expect(within(settings).getByRole("combobox", { name: "Host" })).toHaveTextContent(
+        "Old box (offline)",
+      ),
+    );
+    expect(within(settings).getByRole("textbox", { name: "Folder" })).toHaveValue("/old");
+    expect(settings).not.toHaveTextContent("host_id:");
+    expect(await optionsOf(settings, "Host")).toEqual([
+      "Project default",
+      "New Sandbox",
+      "Build box",
+      "Old box (offline)",
+    ]);
+
+    // Another host takes none of the last one's folder, and asks for its own.
+    await pickOption(settings, "Host", "Build box");
+    expect(changes.at(-1)).toEqual({ host_id: "host-1", model: "gpt-5" });
+    expect(within(settings).getByRole("alert")).toHaveTextContent("absolute folder");
+    fireEvent.change(within(settings).getByRole("textbox", { name: "Folder" }), {
+      target: { value: "/work/app" },
+    });
+    expect(changes.at(-1)).toEqual({ host_id: "host-1", model: "gpt-5", workspace: "/work/app" });
+    expect(within(settings).queryByRole("alert")).toBeNull();
+
+    await pickOption(settings, "Host", "New Sandbox");
+    expect(changes.at(-1)).toEqual({ host_id: "__sandbox__", model: "gpt-5" });
+    expect(within(settings).queryByRole("textbox", { name: "Folder" })).toBeNull();
+
+    await pickOption(settings, "Host", "Project default");
+    expect(changes.at(-1)).toEqual({ model: "gpt-5" });
+  });
+
+  it("saves a role's host with its folder, and keeps the two together on refresh", async () => {
+    let latest: typeof DESIGNER & { session_overrides: Record<string, unknown> } = {
+      ...DESIGNER,
+      session_overrides: { host_id: "host-1", model: "gpt-5" },
+    };
+    const recorded = serve({
+      owned: true,
+      override: (method, path) =>
+        path === "/v1/hosts"
+          ? [
+              200,
+              {
+                hosts: [
+                  { host_id: "host-1", name: "Build box", owner: "alice", status: "online" },
+                  { host_id: "host-2", name: "Test box", owner: "alice", status: "online" },
+                ],
+              },
+            ]
+          : method === "GET" && path === `${PROJECT}/identities`
+            ? [200, { object: "list", data: [LEAD, latest], next_cursor: null }]
+            : undefined,
+    });
+    const client = renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    const save = within(dialog).getByRole("button", { name: "Save" });
+    // A saved host without its own folder doesn't hold up other settings.
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Model" }), {
+      target: { value: "gpt-5.1" },
+    });
+    expect(save).toBeEnabled();
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Model" }), {
+      target: { value: "gpt-5" },
+    });
+
+    // A new host needs its own folder before Save.
+    await pickOption(dialog, "Host", "Test box");
+    expect(save).toBeDisabled();
+    await pickOption(dialog, "Host", "Build box");
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Folder" }), {
+      target: { value: " /work/design " },
+    });
+    expect(save).toBeEnabled();
+
+    // Someone else's placement change doesn't pair this folder with their host.
+    latest = { ...latest, session_overrides: { host_id: "host-2", workspace: "/remote" } };
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["factory", PROJECT_ID, "identities"] });
+    });
+    await waitFor(() =>
+      expect(within(dialog).getByRole("textbox", { name: "Model" })).toHaveValue(""),
+    );
+    expect(within(dialog).getByRole("combobox", { name: "Host" })).toHaveTextContent("Build box");
+
+    // Enter submits the folder as it reads, without its spaces.
+    fireEvent.submit(within(dialog).getByRole("textbox", { name: "Folder" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+      session_overrides: { host_id: "host-1", workspace: "/work/design" },
+    });
+  });
+
+  it("browses the chosen host for the role's folder", async () => {
+    serve({
+      owned: true,
+      override: (_method, path) =>
+        path === "/v1/hosts"
+          ? [
+              200,
+              {
+                hosts: [{ host_id: "host-1", name: "Build box", owner: "alice", status: "online" }],
+              },
+            ]
+          : undefined,
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    await pickOption(dialog, "Host", "Build box");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Browse…" }));
+    expect(await screen.findByTestId("workspace-picker-dialog")).toBeInTheDocument();
   });
 
   it("never offers a stored mode that skips approval, even one an older server kept", async () => {
