@@ -4654,7 +4654,10 @@ async def test_a_new_sessions_runner_that_never_connected_is_rate_limited_while_
     with pytest.raises(RuntimeError) as failure:
         await dispatcher(_FakeConversation(id="conv_1", agent_id="ag_1"), _task(user_id=None))
 
-    assert fire_mod._launch_failure(failure.value)["error_code"] == error_code
+    recorded = fire_mod._launch_failure(failure.value)
+    assert recorded["error_code"] == error_code
+    if error_code != "rate_limited":
+        assert recorded["error"] == "the runner didn't connect to the server in time"
     # Off, nothing asks the host; on, one status query on this failure path.
     assert queried == ["runner_1"] * asked
     # A deferred try launches its own runner, so this run's unused one is stopped.
@@ -4691,10 +4694,81 @@ async def test_a_continued_sessions_runner_that_never_connected_is_rate_limited_
     with pytest.raises(RuntimeError) as failure:
         await dispatcher(conv_store.existing["conv_prev"], _continuing_task())
 
-    assert fire_mod._launch_failure(failure.value)["error_code"] == error_code
+    recorded = fire_mod._launch_failure(failure.value)
+    assert recorded["error_code"] == error_code
+    if error_code != "rate_limited":
+        assert recorded["error"] == "no runner could be reached or woken for the session"
     assert queried == ["runner_prev"] * asked
     # The continued session's runner is the session's own; a deferred try wakes it again.
     assert stopped == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_code", "error", "recorded"),
+    [
+        # The server refused: the owner must reconnect. Its message is safe to record.
+        (
+            "owner_credential_required",
+            "Connect Databricks first",
+            {"error": "Connect Databricks first", "error_code": "owner_identity_unavailable"},
+        ),
+        # The host's own text may carry runner output, so only its code is recorded.
+        (
+            "runner_crashed",
+            "runner log tail: SECRET",
+            {
+                "error": "the host refused to start the runner (runner_crashed)",
+                "error_code": "launch_failed",
+            },
+        ),
+    ],
+)
+async def test_a_refused_launch_records_a_safe_reason(
+    monkeypatch: pytest.MonkeyPatch, error_code: str, error: str, recorded: dict[str, str]
+) -> None:
+    import omnigent.server.routes._host_launch as host_launch
+    import omnigent.server.routes.sessions as sessions_routes
+
+    def _resolve_host_launch(**kwargs: Any) -> Any:
+        conv = kwargs["conversation_store"].get_conversation("conv_1")
+        return SimpleNamespace(conv=conv, conn=object())
+
+    async def _launch_runner_on_host(*args: Any) -> Any:
+        return SimpleNamespace(error=error, error_code=error_code, runner_id="runner_1")
+
+    monkeypatch.setattr(host_launch, "resolve_host_launch", _resolve_host_launch)
+    monkeypatch.setattr(sessions_routes, "_launch_runner_on_host", _launch_runner_on_host)
+    dispatcher = fire_mod._make_connected_host_dispatch(
+        _deps(
+            FakeScheduledTaskStore(rows={"task_1": _task()}),
+            conversation_store=FakeConversationStore(),
+            host_store=FakeHostStore({"host_1": _FakeHost("host_1", RESERVED_USER_LOCAL)}),
+            host_registry=FakeHostRegistry(online={"host_1"}),
+            agent_store=FakeAgentStore({"ag_1": _FakeAgent("ag_1", bundle_location="ag_1/rev1")}),
+        )
+    )
+
+    with pytest.raises(RuntimeError) as failure:
+        await dispatcher(_FakeConversation(id="conv_1", agent_id="ag_1"), _task(user_id=None))
+
+    assert fire_mod._launch_failure(failure.value) == recorded
+
+
+@pytest.mark.parametrize("owner_refused", [False, True])
+def test_a_launch_refusal_raised_while_waking_a_session_records_its_message(
+    owner_refused: bool,
+) -> None:
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.onboarding.sandboxes.base import OwnerCredentialMissingError
+
+    refusal = OmnigentError("Reconnect it", code=ErrorCode.CONFLICT)
+    if owner_refused:
+        refusal.__cause__ = OwnerCredentialMissingError("Reconnect it")
+    assert fire_mod._launch_failure(refusal) == {
+        "error": "Reconnect it",
+        "error_code": "owner_identity_unavailable" if owner_refused else "launch_failed",
+    }
 
 
 @pytest.mark.asyncio

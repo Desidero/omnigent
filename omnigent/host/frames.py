@@ -63,6 +63,11 @@ HARNESS_NOT_CONFIGURED_ERROR_CODE = "harness_not_configured"
 # (producer) and server (consumer) so both can handle it structurally.
 WORKSPACE_MISSING_ERROR_CODE = "workspace_missing"
 
+# when the server refused the launch itself because the managed host's owner
+# credential, which its sandbox presents to an authenticating front door, can no
+# longer be renewed (the owner must reconnect). The message is the server's own.
+OWNER_CREDENTIAL_REQUIRED_ERROR_CODE = "owner_credential_required"
+
 # when the host's launch handler raised before any runner process was spawned
 # (a post-spawn fault is not reported as a failure). Unlike the codes above
 # this is not a categorical refusal: the server cannot describe the cause from
@@ -128,6 +133,9 @@ CAP_CHROME_COPY_SIGN_INS = "chrome_copy_sign_ins"
 CAP_CHROME_BROWSER_CONFIG = "chrome_browser_config"
 # The host honors a launch frame's ``provider`` and answers ``host.providers``:
 CAP_SESSION_PROVIDER = "session_provider"
+# The host writes a renewed front-door bearer the server pushes (``host.proxy_bearer``)
+# into its proxy-bearer file, when it was launched with one:
+CAP_PROXY_BEARER_REFRESH = "proxy_bearer_refresh"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -158,6 +166,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_CHROME_MANUAL_SIGN_IN,
     CAP_CHROME_PROFILE_SETUP_CONFIG,
     CAP_CHROME_BROWSER_CONFIG,
+    CAP_PROXY_BEARER_REFRESH,
 ]
 # The copy reads Chrome's key from the macOS Keychain, so only Macs offer it.
 if sys.platform == "darwin":
@@ -255,11 +264,14 @@ def classify_launch_refusal(
     :param error: The host's human-readable failure text.
     :param workspace: The server's authorized workspace for the session.
     :returns: :data:`HARNESS_NOT_CONFIGURED_ERROR_CODE`,
-        :data:`WORKSPACE_MISSING_ERROR_CODE`, or ``None`` when the failure
-        is not a safe categorical refusal.
+        :data:`WORKSPACE_MISSING_ERROR_CODE`,
+        :data:`OWNER_CREDENTIAL_REQUIRED_ERROR_CODE`, or ``None`` when the
+        failure is not a safe categorical refusal.
     """
     if error_code == HARNESS_NOT_CONFIGURED_ERROR_CODE:
         return HARNESS_NOT_CONFIGURED_ERROR_CODE
+    if error_code == OWNER_CREDENTIAL_REQUIRED_ERROR_CODE:
+        return OWNER_CREDENTIAL_REQUIRED_ERROR_CODE
     if error_code == WORKSPACE_MISSING_ERROR_CODE:
         return WORKSPACE_MISSING_ERROR_CODE
     # Rolling upgrade: an older host sends this exact categorical reason
@@ -360,6 +372,7 @@ class HostFrameKind(str, Enum):
     CHROME_COPY_SIGN_INS_RESULT = "host.chrome_copy_sign_ins_result"
     CHROME_BROWSER_CONFIG = "host.chrome_browser_config"
     CHROME_BROWSER_CONFIG_RESULT = "host.chrome_browser_config_result"
+    PROXY_BEARER = "host.proxy_bearer"
 
 
 # ── Frame dataclasses ────────────────────────────────────
@@ -1818,6 +1831,21 @@ class HostImportLocalDoneFrame:
 
 
 @dataclass
+class HostProxyBearerFrame:
+    """Server → host: a renewed bearer for the host's authenticating front door.
+
+    Sent only to managed hosts advertising :data:`CAP_PROXY_BEARER_REFRESH` whose
+    launcher provisions a proxy bearer (see :mod:`omnigent.util.proxy_bearer`).
+    The host replaces its proxy-bearer file with it; a host launched without one
+    ignores the frame. No reply.
+
+    :param token: The bearer, e.g. the owner's renewed OAuth access token. Never logged.
+    """
+
+    token: str = field(repr=False)
+
+
+@dataclass
 class HostChromeProfileSetupSettingsFrame:
     """Server → host, once on connect: the deployment's Chrome browser profile setup.
 
@@ -2133,6 +2161,7 @@ HostFrame = (
     | HostImportLocalSessionChunkFrame
     | HostImportLocalDoneFrame
     | HostChromeProfileSetupSettingsFrame
+    | HostProxyBearerFrame
     | HostChromeProfileSetupFrame
     | HostChromeProfileSetupResultFrame
     | HostChromeProfileSetupCancelFrame
@@ -2982,6 +3011,8 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "failures": frame.failures,
             }
         )
+    if isinstance(frame, HostProxyBearerFrame):
+        return _encode_payload({"kind": HostFrameKind.PROXY_BEARER.value, "token": frame.token})
     if isinstance(frame, HostChromeProfileSetupSettingsFrame):
         return _encode_payload(
             {
@@ -3647,6 +3678,8 @@ def _decode_known_host_frame(
             return _decode_import_local_session_chunk(msg)
         case HostFrameKind.IMPORT_LOCAL_DONE:
             return _decode_import_local_done(msg)
+        case HostFrameKind.PROXY_BEARER:
+            return HostProxyBearerFrame(token=_required_str(msg, "token"))
         case HostFrameKind.CHROME_PROFILE_SETUP_SETTINGS:
             profile_setup = msg.get("profile_setup")
             if not isinstance(profile_setup, dict):

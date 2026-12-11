@@ -1282,6 +1282,103 @@ async def test_message_relaunch_deterministic_failure_persists_error_turn(
     assert conv.runner_id != initial_runner_id
 
 
+@pytest.mark.parametrize("owner_refused", [False, True], ids=["renewed", "owner-refused"])
+async def test_message_relaunch_renews_a_managed_hosts_proxy_bearer_first(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    owner_refused: bool,
+) -> None:
+    """A relaunch renews the host's front-door bearer before its runner starts.
+
+    The runner presents that bearer to the proxy in front of the server, and the
+    keepalive stops renewing it once the session idles. A renewed bearer is queued
+    on the tunnel ahead of the launch; an owner credential that can no longer be
+    renewed refuses the launch with the reconnect message instead.
+    """
+    from omnigent.host.frames import (
+        CAP_PROXY_BEARER_REFRESH,
+        OWNER_CREDENTIAL_REQUIRED_ERROR_CODE,
+        HostProxyBearerFrame,
+    )
+    from omnigent.onboarding.sandboxes.base import OwnerCredentialMissingError
+    from omnigent.runtime import set_runner_client
+    from omnigent.server import managed_host_keepalive
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes.sessions import routes_events as routes_events_module
+
+    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.0)
+    monkeypatch.setattr(routes_events_module, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.0)
+    comm = await _connect_host(app, capabilities=[CAP_PROXY_BEARER_REFRESH])
+    agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "codex"}}
+    )
+    create_responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+    create_resp = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "host_id": _HOST_ID, "workspace": _WORKSPACE},
+    )
+    await create_responder
+    assert create_resp.status_code == 201, create_resp.text
+    session_id = create_resp.json()["id"]
+
+    # From here the host is a managed sandbox whose launcher provisions a bearer.
+    def resolve(host_id: str) -> tuple[object, str, str]:
+        assert host_id == _HOST_ID
+        if owner_refused:
+            raise OwnerCredentialMissingError("Connect Databricks first: reconnect it.")
+        return object(), "sbx-1", "renewed-bearer"
+
+    monkeypatch.setattr(managed_host_keepalive, "is_enabled", lambda: True)
+    monkeypatch.setattr(managed_host_keepalive, "_resolve_proxy_bearer", resolve)
+    monkeypatch.setattr(managed_host_keepalive, "_delivered_bearers", {})
+    set_runner_client(None)
+    sent: list[object] = []
+
+    async def serve_relaunch() -> None:
+        deadline = Deadline(30.0)
+        for _ in range(40):
+            output = await comm.receive_output(timeout=deadline.next_wait(30.0))
+            if output["type"] != "websocket.send":
+                continue
+            frame = decode_host_frame(output["text"])
+            sent.append(frame)
+            if isinstance(frame, HostLaunchRunnerFrame):
+                result = HostLaunchRunnerResultFrame(
+                    request_id=frame.request_id, status="launched", runner_id="r"
+                )
+                await comm.send_input(
+                    {"type": "websocket.receive", "text": encode_host_frame(result)}
+                )
+                return
+
+    relaunch = None if owner_refused else asyncio.create_task(serve_relaunch())
+    try:
+        msg_resp = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "message",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            },
+        )
+        if relaunch is not None:
+            await relaunch
+    finally:
+        set_runner_client(None)
+
+    if not owner_refused:
+        [bearer_at] = [i for i, f in enumerate(sent) if isinstance(f, HostProxyBearerFrame)]
+        assert isinstance(sent[-1], HostLaunchRunnerFrame) and bearer_at < len(sent) - 1
+        assert sent[bearer_at].token == "renewed-bearer"  # type: ignore[attr-defined]
+        return
+    assert msg_resp.status_code == 202, msg_resp.text
+    assert not await _expect_no_launch(comm, budget_s=0.2)
+    items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+    [error] = [item for item in items if item.get("type") == "error"]
+    assert error["code"] == OWNER_CREDENTIAL_REQUIRED_ERROR_CODE
+    assert error["message"] == "Connect Databricks first: reconnect it."
+
+
 @pytest.mark.parametrize(
     "workspace,expected_detail",
     [
