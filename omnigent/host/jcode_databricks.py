@@ -187,7 +187,12 @@ def connect_jcode_gateway_env(*, session_id: str | None = None) -> dict[str, str
         return None
 
     try:
-        resolved = fetch_broker_bearer(coords["server"], coords["host_id"], coords["host_token"])
+        resolved = fetch_broker_bearer(
+            coords["server"],
+            coords["host_id"],
+            coords["host_token"],
+            coords.get("proxy_bearer_file"),
+        )
     except Exception as exc:  # noqa: BLE001 - best-effort; any broker failure is a no-op.
         _logger.debug("jcode: broker fetch failed: %r", exc)
         return None
