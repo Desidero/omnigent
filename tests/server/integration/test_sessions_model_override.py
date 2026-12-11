@@ -606,6 +606,36 @@ async def test_runner_path_forwards_persisted_model_override(
     )
 
 
+async def test_runner_path_forwards_the_compaction_window(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every event carries the session's compaction window, an empty list once it is gone."""
+    from omnigent.runtime import get_conversation_store
+    from omnigent.stores.conversation_store import CLAUDE_COMPACT_WINDOW_LABEL_KEY
+
+    captured = _stub_runner_client(monkeypatch)
+    agent = await create_test_agent(client)
+    sid = (await _create_session(client, agent["id"]))["id"]
+    store = get_conversation_store()
+
+    async def send() -> Any:
+        resp = await client.post(
+            f"/v1/sessions/{sid}/events",
+            json={
+                "type": "message",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            },
+        )
+        assert resp.status_code == 202, resp.text
+        return captured["body"].get("context_management")
+
+    store.set_labels(sid, {CLAUDE_COMPACT_WINDOW_LABEL_KEY: "200000"})
+    assert await send() == [{"type": "compaction", "compact_threshold": 200000}]
+    store.delete_label(sid, CLAUDE_COMPACT_WINDOW_LABEL_KEY)
+    assert await send() == []
+
+
 async def test_create_time_model_override_forwards_on_first_event(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,

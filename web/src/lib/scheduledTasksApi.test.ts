@@ -139,6 +139,11 @@ describe("getScheduledTask", () => {
     expect((await getScheduledTask("st_1")).maxCostUsd).toBe(maxCostUsd ?? null);
   });
 
+  it.each([undefined, null, 200000])("reads the compaction window (%s)", async (tokens) => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ ...TASK_WIRE, compact_window_tokens: tokens }));
+    expect((await getScheduledTask("st_1")).compactWindowTokens).toBe(tokens ?? null);
+  });
+
   it("reads the retry count and overlap mode, defaulting to none on older servers", async () => {
     fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
     fetchMock.mockResolvedValueOnce(
@@ -351,6 +356,23 @@ describe("createScheduledTask", () => {
     else expect(body.max_cost_usd).toBe(maxCostUsd);
   });
 
+  it.each([undefined, null, 200000])(
+    "sends a compaction window only when set (%s)",
+    async (tokens) => {
+      fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
+      await createScheduledTask({
+        name: "Nightly review",
+        prompt: "Review new issues",
+        rrule: "FREQ=DAILY",
+        agentId: "ag_1",
+        compactWindowTokens: tokens,
+      });
+      const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+      if (tokens == null) expect(body).not.toHaveProperty("compact_window_tokens");
+      else expect(body.compact_window_tokens).toBe(tokens);
+    },
+  );
+
   it("sends the retry count whenever one is given, and only then", async () => {
     const base = { name: "n", prompt: "p", rrule: "FREQ=DAILY", agentId: "ag_1" };
     fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
@@ -534,6 +556,17 @@ describe("updateScheduledTask", () => {
       await updateScheduledTask("st_1", { maxCostUsd });
       expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual(
         maxCostUsd === undefined ? {} : { max_cost_usd: maxCostUsd },
+      );
+    },
+  );
+
+  it.each([undefined, null, 200000])(
+    "preserves, clears, or sets the compaction window (%s)",
+    async (tokens) => {
+      fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
+      await updateScheduledTask("st_1", { compactWindowTokens: tokens });
+      expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual(
+        tokens === undefined ? {} : { compact_window_tokens: tokens },
       );
     },
   );

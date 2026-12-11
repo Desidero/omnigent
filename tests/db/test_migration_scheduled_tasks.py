@@ -67,6 +67,8 @@ _RUN_SETTINGS_REVISION = "130b0e8d0e13"
 _TIMER_KIND_MIGRATION = "omnigent.db.migrations.versions.bf30d7cbda61_allow_scheduled_task_timers"
 _WORKFLOW_ID_REVISION = "47d3e8fc3e25"
 _NOTIFICATIONS_REVISION = "8e1a06fad781"
+_COMPACT_WINDOW_PREVIOUS = "oe1a2b3c4d5f"
+_COMPACT_WINDOW_REVISION = "93ed3cb727b5"
 _SCHEMA_PATHS = [
     "migration",
     "metadata",
@@ -127,6 +129,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
     assert columns["notifications"]["nullable"] is False
     for name in ("max_retries", "overlap_mode"):
         assert columns[name]["nullable"] is False
+    assert columns["compact_window_tokens"]["nullable"] is True
     cols = set(columns)
     assert cols == {
         "workspace_id",
@@ -142,6 +145,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
         "permission_mode",
         "mcp_services",
         "max_cost_usd",
+        "compact_window_tokens",
         "workspace",
         "base_branch",
         "execution_target",
@@ -1330,6 +1334,38 @@ def test_scheduled_task_shares_downgrade_and_reupgrade(tmp_path: Path) -> None:
         config.attributes["connection"] = conn
         command.upgrade(config, _SHARES_REVISION)
     assert "scheduled_task_shares" in sa.inspect(engine).get_table_names()
+
+    engine.dispose()
+    clear_engine_cache()
+
+
+def test_compact_window_downgrade_and_reupgrade(tmp_path: Path) -> None:
+    """The window column goes with a downgrade and comes back empty on re-upgrade."""
+    uri = f"sqlite:///{tmp_path / 'compact.db'}"
+    engine = get_or_create_engine(uri)
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text(
+                "INSERT INTO scheduled_tasks (workspace_id, id, name, prompt, rrule, agent_id, "
+                "created_at, compact_window_tokens) VALUES (0, :id, 'n', 'p', 'FREQ=DAILY', "
+                ":agent, 1, 200000)"
+            ),
+            {"id": uuid4().bytes, "agent": uuid4().bytes},
+        )
+
+    config = _build_alembic_config(uri)
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, _COMPACT_WINDOW_PREVIOUS)
+    columns = {c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")}
+    assert "compact_window_tokens" not in columns
+
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.upgrade(config, _COMPACT_WINDOW_REVISION)
+    with engine.connect() as conn:
+        windows = conn.execute(sa.text("SELECT compact_window_tokens FROM scheduled_tasks"))
+        assert windows.scalars().all() == [None]
 
     engine.dispose()
     clear_engine_cache()

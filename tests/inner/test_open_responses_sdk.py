@@ -405,9 +405,12 @@ class TestOpenResponsesExecutor(unittest.TestCase):
                     [{"role": "user", "content": "hello"}],
                     [],
                     "You are helpful.",
-                    ExecutorConfig(model="gpt-5.3-codex"),
+                    # A Claude compaction window rides every adapter turn and never
+                    # reaches the API.
+                    ExecutorConfig(model="gpt-5.3-codex", extra={"auto_compact_window": None}),
                 )
             ]
+            self.assertNotIn("auto_compact_window", executor._client.responses.last_kwargs)
             self.assertIsInstance(events[0], TextChunk)
             self.assertEqual(events[0].text, "Hello ")
             self.assertIsInstance(events[1], TextChunk)
