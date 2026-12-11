@@ -58,6 +58,11 @@ import { PickerSectionHeader } from "@/components/composer/HarnessMenuRow";
 import { AutomationOverlapField } from "@/components/scheduled/AutomationOverlapField";
 import { AutomationRetryField } from "@/components/scheduled/AutomationRetryField";
 import {
+  AutomationCompactWindowField,
+  COMPACT_WINDOW_INVALID,
+  parseCompactWindow,
+} from "@/components/scheduled/AutomationCompactWindowField";
+import {
   TriggerTemplateFields,
   type TriggerMcpService,
 } from "@/components/scheduled/TriggerTemplateFields";
@@ -427,6 +432,7 @@ function ScheduledTaskDialogContent({
   const [schedule, setSchedule] = useState<ScheduleModel>(DEFAULT_SCHEDULE_MODEL);
   const [timezone, setTimezone] = useState(localTimezone);
   const [costLimit, setCostLimit] = useState("");
+  const [compactWindow, setCompactWindow] = useState("");
 
   // Empty overrides use the agent's configured defaults when a run starts.
   const [pickedAgentId, setPickedAgentId] = useState<string | null>(null);
@@ -731,6 +737,9 @@ function ScheduledTaskDialogContent({
       setSystemPrompt(parts.systemPrompt);
       setTimezone(editingTask?.timezone ?? localTimezone());
       setCostLimit(editingTask?.maxCostUsd == null ? "" : String(editingTask.maxCostUsd));
+      setCompactWindow(
+        editingTask?.compactWindowTokens == null ? "" : String(editingTask.compactWindowTokens),
+      );
       setMaxRetries(editingTask ? (editingTask.maxRetries ?? 0) : DEFAULT_SCHEDULED_TASK_RETRIES);
       setOverlapMode(editingTask?.overlapMode ?? "allow");
       if (editingTask) {
@@ -1653,6 +1662,8 @@ function ScheduledTaskDialogContent({
         };
   const maxCostUsd = costLimit.trim() === "" ? null : Number(costLimit);
   const costLimitInvalid = maxCostUsd !== null && (!Number.isFinite(maxCostUsd) || maxCostUsd <= 0);
+  const compactWindowTokens = parseCompactWindow(compactWindow);
+  const compactWindowInvalid = compactWindowTokens === undefined;
   const missingInstructions =
     !startsFromSession &&
     (effectivePrompt.trim() === "" || (trigger === null && withWorkflow(prompt).trim() === ""));
@@ -1689,6 +1700,7 @@ function ScheduledTaskDialogContent({
     scheduleInAdvanced && scheduleReason,
     workspaceWithoutHost && "Pick a host before pinning a workspace.",
     costLimitInvalid && "Enter a cost limit greater than zero, or leave it blank.",
+    compactWindowInvalid && COMPACT_WINDOW_INVALID,
     pollingBlockedReason,
     workerSettings !== null && workerHarnessSettings.blockedReason,
   ];
@@ -1704,6 +1716,7 @@ function ScheduledTaskDialogContent({
           (!recurrenceValid || scheduleUnsupported || unsupportedByScheduler)))) ||
       workspaceWithoutHost ||
       costLimitInvalid ||
+      compactWindowInvalid ||
       Boolean(pollingBlockedReason) ||
       (workerSettings !== null && Boolean(workerHarnessSettings.blockedReason)) ||
       (!isEdit && agents !== undefined && effectiveAgentId === null) ||
@@ -1885,6 +1898,10 @@ function ScheduledTaskDialogContent({
         rrule: editingTask?.rrule && scheduleUnchanged ? editingTask.rrule : buildRRule(schedule),
         timezone,
         ...(maxCostUsd !== (editingTask?.maxCostUsd ?? null) ? { maxCostUsd } : {}),
+        ...(compactWindowTokens !== undefined &&
+        compactWindowTokens !== (editingTask?.compactWindowTokens ?? null)
+          ? { compactWindowTokens }
+          : {}),
         ...(sendsRetries ? { maxRetries: retriesShown ? maxRetries : 0 } : {}),
         ...(overlapShown && overlapMode !== (editingTask?.overlapMode ?? "allow")
           ? { overlapMode }
@@ -2994,6 +3011,11 @@ function ScheduledTaskDialogContent({
                               {AUTOMATION_COST_LIMIT_HELP}
                             </span>
                           </div>
+                          <AutomationCompactWindowField
+                            value={compactWindow}
+                            onChange={setCompactWindow}
+                            invalid={compactWindowInvalid}
+                          />
                         </div>
 
                         <WorkspacePickerDialog
@@ -3011,6 +3033,11 @@ function ScheduledTaskDialogContent({
                           {costLimitInvalid && (
                             <p role="alert" className="text-sm text-destructive">
                               Enter a cost limit greater than zero, or leave it blank.
+                            </p>
+                          )}
+                          {compactWindowInvalid && (
+                            <p role="alert" className="text-sm text-destructive">
+                              {COMPACT_WINDOW_INVALID}
                             </p>
                           )}
                           {!sandboxMode && selectedHost?.status === "offline" && (
