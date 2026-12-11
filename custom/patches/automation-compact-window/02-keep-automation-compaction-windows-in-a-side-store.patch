@@ -1,0 +1,551 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Fri, 11 Dec 2026 11:19:27 +0000
+Subject: [PATCH] Keep automation compaction windows in a side store
+
+The upstream change adds `scheduled_tasks.compact_window_tokens` with a
+main-chain migration. In this series that revision would become a second
+Alembic head at the next refresh, and a rollback to a release without it
+could not locate it. So here the window lives in the `task_compact` side
+store (one row per automation that has a window), read and written in the
+scheduled-task store's own session so it commits with the task change.
+A store that can't be set up reads as no window and refuses to save one.
+
+Drop this patch, and move saved windows into the column, once the upstream
+change merges.
+
+Not upstream yet: fork-only storage for feat/automation-compact-window.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/AUTOMATIONS.md                           |   2 +-
+ omnigent/db/db_models.py                      |   6 -
+ ...727b5_add_scheduled_task_compact_window.py |  39 -----
+ .../task_compact0001_create_windows.py        |  35 ++++
+ .../scheduled_task_store/compact_windows.py   | 149 ++++++++++++++++++
+ .../scheduled_task_store/sqlalchemy_store.py  |  30 ++--
+ tests/db/test_migration_scheduled_tasks.py    |  36 -----
+ tests/stores/test_scheduled_task_store.py     |  71 ++++++++-
+ 8 files changed, 274 insertions(+), 94 deletions(-)
+ delete mode 100644 omnigent/db/migrations/versions/93ed3cb727b5_add_scheduled_task_compact_window.py
+ create mode 100644 omnigent/stores/scheduled_task_store/compact_window_migrations/task_compact0001_create_windows.py
+ create mode 100644 omnigent/stores/scheduled_task_store/compact_windows.py
+
+diff --git a/docs/AUTOMATIONS.md b/docs/AUTOMATIONS.md
+index 82edb6964600f90a5637dc763365f1a0a2790ce8..a59173a823c8b26ed23bbb619766c40a85ef13ba 100644
+--- a/docs/AUTOMATIONS.md
++++ b/docs/AUTOMATIONS.md
+@@ -64,7 +64,7 @@ Modes that skip approval (Claude Code `bypassPermissions` and `dontAsk`, Codex `
+ 
+ **Compacting Claude sessions sooner.** `compact_window_tokens` (a whole number from 100,000 to 10,000,000) caps the context at which Claude Code auto-compacts in the automation's sessions. It sets Claude Code's `autoCompactWindow` setting, so compaction starts as the context nears that size, or near the model's own window if that is smaller. A long-running session, such as a trigger's kept polling session, then carries a smaller context into each turn, which costs less per turn, but it compacts, and loses detail, more often. It applies to every Claude Code session the automation runs: each run's session, a continued session, and the sessions those start with `sys_session_create`, on both the `claude-native` and `claude-sdk` harnesses. Other harnesses ignore it. Leave it unset (or send `null` on update) to keep Claude Code's own default. In the dialog, set **Compact context at (tokens)** under Advanced settings; it accepts `200000`, `200,000` or `200k`.
+ 
+-A new session gets the window when it is created. A continued session takes a change at its next run, which updates its window before sending the prompt; only an automation does that, so a reminder leaves the window of the session it wakes alone. A `claude-sdk` session applies the change on its next turn, restarting Claude Code with its history. A `claude-native` session reads it when its Claude Code terminal starts, so a terminal that is already running keeps its window until it restarts. Sessions a run started earlier keep the window they started with. The column comes from migration `93ed3cb727b5`, which adds a nullable column; rolling back below it drops the setting, and sessions that already carry the window keep it.
++A new session gets the window when it is created. A continued session takes a change at its next run, which updates its window before sending the prompt; only an automation does that, so a reminder leaves the window of the session it wakes alone. A `claude-sdk` session applies the change on its next turn, restarting Claude Code with its history. A `claude-native` session reads it when its Claude Code terminal starts, so a terminal that is already running keeps its window until it restarts. Sessions a run started earlier keep the window they started with. The window is kept in the `task_compact` [side store](extending/side_schemas.md), outside the main migration chain: a build without it starts against the same database and ignores saved windows, and sessions that already carry one keep it. If that store can't be set up, automations read as having no window, and saving or clearing one fails with `storage_unavailable`.
+ 
+ **Retrying failed starts.** `max_retries` (0 to 5) is how many times a run is started again when its startup fails before the prompt reaches the agent. A retry starts right away, at the scheduler's next poll. A new automation that leaves `max_retries` out gets 2 where the server supports retries and 0 elsewhere; a trigger automation or a reminder that leaves it out gets 0, and an automation that already exists keeps the number it has. In the dialog, pick **Retries** under Advanced settings, where a new automation starts at 2. It is offered when the server advertises `scheduled_task_retries` in `/v1/info`, which needs the database scheduler and the `automation_retries` release feature (off by default; see [Scheduler compatibility and rollback](#scheduler-compatibility-and-rollback)); other servers reject `max_retries` above 0. Only startup failures a later attempt can get past are retried: the host or every host was offline (`host_offline`, `no_online_host`), the host registry, owner identity, session or worktree could not be set up, a sandbox could not be created or did not connect, a launch failed before the prompt was sent, a session whose sandbox never started could not be removed to make way for a new one (`session_cleanup_failed`), or recovery found an interrupted startup and can show that its prompt was never sent (`startup_expired`). Failures a retry would repeat, such as `permission_mode_not_allowed`, `host_not_found` or `reauthorization_required`, are not retried, and neither is a run whose prompt the agent may have received, so a retry never runs a prompt twice. The server records on each run when its prompt is about to leave it, before it sends the prompt or saves it for a sandbox to pick up. Recovery retries an interrupted startup only if that was never recorded, or if the run's sandbox never connected. So these interrupted startups are not retried: one whose prompt had started to go out, even when no session shows it; one whose session was deleted; one whose sandbox launch ran on another server, or on a server that has since restarted or started the session's sandbox again, which can't tell whether the sandbox had connected; and one claimed by a server from before this release, which records nothing. A sandbox whose runner fails after its host connected (`runner_start_failed`), a sandbox that connected just as its wait ran out (`sandbox_registration_timeout`), a turn that fails, and a run marked `incomplete` are not retried either. Neither is a run that couldn't wake the session it continues while the server backs off from that session's sandbox after a failed launch: a retry would wake the same session and be refused the same way. Each retry is its own run, recorded as `scheduled` and then started like Run now, with `retry_attempt` counting 1, 2, ... in `/runs`; a new-session retry starts a new session and, for `managed_sandbox`, a new sandbox. An automation has one retry waiting at a time, so a Run now that fails meanwhile adds no second one. A retry is not recorded once the task's next occurrence is due, since that occurrence takes its place; neither is one for a run that fails only after a later occurrence was claimed or queued (one that was skipped doesn't count, since it ran nothing). A retry still waiting when the next occurrence comes due is `skipped` with `retry_superseded`, whether that occurrence starts, is itself skipped or is queued, and whatever `max_retries` is by then; so is one still waiting when a queued occurrence starts. Under `skip`, the occurrence that takes a retry's place can itself be skipped, when a Run now or the continued session keeps the automation busy by then; the occurrence that failed is then not run again. Pausing the automation skips a waiting retry at once, with `task_paused`, and lowering `max_retries` below the retry's number skips it with `retry_cancelled`, so setting `max_retries` to 0 cancels a waiting retry. Resuming the automation, or raising `max_retries` again, doesn't bring it back. A retry is dated after the run it retries, so it shows above that run in the run history, and that run's failure is not the automation's latest run while its retry waits or runs. The failure mark in the list and the Inbox item follow the latest run, so they wait until the retries run out, or until a waiting retry is dropped because the automation was paused or its retries were turned off. Retries run on a one-time automation's last occurrence too. Trigger automations poll again within minutes, so they get no retries unless a create or update asks for some, and the dialog doesn't offer any for them.
+ 
+diff --git a/omnigent/db/db_models.py b/omnigent/db/db_models.py
+index 72e26a704a4f484946f93b2275cbb3c5fb006c41..7adb98876754473b585afad7b3dbc371662b7924 100644
+--- a/omnigent/db/db_models.py
++++ b/omnigent/db/db_models.py
+@@ -2152,9 +2152,6 @@ class SqlScheduledTask(OmnigentBase):
+         a fixed model: on (1) or off (2). ``None`` until the owner chooses.
+     :param notifications: Whether the sessions the task's runs start notify its
+         owner; ``False`` starts them muted. Defaults to ``True``.
+-    :param compact_window_tokens: The context size, in tokens, at which Claude
+-        Code compacts automatically in the task's Claude sessions. ``None`` keeps
+-        Claude Code's own window.
+     :param max_retries: How many times a run whose startup failed is started
+         again. Defaults to ``0``, which never retries.
+     :param overlap_mode: What a due occurrence does while the task's previous
+@@ -2207,9 +2204,6 @@ class SqlScheduledTask(OmnigentBase):
+     # Per-firing cost budget in USD. When set, the fire path attaches a
+     # cost_budget policy to each spawned session. NULL = no per-firing cap.
+     max_cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+-    # Claude Code auto-compact window, in tokens, for every Claude session the
+-    # task starts or continues. NULL keeps Claude Code's own window.
+-    compact_window_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+     workspace: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+     # Git base ref a firing branches from when it creates a worktree at fire
+     # time (mirrors session-create's git.base_branch input). None when unset.
+diff --git a/omnigent/db/migrations/versions/93ed3cb727b5_add_scheduled_task_compact_window.py b/omnigent/db/migrations/versions/93ed3cb727b5_add_scheduled_task_compact_window.py
+deleted file mode 100644
+index dbc5c4f7d05e86177949b060f1450143af6df595..0000000000000000000000000000000000000000
+--- a/omnigent/db/migrations/versions/93ed3cb727b5_add_scheduled_task_compact_window.py
++++ /dev/null
+@@ -1,39 +0,0 @@
+-"""Add a Claude Code auto-compact window to scheduled tasks.
+-
+-Revision ID: 93ed3cb727b5
+-Revises: oe1a2b3c4d5f
+-
+-``scheduled_tasks.compact_window_tokens`` is the context size, in tokens, at
+-which Claude Code compacts automatically in the Claude sessions a task starts
+-or continues. It is nullable with no default or backfill: ``NULL`` keeps
+-Claude Code's own window, which is how every task runs today.
+-
+-Additive and unused by earlier releases, so this schema can ship before the
+-application code that reads it. An older server that starts after the
+-migration refuses the database revision it doesn't know. For rollback, stop
+-every server that has this migration, downgrade to ``oe1a2b3c4d5f`` with one
+-of their builds, then start the older release. The downgrade drops the column
+-and every saved window with it.
+-"""
+-
+-from __future__ import annotations
+-
+-import sqlalchemy as sa
+-from alembic import op
+-
+-revision: str = "93ed3cb727b5"
+-down_revision: str | None = "oe1a2b3c4d5f"
+-branch_labels: tuple[str, ...] | None = None
+-depends_on: tuple[str, ...] | None = None
+-
+-
+-def upgrade() -> None:
+-    """Add the window, leaving every existing task on Claude Code's own window."""
+-    with op.batch_alter_table("scheduled_tasks") as batch:
+-        batch.add_column(sa.Column("compact_window_tokens", sa.Integer(), nullable=True))
+-
+-
+-def downgrade() -> None:
+-    """Drop the window."""
+-    with op.batch_alter_table("scheduled_tasks") as batch:
+-        batch.drop_column("compact_window_tokens")
+diff --git a/omnigent/stores/scheduled_task_store/compact_window_migrations/task_compact0001_create_windows.py b/omnigent/stores/scheduled_task_store/compact_window_migrations/task_compact0001_create_windows.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..663ee8b9b99befbe5f9a33167bcea23f35f921da
+--- /dev/null
++++ b/omnigent/stores/scheduled_task_store/compact_window_migrations/task_compact0001_create_windows.py
+@@ -0,0 +1,35 @@
++"""create automation compaction windows
++
++Revision ID: task_compact0001
++Revises:
++"""
++
++from __future__ import annotations
++
++import sqlalchemy as sa
++from alembic import op
++
++from omnigent.db.db_models import Uuid16
++from omnigent.db.side_schemas import migration_schema
++
++revision: str = "task_compact0001"
++down_revision: str | None = None
++branch_labels: str | None = None
++depends_on: str | None = None
++
++
++def upgrade() -> None:
++    op.create_table(
++        "task_compact_windows",
++        sa.Column("workspace_id", sa.BigInteger(), nullable=False),
++        sa.Column("scheduled_task_id", Uuid16(), nullable=False),
++        sa.Column("compact_window_tokens", sa.Integer(), nullable=False),
++        sa.PrimaryKeyConstraint(
++            "workspace_id", "scheduled_task_id", name="pk_task_compact_windows"
++        ),
++        schema=migration_schema(),
++    )
++
++
++def downgrade() -> None:
++    op.drop_table("task_compact_windows", schema=migration_schema())
+diff --git a/omnigent/stores/scheduled_task_store/compact_windows.py b/omnigent/stores/scheduled_task_store/compact_windows.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6de1052f80a2b0557eb7bba49e34cca4a04f0845
+--- /dev/null
++++ b/omnigent/stores/scheduled_task_store/compact_windows.py
+@@ -0,0 +1,149 @@
++"""Each automation's Claude Code compaction window, kept in the ``task_compact`` side store.
++
++The window lives apart from the main migration chain
++(``docs/extending/side_schemas.md``) so that builds with and without it share
++a database. Reads and writes run in the scheduled-task store's own session,
++so a window commits with the task change that sets it. A store that can't be
++set up reads as "no window" and refuses to save or clear one.
++"""
++
++from __future__ import annotations
++
++import logging
++import weakref
++from pathlib import Path
++
++from sqlalchemy import BigInteger, Integer, column, delete, insert, select, table
++from sqlalchemy.engine import Connection, Engine
++from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, object_session
++from sqlalchemy.sql.expression import TableClause
++
++from omnigent.db.db_models import SqlScheduledTask, Uuid16, current_workspace_id
++from omnigent.db.side_schemas import (
++    SideStore,
++    ensure_side_store,
++    register_side_store,
++    side_metadata,
++)
++from omnigent.errors import ErrorCode, OmnigentError
++
++_logger = logging.getLogger(__name__)
++_TABLE = "task_compact_windows"
++# The engines whose store is set up; others read no windows and save none.
++_READY: weakref.WeakSet[Engine] = weakref.WeakSet()
++# A session's windows by workspace, then task id: one keyed read per workspace and session.
++_SESSION_CACHE_KEY = "omnigent.task_compact_windows"
++
++
++class TaskCompactBase(DeclarativeBase):
++    metadata = side_metadata("task_compact")
++
++
++class SqlTaskCompactWindow(TaskCompactBase):
++    """One automation's window; a task without a row keeps Claude Code's default."""
++
++    __tablename__ = _TABLE
++
++    workspace_id: Mapped[int] = mapped_column(
++        BigInteger, primary_key=True, default=current_workspace_id
++    )
++    scheduled_task_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
++    compact_window_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
++
++
++TASK_COMPACT = register_side_store(
++    SideStore(
++        name="task_compact",
++        metadata=TaskCompactBase.metadata,
++        migrations=Path(__file__).parent / "compact_window_migrations",
++    )
++)
++
++
++def prepare_compact_windows(engine: Engine) -> None:
++    """Set up the side store for *engine*, or leave its windows unavailable."""
++    try:
++        ensure_side_store(TASK_COMPACT, engine)
++    except Exception:
++        _READY.discard(engine)
++        _logger.exception("automation compaction windows are unavailable")
++        return
++    _READY.add(engine)
++
++
++def _windows_table(session: Session) -> TableClause:
++    dialect = session.get_bind().dialect.name
++    return table(
++        _TABLE,
++        column("workspace_id", BigInteger()),
++        column("scheduled_task_id", Uuid16()),
++        column("compact_window_tokens", Integer()),
++        schema=TASK_COMPACT.schema_on(dialect),
++    )
++
++
++def _ready(session: Session) -> bool:
++    bind: Engine | Connection = session.get_bind()
++    return bind.engine in _READY
++
++
++def _workspace_windows(session: Session, workspace_id: int) -> dict[str, int]:
++    by_workspace: dict[int, dict[str, int]] = session.info.setdefault(_SESSION_CACHE_KEY, {})
++    cached = by_workspace.get(workspace_id)
++    if cached is None:
++        windows = _windows_table(session)
++        rows = session.execute(
++            select(windows.c.scheduled_task_id, windows.c.compact_window_tokens).where(
++                windows.c.workspace_id == workspace_id
++            )
++        )
++        cached = {row[0]: row[1] for row in rows}
++        by_workspace[workspace_id] = cached
++    return cached
++
++
++def compact_window_of(row: SqlScheduledTask) -> int | None:
++    """Return the task's window, or ``None`` when it has none or the store is unavailable."""
++    session = object_session(row)
++    if session is None or not _ready(session):
++        return None
++    return _workspace_windows(session, row.workspace_id).get(row.id)
++
++
++def compact_windows_ready(row: SqlScheduledTask) -> bool:
++    """Whether the task's window can be read and saved, rather than just absent."""
++    session = object_session(row)
++    return session is not None and _ready(session)
++
++
++def save_compact_window(session: Session, row: SqlScheduledTask, tokens: int | None) -> None:
++    """Set or clear the task's window in *session*'s transaction.
++
++    :raises OmnigentError: If the store is unavailable, even to clear a window, which
++        could otherwise come back once the store is.
++    """
++    if not _ready(session):
++        raise OmnigentError(
++            "The compaction window can't be saved right now. Try again, or leave it blank.",
++            code=ErrorCode.STORAGE_UNAVAILABLE,
++        )
++    windows = _windows_table(session)
++    session.execute(
++        delete(windows).where(
++            windows.c.workspace_id == row.workspace_id,
++            windows.c.scheduled_task_id == row.id,
++        )
++    )
++    if tokens is not None:
++        session.execute(
++            insert(windows).values(
++                workspace_id=row.workspace_id,
++                scheduled_task_id=row.id,
++                compact_window_tokens=tokens,
++            )
++        )
++    cached = _workspace_windows(session, row.workspace_id)
++    if tokens is None:
++        cached.pop(row.id, None)
++    else:
++        cached[row.id] = tokens
+diff --git a/omnigent/stores/scheduled_task_store/sqlalchemy_store.py b/omnigent/stores/scheduled_task_store/sqlalchemy_store.py
+index 6a748bdb0815dd3727f63602a8230656d3dc4916..ff7e4673e59d56cfd135cd88e4503c64fdbbbdb7 100644
+--- a/omnigent/stores/scheduled_task_store/sqlalchemy_store.py
++++ b/omnigent/stores/scheduled_task_store/sqlalchemy_store.py
+@@ -105,6 +105,12 @@ from omnigent.stores.scheduled_task_store import (
+     decode_mcp_services,
+     encode_mcp_services,
+ )
++from omnigent.stores.scheduled_task_store.compact_windows import (
++    compact_window_of,
++    compact_windows_ready,
++    prepare_compact_windows,
++    save_compact_window,
++)
+ from omnigent.stores.scheduled_task_store.dispatch import (
+     DeletedTaskCursor,
+     DispatchCursor,
+@@ -695,7 +701,7 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
+         permission_mode=row.permission_mode,
+         mcp_services=decode_mcp_services(row.mcp_services),
+         max_cost_usd=row.max_cost_usd,
+-        compact_window_tokens=row.compact_window_tokens,
++        compact_window_tokens=compact_window_of(row),
+         notifications=row.notifications,
+         max_retries=row.max_retries,
+         overlap_mode=decode_scheduled_task_overlap_mode(row.overlap_mode),
+@@ -803,6 +809,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+             query_name_prefix="omnigent.scheduled_task_store",
+             immediate=True,
+         )
++        prepare_compact_windows(self._engine)
+ 
+     # ── Scheduled tasks ──────────────────────────────────────────
+ 
+@@ -880,7 +887,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+                 permission_mode=permission_mode,
+                 mcp_services=encode_mcp_services(mcp_services),
+                 max_cost_usd=max_cost_usd,
+-                compact_window_tokens=compact_window_tokens,
+                 notifications=notifications,
+                 max_retries=max_retries,
+                 overlap_mode=encode_scheduled_task_overlap_mode(overlap_mode),
+@@ -913,6 +919,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+                     raise ScheduledTaskFirstRunMismatchError(first_run_at, row.next_run_at)
+             session.add(row)
+             session.flush()
++            if compact_window_tokens is not None:
++                save_compact_window(session, row, compact_window_tokens)
+             return _to_entity(row)
+ 
+         return run_write_transaction(self._session_immediate, "insert_task", write)
+@@ -984,13 +992,14 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+         if after is not None:
+             stmt = stmt.where(SqlScheduledTask.id > after)
+         stmt = stmt.order_by(asc(SqlScheduledTask.id)).limit(limit + 1)
++        deleted = encode_scheduled_task_state("deleted")
+         with self._session("list_tasks_for_agent") as session:
+             rows = session.execute(stmt).scalars().all()
+-        page = rows[:limit]
+-        cursor = page[-1].id if len(rows) > limit else None
+-        deleted = encode_scheduled_task_state("deleted")
+-        # Deleted tasks are dropped after paging so each query examines at most limit + 1 rows.
+-        return [_to_entity(row) for row in page if row.state != deleted], cursor
++            page = rows[:limit]
++            cursor = page[-1].id if len(rows) > limit else None
++            # Deleted tasks are dropped after paging so each query examines at most
++            # limit + 1 rows. Read inside the session, which the side store's windows need.
++            return [_to_entity(row) for row in page if row.state != deleted], cursor
+ 
+     def list_active(self) -> builtins.list[ScheduledTask]:
+         """List active scheduled tasks ordered by ``created_at ASC, id ASC``."""
+@@ -1186,11 +1195,10 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+             if max_cost_usd is not _UNSET and row.max_cost_usd != max_cost_usd:
+                 row.max_cost_usd = max_cost_usd
+                 changed = True
+-            if (
+-                compact_window_tokens is not _UNSET
+-                and row.compact_window_tokens != compact_window_tokens
++            if compact_window_tokens is not _UNSET and (
++                not compact_windows_ready(row) or compact_window_of(row) != compact_window_tokens
+             ):
+-                row.compact_window_tokens = compact_window_tokens
++                save_compact_window(session, row, compact_window_tokens)
+                 changed = True
+             if notifications is not None and row.notifications != notifications:
+                 row.notifications = notifications
+diff --git a/tests/db/test_migration_scheduled_tasks.py b/tests/db/test_migration_scheduled_tasks.py
+index 3a29b1f43e0c976e49946f6955b89f9834ebe350..835ec320ae936e792b22cc55ea0c3e6ffd557d06 100644
+--- a/tests/db/test_migration_scheduled_tasks.py
++++ b/tests/db/test_migration_scheduled_tasks.py
+@@ -67,8 +67,6 @@ _RUN_SETTINGS_REVISION = "130b0e8d0e13"
+ _TIMER_KIND_MIGRATION = "omnigent.db.migrations.versions.bf30d7cbda61_allow_scheduled_task_timers"
+ _WORKFLOW_ID_REVISION = "47d3e8fc3e25"
+ _NOTIFICATIONS_REVISION = "8e1a06fad781"
+-_COMPACT_WINDOW_PREVIOUS = "oe1a2b3c4d5f"
+-_COMPACT_WINDOW_REVISION = "93ed3cb727b5"
+ _SCHEMA_PATHS = [
+     "migration",
+     "metadata",
+@@ -129,7 +127,6 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
+     assert columns["notifications"]["nullable"] is False
+     for name in ("max_retries", "overlap_mode"):
+         assert columns[name]["nullable"] is False
+-    assert columns["compact_window_tokens"]["nullable"] is True
+     cols = set(columns)
+     assert cols == {
+         "workspace_id",
+@@ -145,7 +142,6 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
+         "permission_mode",
+         "mcp_services",
+         "max_cost_usd",
+-        "compact_window_tokens",
+         "workspace",
+         "base_branch",
+         "execution_target",
+@@ -1339,38 +1335,6 @@ def test_scheduled_task_shares_downgrade_and_reupgrade(tmp_path: Path) -> None:
+     clear_engine_cache()
+ 
+ 
+-def test_compact_window_downgrade_and_reupgrade(tmp_path: Path) -> None:
+-    """The window column goes with a downgrade and comes back empty on re-upgrade."""
+-    uri = f"sqlite:///{tmp_path / 'compact.db'}"
+-    engine = get_or_create_engine(uri)
+-    with engine.begin() as conn:
+-        conn.execute(
+-            sa.text(
+-                "INSERT INTO scheduled_tasks (workspace_id, id, name, prompt, rrule, agent_id, "
+-                "created_at, compact_window_tokens) VALUES (0, :id, 'n', 'p', 'FREQ=DAILY', "
+-                ":agent, 1, 200000)"
+-            ),
+-            {"id": uuid4().bytes, "agent": uuid4().bytes},
+-        )
+-
+-    config = _build_alembic_config(uri)
+-    with engine.begin() as conn:
+-        config.attributes["connection"] = conn
+-        command.downgrade(config, _COMPACT_WINDOW_PREVIOUS)
+-    columns = {c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")}
+-    assert "compact_window_tokens" not in columns
+-
+-    with engine.begin() as conn:
+-        config.attributes["connection"] = conn
+-        command.upgrade(config, _COMPACT_WINDOW_REVISION)
+-    with engine.connect() as conn:
+-        windows = conn.execute(sa.text("SELECT compact_window_tokens FROM scheduled_tasks"))
+-        assert windows.scalars().all() == [None]
+-
+-    engine.dispose()
+-    clear_engine_cache()
+-
+-
+ def test_completed_state_downgrade_requires_live_connection() -> None:
+     config = _build_alembic_config("postgresql://")
+     config.output_buffer = StringIO()
+diff --git a/tests/stores/test_scheduled_task_store.py b/tests/stores/test_scheduled_task_store.py
+index 1e07f5c0a0f30d59a54d9a9bcee99bd4bd8b3e6a..4f1dd2dc821faac0cf7f64b01759fccb6edf7fc8 100644
+--- a/tests/stores/test_scheduled_task_store.py
++++ b/tests/stores/test_scheduled_task_store.py
+@@ -4744,7 +4744,8 @@ def test_listing_one_kind_reads_only_its_rows_through_the_kind_index(
+     queries = []
+ 
+     def capture(conn, cursor, statement, parameters, context, executemany):
+-        if statement.lstrip().startswith("SELECT"):
++        # The compaction windows are read once per session from their own side table.
++        if statement.lstrip().startswith("SELECT") and "task_compact_windows" not in statement:
+             queries.append((statement, parameters))
+ 
+     event.listen(store._engine, "before_cursor_execute", capture)
+@@ -4797,3 +4798,71 @@ def test_inbox_failures_never_list_timers(store: SqlAlchemyScheduledTaskStore) -
+     rest, last_cursor = store.list_inbox_failures(owner_user_id="u", after=cursor, limit=1)
+     assert [failure.task_id for failure in rest] == [automation.id]
+     assert last_cursor is None
++
++
++def test_compact_windows_live_in_their_side_store(db_uri: str) -> None:
++    """The window survives a new store on the same database and never touches the main table."""
++    from sqlalchemy import inspect
++
++    first = SqlAlchemyScheduledTaskStore(db_uri)
++    created = first.create(
++        scheduled_task_id=_uid("st_cw_side"),
++        name="n",
++        prompt="p",
++        rrule="FREQ=DAILY",
++        user_id="u",
++        agent_id=_uid("ag"),
++        timezone="UTC",
++        compact_window_tokens=250_000,
++    )
++    assert created.compact_window_tokens == 250_000
++    second = SqlAlchemyScheduledTaskStore(db_uri)
++    assert second.get(created.id).compact_window_tokens == 250_000
++    assert [task.compact_window_tokens for task in second.list(owner_user_id="u")] == [250_000]
++    by_agent, _ = second.list_for_agent(created.agent_id)
++    assert [task.compact_window_tokens for task in by_agent] == [250_000]
++    columns = {column["name"] for column in inspect(first._engine).get_columns("scheduled_tasks")}
++    assert "compact_window_tokens" not in columns
++
++
++def test_an_unavailable_side_store_reads_no_window_and_refuses_one(
++    store: SqlAlchemyScheduledTaskStore, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    from omnigent.errors import OmnigentError
++    from omnigent.stores.scheduled_task_store import compact_windows
++
++    created = store.create(
++        scheduled_task_id=_uid("st_cw_down"),
++        name="n",
++        prompt="p",
++        rrule="FREQ=DAILY",
++        user_id="u",
++        agent_id=_uid("ag"),
++        timezone="UTC",
++        compact_window_tokens=250_000,
++    )
++    monkeypatch.setattr(compact_windows, "_READY", compact_windows.weakref.WeakSet())
++
++    assert store.get(created.id).compact_window_tokens is None
++    assert store.update(created.id, name="renamed").name == "renamed"
++    # Clearing fails too: a cleared window would come back with the store.
++    for tokens in (None, 300_000):
++        with pytest.raises(OmnigentError, match="compaction window"):
++            store.update(created.id, compact_window_tokens=tokens)
++    monkeypatch.undo()
++    assert store.get(created.id).compact_window_tokens == 250_000
++
++
++def test_a_failed_side_store_setup_marks_only_its_engine_unavailable(
++    store: SqlAlchemyScheduledTaskStore, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    from omnigent.stores.scheduled_task_store import compact_windows
++
++    assert store._engine in compact_windows._READY
++
++    def fail(*_args: object) -> None:
++        raise RuntimeError("side store revision unknown")
++
++    monkeypatch.setattr(compact_windows, "ensure_side_store", fail)
++    compact_windows.prepare_compact_windows(store._engine)
++    assert store._engine not in compact_windows._READY
