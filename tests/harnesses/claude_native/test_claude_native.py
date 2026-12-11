@@ -639,6 +639,7 @@ def test_ucode_config_for_profile_reads_allowlisted_claude_state(
     the native wrapper must not blindly forward arbitrary state-file
     environment values into the terminal launch body.
     """
+    from omnigent.inner.databricks_executor import databricks_bearer_token_command
     from omnigent.onboarding.ucode_state import UcodeAgentState, UcodeWorkspaceState
 
     workspace_url = "https://example.cloud.databricks.com"
@@ -692,7 +693,9 @@ def test_ucode_config_for_profile_reads_allowlisted_claude_state(
             # negotiates the anthropic-beta set with the gateway and keeps MCP
             # tool search on (it rides on the advanced-tool-use beta).
         },
-        api_key_helper="printf token",
+        api_key_helper=databricks_bearer_token_command(
+            workspace_url, "test-profile", last_resort_command="printf token"
+        ),
         model="databricks-claude-opus-test",
     )
 
@@ -753,23 +756,53 @@ def test_ucode_config_pins_the_token_helper_to_the_named_profile(
     assert fallback.startswith(shlex.quote(recorded))
 
 
-def test_ucode_config_leaves_a_non_databricks_token_command_alone(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "recorded",
+    [
+        pytest.param("jq -r .access_token /home/user/.cache/token.json", id="cached-token-file"),
+        pytest.param('printf %s "$DATABRICKS_BEARER"', id="exported-bearer"),
+        pytest.param("corp-auth print-token --scope llm", id="unknown-command"),
+    ],
+)
+def test_a_token_command_that_may_not_renew_runs_last(
+    caplog: pytest.LogCaptureFixture,
+    recorded: str,
 ) -> None:
-    """An enterprise deployment's own token command has a selector we don't know."""
-    monkeypatch.setattr(
-        "omnigent.onboarding.databricks_config.get_workspace_url_for_profile",
-        lambda profile: "https://example.databricks.com",
-    )
-    monkeypatch.setattr(
-        "omnigent.onboarding.ucode_state.read_ucode_state",
-        lambda workspace_url: _ucode_state_with_auth_command("corp-auth print-token --scope llm"),
-    )
+    """
+    A recorded command that may only serve a cached token runs last.
 
-    config = claude_native._ucode_config_for_profile("agent", refresh_models=False)
+    Claude Code keeps calling ``apiKeyHelper`` for the whole session, so a
+    helper that re-prints a cached gateway token 401s every turn once that
+    token expires. The named profile is minted first and the recorded command
+    is the last resort.
+    """
+    from omnigent.inner.databricks_executor import databricks_bearer_token_command
 
-    assert config is not None
-    assert config.api_key_helper == "corp-auth print-token --scope llm"
+    with caplog.at_level(logging.INFO, logger=claude_native._logger.name):
+        helper = claude_native._profile_pinned_auth_command(
+            recorded, "https://workspace.example", "agent"
+        )
+
+    assert helper == databricks_bearer_token_command(
+        "https://workspace.example", "agent", last_resort_command=recorded
+    )
+    assert recorded not in caplog.text
+
+
+def test_a_token_command_that_already_mints_is_kept() -> None:
+    """A command that already mints for the named profile is installed as recorded."""
+    from omnigent.inner.databricks_executor import databricks_bearer_token_command
+
+    for recorded in (
+        databricks_bearer_token_command("https://workspace.example", "agent"),
+        "python3 -m omnigent.host.databricks_credential token --coords /home/user/sidecar",
+    ):
+        assert (
+            claude_native._profile_pinned_auth_command(
+                recorded, "https://workspace.example", "agent"
+            )
+            == recorded
+        )
 
 
 def test_ucode_config_for_profile_sets_model_tier_env_vars(
@@ -10570,8 +10603,17 @@ def test_provider_config_for_native_claude_explicit_tier_key_beats_the_default(
     assert cfg.env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "system.ai.claude-opus-5"
 
 
+@pytest.mark.parametrize(
+    "auth_command",
+    [
+        "my-cli print-token",
+        # Not a Databricks route: even a cached-token read is the provider's own.
+        "jq -r .access_token /home/user/.databricks/model-serving-token.json",
+    ],
+)
 def test_provider_config_for_native_claude_uses_auth_command_verbatim(
     monkeypatch: pytest.MonkeyPatch,
+    auth_command: str,
 ) -> None:
     """A provider ``auth_command`` is used as the apiKeyHelper verbatim."""
     from omnigent.onboarding.provider_config import load_providers
@@ -10585,7 +10627,7 @@ def test_provider_config_for_native_claude_uses_auth_command_verbatim(
                     "kind": "gateway",
                     "anthropic": {
                         "base_url": "https://gw.example/v1",
-                        "auth_command": "my-cli print-token",
+                        "auth_command": auth_command,
                     },
                 }
             }
@@ -10594,7 +10636,7 @@ def test_provider_config_for_native_claude_uses_auth_command_verbatim(
 
     cfg = claude_native._provider_config_for_native_claude(entry)
     assert cfg is not None
-    assert cfg.api_key_helper == "my-cli print-token"
+    assert cfg.api_key_helper == auth_command
     assert cfg.env == {
         "ANTHROPIC_BASE_URL": "https://gw.example/v1",
         "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
