@@ -1,7 +1,7 @@
 # routing-honors-explicit
 
 Needs: subagent-only-routing
-Covers: 06aaaf2fe91e6a28
+Covers: c348ca910223eca2
 
 With sub-agent routing on, a model or agent a session names for a sub-agent
 wins over Smart Routing, so a Claude Code coordinator can start a Codex
