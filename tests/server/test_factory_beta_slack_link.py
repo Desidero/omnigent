@@ -1536,8 +1536,9 @@ async def test_a_connected_repair_carries_the_checkpoint_into_the_first_prompt(
     assert stored() == checked
 
 
-# Queries one bound connected poll runs, excluding connection PRAGMAs.
-BOUND_CONNECTED_POLL_STATEMENTS = 47
+# Queries one bound connected poll runs, excluding connection PRAGMAs. Three read the
+# task's compaction window from its side store, one per store call that loads the task.
+BOUND_CONNECTED_POLL_STATEMENTS = 50
 
 
 # Guards the connected-host poll's cost; a reviewer would miss an added per-poll read because
