@@ -216,6 +216,33 @@ switching to an ambient gateway. Otherwise the `GEMINI_API_KEY` /
 `GOOGLE_GEMINI_BASE_URL` environment pair is used. Without an API key, agy keeps
 its existing OAuth/ADC behavior. Claude, Codex, and Pi defaults remain separate.
 
+## Startup prompts
+
+Each Omnigent agy session runs with its own config folder (`--gemini_dir`),
+seeded from `~/.gemini/antigravity-cli/`. Omnigent marks agy's first-run setup
+complete in that folder, so the setup wizard does not open.
+
+agy also asks whether to trust the folder a session starts in. The answer is
+saved in that session's config folder only, so a session in a new folder, worktree
+or sandbox asks again. The prompt shows in the session's Terminal tab, and
+messages sent from the web UI fail until it is answered. Folders listed in
+`trustedWorkspaces` in your own `~/.gemini/antigravity-cli/settings.json` are
+trusted in every session.
+
+A host whose sessions start in folders nobody has approved, such as fresh
+worktrees or managed sandboxes, can trust each session's launch folder instead.
+Add this to the host's `~/.omnigent/config.yaml`:
+
+```yaml
+runner:
+  antigravity_trust_launch_workspace: true
+```
+
+For managed sandboxes, set it under `sandbox.host_config.runner` in the server
+config. Trust lets agy load the folder's own agent settings, such as workspace
+skills and hooks, without asking, so turn it on only where you would answer yes
+anyway. The grant goes into the session's config folder, not your own settings.
+
 ## Responses and other protocols
 
 OpenAI Responses support is a separate feature, not another URL spelling for

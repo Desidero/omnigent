@@ -97,7 +97,7 @@ def test_dispatched_agy_session_loads_user_hooks(
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir(mode=0o700)
     write_mcp_config(bridge_dir)
-    seed_isolated_agy_home(bridge_dir, trusted_workspace=tmp_path / "ws")
+    seed_isolated_agy_home(bridge_dir)
     iso_gemini = agy_gemini_dir(bridge_dir)
 
     assert (iso_gemini / "config" / "mcp_config.json").is_file(), (
