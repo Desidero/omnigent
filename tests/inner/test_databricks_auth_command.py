@@ -267,6 +267,90 @@ def test_without_a_recorded_command_an_unauthenticated_profile_stays_empty(
     )
 
 
+def _stub_sdk_mint(tmp_path: Path, token: str) -> None:
+    """Put a ``python3`` on the helper's ``PATH`` whose databricks-sdk mint prints *token*.
+
+    :param tmp_path: Directory on the helper's ``PATH``.
+    :param token: What the mint prints, e.g. ``"sdk"``; ``""`` mints nothing.
+    """
+    stub = tmp_path / "python3"
+    stub.write_text(f"#!/bin/sh\nprintf '%s' {token!r}\n")
+    stub.chmod(0o755)
+
+
+@pytest.mark.posix_only
+def test_a_cached_token_command_runs_only_when_nothing_mints(tmp_path: Path) -> None:
+    """
+    A command that re-prints a cached token must not shadow a mint.
+
+    Its token expires after about an hour and it cannot renew it, so the
+    profile's CLI mint and the databricks-sdk mint both run first.
+    """
+    from omnigent.inner.databricks_executor import databricks_bearer_token_command
+
+    command = databricks_bearer_token_command(
+        "https://workspace.example",
+        "agent",
+        last_resort_command=_recorded_fallback(tmp_path),
+    )
+
+    _stub_sdk_mint(tmp_path, "sdk")
+    assert (
+        _run_generated_helper(command, tmp_path, force_refresh_works=True, cached_token_works=True)
+        == "fresh"
+    )
+    assert (
+        _run_generated_helper(
+            command, tmp_path, force_refresh_works=False, cached_token_works=False
+        )
+        == "sdk"
+    )
+    assert not (tmp_path / "fallback-ran").exists()
+
+    _stub_sdk_mint(tmp_path, "")
+    assert (
+        _run_generated_helper(
+            command, tmp_path, force_refresh_works=False, cached_token_works=False
+        )
+        == "recorded"
+    )
+    assert (tmp_path / "fallback-ran").exists()
+
+
+@pytest.mark.posix_only
+def test_an_exported_bearer_keeps_the_cached_token_command_out(tmp_path: Path) -> None:
+    """With ``DATABRICKS_BEARER`` set the mint still wins, and the bearer is its backstop."""
+    from omnigent.inner.databricks_executor import databricks_bearer_token_command
+
+    command = databricks_bearer_token_command(
+        "https://workspace.example",
+        "agent",
+        last_resort_command=_recorded_fallback(tmp_path),
+    )
+
+    assert (
+        _run_generated_helper(
+            command,
+            tmp_path,
+            force_refresh_works=False,
+            cached_token_works=True,
+            bearer="exported",
+        )
+        == "cached"
+    )
+    assert (
+        _run_generated_helper(
+            command,
+            tmp_path,
+            force_refresh_works=False,
+            cached_token_works=False,
+            bearer="exported",
+        )
+        == "exported"
+    )
+    assert not (tmp_path / "fallback-ran").exists()
+
+
 def _write_broker_sidecar(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, workspace_host: str):
     """Point the config file at *tmp_path* and drop a broker sidecar for *workspace_host*."""
     from omnigent.host import databricks_credential as dc
@@ -616,3 +700,18 @@ def test_shell_metacharacters_in_the_selector_stay_literal(
         )
         assert completed.stdout.strip() == "stub-token"
         assert not marker.exists(), "the selector was executed by the shell"
+
+
+def test_the_broker_runs_before_a_cached_token_command_on_the_connect_profile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The broker renews the owner's token, so a cached-token read stays behind it."""
+    from omnigent.inner.databricks_executor import databricks_bearer_token_command
+
+    _write_broker_sidecar(monkeypatch, tmp_path, "https://workspace.example")
+    command = databricks_bearer_token_command(
+        "https://workspace.example", "omnigent", last_resort_command="read-cached-token"
+    )
+    broker = command.index("python3 -m omnigent.host.databricks_credential token")
+    sdk = command.index("python3 -m omnigent.inner.databricks_token")
+    assert broker < sdk < command.index("read-cached-token")

@@ -85,6 +85,16 @@ implements them separately, so a fix for one harness does not reach the others.
   starts without them.
 - `gateway-attribution`: Unity Gateway requests name the coding agent and the
   interface that created its session: desktop app, web UI, mobile, or CLI.
+- `gateway-token-refresh`: a Claude Code session routed through a
+  `kind: databricks` profile gets an `apiKeyHelper` that mints a current token
+  for that profile each time Claude Code runs it (Databricks CLI, then the
+  credential broker on a managed connect host, then the databricks-sdk). A
+  recorded token command that only re-prints a cached token, such as a read of a
+  token file or of an exported bearer, runs only when none of those mints a
+  token, so a long session keeps working after the cached token expires.
+  Provider `auth_command`s on other routes are used as written. Coverage:
+  `tests/harnesses/claude_native/test_claude_native.py::test_a_token_command_that_may_not_renew_runs_last`
+  and `tests/inner/test_databricks_auth_command.py::test_a_cached_token_command_runs_only_when_nothing_mints`.
 - `gemini-gateways`: configure native Gemini URL/key or Databricks profile routing,
   repair conflicting defaults, and keep the connection across tool turns.
 - `needs-auth`: a harness without usable credentials is shown as needing
