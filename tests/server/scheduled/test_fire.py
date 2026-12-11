@@ -891,6 +891,15 @@ async def test_active_creates_session_grant_and_run(
     assert any("last_run_conversation_id" in u for u in store.updates)
 
 
+@pytest.mark.parametrize("window", [None, 200_000])
+def test_a_compaction_window_reaches_each_new_session(window: int | None) -> None:
+    from omnigent.stores.conversation_store import CLAUDE_COMPACT_WINDOW_LABEL_KEY
+
+    labels = fire_mod._session_labels(_task(compact_window_tokens=window))
+
+    assert labels.get(CLAUDE_COMPACT_WINDOW_LABEL_KEY) == (None if window is None else str(window))
+
+
 @pytest.mark.parametrize("user_id", [None, "alice@example.com"])
 @pytest.mark.parametrize("notifications", [True, False])
 def test_notifications_off_mutes_each_new_session_for_its_owner(
@@ -3132,6 +3141,62 @@ async def test_continue_sends_the_prompt_into_the_session(
         *(u.get("labels") or {} for u in conv_store.updated),
     ]
     assert not any(key.startswith(MUTED_LABEL_KEY) for labels in written for key in labels)
+
+
+class _LabelRecordingStore(_ExistingConversationStore):
+    """Records every write of the compaction label, in order."""
+
+    def __init__(self, *conversations: _FakeConversation) -> None:
+        super().__init__(*conversations)
+        self.window_writes: list[str | None] = []
+
+    def set_labels(self, conversation_id: str, labels: dict[str, str]) -> None:
+        from omnigent.stores.conversation_store import CLAUDE_COMPACT_WINDOW_LABEL_KEY
+
+        super().set_labels(conversation_id, labels)
+        if CLAUDE_COMPACT_WINDOW_LABEL_KEY in labels:
+            self.window_writes.append(labels[CLAUDE_COMPACT_WINDOW_LABEL_KEY])
+
+    def delete_label(self, conversation_id: str, key: str) -> None:
+        from omnigent.stores.conversation_store import CLAUDE_COMPACT_WINDOW_LABEL_KEY
+
+        if key == CLAUDE_COMPACT_WINDOW_LABEL_KEY:
+            self.window_writes.append(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "saved", "window", "writes"),
+    [
+        ("automation", None, 200_000, ["200000"]),
+        ("automation", "200000", 300_000, ["300000"]),
+        ("automation", "200000", None, [None]),
+        ("automation", "200000", 200_000, []),
+        ("automation", None, None, []),
+        # A reminder wakes the session without owning its settings.
+        ("reminder", "200000", None, []),
+    ],
+    ids=["set", "changed", "cleared", "unchanged", "never-set", "reminder"],
+)
+async def test_continue_gives_the_session_the_current_compaction_window(
+    kind: str, saved: str | None, window: int | None, writes: list[str | None]
+) -> None:
+    from omnigent.stores.conversation_store import CLAUDE_COMPACT_WINDOW_LABEL_KEY
+
+    session = _continued_session()
+    if saved is not None:
+        session.labels = {**session.labels, CLAUDE_COMPACT_WINDOW_LABEL_KEY: saved}
+    conv_store = _LabelRecordingStore(session)
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _continuing_task(kind=kind, compact_window_tokens=window)}
+    )
+
+    launched = await _fire_once(_deps(store, conversation_store=conv_store))
+
+    assert [conv.id for conv in launched] == ["conv_prev"]
+    assert conv_store.window_writes == writes
+    expected = saved if kind != "automation" else (None if window is None else str(window))
+    assert launched[0].labels.get(CLAUDE_COMPACT_WINDOW_LABEL_KEY) == expected
 
 
 @pytest.mark.asyncio

@@ -818,6 +818,13 @@ function TaskDetailContent({
               value={task.maxCostUsd == null ? "No limit" : formatSessionCostUsd(task.maxCostUsd)}
               testId="task-detail-cost-limit"
             />
+            {task.compactWindowTokens != null && (
+              <ConfigField
+                label="Compact context at"
+                value={`${task.compactWindowTokens.toLocaleString("en-US")} tokens`}
+                testId="task-detail-compact-window"
+              />
+            )}
             {(task.maxRetries ?? 0) > 0 && (
               <ConfigField
                 label="Retries"
