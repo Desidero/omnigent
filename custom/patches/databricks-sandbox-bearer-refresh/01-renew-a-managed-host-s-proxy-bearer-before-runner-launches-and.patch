@@ -1,0 +1,2184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Fri, 11 Dec 2026 07:15:38 +0000
+Subject: [PATCH] fix(sandboxes): renew a managed host's proxy bearer before
+ runner launches and while it is connected
+
+A Databricks Sandbox behind the Databricks Apps OAuth proxy
+(`sandbox.databricks.proxy_bearer: true`) holds its owner's OAuth access
+token, about an hour long, in `~/.omnigent/proxy-bearer`. Only start,
+resume and the keepalive rewrote it, and the keepalive runs only while a
+runner reports keep-warm, which ends one runner idle timeout after the
+last work. The host stays connected until the sandbox idle-stops, so an
+automation that fired on such a host asked it for a runner that then
+presented an expired bearer to the proxy, got 401, and never connected.
+The run recorded only a generic `launch_failed`.
+
+- Before launching a runner on a managed host, the server resolves the
+  owner's token (the resolver refreshes it within 15 minutes of expiry)
+  and, if it differs from the one last delivered, sends it ahead of the
+  launch frame over the host tunnel (new `host.proxy_bearer` frame, sent
+  to hosts advertising `proxy_bearer_refresh`). A host without the
+  capability gets the file written by a command in the sandbox, as the
+  keepalive does.
+- While a managed host's tunnel is up, the server resends it every 5
+  minutes, runner or not, over the tunnel only (the frame is
+  unacknowledged; resending repairs a lost one). The host writes it under
+  its runner lifecycle lock, so a launch queued after it waits. No command runs in the
+  sandbox, so the renewal is not activity and an idle sandbox still stops.
+  It reuses the keepalive's host-to-launcher resolution.
+- A failed refresh keeps a still-valid token. If the owner's token has
+  expired and can't be refreshed, the timer warns once and checks every
+  15 minutes for a reconnect, and the launch is refused with the launcher's
+  "Connect Databricks first" message (`owner_credential_required`, a safe
+  categorical refusal) rather than starting a runner that cannot connect.
+- The git credential helper and the Databricks credential broker send the
+  proxy bearer too, from the file's path baked into their invocation or
+  sidecar; before, the proxy turned them away.
+- A failed automation launch records why the runner didn't start (timed
+  out, host refused, no runner could be woken, or the owner must
+  reconnect as `owner_identity_unavailable`) instead of only
+  "runner launch/dispatch failed". Retryable codes are unchanged.
+
+Docs: deploy/databricks/README.md, docs/extending/sandbox_providers.md,
+docs/AUTOMATIONS.md and feature-map/automation-failures.md.
+
+Not upstream yet: proposed from fix/databricks-sandbox-bearer-refresh; drop this copy once it merges.
+
+Signed-off-by: Desidero <desidero@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ deploy/databricks/README.md                   |  27 ++
+ docs/AUTOMATIONS.md                           |   2 +-
+ docs/extending/sandbox_providers.md           |  14 ++
+ feature-map/automation-failures.md            |   3 +
+ omnigent/git_credential_github.py             |  41 ++-
+ omnigent/host/connect.py                      |  11 +
+ omnigent/host/databricks_credential.py        |  48 +++-
+ omnigent/host/frames.py                       |  37 ++-
+ omnigent/host/jcode_databricks.py             |   7 +-
+ omnigent/onboarding/sandboxes/base.py         |  29 +++
+ .../sandboxes/databricks_sandbox.py           |  20 +-
+ omnigent/server/databricks_identity.py        |  11 +-
+ omnigent/server/managed_host_keepalive.py     | 235 ++++++++++++++++--
+ omnigent/server/routes/_sessions/helpers.py   |  51 ++++
+ .../server/routes/_sessions/orchestration.py  |  34 ++-
+ omnigent/server/routes/host_tunnel.py         |  54 ++++
+ omnigent/server/scheduled/fire.py             |  54 +++-
+ omnigent/util/proxy_bearer.py                 |  66 +++++
+ tests/host/test_connect.py                    |  46 ++++
+ tests/host/test_databricks_credential.py      |  28 +++
+ tests/host/test_frames.py                     |  21 +-
+ .../integration/test_session_host_launch.py   | 110 +++++++-
+ tests/server/scheduled/test_fire.py           |  78 +++++-
+ .../test_databricks_sandbox_owner_identity.py |  14 +-
+ tests/server/test_managed_host_keepalive.py   | 202 +++++++++++++++
+ tests/test_git_credential_github.py           |  50 +++-
+ tests/util/test_proxy_bearer.py               |  38 +++
+ 27 files changed, 1263 insertions(+), 68 deletions(-)
+
+diff --git a/deploy/databricks/README.md b/deploy/databricks/README.md
+index 458620611979898ddb6caf365e5314909a4d4355..c57ed359e0582215ae242f8392a9b5e70e8b5b59 100644
+--- a/deploy/databricks/README.md
++++ b/deploy/databricks/README.md
+@@ -359,6 +359,33 @@ the session's next turn, and its host is re-bootstrapped. While a runner is
+ connected, the keepalive runs a command in the Sandbox so it does not idle-stop,
+ and refreshes the proxy bearer.
+ 
++**Proxy bearer renewal.** The proxy bearer is the owner's OAuth access token,
++which lasts about an hour. The keepalive stops once the runner has been idle for
++its idle timeout, but the host stays connected until the Sandbox stops, so the
++server also renews the bearer:
++
++- while the host's tunnel is up, every 5 minutes, sending it over the tunnel. The
++  host writes it to `~/.omnigent/proxy-bearer`. This runs no command in the
++  Sandbox, so it does not keep an idle Sandbox from stopping.
++- before it launches a runner on the host, for example when an automation fires
++  on an idle session. A host too old to take the bearer over its tunnel gets the
++  file written by a command in the Sandbox instead.
++
++The server refreshes the owner's token when it is within 15 minutes of expiry,
++so the bearer in the Sandbox always has at least 10 minutes left. If that
++refresh fails while the current token is still valid (the token endpoint is
++briefly down, say), the server keeps sending the current token. The git
++credential helper and the Databricks credential broker in the Sandbox send the
++bearer too, so they also reach the server through the proxy.
++
++If the workspace rejects the owner's refresh token (it lapsed or was revoked),
++or they disconnected and their token has expired, the server logs a warning,
++checks again only every 15 minutes, and the next runner launch fails with the
++"Reconnect Databricks" (or, with no connection, "Connect Databricks first")
++message (an automation run records it as `owner_identity_unavailable`) instead
++of a runner that cannot connect. The owner reconnects under
++**Settings → Connections → Databricks**.
++
+ **Cleanup after a user disconnects.** Teardown also acts as the owner, so if the
+ owner has disconnected, their Sandbox stays after the session is deleted. With
+ the managed-sandbox reaper enabled (`sandbox.reaper.enabled: true`; it is off by
+diff --git a/docs/AUTOMATIONS.md b/docs/AUTOMATIONS.md
+index ac5433f817c6d5fe13f88e43a97aa95aa34063a6..a732debcbdc83e981f2cba4edcfe63719a33d92d 100644
+--- a/docs/AUTOMATIONS.md
++++ b/docs/AUTOMATIONS.md
+@@ -232,7 +232,7 @@ Two timing caveats are worth knowing:
+ 2. **The launch target is resolved.** A `managed_sandbox` task checks that managed launches are available; its fresh sandbox is provisioned during launch. For `connected_host`, a task with no pinned `host_id` uses the owner's most-recently-active live host, chosen at fire time. A task with no pinned `workspace` starts the runner in that host's home directory, which is what makes chat-only, research, and MCP-only automations possible. A pinned host that is missing or offline -- or an owner with no live host at all -- records a **failed** run rather than a running one (`error_code` `host_offline`, `host_not_found`, or `no_online_host`).
+ 3. **A session is created**, bound to the task's agent and carrying any `model_override`, `reasoning_effort`, and supported `permission_mode`. Connected-host sessions carry the resolved workspace and host; managed-sandbox sessions are bound to their new sandbox during launch. If the task has a project, the session is filed into it; a project deleted since the task was saved leaves the session unfiled instead of failing the run, and is cleared from the task. Sessions the agent starts with `sys_session_create` placement `same_host` or `managed`, such as a trigger template's per-item sessions, are filed in the task's current project, or left unfiled when it has none, unless the call names a `project_name`; so after you change a trigger's project, the sessions its kept polling session starts go to the new one. Unless the call names its own `permission_mode`, they also start in the task's `permission_mode` when their agent's harness supports it, with the same launch options as the run's own session. Both apply only to sessions started from a session the automation created: the run's own session while its run is live, or a continue task's kept session that one of its runs created. They also require that the task isn't deleted. Sessions started from a pre-existing session picked for a continue task, a fork of an automation's session, or a new-session run whose turn has ended are filed in the same project as the session that started them. Those, a task without a mode, or a mode their harness lacks leave them to start like any nested agent: in their agent's own mode if it sets one, else in the mode of the session that started them when both run Claude Code or both run Codex (a mode that skips approval only on that session's host). If `max_cost_usd` is set, a per-session cost-budget policy is attached before the prompt is dispatched. An explicit permission override fails the run before creating a session if its harness cannot be resolved (`permission_harness_unresolved`) or the harness does not support the saved mode (`permission_mode_unsupported`).
+ 4. **Ownership is granted.** The new session gets a `LEVEL_OWNER` grant for the task's owner (a reserved local user in single-user and OSS deployments). Without the grant the run would be invisible.
+-5. **The runner launches and the prompt is dispatched**, so the agent actually works. A seeded prompt with no launched runner would just sit in history. A `managed_sandbox` fire saves the prompt in the session first, records the run, and then provisions the sandbox in the background. The prompt is delivered when the sandbox host connects, even after a server restart or on another replica. A launch failure fails the run with `error_code` `launch_failed`.
++5. **The runner launches and the prompt is dispatched**, so the agent actually works. A seeded prompt with no launched runner would just sit in history. A `managed_sandbox` fire saves the prompt in the session first, records the run, and then provisions the sandbox in the background. The prompt is delivered when the sandbox host connects, even after a server restart or on another replica. A launch failure fails the run with `error_code` `launch_failed`, and its `error` says why the runner didn't start when that is safe to show, e.g. that it didn't connect in time. A launch refused because the owner must reconnect the account their sandbox runs as (a lapsed Databricks connection) records `owner_identity_unavailable` with that message.
+ 
+    The message a run sends is the prompt followed by a short note: an automation sent it, no one is watching, and the agent should work toward the goal without asking questions, waiting for confirmation or requesting permission. The note asks the agent to make only reversible assumptions within the user's authorization, recording each assumption, its basis and how easily it can be changed. Decisions that are hard to reverse, involve significant trade-offs or would likely surprise the user are deferred with options and a recommendation, while independent work continues. Actions that are denied or require unavailable approval are skipped with an explanation of the blocker. The agent should continue independent work and permitted alternatives, without changing permission settings to get past the restriction. If the agent has the journal tools, the note also asks it to read its [session journal](session-journal.md) first, write a plan if the session has none, and write a status for each step it worked on before its final reply. The final reply leads with unresolved decisions and assumptions the user is most likely to want to change, followed by completed and unfinished work. The transcript hides the tagged note while the agent receives it and stored messages retain it. The automation keeps the prompt as written, so the automation pages and the API show it without the note. The note is guidance, not a permission setting: a tool call that still needs approval waits for the approval timeout as before.
+ 6. **The run is recorded** in `scheduled_task_runs`, and `last_run_at` and `last_run_conversation_id` are stamped on the task.
+diff --git a/docs/extending/sandbox_providers.md b/docs/extending/sandbox_providers.md
+index a84879e36b72f6106e395a1278e9e38431b8f5f5..d9f81dcd9a2491ee6a2e79831ecaf43d8d93ed2d 100644
+--- a/docs/extending/sandbox_providers.md
++++ b/docs/extending/sandbox_providers.md
+@@ -291,6 +291,20 @@ default. Override it to decide per owner when the session is archived, for
+ example from a feature flag, so turning the behavior on or off needs no server
+ restart.
+ 
++A launcher whose sandboxes reach the server through an authenticating proxy can
++provision a front-door bearer into them, as `databricks` does with
++`proxy_bearer: true`. It returns that bearer from `current_proxy_bearer()` and
++writes it into a running sandbox in `refresh_proxy_bearer(sandbox_id)`; both
++default to `None` (no bearer). The server renews the bearer before each
++runner launch and every 5 minutes while the host is connected, over the host
++tunnel (`host.proxy_bearer`, to hosts advertising `proxy_bearer_refresh`), so the
++renewal is not sandbox activity. The frame is resent each time; the host writes
++it under its runner lifecycle lock, so a launch queued after it starts with the
++new bearer. `refresh_proxy_bearer()` is used only before a launch, for a host that
++cannot take it over the tunnel, and only when the bearer changed. An
++`OwnerCredentialMissingError` from `current_proxy_bearer()` slows the renewal to
++every 15 minutes and refuses the launch with its message.
++
+ Right after building a launcher, and before `prepare_for_launch()` or
+ `provision()`, the server calls `bind_owner(owner)` once. It runs on every
+ launch, wake, keepalive, relaunch, and teardown. The owner is the session
+diff --git a/feature-map/automation-failures.md b/feature-map/automation-failures.md
+index fc8c92c89260bc60645657ee307d4dd54a402053..5033fc940a25adc63523150f9da4b77ba1325ccc 100644
+--- a/feature-map/automation-failures.md
++++ b/feature-map/automation-failures.md
+@@ -12,6 +12,9 @@ session, while session-linked failures keep their existing session Inbox entry.
+   its run with `source_session_missing` and pauses itself.
+ - `workflow-missing`: an automation that runs a saved workflow its owner can no longer run
+   fails its run with `workflow_missing` and pauses itself.
++- `owner-reconnect`: a run whose sandbox can't start because its owner must reconnect the
++  account it runs as (a lapsed Databricks connection) fails with `owner_identity_unavailable`
++  ("Couldn't act as the owner"), not a generic launch failure.
+ - `inbox-failure`: Inbox All and Unread show the automation name, time and failure reason.
+ - `session-deduplication`: a failure linked to a session creates no automation Inbox item,
+   even when the session is already read or outside the loaded session pages.
+diff --git a/omnigent/git_credential_github.py b/omnigent/git_credential_github.py
+index 48dbee98f4c3b766b1ee107c9d07546577cd7d5e..6dd2491cc00904a0ab8b77650af1b6e336567543 100644
+--- a/omnigent/git_credential_github.py
++++ b/omnigent/git_credential_github.py
+@@ -58,6 +58,7 @@ from omnigent.host.identity import HOST_TOKEN_ENV_VAR as _HOST_TOKEN_ENV_VAR
+ from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
+ from omnigent.host.identity_env import in_managed_sandbox
+ from omnigent.telemetry.request_headers import client_identity_headers
++from omnigent.util.proxy_bearer import proxy_bearer_file_for, proxy_bearer_headers
+ 
+ _TIMEOUT_S = 15.0
+ 
+@@ -91,16 +92,26 @@ def _credential_url(server: str, host_id: str) -> str:
+     return f"{server.rstrip('/')}/v1/hosts/{host_id}/credentials/github"
+ 
+ 
+-def _fetch(server: str, host_id: str, host_token: str) -> dict | None:
++def _fetch(
++    server: str, host_id: str, host_token: str, proxy_bearer_file: str | None = None
++) -> dict | None:
+     """Fetch the credential endpoint JSON, or ``None`` if the result is inconclusive.
+ 
+     Only the server's explicit no-provider 404 maps to ``connected: false``.
+     A generic 404 from a proxy or missing route must not enable shared credentials.
++
++    :param proxy_bearer_file: The host's proxy-bearer file, read per call, when an
++        authenticating front door sits before *server* (see
++        :mod:`omnigent.util.proxy_bearer`); ``None`` otherwise.
+     """
+     try:
+         resp = httpx.get(
+             _credential_url(server, host_id),
+-            headers={**client_identity_headers(), MANAGED_HOST_TOKEN_HEADER: host_token},
++            headers={
++                **client_identity_headers(),
++                MANAGED_HOST_TOKEN_HEADER: host_token,
++                **proxy_bearer_headers(proxy_bearer_file),
++            },
+             timeout=_TIMEOUT_S,
+         )
+     except httpx.HTTPError:
+@@ -120,9 +131,11 @@ def _fetch(server: str, host_id: str, host_token: str) -> dict | None:
+     return data
+ 
+ 
+-def _fetch_credential(server: str, host_id: str, host_token: str) -> tuple[str, str] | None:
++def _fetch_credential(
++    server: str, host_id: str, host_token: str, proxy_bearer_file: str | None = None
++) -> tuple[str, str] | None:
+     """Fetch ``(username, token)`` from the server, or ``None`` if unavailable."""
+-    data = _fetch(server, host_id, host_token)
++    data = _fetch(server, host_id, host_token, proxy_bearer_file)
+     if not data or not data.get("connected") or not data.get("token"):
+         return None
+     return str(data.get("username") or "x-access-token"), str(data["token"])
+@@ -162,6 +175,10 @@ def _install_broker_helper(server_url: str, host_id: str, token: str) -> None:
+         f"--server {shlex.quote(server_url)} --host-id {shlex.quote(host_id)} "
+         f"--host-token {shlex.quote(token)}"
+     )
++    # Behind an authenticating front door the helper also needs the proxy bearer.
++    # It keeps the file's path, never the bearer, so it always sends the current one.
++    if proxy_bearer_file := proxy_bearer_file_for(server_url):
++        helper += f" --proxy-bearer-file {shlex.quote(proxy_bearer_file)}"
+     _git_config("--replace-all", "credential.https://github.com.helper", "")
+     _git_config("--add", "credential.https://github.com.helper", helper)
+ 
+@@ -194,7 +211,12 @@ def configure_host_git(server_url: str, host_id: str) -> None:
+     token = (os.environ.get(_HOST_TOKEN_ENV_VAR) or "").strip()
+     if not token:
+         return
+-    _apply_host_git(server_url, host_id, token, _fetch(server_url, host_id, token))
++    _apply_host_git(
++        server_url,
++        host_id,
++        token,
++        _fetch(server_url, host_id, token, proxy_bearer_file_for(server_url)),
++    )
+ 
+ 
+ def _apply_host_git(server_url: str, host_id: str, token: str, data: dict | None) -> None:
+@@ -305,7 +327,7 @@ def configure_host_gh(server_url: str, host_id: str) -> bool:
+     token = (os.environ.get(_HOST_TOKEN_ENV_VAR) or "").strip()
+     if not token:
+         return False
+-    return _apply_host_gh(_fetch(server_url, host_id, token))
++    return _apply_host_gh(_fetch(server_url, host_id, token, proxy_bearer_file_for(server_url)))
+ 
+ 
+ def _apply_host_gh(data: dict | None) -> bool:
+@@ -336,7 +358,7 @@ def begin_host_github_setup(server_url: str, host_id: str) -> Callable[[], None]
+ 
+     def fetch() -> None:
+         try:
+-            outcome.append(_fetch(server_url, host_id, token))
++            outcome.append(_fetch(server_url, host_id, token, proxy_bearer_file_for(server_url)))
+         except Exception as exc:  # noqa: BLE001 - re-raised by finish() on the caller's thread
+             outcome.append(exc)
+ 
+@@ -434,7 +456,7 @@ def configure_clone_credentials(server_url: str, host_id: str) -> bool:
+     token = (os.environ.get(_HOST_TOKEN_ENV_VAR) or "").strip()
+     if not token:
+         return False
+-    data = _fetch(server_url, host_id, token)
++    data = _fetch(server_url, host_id, token, proxy_bearer_file_for(server_url))
+     if data is not None and not data.get("connected"):
+         return False
+     _install_broker_helper(server_url, host_id, token)
+@@ -446,6 +468,7 @@ def main(argv: list[str] | None = None) -> int:
+     parser.add_argument("--server", required=True)
+     parser.add_argument("--host-id", required=True)
+     parser.add_argument("--host-token", required=True)
++    parser.add_argument("--proxy-bearer-file")
+     # git passes the operation (get/store/erase) as the first positional arg.
+     parser.add_argument("operation", nargs="?", default="get")
+     args, _ = parser.parse_known_args(argv)
+@@ -463,7 +486,7 @@ def main(argv: list[str] | None = None) -> int:
+     if request.get("host") != "github.com" or request.get("protocol") != "https":
+         return 0
+ 
+-    cred = _fetch_credential(args.server, args.host_id, args.host_token)
++    cred = _fetch_credential(args.server, args.host_id, args.host_token, args.proxy_bearer_file)
+     if cred is None:
+         return 0  # decline; git tries the next helper / prompts
+     username, token = cred
+diff --git a/omnigent/host/connect.py b/omnigent/host/connect.py
+index 76d0b6a3c74f69396e4ecc5924e4c877f66da510..b8e55163fed4c92ff0f4584e5573207248d3305a 100644
+--- a/omnigent/host/connect.py
++++ b/omnigent/host/connect.py
+@@ -146,6 +146,7 @@ from omnigent.host.frames import (
+     HostPluginsResultFrame,
+     HostProbeAccountsFrame,
+     HostProbeAccountsResultFrame,
++    HostProxyBearerFrame,
+     HostRecoverSessionsFrame,
+     HostRefreshHarnessesFrame,
+     HostRefreshHarnessesResultFrame,
+@@ -7190,6 +7191,16 @@ class HostProcess:
+             )
+         elif isinstance(frame, HostChromeProfileSetupSettingsFrame):
+             self._chrome_profile_setup_json = json.dumps(frame.profile_setup)
++        elif isinstance(frame, HostProxyBearerFrame):
++            from omnigent.util.proxy_bearer import write_proxy_bearer
++
++            # The lifecycle lock (first await) makes a launch queued after this
++            # frame wait for the write, and keeps successive writes in order.
++            async with self._runner_lifecycle_lock:
++                written = await asyncio.to_thread(write_proxy_bearer, frame.token)
++            if not written:
++                # A host launched without a proxy-bearer file has nothing to renew.
++                _logger.debug("Ignored a proxy bearer the host has no file for")
+         elif isinstance(frame, HostChromeProfileSetupConfigFrame):
+             await self._send_text(
+                 ws, self._encode_frame(await self._handle_chrome_profile_setup_config(frame))
+diff --git a/omnigent/host/databricks_credential.py b/omnigent/host/databricks_credential.py
+index 66363b76e219122e471b075a634e96bfa9acdf60..b8f7347c437f835d033fb32a4ecc8f1ab81bc31d 100644
+--- a/omnigent/host/databricks_credential.py
++++ b/omnigent/host/databricks_credential.py
+@@ -49,6 +49,7 @@ import httpx
+ from omnigent.host.identity import HOST_TOKEN_ENV_VAR, MANAGED_HOST_TOKEN_HEADER
+ from omnigent.host.identity_env import in_managed_sandbox
+ from omnigent.telemetry.request_headers import client_identity_headers
++from omnigent.util.proxy_bearer import proxy_bearer_file_for, proxy_bearer_headers
+ 
+ if TYPE_CHECKING:
+     from omnigent.spec.types import AgentSpec
+@@ -78,12 +79,17 @@ def _credential_url(server: str, host_id: str) -> str:
+ _RETRY_BACKOFF_S: tuple[float, ...] = (0.5, 1.0)
+ 
+ 
+-def _fetch(server: str, host_id: str, host_token: str) -> dict | None:
++def _fetch(
++    server: str, host_id: str, host_token: str, proxy_bearer_file: str | None = None
++) -> dict | None:
+     """Fetch the broker JSON; ``None`` on a permanent failure or once retries run out.
+ 
+     Connection errors, 429 and 5xx are retried; any other non-200 is final. All
+     attempts share one :data:`_TIMEOUT_S` budget, so retrying never outlasts the
+     single attempt the harness's helper timeout was sized for.
++
++    :param proxy_bearer_file: The host's proxy-bearer file, read per attempt, when
++        an authenticating front door sits before *server*; ``None`` otherwise.
+     """
+     deadline = time.monotonic() + _TIMEOUT_S
+     for attempt in range(len(_RETRY_BACKOFF_S) + 1):
+@@ -95,7 +101,11 @@ def _fetch(server: str, host_id: str, host_token: str) -> dict | None:
+         try:
+             resp = httpx.get(
+                 _credential_url(server, host_id),
+-                headers={**client_identity_headers(), MANAGED_HOST_TOKEN_HEADER: host_token},
++                headers={
++                    **client_identity_headers(),
++                    MANAGED_HOST_TOKEN_HEADER: host_token,
++                    **proxy_bearer_headers(proxy_bearer_file),
++                },
+                 timeout=max(deadline - time.monotonic(), 0.1),
+             )
+         except httpx.TransportError:
+@@ -113,14 +123,18 @@ def _fetch(server: str, host_id: str, host_token: str) -> dict | None:
+     return None
+ 
+ 
+-def fetch_broker_bearer(server: str, host_id: str, host_token: str) -> tuple[str, str] | None:
++def fetch_broker_bearer(
++    server: str, host_id: str, host_token: str, proxy_bearer_file: str | None = None
++) -> tuple[str, str] | None:
+     """Return ``(workspace_host, bearer)`` from the broker, or ``None``.
+ 
+     The broker refreshes the OAuth token server-side before vending it, so the
+     bearer is always current. ``None`` when the owner hasn't connected, the
+     broker is unreachable, or the response is missing either field.
++
++    :param proxy_bearer_file: See :func:`_fetch`.
+     """
+-    data = _fetch(server, host_id, host_token)
++    data = _fetch(server, host_id, host_token, proxy_bearer_file)
+     if not data or not data.get("connected"):
+         return None
+     workspace_host = str(data.get("workspace_host") or "").rstrip("/")
+@@ -173,10 +187,17 @@ def _write_profile(cfg_path: Path, host: str) -> bool:
+ 
+ 
+ _SIDECAR_KEYS = ("server", "host_id", "host_token", "workspace_host")
++# Present only behind an authenticating front door: the proxy-bearer file's path.
++_SIDECAR_PROXY_BEARER_KEY = "proxy_bearer_file"
+ 
+ 
+ def _write_sidecar(
+-    cfg_path: Path, server: str, host_id: str, host_token: str, workspace_host: str
++    cfg_path: Path,
++    server: str,
++    host_id: str,
++    host_token: str,
++    workspace_host: str,
++    proxy_bearer_file: str | None = None,
+ ) -> bool:
+     """Persist the broker coordinates (0600) so :func:`main` can refetch."""
+     path = _sidecar_path(cfg_path)
+@@ -186,6 +207,8 @@ def _write_sidecar(
+         "host_token": host_token,
+         "workspace_host": workspace_host,
+     }
++    if proxy_bearer_file:
++        payload[_SIDECAR_PROXY_BEARER_KEY] = proxy_bearer_file
+     temporary_path: Path | None = None
+     try:
+         path.parent.mkdir(parents=True, exist_ok=True)
+@@ -220,6 +243,9 @@ def _read_sidecar(path: Path) -> dict[str, str] | None:
+     coords = {key: data.get(key) for key in _SIDECAR_KEYS}
+     if not all(isinstance(value, str) and value for value in coords.values()):
+         return None
++    proxy_bearer_file = data.get(_SIDECAR_PROXY_BEARER_KEY)
++    if isinstance(proxy_bearer_file, str) and proxy_bearer_file:
++        coords[_SIDECAR_PROXY_BEARER_KEY] = proxy_bearer_file
+     return coords  # type: ignore[return-value]
+ 
+ 
+@@ -324,7 +350,8 @@ def configure_host_databricks(server_url: str, host_id: str) -> bool:
+     token = (os.environ.get(HOST_TOKEN_ENV_VAR) or "").strip()
+     if not token:
+         return False
+-    resolved = fetch_broker_bearer(server_url, host_id, token)
++    proxy_bearer_file = proxy_bearer_file_for(server_url)
++    resolved = fetch_broker_bearer(server_url, host_id, token, proxy_bearer_file)
+     if resolved is None:
+         return False
+     # The bearer confirms the owner is connected and is discarded — only the
+@@ -334,7 +361,7 @@ def configure_host_databricks(server_url: str, host_id: str) -> bool:
+     if not _write_profile(cfg_path, workspace_host):
+         _logger.info("Databricks credential: could not write %s", cfg_path)
+         return False
+-    if not _write_sidecar(cfg_path, server_url, host_id, token, workspace_host):
++    if not _write_sidecar(cfg_path, server_url, host_id, token, workspace_host, proxy_bearer_file):
+         _logger.info("Databricks credential: could not write broker sidecar")
+         return False
+     os.environ["DATABRICKS_CONFIG_PROFILE"] = HOST_DATABRICKS_PROFILE
+@@ -361,7 +388,12 @@ def main(argv: list[str] | None = None) -> int:
+         return 0
+     if args.workspace and coords["workspace_host"].rstrip("/") != args.workspace.rstrip("/"):
+         return 1
+-    resolved = fetch_broker_bearer(coords["server"], coords["host_id"], coords["host_token"])
++    resolved = fetch_broker_bearer(
++        coords["server"],
++        coords["host_id"],
++        coords["host_token"],
++        coords.get(_SIDECAR_PROXY_BEARER_KEY),
++    )
+     if resolved is None:
+         return 0
+     refreshed_host, bearer = resolved
+diff --git a/omnigent/host/frames.py b/omnigent/host/frames.py
+index 35e0767f4505bd29dc0856728cf15890a93f047e..fe75cc3ebb1f2c689da1cf7b76a732eabd5cd9ef 100644
+--- a/omnigent/host/frames.py
++++ b/omnigent/host/frames.py
+@@ -63,6 +63,11 @@ HARNESS_NOT_CONFIGURED_ERROR_CODE = "harness_not_configured"
+ # (producer) and server (consumer) so both can handle it structurally.
+ WORKSPACE_MISSING_ERROR_CODE = "workspace_missing"
+ 
++# when the server refused the launch itself because the managed host's owner
++# credential, which its sandbox presents to an authenticating front door, can no
++# longer be renewed (the owner must reconnect). The message is the server's own.
++OWNER_CREDENTIAL_REQUIRED_ERROR_CODE = "owner_credential_required"
++
+ # when the host's launch handler raised before any runner process was spawned
+ # (a post-spawn fault is not reported as a failure). Unlike the codes above
+ # this is not a categorical refusal: the server cannot describe the cause from
+@@ -126,6 +131,9 @@ CAP_CHROME_COPY_SIGN_INS = "chrome_copy_sign_ins"
+ # The host turns its host-owned Chrome on or off without a restart and saves it as
+ # ``host.chrome_browser`` (``host.chrome_browser_config``):
+ CAP_CHROME_BROWSER_CONFIG = "chrome_browser_config"
++# The host writes a renewed front-door bearer the server pushes (``host.proxy_bearer``)
++# into its proxy-bearer file, when it was launched with one:
++CAP_PROXY_BEARER_REFRESH = "proxy_bearer_refresh"
+ 
+ # Every capability THIS build supports; reported verbatim in the hello frame.
+ HOST_CAPABILITIES: list[str] = [
+@@ -155,6 +163,7 @@ HOST_CAPABILITIES: list[str] = [
+     CAP_CHROME_MANUAL_SIGN_IN,
+     CAP_CHROME_PROFILE_SETUP_CONFIG,
+     CAP_CHROME_BROWSER_CONFIG,
++    CAP_PROXY_BEARER_REFRESH,
+ ]
+ # The copy reads Chrome's key from the macOS Keychain, so only Macs offer it.
+ if sys.platform == "darwin":
+@@ -252,11 +261,14 @@ def classify_launch_refusal(
+     :param error: The host's human-readable failure text.
+     :param workspace: The server's authorized workspace for the session.
+     :returns: :data:`HARNESS_NOT_CONFIGURED_ERROR_CODE`,
+-        :data:`WORKSPACE_MISSING_ERROR_CODE`, or ``None`` when the failure
+-        is not a safe categorical refusal.
++        :data:`WORKSPACE_MISSING_ERROR_CODE`,
++        :data:`OWNER_CREDENTIAL_REQUIRED_ERROR_CODE`, or ``None`` when the
++        failure is not a safe categorical refusal.
+     """
+     if error_code == HARNESS_NOT_CONFIGURED_ERROR_CODE:
+         return HARNESS_NOT_CONFIGURED_ERROR_CODE
++    if error_code == OWNER_CREDENTIAL_REQUIRED_ERROR_CODE:
++        return OWNER_CREDENTIAL_REQUIRED_ERROR_CODE
+     if error_code == WORKSPACE_MISSING_ERROR_CODE:
+         return WORKSPACE_MISSING_ERROR_CODE
+     # Rolling upgrade: an older host sends this exact categorical reason
+@@ -355,6 +367,7 @@ class HostFrameKind(str, Enum):
+     CHROME_COPY_SIGN_INS_RESULT = "host.chrome_copy_sign_ins_result"
+     CHROME_BROWSER_CONFIG = "host.chrome_browser_config"
+     CHROME_BROWSER_CONFIG_RESULT = "host.chrome_browser_config_result"
++    PROXY_BEARER = "host.proxy_bearer"
+ 
+ 
+ # ── Frame dataclasses ────────────────────────────────────
+@@ -1786,6 +1799,21 @@ class HostImportLocalDoneFrame:
+     failures: list[_JsonObject] = field(default_factory=list)
+ 
+ 
++@dataclass
++class HostProxyBearerFrame:
++    """Server → host: a renewed bearer for the host's authenticating front door.
++
++    Sent only to managed hosts advertising :data:`CAP_PROXY_BEARER_REFRESH` whose
++    launcher provisions a proxy bearer (see :mod:`omnigent.util.proxy_bearer`).
++    The host replaces its proxy-bearer file with it; a host launched without one
++    ignores the frame. No reply.
++
++    :param token: The bearer, e.g. the owner's renewed OAuth access token. Never logged.
++    """
++
++    token: str = field(repr=False)
++
++
+ @dataclass
+ class HostChromeProfileSetupSettingsFrame:
+     """Server → host, once on connect: the deployment's Chrome browser profile setup.
+@@ -2100,6 +2128,7 @@ HostFrame = (
+     | HostImportLocalSessionChunkFrame
+     | HostImportLocalDoneFrame
+     | HostChromeProfileSetupSettingsFrame
++    | HostProxyBearerFrame
+     | HostChromeProfileSetupFrame
+     | HostChromeProfileSetupResultFrame
+     | HostChromeProfileSetupCancelFrame
+@@ -2930,6 +2959,8 @@ def encode_host_frame(frame: HostFrame) -> str:
+                 "failures": frame.failures,
+             }
+         )
++    if isinstance(frame, HostProxyBearerFrame):
++        return _encode_payload({"kind": HostFrameKind.PROXY_BEARER.value, "token": frame.token})
+     if isinstance(frame, HostChromeProfileSetupSettingsFrame):
+         return _encode_payload(
+             {
+@@ -3588,6 +3619,8 @@ def _decode_known_host_frame(
+             return _decode_import_local_session_chunk(msg)
+         case HostFrameKind.IMPORT_LOCAL_DONE:
+             return _decode_import_local_done(msg)
++        case HostFrameKind.PROXY_BEARER:
++            return HostProxyBearerFrame(token=_required_str(msg, "token"))
+         case HostFrameKind.CHROME_PROFILE_SETUP_SETTINGS:
+             profile_setup = msg.get("profile_setup")
+             if not isinstance(profile_setup, dict):
+diff --git a/omnigent/host/jcode_databricks.py b/omnigent/host/jcode_databricks.py
+index d3bd56184cbbc174683cdde48458493f46ac9909..c7ef53a70d92a39b44cba53c91fdadb17c152ea0 100644
+--- a/omnigent/host/jcode_databricks.py
++++ b/omnigent/host/jcode_databricks.py
+@@ -187,7 +187,12 @@ def connect_jcode_gateway_env(*, session_id: str | None = None) -> dict[str, str
+         return None
+ 
+     try:
+-        resolved = fetch_broker_bearer(coords["server"], coords["host_id"], coords["host_token"])
++        resolved = fetch_broker_bearer(
++            coords["server"],
++            coords["host_id"],
++            coords["host_token"],
++            coords.get("proxy_bearer_file"),
++        )
+     except Exception as exc:  # noqa: BLE001 - best-effort; any broker failure is a no-op.
+         _logger.debug("jcode: broker fetch failed: %r", exc)
+         return None
+diff --git a/omnigent/onboarding/sandboxes/base.py b/omnigent/onboarding/sandboxes/base.py
+index e92bb9abeb5e1415dabb67b773f9b1f1db4e333e..8668d3dd4d4a1d9aa593fe4ab29ffa6a85d6c579 100644
+--- a/omnigent/onboarding/sandboxes/base.py
++++ b/omnigent/onboarding/sandboxes/base.py
+@@ -1066,6 +1066,35 @@ class SandboxHostLauncher(SandboxLifecycle):
+         """
+         del resolve
+ 
++    def current_proxy_bearer(self) -> str | None:
++        """
++        The bearer this launcher provisions into its sandboxes for an
++        authenticating front door, or ``None`` when it provisions none (the default).
++
++        The server compares it with the one it last delivered to decide whether a
++        sandbox's copy needs renewing (see
++        :func:`omnigent.server.managed_host_keepalive.refresh_host_proxy_bearer`).
++        May block (store read, token refresh); call it from a worker thread.
++
++        :raises OwnerCredentialMissingError: The owner's credential can no
++            longer be resolved, e.g. its refresh was refused.
++        """
++        return None
++
++    def refresh_proxy_bearer(self, sandbox_id: str) -> bool | None:
++        """
++        Write :meth:`current_proxy_bearer` into *sandbox_id* if it is running.
++
++        The fallback for a host that cannot take the bearer over its tunnel. Must
++        never start a stopped sandbox.
++
++        :param sandbox_id: The sandbox to update.
++        :returns: ``True`` once written; ``None`` when this launcher provisions no
++            bearer or the sandbox is not running.
++        """
++        del sandbox_id
++        return None
++
+     def host_online_failure_hint(self, sandbox_id: str) -> str | None:
+         """Suggest recovery when a provisioned sandbox's host has not registered in time.
+ 
+diff --git a/omnigent/onboarding/sandboxes/databricks_sandbox.py b/omnigent/onboarding/sandboxes/databricks_sandbox.py
+index 6e116edd6c38e2c5d964ee9e9def4f963d49ad58..ef188caee45c71efd8bb323f61e5a51eb47659c9 100644
+--- a/omnigent/onboarding/sandboxes/databricks_sandbox.py
++++ b/omnigent/onboarding/sandboxes/databricks_sandbox.py
+@@ -211,7 +211,9 @@ class DatabricksSandboxLauncher(SandboxLauncher):
+         host at it (:data:`~omnigent.util.proxy_bearer.PROXY_BEARER_FILE_ENV_VAR`).
+         Required when the server sits behind the Databricks Apps OAuth proxy,
+         which rejects the sandbox's own PAT. Refreshed on every start, resume,
+-        and keepalive. The bearer is the owner's own token.
++        and keepalive, and by the server while the host is connected (see
++        :func:`omnigent.server.managed_host_keepalive.refresh_host_proxy_bearer`).
++        The bearer is the owner's own token.
+     :param workspace_host: The only workspace an owner's connection may
+         target, e.g.
+         ``"https://my-workspace.cloud.databricks.com"``. A connection to any
+@@ -608,6 +610,22 @@ class DatabricksSandboxLauncher(SandboxLauncher):
+         )
+         return result.stdout.strip()
+ 
++    def current_proxy_bearer(self) -> str | None:
++        """The owner's current token when :attr:`proxy_bearer` is on, else ``None``."""
++        if not self._proxy_bearer:
++            return None
++        return self._owner_access_token()
++
++    def refresh_proxy_bearer(self, sandbox_id: str) -> bool | None:
++        """Rewrite the proxy bearer file in a RUNNING sandbox; never starts a stopped one."""
++        if not self._proxy_bearer:
++            return None
++        states = _sandbox_sdk().SandboxState
++        if _state_of(self._get(sandbox_id)) != states.SANDBOX_STATE_RUNNING:
++            return None
++        self._write_proxy_bearer(sandbox_id)
++        return True
++
+     def keep_alive(self, sandbox_id: str) -> bool | None:
+         """
+         Run a command on a RUNNING sandbox so it is not idle-stopped mid-session.
+diff --git a/omnigent/server/databricks_identity.py b/omnigent/server/databricks_identity.py
+index 8f5fc64932cd19d3e43a679724cc2785b4d40403..ac7603b37d6112a2e21e884e74e6c5225c46c13c 100644
+--- a/omnigent/server/databricks_identity.py
++++ b/omnigent/server/databricks_identity.py
+@@ -72,8 +72,10 @@ async def resolve_databricks_token(
+ 
+     Reads the stored connection and transparently refreshes a token at/near
+     expiry (persisting the refresh, workspace-scoped). Concurrent requests for
+-    one user share a single refresh. Best-effort: any failure (no connection,
+-    no refresh token, refresh failed or rejected) returns ``None``.
++    one user share a single refresh. Best-effort: when the refresh fails for
++    another reason than a rejection (the token endpoint is down, say) a token
++    that has not expired yet is still returned; otherwise any failure (no
++    connection, no refresh token, refresh failed or rejected) returns ``None``.
+ 
+     :param refresh_margin_s: Refresh when the token expires within this many
+         seconds, so the returned token stays valid at least that long.
+@@ -95,8 +97,9 @@ async def resolve_databricks_token(
+         workspace_host = connection.workspace_host
+         if not _expires_within(connection.token_expires_at, refresh_margin_s):
+             return connection.access_token, workspace_host
++        still_valid = not _expires_within(connection.token_expires_at, 0)
+         if not connection.refresh_token:
+-            return None
++            return (connection.access_token, workspace_host) if still_valid else None
+         digest = hashlib.sha256(connection.refresh_token.encode()).hexdigest()
+         if not _recently_rejected(user_id, digest):
+             try:
+@@ -106,7 +109,7 @@ async def resolve_databricks_token(
+                 _rejected_refreshes[user_id] = (digest, time.monotonic())
+             except DatabricksAppError as exc:
+                 _logger.warning("Databricks token refresh failed for %s: %s", user_id, exc)
+-                return None
++                return (connection.access_token, workspace_host) if still_valid else None
+             else:
+                 _rejected_refreshes.pop(user_id, None)
+                 await _run_sync(store.update_tokens, user_id, refreshed)
+diff --git a/omnigent/server/managed_host_keepalive.py b/omnigent/server/managed_host_keepalive.py
+index acc0400852e8c8b152cc2abf120d91ac35e55ac4..0dab51c3f5eb0b37b40682136c0215a893fc8751 100644
+--- a/omnigent/server/managed_host_keepalive.py
++++ b/omnigent/server/managed_host_keepalive.py
+@@ -21,6 +21,14 @@ Providers that cannot extend a sandbox (``kubernetes`` today) raise
+ :class:`SandboxCapabilityError` and are skipped, leaving their behaviour exactly
+ as it is now.
+ 
++The same resolution renews a host's front-door bearer
++(:func:`refresh_host_proxy_bearer`, for launchers that provision one, e.g.
++Databricks Sandboxes behind the Databricks Apps OAuth proxy): before the server
++launches a runner on the host, and on a timer while the host's tunnel is up, so a
++runner started after the keepalive stopped (an automation on an idle session)
++does not present an expired bearer. The renewal goes over the host tunnel, so it
++is not sandbox activity and does not keep an idle sandbox from stopping.
++
+ Rate-limited per runner at a provider-scoped cadence
+ (:func:`~omnigent.onboarding.sandboxes.base.resolve_managed_keepalive_interval_s`):
+ ``keep_alive`` is a provider API call — on Kubernetes-style backends an apiserver
+@@ -32,22 +40,27 @@ from __future__ import annotations
+ 
+ import asyncio
+ import contextvars
++import hashlib
+ import logging
+ import threading
+ import time
++from collections.abc import Callable
+ from concurrent.futures import ThreadPoolExecutor
+ from dataclasses import dataclass, field
++from enum import Enum
+ from typing import TYPE_CHECKING
+ 
+ from omnigent.onboarding.sandboxes.base import (
++    OwnerCredentialMissingError,
+     SandboxCapabilityError,
+     resolve_managed_keepalive_interval_s,
+ )
+ 
+ if TYPE_CHECKING:
++    from omnigent.onboarding.sandboxes.base import SandboxHostLauncher
+     from omnigent.server.managed_hosts import ManagedSandboxDeployment
+     from omnigent.stores.conversation_store import ConversationStore
+-    from omnigent.stores.host_store import HostStore
++    from omnigent.stores.host_store import Host, HostStore
+ 
+ _logger = logging.getLogger(__name__)
+ 
+@@ -81,6 +94,17 @@ _last_kept: dict[str, float] = {}
+ _inflight: set[str] = set()
+ _inflight_lock = threading.Lock()
+ 
++# (host_id, sandbox_id) -> SHA-256 of the proxy bearer a command in the sandbox
++# last wrote (keepalive or launch), so a launch on a host without the tunnel
++# frame skips a command that would rewrite the same bearer. Lost on restart:
++# the next launch then writes once more.
++# custom-lint: disable-next=workspace-scoped-cache -- keyed by host and sandbox id
++_delivered_bearers: dict[tuple[str, str], str] = {}
++# host_id -> SHA-256 of the bearer last queued on its tunnel, only to log a
++# changed bearer at INFO; a tunnel send is never skipped (it is unacknowledged).
++# custom-lint: disable-next=workspace-scoped-cache -- keyed by host id
++_tunnel_bearers: dict[str, str] = {}
++
+ 
+ @dataclass
+ class KeepWarmReport:
+@@ -299,23 +323,10 @@ def _keep_alive_for_runner(runner_id: str) -> None:
+         }
+         for host_id in host_ids:
+             host = host_store.get_host(host_id)
+-            # Only a server-provisioned sandbox has one to extend; a CLI host has
+-            # no sandbox_id / provider and is left alone.
+             if host is None or not host.sandbox_id or not host.sandbox_provider:
+                 continue
+-            # for_provider, NOT recorded: recorded() falls back to the deployment
+-            # default when the host's provider is no longer offered, which is safe
+-            # only for callers that then compare launcher.provider against the row
+-            # (see _launcher_for_teardown). Extending is best-effort with nothing
+-            # to fall back to, so a config for some OTHER provider would push a
+-            # deadline on the wrong backend using a foreign sandbox id. Skip.
+-            config = deployment.for_provider(host.sandbox_provider)
+-            if config is None:
+-                _logger.debug(
+-                    "provider %s no longer offered; skipping sandbox %s",
+-                    host.sandbox_provider,
+-                    host.sandbox_id,
+-                )
++            launcher_for_host = _owner_launcher_for(host, deployment)
++            if launcher_for_host is None:
+                 continue
+             # Cache the provider's cadence so the loop sleep and throttle settle
+             # onto it (agent_sandbox stays fast; others fall back to the default).
+@@ -323,12 +334,10 @@ def _keep_alive_for_runner(runner_id: str) -> None:
+                 host.sandbox_provider
+             )
+             try:
+-                # Owner-identity launchers (e.g. Databricks) refresh with the
+-                # host owner's own credential, never a server identity.
+-                from omnigent.server.managed_hosts import build_owner_launcher
+-
+-                launcher = build_owner_launcher(config, deployment, host.user_id)
++                launcher = launcher_for_host()
+                 extended = launcher.keep_alive(host.sandbox_id)
++                if extended is True:
++                    _note_keepalive_bearer(launcher, host_id, host.sandbox_id)
+                 # INFO from the server layer so the keepalive is visible in the
+                 # server log (onboarding-layer loggers do not surface there); the
+                 # provider logs the new deadline at debug. A provider returns
+@@ -355,3 +364,187 @@ def _keep_alive_for_runner(runner_id: str) -> None:
+     finally:
+         with _inflight_lock:
+             _inflight.discard(runner_id)
++
++
++def _owner_launcher_for(
++    host: Host, deployment: ManagedSandboxDeployment
++) -> Callable[[], SandboxHostLauncher] | None:
++    """A builder for *host*'s launcher, bound to its owner, or ``None`` when it has none.
++
++    Only a server-provisioned sandbox has a launcher; a CLI host has no
++    sandbox_id / provider and is left alone.
++    """
++    if not host.sandbox_id or not host.sandbox_provider:
++        return None
++    # for_provider, NOT recorded: recorded() falls back to the deployment
++    # default when the host's provider is no longer offered, which is safe
++    # only for callers that then compare launcher.provider against the row
++    # (see _launcher_for_teardown). These calls are best-effort with nothing
++    # to fall back to, so a config for some OTHER provider would act on the
++    # wrong backend using a foreign sandbox id. Skip.
++    config = deployment.for_provider(host.sandbox_provider)
++    if config is None:
++        _logger.debug(
++            "provider %s no longer offered; skipping sandbox %s",
++            host.sandbox_provider,
++            host.sandbox_id,
++        )
++        return None
++
++    def build() -> SandboxHostLauncher:
++        # Owner-identity launchers (e.g. Databricks) act with the host owner's
++        # own credential, never a server identity.
++        from omnigent.server.managed_hosts import build_owner_launcher
++
++        return build_owner_launcher(config, deployment, host.user_id)
++
++    return build
++
++
++def _note_keepalive_bearer(launcher: SandboxHostLauncher, host_id: str, sandbox_id: str) -> None:
++    """Record the bearer a keepalive just wrote, so the next renewal need not resend it."""
++    # getattr: embedding deployments may inject duck-typed launchers.
++    current = getattr(launcher, "current_proxy_bearer", None)
++    if current is None:
++        return
++    try:
++        bearer = current()
++    except OwnerCredentialMissingError:
++        return
++    if bearer:
++        _record_delivered(host_id, sandbox_id, bearer)
++
++
++def _fingerprint(bearer: str) -> str:
++    return hashlib.sha256(bearer.encode("utf-8")).hexdigest()
++
++
++def _record_delivered(host_id: str, sandbox_id: str, bearer: str) -> None:
++    _delivered_bearers.pop((host_id, sandbox_id), None)
++    _delivered_bearers[(host_id, sandbox_id)] = _fingerprint(bearer)
++    while len(_delivered_bearers) > _THROTTLE_MAX_ENTRIES:
++        del _delivered_bearers[next(iter(_delivered_bearers))]
++
++
++def _record_tunnel_send(host_id: str, fingerprint: str) -> None:
++    _tunnel_bearers.pop(host_id, None)
++    _tunnel_bearers[host_id] = fingerprint
++    while len(_tunnel_bearers) > _THROTTLE_MAX_ENTRIES:
++        del _tunnel_bearers[next(iter(_tunnel_bearers))]
++
++
++class ProxyBearerRenewal(Enum):
++    """What :func:`refresh_host_proxy_bearer` did."""
++
++    #: The host is not a managed sandbox, or its launcher provisions no bearer.
++    NOT_APPLICABLE = "not_applicable"
++    #: The sandbox's command-written bearer is already the current one.
++    CURRENT = "current"
++    #: A renewed bearer was sent to the host.
++    DELIVERED = "delivered"
++    #: The owner's credential can no longer be renewed; they must reconnect.
++    OWNER_REFUSED = "owner_refused"
++    #: A transient failure; the host keeps its previous bearer.
++    FAILED = "failed"
++
++
++@dataclass(frozen=True)
++class ProxyBearerOutcome:
++    """The result of one :func:`refresh_host_proxy_bearer` call.
++
++    :param status: What happened.
++    :param message: For :attr:`ProxyBearerRenewal.OWNER_REFUSED`, the launcher's
++        user-facing reason, e.g. "Connect Databricks first: …". Never a secret.
++    """
++
++    status: ProxyBearerRenewal
++    message: str | None = None
++
++
++def _resolve_proxy_bearer(host_id: str) -> tuple[SandboxHostLauncher, str, str] | None:
++    """``(launcher, sandbox_id, bearer)`` for *host_id*'s sandbox, or ``None`` without one.
++
++    Blocking (store reads, and a token refresh when the owner's is near expiry).
++
++    :raises OwnerCredentialMissingError: The owner's credential can't be resolved.
++    """
++    host_store, deployment = _host_store, _sandbox_config
++    if host_store is None or deployment is None:
++        return None
++    host = host_store.get_host(host_id)
++    if host is None or not host.sandbox_id:
++        return None
++    launcher_for_host = _owner_launcher_for(host, deployment)
++    if launcher_for_host is None:
++        return None
++    launcher = launcher_for_host()
++    current = getattr(launcher, "current_proxy_bearer", None)
++    bearer = current() if current is not None else None
++    if not bearer:
++        return None
++    return launcher, host.sandbox_id, bearer
++
++
++async def refresh_host_proxy_bearer(
++    host_id: str,
++    *,
++    send_frame: Callable[[str], None] | None,
++    allow_exec: bool = False,
++) -> ProxyBearerOutcome:
++    """Make sure *host_id*'s sandbox holds its owner's current front-door bearer.
++
++    Resolves the owner's token (the resolver refreshes it when it is near expiry,
++    so a delivered bearer stays valid for at least
++    :data:`~omnigent.server.databricks_identity.OWNER_IDENTITY_REFRESH_MARGIN_S`).
++    Over the tunnel it is always sent: the frame is unacknowledged, so a frame
++    lost with the tunnel or a failed write on the host is repaired by the next
++    call. A command in the sandbox runs only when the bearer it last wrote
++    changed. Never raises.
++
++    :param host_id: The connected host, e.g. ``"host_a1b2c3d4"``.
++    :param send_frame: Queues an encoded ``host.proxy_bearer`` frame on the host's
++        tunnel; ``None`` for a host that does not advertise
++        :data:`~omnigent.host.frames.CAP_PROXY_BEARER_REFRESH`.
++    :param allow_exec: Without *send_frame*, write the file by running a command
++        in the sandbox instead (:meth:`SandboxHostLauncher.refresh_proxy_bearer`).
++        That counts as sandbox activity, so only a runner launch allows it.
++    :returns: What was done.
++    """
++    if not is_enabled():
++        return ProxyBearerOutcome(ProxyBearerRenewal.NOT_APPLICABLE)
++    try:
++        resolved = await asyncio.to_thread(_resolve_proxy_bearer, host_id)
++    except OwnerCredentialMissingError as exc:
++        return ProxyBearerOutcome(ProxyBearerRenewal.OWNER_REFUSED, exc.message)
++    except Exception:
++        _logger.warning("Could not resolve the proxy bearer for host %s", host_id, exc_info=True)
++        return ProxyBearerOutcome(ProxyBearerRenewal.FAILED)
++    if resolved is None:
++        return ProxyBearerOutcome(ProxyBearerRenewal.NOT_APPLICABLE)
++    launcher, sandbox_id, bearer = resolved
++    fingerprint = _fingerprint(bearer)
++    try:
++        if send_frame is not None:
++            from omnigent.host.frames import HostProxyBearerFrame, encode_host_frame
++
++            send_frame(encode_host_frame(HostProxyBearerFrame(token=bearer)))
++            changed = _tunnel_bearers.get(host_id) != fingerprint
++            _record_tunnel_send(host_id, fingerprint)
++        elif not allow_exec:
++            return ProxyBearerOutcome(ProxyBearerRenewal.NOT_APPLICABLE)
++        elif _delivered_bearers.get((host_id, sandbox_id)) == fingerprint:
++            return ProxyBearerOutcome(ProxyBearerRenewal.CURRENT)
++        elif not await asyncio.to_thread(launcher.refresh_proxy_bearer, sandbox_id):
++            return ProxyBearerOutcome(ProxyBearerRenewal.FAILED)
++        else:
++            changed = True
++            _record_delivered(host_id, sandbox_id, bearer)
++    except Exception:
++        _logger.warning("Could not renew the proxy bearer for host %s", host_id, exc_info=True)
++        return ProxyBearerOutcome(ProxyBearerRenewal.FAILED)
++    _logger.log(
++        logging.INFO if changed else logging.DEBUG,
++        "Renewed the proxy bearer of managed host %s",
++        host_id,
++    )
++    return ProxyBearerOutcome(ProxyBearerRenewal.DELIVERED)
+diff --git a/omnigent/server/routes/_sessions/helpers.py b/omnigent/server/routes/_sessions/helpers.py
+index 178c09078b409396f9560faebafa71e57a25a307..f881eec26456d3988868242799d97daf9a348cb3 100644
+--- a/omnigent/server/routes/_sessions/helpers.py
++++ b/omnigent/server/routes/_sessions/helpers.py
+@@ -7222,6 +7222,55 @@ async def _launch_runner_on_host_impl(
+         return attempt
+ 
+ 
++async def _renew_host_proxy_bearer(
++    conv: Conversation, host_registry: HostRegistry, host_conn: HostConnection
++) -> _HostLaunchAttempt | None:
++    """
++    Renew a managed host's front-door bearer before it launches a runner.
++
++    The runner presents that bearer to the proxy in front of the server. The
++    keepalive renews it only while a runner works, so a runner started later (an
++    automation on an idle session) would otherwise present an expired one.
++
++    :returns: A refusal when the owner's credential can no longer be renewed, so
++        the owner is told to reconnect instead of the runner failing to connect;
++        ``None`` otherwise, including on a transient failure.
++    """
++    from omnigent.host.frames import (
++        CAP_PROXY_BEARER_REFRESH,
++        OWNER_CREDENTIAL_REQUIRED_ERROR_CODE,
++    )
++    from omnigent.server import managed_host_keepalive
++
++    if conv.host_id is None or not managed_host_keepalive.is_enabled():
++        return None
++
++    def send(text: str) -> None:
++        host_registry.send_text(host_conn, text)
++
++    # Queued ahead of the launch frame on the same tunnel. A host that cannot
++    # take it gets the file written by a command in the sandbox instead.
++    hello = getattr(host_conn, "hello", None)
++    over_tunnel = CAP_PROXY_BEARER_REFRESH in (getattr(hello, "capabilities", None) or ())
++    outcome = await managed_host_keepalive.refresh_host_proxy_bearer(
++        conv.host_id,
++        send_frame=send if over_tunnel else None,
++        allow_exec=not over_tunnel,
++    )
++    if outcome.status is not managed_host_keepalive.ProxyBearerRenewal.OWNER_REFUSED:
++        return None
++    _logger.warning(
++        "Not launching a runner on host %s: its owner's credential could not be renewed",
++        conv.host_id,
++        extra={"session_id": conv.id},
++    )
++    return _HostLaunchAttempt(
++        runner_id=conv.runner_id or "",
++        error_code=OWNER_CREDENTIAL_REQUIRED_ERROR_CODE,
++        error=outcome.message,
++    )
++
++
+ def _move_in_progress_attempt(claim: str) -> _HostLaunchAttempt:
+     """
+     The refusal for a launch that finds a move's claim on the session.
+@@ -7257,6 +7306,8 @@ async def _launch_runner_on_host_locked(
+     if is_move_claim(conv.runner_id) and not replace_move_claim:
+         # The session is moving onto a new sandbox; that launch starts its runner.
+         return _move_in_progress_attempt(conv.runner_id or "")
++    if (refusal := await _renew_host_proxy_bearer(conv, host_registry, host_conn)) is not None:
++        return refusal
+     await host_registry.admit_launch(host_conn, conv.id)
+     if recovery is not None and (
+         recovery_allowed is None
+diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
+index 69609b6af6dadee561951bbe10099acc225890b4..594be2436f20ab04f7b916875a75fd696de40f0e 100644
+--- a/omnigent/server/routes/_sessions/orchestration.py
++++ b/omnigent/server/routes/_sessions/orchestration.py
+@@ -70,6 +70,9 @@ from omnigent.harnesses.claude_native import PEER_MESSAGE_WAKE_KIND, PEER_MESSAG
+ from omnigent.host.frames import (
+     HARNESS_NOT_CONFIGURED_ERROR_CODE as _HARNESS_NOT_CONFIGURED_ERROR_CODE,
+ )
++from omnigent.host.frames import (
++    OWNER_CREDENTIAL_REQUIRED_ERROR_CODE as _OWNER_CREDENTIAL_REQUIRED_ERROR_CODE,
++)
+ from omnigent.host.frames import (
+     WORKSPACE_MISSING_ERROR_CODE as _WORKSPACE_MISSING_ERROR_CODE,
+ )
+@@ -6087,7 +6090,11 @@ async def _bind_and_launch_managed_runner(
+                     runner_launch_acknowledged = launch_attempt.acknowledged
+                     reason = (
+                         launch_attempt.error or "harness not configured on the sandbox host"
+-                        if launch_attempt.error_code == _HARNESS_NOT_CONFIGURED_ERROR_CODE
++                        if launch_attempt.error_code
++                        in (
++                            _HARNESS_NOT_CONFIGURED_ERROR_CODE,
++                            _OWNER_CREDENTIAL_REQUIRED_ERROR_CODE,
++                        )
+                         else None
+                     )
+                     if launch_attempt.error_code == "session_binding_changed":
+@@ -6751,19 +6758,24 @@ async def ensure_runner_connected(
+             else:
+                 _refusal_message = launch_attempt.error or ""
+             if _refusal_code is not None and raise_host_refusal:
+-                raise OmnigentError(
++                refusal = OmnigentError(
+                     _refusal_message
+                     or (
+                         "The session harness is not configured on this host."
+                         if _refusal_code == _HARNESS_NOT_CONFIGURED_ERROR_CODE
+                         else "The session workspace no longer exists on the host."
+                     ),
+-                    code=(
+-                        ErrorCode.HARNESS_NOT_CONFIGURED
+-                        if _refusal_code == _HARNESS_NOT_CONFIGURED_ERROR_CODE
+-                        else ErrorCode.WORKSPACE_MISSING
+-                    ),
++                    code={
++                        _HARNESS_NOT_CONFIGURED_ERROR_CODE: ErrorCode.HARNESS_NOT_CONFIGURED,
++                        _OWNER_CREDENTIAL_REQUIRED_ERROR_CODE: ErrorCode.CONFLICT,
++                    }.get(_refusal_code, ErrorCode.WORKSPACE_MISSING),
+                 )
++                if _refusal_code == _OWNER_CREDENTIAL_REQUIRED_ERROR_CODE:
++                    from omnigent.onboarding.sandboxes.base import OwnerCredentialMissingError
++
++                    # Chained so callers such as automations can tell the owner must reconnect.
++                    raise refusal from OwnerCredentialMissingError(_refusal_message)
++                raise refusal
+             if _refusal_code is not None and _refusal_message:
+                 _rer = getattr(app_state, "runner_exit_reports", None)
+                 if _rer is not None:
+@@ -7504,7 +7516,10 @@ async def _run_managed_wake(
+                 host_registry,
+                 host_conn,
+             )
+-            if launch_attempt.error_code == _HARNESS_NOT_CONFIGURED_ERROR_CODE:
++            if launch_attempt.error_code in (
++                _HARNESS_NOT_CONFIGURED_ERROR_CODE,
++                _OWNER_CREDENTIAL_REQUIRED_ERROR_CODE,
++            ):
+                 reason = launch_attempt.error or "harness not configured on the sandbox host"
+                 tracker.fail(session_id, reason)
+                 _publish_sandbox_status(session_id, "failed", reason)
+@@ -8012,6 +8027,8 @@ def _host_launch_failure_message(host_error: str | None, host_error_code: str) -
+             "the agent's harness is not configured on the selected host — "
+             f"run `{cli_invocation()} setup`"
+         )
++    if host_error_code == _OWNER_CREDENTIAL_REQUIRED_ERROR_CODE:
++        return "The session owner's connected account must be reconnected."
+     return "The session workspace no longer exists on the selected host."
+ 
+ 
+@@ -8059,6 +8076,7 @@ async def _persist_host_launch_failure_turn(
+     if host_error_code not in {
+         _HARNESS_NOT_CONFIGURED_ERROR_CODE,
+         _WORKSPACE_MISSING_ERROR_CODE,
++        _OWNER_CREDENTIAL_REQUIRED_ERROR_CODE,
+     }:
+         raise ValueError(f"unsafe host launch error code: {host_error_code!r}")
+     error = ErrorData(
+diff --git a/omnigent/server/routes/host_tunnel.py b/omnigent/server/routes/host_tunnel.py
+index 54934c6d829ea64e3732fce6a380f635060c3e41..35112e3e7a3638e70033362122f753907479f293 100644
+--- a/omnigent/server/routes/host_tunnel.py
++++ b/omnigent/server/routes/host_tunnel.py
+@@ -40,6 +40,7 @@ from omnigent.host.frames import (
+     CAP_CHROME_PROFILE_SETUP,
+     CAP_CHROME_PROFILE_SETUP_CONFIG,
+     CAP_HARNESS_ACCOUNTS,
++    CAP_PROXY_BEARER_REFRESH,
+     IMPORT_SESSION_MAX_CONNECTION_REASSEMBLED_CHARS,
+     SERVER_CAPABILITIES,
+     SERVER_CAPABILITIES_HEADER,
+@@ -128,6 +129,12 @@ _HEARTBEAT_FAILURE_LOG_INTERVAL_S = 60.0
+ # Per phase: persistence/workers, diagnostics and notification total at most 15s.
+ _DISCONNECT_CLEANUP_TIMEOUT_S = 5.0
+ _HARNESS_ACCOUNT_PROBE_TIMEOUT_S = 30.0
++# How often a connected managed host's front-door bearer is checked for renewal.
++# Owner tokens last about an hour and are renewed 15 minutes before expiry, so a
++# host's copy always has at least 10 minutes left.
++PROXY_BEARER_RENEWAL_INTERVAL_S = 300.0
++# After the owner's credential was refused, check this rarely for a reconnect.
++PROXY_BEARER_REFUSED_RETRY_S = 900.0
+ # WebSocket close codes a host sends on purpose: 1000 normal, 1001 going away.
+ _CLEAN_CLOSE_CODES = frozenset({1000, 1001})
+ 
+@@ -615,6 +622,12 @@ def create_host_tunnel_router(
+                     ),
+                     name=f"host-receive:{host_id}",
+                 )
++                proxy_bearer_task: asyncio.Task[None] | None = None
++                if managed_token is not None and CAP_PROXY_BEARER_REFRESH in frame.capabilities:
++                    proxy_bearer_task = asyncio.create_task(
++                        _proxy_bearer_renewal_loop(host_registry, conn, host_id),
++                        name=f"host-proxy-bearer:{host_id}",
++                    )
+                 account_probe_task: asyncio.Task[None] | None = None
+                 if CAP_HARNESS_ACCOUNTS in frame.capabilities and harness_install_enabled(
+                     harness_install
+@@ -662,6 +675,8 @@ def create_host_tunnel_router(
+                             cleanup_tasks.append(conn.recovery_task)
+                         if account_probe_task is not None:
+                             cleanup_tasks.append(account_probe_task)
++                        if proxy_bearer_task is not None:
++                            cleanup_tasks.append(proxy_bearer_task)
+                         for task in cleanup_tasks:
+                             task.cancel()
+                         with anyio.move_on_after(
+@@ -1515,6 +1530,45 @@ async def _receive_loop(
+         )
+ 
+ 
++async def _proxy_bearer_renewal_loop(
++    host_registry: HostRegistry, conn: HostConnection, host_id: str
++) -> None:
++    """Keep a managed host's front-door bearer current while its tunnel is up.
++
++    Runs whether or not a runner is working, so the host's own calls and the next
++    runner it launches get past the proxy. The bearer goes over the tunnel, never
++    by running a command in the sandbox, so renewing it is not sandbox activity.
++    Stops when the host's launcher provisions no bearer. While the owner's
++    credential is refused it warns once and checks only every
++    :data:`PROXY_BEARER_REFUSED_RETRY_S`, for when they reconnect; a runner
++    launch meanwhile reports the refusal.
++    """
++    from omnigent.server import managed_host_keepalive
++
++    renewal = managed_host_keepalive.ProxyBearerRenewal
++
++    def send(text: str) -> None:
++        host_registry.send_text(conn, text)
++
++    refused = False
++    while True:
++        outcome = await managed_host_keepalive.refresh_host_proxy_bearer(host_id, send_frame=send)
++        if outcome.status is renewal.NOT_APPLICABLE:
++            return
++        was_refused, refused = refused, outcome.status is renewal.OWNER_REFUSED
++        if refused and not was_refused:
++            _logger.warning(
++                "Host %s: its owner's credential could not be renewed; its proxy "
++                "bearer stays as it is until the owner reconnects Databricks",
++                host_id,
++            )
++        elif was_refused and outcome.status is renewal.DELIVERED:
++            _logger.info("Host %s: its owner's credential works again", host_id)
++        await asyncio.sleep(
++            PROXY_BEARER_REFUSED_RETRY_S if refused else PROXY_BEARER_RENEWAL_INTERVAL_S
++        )
++
++
+ async def _heartbeat_loop(
+     requested: asyncio.Event,
+     *,
+diff --git a/omnigent/server/scheduled/fire.py b/omnigent/server/scheduled/fire.py
+index c68a278c9caa35a2548e6be7686d39932873976b..6d587e815d59726b8f68fdc026e090cfa7858acc 100644
+--- a/omnigent/server/scheduled/fire.py
++++ b/omnigent/server/scheduled/fire.py
+@@ -88,6 +88,7 @@ from omnigent.entities.workflow import Workflow
+ from omnigent.errors import ErrorCode, OmnigentError
+ from omnigent.factory.slack_manager_fire import manager_fire_problem, skip_disabled_manager_fire
+ from omnigent.factory.slack_trigger import factory_target, manager_marker_policy
++from omnigent.host.frames import OWNER_CREDENTIAL_REQUIRED_ERROR_CODE
+ from omnigent.mcp_selection import mcp_selection_revision
+ from omnigent.native.permission_modes import (
+     APPROVAL_SKIPPING_PERMISSION_MODES,
+@@ -3164,10 +3165,45 @@ async def _stop_unused_runner(
+     await _stop_session_host_runner(session_id, host_id, runner_id, deps.host_registry)
+ 
+ 
++class RunnerStartFailed(RuntimeError):
++    """The runner for a run didn't start, for a reason safe to record on the run.
++
++    :param reason: Recorded as the run's error, e.g. "the runner didn't connect
++        to the server in time". Never host output or a secret.
++    :param error_code: The run's error code; ``launch_failed`` unless the cause
++        has its own, e.g. ``owner_identity_unavailable``.
++    :param detail: Extra context for the server log only, e.g. the host's own
++        refusal text.
++    """
++
++    def __init__(
++        self, reason: str, *, error_code: str = "launch_failed", detail: str | None = None
++    ) -> None:
++        super().__init__(f"{reason}: {detail}" if detail else reason)
++        self.reason = reason
++        self.error_code = error_code
++
++
+ def _launch_failure(exc: Exception) -> dict[str, str]:
+-    """The error and code a failed launch or dispatch records; a rate-limited start is deferred."""
++    """The error and code a failed launch or dispatch records; a rate-limited start is deferred.
++
++    The error says why the runner didn't start when that is safe to show: a
++    :class:`RunnerStartFailed`, or an :class:`OmnigentError`, whose message is
++    already meant for the user. A launch refused because the owner must reconnect
++    the account their sandbox runs as records ``owner_identity_unavailable``.
++    """
+     if isinstance(exc, RunnerConnectRateLimited):
+         return {"error": _RATE_LIMITED_START_ERROR, "error_code": RATE_LIMITED_STARTUP_ERROR_CODE}
++    if isinstance(exc, RunnerStartFailed):
++        return {"error": exc.reason, "error_code": exc.error_code}
++    if isinstance(exc, OmnigentError):
++        from omnigent.onboarding.sandboxes.base import OwnerCredentialMissingError
++
++        owner_refused = isinstance(exc.__cause__, OwnerCredentialMissingError)
++        return {
++            "error": exc.message,
++            "error_code": "owner_identity_unavailable" if owner_refused else "launch_failed",
++        }
+     return {"error": "runner launch/dispatch failed", "error_code": "launch_failed"}
+ 
+ 
+@@ -3214,7 +3250,14 @@ def _make_connected_host_dispatch(deps: FireDeps) -> LaunchDispatch:
+                 target.conn,
+             )
+             if attempt.error is not None:
+-                raise RuntimeError(f"host launch failed: {attempt.error}")
++                if attempt.error_code == OWNER_CREDENTIAL_REQUIRED_ERROR_CODE:
++                    # The server's own message: the owner must reconnect their account.
++                    raise RunnerStartFailed(attempt.error, error_code="owner_identity_unavailable")
++                raise RunnerStartFailed(
++                    "the host refused to start the runner"
++                    + (f" ({attempt.error_code})" if attempt.error_code else ""),
++                    detail=attempt.error,
++                )
+ 
+             runner_client = await _wait_for_runner_client(
+                 conv.id,
+@@ -3231,7 +3274,7 @@ def _make_connected_host_dispatch(deps: FireDeps) -> LaunchDispatch:
+                     # got the prompt, rather than leave it redialing through the limit.
+                     await _stop_unused_runner(deps, conv.id, host_id, attempt.runner_id)
+                     raise
+-                raise RuntimeError("runner did not connect before timeout")
++                raise RunnerStartFailed("the runner didn't connect to the server in time")
+ 
+             # Re-read the row: the launch wrote runner_id, and the session-init
+             # handshake wants the current agent binding.
+@@ -3320,6 +3363,9 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
+                 app_state=deps.app_state,
+                 conversation_store=deps.conversation_store,
+                 runner_router=deps.runner_router,
++                # A refusal no retry can fix (e.g. the owner must reconnect an
++                # account) raises with its reason, which the run records.
++                raise_host_refusal=True,
+                 unattended=True,
+             )
+             if runner_client is None:
+@@ -3329,7 +3375,7 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
+                     else None
+                 )
+                 await _raise_if_runner_alive(deps, host_conn, conv.runner_id)
+-                raise RuntimeError(f"no runner can be reached or woken for session {conv.id}")
++                raise RunnerStartFailed("no runner could be reached or woken for the session")
+         await _send_prompt(deps, conv, runner_client, task)
+ 
+     return _dispatch
+diff --git a/omnigent/util/proxy_bearer.py b/omnigent/util/proxy_bearer.py
+index 6aaf8f3d79316e6a8a2c7700c00edf277f0453eb..c474c9d00b17f530adb9aecb77652166b56d7c16 100644
+--- a/omnigent/util/proxy_bearer.py
++++ b/omnigent/util/proxy_bearer.py
+@@ -3,11 +3,16 @@
+ The launcher writes the owner's short-lived bearer into a private sandbox file
+ (named by ``OMNIGENT_PROXY_BEARER_FILE``) and refreshes it on start, resume, and
+ keepalive, so the host and its runners get past the proxy (e.g. Databricks Apps).
++While the host is connected, the server also pushes a renewed bearer over the
++host tunnel (``host.proxy_bearer``), which the host writes with
++:func:`write_proxy_bearer`.
+ """
+ 
+ from __future__ import annotations
+ 
++import contextlib
+ import os
++import tempfile
+ from pathlib import Path
+ from urllib.parse import urlsplit
+ 
+@@ -45,8 +50,69 @@ def read_proxy_bearer(server_url: str | None = None) -> str | None:
+         return None
+     if server_url is not None and not proxy_bearer_allowed_for(server_url):
+         return None
++    return read_proxy_bearer_file(path)
++
++
++def read_proxy_bearer_file(path: str) -> str | None:
++    """Return the bearer stored at *path*, or ``None`` when absent or unreadable.
++
++    :param path: A proxy-bearer file, e.g. ``"/home/user/.omnigent/proxy-bearer"``.
++    """
+     try:
+         token = Path(path).read_text(encoding="utf-8").strip()
+     except (OSError, UnicodeDecodeError):
+         return None
+     return token or None
++
++
++def proxy_bearer_headers(path: str | None) -> dict[str, str]:
++    """The ``Authorization`` header carrying the bearer stored at *path*, or ``{}``.
++
++    :param path: A proxy-bearer file from :func:`proxy_bearer_file_for`, or ``None``.
++    """
++    bearer = read_proxy_bearer_file(path) if path else None
++    return {"Authorization": f"Bearer {bearer}"} if bearer else {}
++
++
++def proxy_bearer_file_for(server_url: str) -> str | None:
++    """The proxy-bearer file path to present to *server_url*, or ``None``.
++
++    For helpers that run outside the host's environment (git's credential helper,
++    the Databricks broker command): they keep the path, not the bearer, and read
++    the file on every call so they always send the current one.
++
++    :param server_url: The server the helper calls, e.g. ``"https://omnigent.example.com"``.
++    """
++    path = os.environ.get(PROXY_BEARER_FILE_ENV_VAR, "").strip()
++    if not path or not proxy_bearer_allowed_for(server_url):
++        return None
++    return path
++
++
++def write_proxy_bearer(token: str) -> bool:
++    """Atomically replace this process's proxy-bearer file with *token* (mode 600).
++
++    :param token: The renewed bearer.
++    :returns: ``False`` when no proxy-bearer file is configured, the token is
++        empty, or the write failed; the previous file is then left intact.
++    """
++    path = os.environ.get(PROXY_BEARER_FILE_ENV_VAR, "").strip()
++    token = token.strip()
++    if not path or not token:
++        return False
++    target = Path(path)
++    temporary: str | None = None
++    try:
++        # mkstemp creates the file 0600, so the bearer is never readable by others.
++        fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
++        with os.fdopen(fd, "w", encoding="utf-8") as handle:
++            handle.write(token)
++        os.replace(temporary, target)
++        temporary = None
++    except OSError:
++        return False
++    finally:
++        if temporary is not None:
++            with contextlib.suppress(OSError):
++                os.unlink(temporary)
++    return True
+diff --git a/tests/host/test_connect.py b/tests/host/test_connect.py
+index 2e831a7680c17852294f9ed68c94476a1cf135c1..b742a1a1fcd49d4b127b08c59d2ebc1e10d5ad10 100644
+--- a/tests/host/test_connect.py
++++ b/tests/host/test_connect.py
+@@ -11979,6 +11979,52 @@ async def test_stop_frame_never_overtakes_launch(
+     assert order == ["launch:start", "launch:end", "stop"]
+ 
+ 
++async def test_launch_waits_for_a_proxy_bearer_queued_before_it(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    """A renewed bearer sent ahead of a launch is on disk before the runner starts."""
++    from omnigent.host.frames import HostProxyBearerFrame
++    from omnigent.util import proxy_bearer
++
++    host = _make_host_process()
++    ws = _CollectingWs()
++    order: list[str] = []
++    write_started = threading.Event()
++    release_write = threading.Event()
++
++    def _slow_write(token: str) -> bool:
++        write_started.set()
++        release_write.wait(5.0)
++        order.append(f"write:{token}")
++        return True
++
++    async def _launch(
++        self_: HostProcess, frame: HostLaunchRunnerFrame
++    ) -> HostLaunchRunnerResultFrame:
++        order.append("launch")
++        return HostLaunchRunnerResultFrame(
++            request_id=frame.request_id, status="launched", runner_id="runner_x"
++        )
++
++    monkeypatch.setattr(proxy_bearer, "write_proxy_bearer", _slow_write)
++    monkeypatch.setattr(HostProcess, "_handle_launch", _launch)
++    host._start_frame_task(ws, encode_host_frame(HostProxyBearerFrame(token="fresh")))  # type: ignore[arg-type]
++    host._start_frame_task(
++        ws,  # type: ignore[arg-type] — duck-typed ws
++        encode_host_frame(
++            HostLaunchRunnerFrame(request_id="rq1", binding_token="tok", workspace="/w")
++        ),
++    )
++    try:
++        assert await asyncio.to_thread(write_started.wait, 5.0)
++        await asyncio.sleep(0.05)
++        assert order == [], "the launch waits for the bearer write"
++    finally:
++        release_write.set()
++    await _drain_frame_tasks(host)
++    assert order == ["write:fresh", "launch"]
++
++
+ async def test_slow_runner_exit_does_not_hold_back_later_launches(
+     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+ ) -> None:
+diff --git a/tests/host/test_databricks_credential.py b/tests/host/test_databricks_credential.py
+index 4162ef7376997bc2d730e5b430e990969e5a4593..87dad2c518d63a34e25a3088b6677ec4a4dabdb0 100644
+--- a/tests/host/test_databricks_credential.py
++++ b/tests/host/test_databricks_credential.py
+@@ -401,6 +401,34 @@ def test_main_prints_broker_bearer(
+     assert capsys.readouterr().out.strip() == "dbx-tok"
+ 
+ 
++def test_broker_behind_a_proxy_sends_the_current_proxy_bearer(
++    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
++) -> None:
++    # Behind an authenticating front door the broker needs the proxy bearer too.
++    # The sidecar keeps the file's path, never the bearer, and main reads it per call.
++    from omnigent.util.proxy_bearer import (
++        PROXY_BEARER_FILE_ENV_VAR,
++        PROXY_BEARER_SERVER_URL_ENV_VAR,
++    )
++
++    bearer_file = tmp_path / "proxy-bearer"
++    bearer_file.write_text("bearer-1")
++    monkeypatch.setenv(PROXY_BEARER_FILE_ENV_VAR, str(bearer_file))
++    monkeypatch.setenv(PROXY_BEARER_SERVER_URL_ENV_VAR, "https://omni.example")
++    seen = _connected(monkeypatch)
++    assert dc.configure_host_databricks("https://omni.example", "h") is True
++    assert seen["headers"]["Authorization"] == "Bearer bearer-1"
++    assert "bearer-1" not in (tmp_path / dc._SIDECAR_NAME).read_text()
++
++    bearer_file.write_text("bearer-2")
++    monkeypatch.delenv(PROXY_BEARER_FILE_ENV_VAR)  # a harness child may not inherit it
++    capsys.readouterr()
++    assert dc.main(["token"]) == 0
++    assert capsys.readouterr().out.strip() == "dbx-tok"
++    assert seen["headers"]["Authorization"] == "Bearer bearer-2"
++    assert seen["headers"]["X-Omnigent-Host-Token"] == "host-tok"
++
++
+ def test_main_uses_explicit_coords_path(
+     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+ ) -> None:
+diff --git a/tests/host/test_frames.py b/tests/host/test_frames.py
+index 17f09549904ca1998c1b40eb5e25fd23860f5b6a..88f22492e3641ed4b1ec17ecab67fb543a6a1b9b 100644
+--- a/tests/host/test_frames.py
++++ b/tests/host/test_frames.py
+@@ -12,6 +12,7 @@ from omnigent.harness_availability import HarnessAvailability
+ from omnigent.host.frames import (
+     HARNESS_NOT_CONFIGURED_ERROR_CODE,
+     LAUNCH_HANDLER_FAILED_ERROR_CODE,
++    OWNER_CREDENTIAL_REQUIRED_ERROR_CODE,
+     SERVER_CAP_TMUX_READINESS,
+     WORKSPACE_MISSING_ERROR_CODE,
+     HostCloneRepositoryFrame,
+@@ -2879,6 +2880,8 @@ def test_fs_result_null_payload_round_trip() -> None:
+     [
+         (HARNESS_NOT_CONFIGURED_ERROR_CODE, "any text", HARNESS_NOT_CONFIGURED_ERROR_CODE),
+         (WORKSPACE_MISSING_ERROR_CODE, "any text", WORKSPACE_MISSING_ERROR_CODE),
++        # The server's own refusal: the owner must reconnect an account.
++        (OWNER_CREDENTIAL_REQUIRED_ERROR_CODE, "any text", OWNER_CREDENTIAL_REQUIRED_ERROR_CODE),
+         # Rolling upgrade: an older host sends the reason with no code.
+         (None, "workspace path does not exist: /w", WORKSPACE_MISSING_ERROR_CODE),
+         # Uncategorized failures stay generic, however they are worded.
+@@ -2894,7 +2897,7 @@ def test_fs_result_null_payload_round_trip() -> None:
+ def test_classify_launch_refusal(
+     error_code: str | None, error: str | None, expected: str | None
+ ) -> None:
+-    """Only the two categorical refusals classify; everything else is generic."""
++    """Only the categorical refusals classify; everything else is generic."""
+     assert classify_launch_refusal(error_code, error, "/w") == expected
+ 
+ 
+@@ -3299,6 +3302,22 @@ def test_disk_status_accepts_maximum_int64_byte_counts() -> None:
+     assert decode_host_frame(encode_host_frame(valid)) == valid
+ 
+ 
++def test_proxy_bearer_frame_round_trips_and_never_shows_its_token() -> None:
++    from omnigent.host.frames import (
++        CAP_PROXY_BEARER_REFRESH,
++        HOST_CAPABILITIES,
++        HostProxyBearerFrame,
++    )
++
++    frame = HostProxyBearerFrame(token="owner-access-token")
++
++    assert CAP_PROXY_BEARER_REFRESH in HOST_CAPABILITIES
++    assert decode_host_frame(encode_host_frame(frame)) == frame
++    assert "owner-access-token" not in repr(frame)
++    with pytest.raises(ValueError, match="token"):
++        decode_host_frame(json.dumps({"kind": "host.proxy_bearer"}))
++
++
+ def test_chrome_profile_setup_settings_frame_round_trips() -> None:
+     from omnigent.host.frames import (
+         CAP_CHROME_PROFILE_SETUP,
+diff --git a/tests/server/integration/test_session_host_launch.py b/tests/server/integration/test_session_host_launch.py
+index 426ae456b792cc36d6637598f40716aec094e84f..3fcb3342e960dbfef042ce50a5291604da43faff 100644
+--- a/tests/server/integration/test_session_host_launch.py
++++ b/tests/server/integration/test_session_host_launch.py
+@@ -231,7 +231,11 @@ async def test_host_notifications_survive_recovery_retirement(
+ 
+ 
+ async def _connect_host(
+-    app: FastAPI, host_id: str = _HOST_ID, *, name: str = "laptop"
++    app: FastAPI,
++    host_id: str = _HOST_ID,
++    *,
++    name: str = "laptop",
++    capabilities: list[str] | None = None,
+ ) -> ApplicationCommunicator:
+     """Connect a mock host over the WebSocket tunnel and wait for it
+     to register in the app's host registry.
+@@ -247,7 +251,12 @@ async def _connect_host(
+     assert accepted["type"] == "websocket.accept"
+ 
+     hello = encode_host_frame(
+-        HostHelloFrame(version="0.1.0-test", frame_protocol_version=1, name=name)
++        HostHelloFrame(
++            version="0.1.0-test",
++            frame_protocol_version=1,
++            name=name,
++            capabilities=capabilities or [],
++        )
+     )
+     await comm.send_input({"type": "websocket.receive", "text": hello})
+     registry = app.state.host_registry
+@@ -1163,6 +1172,103 @@ async def test_message_relaunch_deterministic_failure_persists_error_turn(
+     assert conv.runner_id != initial_runner_id
+ 
+ 
++@pytest.mark.parametrize("owner_refused", [False, True], ids=["renewed", "owner-refused"])
++async def test_message_relaunch_renews_a_managed_hosts_proxy_bearer_first(
++    client: httpx.AsyncClient,
++    app: FastAPI,
++    monkeypatch: pytest.MonkeyPatch,
++    owner_refused: bool,
++) -> None:
++    """A relaunch renews the host's front-door bearer before its runner starts.
++
++    The runner presents that bearer to the proxy in front of the server, and the
++    keepalive stops renewing it once the session idles. A renewed bearer is queued
++    on the tunnel ahead of the launch; an owner credential that can no longer be
++    renewed refuses the launch with the reconnect message instead.
++    """
++    from omnigent.host.frames import (
++        CAP_PROXY_BEARER_REFRESH,
++        OWNER_CREDENTIAL_REQUIRED_ERROR_CODE,
++        HostProxyBearerFrame,
++    )
++    from omnigent.onboarding.sandboxes.base import OwnerCredentialMissingError
++    from omnigent.runtime import set_runner_client
++    from omnigent.server import managed_host_keepalive
++    from omnigent.server.routes import sessions as sessions_module
++    from omnigent.server.routes.sessions import routes_events as routes_events_module
++
++    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.0)
++    monkeypatch.setattr(routes_events_module, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.0)
++    comm = await _connect_host(app, capabilities=[CAP_PROXY_BEARER_REFRESH])
++    agent = await create_test_agent(
++        client, executor={"type": "omnigent", "config": {"harness": "codex"}}
++    )
++    create_responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
++    create_resp = await client.post(
++        "/v1/sessions",
++        json={"agent_id": agent["id"], "host_id": _HOST_ID, "workspace": _WORKSPACE},
++    )
++    await create_responder
++    assert create_resp.status_code == 201, create_resp.text
++    session_id = create_resp.json()["id"]
++
++    # From here the host is a managed sandbox whose launcher provisions a bearer.
++    def resolve(host_id: str) -> tuple[object, str, str]:
++        assert host_id == _HOST_ID
++        if owner_refused:
++            raise OwnerCredentialMissingError("Connect Databricks first: reconnect it.")
++        return object(), "sbx-1", "renewed-bearer"
++
++    monkeypatch.setattr(managed_host_keepalive, "is_enabled", lambda: True)
++    monkeypatch.setattr(managed_host_keepalive, "_resolve_proxy_bearer", resolve)
++    monkeypatch.setattr(managed_host_keepalive, "_delivered_bearers", {})
++    set_runner_client(None)
++    sent: list[object] = []
++
++    async def serve_relaunch() -> None:
++        deadline = Deadline(30.0)
++        for _ in range(40):
++            output = await comm.receive_output(timeout=deadline.next_wait(30.0))
++            if output["type"] != "websocket.send":
++                continue
++            frame = decode_host_frame(output["text"])
++            sent.append(frame)
++            if isinstance(frame, HostLaunchRunnerFrame):
++                result = HostLaunchRunnerResultFrame(
++                    request_id=frame.request_id, status="launched", runner_id="r"
++                )
++                await comm.send_input(
++                    {"type": "websocket.receive", "text": encode_host_frame(result)}
++                )
++                return
++
++    relaunch = None if owner_refused else asyncio.create_task(serve_relaunch())
++    try:
++        msg_resp = await client.post(
++            f"/v1/sessions/{session_id}/events",
++            json={
++                "type": "message",
++                "data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
++            },
++        )
++        if relaunch is not None:
++            await relaunch
++    finally:
++        set_runner_client(None)
++
++    if not owner_refused:
++        [bearer_at] = [i for i, f in enumerate(sent) if isinstance(f, HostProxyBearerFrame)]
++        assert isinstance(sent[-1], HostLaunchRunnerFrame) and bearer_at < len(sent) - 1
++        assert sent[bearer_at].token == "renewed-bearer"  # type: ignore[attr-defined]
++        return
++    assert msg_resp.status_code == 202, msg_resp.text
++    assert not await _expect_no_launch(comm, budget_s=0.2)
++    items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
++    [error] = [item for item in items if item.get("type") == "error"]
++    assert error["code"] == OWNER_CREDENTIAL_REQUIRED_ERROR_CODE
++    assert error["message"] == "Connect Databricks first: reconnect it."
++
++
+ @pytest.mark.parametrize(
+     "workspace,expected_detail",
+     [
+diff --git a/tests/server/scheduled/test_fire.py b/tests/server/scheduled/test_fire.py
+index b957e525d06b1439075892c98de5dc2bb00c485c..d12ffb3489e961e90034dbbf98739df54414e7ea 100644
+--- a/tests/server/scheduled/test_fire.py
++++ b/tests/server/scheduled/test_fire.py
+@@ -4589,7 +4589,10 @@ async def test_a_new_sessions_runner_that_never_connected_is_rate_limited_while_
+     with pytest.raises(RuntimeError) as failure:
+         await dispatcher(_FakeConversation(id="conv_1", agent_id="ag_1"), _task(user_id=None))
+ 
+-    assert fire_mod._launch_failure(failure.value)["error_code"] == error_code
++    recorded = fire_mod._launch_failure(failure.value)
++    assert recorded["error_code"] == error_code
++    if error_code != "rate_limited":
++        assert recorded["error"] == "the runner didn't connect to the server in time"
+     # Off, nothing asks the host; on, one status query on this failure path.
+     assert queried == ["runner_1"] * asked
+     # A deferred try launches its own runner, so this run's unused one is stopped.
+@@ -4626,12 +4629,83 @@ async def test_a_continued_sessions_runner_that_never_connected_is_rate_limited_
+     with pytest.raises(RuntimeError) as failure:
+         await dispatcher(conv_store.existing["conv_prev"], _continuing_task())
+ 
+-    assert fire_mod._launch_failure(failure.value)["error_code"] == error_code
++    recorded = fire_mod._launch_failure(failure.value)
++    assert recorded["error_code"] == error_code
++    if error_code != "rate_limited":
++        assert recorded["error"] == "no runner could be reached or woken for the session"
+     assert queried == ["runner_prev"] * asked
+     # The continued session's runner is the session's own; a deferred try wakes it again.
+     assert stopped == []
+ 
+ 
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    ("error_code", "error", "recorded"),
++    [
++        # The server refused: the owner must reconnect. Its message is safe to record.
++        (
++            "owner_credential_required",
++            "Connect Databricks first",
++            {"error": "Connect Databricks first", "error_code": "owner_identity_unavailable"},
++        ),
++        # The host's own text may carry runner output, so only its code is recorded.
++        (
++            "runner_crashed",
++            "runner log tail: SECRET",
++            {
++                "error": "the host refused to start the runner (runner_crashed)",
++                "error_code": "launch_failed",
++            },
++        ),
++    ],
++)
++async def test_a_refused_launch_records_a_safe_reason(
++    monkeypatch: pytest.MonkeyPatch, error_code: str, error: str, recorded: dict[str, str]
++) -> None:
++    import omnigent.server.routes._host_launch as host_launch
++    import omnigent.server.routes.sessions as sessions_routes
++
++    def _resolve_host_launch(**kwargs: Any) -> Any:
++        conv = kwargs["conversation_store"].get_conversation("conv_1")
++        return SimpleNamespace(conv=conv, conn=object())
++
++    async def _launch_runner_on_host(*args: Any) -> Any:
++        return SimpleNamespace(error=error, error_code=error_code, runner_id="runner_1")
++
++    monkeypatch.setattr(host_launch, "resolve_host_launch", _resolve_host_launch)
++    monkeypatch.setattr(sessions_routes, "_launch_runner_on_host", _launch_runner_on_host)
++    dispatcher = fire_mod._make_connected_host_dispatch(
++        _deps(
++            FakeScheduledTaskStore(rows={"task_1": _task()}),
++            conversation_store=FakeConversationStore(),
++            host_store=FakeHostStore({"host_1": _FakeHost("host_1", RESERVED_USER_LOCAL)}),
++            host_registry=FakeHostRegistry(online={"host_1"}),
++            agent_store=FakeAgentStore({"ag_1": _FakeAgent("ag_1", bundle_location="ag_1/rev1")}),
++        )
++    )
++
++    with pytest.raises(RuntimeError) as failure:
++        await dispatcher(_FakeConversation(id="conv_1", agent_id="ag_1"), _task(user_id=None))
++
++    assert fire_mod._launch_failure(failure.value) == recorded
++
++
++@pytest.mark.parametrize("owner_refused", [False, True])
++def test_a_launch_refusal_raised_while_waking_a_session_records_its_message(
++    owner_refused: bool,
++) -> None:
++    from omnigent.errors import ErrorCode, OmnigentError
++    from omnigent.onboarding.sandboxes.base import OwnerCredentialMissingError
++
++    refusal = OmnigentError("Reconnect it", code=ErrorCode.CONFLICT)
++    if owner_refused:
++        refusal.__cause__ = OwnerCredentialMissingError("Reconnect it")
++    assert fire_mod._launch_failure(refusal) == {
++        "error": "Reconnect it",
++        "error_code": "owner_identity_unavailable" if owner_refused else "launch_failed",
++    }
++
++
+ @pytest.mark.asyncio
+ async def test_the_deferred_starts_gate_is_read_off_the_event_loop() -> None:
+     """A deployment's gate may block on a remote flag service, so it's read in a thread."""
+diff --git a/tests/server/test_databricks_sandbox_owner_identity.py b/tests/server/test_databricks_sandbox_owner_identity.py
+index 413e6c7ac0a6b001c88fd811d67682de7536b3fc..6526d1c5cd99afd459c083e43a0a2bc0bd60d654 100644
+--- a/tests/server/test_databricks_sandbox_owner_identity.py
++++ b/tests/server/test_databricks_sandbox_owner_identity.py
+@@ -132,9 +132,14 @@ async def test_a_rejected_refresh_asks_the_owner_to_reconnect(db_uri: str) -> No
+     assert await provider.credential_resolver("frank", store=store, client=client) is None
+ 
+ 
+-async def test_a_failed_refresh_that_is_not_a_rejection_stays_not_connected(db_uri: str) -> None:
++@pytest.mark.parametrize(("ttl_s", "expected"), [(60, "current"), (-60, None)])
++async def test_a_failed_refresh_that_is_not_a_rejection_keeps_a_still_valid_token(
++    db_uri: str, ttl_s: int, expected: str | None
++) -> None:
++    # A token endpoint outage must not read as "reconnect Databricks" while the
++    # current token still works; an expired one has nothing to fall back on.
+     store = DatabricksConnectionStore(db_uri, _MemoryCipher())
+-    _connect(store, "dave", "stale", ttl_s=60)
++    _connect(store, "dave", "current", ttl_s=ttl_s)
+     client = SimpleNamespace(
+         refresh_token=AsyncMock(side_effect=DatabricksAppError("returned 503"))
+     )
+@@ -142,7 +147,10 @@ async def test_a_failed_refresh_that_is_not_a_rejection_stays_not_connected(db_u
+     assert provider.owner_identity_resolver is not None
+     resolve = blocking_owner_resolver(provider.owner_identity_resolver, store=store, client=client)
+ 
+-    assert await asyncio.to_thread(resolve, "dave") is None
++    payload = await asyncio.to_thread(resolve, "dave")
++
++    client.refresh_token.assert_awaited_once_with(_WS, "refresh-dave")
++    assert payload == ({"token": expected, "workspace_host": _WS} if expected else None)
+ 
+ 
+ async def test_concurrent_requests_share_one_refresh(db_uri: str) -> None:
+diff --git a/tests/server/test_managed_host_keepalive.py b/tests/server/test_managed_host_keepalive.py
+index c5276fb3fa90b3d2b8d0c65879b0719d12bef994..4d3bf996a0873f0a7a5979353600844154a61ad8 100644
+--- a/tests/server/test_managed_host_keepalive.py
++++ b/tests/server/test_managed_host_keepalive.py
+@@ -490,3 +490,205 @@ async def test_keepalive_loop_refreshes_on_reports_and_keeps_its_schedule(
+         task.cancel()
+         await asyncio.gather(task, return_exceptions=True)
+     assert managed_host_keepalive._reports == {}, "the loop releases its report"
++
++
++class _BearerLauncher(_Launcher):
++    """A launcher that provisions a front-door bearer, e.g. Databricks behind the Apps proxy."""
++
++    def __init__(self, bearer: str | BaseException | None, *, written: bool = True) -> None:
++        super().__init__(returns=True)
++        self.bearer = bearer
++        self.written = written
++        self.exec_writes: list[str] = []
++
++    def current_proxy_bearer(self) -> str | None:
++        if isinstance(self.bearer, BaseException):
++            raise self.bearer
++        return self.bearer
++
++    def refresh_proxy_bearer(self, sandbox_id: str) -> bool | None:
++        self.exec_writes.append(sandbox_id)
++        return self.written or None
++
++
++def _wire_bearer(monkeypatch: pytest.MonkeyPatch, launcher: _BearerLauncher) -> list[str]:
++    """Wire one Databricks sandbox host; return the frames its tunnel would carry."""
++    _wire(
++        monkeypatch,
++        launcher=launcher,
++        host=SimpleNamespace(user_id="alice", sandbox_id="sbx1", sandbox_provider="databricks"),
++    )
++    monkeypatch.setattr(managed_host_keepalive, "_delivered_bearers", {})
++    monkeypatch.setattr(managed_host_keepalive, "_tunnel_bearers", {})
++    return []
++
++
++def _sent_tokens(frames: list[str]) -> list[str]:
++    from omnigent.host.frames import HostProxyBearerFrame, decode_host_frame
++
++    tokens = []
++    for text in frames:
++        frame = decode_host_frame(text)
++        assert isinstance(frame, HostProxyBearerFrame)
++        tokens.append(frame.token)
++    return tokens
++
++
++async def test_proxy_bearer_is_resent_over_the_tunnel_every_time(
++    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
++) -> None:
++    # The frame is unacknowledged: resending repairs one lost with the tunnel.
++    launcher = _BearerLauncher("token-1")
++    frames = _wire_bearer(monkeypatch, launcher)
++    renewal = managed_host_keepalive.ProxyBearerRenewal
++
++    async def refresh() -> object:
++        outcome = await managed_host_keepalive.refresh_host_proxy_bearer(
++            "host1", send_frame=frames.append
++        )
++        return outcome.status
++
++    with caplog.at_level(logging.INFO, logger=managed_host_keepalive.__name__):
++        assert await refresh() is renewal.DELIVERED
++        assert await refresh() is renewal.DELIVERED
++        launcher.bearer = "token-2"  # the server refreshed the owner's token
++        assert await refresh() is renewal.DELIVERED
++    assert _sent_tokens(frames) == ["token-1", "token-1", "token-2"]
++    renewed = [r for r in caplog.records if r.getMessage().startswith("Renewed the proxy bearer")]
++    assert len(renewed) == 2, "only a changed bearer is logged at INFO"
++    assert all("token" not in r.getMessage() for r in caplog.records)
++    assert launcher.exec_writes == [], "never a command in the sandbox"
++    assert launcher.calls == [], "renewing is not a keepalive"
++
++
++@pytest.mark.parametrize(
++    ("allow_exec", "written", "expected", "exec_writes"),
++    [
++        (True, True, "delivered", ["sbx1"]),
++        (True, False, "failed", ["sbx1"]),  # not running: nothing recorded, retried later
++        (False, True, "not_applicable", []),  # a timer never runs a command
++    ],
++)
++async def test_proxy_bearer_without_the_tunnel_capability(
++    monkeypatch: pytest.MonkeyPatch,
++    allow_exec: bool,
++    written: bool,
++    expected: str,
++    exec_writes: list[str],
++) -> None:
++    launcher = _BearerLauncher("token-1", written=written)
++    _wire_bearer(monkeypatch, launcher)
++    outcome = await managed_host_keepalive.refresh_host_proxy_bearer(
++        "host1", send_frame=None, allow_exec=allow_exec
++    )
++    assert outcome.status.value == expected
++    assert launcher.exec_writes == exec_writes
++    assert bool(managed_host_keepalive._delivered_bearers) == (expected == "delivered")
++
++
++async def test_refused_owner_credential_is_reported_not_sent(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    from omnigent.onboarding.sandboxes.base import OwnerCredentialMissingError
++
++    launcher = _BearerLauncher(OwnerCredentialMissingError("Connect Databricks first"))
++    frames = _wire_bearer(monkeypatch, launcher)
++    outcome = await managed_host_keepalive.refresh_host_proxy_bearer(
++        "host1", send_frame=frames.append, allow_exec=True
++    )
++    assert outcome == managed_host_keepalive.ProxyBearerOutcome(
++        managed_host_keepalive.ProxyBearerRenewal.OWNER_REFUSED, "Connect Databricks first"
++    )
++    assert frames == [] and launcher.exec_writes == []
++
++
++async def test_launcher_without_a_proxy_bearer_is_not_applicable(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    frames = _wire_bearer(monkeypatch, _BearerLauncher(None))
++    outcome = await managed_host_keepalive.refresh_host_proxy_bearer(
++        "host1", send_frame=frames.append
++    )
++    assert outcome.status is managed_host_keepalive.ProxyBearerRenewal.NOT_APPLICABLE
++    assert frames == []
++
++
++async def test_a_written_bearer_is_not_rewritten_by_command(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    # keep_alive rewrites the file itself, so a launch on a host without the
++    # tunnel frame need not run another command until the bearer changes.
++    launcher = _BearerLauncher("token-1")
++    _wire_bearer(monkeypatch, launcher)
++    managed_host_keepalive._keep_alive_for_runner("r1")
++
++    async def launch_refresh() -> object:
++        outcome = await managed_host_keepalive.refresh_host_proxy_bearer(
++            "host1", send_frame=None, allow_exec=True
++        )
++        return outcome.status
++
++    renewal = managed_host_keepalive.ProxyBearerRenewal
++    assert launcher.calls == ["sbx1"]
++    assert await launch_refresh() is renewal.CURRENT
++    launcher.bearer = "token-2"
++    assert await launch_refresh() is renewal.DELIVERED
++    assert await launch_refresh() is renewal.CURRENT
++    assert launcher.exec_writes == ["sbx1"]
++
++
++@pytest.mark.parametrize(
++    ("statuses", "expected_sleeps", "warnings"),
++    [
++        # A refusal warns once and slows the checks until the owner reconnects.
++        (
++            [
++                "delivered",
++                "failed",
++                "owner_refused",
++                "owner_refused",
++                "delivered",
++                "not_applicable",
++            ],
++            ["renew", "renew", "refused", "refused", "renew"],
++            1,
++        ),
++        # A launcher that provisions no bearer needs no loop.
++        (["not_applicable", "delivered"], [], 0),
++    ],
++)
++async def test_host_tunnel_renewal_loop_slows_down_while_refused(
++    monkeypatch: pytest.MonkeyPatch,
++    caplog: pytest.LogCaptureFixture,
++    statuses: list[str],
++    expected_sleeps: list[str],
++    warnings: int,
++) -> None:
++    from omnigent.server.routes import host_tunnel
++
++    sent: list[tuple[str, str]] = []
++    slept: list[str] = []
++    script = iter(statuses)
++
++    async def refresh(host_id: str, *, send_frame: object) -> object:
++        assert host_id == "host1"
++        send_frame("frame")  # type: ignore[operator]
++        return managed_host_keepalive.ProxyBearerOutcome(
++            managed_host_keepalive.ProxyBearerRenewal(next(script))
++        )
++
++    async def sleep(seconds: float) -> None:
++        intervals = {
++            host_tunnel.PROXY_BEARER_RENEWAL_INTERVAL_S: "renew",
++            host_tunnel.PROXY_BEARER_REFUSED_RETRY_S: "refused",
++        }
++        slept.append(intervals[seconds])
++
++    monkeypatch.setattr(managed_host_keepalive, "refresh_host_proxy_bearer", refresh)
++    monkeypatch.setattr(host_tunnel.asyncio, "sleep", sleep)
++    registry = SimpleNamespace(send_text=lambda conn, text: sent.append((conn, text)))
++    with caplog.at_level(logging.WARNING, logger=host_tunnel.__name__):
++        await host_tunnel._proxy_bearer_renewal_loop(registry, "conn", "host1")  # type: ignore[arg-type]
++    assert slept == expected_sleeps
++    assert sent == [("conn", "frame")] * (len(expected_sleeps) + 1)
++    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == warnings
+diff --git a/tests/test_git_credential_github.py b/tests/test_git_credential_github.py
+index a653fc1c61b5d884e60029e291b308aeb717dd9c..682b19a38aeccb9cc73fc184059ddda9a7028c93 100644
+--- a/tests/test_git_credential_github.py
++++ b/tests/test_git_credential_github.py
+@@ -381,7 +381,7 @@ def test_begin_host_github_setup_configures_git_and_gh_from_one_fetch(
+     assert not (tmp_path / "gh" / "hosts.yml").exists()
+     finish()
+ 
+-    assert fetches == [("http://srv", "host1", "launch-tok")]
++    assert fetches == [("http://srv", "host1", "launch-tok", None)]  # no front door here
+     assert apply_threads == {threading.current_thread()}
+     assert any("user.name octo" in " ".join(call) for call in git_calls)
+     written = yaml.safe_load((tmp_path / "gh" / "hosts.yml").read_text())
+@@ -475,3 +475,51 @@ def test_start_host_gh_refresh_rewrites_hosts_on_tick(
+     assert t is not None
+     assert refreshed.wait(timeout=5), "refresher never re-materialized hosts.yml"
+     assert calls == [("http://srv", "host1")]
++
++
++def test_helper_behind_a_proxy_sends_the_current_proxy_bearer(
++    monkeypatch: pytest.MonkeyPatch, tmp_path
++) -> None:
++    # Behind an authenticating front door the broker is unreachable without the
++    # proxy bearer. The helper keeps the file's path and reads it per git op.
++    import shlex
++
++    from omnigent.util.proxy_bearer import (
++        PROXY_BEARER_FILE_ENV_VAR,
++        PROXY_BEARER_SERVER_URL_ENV_VAR,
++    )
++
++    bearer_file = tmp_path / "proxy-bearer"
++    bearer_file.write_text("bearer-1")
++    monkeypatch.setenv(PROXY_BEARER_FILE_ENV_VAR, str(bearer_file))
++    monkeypatch.setenv(PROXY_BEARER_SERVER_URL_ENV_VAR, "https://srv")
++    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-tok")
++    sent: list[dict] = []
++
++    class _Resp:
++        status_code = 200
++
++        def json(self) -> dict:
++            return {"connected": True, "token": "T", "username": "x-access-token"}
++
++    def fake_get(url: str, headers: dict, timeout: float) -> _Resp:
++        sent.append(headers)
++        return _Resp()
++
++    calls: list[list[str]] = []
++    monkeypatch.setattr(h.subprocess, "run", lambda args, **k: calls.append(args) or None)
++    monkeypatch.setattr(h.httpx, "get", fake_get)
++    h.configure_host_git("https://srv", "host1")
++    helper = next(c[-1] for c in calls if c[3:4] == ["--add"])
++    assert "bearer-1" not in helper, "the bearer itself is never stored in git config"
++
++    bearer_file.write_text("bearer-2")  # renewed since the helper was installed
++    monkeypatch.setattr(sys, "stdin", io.StringIO("protocol=https\nhost=github.com\n\n"))
++    monkeypatch.setattr(sys, "stdout", io.StringIO())
++    monkeypatch.delenv(PROXY_BEARER_FILE_ENV_VAR)  # git's child may not inherit it
++    assert h.main([*shlex.split(helper.removeprefix("!"))[3:], "get"]) == 0
++    assert [headers.get("Authorization") for headers in sent] == [
++        "Bearer bearer-1",
++        "Bearer bearer-2",
++    ]
++    assert sent[-1][h.MANAGED_HOST_TOKEN_HEADER] == "launch-tok"
+diff --git a/tests/util/test_proxy_bearer.py b/tests/util/test_proxy_bearer.py
+index 7c2b2b983a589743364580792e7c9ebbe26868e7..3bf007c920a2f87df8274a2ec411dbaffec08905 100644
+--- a/tests/util/test_proxy_bearer.py
++++ b/tests/util/test_proxy_bearer.py
+@@ -11,7 +11,10 @@ from omnigent.util.proxy_bearer import (
+     PROXY_BEARER_FILE_ENV_VAR,
+     PROXY_BEARER_SERVER_URL_ENV_VAR,
+     proxy_bearer_configured,
++    proxy_bearer_file_for,
++    proxy_bearer_headers,
+     read_proxy_bearer,
++    write_proxy_bearer,
+ )
+ 
+ 
+@@ -158,3 +161,38 @@ def test_managed_host_withholds_the_bearer_from_another_server(
+     host = _host()
+     assert "Authorization" not in host._build_connect_headers()
+     assert host._current_auth_token() is None
++
++
++async def test_host_writes_a_pushed_bearer_privately_and_atomically(
++    bearer_file: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    from omnigent.host.frames import HostProxyBearerFrame
++
++    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-token")
++    host = _host()
++    await host._dispatch_host_frame(None, HostProxyBearerFrame(token="renewed-token\n"))  # type: ignore[arg-type]
++
++    assert read_proxy_bearer() == "renewed-token"
++    assert host._build_connect_headers()["Authorization"] == "Bearer renewed-token"
++    assert bearer_file.stat().st_mode & 0o777 == 0o600
++    assert [path.name for path in bearer_file.parent.iterdir()] == [bearer_file.name]
++
++
++async def test_host_without_a_bearer_file_ignores_a_pushed_bearer(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    from omnigent.host.frames import HostProxyBearerFrame
++
++    monkeypatch.delenv(PROXY_BEARER_FILE_ENV_VAR, raising=False)
++    monkeypatch.chdir(tmp_path)
++    await _host()._dispatch_host_frame(None, HostProxyBearerFrame(token="renewed"))  # type: ignore[arg-type]
++    assert list(tmp_path.iterdir()) == []
++    assert not write_proxy_bearer("renewed")
++
++
++def test_helpers_get_the_file_path_only_for_its_server(bearer_file: Path) -> None:
++    assert proxy_bearer_file_for("https://omnigent.example.com/") == str(bearer_file)
++    assert proxy_bearer_file_for("https://elsewhere.example.com") is None
++    assert proxy_bearer_headers(str(bearer_file)) == {"Authorization": "Bearer front-door-token"}
++    assert proxy_bearer_headers(None) == {}
++    assert proxy_bearer_headers(str(bearer_file.parent / "missing")) == {}
