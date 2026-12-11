@@ -372,12 +372,15 @@ server also renews the bearer:
   file written by a command in the Sandbox instead.
 
 The server refreshes the owner's token when it is within 15 minutes of expiry,
-so the bearer in the Sandbox always has at least 10 minutes left. The git
+so the bearer in the Sandbox always has at least 10 minutes left. If that
+refresh fails while the current token is still valid (the token endpoint is
+briefly down, say), the server keeps sending the current token. The git
 credential helper and the Databricks credential broker in the Sandbox send the
 bearer too, so they also reach the server through the proxy.
 
-If the owner's refresh token has lapsed (or they disconnected), the refresh is
-refused: the server stops renewing, and the next runner launch fails with the
+If the owner's refresh token has lapsed (or they disconnected) and their token
+has expired, the refresh is refused: the server logs a warning, checks again
+only every 15 minutes, and the next runner launch fails with the
 "Connect Databricks first" message (an automation run records it as
 `owner_identity_unavailable`) instead of a runner that cannot connect. The owner
 reconnects under **Settings → Connections → Databricks**.

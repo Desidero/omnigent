@@ -37,8 +37,10 @@ async def resolve_databricks_token(
     """Resolve a valid ``(access_token, workspace_host)`` for *user_id*, or ``None``.
 
     Reads the stored connection and transparently refreshes a token at/near
-    expiry (persisting the refresh, workspace-scoped). Best-effort: any failure
-    (no connection, no refresh token, refresh rejected) returns ``None``.
+    expiry (persisting the refresh, workspace-scoped). Best-effort: when the
+    refresh fails (rejected, or the token endpoint is down) a token that has not
+    expired yet is still returned; otherwise any failure (no connection, no
+    refresh token, refresh rejected) returns ``None``.
 
     :param refresh_margin_s: Refresh when the token expires within this many
         seconds, so the returned token stays valid at least that long.
@@ -50,13 +52,14 @@ async def resolve_databricks_token(
     workspace_host = connection.workspace_host
     expires_at = connection.token_expires_at
     if expires_at is not None and expires_at <= now_epoch() + refresh_margin_s:
+        still_valid = expires_at > now_epoch()
         if not connection.refresh_token:
-            return None
+            return (access_token, workspace_host) if still_valid else None
         try:
             refreshed = await client.refresh_token(workspace_host, connection.refresh_token)
         except DatabricksAppError as exc:
             _logger.warning("Databricks token refresh failed for %s: %s", user_id, exc)
-            return None
+            return (access_token, workspace_host) if still_valid else None
         await _run_sync(store.update_tokens, user_id, refreshed)
         access_token = refreshed.access_token
     return access_token, workspace_host

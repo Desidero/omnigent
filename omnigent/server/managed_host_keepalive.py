@@ -94,11 +94,16 @@ _last_kept: dict[str, float] = {}
 _inflight: set[str] = set()
 _inflight_lock = threading.Lock()
 
-# (host_id, sandbox_id) -> SHA-256 of the proxy bearer last delivered to it, so a
-# renewal only sends a bearer that changed. Lost on restart: the next renewal
-# then delivers once more.
+# (host_id, sandbox_id) -> SHA-256 of the proxy bearer a command in the sandbox
+# last wrote (keepalive or launch), so a launch on a host without the tunnel
+# frame skips a command that would rewrite the same bearer. Lost on restart:
+# the next launch then writes once more.
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by host and sandbox id
 _delivered_bearers: dict[tuple[str, str], str] = {}
+# host_id -> SHA-256 of the bearer last queued on its tunnel, only to log a
+# changed bearer at INFO; a tunnel send is never skipped (it is unacknowledged).
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by host id
+_tunnel_bearers: dict[str, str] = {}
 
 
 @dataclass
@@ -421,12 +426,19 @@ def _record_delivered(host_id: str, sandbox_id: str, bearer: str) -> None:
         del _delivered_bearers[next(iter(_delivered_bearers))]
 
 
+def _record_tunnel_send(host_id: str, fingerprint: str) -> None:
+    _tunnel_bearers.pop(host_id, None)
+    _tunnel_bearers[host_id] = fingerprint
+    while len(_tunnel_bearers) > _THROTTLE_MAX_ENTRIES:
+        del _tunnel_bearers[next(iter(_tunnel_bearers))]
+
+
 class ProxyBearerRenewal(Enum):
     """What :func:`refresh_host_proxy_bearer` did."""
 
     #: The host is not a managed sandbox, or its launcher provisions no bearer.
     NOT_APPLICABLE = "not_applicable"
-    #: The host already has the current bearer.
+    #: The sandbox's command-written bearer is already the current one.
     CURRENT = "current"
     #: A renewed bearer was sent to the host.
     DELIVERED = "delivered"
@@ -483,8 +495,11 @@ async def refresh_host_proxy_bearer(
 
     Resolves the owner's token (the resolver refreshes it when it is near expiry,
     so a delivered bearer stays valid for at least
-    :data:`~omnigent.server.databricks_identity.OWNER_IDENTITY_REFRESH_MARGIN_S`),
-    and sends it only when it differs from the one last delivered. Never raises.
+    :data:`~omnigent.server.databricks_identity.OWNER_IDENTITY_REFRESH_MARGIN_S`).
+    Over the tunnel it is always sent: the frame is unacknowledged, so a frame
+    lost with the tunnel or a failed write on the host is repaired by the next
+    call. A command in the sandbox runs only when the bearer it last wrote
+    changed. Never raises.
 
     :param host_id: The connected host, e.g. ``"host_a1b2c3d4"``.
     :param send_frame: Queues an encoded ``host.proxy_bearer`` frame on the host's
@@ -507,20 +522,29 @@ async def refresh_host_proxy_bearer(
     if resolved is None:
         return ProxyBearerOutcome(ProxyBearerRenewal.NOT_APPLICABLE)
     launcher, sandbox_id, bearer = resolved
-    if _delivered_bearers.get((host_id, sandbox_id)) == _fingerprint(bearer):
-        return ProxyBearerOutcome(ProxyBearerRenewal.CURRENT)
+    fingerprint = _fingerprint(bearer)
     try:
         if send_frame is not None:
             from omnigent.host.frames import HostProxyBearerFrame, encode_host_frame
 
             send_frame(encode_host_frame(HostProxyBearerFrame(token=bearer)))
+            changed = _tunnel_bearers.get(host_id) != fingerprint
+            _record_tunnel_send(host_id, fingerprint)
         elif not allow_exec:
             return ProxyBearerOutcome(ProxyBearerRenewal.NOT_APPLICABLE)
+        elif _delivered_bearers.get((host_id, sandbox_id)) == fingerprint:
+            return ProxyBearerOutcome(ProxyBearerRenewal.CURRENT)
         elif not await asyncio.to_thread(launcher.refresh_proxy_bearer, sandbox_id):
             return ProxyBearerOutcome(ProxyBearerRenewal.FAILED)
+        else:
+            changed = True
+            _record_delivered(host_id, sandbox_id, bearer)
     except Exception:
         _logger.warning("Could not renew the proxy bearer for host %s", host_id, exc_info=True)
         return ProxyBearerOutcome(ProxyBearerRenewal.FAILED)
-    _record_delivered(host_id, sandbox_id, bearer)
-    _logger.info("Renewed the proxy bearer of managed host %s", host_id)
+    _logger.log(
+        logging.INFO if changed else logging.DEBUG,
+        "Renewed the proxy bearer of managed host %s",
+        host_id,
+    )
     return ProxyBearerOutcome(ProxyBearerRenewal.DELIVERED)

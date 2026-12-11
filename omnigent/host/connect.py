@@ -7194,8 +7194,12 @@ class HostProcess:
         elif isinstance(frame, HostProxyBearerFrame):
             from omnigent.util.proxy_bearer import write_proxy_bearer
 
-            # A host launched without a proxy-bearer file has nothing to renew.
-            if not await asyncio.to_thread(write_proxy_bearer, frame.token):
+            # The lifecycle lock (first await) makes a launch queued after this
+            # frame wait for the write, and keeps successive writes in order.
+            async with self._runner_lifecycle_lock:
+                written = await asyncio.to_thread(write_proxy_bearer, frame.token)
+            if not written:
+                # A host launched without a proxy-bearer file has nothing to renew.
                 _logger.debug("Ignored a proxy bearer the host has no file for")
         elif isinstance(frame, HostChromeProfileSetupConfigFrame):
             await self._send_text(

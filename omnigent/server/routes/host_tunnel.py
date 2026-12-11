@@ -133,6 +133,8 @@ _HARNESS_ACCOUNT_PROBE_TIMEOUT_S = 30.0
 # Owner tokens last about an hour and are renewed 15 minutes before expiry, so a
 # host's copy always has at least 10 minutes left.
 PROXY_BEARER_RENEWAL_INTERVAL_S = 300.0
+# After the owner's credential was refused, check this rarely for a reconnect.
+PROXY_BEARER_REFUSED_RETRY_S = 900.0
 # WebSocket close codes a host sends on purpose: 1000 normal, 1001 going away.
 _CLEAN_CLOSE_CODES = frozenset({1000, 1001})
 
@@ -1536,27 +1538,35 @@ async def _proxy_bearer_renewal_loop(
     Runs whether or not a runner is working, so the host's own calls and the next
     runner it launches get past the proxy. The bearer goes over the tunnel, never
     by running a command in the sandbox, so renewing it is not sandbox activity.
-    Stops when the host's launcher provisions no bearer, or once the owner's
-    credential is refused; the next runner launch then reports the refusal.
+    Stops when the host's launcher provisions no bearer. While the owner's
+    credential is refused it warns once and checks only every
+    :data:`PROXY_BEARER_REFUSED_RETRY_S`, for when they reconnect; a runner
+    launch meanwhile reports the refusal.
     """
     from omnigent.server import managed_host_keepalive
+
+    renewal = managed_host_keepalive.ProxyBearerRenewal
 
     def send(text: str) -> None:
         host_registry.send_text(conn, text)
 
+    refused = False
     while True:
         outcome = await managed_host_keepalive.refresh_host_proxy_bearer(host_id, send_frame=send)
-        status = outcome.status
-        if status is managed_host_keepalive.ProxyBearerRenewal.NOT_APPLICABLE:
+        if outcome.status is renewal.NOT_APPLICABLE:
             return
-        if status is managed_host_keepalive.ProxyBearerRenewal.OWNER_REFUSED:
+        was_refused, refused = refused, outcome.status is renewal.OWNER_REFUSED
+        if refused and not was_refused:
             _logger.warning(
-                "Host %s: its owner's credential could not be renewed; "
-                "stopped renewing its proxy bearer until the host reconnects",
+                "Host %s: its owner's credential could not be renewed; its proxy "
+                "bearer stays as it is until the owner reconnects Databricks",
                 host_id,
             )
-            return
-        await asyncio.sleep(PROXY_BEARER_RENEWAL_INTERVAL_S)
+        elif was_refused and outcome.status is renewal.DELIVERED:
+            _logger.info("Host %s: its owner's credential works again", host_id)
+        await asyncio.sleep(
+            PROXY_BEARER_REFUSED_RETRY_S if refused else PROXY_BEARER_RENEWAL_INTERVAL_S
+        )
 
 
 async def _heartbeat_loop(

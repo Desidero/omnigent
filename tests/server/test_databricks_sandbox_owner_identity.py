@@ -26,7 +26,7 @@ from omnigent.onboarding.sandboxes.profiles import ProviderSandboxProfile
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.connections_registry import blocking_owner_resolver, connection_providers
-from omnigent.server.databricks_app import DatabricksConfig, DatabricksTokenSet
+from omnigent.server.databricks_app import DatabricksAppError, DatabricksConfig, DatabricksTokenSet
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import build_owner_launcher, parse_sandbox_config
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -96,6 +96,27 @@ async def test_owner_resolver_refreshes_a_token_that_would_lapse_before_the_next
     assert broker == {"token": "bob-current", "workspace_host": _WS}
     client.refresh_token.assert_not_awaited()
     assert await asyncio.to_thread(resolve, "carol") is None
+
+
+@pytest.mark.parametrize(("ttl_s", "expected"), [(600, "current"), (-60, None)])
+async def test_owner_resolver_keeps_a_still_valid_token_when_its_refresh_fails(
+    db_uri: str, ttl_s: int, expected: str | None
+) -> None:
+    # A token endpoint outage must not read as "reconnect Databricks" while the
+    # current token still works; an expired one has nothing to fall back on.
+    store = DatabricksConnectionStore(db_uri, _MemoryCipher())
+    _connect(store, "alice", "current", ttl_s=ttl_s)
+    client = SimpleNamespace(
+        refresh_token=AsyncMock(side_effect=DatabricksAppError("token endpoint returned 503"))
+    )
+    provider = _databricks_provider()
+    assert provider.owner_identity_resolver is not None
+    resolve = blocking_owner_resolver(provider.owner_identity_resolver, store=store, client=client)
+
+    payload = await asyncio.to_thread(resolve, "alice")
+
+    client.refresh_token.assert_awaited_once_with(_WS, "refresh-alice")
+    assert payload == ({"token": expected, "workspace_host": _WS} if expected else None)
 
 
 def _app(db_uri: str, tmp_path: Path, *, manages_profiles: bool = False, **kwargs: Any) -> FastAPI:

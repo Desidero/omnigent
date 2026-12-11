@@ -519,6 +519,7 @@ def _wire_bearer(monkeypatch: pytest.MonkeyPatch, launcher: _BearerLauncher) -> 
         host=SimpleNamespace(user_id="alice", sandbox_id="sbx1", sandbox_provider="databricks"),
     )
     monkeypatch.setattr(managed_host_keepalive, "_delivered_bearers", {})
+    monkeypatch.setattr(managed_host_keepalive, "_tunnel_bearers", {})
     return []
 
 
@@ -533,9 +534,10 @@ def _sent_tokens(frames: list[str]) -> list[str]:
     return tokens
 
 
-async def test_proxy_bearer_is_sent_over_the_tunnel_only_when_it_changes(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_proxy_bearer_is_resent_over_the_tunnel_every_time(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    # The frame is unacknowledged: resending repairs one lost with the tunnel.
     launcher = _BearerLauncher("token-1")
     frames = _wire_bearer(monkeypatch, launcher)
     renewal = managed_host_keepalive.ProxyBearerRenewal
@@ -546,11 +548,15 @@ async def test_proxy_bearer_is_sent_over_the_tunnel_only_when_it_changes(
         )
         return outcome.status
 
-    assert await refresh() is renewal.DELIVERED
-    assert await refresh() is renewal.CURRENT
-    launcher.bearer = "token-2"  # the server refreshed the owner's token
-    assert await refresh() is renewal.DELIVERED
-    assert _sent_tokens(frames) == ["token-1", "token-2"]
+    with caplog.at_level(logging.INFO, logger=managed_host_keepalive.__name__):
+        assert await refresh() is renewal.DELIVERED
+        assert await refresh() is renewal.DELIVERED
+        launcher.bearer = "token-2"  # the server refreshed the owner's token
+        assert await refresh() is renewal.DELIVERED
+    assert _sent_tokens(frames) == ["token-1", "token-1", "token-2"]
+    renewed = [r for r in caplog.records if r.getMessage().startswith("Renewed the proxy bearer")]
+    assert len(renewed) == 2, "only a changed bearer is logged at INFO"
+    assert all("token" not in r.getMessage() for r in caplog.records)
     assert launcher.exec_writes == [], "never a command in the sandbox"
     assert launcher.calls == [], "renewing is not a keepalive"
 
@@ -607,50 +613,82 @@ async def test_launcher_without_a_proxy_bearer_is_not_applicable(
     assert frames == []
 
 
-async def test_a_keepalive_write_counts_as_delivered(monkeypatch: pytest.MonkeyPatch) -> None:
-    # keep_alive rewrites the file itself, so the next renewal has nothing to send.
+async def test_a_written_bearer_is_not_rewritten_by_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # keep_alive rewrites the file itself, so a launch on a host without the
+    # tunnel frame need not run another command until the bearer changes.
     launcher = _BearerLauncher("token-1")
-    frames = _wire_bearer(monkeypatch, launcher)
+    _wire_bearer(monkeypatch, launcher)
     managed_host_keepalive._keep_alive_for_runner("r1")
-    outcome = await managed_host_keepalive.refresh_host_proxy_bearer(
-        "host1", send_frame=frames.append
-    )
+
+    async def launch_refresh() -> object:
+        outcome = await managed_host_keepalive.refresh_host_proxy_bearer(
+            "host1", send_frame=None, allow_exec=True
+        )
+        return outcome.status
+
+    renewal = managed_host_keepalive.ProxyBearerRenewal
     assert launcher.calls == ["sbx1"]
-    assert outcome.status is managed_host_keepalive.ProxyBearerRenewal.CURRENT
-    assert frames == []
+    assert await launch_refresh() is renewal.CURRENT
+    launcher.bearer = "token-2"
+    assert await launch_refresh() is renewal.DELIVERED
+    assert await launch_refresh() is renewal.CURRENT
+    assert launcher.exec_writes == ["sbx1"]
 
 
 @pytest.mark.parametrize(
-    ("statuses", "expected_calls"),
+    ("statuses", "expected_sleeps", "warnings"),
     [
-        # Renews on its timer until the owner's credential is refused, then stops.
-        (["delivered", "current", "failed", "owner_refused", "delivered"], 4),
+        # A refusal warns once and slows the checks until the owner reconnects.
+        (
+            [
+                "delivered",
+                "failed",
+                "owner_refused",
+                "owner_refused",
+                "delivered",
+                "not_applicable",
+            ],
+            ["renew", "renew", "refused", "refused", "renew"],
+            1,
+        ),
         # A launcher that provisions no bearer needs no loop.
-        (["not_applicable", "delivered"], 1),
+        (["not_applicable", "delivered"], [], 0),
     ],
 )
-async def test_host_tunnel_renewal_loop_stops_rather_than_retrying_a_refusal(
-    monkeypatch: pytest.MonkeyPatch, statuses: list[str], expected_calls: int
+async def test_host_tunnel_renewal_loop_slows_down_while_refused(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    statuses: list[str],
+    expected_sleeps: list[str],
+    warnings: int,
 ) -> None:
     from omnigent.server.routes import host_tunnel
 
-    calls: list[object] = []
     sent: list[tuple[str, str]] = []
+    slept: list[str] = []
     script = iter(statuses)
 
     async def refresh(host_id: str, *, send_frame: object) -> object:
-        calls.append(host_id)
+        assert host_id == "host1"
         send_frame("frame")  # type: ignore[operator]
         return managed_host_keepalive.ProxyBearerOutcome(
             managed_host_keepalive.ProxyBearerRenewal(next(script))
         )
 
+    async def sleep(seconds: float) -> None:
+        intervals = {
+            host_tunnel.PROXY_BEARER_RENEWAL_INTERVAL_S: "renew",
+            host_tunnel.PROXY_BEARER_REFUSED_RETRY_S: "refused",
+        }
+        slept.append(intervals[seconds])
+
     monkeypatch.setattr(managed_host_keepalive, "refresh_host_proxy_bearer", refresh)
-    monkeypatch.setattr(host_tunnel, "PROXY_BEARER_RENEWAL_INTERVAL_S", 0)
+    monkeypatch.setattr(host_tunnel.asyncio, "sleep", sleep)
     registry = SimpleNamespace(send_text=lambda conn, text: sent.append((conn, text)))
-    await asyncio.wait_for(
-        host_tunnel._proxy_bearer_renewal_loop(registry, "conn", "host1"),  # type: ignore[arg-type]
-        timeout=budget(5),
-    )
-    assert calls == ["host1"] * expected_calls
-    assert sent == [("conn", "frame")] * expected_calls
+    with caplog.at_level(logging.WARNING, logger=host_tunnel.__name__):
+        await host_tunnel._proxy_bearer_renewal_loop(registry, "conn", "host1")  # type: ignore[arg-type]
+    assert slept == expected_sleeps
+    assert sent == [("conn", "frame")] * (len(expected_sleeps) + 1)
+    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == warnings
