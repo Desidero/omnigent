@@ -1,0 +1,1128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Thu, 10 Dec 2026 23:47:20 +0000
+Subject: [PATCH] feat(projects): default MCP registry services per project
+
+Projects already store default agent, model, effort and placement, but the
+MCP services a session starts with only come from the browser's last picks.
+A team that always works with the same services in a project has to pick
+them for every session, and API or agent-created sessions get none.
+
+Project settings gain an MCP services picker (shown when the registry is
+on), saved as `config.mcp_services`. New Chat in the project starts its MCP
+selection from an unsent draft of the same project, then the project's
+services, then the last picks; until the user toggles one, a project switch
+or a settings save reseeds it. A project create sends `[]` when the user
+turns everything off.
+
+On the server, a create with an explicit `project_id` and no
+`mcp_registry_services` takes the project's list. Child sessions, nested
+agents and named sub-agents don't. Saved services the registry no longer
+offers the caller (the project's, or a Factory role's, on both role-start
+paths) are dropped and logged instead of failing the create.
+
+Not upstream yet: proposed from feat/project-default-mcp-servers; drop this
+copy once it merges.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ designs/MCP_REGISTRY_API.md                   |  18 ++++
+ feature-map/composer.md                       |  19 +++-
+ omnigent/server/API.md                        |  12 +++
+ .../routes/_session_create_validation.py      | 101 ++++++++++++++++++
+ .../server/routes/_sessions/orchestration.py  |  13 ++-
+ .../server/routes/sessions/routes_core.py     |   1 +
+ omnigent/tools/builtins/spawn.py              |   5 +-
+ .../routes/test_factory_identity_sessions.py  |  61 +++++++++++
+ ...test_session_create_project_consistency.py |  85 +++++++++++++++
+ web/src/hooks/useMcpRegistry.test.tsx         |  76 ++++++++++++-
+ web/src/hooks/useMcpRegistry.ts               |  61 +++++++++--
+ web/src/lib/projectsApi.ts                    |   7 ++
+ web/src/shell/NewChatDialog.flow.test.tsx     |  40 ++++++-
+ web/src/shell/NewChatDialog.tsx               |  17 ++-
+ web/src/shell/ProjectSettingsDialog.test.tsx  |  81 ++++++++++++++
+ web/src/shell/ProjectSettingsDialog.tsx       |  77 ++++++++++++-
+ web/src/shell/projectPrefill.ts               |  15 +++
+ 17 files changed, 665 insertions(+), 24 deletions(-)
+
+diff --git a/designs/MCP_REGISTRY_API.md b/designs/MCP_REGISTRY_API.md
+index 63d623792ac0130bd24f5c5fbf84a003b40e2567..8c9445af7d6744c142b482dcf5c69fbba3cc2717 100644
+--- a/designs/MCP_REGISTRY_API.md
++++ b/designs/MCP_REGISTRY_API.md
+@@ -201,6 +201,24 @@ OAuth connection failures return to the UI as sign-in errors, with the storage-l
+ diagnosis in the server log. A refresh response that omits a refresh token or returns
+ null keeps the existing refresh token.
+ 
++## Project defaults
++
++A project can save the services its new sessions start with, as
++`mcp_services` in its config (`PATCH /v1/projects/{id}`; **Project settings ›
++MCP services** in the web UI, shown when the registry is on). The new-session
++composer opened in the project starts its picker from them, after an unsent
++draft and before the browser's remembered selection. A session create that
++sets `project_id` explicitly and omits `mcp_registry_services` takes the list
++too, so API and `sys_session_create` sessions filed in the project get it; `[]`
++starts with none. The server keeps only the ids the registry still offers the
++caller, so a service removed from the registry, or not offered to that user,
++is dropped instead of failing the create. A Factory role session takes its
++role's `mcp_services` or, without them, the project's, and drops the same way
++services the registry doesn't offer the owner; the server logs each dropped
++id with the project or role it came from. Child sessions,
++nested agents and named sub-agents don't take the project's list, and
++scheduled tasks keep their own saved selection.
++
+ ## Sessions the server creates
+ 
+ Two kinds of session are created for an owner rather than from the composer,
+diff --git a/feature-map/composer.md b/feature-map/composer.md
+index 8b1aaa3db5665bfe49adf7fd84f46d93693ce324..ab3586e9225fb0cd9e32d16a26498a655a047df9 100644
+--- a/feature-map/composer.md
++++ b/feature-map/composer.md
+@@ -122,7 +122,15 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
+   agent chosen, and a configured agent that picker curation
+   (`restrict_to_agent_names`, see `native-harnesses.md`) does not offer, which
+   New Chat reports as unavailable until the user picks an offered agent while
+-  project settings keeps storing it.
++  project settings keeps storing it. With the MCP registry on, Project settings
++  also store **MCP services**; New Chat in the project starts its MCP picker
++  from them (an unsent draft from the same project first, the browser's
++  remembered selection when the project saves none), and API creates with an
++  explicit `project_id` and no MCP services take them, minus services the
++  registry no longer offers; Factory role sessions drop those from their role's
++  or project's services too, so a removed service doesn't block a role start. Until the user toggles a service, switching
++  projects (or saving the project's settings) replaces the seeded selection;
++  after a toggle the user's selection stays.
+ - `project-factory-slack-links`: Connections → **Manage channel links** shows
+   **Slack channels · Beta** only to the project owner when Factory and beta storage
+   are available. The owner can page through linked channels and link or unlink
+@@ -167,7 +175,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
+   agents, and a connected host too old to start Codex in Plan mode (create refused).
+ - `managed-mcp-picker`: choose administrator-configured services before launch
+   on a host or sandbox. States: loading, empty, error/retry, selected, unavailable,
+-  remembered selection, explicitly none, restored connection needing sign-in.
++  remembered selection, project default, explicitly none, restored connection
++  needing sign-in.
+ - `managed-mcp-sign-in`: selecting an unconnected service opens inline sign-in;
+   selection and launch wait for success. States: connected, pending, cancelled,
+   failed, popup blocked, Databricks workspace prompt, bearer token needed.
+@@ -726,6 +735,12 @@ and opens the composer with its prompt`).
+   Reload to verify both remembered selections and choosing none.
+   If the catalog fails, retry or turn off saved services by ID to launch without
+   MCPs. The error itself leaves preferences intact.
++- With the MCP registry on, open a project's **Project settings**, turn services
++  on under **MCP services** and save. Click **New session in project**: **MCPs**
++  shows the project's services instead of your remembered ones. Turn them all
++  off and launch; the session starts with none. Remove a saved service from the
++  registry, then create a session with `project_id` through the API and no
++  `mcp_registry_services`; it starts with the remaining services.
+ - Turn on an unconnected OAuth service to open its sign-in popup. Complete sign-in
+   to select it; for Databricks, first enter the workspace URL and choose
+   **Connect workspace**. Bearer-token services require **Manage MCP accounts**
+diff --git a/omnigent/server/API.md b/omnigent/server/API.md
+index 35e91fab4669f1b187670399e637627471ce1448..3732ae37e9c9f524198e7be03385460cda97bcf8 100644
+--- a/omnigent/server/API.md
++++ b/omnigent/server/API.md
+@@ -656,6 +656,18 @@ already uploaded or registered an agent. The response is the full
+     Bundled managed creates can also include `initial_input` in their metadata
+     and `initial_files` alongside the agent bundle.
+ 
++  mcp_registry_services (array of strings, default `[]`)
++    MCP registry service ids the session starts with (see
++    `designs/MCP_REGISTRY_API.md`). Each must be offered to the caller by
++    the server's registry. A create that sets `project_id` explicitly and
++    leaves this field out takes the project's saved `mcp_services`
++    (`config.mcp_services`), keeping only the services the registry still
++    offers the caller; send `[]` to start with none. Child sessions
++    (`parent_session_id`), nested agents (`sibling_source_id`) and named
++    sub-agents don't take the project's list. A Factory role session
++    (`project_identity_id`) takes its role's saved services, or the
++    project's, filtered the same way.
++
+   host_type (string, "external" | "managed", default "external")
+     How the session's host is obtained. `"external"` (the default,
+     and the pre-existing behavior): the session runs on
+diff --git a/omnigent/server/routes/_session_create_validation.py b/omnigent/server/routes/_session_create_validation.py
+index 71645413a14e180c234012f1ad0f734d5faca4e1..06d2165a80c515c3a8e996369ae6f1db59dc8129 100644
+--- a/omnigent/server/routes/_session_create_validation.py
++++ b/omnigent/server/routes/_session_create_validation.py
+@@ -10,6 +10,7 @@ from __future__ import annotations
+ 
+ import asyncio
+ import logging
++import re
+ from collections.abc import Collection, Mapping
+ from dataclasses import dataclass
+ from typing import TYPE_CHECKING, Any
+@@ -31,6 +32,7 @@ from omnigent.util.reasoning_effort import EFFORT_VALUES, validate_effort
+ if TYPE_CHECKING:
+     from omnigent.entities import Conversation
+     from omnigent.factory.runtime import FactoryRuntime
++    from omnigent.server.mcp_registry import McpRegistry
+     from omnigent.spec import AgentSpec
+ 
+ _logger = logging.getLogger(__name__)
+@@ -83,6 +85,7 @@ async def resolve_project_session_create(
+     factory: FactoryRuntime | None = None,
+     source_session_id: str | None = None,
+     from_agent: bool = False,
++    mcp_registry: McpRegistry | None = None,
+ ) -> ProjectCreateResolution:
+     """Apply opt-in project defaults before any create-side validation.
+ 
+@@ -98,6 +101,12 @@ async def resolve_project_session_create(
+     *source_session_id* (the verified agent session a server route starts an
+     identity's session for) and *from_agent* (whether a runner sent the request)
+     decide which identities it may start.
++
++    The project's saved ``mcp_services`` fill ``mcp_registry_services`` for a
++    top-level session that doesn't name a sub-agent, and an identity's saved
++    services replace them. Saved services *mcp_registry* doesn't offer the user
++    are dropped, so a removed service can't block a start; without
++    *mcp_registry* none are kept.
+     """
+     fields_set = set(body.model_fields_set)
+     project_id = getattr(body, "project_id", None)
+@@ -166,6 +175,16 @@ async def resolve_project_session_create(
+             updates[field] = config[field]
+     if repository is not None and not {"workspace", "workspaces"} & fields_set:
+         updates["workspaces"] = [repository]
++    _fill_saved_mcp_services(
++        body,
++        fields_set,
++        updates,
++        config,
++        mcp_registry,
++        user_id,
++        project_id=project_id,
++        identity_id=identity_id,
++    )
+     saved_provider = config.get("sandbox_provider")
+     if (
+         managed
+@@ -208,6 +227,88 @@ async def resolve_project_session_create(
+     )
+ 
+ 
++def _fill_saved_mcp_services(
++    body: Any,
++    fields_set: set[str],
++    updates: dict[str, Any],
++    config: Mapping[str, Any],
++    registry: McpRegistry | None,
++    user_id: str | None,
++    *,
++    project_id: str,
++    identity_id: str | None,
++) -> None:
++    """Fill a create's MCP services from saved settings, keeping only offered ones.
++
++    A Factory role's services (already in *updates*) win over the project's. A
++    child session inherits its parent's instead, and a named sub-agent uses its
++    authored servers.
++    """
++    field = "mcp_registry_services"
++    if field in fields_set or field not in body.__class__.model_fields:
++        return
++    if field in updates:
++        source = f"role {identity_id}"
++        saved = updates.pop(field)
++    elif (
++        getattr(body, "sub_agent_name", None) is not None
++        or getattr(body, "parent_session_id", None) is not None
++    ):
++        return
++    else:
++        source = f"project {project_id}"
++        saved = config.get("mcp_services")
++    services = offered_mcp_services(saved, registry, user_id, source=source)
++    if services:
++        updates[field] = services
++
++
++def without_unoffered_role_mcp_services(
++    body: Any, registry: McpRegistry | None, user_id: str | None, identity_id: str
++) -> Any:
++    """*body* of a Factory role start, minus saved MCP services the registry doesn't offer."""
++    saved = body.mcp_registry_services
++    if not saved:
++        return body
++    services = offered_mcp_services(saved, registry, user_id, source=f"role {identity_id}")
++    if services == saved:
++        return body
++    return body.model_copy(update={"mcp_registry_services": services})
++
++
++def offered_mcp_services(
++    saved: Any, registry: McpRegistry | None, user_id: str | None, *, source: str
++) -> list[str]:
++    """The service ids in *saved* that *registry* offers *user_id*, in order, once each.
++
++    *saved* is untyped stored JSON, so anything but a list of valid ids yields
++    nothing. Without a registry no service is offered. Each dropped id is
++    logged with *source*, the saved setting it came from.
++    """
++    from omnigent.server.routes.connections_base import ConnectionError
++    from omnigent.server.schemas import MAX_MCP_REGISTRY_SERVICES, MCP_REGISTRY_SERVICE_ID_PATTERN
++
++    if not isinstance(saved, list):
++        return []
++    offered: list[str] = []
++    for service_id in dict.fromkeys(s for s in saved if isinstance(s, str)):
++        if not re.fullmatch(MCP_REGISTRY_SERVICE_ID_PATTERN, service_id):
++            continue
++        try:
++            if registry is None:
++                raise ConnectionError("MCP registry is not configured")
++            registry.service(service_id, user_id or RESERVED_USER_LOCAL)
++        except ConnectionError:
++            _logger.info(
++                "Dropped saved MCP service %s from %s: the registry doesn't offer it",
++                service_id,
++                source,
++            )
++            continue
++        offered.append(service_id)
++    return offered[:MAX_MCP_REGISTRY_SERVICES]
++
++
+ async def authorize_role_continuation(
+     request: Any,
+     body: Any,
+diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
+index 1deceb4d591b57e71c5c11c2f748e1a0f15e4690..2e549c60b1012299572677c61ccfc48834c615a2 100644
+--- a/omnigent/server/routes/_sessions/orchestration.py
++++ b/omnigent/server/routes/_sessions/orchestration.py
+@@ -13558,12 +13558,21 @@ async def _create_session_from_existing_agent(
+             # Only the start route's caller: an agent creating sessions itself is refused.
+             source_session_id=identity_source_session_id,
+             from_agent=request_from_agent(request),
++            mcp_registry=getattr(request.app.state, "mcp_registry", None),
+         )
+     else:
+-        from omnigent.server.routes._session_create_validation import ProjectCreateResolution
++        from omnigent.server.routes._session_create_validation import (
++            ProjectCreateResolution,
++            without_unoffered_role_mcp_services,
++        )
+ 
+         project_resolution = ProjectCreateResolution(
+-            body=body,
++            body=without_unoffered_role_mcp_services(
++                body,
++                getattr(request.app.state, "mcp_registry", None),
++                user_id,
++                role_session.identity_id,
++            ),
+             project_id=role_session.project_id,
+             project_identity_id=role_session.identity_id,
+         )
+diff --git a/omnigent/server/routes/sessions/routes_core.py b/omnigent/server/routes/sessions/routes_core.py
+index 1bced724637f6434dcc4cc80bf818bdcdc7ed6b8..05f64379d7ddb0f83bd6be4147cb1b2a186cc34a 100644
+--- a/omnigent/server/routes/sessions/routes_core.py
++++ b/omnigent/server/routes/sessions/routes_core.py
+@@ -2564,6 +2564,7 @@ def register_core_routes(
+             user_id=user_id,
+             project_store=project_store,
+             launchable_sandbox_providers=server_sandbox_providers(request),
++            mcp_registry=getattr(request.app.state, "mcp_registry", None),
+         )
+         parsed_metadata = project_resolution.body
+         await _check_initial_input(request, parsed_metadata.initial_input)
+diff --git a/omnigent/tools/builtins/spawn.py b/omnigent/tools/builtins/spawn.py
+index 74aa10b5d1b1dc08de4710c18ff1e8810fd60671..b841369066ffa3ffc4bf3c125d9843afd732dcfc 100644
+--- a/omnigent/tools/builtins/spawn.py
++++ b/omnigent/tools/builtins/spawn.py
+@@ -998,7 +998,8 @@ class SysSessionCreateTool(Tool):
+             "and a sending session that is private or shared read-only, including its "
+             "side-chat source chain. "
+             "project_name files an independent session in your project with that name, "
+-            "or in a new one; the project's agent, workspace and git defaults don't apply. "
++            "or in a new one; the project's agent, workspace and git defaults don't apply, "
++            "but its MCP services do. "
+             "A project_name other than this session's project makes a standalone "
+             "session there, not a nested agent. "
+             "An independent worker's optional "
+@@ -1067,7 +1068,7 @@ class SysSessionCreateTool(Tool):
+                             "description": (
+                                 "Existing owned project ID for an independent session. "
+                                 "Use project_id or project_name, not both. "
+-                                "Project defaults do not apply."
++                                "Project defaults other than MCP services do not apply."
+                             ),
+                         },
+                         "sandbox_provider": {
+diff --git a/tests/server/routes/test_factory_identity_sessions.py b/tests/server/routes/test_factory_identity_sessions.py
+index d4b8513e0beaa525ddd0ffec88b83eb5549b587e..95537a28f234966d37e8dca4a5c80491b6369902 100644
+--- a/tests/server/routes/test_factory_identity_sessions.py
++++ b/tests/server/routes/test_factory_identity_sessions.py
+@@ -25,6 +25,7 @@ from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjec
+ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+ from omnigent.factory.runtime import FactoryRuntime
+ from omnigent.factory.session_overlay import identity_create_fields
++from omnigent.mcp_selection import MCP_SELECTION_PREFIX
+ from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
+ from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+ from omnigent.planes.api import PLANE_API_VERSION, RoleSessionRequest
+@@ -66,6 +67,7 @@ from tests._helpers.session import bundle_files
+ from tests._helpers.statements import recorded_statements
+ from tests.factory.test_session_ids import DECIMAL, OWNER, _project
+ from tests.server.routes.test_factory_routes import AS_BOB, BOB, _from_agent, _share, _token_only
++from tests.server.routes.test_session_create_project_consistency import _registry
+ 
+ pytestmark = pytest.mark.asyncio
+ 
+@@ -1988,6 +1990,65 @@ async def test_the_owner_starts_an_identity_session_in_person_and_later_starts_r
+     assert (await _start(client, project_id, "0" * 31 + "2")).status_code == 404
+ 
+ 
++@pytest.mark.parametrize("path", ["inprocess", "http", "session-create"])
++@pytest.mark.parametrize(
++    ("role_services", "expected"),
++    [(None, {"docs"}), (["private", "docs", "retired"], {"docs"}), (["private"], set())],
++    ids=["project-default", "role-picks", "none-offered"],
++)
++async def test_a_role_start_drops_saved_mcp_services_the_registry_does_not_offer(
++    client_for: Any,
++    db_uri: str,
++    caplog: pytest.LogCaptureFixture,
++    path: str,
++    role_services: list[str] | None,
++    expected: set[str],
++) -> None:
++    client = client_for("factory")
++    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
++    client._transport.app.state.mcp_registry = _registry(("docs", None), ("private", [BOB]))
++    SqlAlchemyProjectStore(db_uri).update(
++        project_id,
++        user_id=ALICE,
++        config={
++            "agent_id": PROJECT_AGENT_ID,
++            "workspace": "/work/p",
++            "mcp_services": ["docs", "retired"],
++        },
++    )
++    if role_services is not None:
++        SqlAlchemyProjectIdentityStore(db_uri).update_identity(
++            project_id,
++            identity_id,
++            actor_user_id=ALICE,
++            session_overrides={"workspace": "/work/reviewer", "mcp_services": role_services},
++        )
++    caplog.set_level("INFO", logger="omnigent.server.routes._session_create_validation")
++    if path == "session-create":
++        response = await client.post(
++            "/v1/sessions",
++            json={"project_id": project_id, "project_identity_id": identity_id},
++            headers=HEADERS,
++        )
++        assert response.status_code == 201, response.text
++        session_id = response.json()["id"]
++    else:
++        _use_role_form(client, path)
++        response = await _start(client, project_id, identity_id)
++        assert response.status_code == 200, response.text
++        session_id = response.json()["session_id"]
++    session = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
++    assert session is not None
++    selected = {
++        key.removeprefix(MCP_SELECTION_PREFIX)
++        for key in session.labels
++        if key.startswith(MCP_SELECTION_PREFIX)
++    }
++    assert selected == expected
++    dropped = "retired" if role_services is None else "private"
++    assert f"Dropped saved MCP service {dropped} from role {identity_id}" in caplog.text
++
++
+ @pytest.mark.parametrize("form", ["inprocess", "http"])
+ @pytest.mark.parametrize(
+     "actor",
+diff --git a/tests/server/routes/test_session_create_project_consistency.py b/tests/server/routes/test_session_create_project_consistency.py
+index ef548bf6358df70ea44a9a8f86dae590f242c9cd..461adf6f1b949ad17d0fb5a16e994fc7b0586bc1 100644
+--- a/tests/server/routes/test_session_create_project_consistency.py
++++ b/tests/server/routes/test_session_create_project_consistency.py
+@@ -19,6 +19,7 @@ from omnigent.runtime.agent_cache import AgentCache
+ from omnigent.server.app import create_app
+ from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
+ from omnigent.server.managed_hosts import parse_sandbox_config
++from omnigent.server.mcp_registry import McpRegistry, McpRegistryConfig, McpService
+ from omnigent.server.routes._session_create_validation import (
+     resolve_project_session_create,
+ )
+@@ -1012,3 +1013,87 @@ async def test_legacy_string_repository_is_ignored_without_failing_the_create(db
+         )
+         assert resolved.body.workspaces is None
+         assert resolved.body.sandbox_provider == "modal"
++
++
++def _registry(*offered: tuple[str, list[str] | None]) -> McpRegistry:
++    """A registry offering each ``(id, allowed_users)`` service, needing no account."""
++    return McpRegistry(
++        McpRegistryConfig(
++            services=[
++                McpService.model_validate(
++                    {
++                        "id": service_id,
++                        "title": service_id,
++                        "url": f"https://mcp.example.test/{service_id}",
++                        "tools": ["read"],
++                        "auth": "none",
++                        "allowed_users": allowed,
++                    }
++                )
++                for service_id, allowed in offered
++            ]
++        ),
++        None,
++    )
++
++
++MCP_PROJECT_CONFIG = {
++    "agent_id": CUSTOM_AGENT_ID,
++    "mcp_services": ["docs", "withdrawn", "docs", 7, "Not An Id", "private", "tracker"],
++}
++MCP_REGISTRY = _registry(("docs", None), ("tracker", None), ("private", [BOB]))
++
++
++@pytest.mark.parametrize(
++    ("overrides", "registry", "expected"),
++    [
++        ({}, MCP_REGISTRY, ["docs", "tracker"]),
++        ({"mcp_registry_services": []}, MCP_REGISTRY, []),
++        ({"mcp_registry_services": ["tracker"]}, MCP_REGISTRY, ["tracker"]),
++        ({"sub_agent_name": "researcher"}, MCP_REGISTRY, []),
++        ({"parent_session_id": "conv_parent"}, MCP_REGISTRY, []),
++        ({}, None, []),
++        ({}, _registry(("private", [BOB])), []),
++    ],
++    ids=[
++        "offered-saved-services",
++        "explicit-none",
++        "explicit-list",
++        "sub-agent",
++        "child-session",
++        "no-registry",
++        "none-offered",
++    ],
++)
++async def test_saved_mcp_services_fill_only_offered_services(
++    db_uri: str,
++    overrides: dict[str, object],
++    registry: McpRegistry | None,
++    expected: list[str],
++) -> None:
++    """A create without MCP services takes the project's, minus any the registry doesn't offer."""
++    project_store = SqlAlchemyProjectStore(db_uri)
++    project = project_store.create(
++        "a87b7cb7ac30abf4debfaa578d052ec6", "mcp-defaults", ALICE, MCP_PROJECT_CONFIG
++    )
++    resolved = await resolve_project_session_create(
++        body=ProjectSessionCreateRequest(project_id=project.id, **overrides),
++        user_id=ALICE,
++        project_store=project_store,
++        mcp_registry=registry,
++    )
++    assert resolved.body.mcp_registry_services == expected
++
++
++async def test_scope_filed_create_takes_no_saved_mcp_services(db_uri: str) -> None:
++    """Filing by scope, without an explicit project_id, applies no saved MCP services."""
++    project_store = SqlAlchemyProjectStore(db_uri)
++    project = project_store.create(
++        "b87b7cb7ac30abf4debfaa578d052ec6", "mcp-scope", ALICE, MCP_PROJECT_CONFIG
++    )
++    body = SessionCreateRequest(agent_id=CUSTOM_AGENT_ID, project_id=project.id)
++    body.model_fields_set.discard("project_id")
++    resolved = await resolve_project_session_create(
++        body=body, user_id=ALICE, project_store=project_store, mcp_registry=MCP_REGISTRY
++    )
++    assert resolved.body.mcp_registry_services == []
+diff --git a/web/src/hooks/useMcpRegistry.test.tsx b/web/src/hooks/useMcpRegistry.test.tsx
+index 884153ab7a4ea4e962689df9009ec5cc29cc3047..245c515619e7a47c85de17cacabf0090d5a81285 100644
+--- a/web/src/hooks/useMcpRegistry.test.tsx
++++ b/web/src/hooks/useMcpRegistry.test.tsx
+@@ -1,7 +1,8 @@
+ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+-import { authorizeRegistryService, type RegistryService } from "@/lib/mcpRegistry";
+-import { useRegistrySignIn } from "./useMcpRegistry";
++import { authorizeRegistryService, registryRequest, type RegistryService } from "@/lib/mcpRegistry";
++import { writeLastMcpServices } from "@/lib/mcpPreferences";
++import { useMcpRegistrySelection, useRegistrySignIn } from "./useMcpRegistry";
+ 
+ vi.mock("@/lib/mcpRegistry", () => ({
+   registryRequest: vi.fn(),
+@@ -139,3 +140,74 @@ describe("useRegistrySignIn", () => {
+     expect(result.current.error).toBeNull();
+   });
+ });
++
++describe("useMcpRegistrySelection", () => {
++  beforeEach(() => {
++    window.localStorage.clear();
++    writeLastMcpServices(["wiki"]);
++    vi.mocked(registryRequest).mockResolvedValue({ data: [tracker, wiki] });
++  });
++  afterEach(cleanup);
++
++  type Default = readonly string[] | null | undefined;
++  const render = (draft: string[] | undefined, projectDefault: Default) =>
++    renderHook(({ value, project }) => useMcpRegistrySelection(draft, true, value, project), {
++      initialProps: { value: projectDefault, project: "Alpha" },
++    });
++
++  it.each([
++    ["a restored draft", ["tracker"], ["wiki"], ["tracker"]],
++    ["the project's services", undefined, ["tracker"], ["tracker"]],
++    ["the last picks without project services", undefined, null, ["wiki"]],
++    ["the last picks when the project saves none", undefined, [], ["wiki"]],
++  ] as const)("starts from %s", async (_case, draft, projectDefault, expected) => {
++    const { result } = render(draft ? [...draft] : undefined, projectDefault);
++    expect(result.current.selected).toEqual(expected);
++    await waitFor(() => expect(result.current.servicesForLaunch).toEqual(expected));
++  });
++
++  it("waits for the project's services before launching", async () => {
++    const { result, rerender } = render(undefined, undefined);
++    expect(result.current.selectionError).toBe("Loading project defaults…");
++    rerender({ value: ["tracker"], project: "Alpha" });
++    expect(result.current.selected).toEqual(["tracker"]);
++    await waitFor(() => expect(result.current.selectionError).toBeNull());
++  });
++
++  it("follows another project's services until the user toggles one", async () => {
++    const { result, rerender } = render(undefined, ["tracker"]);
++    rerender({ value: null, project: "Beta" });
++    expect(result.current.selected).toEqual(["wiki"]);
++    rerender({ value: ["tracker"], project: "Alpha" });
++    expect(result.current.selected).toEqual(["tracker"]);
++    act(() => result.current.toggle("wiki", true));
++    rerender({ value: undefined, project: "Beta" });
++    expect(result.current.selectionError).not.toBe("Loading project defaults…");
++    rerender({ value: ["wiki"], project: "Beta" });
++    expect(result.current.selected).toEqual(["tracker", "wiki"]);
++  });
++
++  it("keeps a restored draft for its own project only", () => {
++    const { result, rerender } = render(["tracker", "wiki"], undefined);
++    rerender({ value: ["tracker"], project: "Alpha" });
++    expect(result.current.selected).toEqual(["tracker", "wiki"]);
++    rerender({ value: undefined, project: "Beta" });
++    rerender({ value: ["tracker"], project: "Beta" });
++    expect(result.current.selected).toEqual(["tracker"]);
++    rerender({ value: null, project: "Alpha" });
++    expect(result.current.selected).toEqual(["wiki"]);
++  });
++
++  it("reseeds the draft's project after a switch away that never loaded", () => {
++    const { result, rerender } = render(["wiki"], ["tracker"]);
++    rerender({ value: undefined, project: "Beta" });
++    rerender({ value: ["tracker"], project: "Alpha" });
++    expect(result.current.selected).toEqual(["tracker"]);
++  });
++
++  it("launches only the saved services the catalog still offers", async () => {
++    const { result } = render(undefined, ["tracker", "retired"]);
++    expect(result.current.selected).toEqual(["tracker", "retired"]);
++    await waitFor(() => expect(result.current.servicesForLaunch).toEqual(["tracker"]));
++  });
++});
+diff --git a/web/src/hooks/useMcpRegistry.ts b/web/src/hooks/useMcpRegistry.ts
+index c34dc117af71dbec94cc881955ce310b30cddec6..fa1d3fca3b3671fcf833089aecf133ac10307959 100644
+--- a/web/src/hooks/useMcpRegistry.ts
++++ b/web/src/hooks/useMcpRegistry.ts
+@@ -51,25 +51,64 @@ export function useMcpRegistryCatalog(enabled = true) {
+   return { services, error, loading, refresh };
+ }
+ 
+-/** Keep preferences intact until an explicit toggle; filter only the launch payload. */
+-export function useMcpRegistrySelection(draft: string[] | undefined, enabled: boolean) {
+-  const [selected, setSelected] = useState(() => draft ?? readLastMcpServices());
++/** A project's saved services, or the user's last picks when it saves none. */
++function seededSelection(projectDefault: readonly string[] | null | undefined): string[] {
++  return projectDefault?.length ? [...projectDefault] : readLastMcpServices();
++}
++
++/**
++ * Keep preferences intact until an explicit toggle; filter only the launch payload.
++ *
++ * The selection starts from `draft` (restored for `project`), else the project's
++ * saved services (`projectDefault`: `undefined` while they load, `null` when there
++ * are none), else the last picks. A new project default (another project, or its
++ * settings saved) replaces the seed unless the user toggled a service, or the
++ * draft's project is still in view.
++ */
++export function useMcpRegistrySelection(
++  draft: string[] | undefined,
++  enabled: boolean,
++  projectDefault: readonly string[] | null | undefined,
++  project: string,
++) {
++  const [selected, setSelected] = useState(() => draft ?? seededSelection(projectDefault));
++  const [toggled, setToggled] = useState(false);
++  // A restored draft holds only while its project stays in view; once it
++  // leaves, the next project default reseeds, even the draft project's own.
++  const [draftProject, setDraftProject] = useState(draft === undefined ? null : project);
++  const draftLeft = draftProject !== null && draftProject !== project;
++  if (draftLeft) setDraftProject(null);
++  const chosen = toggled || (draftProject !== null && !draftLeft);
++  const seedKey =
++    projectDefault === undefined ? undefined : JSON.stringify([project, projectDefault]);
++  const [seededKey, setSeededKey] = useState<string | null | undefined>(seedKey);
++  const lastSeeded = draftLeft ? null : seededKey;
++  if (seedKey !== undefined && seedKey !== lastSeeded) {
++    setSeededKey(seedKey);
++    if (!chosen) setSelected(seededSelection(projectDefault));
++  } else if (draftLeft) {
++    setSeededKey(null);
++  }
+   const catalog = useMcpRegistryCatalog(enabled);
+   const toggle = (id: string, next: boolean) => {
++    setToggled(true);
+     setSelected((current) => {
+       const updated = next ? [...new Set([...current, id])] : current.filter((s) => s !== id);
+       writeLastMcpServices(updated);
+       return updated;
+     });
+   };
+-  const selectionError =
+-    enabled && selected.length > 0
+-      ? catalog.loading
+-        ? "Loading MCP services…"
+-        : catalog.error
+-          ? "Could not load MCP services. Open MCPs to retry or turn them off."
+-          : null
+-      : null;
++  const selectionError = !enabled
++    ? null
++    : !chosen && projectDefault === undefined
++      ? "Loading project defaults…"
++      : selected.length > 0
++        ? catalog.loading
++          ? "Loading MCP services…"
++          : catalog.error
++            ? "Could not load MCP services. Open MCPs to retry or turn them off."
++            : null
++        : null;
+   return {
+     selected,
+     toggle,
+diff --git a/web/src/lib/projectsApi.ts b/web/src/lib/projectsApi.ts
+index 6e75e941dd0b0bdc82cd371616d6cf9da4e8b50e..83ab6457f18266ee04563a7bb9d58ff5aaf6f031 100644
+--- a/web/src/lib/projectsApi.ts
++++ b/web/src/lib/projectsApi.ts
+@@ -59,6 +59,13 @@ export interface ProjectConfig {
+    * is never stored (treated the same as unset).
+    */
+   base_branch?: string;
++  /**
++   * MCP registry services new sessions start with (registry service ids). The
++   * composer seeds its MCP picker from them, and the server fills them into a
++   * create with an explicit `project_id` that names none, dropping any the
++   * registry no longer offers. Unset or empty = the user's last picks.
++   */
++  mcp_services?: string[];
+   /**
+    * Default model for new sessions when the default agent is a native coding
+    * harness with a model choice (e.g. Claude Code's version-agnostic "opus"
+diff --git a/web/src/shell/NewChatDialog.flow.test.tsx b/web/src/shell/NewChatDialog.flow.test.tsx
+index 38b6c67457fe375c87e4489bab4119ada769b191..fabe8bb490a323eee5e79450f1c427d0ce488911 100644
+--- a/web/src/shell/NewChatDialog.flow.test.tsx
++++ b/web/src/shell/NewChatDialog.flow.test.tsx
+@@ -105,6 +105,7 @@ const hydrateLocalConversationMock = vi.fn();
+ const removeLocalConversationMock = vi.fn();
+ let searchParams = new URLSearchParams();
+ let projects: { id: string | null; name: string }[] = [];
++let projectConfig: Record<string, unknown> | null = null;
+ 
+ const RECENT_KEY = "omnigent:recent-workspaces";
+ // Prompt history is scoped per conversation; the landing composer writes under
+@@ -232,7 +233,7 @@ vi.mock("@/hooks/RunnerHealthProvider", () => ({
+ vi.mock("@/hooks/useConversations", async (importOriginal) => ({
+   ...(await importOriginal<typeof UseConversationsModule>()),
+   useProjects: () => ({ data: projects }),
+-  useProjectConfig: () => ({ data: null, isLoading: false }),
++  useProjectConfig: () => ({ data: projectConfig, isLoading: false }),
+   // Same reason as useProjects above: the landing reads useConversations for
+   // hasNoSessions, so stub it to avoid an authenticatedFetch skewing calls[0].
+   useConversations: () => ({ data: undefined }),
+@@ -469,6 +470,7 @@ beforeEach(() => {
+   sessionStorage.clear();
+   searchParams = new URLSearchParams();
+   projects = [];
++  projectConfig = null;
+   vi.mocked(useHostModelOptions).mockReturnValue({
+     data: [
+       { id: "opus", displayName: "Opus" },
+@@ -1853,6 +1855,42 @@ describe("NewChatLandingScreen create flow", () => {
+     },
+   );
+ 
++  it.each([
++    ["starts with the project's services over the last picks", false, ["tracker"]],
++    ["sends none when the user turns the project's services off", true, []],
++  ])("%s", async (_case, turnOff, expected) => {
++    searchParams = new URLSearchParams("project=Alpha");
++    projects = [{ id: "proj_alpha", name: "Alpha" }];
++    projectConfig = { mcp_services: ["tracker", "retired"] };
++    writeLastMcpServices(["wiki"]);
++    vi.mocked(registryRequest).mockResolvedValue({
++      data: [
++        { id: "tracker", title: "Tracker", auth: "none", connected: true },
++        { id: "wiki", title: "Wiki", auth: "none", connected: true },
++      ],
++    });
++    vi.mocked(authenticatedFetch).mockResolvedValue({
++      ok: true,
++      json: async () => ({ id: "conv_new" }),
++    } as Response);
++    renderLanding([], { enabled_connections: ["mcp"] });
++    await waitForWorkspaceSeed();
++    expect(await screen.findByRole("button", { name: "MCP services: 1 selected" })).toBeVisible();
++    if (turnOff) {
++      fireEvent.click(screen.getByTestId("new-chat-landing-mcp-registry-chip"));
++      fireEvent.click(await screen.findByRole("switch", { name: "Tracker" }));
++      fireEvent.click(await screen.findByRole("switch", { name: "retired" }));
++      fireEvent.keyDown(document, { key: "Escape" });
++    }
++    typeMessage("use the project tools");
++    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
++    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledOnce());
++    expect(
++      JSON.parse(vi.mocked(authenticatedFetch).mock.calls[0][1]!.body as string),
++    ).toMatchObject({ project_id: "proj_alpha", mcp_registry_services: expected });
++    expect(readLastMcpServices()).toEqual(turnOff ? [] : ["wiki"]);
++  });
++
+   it("keeps project placement on the provisional and rekeyed conversation", async () => {
+     searchParams = new URLSearchParams("project=Alpha");
+     projects = [{ id: "proj_alpha", name: "Alpha" }];
+diff --git a/web/src/shell/NewChatDialog.tsx b/web/src/shell/NewChatDialog.tsx
+index b4f42a11c7461715ebd14e9373ec5b4a6ee328e7..fc92e148d881b29b53ef575f8e92632bc09bf2b0 100644
+--- a/web/src/shell/NewChatDialog.tsx
++++ b/web/src/shell/NewChatDialog.tsx
+@@ -236,6 +236,7 @@ import {
+   initialPrefillState,
+   prefillDone,
+   projectPrefillStep,
++  projectMcpServices,
+   projectRepository,
+   withProjectLaunchDefaults,
+   type ProjectPrefillConfig,
+@@ -2529,6 +2530,7 @@ function NewChatLandingContent({
+           effort: c.effort,
+           sandboxProvider: c.sandbox_provider,
+           repository: projectRepository(c.repository),
++          mcpServices: projectMcpServices(c.mcp_services),
+         }
+       : {};
+     return withProjectLaunchDefaults(stored, projectLaunch);
+@@ -2922,7 +2924,13 @@ function NewChatLandingContent({
+     catalog: mcpRegistryCatalog,
+     selectionError: mcpSelectionError,
+     servicesForLaunch: mcpServicesForLaunch,
+-  } = useMcpRegistrySelection(restoredDraft?.mcpRegistryServices, mcpRegistryEnabled);
++  } = useMcpRegistrySelection(
++    // Like the location slots, another project's draft selection gives way to this one's.
++    landingDraft?.project === projectParam ? landingDraft.mcpRegistryServices : undefined,
++    mcpRegistryEnabled,
++    prefillConfig === undefined ? undefined : (prefillConfig.mcpServices ?? null),
++    projectParam,
++  );
+   const smartRoutingEnabled = info !== "loading" && info.smart_routing_enabled;
+   // Which router can answer a pick. The external AI-Gateway router only covers
+   // a family the host runs through the gateway; the built-in judge covers any
+@@ -6669,7 +6677,7 @@ function NewChatLandingContent({
+             };
+           }
+         }
+-        if (mcpServicesForLaunch.length) {
++        if (mcpServicesForLaunch.length || (mcpRegistryEnabled && createProjectId !== null)) {
+           metadata.mcp_registry_services = mcpServicesForLaunch;
+         }
+         // A config-seeded workspace is omitted on a `project_id` create so the
+@@ -6760,7 +6768,10 @@ function NewChatLandingContent({
+           // Config-seeded agent on a `project_id` create: omitted so the
+           // server default-fills it from the project config.
+           ...(agentFromProjectConfig ? {} : { agent_id: effectiveAgentId }),
+-          ...(mcpServicesForLaunch.length ? { mcp_registry_services: mcpServicesForLaunch } : {}),
++          // An empty list on a project create keeps the server from filling the project's.
++          ...(mcpServicesForLaunch.length || (mcpRegistryEnabled && createProjectId !== null)
++            ? { mcp_registry_services: mcpServicesForLaunch }
++            : {}),
+           ...(createProjectId !== null ? { project_id: createProjectId } : {}),
+           ...(sandboxSelected
+             ? {
+diff --git a/web/src/shell/ProjectSettingsDialog.test.tsx b/web/src/shell/ProjectSettingsDialog.test.tsx
+index 12bb71591c4c1d1fb534453bc8400a75dd2d897a..2bb2bd87950a245b5b753ad4082f92b8be5bec64 100644
+--- a/web/src/shell/ProjectSettingsDialog.test.tsx
++++ b/web/src/shell/ProjectSettingsDialog.test.tsx
+@@ -14,6 +14,8 @@ import {
+   writeProjectLaunchDefaults,
+ } from "@/lib/projectLaunchPreferences";
+ import { TooltipProvider } from "@/components/ui/tooltip";
++import { registryRequest, type RegistryService } from "@/lib/mcpRegistry";
++import type * as McpRegistryModule from "@/lib/mcpRegistry";
+ 
+ const { factoryEnabledMock, serverInfoMock } = vi.hoisted(() => ({
+   factoryEnabledMock: {
+@@ -99,6 +101,11 @@ vi.mock("./WorkspacePicker", () => ({
+   ),
+ }));
+ 
++vi.mock("@/lib/mcpRegistry", async (importOriginal) => ({
++  ...(await importOriginal<typeof McpRegistryModule>()),
++  registryRequest: vi.fn(),
++}));
++
+ const getProjectMock = vi.mocked(getProject);
+ const updateMock = vi.mocked(updateProjectConfig);
+ const createMock = vi.mocked(createProject);
+@@ -1054,3 +1061,77 @@ describe("ProjectSettingsDialog", () => {
+     expect(readProjectLaunchDefaults("p_1", {})).toEqual(launch);
+   });
+ });
++
++describe("ProjectSettingsDialog MCP services", () => {
++  const service = (id: string): RegistryService => ({
++    id,
++    title: id,
++    description: "",
++    auth: "none",
++    connected: true,
++    tools: [],
++    connect_provider: `mcp-${id}`,
++  });
++  const withRegistry = () => {
++    serverInfoMock.value = {
++      ...serverInfoMock.value,
++      enabled_connections: ["mcp"],
++    } as typeof serverInfoMock.value;
++    vi.mocked(registryRequest).mockResolvedValue({ data: [service("docs"), service("tracker")] });
++  };
++  const saveEnabled = () =>
++    waitFor(() =>
++      expect((screen.getByTestId("project-settings-save") as HTMLButtonElement).disabled).toBe(
++        false,
++      ),
++    );
++
++  it("is hidden, and keeps a saved list, without an MCP registry", async () => {
++    getProjectMock.mockResolvedValue({
++      id: "p_1",
++      name: "Work",
++      config: { mcp_services: ["docs"] },
++    });
++    renderDialog();
++    await saveEnabled();
++    expect(screen.queryByTestId("project-settings-mcp-services")).toBeNull();
++    fireEvent.click(screen.getByTestId("project-settings-save"));
++    await waitFor(() => expect(updateMock).toHaveBeenCalled());
++    expect(updateMock.mock.calls[0]![1]).toMatchObject({ mcp_services: ["docs"] });
++  });
++
++  it("seeds the saved services and saves the picker's choice", async () => {
++    withRegistry();
++    getProjectMock.mockResolvedValue({
++      id: "p_1",
++      name: "Work",
++      config: { mcp_services: ["docs"] },
++    });
++    renderDialog();
++    await saveEnabled();
++    const trigger = screen.getByTestId("project-settings-mcp-services");
++    expect(trigger).toHaveTextContent("1 selected");
++    fireEvent.click(trigger);
++    fireEvent.click(await screen.findByRole("switch", { name: "tracker" }));
++    expect(trigger).toHaveTextContent("2 selected");
++    fireEvent.click(screen.getByTestId("project-settings-save"));
++    await waitFor(() => expect(updateMock).toHaveBeenCalled());
++    expect(updateMock.mock.calls[0]![1]).toMatchObject({ mcp_services: ["docs", "tracker"] });
++  });
++
++  it("clears the default when every service is turned off", async () => {
++    withRegistry();
++    getProjectMock.mockResolvedValue({
++      id: "p_1",
++      name: "Work",
++      config: { mcp_services: ["docs"] },
++    });
++    renderDialog();
++    await saveEnabled();
++    fireEvent.click(screen.getByTestId("project-settings-mcp-services"));
++    fireEvent.click(await screen.findByRole("switch", { name: "docs" }));
++    fireEvent.click(screen.getByTestId("project-settings-save"));
++    await waitFor(() => expect(updateMock).toHaveBeenCalled());
++    expect(updateMock.mock.calls[0]![1]).not.toHaveProperty("mcp_services");
++  });
++});
+diff --git a/web/src/shell/ProjectSettingsDialog.tsx b/web/src/shell/ProjectSettingsDialog.tsx
+index cbe9a86a17fd2abf02011eb7f3669d7490f3b4e6..034d24694958b8d44e5759ef713d84532f3331ad 100644
+--- a/web/src/shell/ProjectSettingsDialog.tsx
++++ b/web/src/shell/ProjectSettingsDialog.tsx
+@@ -2,7 +2,7 @@
+ // composer prefills (host, workspace, agent, worktree and base branch, and a model
+ // and effort for native harnesses), shown with the project's last start applied.
+ 
+-import { ChevronDownIcon } from "lucide-react";
++import { ChevronDownIcon, PlugIcon } from "lucide-react";
+ import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+ import { Button } from "@/components/ui/button";
+ import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
+@@ -23,6 +23,9 @@ import {
+ } from "@/components/ui/select";
+ import { FactoryOptInField } from "@/projectHome/FactoryOptInField";
+ import { Switch } from "@/components/ui/switch";
++import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
++import { McpRegistryPicker } from "@/components/McpRegistry";
++import { useMcpRegistryCatalog } from "@/hooks/useMcpRegistry";
+ import { nativeEffortOptions } from "@/components/HarnessConfigControls";
+ import { useProjectConfig, useUpdateProjectConfig } from "@/hooks/useConversations";
+ import { useAvailableAgents } from "@/hooks/useAvailableAgents";
+@@ -53,6 +56,7 @@ import {
+ } from "@/lib/projectLaunchPreferences";
+ import { shouldGuardDialogDismiss } from "@/lib/dialogDismissGuard";
+ import { AgentHarnessPicker } from "./NewChatDialog";
++import { projectMcpServices } from "./projectPrefill";
+ import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
+ 
+ /** Select sentinel for "no default" — Radix Select can't hold an empty value. */
+@@ -133,6 +137,9 @@ export function ProjectSettingsDialog({
+   // can only fail on create.
+   const managedSandboxesEnabled = info !== "loading" && info.managed_sandboxes_enabled;
+   const sandboxProvider = info !== "loading" ? info.sandbox_provider : null;
++  // Offered only where the composer offers MCP services: a server with a registry.
++  const mcpEnabled = info !== "loading" && !!info.enabled_connections?.includes("mcp");
++  const mcpCatalog = useMcpRegistryCatalog(open && mcpEnabled);
+ 
+   // Draft fields. Seeded from the stored config each time the dialog opens (or
+   // the fetched config arrives); local until saved.
+@@ -164,6 +171,10 @@ export function ProjectSettingsDialog({
+   const [runtimeIssue, setRuntimeIssue] = useState<FactoryRuntimeConfigIssue | null>(null);
+   const [factoryPending, setFactoryPending] = useState(false);
+   const [placementChanged, setPlacementChanged] = useState(false);
++  // Default MCP registry services; empty stores no default (the user's last picks).
++  const [mcpServices, setMcpServices] = useState<string[]>([]);
++  const [mcpOpen, setMcpOpen] = useState(false);
++  const [mcpAuthorizing, setMcpAuthorizing] = useState(false);
+   const reportFactoryEnabled = useCallback(
+     (enabled: boolean) => {
+       if (projectId !== null) setFactoryStatus({ projectId, enabled });
+@@ -224,6 +235,7 @@ export function ProjectSettingsDialog({
+     setWorkspaceHostId(c.workspace ? (c.host_id ?? null) : null);
+     setUseWorktree(c.use_worktree ?? readAlwaysUseWorktree());
+     setBaseBranch(c.base_branch ?? "");
++    setMcpServices(projectMcpServices(c.mcp_services) ?? []);
+     setAgentId(c.agent_id ?? null);
+     setModel(c.model ?? NONE);
+     // The server stores config untyped, so ignore a malformed effort.
+@@ -280,6 +292,11 @@ export function ProjectSettingsDialog({
+     const base = useWorktree ? trimOrUndef(baseBranch) : undefined;
+     if (base) config.base_branch = base;
+     else delete config.base_branch;
++    // Without a registry the field is hidden, so a saved list stays as it was.
++    if (mcpEnabled) {
++      if (mcpServices.length > 0) config.mcp_services = mcpServices;
++      else delete config.mcp_services;
++    }
+     // A model default is only meaningful for an agent whose harness takes a
+     // model override — drop it otherwise so a stale alias can't linger after
+     // the default agent changes to one without a model choice. While the
+@@ -757,6 +774,64 @@ export function ProjectSettingsDialog({
+             </Field>
+           )}
+ 
++          {mcpEnabled && (
++            <Field label="MCP services" hint="Turned on for new sessions in this project">
++              <Popover
++                open={mcpOpen}
++                onOpenChange={(next) => {
++                  if (mcpAuthorizing) return;
++                  setMcpOpen(next);
++                  onDropdownOpenChange(next);
++                }}
++              >
++                <PopoverTrigger asChild>
++                  <button
++                    type="button"
++                    disabled={isLoading}
++                    data-testid="project-settings-mcp-services"
++                    className="flex h-8 w-full items-center justify-between gap-2 rounded-md border border-input bg-transparent px-3 text-ui outline-none disabled:cursor-not-allowed disabled:opacity-50"
++                  >
++                    <span className="flex min-w-0 items-center gap-2">
++                      <PlugIcon className="size-4 shrink-0 text-muted-foreground" />
++                      <span
++                        className={
++                          mcpServices.length ? "truncate" : "truncate text-muted-foreground"
++                        }
++                      >
++                        {mcpServices.length ? `${mcpServices.length} selected` : "No default"}
++                      </span>
++                    </span>
++                    <ChevronDownIcon className="size-4 shrink-0 opacity-50" />
++                  </button>
++                </PopoverTrigger>
++                <PopoverContent
++                  align="end"
++                  collisionPadding={12}
++                  className="flex max-h-[var(--radix-popover-content-available-height)] w-72 max-w-[calc(100vw-2rem)] flex-col p-0"
++                >
++                  <div className="shrink-0 border-b border-border px-3 py-2.5">
++                    <h3 className="text-sm font-medium">MCP services</h3>
++                    <p className="mt-0.5 text-xs text-muted-foreground">
++                      New sessions in this project start with these. You can still change them per
++                      session.
++                    </p>
++                  </div>
++                  <McpRegistryPicker
++                    attached={mcpServices}
++                    catalog={mcpCatalog}
++                    onToggle={(id, enabled) =>
++                      setMcpServices((current) =>
++                        enabled ? [...new Set([...current, id])] : current.filter((s) => s !== id),
++                      )
++                    }
++                    busy={updateConfig.isPending}
++                    onAuthorizingChange={setMcpAuthorizing}
++                  />
++                </PopoverContent>
++              </Popover>
++            </Field>
++          )}
++
+           {projectId !== null && (
+             <FactoryOptInField
+               projectId={projectId}
+diff --git a/web/src/shell/projectPrefill.ts b/web/src/shell/projectPrefill.ts
+index 58a1ebcae58a6d6aa0c14383394b4bcc782d3aa0..71cb70809b3f238b1b8ab526021e54645d6150e2 100644
+--- a/web/src/shell/projectPrefill.ts
++++ b/web/src/shell/projectPrefill.ts
+@@ -33,6 +33,18 @@ export function projectRepository(value: unknown): ProjectRepository | undefined
+   return trimmedBranch === "" ? { url: trimmedUrl } : { url: trimmedUrl, branch: trimmedBranch };
+ }
+ 
++/**
++ * Read a stored project MCP service list: its string entries once each, or
++ * `undefined` when the value is not a list or holds none.
++ *
++ * @param value The raw `config.mcp_services` value, e.g. `["docs", "tracker"]`.
++ */
++export function projectMcpServices(value: unknown): string[] | undefined {
++  if (!Array.isArray(value)) return undefined;
++  const services = [...new Set(value.filter((v): v is string => typeof v === "string"))];
++  return services.length ? services : undefined;
++}
++
+ /**
+  * A project's session defaults, as the composer consumes them: its stored
+  * config overlaid with how its last session started (withProjectLaunchDefaults).
+@@ -66,6 +78,9 @@ export interface ProjectPrefillConfig {
+   sandboxProvider?: string;
+   /** Repository a project was created with; seeded into a sandbox pick. */
+   repository?: ProjectRepository;
++  /** MCP registry services the project starts sessions with; seeded by the
++   *  composer's MCP selection, not by this machine. */
++  mcpServices?: string[];
+ }
+ 
+ /**
