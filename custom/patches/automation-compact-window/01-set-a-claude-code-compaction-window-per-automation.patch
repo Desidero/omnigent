@@ -1,0 +1,2336 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Fri, 11 Dec 2026 11:19:27 +0000
+Subject: [PATCH] feat(automations): set a Claude Code compaction window per
+ automation
+
+A long-running automation session, such as a trigger's kept polling session,
+carries an ever larger context into each turn until Claude Code auto-compacts
+near the model's full window. An automation can now cap that window with
+`compact_window_tokens` (100,000 to 10,000,000; unset keeps Claude's default).
+
+The window is stored on the scheduled task (additive nullable column,
+migration 93ed3cb727b5) and accepted by the REST API, the create/update agent
+tools and the dialog's Advanced settings. Each run's session, a continued
+session and the sessions a run starts carry it as a session label. claude-sdk
+receives it per turn as a compaction `context_management` entry and relaunches
+Claude Code with its history when it changes; claude-native writes it into the
+`autoCompactWindow` setting when its terminal starts. A continued session is
+updated at each automation run; reminders leave it alone. Other harnesses
+ignore it.
+
+Not upstream yet: proposed from feat/automation-compact-window; drop this copy once it merges.
+
+Signed-off-by: Desidero <desidero@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/AUTOMATIONS.md                           | 14 ++--
+ feature-map/automation-templates.md           | 10 +++
+ omnigent/claude_compact_window.py             | 73 +++++++++++++++++++
+ omnigent/db/db_models.py                      |  6 ++
+ ...727b5_add_scheduled_task_compact_window.py | 39 ++++++++++
+ omnigent/entities/scheduled_task.py           | 10 +++
+ omnigent/harnesses/claude_native/bridge.py    | 11 +++
+ omnigent/inner/claude_sdk_executor.py         | 57 ++++++++++++---
+ omnigent/inner/databricks_executor.py         |  3 +
+ omnigent/inner/open_responses_sdk.py          |  3 +
+ omnigent/policies/builtins/safety.py          |  1 +
+ omnigent/runner/app.py                        |  4 +
+ omnigent/runner/native/orchestration.py       |  7 ++
+ omnigent/runner/tool_dispatch.py              |  2 +
+ .../runtime/harnesses/_executor_adapter.py    | 10 +++
+ .../server/routes/_sessions/orchestration.py  | 16 ++++
+ omnigent/server/routes/scheduled_tasks.py     | 13 ++++
+ .../server/routes/sessions/routes_core.py     |  5 ++
+ omnigent/server/scheduled/fire.py             | 43 ++++++++++-
+ omnigent/server/scheduled/source_session.py   |  7 +-
+ .../stores/conversation_store/__init__.py     |  4 +
+ .../stores/scheduled_task_store/__init__.py   |  9 ++-
+ .../scheduled_task_store/sqlalchemy_store.py  | 13 +++-
+ omnigent/tools/builtins/scheduled_tasks.py    | 28 +++++++
+ openapi.json                                  | 28 +++++++
+ tests/db/test_migration_scheduled_tasks.py    | 36 +++++++++
+ .../test_claude_native_bridge.py              | 20 +++++
+ tests/inner/test_claude_sdk_executor.py       | 60 +++++++++++++++
+ tests/inner/test_databricks_executor.py       |  3 +
+ tests/inner/test_open_responses_sdk.py        |  5 +-
+ .../test_app_claude_native_launch_args.py     | 39 ++++++++++
+ ...t_app_sessions_native_workflow_messages.py | 45 ++++++++++++
+ .../test_scheduled_task_tool_dispatch.py      | 10 ++-
+ .../harnesses/test_executor_adapter.py        | 50 +++++++++++++
+ .../test_scheduled_tasks_routes.py            | 48 ++++++++++++
+ .../integration/test_session_orchestration.py | 13 +++-
+ .../test_sessions_model_override.py           | 30 ++++++++
+ tests/server/scheduled/test_fire.py           | 65 +++++++++++++++++
+ tests/stores/test_scheduled_task_store.py     | 22 ++++++
+ tests/test_claude_compact_window.py           | 51 +++++++++++++
+ .../AutomationCompactWindowField.test.tsx     | 49 +++++++++++++
+ .../AutomationCompactWindowField.tsx          | 59 +++++++++++++++
+ .../CreateScheduledTaskDialog.test.tsx        | 49 +++++++++++++
+ .../scheduled/CreateScheduledTaskDialog.tsx   | 27 +++++++
+ web/src/lib/scheduledTasksApi.test.ts         | 33 +++++++++
+ web/src/lib/scheduledTasksApi.ts              | 16 ++++
+ web/src/pages/TaskDetailPage.tsx              |  7 ++
+ 47 files changed, 1128 insertions(+), 25 deletions(-)
+ create mode 100644 omnigent/claude_compact_window.py
+ create mode 100644 omnigent/db/migrations/versions/93ed3cb727b5_add_scheduled_task_compact_window.py
+ create mode 100644 tests/test_claude_compact_window.py
+ create mode 100644 web/src/components/scheduled/AutomationCompactWindowField.test.tsx
+ create mode 100644 web/src/components/scheduled/AutomationCompactWindowField.tsx
+
+diff --git a/docs/AUTOMATIONS.md b/docs/AUTOMATIONS.md
+index ac5433f817c6d5fe13f88e43a97aa95aa34063a6..82edb6964600f90a5637dc763365f1a0a2790ce8 100644
+--- a/docs/AUTOMATIONS.md
++++ b/docs/AUTOMATIONS.md
+@@ -36,7 +36,7 @@ There are three surfaces, all writing the same rows.
+ 
+ **Web UI.** Open the `/tasks` page (sidebar: *Automations*, or the command palette: *Go to Automations*). The create dialog takes the schedule, the agent, the prompt, and optionally a model, a reasoning effort, and a project to file each run's session into (pick one or type a new name to create it). A new automation runs on a host you pick, starting with your first online host; when the server supports managed sandboxes, the host picker also offers a new sandbox for each run. An automation saved without a host (over the API or by an agent) runs on your most recently active live host, and the UI shows it as *Most recently active host* until you pick one. An automation pinned to a host that is no longer in your host list keeps its pin; the edit dialog shows it as *Unavailable host* until you pick another. Each row shows the schedule and, when armed, a live relative next-run time. The API exposes the last run's status as `last_run_status`; the row does not display it.
+ 
+-**REST API.** `POST /v1/scheduled-tasks`. Required: `name`, `prompt`, `rrule`, `agent_id`. Optional: `timezone` (omitted defaults to `UTC`; explicit `null` requests the owner's recorded browser timezone, falling back to `UTC`), `model_override`, `reasoning_effort`, `permission_mode`, `max_cost_usd`, `max_retries` (see **Retrying failed starts** below), `overlap_mode` (see **When the previous run is still going** below), `session_mode` (`new` or `continue`, defaults to `new`), `session_id`, `source_session_id`, `workspace`, `host_id`, `execution_target` (defaults to `connected_host`), `project_id`, `first_run_at`, and `kind` (both described in the API reference below). Unknown fields are rejected. For `connected_host`, the two optional targeting fields are not independent: sending a `workspace` without a `host_id` is a 400 (`host_id required when workspace is set`), because only a host can resolve a path. Sending neither is fine -- the fire resolves both. Existing managed sandbox hosts cannot be pinned or automatically selected for connected-host runs.
++**REST API.** `POST /v1/scheduled-tasks`. Required: `name`, `prompt`, `rrule`, `agent_id`. Optional: `timezone` (omitted defaults to `UTC`; explicit `null` requests the owner's recorded browser timezone, falling back to `UTC`), `model_override`, `reasoning_effort`, `permission_mode`, `max_cost_usd`, `compact_window_tokens` (see **Compacting Claude sessions sooner** below), `max_retries` (see **Retrying failed starts** below), `overlap_mode` (see **When the previous run is still going** below), `session_mode` (`new` or `continue`, defaults to `new`), `session_id`, `source_session_id`, `workspace`, `host_id`, `execution_target` (defaults to `connected_host`), `project_id`, `first_run_at`, and `kind` (both described in the API reference below). Unknown fields are rejected. For `connected_host`, the two optional targeting fields are not independent: sending a `workspace` without a `host_id` is a 400 (`host_id required when workspace is set`), because only a host can resolve a path. Sending neither is fine -- the fire resolves both. Existing managed sandbox hosts cannot be pinned or automatically selected for connected-host runs.
+ 
+ The web app records the browser's IANA timezone as the owner's default with `PUT /v1/scheduled-tasks/default-timezone` (`{"timezone": "America/Chicago"}`) each time it loads, including in the desktop, mobile, and embedded shells. When an agent tool leaves the timezone unset, a current runner explicitly requests the recorded browser zone with `timezone: null`, only after `/v1/info` advertises `scheduled_task_default_timezone: true`. Direct HTTP clients and older runners that omit the field keep UTC; a current runner also retains UTC with an older server or an unavailable capability probe. A named timezone always wins. Existing custom stores can leave timezone preferences unsupported, in which case recording returns 501 and the default remains UTC. Existing automations are never retimed. With multiple browsers the last recorded zone wins; a create before the report completes can still use UTC. The CLI and direct API callers don't record a browser zone.
+ 
+@@ -62,6 +62,10 @@ Modes that skip approval (Claude Code `bypassPermissions` and `dontAsk`, Codex `
+ 
+ `max_cost_usd` is a positive per-firing budget. Each fired session gets its own cost-budget policy, which blocks subsequent requests and tool calls once recorded spend reaches the cap. It does not interrupt an in-progress model turn: spend can overshoot before the next check, and denying a native tool call does not terminate the turn. Omit the field to attach no automation-specific cap; other applicable policies still apply.
+ 
++**Compacting Claude sessions sooner.** `compact_window_tokens` (a whole number from 100,000 to 10,000,000) caps the context at which Claude Code auto-compacts in the automation's sessions. It sets Claude Code's `autoCompactWindow` setting, so compaction starts as the context nears that size, or near the model's own window if that is smaller. A long-running session, such as a trigger's kept polling session, then carries a smaller context into each turn, which costs less per turn, but it compacts, and loses detail, more often. It applies to every Claude Code session the automation runs: each run's session, a continued session, and the sessions those start with `sys_session_create`, on both the `claude-native` and `claude-sdk` harnesses. Other harnesses ignore it. Leave it unset (or send `null` on update) to keep Claude Code's own default. In the dialog, set **Compact context at (tokens)** under Advanced settings; it accepts `200000`, `200,000` or `200k`.
++
++A new session gets the window when it is created. A continued session takes a change at its next run, which updates its window before sending the prompt; only an automation does that, so a reminder leaves the window of the session it wakes alone. A `claude-sdk` session applies the change on its next turn, restarting Claude Code with its history. A `claude-native` session reads it when its Claude Code terminal starts, so a terminal that is already running keeps its window until it restarts. Sessions a run started earlier keep the window they started with. The column comes from migration `93ed3cb727b5`, which adds a nullable column; rolling back below it drops the setting, and sessions that already carry the window keep it.
++
+ **Retrying failed starts.** `max_retries` (0 to 5) is how many times a run is started again when its startup fails before the prompt reaches the agent. A retry starts right away, at the scheduler's next poll. A new automation that leaves `max_retries` out gets 2 where the server supports retries and 0 elsewhere; a trigger automation or a reminder that leaves it out gets 0, and an automation that already exists keeps the number it has. In the dialog, pick **Retries** under Advanced settings, where a new automation starts at 2. It is offered when the server advertises `scheduled_task_retries` in `/v1/info`, which needs the database scheduler and the `automation_retries` release feature (off by default; see [Scheduler compatibility and rollback](#scheduler-compatibility-and-rollback)); other servers reject `max_retries` above 0. Only startup failures a later attempt can get past are retried: the host or every host was offline (`host_offline`, `no_online_host`), the host registry, owner identity, session or worktree could not be set up, a sandbox could not be created or did not connect, a launch failed before the prompt was sent, a session whose sandbox never started could not be removed to make way for a new one (`session_cleanup_failed`), or recovery found an interrupted startup and can show that its prompt was never sent (`startup_expired`). Failures a retry would repeat, such as `permission_mode_not_allowed`, `host_not_found` or `reauthorization_required`, are not retried, and neither is a run whose prompt the agent may have received, so a retry never runs a prompt twice. The server records on each run when its prompt is about to leave it, before it sends the prompt or saves it for a sandbox to pick up. Recovery retries an interrupted startup only if that was never recorded, or if the run's sandbox never connected. So these interrupted startups are not retried: one whose prompt had started to go out, even when no session shows it; one whose session was deleted; one whose sandbox launch ran on another server, or on a server that has since restarted or started the session's sandbox again, which can't tell whether the sandbox had connected; and one claimed by a server from before this release, which records nothing. A sandbox whose runner fails after its host connected (`runner_start_failed`), a sandbox that connected just as its wait ran out (`sandbox_registration_timeout`), a turn that fails, and a run marked `incomplete` are not retried either. Neither is a run that couldn't wake the session it continues while the server backs off from that session's sandbox after a failed launch: a retry would wake the same session and be refused the same way. Each retry is its own run, recorded as `scheduled` and then started like Run now, with `retry_attempt` counting 1, 2, ... in `/runs`; a new-session retry starts a new session and, for `managed_sandbox`, a new sandbox. An automation has one retry waiting at a time, so a Run now that fails meanwhile adds no second one. A retry is not recorded once the task's next occurrence is due, since that occurrence takes its place; neither is one for a run that fails only after a later occurrence was claimed or queued (one that was skipped doesn't count, since it ran nothing). A retry still waiting when the next occurrence comes due is `skipped` with `retry_superseded`, whether that occurrence starts, is itself skipped or is queued, and whatever `max_retries` is by then; so is one still waiting when a queued occurrence starts. Under `skip`, the occurrence that takes a retry's place can itself be skipped, when a Run now or the continued session keeps the automation busy by then; the occurrence that failed is then not run again. Pausing the automation skips a waiting retry at once, with `task_paused`, and lowering `max_retries` below the retry's number skips it with `retry_cancelled`, so setting `max_retries` to 0 cancels a waiting retry. Resuming the automation, or raising `max_retries` again, doesn't bring it back. A retry is dated after the run it retries, so it shows above that run in the run history, and that run's failure is not the automation's latest run while its retry waits or runs. The failure mark in the list and the Inbox item follow the latest run, so they wait until the retries run out, or until a waiting retry is dropped because the automation was paused or its retries were turned off. Retries run on a one-time automation's last occurrence too. Trigger automations poll again within minutes, so they get no retries unless a create or update asks for some, and the dialog doesn't offer any for them.
+ 
+ **When the previous run is still going.** `overlap_mode` decides what a scheduled occurrence does while the automation's previous run is still going: `allow` (the default) starts it anyway, as before; `skip` records it as a `skipped` run with `error_code` `previous_run_active` and moves on to the next occurrence; and `queue` records it as a `scheduled` run that starts once the previous run is no longer going, at the next scheduler poll. At most one occurrence waits: one that comes due while another is queued is `skipped` with `queue_full`, even if the previous run has just finished, so the queued run starts first. A queued run is started like Run now, so it doesn't wait for the next occurrence. Pausing the automation drops its queued run at once: it is `skipped` with `task_paused`, and resuming the automation doesn't bring it back. A deleted automation's queued run is `skipped` with `task_deleted`. Changing the mode to `skip` skips a run that was waiting, with `previous_run_active`, as `skip` would have when it came due; changing it to `allow` starts it at the next poll. A run is still going while it is `starting` or `running`, which for a new session each run lasts until its turn ends, or while a Run now request waits to start. A `running` run that began six hours ago or earlier doesn't count, which is when the stale-run backstop fails it, and neither does a retry that hasn't started or a queued occurrence. The check reads at most 20 of the automation's `running` runs: if every one of them is that old it can't tell whether a newer one is behind them, so it fails those runs as `incomplete`, as opening the automation's run history would, and checks again on the next poll. Until it can tell, a `skip` occurrence is neither skipped nor started, and a `queue` occurrence waits in the queue. For a task that continues a session, whose runs finish once their prompt is delivered, the run is also still going while that session shows a turn in progress or waits on an approval or a question. That has no time limit: while a session is stuck mid-turn, or an approval goes unanswered, `skip` skips every occurrence, and `queue` keeps one waiting and skips the rest as `queue_full`, until the turn ends or the question is answered. Under `skip`, the last occurrence of a schedule that ends always starts, so a one-time automation can't complete without running; under `queue` it waits its turn, and starts after the automation is `completed`, unless another occurrence is already queued: then it is `skipped` with `queue_full` like any other, and the queued one is the automation's last run. Run now and retries are not checked: they start whatever the mode. If the check fails, the occurrence starts. If a run that kept the automation busy ends between the check and the skip being recorded, nothing is recorded and the occurrence starts on the next poll. A continued session that stops being busy in that moment is not read again, so the occurrence is skipped. A queued run starts only if the automation is unchanged since the scheduler looked and no run of it has started in the meantime; otherwise it stays queued and the next poll decides again. A skipped occurrence becomes the automation's latest run, so when the run it waited on fails afterwards, the list shows `skipped` and that failure appears only in the run history. In the dialog, pick **Overlapping runs** under Advanced settings. It is offered when `scheduled_task_overlap_modes` in `/v1/info` lists more than `allow`, which needs the database scheduler and the `automation_overlap_mode` release feature; `queue` is listed only with the `automation_overlap_queue` release feature as well (both off by default; see [Scheduler compatibility and rollback](#scheduler-compatibility-and-rollback)). A server rejects any mode it doesn't list. Trigger automations keep their own check of a busy polling session, so the mode doesn't apply to them and the dialog doesn't offer it.
+@@ -115,7 +119,7 @@ A worker's first message starts with your instructions, then gives the item's te
+ 
+ **One task session for every match.** By default a trigger starts a new session for each match. When creating a trigger, turn off **Start a new session for each match** under **Advanced** to send every match to one task session instead, for example an orchestrator that decides which items are worth acting on and whether to start a new session or follow up in an existing one. The manager starts the task session on the first match with `sys_session_create`, titled after the automation, and records it on a `Task session:` line in its reply; later matches arrive there as messages via `sys_session_message`, which follows the normal queue and steering behavior, so a message can reach a turn in progress. Every message repeats the instructions and the task session's role, so it stands on its own. Each message starts with the item's title (such as `Jira ES-123`). The manager's own replies and send calls are its record of what it sent, and the task session's latest 50 history items are an extra check, since a delivery can scroll out of them. A run that stops before its reply has its sends recorded by the next run. When the task session is archived or deleted, the next delivery is refused. Before starting a task session, first or replacement, the manager looks among the sessions it created for an unarchived one an earlier run started without recording it. An uncertain delivery goes on the `Delivery pending:` line and is never resent; an unconfirmed replacement start names the session it replaced, so that session isn't mistaken for it. Link-back posts the task session's link. Delivery needs peer session messaging, which is on by default: the `peer_session_messaging` release feature and **Message other sessions** under Sharing settings. When the runner leaves `sys_session_message` out, each run says so instead of delivering; when the server refuses it, the run reports the refusal and keeps its check time. The task session is titled with the automation's name, cut to the 200-character session title limit. The prompt records the choice, so editing the automation keeps it; the mode can't be switched after creation. A trigger that runs a saved workflow can't use a task session: each match starts its own session, which on a server that advertises `session_create_workflow_id` starts as a run of the workflow (`sys_session_create` with `workflow_id`), so the workflow's page lists it right away. The dialog turns **One task session for all matches** off while the instructions run a workflow. Saving a trigger that combined the two from the trigger form switches it to a session for each match; one that opens as its prompt text can't be saved until the workflow is removed. Create and update refuse a trigger prompt that sends a workflow's matches to one task session, reading the prompt below its header, since only that prompt runs.
+ 
+-**Agent tools.** An agent can manage automations itself with `sys_scheduled_task_create`, `sys_scheduled_task_list`, `sys_scheduled_task_update`, and `sys_scheduled_task_delete` -- so an agent can schedule its own follow-up work. The create and update tools expose the same `permission_mode`, `max_cost_usd`, `max_retries`, `overlap_mode`, `session_mode`, `session_id`, `execution_target`, `project_id`, `workflow_id`, and `workflow_details` controls, plus `project_name`: the tool looks up your project with that exact name, or creates it, and sends its id. A create that names neither project field and doesn't continue an existing `session_id` files its runs into your **Omnigent Automation** project, reusing or creating it, when the server advertises `scheduled_task_projects`; the approval prompt shows that default, and `project_id: null` creates the automation without a project. If that project can't be resolved, nothing is scheduled and the tool says how to retry. On a server with per-user sign-in, an agent in a session shared with edit access can't create projects, so there the default works only once that project exists; otherwise name an existing project or send `project_id: null`. With `session_mode` and `session_id`, an agent can schedule follow-ups into its own session. On a server that doesn't advertise `scheduled_task_projects`, a call that sets either project field is refused before anything is created; likewise a call that sets a session field on a server that doesn't advertise `scheduled_task_session_modes`, a workflow field on one that doesn't advertise `scheduled_task_workflow_id`, which says to send the prompt that runs the workflow instead, `max_retries` on one that doesn't advertise `scheduled_task_retries` (where a server lists it as off, `max_retries` 0 still goes through, to clear a number an automation saved while it was on), or an `overlap_mode` that isn't in its `scheduled_task_overlap_modes`. An update by name checks the task exists before creating a project; if a create fails after making a new project, the project is kept and a retry reuses it. Because they persist or change unattended work, every agent call to `sys_scheduled_task_create` or `sys_scheduled_task_update` parks on an approval prompt in the session, even when no other guardrails apply, unless the session's harness doesn't ask a person: a mode that skips approval (Claude Code `bypassPermissions` or `dontAsk`, Codex `full-access` or `bypass`, and the like), an automatic mode, where the harness's own reviewer decides (Claude Code `auto`, Codex `approve-for-me`, Cursor `auto-review`), or Pi, which has no tool approval of its own. There the call runs like the agent's other tools, and a malformed one is still refused. This holds only in a session a person started, since in a session that another session or an automation started the starting agent picked the mode. It also holds only for a create whose runs, as far as Omnigent can tell, skip approval only in a mode a person picked: one whose new sessions run in a stated mode that doesn't skip approval, or one that continues the calling session, in that session's own mode. With `null` (the agent default) or a mode that passes the harness no flags, such as Codex `default`, those runs can follow the host's own harness settings, which Omnigent can't see. An update, which keeps settings the call doesn't show, still asks, and so does a create that leaves its mode out, selects a mode that skips approval, or continues another session. The prompt lists the requested settings (agent, schedule, timezone, host, execution target, project, session mode and session, saved workflow, permission mode, cost cap, retries, overlap mode) and the prompt's length, and the card's argument preview shows the request itself, truncated after 1,024 characters; review them before approving. This also holds, in any mode, inside a session an automation started: if its agent creates or updates another automation, that call waits for approval too and is denied when nobody answers before the approval timeout. `sys_scheduled_task_list` and `sys_scheduled_task_delete` are not gated this way, and changes you make directly in the UI or REST API keep their existing authorization rules.
++**Agent tools.** An agent can manage automations itself with `sys_scheduled_task_create`, `sys_scheduled_task_list`, `sys_scheduled_task_update`, and `sys_scheduled_task_delete` -- so an agent can schedule its own follow-up work. The create and update tools expose the same `permission_mode`, `max_cost_usd`, `compact_window_tokens`, `max_retries`, `overlap_mode`, `session_mode`, `session_id`, `execution_target`, `project_id`, `workflow_id`, and `workflow_details` controls, plus `project_name`: the tool looks up your project with that exact name, or creates it, and sends its id. A create that names neither project field and doesn't continue an existing `session_id` files its runs into your **Omnigent Automation** project, reusing or creating it, when the server advertises `scheduled_task_projects`; the approval prompt shows that default, and `project_id: null` creates the automation without a project. If that project can't be resolved, nothing is scheduled and the tool says how to retry. On a server with per-user sign-in, an agent in a session shared with edit access can't create projects, so there the default works only once that project exists; otherwise name an existing project or send `project_id: null`. With `session_mode` and `session_id`, an agent can schedule follow-ups into its own session. On a server that doesn't advertise `scheduled_task_projects`, a call that sets either project field is refused before anything is created; likewise a call that sets a session field on a server that doesn't advertise `scheduled_task_session_modes`, a workflow field on one that doesn't advertise `scheduled_task_workflow_id`, which says to send the prompt that runs the workflow instead, `max_retries` on one that doesn't advertise `scheduled_task_retries` (where a server lists it as off, `max_retries` 0 still goes through, to clear a number an automation saved while it was on), or an `overlap_mode` that isn't in its `scheduled_task_overlap_modes`. An update by name checks the task exists before creating a project; if a create fails after making a new project, the project is kept and a retry reuses it. Because they persist or change unattended work, every agent call to `sys_scheduled_task_create` or `sys_scheduled_task_update` parks on an approval prompt in the session, even when no other guardrails apply, unless the session's harness doesn't ask a person: a mode that skips approval (Claude Code `bypassPermissions` or `dontAsk`, Codex `full-access` or `bypass`, and the like), an automatic mode, where the harness's own reviewer decides (Claude Code `auto`, Codex `approve-for-me`, Cursor `auto-review`), or Pi, which has no tool approval of its own. There the call runs like the agent's other tools, and a malformed one is still refused. This holds only in a session a person started, since in a session that another session or an automation started the starting agent picked the mode. It also holds only for a create whose runs, as far as Omnigent can tell, skip approval only in a mode a person picked: one whose new sessions run in a stated mode that doesn't skip approval, or one that continues the calling session, in that session's own mode. With `null` (the agent default) or a mode that passes the harness no flags, such as Codex `default`, those runs can follow the host's own harness settings, which Omnigent can't see. An update, which keeps settings the call doesn't show, still asks, and so does a create that leaves its mode out, selects a mode that skips approval, or continues another session. The prompt lists the requested settings (agent, schedule, timezone, host, execution target, project, session mode and session, saved workflow, permission mode, cost cap, compaction window, retries, overlap mode) and the prompt's length, and the card's argument preview shows the request itself, truncated after 1,024 characters; review them before approving. This also holds, in any mode, inside a session an automation started: if its agent creates or updates another automation, that call waits for approval too and is denied when nobody answers before the approval timeout. `sys_scheduled_task_list` and `sys_scheduled_task_delete` are not gated this way, and changes you make directly in the UI or REST API keep their existing authorization rules.
+ 
+ **Reminders.** `sys_reminder_set` sends a message into the calling session once, at a given time: `at` (ISO-8601 with a UTC offset) or `delay_seconds`, rounded up to the next minute, between 15 minutes and 90 days away (for a shorter or repeating wait, use `sys_timer_set`). It saves an automation named `Reminder: <message>`, marked `kind: "reminder"` so the Automations page doesn't list it, that continues the session with its own agent, with a one-time rule such as `FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=12;BYHOUR=23;BYMINUTE=0;BYSECOND=0;COUNT=1` in UTC, and returns its `scheduled_task_id`; cancel it with `sys_scheduled_task_delete`. When it fires, the prompt `[Reminder set for <time> UTC]` followed by the message arrives as a new turn, and the automation becomes `completed`. Like a `sys_timer_set` timer saved on the server, a reminder is stored there, so it survives runner exits, idle shutdowns and server restarts; an occurrence missed while the server was down runs once when it comes back. If the session's runner can't be reached or woken when the reminder fires, for example because its host is offline, the run fails (`launch_failed`) and the reminder, having no later occurrence, is completed without a retry. Each call parks on an approval prompt that shows the time and the full message, each line quoted with `> ` so a multiline message can't pass for the prompt's own text, except in a session whose harness doesn't ask a person, as for `sys_scheduled_task_create`. It is part of the `scheduled_tasks` tool group and needs a server that advertises `scheduled_task_one_time`, which requires the database scheduler and the `one_time_automations` release feature (off by default); elsewhere the call is refused before anything is created. Unlike a recurring automation, which starts a new session when the one it continues was deleted, a one-time (`COUNT=1`) automation fails its run with `continued_session_missing` instead, so a reminder never runs in a session without its context. A relative `delay_seconds` counts from when the call runs, which is after its approval. A side chat can't take reminders either: it runs on its source session's runner, which a reminder can't wake once it has stopped, so the tool refuses it before creating anything. The usual rules for continuing a session apply: a sub-agent's or archived session can't take reminders. A reminder wakes the session in whatever permission mode it is in then, including one that skips approval. A reminder runs where its session does. In a session that runs in a managed sandbox it is saved as a `managed_sandbox` task pinned to that sandbox's host, and when it fires it wakes that sandbox the way a message does, so no sandbox is started for it. Such a reminder must stay a one-time reminder for its session, since an automation can't continue a session in a sandbox it didn't start: an update that would make it recur, start new sessions or leave its session is refused, while one that sets another execution target or workspace moves it off the sandbox (a host or branch needs a connected-host target, as for any automation). The tool sends `first_run_at` with the create request, so a request that reaches the server after the reminder's minute is refused instead of being saved for the same minute a year later. If a server reports any other first run anyway, the tool deletes the automation and says so.
+ 
+@@ -230,7 +234,7 @@ Two timing caveats are worth knowing:
+ 
+ 1. **The row is re-read.** The armed timer is never trusted. A task deleted or paused between arming and firing is a no-op.
+ 2. **The launch target is resolved.** A `managed_sandbox` task checks that managed launches are available; its fresh sandbox is provisioned during launch. For `connected_host`, a task with no pinned `host_id` uses the owner's most-recently-active live host, chosen at fire time. A task with no pinned `workspace` starts the runner in that host's home directory, which is what makes chat-only, research, and MCP-only automations possible. A pinned host that is missing or offline -- or an owner with no live host at all -- records a **failed** run rather than a running one (`error_code` `host_offline`, `host_not_found`, or `no_online_host`).
+-3. **A session is created**, bound to the task's agent and carrying any `model_override`, `reasoning_effort`, and supported `permission_mode`. Connected-host sessions carry the resolved workspace and host; managed-sandbox sessions are bound to their new sandbox during launch. If the task has a project, the session is filed into it; a project deleted since the task was saved leaves the session unfiled instead of failing the run, and is cleared from the task. Sessions the agent starts with `sys_session_create` placement `same_host` or `managed`, such as a trigger template's per-item sessions, are filed in the task's current project, or left unfiled when it has none, unless the call names a `project_name`; so after you change a trigger's project, the sessions its kept polling session starts go to the new one. Unless the call names its own `permission_mode`, they also start in the task's `permission_mode` when their agent's harness supports it, with the same launch options as the run's own session. Both apply only to sessions started from a session the automation created: the run's own session while its run is live, or a continue task's kept session that one of its runs created. They also require that the task isn't deleted. Sessions started from a pre-existing session picked for a continue task, a fork of an automation's session, or a new-session run whose turn has ended are filed in the same project as the session that started them. Those, a task without a mode, or a mode their harness lacks leave them to start like any nested agent: in their agent's own mode if it sets one, else in the mode of the session that started them when both run Claude Code or both run Codex (a mode that skips approval only on that session's host). If `max_cost_usd` is set, a per-session cost-budget policy is attached before the prompt is dispatched. An explicit permission override fails the run before creating a session if its harness cannot be resolved (`permission_harness_unresolved`) or the harness does not support the saved mode (`permission_mode_unsupported`).
++3. **A session is created**, bound to the task's agent and carrying any `model_override`, `reasoning_effort`, and supported `permission_mode`. Connected-host sessions carry the resolved workspace and host; managed-sandbox sessions are bound to their new sandbox during launch. If the task has a project, the session is filed into it; a project deleted since the task was saved leaves the session unfiled instead of failing the run, and is cleared from the task. Sessions the agent starts with `sys_session_create` placement `same_host` or `managed`, such as a trigger template's per-item sessions, are filed in the task's current project, or left unfiled when it has none, unless the call names a `project_name`; so after you change a trigger's project, the sessions its kept polling session starts go to the new one. Unless the call names its own `permission_mode`, they also start in the task's `permission_mode` when their agent's harness supports it, with the same launch options as the run's own session. Both apply only to sessions started from a session the automation created: the run's own session while its run is live, or a continue task's kept session that one of its runs created. They also require that the task isn't deleted. Sessions started from a pre-existing session picked for a continue task, a fork of an automation's session, or a new-session run whose turn has ended are filed in the same project as the session that started them. Those, a task without a mode, or a mode their harness lacks leave them to start like any nested agent: in their agent's own mode if it sets one, else in the mode of the session that started them when both run Claude Code or both run Codex (a mode that skips approval only on that session's host). If `compact_window_tokens` is set, the session, and every session the run starts, carries it for Claude Code. If `max_cost_usd` is set, a per-session cost-budget policy is attached before the prompt is dispatched. An explicit permission override fails the run before creating a session if its harness cannot be resolved (`permission_harness_unresolved`) or the harness does not support the saved mode (`permission_mode_unsupported`).
+ 4. **Ownership is granted.** The new session gets a `LEVEL_OWNER` grant for the task's owner (a reserved local user in single-user and OSS deployments). Without the grant the run would be invisible.
+ 5. **The runner launches and the prompt is dispatched**, so the agent actually works. A seeded prompt with no launched runner would just sit in history. A `managed_sandbox` fire saves the prompt in the session first, records the run, and then provisions the sandbox in the background. The prompt is delivered when the sandbox host connects, even after a server restart or on another replica. A launch failure fails the run with `error_code` `launch_failed`.
+ 
+@@ -292,7 +296,7 @@ Each run also sums up the pull requests it created or worked on on its first lin
+ 
+ ## Lifecycle
+ 
+-Clients see tasks as `active` or `paused`. Deleted tasks are hidden immediately; their database rows may remain until unfinished claimed runs complete or are reconciled. `PATCH /v1/scheduled-tasks/{id}` changes supported mutable fields and can move a task between `active` and `paused`; it cannot set `deleted` (use `DELETE`). Omitting a field normally leaves it unchanged. Moving a task to a different `agent_id` clears `model_override`, `reasoning_effort`, and `permission_mode` unless the same request resends them, because a harness switch invalidates the settings stored beside the agent -- so re-pin an automation's execution controls in the request that switches its agent, or it fires the new agent on defaults. `max_cost_usd` is not agent-bound and survives the switch. Sending `permission_mode: null` clears the permission override, and `max_cost_usd: null` clears the cost cap. `project_id` moves future runs to another project, and `project_id: null` stops filing them into one; sessions from earlier runs stay where they are. A continue task's kept session stays too, but the sessions it starts from then on follow the change. An explicit `null` for `workspace` or `host_id` is rejected -- the rejection is on the presence of the key, so it applies even to a task where that field is currently unset; there is no direct null-based way to clear either one.
++Clients see tasks as `active` or `paused`. Deleted tasks are hidden immediately; their database rows may remain until unfinished claimed runs complete or are reconciled. `PATCH /v1/scheduled-tasks/{id}` changes supported mutable fields and can move a task between `active` and `paused`; it cannot set `deleted` (use `DELETE`). Omitting a field normally leaves it unchanged. Moving a task to a different `agent_id` clears `model_override`, `reasoning_effort`, and `permission_mode` unless the same request resends them, because a harness switch invalidates the settings stored beside the agent -- so re-pin an automation's execution controls in the request that switches its agent, or it fires the new agent on defaults. `max_cost_usd` and `compact_window_tokens` are not agent-bound and survive the switch. Sending `permission_mode: null` clears the permission override, `max_cost_usd: null` clears the cost cap, and `compact_window_tokens: null` returns sessions to Claude Code's default window. `project_id` moves future runs to another project, and `project_id: null` stops filing them into one; sessions from earlier runs stay where they are. A continue task's kept session stays too, but the sessions it starts from then on follow the change. An explicit `null` for `workspace` or `host_id` is rejected -- the rejection is on the presence of the key, so it applies even to a task where that field is currently unset; there is no direct null-based way to clear either one.
+ 
+ Switching to `execution_target: "managed_sandbox"` clears both stored pins. Omit the `host_id` and `workspace` keys entirely in that PATCH, even if their values would be null. Switching back to `connected_host` leaves both unset unless the request supplies new pins, so the next fire resolves the owner's live host and its home directory.
+ 
+@@ -336,7 +340,7 @@ A create request may also set `first_run_at` (epoch seconds) when the server adv
+ 
+ `kind` is `automation` (the default), `reminder`, or `timer` (see Timers above; only `sys_timer_set` creates timers, and they can be deleted but not updated or run now). A reminder is a one-time (`COUNT=1`) task that continues a given `session_id`; the create is rejected otherwise, so the marker can't set a recurring automation apart from the others. It labels the task for clients and does not change how it runs, except that a reminder in a managed sandbox session runs in that session's sandbox (see Reminders). `GET /v1/scheduled-tasks` lists automations only, so reminders stay off the Automations page; pass `kind=all` to include reminders and timers (other values are a 422). `GET /v1/scheduled-tasks/{id}` returns either, so links to a reminder, such as one from the Inbox, still open. `sys_scheduled_task_list` asks for `all`, so an agent can still find a reminder to cancel. An update can't set `kind`, but an update that gives a reminder a recurring rule, clears its `session_id`, or switches it to `session_mode: "new"` makes it an `automation` for good, except for a reminder in its session's sandbox, which refuses it (see Reminders). `sys_reminder_set` creates reminders. A server that doesn't advertise `scheduled_task_one_time` can't create one: servers older than the field reject it, and the others reject the one-time rule.
+ 
+-A task response carries `id`, `name`, `prompt`, `rrule`, `owner_user_id`, `agent_id`, `timezone`, `created_at`, `model_override`, `reasoning_effort`, `permission_mode`, `max_cost_usd`, `max_retries`, `overlap_mode`, `session_mode`, `session_id`, `source_session_id`, `kind`, `workspace`, `host_id`, `execution_target`, `project_id`, `state`, `last_run_at`, `last_run_status`, `last_run_conversation_id`, `next_run_at`, `updated_at`, `viewer_role` (`owner`, or `viewer` for someone it is shared with), `owner_display_name` (the owner's name for a viewer, `null` for the owner), and `shareable`. With automations v2, a trigger automation's `rrule` is `null`: the server decides when it polls, though a saved `COUNT` or `UNTIL` still ends it. The legacy scheduler polls a trigger on its saved rule and returns it.
++A task response carries `id`, `name`, `prompt`, `rrule`, `owner_user_id`, `agent_id`, `timezone`, `created_at`, `model_override`, `reasoning_effort`, `permission_mode`, `max_cost_usd`, `compact_window_tokens`, `max_retries`, `overlap_mode`, `session_mode`, `session_id`, `source_session_id`, `kind`, `workspace`, `host_id`, `execution_target`, `project_id`, `state`, `last_run_at`, `last_run_status`, `last_run_conversation_id`, `next_run_at`, `updated_at`, `viewer_role` (`owner`, or `viewer` for someone it is shared with), `owner_display_name` (the owner's name for a viewer, `null` for the owner), and `shareable`. With automations v2, a trigger automation's `rrule` is `null`: the server decides when it polls, though a saved `COUNT` or `UNTIL` still ends it. The legacy scheduler polls a trigger on its saved rule and returns it.
+ 
+ ## Current limits
+ 
+diff --git a/feature-map/automation-templates.md b/feature-map/automation-templates.md
+index 9ed4d3652a2ba5d53423de62cf74c7a565c7bdd0..5689633ff17668d698b89666bac5f0b17c917671 100644
+--- a/feature-map/automation-templates.md
++++ b/feature-map/automation-templates.md
+@@ -138,6 +138,16 @@ to customize.
+   leaves that session's mute as it is. Saving a changed switch in the dialog also
+   mutes or unmutes the session the automation continues, such as a trigger's polling
+   session, as that session's menu does; other existing sessions keep their own mute.
++- `compact-window`: Advanced settings has **Compact context at (tokens)**, blank by
++  default, with a help line on its cost and compaction trade-off. It accepts a whole
++  number from 100,000 to 10,000,000 (`200000`, `200,000` or `200k`); anything else
++  shows an alert and disables Save. It applies to Claude Code sessions only (the
++  polling session and matching sessions alike), on `claude-native` and `claude-sdk`;
++  other harnesses ignore it. A continued session takes a change at its next run
++  (a running `claude-native` terminal when it next starts). The detail page's
++  Configuration lists it when set. Component coverage:
++  `web/src/components/scheduled/AutomationCompactWindowField.test.tsx` and the
++  `compaction window` cases in `CreateScheduledTaskDialog.test.tsx`.
+ - `workspace`: connected-host setup disables workspace browsing while the
+   selected host is offline and asks the user to connect it. Reconnecting enables
+   browsing again; saved paths and sandbox setup are preserved. When the default
+diff --git a/omnigent/claude_compact_window.py b/omnigent/claude_compact_window.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b130520f12ec966173119a952ab8e41ba14f918b
+--- /dev/null
++++ b/omnigent/claude_compact_window.py
+@@ -0,0 +1,73 @@
++"""Claude Code's auto-compact window for a session.
++
++An automation can cap the context at which Claude Code compacts automatically
++(Claude Code's ``autoCompactWindow`` setting). The server stores the cap as the
++:data:`~omnigent.stores.conversation_store.CLAUDE_COMPACT_WINDOW_LABEL_KEY`
++session label. claude-native reads that label when it launches Claude Code;
++claude-sdk receives it on each turn as a ``compaction`` entry of the request's
++``context_management``.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Mapping
++from typing import Any
++
++from omnigent.entities.scheduled_task import MAX_COMPACT_WINDOW_TOKENS, MIN_COMPACT_WINDOW_TOKENS
++
++# The ``context_management`` entry type that carries the window.
++COMPACTION_ENTRY_TYPE = "compaction"
++# The ``ExecutorConfig.extra`` key a turn's window reaches an executor under. A
++# turn without it keeps the window the executor already has.
++AUTO_COMPACT_WINDOW_EXTRA = "auto_compact_window"
++
++
++def valid_compact_window(value: object) -> int | None:
++    """*value* as a window Claude Code accepts, or ``None``.
++
++    :param value: An int, or its decimal string, e.g. ``"200000"``.
++    :returns: The window in tokens, or ``None`` when *value* is missing, not a
++        whole number, or outside the supported range.
++    """
++    if isinstance(value, bool):
++        return None
++    if isinstance(value, str):
++        value = value.strip()
++        # ASCII digits only: ``isdigit`` also accepts characters ``int`` rejects, like "²".
++        if not 0 < len(value) <= 8 or not value.isascii() or not value.isdigit():
++            return None
++        value = int(value)
++    if not isinstance(value, int):
++        return None
++    if not MIN_COMPACT_WINDOW_TOKENS <= value <= MAX_COMPACT_WINDOW_TOKENS:
++        return None
++    return value
++
++
++def compact_window_from_labels(labels: Mapping[str, Any] | None) -> int | None:
++    """The window a session's labels set, or ``None`` for Claude Code's own."""
++    from omnigent.stores.conversation_store import CLAUDE_COMPACT_WINDOW_LABEL_KEY
++
++    if not labels:
++        return None
++    return valid_compact_window(labels.get(CLAUDE_COMPACT_WINDOW_LABEL_KEY))
++
++
++def compaction_context_management(window: int | None) -> list[dict[str, Any]]:
++    """The ``context_management`` a turn carries for *window*.
++
++    An empty list says the session has no window, so a harness drops one it had.
++    """
++    if window is None:
++        return []
++    return [{"type": COMPACTION_ENTRY_TYPE, "compact_threshold": window}]
++
++
++def compact_window_from_context_management(entries: object) -> int | None:
++    """The window a turn's ``context_management`` carries, or ``None`` for none."""
++    if not isinstance(entries, list):
++        return None
++    for entry in entries:
++        if isinstance(entry, Mapping) and entry.get("type") == COMPACTION_ENTRY_TYPE:
++            return valid_compact_window(entry.get("compact_threshold"))
++    return None
+diff --git a/omnigent/db/db_models.py b/omnigent/db/db_models.py
+index 7adb98876754473b585afad7b3dbc371662b7924..72e26a704a4f484946f93b2275cbb3c5fb006c41 100644
+--- a/omnigent/db/db_models.py
++++ b/omnigent/db/db_models.py
+@@ -2152,6 +2152,9 @@ class SqlScheduledTask(OmnigentBase):
+         a fixed model: on (1) or off (2). ``None`` until the owner chooses.
+     :param notifications: Whether the sessions the task's runs start notify its
+         owner; ``False`` starts them muted. Defaults to ``True``.
++    :param compact_window_tokens: The context size, in tokens, at which Claude
++        Code compacts automatically in the task's Claude sessions. ``None`` keeps
++        Claude Code's own window.
+     :param max_retries: How many times a run whose startup failed is started
+         again. Defaults to ``0``, which never retries.
+     :param overlap_mode: What a due occurrence does while the task's previous
+@@ -2204,6 +2207,9 @@ class SqlScheduledTask(OmnigentBase):
+     # Per-firing cost budget in USD. When set, the fire path attaches a
+     # cost_budget policy to each spawned session. NULL = no per-firing cap.
+     max_cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
++    # Claude Code auto-compact window, in tokens, for every Claude session the
++    # task starts or continues. NULL keeps Claude Code's own window.
++    compact_window_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+     workspace: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+     # Git base ref a firing branches from when it creates a worktree at fire
+     # time (mirrors session-create's git.base_branch input). None when unset.
+diff --git a/omnigent/db/migrations/versions/93ed3cb727b5_add_scheduled_task_compact_window.py b/omnigent/db/migrations/versions/93ed3cb727b5_add_scheduled_task_compact_window.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..dbc5c4f7d05e86177949b060f1450143af6df595
+--- /dev/null
++++ b/omnigent/db/migrations/versions/93ed3cb727b5_add_scheduled_task_compact_window.py
+@@ -0,0 +1,39 @@
++"""Add a Claude Code auto-compact window to scheduled tasks.
++
++Revision ID: 93ed3cb727b5
++Revises: oe1a2b3c4d5f
++
++``scheduled_tasks.compact_window_tokens`` is the context size, in tokens, at
++which Claude Code compacts automatically in the Claude sessions a task starts
++or continues. It is nullable with no default or backfill: ``NULL`` keeps
++Claude Code's own window, which is how every task runs today.
++
++Additive and unused by earlier releases, so this schema can ship before the
++application code that reads it. An older server that starts after the
++migration refuses the database revision it doesn't know. For rollback, stop
++every server that has this migration, downgrade to ``oe1a2b3c4d5f`` with one
++of their builds, then start the older release. The downgrade drops the column
++and every saved window with it.
++"""
++
++from __future__ import annotations
++
++import sqlalchemy as sa
++from alembic import op
++
++revision: str = "93ed3cb727b5"
++down_revision: str | None = "oe1a2b3c4d5f"
++branch_labels: tuple[str, ...] | None = None
++depends_on: tuple[str, ...] | None = None
++
++
++def upgrade() -> None:
++    """Add the window, leaving every existing task on Claude Code's own window."""
++    with op.batch_alter_table("scheduled_tasks") as batch:
++        batch.add_column(sa.Column("compact_window_tokens", sa.Integer(), nullable=True))
++
++
++def downgrade() -> None:
++    """Drop the window."""
++    with op.batch_alter_table("scheduled_tasks") as batch:
++        batch.drop_column("compact_window_tokens")
+diff --git a/omnigent/entities/scheduled_task.py b/omnigent/entities/scheduled_task.py
+index 756b635557d508d62424a89edbccca20f78f651c..3e305b720668562b680390465da4cd42d5412e15 100644
+--- a/omnigent/entities/scheduled_task.py
++++ b/omnigent/entities/scheduled_task.py
+@@ -29,6 +29,11 @@ from pydantic import BaseModel, ConfigDict
+ MAX_SCHEDULED_TASK_RETRIES = 5
+ DEFAULT_SCHEDULED_TASK_RETRIES = 2
+ 
++# Bounds of a task's Claude Code auto-compact window, in tokens. Claude Code
++# ignores a window below 100,000; the top keeps the value in a 32-bit column.
++MIN_COMPACT_WINDOW_TOKENS = 100_000
++MAX_COMPACT_WINDOW_TOKENS = 10_000_000
++
+ # The project an agent-created automation's new sessions are filed into when the
+ # call names none; the web dialog's DEFAULT_AUTOMATION_PROJECT uses the same name.
+ DEFAULT_AUTOMATION_PROJECT_NAME = "Omnigent Automation"
+@@ -99,6 +104,10 @@ class ScheduledTask:
+         blocks all models once cumulative spend reaches this limit. ``None``
+         means no per-firing cost cap (the session runs unconstrained unless the
+         agent spec or server-wide defaults impose one).
++    :param compact_window_tokens: The context size, in tokens, at which Claude
++        Code compacts automatically in every Claude session the task starts or
++        continues, e.g. ``200000``. ``None`` keeps Claude Code's own window.
++        Other harnesses ignore it.
+     :param notifications: Whether the sessions its runs start, and the sessions
+         those runs launch, notify ``user_id``. ``False`` starts them muted;
+         sessions already started keep their own mute.
+@@ -159,6 +168,7 @@ class ScheduledTask:
+     permission_mode: str | None = None
+     mcp_services: tuple[str, ...] = ()
+     max_cost_usd: float | None = None
++    compact_window_tokens: int | None = None
+     notifications: bool = True
+     max_retries: int = 0
+     overlap_mode: str = "allow"
+diff --git a/omnigent/harnesses/claude_native/bridge.py b/omnigent/harnesses/claude_native/bridge.py
+index 66ded76e544d3510ba32ec5f1dc39a019ad3dab2..381f67485cd08141221ad173924f75275ce9da61 100644
+--- a/omnigent/harnesses/claude_native/bridge.py
++++ b/omnigent/harnesses/claude_native/bridge.py
+@@ -2652,6 +2652,7 @@ def build_hook_settings(
+     launch_effort: str | None = None,
+     subagent_router_dir: Path | None = None,
+     turn_routing: bool = False,
++    auto_compact_window: int | None = None,
+ ) -> _JsonObject:
+     """
+     Build invocation-local Claude Code hook settings.
+@@ -2708,6 +2709,9 @@ def build_hook_settings(
+         routing round trip (25s worst case on a degraded server) in front of
+         every prompt of every native session, to be told every time that the
+         session does not route.
++    :param auto_compact_window: Tokens at which Claude Code compacts, as its
++        ``autoCompactWindow`` setting, e.g. ``200000``. ``None`` keeps Claude
++        Code's own window.
+     :returns: JSON-serializable Claude settings fragment.
+     """
+     python = python_executable or sys.executable
+@@ -3044,6 +3048,9 @@ def build_hook_settings(
+     # types /compact, which an unattended run never does. This outranks the
+     # user's setting; DISABLE_AUTO_COMPACT and managed policy still win.
+     settings["autoCompactEnabled"] = True
++    if auto_compact_window is not None:
++        # Compact at this many tokens instead of near the model's full window.
++        settings["autoCompactWindow"] = auto_compact_window
+     if launch_effort and launch_effort in CLAUDE_EFFORTS:
+         settings["effortLevel"] = launch_effort
+     if api_key_helper:
+@@ -3188,6 +3195,7 @@ def augment_claude_args(
+     turn_routing: bool = False,
+     active_harnesses: Collection[str] | None = None,
+     defer_inherited_mcp_discovery: bool = False,
++    auto_compact_window: int | None = None,
+ ) -> list[str]:
+     """
+     Return Claude CLI args with Omnigent MCP/hook/skill injection.
+@@ -3249,6 +3257,8 @@ def augment_claude_args(
+         launch cwd and environment later and then calls
+         :func:`apply_claude_launch_mcp_policy`; otherwise settings discovery uses
+         *workspace* and this process's environment.
++    :param auto_compact_window: Threaded to :func:`build_hook_settings` as
++        Claude Code's ``autoCompactWindow``. ``None`` keeps Claude Code's own.
+     :returns: Augmented argument list for the terminal resource.
+     """
+     hook_settings = build_hook_settings(
+@@ -3264,6 +3274,7 @@ def augment_claude_args(
+         launch_effort=_launch_effort_arg(claude_args),
+         subagent_router_dir=subagent_router_dir,
+         turn_routing=turn_routing,
++        auto_compact_window=auto_compact_window,
+     )
+     hook_settings = _apply_native_mcp_settings(
+         hook_settings,
+diff --git a/omnigent/inner/claude_sdk_executor.py b/omnigent/inner/claude_sdk_executor.py
+index d751c2ae1e4e99ee841396ed994f472f083f7dbb..50e38e8cb6dd4a910ef1ad3e01cd5e1416e5ccb7 100644
+--- a/omnigent/inner/claude_sdk_executor.py
++++ b/omnigent/inner/claude_sdk_executor.py
+@@ -57,6 +57,7 @@ from typing import Any, NamedTuple, Protocol, TypeAlias, cast
+ from urllib.parse import urlsplit
+ 
+ from omnigent._platform import IS_WINDOWS, resolve_cli_binary, stable_user_id
++from omnigent.claude_compact_window import AUTO_COMPACT_WINDOW_EXTRA, valid_compact_window
+ from omnigent.cli_invocation import cli_invocation
+ from omnigent.databricks_ai_gateway import (
+     CLAUDE_CODE_AGENT,
+@@ -1148,6 +1149,8 @@ class _ClaudeClientState:
+     loop: asyncio.AbstractEventLoop | None = None
+     task: asyncio.Task[None] | None = None
+     effort: str | None = None
++    # The ``autoCompactWindow`` the CLI launched with; ``None`` for Claude Code's own.
++    compact_window: int | None = None
+     transcript: ClaudeCompactionTranscript = field(default_factory=ClaudeCompactionTranscript)
+     # Host-reported account state of each Claude MCP server when last checked.
+     mcp_auth: dict[str, str] = field(default_factory=dict)
+@@ -1815,6 +1818,21 @@ def _init_mcp_server_names(data: Mapping[str, object]) -> tuple[str, ...]:
+     )
+ 
+ 
++def _with_auto_compact_window(settings_json: str | None, window: int | None) -> str | None:
++    """Add Claude Code's ``autoCompactWindow`` to launch settings JSON.
++
++    :param settings_json: Compact settings JSON, or ``None`` for none.
++    :param window: Tokens at which Claude Code compacts, e.g. ``200000``;
++        ``None`` keeps Claude Code's own window.
++    :returns: The settings JSON, or ``None`` when there is nothing to configure.
++    """
++    if window is None:
++        return settings_json
++    settings: dict[str, Any] = json.loads(settings_json) if settings_json else {}
++    settings["autoCompactWindow"] = window
++    return json.dumps(settings, separators=(",", ":"))
++
++
+ def _claude_settings_payload(
+     api_key_helper: str | None,
+     model_overrides: dict[str, str],
+@@ -3004,6 +3022,7 @@ class ClaudeSDKExecutor(Executor):
+         options: SdkOptions,
+         model: str | None,
+         static_api_key: str | None = None,
++        compact_window: int | None = None,
+     ) -> _ClaudeClientState:
+         state = self._clients.get(session_key)
+         if state is None:
+@@ -3157,6 +3176,7 @@ class ClaudeSDKExecutor(Executor):
+                 loop=asyncio.get_running_loop(),
+                 task=current_task,
+                 effort=getattr(options, "effort", None),
++                compact_window=compact_window,
+                 transcript=transcript,
+                 mcp_auth=mcp_auth,
+             )
+@@ -4440,15 +4460,25 @@ class ClaudeSDKExecutor(Executor):
+             return
+ 
+         state = self._clients.get(session_key)
++        # A turn without the field keeps the window the session's client has.
++        compact_window = (
++            valid_compact_window(cfg.extra.get(AUTO_COMPACT_WINDOW_EXTRA))
++            if AUTO_COMPACT_WINDOW_EXTRA in cfg.extra
++            else (state.compact_window if state is not None else None)
++        )
+         if state is not None and prompt == "/compact" and state.mcp_control_timed_out:
+             # The busy CLI would hold the command, and a new one has nothing to compact.
+             yield ExecutorError(message=_MCP_BUSY_COMPACT_MESSAGE)
+             return
+         if state is not None and prompt != "/compact":
+-            # Effort is a launch option, and a CLI busy with a timed-out MCP reconnect
+-            # holds the prompt. Rebuild with history for conversational turns, but let
+-            # /compact operate on the existing client's context.
+-            rebuild = state.effort != reasoning_effort or state.mcp_control_timed_out
++            # Effort and the compaction window are launch options, and a CLI busy with a
++            # timed-out MCP reconnect holds the prompt. Rebuild with history for
++            # conversational turns, but let /compact operate on the existing client's context.
++            rebuild = (
++                state.effort != reasoning_effort
++                or state.compact_window != compact_window
++                or state.mcp_control_timed_out
++            )
+             if not rebuild:
+                 try:
+                     rebuild = not await self._reconnect_signed_in_mcp_servers(state)
+@@ -4572,10 +4602,13 @@ class ClaudeSDKExecutor(Executor):
+         from omnigent.mcp_disabled_servers import apply_claude_settings
+ 
+         settings_payload = apply_claude_settings(
+-            _claude_settings_payload(
+-                None if brokered else api_key_helper,
+-                model_overrides,
+-                disable_claude_ai_connectors=hermetic,
++            _with_auto_compact_window(
++                _claude_settings_payload(
++                    None if brokered else api_key_helper,
++                    model_overrides,
++                    disable_claude_ai_connectors=hermetic,
++                ),
++                compact_window,
+             ),
+             executor="claude-sdk",
+             active_harnesses=self._mcp_active_harnesses,
+@@ -4808,13 +4841,19 @@ class ClaudeSDKExecutor(Executor):
+             mcp_relay, cli_launcher = await self._prepare_managed_cli(
+                 options, managed_relay_tools if managed_mcp else None, session_key
+             )
++        # Optional arguments go only when set, so test doubles keep the older signature.
++        client_options: dict[str, Any] = {}
++        if static_api_key is not None:
++            client_options["static_api_key"] = static_api_key
++        if compact_window is not None:
++            client_options["compact_window"] = compact_window
+         try:
+             client_state = await self._get_or_create_client_state(
+                 sdk,
+                 session_key=session_key,
+                 options=options,
+                 model=model,
+-                **({"static_api_key": static_api_key} if static_api_key is not None else {}),
++                **client_options,
+             )
+         except BaseException:
+             await asyncio.to_thread(_release_client_cli, mcp_relay, cli_launcher)
+diff --git a/omnigent/inner/databricks_executor.py b/omnigent/inner/databricks_executor.py
+index 1eb0da3c2c203c8858c78afcac8ff06c6d3304cd..83ba111b80117cf3a586d19b05ab4d93dbad54b0 100644
+--- a/omnigent/inner/databricks_executor.py
++++ b/omnigent/inner/databricks_executor.py
+@@ -33,6 +33,7 @@ from urllib.parse import urlsplit, urlunsplit
+ 
+ import httpx
+ 
++from omnigent.claude_compact_window import AUTO_COMPACT_WINDOW_EXTRA
+ from omnigent.models import model_catalog
+ from omnigent.util.threaded_auth import ThreadedAuth
+ 
+@@ -73,6 +74,8 @@ _CLI_TOKEN_DEFAULT_TTL_SECONDS = 50 * 60.0
+ _SESSION_ONLY_EXECUTOR_EXTRA_KEYS = {
+     "new_user_messages_flushed",
+     "stepwise_internal_turns",
++    # Claude Code's compaction window, which every executor adapter turn carries.
++    AUTO_COMPACT_WINDOW_EXTRA,
+ }
+ 
+ 
+diff --git a/omnigent/inner/open_responses_sdk.py b/omnigent/inner/open_responses_sdk.py
+index 7a4f36627f809469582f52bf26ce90a40a1e64ad..74ca69fc8eb6a11e4027a661424f7358cd956698 100644
+--- a/omnigent/inner/open_responses_sdk.py
++++ b/omnigent/inner/open_responses_sdk.py
+@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, TypeAlias, cast
+ 
+ import pydantic
+ 
++from omnigent.claude_compact_window import AUTO_COMPACT_WINDOW_EXTRA
+ from omnigent.databricks_ai_gateway import gateway_request_tag_headers
+ from omnigent.llms.adapters._content import redact_inline_data_uris
+ from omnigent.models import model_catalog
+@@ -77,6 +78,8 @@ _OPENAI_KEY_PLACEHOLDER = "unused"
+ _SESSION_ONLY_EXECUTOR_EXTRA_KEYS = {
+     "new_user_messages_flushed",
+     "stepwise_internal_turns",
++    # Claude Code's compaction window, which every executor adapter turn carries.
++    AUTO_COMPACT_WINDOW_EXTRA,
+ }
+ 
+ 
+diff --git a/omnigent/policies/builtins/safety.py b/omnigent/policies/builtins/safety.py
+index 8a005dab6c4724c8bcd5f16d0151d4471f4eea25..98bd2414f7e55672938e4afbf679aac8c58a3d38 100644
+--- a/omnigent/policies/builtins/safety.py
++++ b/omnigent/policies/builtins/safety.py
+@@ -420,6 +420,7 @@ _SCHEDULED_TASK_SETTINGS = (
+     "session_id",
+     "permission_mode",
+     "max_cost_usd",
++    "compact_window_tokens",
+     "max_retries",
+     "overlap_mode",
+     "model_override",
+diff --git a/omnigent/runner/app.py b/omnigent/runner/app.py
+index afe169c0d3ed9b7ff98713f8711312f7043de2ef..f7ab8918e11858d34a75a854a00fb37df7c99404 100644
+--- a/omnigent/runner/app.py
++++ b/omnigent/runner/app.py
+@@ -6830,6 +6830,10 @@ def create_runner_app(
+         harness_body.update(input_attributes(msg_body))
+         if msg_body.get("factory_capped_input") is True:
+             harness_body["factory_capped_input"] = True
++        # The session's Claude Code compaction window, for harnesses that set one.
++        _context_management = msg_body.get("context_management")
++        if isinstance(_context_management, list):
++            harness_body["context_management"] = _context_management
+         # Resolve the effort for this turn — an explicit per-event value, else
+         # the session's remembered one — then deliver only what this harness can
+         # accept. The persisted effort is validated at create against the union
+diff --git a/omnigent/runner/native/orchestration.py b/omnigent/runner/native/orchestration.py
+index 6b706adc6a2788e1a970120c64283404f4839bbf..af8b4281eef314d6c92f419ca9e35242140336bd 100644
+--- a/omnigent/runner/native/orchestration.py
++++ b/omnigent/runner/native/orchestration.py
+@@ -9449,12 +9449,15 @@ class _ClaudeSessionLaunchMetadata:
+     has_parent: bool = False
+     #: A side chat resumes its parent's transcript, which is reference context only.
+     side_chat: bool = False
++    #: Tokens at which Claude Code compacts (``autoCompactWindow``); ``None`` keeps its own.
++    compact_window: int | None = None
+ 
+ 
+ def _claude_launch_metadata_from_envelope(
+     session_init: RunnerSessionInitEnvelope,
+ ) -> _ClaudeSessionLaunchMetadata:
+     """Project Claude launch metadata without server callbacks."""
++    from omnigent.claude_compact_window import compact_window_from_labels
+     from omnigent.runner.subagent_routing import routing_class_from_snapshot
+     from omnigent.stores.conversation_store import (
+         FORK_CARRY_HISTORY_LABEL_KEY,
+@@ -9484,6 +9487,7 @@ def _claude_launch_metadata_from_envelope(
+         resume_cost_usd=snapshot.own_cost_usd,
+         has_parent=bool(snapshot.parent_session_id),
+         side_chat=snapshot.labels.get(SIDE_CHAT_LABEL_KEY) == "1",
++        compact_window=compact_window_from_labels(snapshot.labels),
+     )
+ 
+ 
+@@ -9492,6 +9496,7 @@ async def _load_legacy_claude_launch_metadata(
+     session_id: str,
+ ) -> _ClaudeSessionLaunchMetadata:
+     """Fetch Claude launch metadata for servers predating the init envelope."""
++    from omnigent.claude_compact_window import compact_window_from_labels
+     from omnigent.harnesses.claude_native.main import _claude_resume_cost_from_snapshot
+     from omnigent.runner.subagent_routing import routing_class_from_snapshot
+     from omnigent.stores.conversation_store import (
+@@ -9555,6 +9560,7 @@ async def _load_legacy_claude_launch_metadata(
+         resume_cost_usd=_claude_resume_cost_from_snapshot(snapshot),
+         has_parent=bool(snapshot.get("parent_session_id")),
+         side_chat=labels.get(SIDE_CHAT_LABEL_KEY) == "1",
++        compact_window=compact_window_from_labels(labels),
+     )
+     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
+ 
+@@ -10546,6 +10552,7 @@ async def _auto_create_claude_terminal(
+         # The route-turn hook is registered only when this session can
+         # actually route; otherwise every submit would pay its round trip.
+         turn_routing=_claude_turn_router is not None,
++        auto_compact_window=launch_metadata.compact_window,
+     )
+     skill_overlay = claude_agents_skill_overlay(bridge_dir)
+     trusted_added_dirs = (skill_overlay,) if str(skill_overlay) in claude_args else ()
+diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
+index 757b9d3a7fc99a340b07c9683a0e161ebe0ca87a..850deb559bccf07f9471a42fd3f18df63a022be6 100644
+--- a/omnigent/runner/tool_dispatch.py
++++ b/omnigent/runner/tool_dispatch.py
+@@ -5578,6 +5578,7 @@ _SCHEDULED_TASK_CREATE_FIELDS = (
+     "reasoning_effort",
+     "permission_mode",
+     "max_cost_usd",
++    "compact_window_tokens",
+     "max_retries",
+     "overlap_mode",
+     "mcp_services",
+@@ -5602,6 +5603,7 @@ _SCHEDULED_TASK_UPDATE_FIELDS = (
+     "permission_mode",
+     "mcp_services",
+     "max_cost_usd",
++    "compact_window_tokens",
+     "max_retries",
+     "overlap_mode",
+     "session_mode",
+diff --git a/omnigent/runtime/harnesses/_executor_adapter.py b/omnigent/runtime/harnesses/_executor_adapter.py
+index 24962e31d030e4a86213f20b5b060990add35ea2..87d9559ed3f147217945073883413c8ecbee12a1 100644
+--- a/omnigent/runtime/harnesses/_executor_adapter.py
++++ b/omnigent/runtime/harnesses/_executor_adapter.py
+@@ -293,6 +293,16 @@ class ExecutorAdapter(HarnessApp):
+                 extra["reasoning_effort"] = effort
+         if request.max_output_tokens is not None:
+             extra["max_tokens"] = int(request.max_output_tokens)
++        if request.context_management is not None:
++            from omnigent.claude_compact_window import (
++                AUTO_COMPACT_WINDOW_EXTRA,
++                compact_window_from_context_management,
++            )
++
++            # An empty list clears the window; a request without the field keeps it.
++            extra[AUTO_COMPACT_WINDOW_EXTRA] = compact_window_from_context_management(
++                request.context_management
++            )
+         # model_override is the per-request override; takes precedence over the spec default.
+         config = ExecutorConfig(model=request.model_override, extra=extra)
+         tools = _normalize_tool_schemas(request.tools or [])
+diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
+index 69609b6af6dadee561951bbe10099acc225890b4..30e959a6baf61993878bbe10c35b79bbf1df3412 100644
+--- a/omnigent/server/routes/_sessions/orchestration.py
++++ b/omnigent/server/routes/_sessions/orchestration.py
+@@ -475,6 +475,7 @@ from omnigent.spec.types import (
+ from omnigent.stores import AgentStore, ConversationStore
+ from omnigent.stores.artifact_store import ArtifactStore
+ from omnigent.stores.conversation_store import (
++    CLAUDE_COMPACT_WINDOW_LABEL_KEY,
+     CREATED_BY_SESSION_LABEL_KEY,
+     MUTED_LABEL_KEY,
+     PINNED_LABEL_KEY,
+@@ -9358,6 +9359,16 @@ async def _forward_event_to_runner(
+     # raw dict (extra keys ignored) and the value never changes after create.
+     if conv.reasoning_effort is not None:
+         runner_body["reasoning"] = {"effort": conv.reasoning_effort}
++    # The session's Claude Code compaction window, on every event so a changed or
++    # cleared one reaches claude-sdk on its next turn. Other harnesses ignore it.
++    from omnigent.claude_compact_window import (
++        compact_window_from_labels,
++        compaction_context_management,
++    )
++
++    runner_body["context_management"] = compaction_context_management(
++        compact_window_from_labels(conv.labels)
++    )
+     # Per-session brain-harness override — create-time only, so no
+     # per-event value exists; the persisted column is the source.
+     # _routed_harness is non-None when the child routing path resolved one
+@@ -13665,6 +13676,7 @@ async def _create_session_from_existing_agent(
+     created_by: Conversation | None = None,
+     launched_by_scheduled_task_id: str | None = None,
+     mute_launched_session: bool = False,
++    launched_compact_window_tokens: int | None = None,
+     on_persisted: (
+         Callable[[str | None, Conversation | None, Callable[[], Awaitable[None]] | None], None]
+         | None
+@@ -13713,6 +13725,8 @@ async def _create_session_from_existing_agent(
+         is in, if any, stamped as the worker's ``SCHEDULED_TASK_LAUNCH_LABEL_KEY``.
+     :param mute_launched_session: Whether that automation's notifications are off, so
+         the worker starts muted for ``user_id``.
++    :param launched_compact_window_tokens: That automation's Claude Code compaction
++        window, which the worker gets as its own; ``None`` sets none.
+     :param on_persisted: Told a coroutine function removing a worktree made for the
+         session just before the insert (with no id or conversation yet), then the
+         inserted session's id, its conversation and that function right after it.
+@@ -14654,6 +14668,8 @@ async def _create_session_from_existing_agent(
+         initial_labels[SCHEDULED_TASK_LAUNCH_LABEL_KEY] = launched_by_scheduled_task_id
+     if mute_launched_session:
+         initial_labels.update(muted_labels(user_id))
++    if launched_compact_window_tokens is not None:
++        initial_labels[CLAUDE_COMPACT_WINDOW_LABEL_KEY] = str(launched_compact_window_tokens)
+     initial_labels.update(registry_labels)
+     initial_labels.update(automation_permission_labels)
+     initial_labels.update(creator_permission_labels)
+diff --git a/omnigent/server/routes/scheduled_tasks.py b/omnigent/server/routes/scheduled_tasks.py
+index dbcc304771b928925370e63421b9f840a82a0640..7ea04e116b8f47c679fad0edb9d61ae68a8f8837 100644
+--- a/omnigent/server/routes/scheduled_tasks.py
++++ b/omnigent/server/routes/scheduled_tasks.py
+@@ -38,7 +38,9 @@ from omnigent.db.account_authority import account_generation, current_account_us
+ from omnigent.entities import Agent, Conversation, ScheduledTask, ScheduledTaskRun
+ from omnigent.entities.scheduled_task import (
+     DEFAULT_SCHEDULED_TASK_RETRIES,
++    MAX_COMPACT_WINDOW_TOKENS,
+     MAX_SCHEDULED_TASK_RETRIES,
++    MIN_COMPACT_WINDOW_TOKENS,
+     ScheduledTaskOverlapMode,
+ )
+ from omnigent.entities.workflow import Workflow
+@@ -277,6 +279,10 @@ class CreateScheduledTaskRequest(BaseModel):
+     # deployment's service names; validated against the owner's connections.
+     mcp_services: list[str] = Field(default_factory=list, max_length=MAX_SESSION_MCP_SERVICES)
+     max_cost_usd: float | None = Field(default=None, gt=0)
++    # Claude Code compacts its sessions at this many tokens; other harnesses ignore it.
++    compact_window_tokens: int | None = Field(
++        default=None, ge=MIN_COMPACT_WINDOW_TOKENS, le=MAX_COMPACT_WINDOW_TOKENS, strict=True
++    )
+     # False mutes, for the owner, the sessions its runs start and any sessions those launch.
+     notifications: bool = True
+     # Retries of a run whose startup failed before its prompt reached the agent. Above 0
+@@ -369,6 +375,10 @@ class UpdateScheduledTaskRequest(BaseModel):
+     # Replaces the task's MCP services; [] clears them.
+     mcp_services: list[str] | None = Field(default=None, max_length=MAX_SESSION_MCP_SERVICES)
+     max_cost_usd: float | None = Field(default=None, gt=0)  # null clears the cap
++    # Null returns the task's Claude sessions to Claude Code's own window.
++    compact_window_tokens: int | None = Field(
++        default=None, ge=MIN_COMPACT_WINDOW_TOKENS, le=MAX_COMPACT_WINDOW_TOKENS, strict=True
++    )
+     # Applies to sessions started afterward; existing sessions keep their mute.
+     notifications: bool | None = None
+     max_retries: int | None = Field(default=None, ge=0, le=MAX_SCHEDULED_TASK_RETRIES)
+@@ -551,6 +561,7 @@ def _to_response(
+         "permission_mode": task.permission_mode,
+         "mcp_services": list(task.mcp_services),
+         "max_cost_usd": task.max_cost_usd,
++        "compact_window_tokens": task.compact_window_tokens,
+         "notifications": task.notifications,
+         "max_retries": task.max_retries,
+         "overlap_mode": task.overlap_mode,
+@@ -796,6 +807,7 @@ def _clone_request(task: ScheduledTask) -> CreateScheduledTaskRequest:
+         permission_mode=task.permission_mode,
+         mcp_services=list(task.mcp_services),
+         max_cost_usd=task.max_cost_usd,
++        compact_window_tokens=task.compact_window_tokens,
+         notifications=task.notifications,
+         max_retries=task.max_retries,
+         # The request model rejects a mode this release doesn't accept.
+@@ -1855,6 +1867,7 @@ def create_scheduled_tasks_router(
+                         permission_mode=permission_mode,
+                         mcp_services=mcp_services,
+                         max_cost_usd=body.max_cost_usd,
++                        compact_window_tokens=body.compact_window_tokens,
+                         notifications=body.notifications,
+                         max_retries=max_retries,
+                         overlap_mode=body.overlap_mode,
+diff --git a/omnigent/server/routes/sessions/routes_core.py b/omnigent/server/routes/sessions/routes_core.py
+index 3211d4f6cbe0be5a51db9fb34630997a83e73ad6..a71bae213f5c0e4df701677883dc1848aa149a2c 100644
+--- a/omnigent/server/routes/sessions/routes_core.py
++++ b/omnigent/server/routes/sessions/routes_core.py
+@@ -2270,6 +2270,11 @@ def register_core_routes(
+                     ),
+                     mute_launched_session=launching_task is not None
+                     and not launching_task.notifications,
++                    launched_compact_window_tokens=(
++                        launching_task.compact_window_tokens
++                        if launching_task is not None
++                        else None
++                    ),
+                     on_persisted=unreturned.persisted,
+                     identity_source_session_id=identity_source,
+                     continuation=continuation,
+diff --git a/omnigent/server/scheduled/fire.py b/omnigent/server/scheduled/fire.py
+index c68a278c9caa35a2548e6be7686d39932873976b..ff48857cfcfec7fcbf7e26de27d27e2bf3246297 100644
+--- a/omnigent/server/scheduled/fire.py
++++ b/omnigent/server/scheduled/fire.py
+@@ -194,6 +194,7 @@ from omnigent.server.session_mcp_selection import (
+ )
+ from omnigent.server.workflows import workflows_enabled
+ from omnigent.stores.conversation_store import (
++    CLAUDE_COMPACT_WINDOW_LABEL_KEY,
+     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+     LOOP_TIMER_LABEL_KEY,
+     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+@@ -1555,6 +1556,15 @@ async def _continue_session(
+         app_state=deps.app_state,
+         host_registry=deps.host_registry,
+     )
++    try:
++        await _sync_compact_window(deps, task, conv)
++    except Exception:
++        # The prompt still goes in; the session keeps the window it had.
++        _logger.exception(
++            "scheduled fire: task %s could not update the compaction window of session %s",
++            task.id,
++            session_id,
++        )
+     progress = _PromptSendProgress(recorder.dispatching)
+     progress_token = _PROMPT_SEND_PROGRESS.set(progress)
+     # Stamped before the prompt goes in, so the journal entries the session records
+@@ -2482,7 +2492,8 @@ def _session_labels(
+     sandbox host id it was launched under, so the host routes by that id from
+     its first connection and a relaunch keeps the same replica. A task with no
+     services writes no selection labels, so a copied session keeps its own. A
+-    task with notifications off mutes each one for its owner.
++    task with notifications off mutes each one for its owner, and a task with a
++    compaction window gives it to Claude Code.
+     """
+     selection_labels = (
+         (mcp_selection or mcp_selection_for(None)).session_labels(task.mcp_services)
+@@ -2500,9 +2511,39 @@ def _session_labels(
+         labels[REQUESTED_HOST_ID_LABEL_KEY] = managed_host_id
+     if not task.notifications:
+         labels.update(muted_labels(task.user_id))
++    if task.compact_window_tokens is not None:
++        labels[CLAUDE_COMPACT_WINDOW_LABEL_KEY] = str(task.compact_window_tokens)
+     return labels
+ 
+ 
++async def _sync_compact_window(deps: FireDeps, task: ScheduledTask, conv: Conversation) -> None:
++    """Give the session an automation continues the automation's current compaction window.
++
++    Clears the window when the automation has none. Reminders and timers wake a
++    session without owning its settings, so they leave it alone. Claude Code reads
++    the window when it starts, so a running claude-native process keeps its own
++    until it restarts; claude-sdk takes it on the next turn.
++    """
++    if task.kind != "automation":
++        return
++    current = conv.labels.get(CLAUDE_COMPACT_WINDOW_LABEL_KEY)
++    wanted = None if task.compact_window_tokens is None else str(task.compact_window_tokens)
++    if current == wanted:
++        return
++    if wanted is None:
++        await asyncio.to_thread(
++            deps.conversation_store.delete_label, conv.id, CLAUDE_COMPACT_WINDOW_LABEL_KEY
++        )
++        conv.labels.pop(CLAUDE_COMPACT_WINDOW_LABEL_KEY, None)
++    else:
++        await asyncio.to_thread(
++            deps.conversation_store.set_labels,
++            conv.id,
++            {CLAUDE_COMPACT_WINDOW_LABEL_KEY: wanted},
++        )
++        conv.labels[CLAUDE_COMPACT_WINDOW_LABEL_KEY] = wanted
++
++
+ async def _create_session(
+     deps: FireDeps,
+     task: ScheduledTask,
+diff --git a/omnigent/server/scheduled/source_session.py b/omnigent/server/scheduled/source_session.py
+index 05a8801f54ee9ef11ccd7a9f132f4922adfbfced..cc721322956e9bd94f0eb733f486147490bcfbf1 100644
+--- a/omnigent/server/scheduled/source_session.py
++++ b/omnigent/server/scheduled/source_session.py
+@@ -19,6 +19,7 @@ from typing import Any
+ 
+ from omnigent.entities import NON_CONTENT_ITEM_TYPES, Agent, Conversation, ScheduledTask
+ from omnigent.stores.conversation_store import (
++    CLAUDE_COMPACT_WINDOW_LABEL_KEY,
+     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
+     FORK_SOURCE_LABEL_KEY,
+     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+@@ -266,8 +267,8 @@ def run_copy_dropped_label_keys(
+ ) -> frozenset[str]:
+     """Labels of the automation's copy that a run leaves off.
+ 
+-    Drops placement, permission and presentation labels, plus MCP picks on an
+-    agent switch.
++    Drops placement, permission, compaction and presentation labels, plus MCP
++    picks on an agent switch.
+ 
+     :param source_labels: The copy's labels.
+     :param agent_changed: Whether the run binds a different agent than the copy.
+@@ -287,6 +288,8 @@ def run_copy_dropped_label_keys(
+         _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
+         UI_MODE_LABEL_KEY,
+         WRAPPER_LABEL_KEY,
++        # A run takes the task's own compaction window, or none.
++        CLAUDE_COMPACT_WINDOW_LABEL_KEY,
+     }
+     if agent_changed:
+         dropped.update(key for key in source_labels if key.startswith(MCP_SELECTION_PREFIX))
+diff --git a/omnigent/stores/conversation_store/__init__.py b/omnigent/stores/conversation_store/__init__.py
+index 1a17bd743e6d401c657008a80ba050754c1bb9c4..022678efc95a6e5010d3fd33a5a94d4089006386 100644
+--- a/omnigent/stores/conversation_store/__init__.py
++++ b/omnigent/stores/conversation_store/__init__.py
+@@ -256,6 +256,10 @@ SCHEDULED_TASK_SOURCE_LABEL_KEY = "omnigent.scheduled_task_source"
+ # sibling session, directly or through other launches. Forks drop it.
+ SCHEDULED_TASK_LAUNCH_LABEL_KEY = "omnigent.scheduled_task_launch"
+ 
++# Claude Code's auto-compact window for the session, in tokens, e.g. "200000". An
++# automation sets it on the Claude sessions it starts or continues.
++CLAUDE_COMPACT_WINDOW_LABEL_KEY = "omnigent.claude.compact_window_tokens"
++
+ # Server-owned monitoring state. Readers must use stuck_tool_call_labels_are_valid;
+ # labels describe a stuck call only while the stored session is running.
+ STUCK_LABEL_KEY = "omnigent.stuck"
+diff --git a/omnigent/stores/scheduled_task_store/__init__.py b/omnigent/stores/scheduled_task_store/__init__.py
+index 2dd786edd2c0ff07960b54f3b58e4ca8ac087932..8dfce67cb99ed46afe850e0417c49db35d3a750c 100644
+--- a/omnigent/stores/scheduled_task_store/__init__.py
++++ b/omnigent/stores/scheduled_task_store/__init__.py
+@@ -149,6 +149,7 @@ class ScheduledTaskStore(ABC):
+         permission_mode: str | None = None,
+         mcp_services: tuple[str, ...] = (),
+         max_cost_usd: float | None = None,
++        compact_window_tokens: int | None = None,
+         notifications: bool = True,
+         max_retries: int = 0,
+         overlap_mode: str = "allow",
+@@ -186,6 +187,8 @@ class ScheduledTaskStore(ABC):
+             (Claude Code), e.g. ``"acceptEdits"``.
+         :param mcp_services: MCP service names every fired session starts with.
+         :param max_cost_usd: Optional per-firing cost budget in USD.
++        :param compact_window_tokens: Optional Claude Code auto-compact window,
++            in tokens, for the task's Claude sessions.
+         :param notifications: Whether the sessions the task's runs start notify
+             ``user_id``; ``False`` starts them muted.
+         :param max_retries: How many times a run whose startup failed before
+@@ -346,6 +349,7 @@ class ScheduledTaskStore(ABC):
+         permission_mode: str | None = _UNSET,
+         mcp_services: tuple[str, ...] | None = None,
+         max_cost_usd: float | None = _UNSET,
++        compact_window_tokens: int | None = _UNSET,
+         notifications: bool | None = None,
+         max_retries: int | None = None,
+         overlap_mode: str | None = None,
+@@ -368,8 +372,9 @@ class ScheduledTaskStore(ABC):
+ 
+         Most parameters use ``None`` to mean "leave unchanged". For the per-task overrides
+         (``model_override``, ``reasoning_effort``, ``permission_mode``), ``base_branch``,
+-        ``host_id``, ``project_id``, ``max_cost_usd``, ``session_id``, ``workflow_id``, and
+-        ``last_run_conversation_id``, the sentinel default means "not provided / leave unchanged";
++        ``host_id``, ``project_id``, ``max_cost_usd``, ``compact_window_tokens``, ``session_id``,
++        ``workflow_id``, and ``last_run_conversation_id``, the sentinel default means "not
++        provided / leave unchanged";
+         passing ``None`` explicitly sets the column to NULL — so resetting an override to the agent
+         default actually clears it (e.g. turning a set ``bypassPermissions`` back off), and
+         clearing a host binding or nulling out a deleted last-run conversation.
+diff --git a/omnigent/stores/scheduled_task_store/sqlalchemy_store.py b/omnigent/stores/scheduled_task_store/sqlalchemy_store.py
+index 4520402e4a0b4cee54de0cd51c51dfd65c9286ad..6a748bdb0815dd3727f63602a8230656d3dc4916 100644
+--- a/omnigent/stores/scheduled_task_store/sqlalchemy_store.py
++++ b/omnigent/stores/scheduled_task_store/sqlalchemy_store.py
+@@ -695,6 +695,7 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
+         permission_mode=row.permission_mode,
+         mcp_services=decode_mcp_services(row.mcp_services),
+         max_cost_usd=row.max_cost_usd,
++        compact_window_tokens=row.compact_window_tokens,
+         notifications=row.notifications,
+         max_retries=row.max_retries,
+         overlap_mode=decode_scheduled_task_overlap_mode(row.overlap_mode),
+@@ -820,6 +821,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+         permission_mode: str | None = None,
+         mcp_services: tuple[str, ...] = (),
+         max_cost_usd: float | None = None,
++        compact_window_tokens: int | None = None,
+         notifications: bool = True,
+         max_retries: int = 0,
+         overlap_mode: str = "allow",
+@@ -878,6 +880,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+                 permission_mode=permission_mode,
+                 mcp_services=encode_mcp_services(mcp_services),
+                 max_cost_usd=max_cost_usd,
++                compact_window_tokens=compact_window_tokens,
+                 notifications=notifications,
+                 max_retries=max_retries,
+                 overlap_mode=encode_scheduled_task_overlap_mode(overlap_mode),
+@@ -1058,6 +1061,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+         permission_mode: str | None = _UNSET,
+         mcp_services: tuple[str, ...] | None = None,
+         max_cost_usd: float | None = _UNSET,
++        compact_window_tokens: int | None = _UNSET,
+         notifications: bool | None = None,
+         max_retries: int | None = None,
+         overlap_mode: str | None = None,
+@@ -1080,7 +1084,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+         ``None`` leaves most fields unchanged. For the per-task overrides
+         (``model_override``, ``reasoning_effort``, ``permission_mode``),
+         ``workspace``, ``base_branch``, ``host_id``, ``project_id``, ``max_cost_usd``,
+-        ``session_id``, ``workflow_id``, and ``last_run_conversation_id``, the
++        ``compact_window_tokens``, ``session_id``, ``workflow_id``, and
++        ``last_run_conversation_id``, the
+         sentinel default means "not provided / leave unchanged"; passing ``None``
+         explicitly sets the column to NULL —
+         so resetting an override to the agent default actually clears it (a set
+@@ -1181,6 +1186,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+             if max_cost_usd is not _UNSET and row.max_cost_usd != max_cost_usd:
+                 row.max_cost_usd = max_cost_usd
+                 changed = True
++            if (
++                compact_window_tokens is not _UNSET
++                and row.compact_window_tokens != compact_window_tokens
++            ):
++                row.compact_window_tokens = compact_window_tokens
++                changed = True
+             if notifications is not None and row.notifications != notifications:
+                 row.notifications = notifications
+                 changed = True
+diff --git a/omnigent/tools/builtins/scheduled_tasks.py b/omnigent/tools/builtins/scheduled_tasks.py
+index 7b9bd601af20aca2def7afdc64b5adac073299ab..b72481bdd26ccea333ac151cf0a6ec6559c13d84 100644
+--- a/omnigent/tools/builtins/scheduled_tasks.py
++++ b/omnigent/tools/builtins/scheduled_tasks.py
+@@ -25,7 +25,9 @@ from typing import Any
+ from omnigent.entities.scheduled_task import (
+     DEFAULT_AUTOMATION_PROJECT_NAME,
+     DEFAULT_SCHEDULED_TASK_RETRIES,
++    MAX_COMPACT_WINDOW_TOKENS,
+     MAX_SCHEDULED_TASK_RETRIES,
++    MIN_COMPACT_WINDOW_TOKENS,
+ )
+ from omnigent.tools.base import Tool
+ 
+@@ -69,6 +71,14 @@ _MAX_RETRIES_PROPERTY: dict[str, Any] = {
+         "delivered is never retried."
+     ),
+ }
++_COMPACT_WINDOW_DESC = (
++    "Tokens at which Claude Code compacts its context automatically in every Claude "
++    "session the automation starts or continues, e.g. 200000; at least "
++    f"{MIN_COMPACT_WINDOW_TOKENS}. Claude Code otherwise compacts only near the model's "
++    "full window, so a long-running continued session keeps paying for a large context. "
++    "A smaller window costs less per turn but compacts, and loses detail, more often. "
++    "Only Claude harnesses use it. Set it only when the user asks for it."
++)
+ # The overlap mode, the same in the create and update schemas.
+ _OVERLAP_MODE_PROPERTY: dict[str, Any] = {
+     "type": "string",
+@@ -201,6 +211,12 @@ class SysScheduledTaskCreateTool(Tool):
+                                 "Omit for no automation-specific cap."
+                             ),
+                         },
++                        "compact_window_tokens": {
++                            "type": "integer",
++                            "minimum": MIN_COMPACT_WINDOW_TOKENS,
++                            "maximum": MAX_COMPACT_WINDOW_TOKENS,
++                            "description": "Optional. " + _COMPACT_WINDOW_DESC,
++                        },
+                         "max_retries": _MAX_RETRIES_PROPERTY,
+                         "overlap_mode": _OVERLAP_MODE_PROPERTY,
+                         "session_mode": {
+@@ -418,6 +434,18 @@ class SysScheduledTaskUpdateTool(Tool):
+                                 "calls and may leave the task incomplete."
+                             ),
+                         },
++                        "compact_window_tokens": {
++                            "type": ["integer", "null"],
++                            "minimum": MIN_COMPACT_WINDOW_TOKENS,
++                            "maximum": MAX_COMPACT_WINDOW_TOKENS,
++                            "description": (
++                                "Omit to keep the current setting; send JSON null to go "
++                                "back to Claude Code's own window. A session the task "
++                                "continues takes the change on its next run, or for a "
++                                "Claude Code terminal already running, when it next starts. "
++                                + _COMPACT_WINDOW_DESC
++                            ),
++                        },
+                         "max_retries": _MAX_RETRIES_PROPERTY,
+                         "overlap_mode": _OVERLAP_MODE_PROPERTY,
+                         "session_mode": {
+diff --git a/openapi.json b/openapi.json
+index ed05ad21b46d36ca93a2154ac6a55a66c28aee19..89bdfd467bbb44e6ffe50a1952965c599eefcb08 100644
+--- a/openapi.json
++++ b/openapi.json
+@@ -2768,6 +2768,20 @@
+             ],
+             "title": "Base Branch"
+           },
++          "compact_window_tokens": {
++            "anyOf": [
++              {
++                "format": "int64",
++                "maximum": 10000000.0,
++                "minimum": 100000.0,
++                "type": "integer"
++              },
++              {
++                "type": "null"
++              }
++            ],
++            "title": "Compact Window Tokens"
++          },
+           "execution_target": {
+             "default": "connected_host",
+             "title": "Execution Target",
+@@ -16960,6 +16974,20 @@
+             ],
+             "title": "Base Branch"
+           },
++          "compact_window_tokens": {
++            "anyOf": [
++              {
++                "format": "int64",
++                "maximum": 10000000.0,
++                "minimum": 100000.0,
++                "type": "integer"
++              },
++              {
++                "type": "null"
++              }
++            ],
++            "title": "Compact Window Tokens"
++          },
+           "execution_target": {
+             "anyOf": [
+               {
+diff --git a/tests/db/test_migration_scheduled_tasks.py b/tests/db/test_migration_scheduled_tasks.py
+index 835ec320ae936e792b22cc55ea0c3e6ffd557d06..3a29b1f43e0c976e49946f6955b89f9834ebe350 100644
+--- a/tests/db/test_migration_scheduled_tasks.py
++++ b/tests/db/test_migration_scheduled_tasks.py
+@@ -67,6 +67,8 @@ _RUN_SETTINGS_REVISION = "130b0e8d0e13"
+ _TIMER_KIND_MIGRATION = "omnigent.db.migrations.versions.bf30d7cbda61_allow_scheduled_task_timers"
+ _WORKFLOW_ID_REVISION = "47d3e8fc3e25"
+ _NOTIFICATIONS_REVISION = "8e1a06fad781"
++_COMPACT_WINDOW_PREVIOUS = "oe1a2b3c4d5f"
++_COMPACT_WINDOW_REVISION = "93ed3cb727b5"
+ _SCHEMA_PATHS = [
+     "migration",
+     "metadata",
+@@ -127,6 +129,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
+     assert columns["notifications"]["nullable"] is False
+     for name in ("max_retries", "overlap_mode"):
+         assert columns[name]["nullable"] is False
++    assert columns["compact_window_tokens"]["nullable"] is True
+     cols = set(columns)
+     assert cols == {
+         "workspace_id",
+@@ -142,6 +145,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
+         "permission_mode",
+         "mcp_services",
+         "max_cost_usd",
++        "compact_window_tokens",
+         "workspace",
+         "base_branch",
+         "execution_target",
+@@ -1335,6 +1339,38 @@ def test_scheduled_task_shares_downgrade_and_reupgrade(tmp_path: Path) -> None:
+     clear_engine_cache()
+ 
+ 
++def test_compact_window_downgrade_and_reupgrade(tmp_path: Path) -> None:
++    """The window column goes with a downgrade and comes back empty on re-upgrade."""
++    uri = f"sqlite:///{tmp_path / 'compact.db'}"
++    engine = get_or_create_engine(uri)
++    with engine.begin() as conn:
++        conn.execute(
++            sa.text(
++                "INSERT INTO scheduled_tasks (workspace_id, id, name, prompt, rrule, agent_id, "
++                "created_at, compact_window_tokens) VALUES (0, :id, 'n', 'p', 'FREQ=DAILY', "
++                ":agent, 1, 200000)"
++            ),
++            {"id": uuid4().bytes, "agent": uuid4().bytes},
++        )
++
++    config = _build_alembic_config(uri)
++    with engine.begin() as conn:
++        config.attributes["connection"] = conn
++        command.downgrade(config, _COMPACT_WINDOW_PREVIOUS)
++    columns = {c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")}
++    assert "compact_window_tokens" not in columns
++
++    with engine.begin() as conn:
++        config.attributes["connection"] = conn
++        command.upgrade(config, _COMPACT_WINDOW_REVISION)
++    with engine.connect() as conn:
++        windows = conn.execute(sa.text("SELECT compact_window_tokens FROM scheduled_tasks"))
++        assert windows.scalars().all() == [None]
++
++    engine.dispose()
++    clear_engine_cache()
++
++
+ def test_completed_state_downgrade_requires_live_connection() -> None:
+     config = _build_alembic_config("postgresql://")
+     config.output_buffer = StringIO()
+diff --git a/tests/harnesses/claude_native/test_claude_native_bridge.py b/tests/harnesses/claude_native/test_claude_native_bridge.py
+index 777ac8a486bb4289d9c24977d17ba9c27e8a18a5..f6cd58b46405891c9710ec481fc5a100dddcf75f 100644
+--- a/tests/harnesses/claude_native/test_claude_native_bridge.py
++++ b/tests/harnesses/claude_native/test_claude_native_bridge.py
+@@ -5024,6 +5024,26 @@ def test_augment_claude_args_keeps_auto_compaction_on(tmp_path: Path) -> None:
+     assert settings.get("autoCompactEnabled") is True
+ 
+ 
++@pytest.mark.parametrize("window", [None, 200_000])
++def test_augment_claude_args_sets_the_auto_compact_window(
++    tmp_path: Path, window: int | None
++) -> None:
++    """A session's compaction window becomes Claude Code's ``autoCompactWindow``.
++
++    Without one the sidecar leaves the key out, so Claude Code keeps its own window.
++    """
++    args = augment_claude_args(
++        (),
++        bridge_dir=tmp_path,
++        python_executable="/venv/bin/python",
++        auto_compact_window=window,
++    )
++
++    settings = _load_invocation_settings(args)
++    assert settings.get("autoCompactWindow") == window
++    assert settings.get("autoCompactEnabled") is True
++
++
+ # Omnigent tools Claude runs without its own prompt or auto-mode classifier: scheduled-task
+ # changes get Omnigent's human review, and a workflow run's timer and journal calls happen
+ # unattended.
+diff --git a/tests/inner/test_claude_sdk_executor.py b/tests/inner/test_claude_sdk_executor.py
+index ce58e8c757e337233cd9ab757691cb899cc8ac4d..149c9141f59c924afcb5ee34ec5f9cfe673cbdb9 100644
+--- a/tests/inner/test_claude_sdk_executor.py
++++ b/tests/inner/test_claude_sdk_executor.py
+@@ -12,6 +12,7 @@ import threading
+ import unittest
+ from pathlib import Path
+ from types import SimpleNamespace
++from typing import Any
+ from unittest.mock import AsyncMock, Mock, patch
+ 
+ import pytest
+@@ -8659,6 +8660,65 @@ async def test_effort_changes_rebuild_client_with_history(initial_effort, compac
+     assert [call.args[0] for call in close.await_args_list] == fake_sdk.created_clients[:2]
+ 
+ 
++@pytest.mark.asyncio
++async def test_compact_window_changes_rebuild_client_with_the_setting() -> None:
++    """A turn's compaction window reaches Claude Code's settings; a changed one relaunches it.
++
++    A turn that carries no window keeps the client's, so it doesn't relaunch.
++    """
++    from omnigent.claude_compact_window import AUTO_COMPACT_WINDOW_EXTRA
++    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
++    from omnigent.inner.executor import ExecutorConfig
++
++    def launched_window(client: Any) -> int | None:
++        settings = client.options.settings
++        return json.loads(settings).get("autoCompactWindow") if settings else None
++
++    fake_sdk = _make_recovery_fake_sdk()
++    executor = ClaudeSDKExecutor()
++    messages: list[dict[str, Any]] = []
++    turns: list[tuple[dict[str, Any], int | None]] = [
++        ({AUTO_COMPACT_WINDOW_EXTRA: 200_000}, 200_000),
++        ({}, 200_000),
++        ({AUTO_COMPACT_WINDOW_EXTRA: 200_000}, 200_000),
++        ({AUTO_COMPACT_WINDOW_EXTRA: 300_000}, 300_000),
++        ({AUTO_COMPACT_WINDOW_EXTRA: None}, None),
++    ]
++    with (
++        patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk),
++        patch.object(executor, "_force_close_client", new_callable=AsyncMock),
++    ):
++        for index, (extra, expected) in enumerate(turns):
++            messages.append(
++                {"role": "user", "content": f"question {index}", "session_id": "window"}
++            )
++            events = [
++                event
++                async for event in executor.run_turn(messages, [], "", ExecutorConfig(extra=extra))
++            ]
++            assert not [event for event in events if isinstance(event, ExecutorError)]
++            state = executor._clients["window"]
++            assert state.compact_window == expected
++            assert launched_window(state.client) == expected
++            messages.append({"role": "assistant", "content": f"answer {index}"})
++
++    assert len(fake_sdk.created_clients) == 3
++
++
++def test_auto_compact_window_joins_the_launch_settings() -> None:
++    from omnigent.inner.claude_sdk_executor import _with_auto_compact_window
++
++    assert _with_auto_compact_window(None, None) is None
++    assert _with_auto_compact_window('{"a":1}', None) == '{"a":1}'
++    assert json.loads(_with_auto_compact_window(None, 200_000) or "") == {
++        "autoCompactWindow": 200_000
++    }
++    assert json.loads(_with_auto_compact_window('{"a":1}', 200_000) or "") == {
++        "a": 1,
++        "autoCompactWindow": 200_000,
++    }
++
++
+ def test_tool_call_metadata_marks_only_omnigent_mcp_tools_as_dispatched() -> None:
+     """Only the in-process ``omnigent`` MCP server's tools come back for dispatch.
+ 
+diff --git a/tests/inner/test_databricks_executor.py b/tests/inner/test_databricks_executor.py
+index e8eb406acfd096ccf71e92dc55fe89d2ea5323fc..06e2aaab6487a525005055535f335d0ccfb0e723 100644
+--- a/tests/inner/test_databricks_executor.py
++++ b/tests/inner/test_databricks_executor.py
+@@ -555,10 +555,12 @@ class TestDatabricksExecutorConfig(unittest.TestCase):
+             client = FakeClient(chunks)
+             executor = DatabricksExecutor(client=client)
+ 
++            # A Claude compaction window rides every adapter turn and never reaches the API.
+             config = ExecutorConfig(
+                 model="claude-sonnet-4",
+                 temperature=0.7,
+                 max_tokens=2048,
++                extra={"auto_compact_window": None},
+             )
+             [
+                 e
+@@ -575,6 +577,7 @@ class TestDatabricksExecutorConfig(unittest.TestCase):
+             self.assertEqual(kwargs["temperature"], 0.7)
+             self.assertEqual(kwargs["max_tokens"], 2048)
+             self.assertTrue(kwargs["stream"])
++            self.assertNotIn("auto_compact_window", kwargs)
+ 
+         _run(_t())
+ 
+diff --git a/tests/inner/test_open_responses_sdk.py b/tests/inner/test_open_responses_sdk.py
+index c97670365d7b7f76b2a1cbfc4ed666663866c5ef..b1c122f6d81800eb82be52842bdf93bd047f2258 100644
+--- a/tests/inner/test_open_responses_sdk.py
++++ b/tests/inner/test_open_responses_sdk.py
+@@ -405,9 +405,12 @@ class TestOpenResponsesExecutor(unittest.TestCase):
+                     [{"role": "user", "content": "hello"}],
+                     [],
+                     "You are helpful.",
+-                    ExecutorConfig(model="gpt-5.3-codex"),
++                    # A Claude compaction window rides every adapter turn and never
++                    # reaches the API.
++                    ExecutorConfig(model="gpt-5.3-codex", extra={"auto_compact_window": None}),
+                 )
+             ]
++            self.assertNotIn("auto_compact_window", executor._client.responses.last_kwargs)
+             self.assertIsInstance(events[0], TextChunk)
+             self.assertEqual(events[0].text, "Hello ")
+             self.assertIsInstance(events[1], TextChunk)
+diff --git a/tests/runner/test_app_claude_native_launch_args.py b/tests/runner/test_app_claude_native_launch_args.py
+index 56c718bb7e4bf631eeec84ca3bf933588c77ea35..31e0528a1eb3062327194e2612c07e9caafc479f 100644
+--- a/tests/runner/test_app_claude_native_launch_args.py
++++ b/tests/runner/test_app_claude_native_launch_args.py
+@@ -932,6 +932,45 @@ async def test_legacy_claude_metadata_keeps_one_request_and_defaults(result: int
+         assert metadata == orchestration._ClaudeSessionLaunchMetadata()
+ 
+ 
++@pytest.mark.parametrize(
++    ("label", "expected"),
++    [("200000", 200_000), (None, None), ("50000", None), ("lots", None)],
++    ids=["set", "unset", "below-minimum", "not-a-number"],
++)
++async def test_claude_launch_metadata_reads_the_compaction_window(
++    label: str | None, expected: int | None
++) -> None:
++    """Both loaders read the session's compaction window, ignoring one Claude Code refuses."""
++    import httpx
++
++    from omnigent.runner.session_init_protocol import (
++        SESSION_INIT_PROTOCOL_VERSION,
++        RunnerSessionInitEnvelope,
++    )
++    from omnigent.stores.conversation_store import CLAUDE_COMPACT_WINDOW_LABEL_KEY
++
++    labels = {} if label is None else {CLAUDE_COMPACT_WINDOW_LABEL_KEY: label}
++    envelope = RunnerSessionInitEnvelope(
++        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
++        server_version="test",
++        session_id="conv_window",
++        agent_id="agent",
++        snapshot={"created_at": 0, "updated_at": 0, "labels": labels},
++    )
++    assert _claude_launch_metadata_from_envelope(envelope).compact_window == expected
++
++    def handler(request: httpx.Request) -> httpx.Response:
++        return httpx.Response(200, json={"labels": labels})
++
++    async with httpx.AsyncClient(
++        transport=httpx.MockTransport(handler), base_url="http://runner"
++    ) as client:
++        legacy = await _load_claude_launch_metadata(
++            server_client=client, session_id="conv_window", session_init=None
++        )
++    assert legacy.compact_window == expected
++
++
+ @pytest.mark.parametrize("labels", [None, {}, {"ordinary": "1"}, "invalid"])
+ def test_ordinary_launch_args_do_not_import_factory(
+     monkeypatch: pytest.MonkeyPatch, labels: object
+diff --git a/tests/runner/test_app_sessions_native_workflow_messages.py b/tests/runner/test_app_sessions_native_workflow_messages.py
+index fce5af2fa3c9be7dbd06ac0af9b5429c0be11560..c06285d7c8477e13d136d4b034989a33465b7751 100644
+--- a/tests/runner/test_app_sessions_native_workflow_messages.py
++++ b/tests/runner/test_app_sessions_native_workflow_messages.py
+@@ -1322,6 +1322,51 @@ async def test_forwarded_reasoning_effort_reaches_the_harness() -> None:
+     assert hc.posted_bodies[0].get("reasoning") == {"effort": "low"}
+ 
+ 
++@pytest.mark.asyncio
++async def test_forwarded_compaction_window_reaches_the_harness() -> None:
++    """The session's compaction window rides the forwarded message to the harness.
++
++    The harness body is built field by field, so the window must be threaded for
++    claude-sdk to set Claude Code's ``autoCompactWindow``. A message without the
++    field adds none, so the harness keeps the window it has.
++    """
++    hc = _ScriptedHarnessClient(
++        [
++            _sse({"type": "response.created", "response": {"id": "resp_1"}}),
++            _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
++        ]
++    )
++    pm = _FakeProcessManager(hc)
++    app = create_runner_app(
++        process_manager=pm,  # type: ignore[arg-type]
++        server_client=NullServerClient(),  # type: ignore[arg-type]
++    )
++    session = "ee1f2b3c4d5e6f708192a3b4c5d6e7f9"
++    window = [{"type": "compaction", "compact_threshold": 200000}]
++
++    async with _runner_client(app) as client:
++        for text, extra in (("hi", {"context_management": window}), ("again", {})):
++            hc.posted_bodies.clear()
++            resp = await client.post(
++                f"/v1/sessions/{session}/events",
++                json={
++                    "type": "message",
++                    "role": "user",
++                    "model": "test-agent",
++                    "content": [{"type": "input_text", "text": text}],
++                    "harness": "claude-sdk",
++                    **extra,
++                },
++            )
++            assert resp.status_code == 202
++            for _ in range(200):
++                if hc.posted_bodies:
++                    break
++                await asyncio.sleep(0.01)
++            assert hc.posted_bodies, f"harness never received {text!r}"
++            assert hc.posted_bodies[0].get("context_management") == extra.get("context_management")
++
++
+ @pytest.mark.asyncio
+ async def test_forwarded_reasoning_effort_keeps_codex_native_full_ladder(
+     monkeypatch: pytest.MonkeyPatch,
+diff --git a/tests/runner/test_scheduled_task_tool_dispatch.py b/tests/runner/test_scheduled_task_tool_dispatch.py
+index aa9c494e553e27c77bb0fca00600b1ea84db720a..617d8b4f90b83f59f34e37a6bd795ca470f90029 100644
+--- a/tests/runner/test_scheduled_task_tool_dispatch.py
++++ b/tests/runner/test_scheduled_task_tool_dispatch.py
+@@ -127,6 +127,7 @@ async def test_create_posts_payload() -> None:
+                 "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+                 "agent_id": "ag_1",
+                 "max_cost_usd": 2.5,
++                "compact_window_tokens": 200000,
+                 "workspace": "/repo",
+                 "host_id": "host_1",
+                 "project_id": "proj_1",
+@@ -149,6 +150,7 @@ async def test_create_posts_payload() -> None:
+         "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+         "agent_id": "ag_1",
+         "max_cost_usd": 2.5,
++        "compact_window_tokens": 200000,
+         "workspace": "/repo",
+         "host_id": "host_1",
+         "project_id": "proj_1",
+@@ -648,11 +650,11 @@ async def test_update_patches_by_id(placement: dict[str, str | None]) -> None:
+ 
+ 
+ @pytest.mark.asyncio
+-@pytest.mark.parametrize("max_cost_usd", [2.5, None])
++@pytest.mark.parametrize(("max_cost_usd", "compact_window_tokens"), [(2.5, 200000), (None, None)])
+ async def test_update_forwards_agent_switch_cost_cap_and_project(
+-    max_cost_usd: float | None,
++    max_cost_usd: float | None, compact_window_tokens: int | None
+ ) -> None:
+-    """``agent_id`` / ``max_cost_usd`` / ``project_id`` reach the PATCH instead of being dropped.
++    """Agent switches, cost caps, compaction windows and projects reach the PATCH.
+ 
+     The dispatch allowlist is what an agent's ``sys_scheduled_task_update`` call
+     actually travels through, so a field missing from it is silently ignored —
+@@ -664,6 +666,7 @@ async def test_update_forwards_agent_switch_cost_cap_and_project(
+         "scheduled_task_id": _TASK_ID,
+         "agent_id": "ag_pi",
+         "max_cost_usd": max_cost_usd,
++        "compact_window_tokens": compact_window_tokens,
+         "project_id": None,
+     }
+     jsonschema.validate(
+@@ -679,6 +682,7 @@ async def test_update_forwards_agent_switch_cost_cap_and_project(
+         **_REVIEW_FIELDS,
+         "agent_id": "ag_pi",
+         "max_cost_usd": max_cost_usd,
++        "compact_window_tokens": compact_window_tokens,
+         "project_id": None,
+     }
+ 
+diff --git a/tests/runtime/harnesses/test_executor_adapter.py b/tests/runtime/harnesses/test_executor_adapter.py
+index 4e0457ddc81def789290bc5ec2cbc408a8d1bbf1..bded9403dae37297ca46af548eff7cda4e7b13b9 100644
+--- a/tests/runtime/harnesses/test_executor_adapter.py
++++ b/tests/runtime/harnesses/test_executor_adapter.py
+@@ -2672,6 +2672,56 @@ async def test_executor_adapter_builds_config_from_request() -> None:
+     assert captured["model"] is None
+ 
+ 
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    ("context_management", "expected"),
++    [
++        (None, {}),
++        ([], {"auto_compact_window": None}),
++        (
++            [{"type": "compaction", "compact_threshold": 200000}],
++            {"auto_compact_window": 200000},
++        ),
++        ([{"type": "compaction", "compact_threshold": 5}], {"auto_compact_window": None}),
++    ],
++    ids=["absent", "cleared", "set", "refused"],
++)
++async def test_executor_adapter_passes_the_compaction_window(
++    context_management: list[dict[str, object]] | None, expected: dict[str, object]
++) -> None:
++    """A request's compaction entry reaches the executor; one without the field keeps it."""
++    import asyncio
++
++    from omnigent.inner.executor import Executor, ExecutorConfig, Message, ToolSpec, TurnComplete
++    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
++    from omnigent.runtime.harnesses._scaffold import TurnContext
++    from omnigent.server.schemas import CreateResponseRequest
++
++    captured: dict[str, object] = {}
++
++    class _CaptureExecutor(Executor):
++        async def run_turn(
++            self,
++            messages: list[Message],
++            tools: list[ToolSpec],
++            system_prompt: str,
++            config: ExecutorConfig | None = None,
++        ):
++            assert config is not None
++            captured.update(config.extra)
++            yield TurnComplete(response="ok")
++
++    adapter = ExecutorAdapter(executor_factory=lambda: _CaptureExecutor())
++    ctx = TurnContext(
++        response_id="resp_window", event_queue=asyncio.Queue(), cancelled=asyncio.Event()
++    )
++    request = CreateResponseRequest(
++        model="agent", input="hi", context_management=context_management
++    )
++    await adapter.run_turn(request, ctx)
++    assert captured == expected
++
++
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("outcome", ["complete", "cancelled", "error"])
+ async def test_turn_usage_keeps_its_connection_and_legacy_usage_clears_the_binding(
+diff --git a/tests/server/integration/test_scheduled_tasks_routes.py b/tests/server/integration/test_scheduled_tasks_routes.py
+index 81381d0cea0f54fda1e9d296de04debc19a50032..ebc68844088816d9cab0c16916ad2e82479d47de 100644
+--- a/tests/server/integration/test_scheduled_tasks_routes.py
++++ b/tests/server/integration/test_scheduled_tasks_routes.py
+@@ -2464,6 +2464,54 @@ async def test_update_changes_fields_and_validates_rrule(
+     assert deleted_state.status_code == 422, deleted_state.text
+ 
+ 
++async def test_compact_window_is_saved_changed_and_cleared(
++    auth_client: httpx.AsyncClient, db_uri: str
++) -> None:
++    """The window is optional, bounded, and a PATCH null clears it."""
++    _make_user(db_uri)
++    for bad in (99_999, 10_000_001, 200_000.5, "200000", True):
++        refused = await auth_client.post(
++            "/v1/scheduled-tasks",
++            json=_create_body(compact_window_tokens=bad),
++            headers=_headers(),
++        )
++        assert refused.status_code == 422, (bad, refused.text)
++
++    plain = (
++        await auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
++    ).json()
++    assert plain["compact_window_tokens"] is None
++
++    created = await auth_client.post(
++        "/v1/scheduled-tasks",
++        json=_create_body(compact_window_tokens=200_000),
++        headers=_headers(),
++    )
++    assert created.status_code == 200, created.text
++    task_id = created.json()["id"]
++    assert created.json()["compact_window_tokens"] == 200_000
++
++    path = f"/v1/scheduled-tasks/{task_id}"
++    untouched = await auth_client.patch(path, json={"name": "renamed"}, headers=_headers())
++    assert untouched.json()["compact_window_tokens"] == 200_000
++    changed = await auth_client.patch(
++        path, json={"compact_window_tokens": 300_000}, headers=_headers()
++    )
++    assert changed.status_code == 200, changed.text
++    assert changed.json()["compact_window_tokens"] == 300_000
++    too_small = await auth_client.patch(
++        path, json={"compact_window_tokens": 1}, headers=_headers()
++    )
++    assert too_small.status_code == 422, too_small.text
++    cleared = await auth_client.patch(
++        path, json={"compact_window_tokens": None}, headers=_headers()
++    )
++    assert cleared.status_code == 200, cleared.text
++    assert cleared.json()["compact_window_tokens"] is None
++    got = await auth_client.get(path, headers=_headers())
++    assert got.json()["compact_window_tokens"] is None
++
++
+ async def test_update_switches_the_bound_agent(
+     auth_client: httpx.AsyncClient, db_uri: str
+ ) -> None:
+diff --git a/tests/server/integration/test_session_orchestration.py b/tests/server/integration/test_session_orchestration.py
+index b144cabef4d8f103757b68887c146d3bf4ac87b6..c218638a455a6429f2f365543845ca969e02ab92 100644
+--- a/tests/server/integration/test_session_orchestration.py
++++ b/tests/server/integration/test_session_orchestration.py
+@@ -21,6 +21,7 @@ from omnigent.server.feature_flags import (
+ from omnigent.server.pull_request_viewers import OWNER_ONLY_CHANGES_MESSAGE
+ from omnigent.server.sharing_settings import write_peer_session_messaging_override
+ from omnigent.stores.conversation_store import (
++    CLAUDE_COMPACT_WINDOW_LABEL_KEY,
+     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+     CREATED_BY_SESSION_LABEL_KEY,
+     MUTED_LABEL_KEY,
+@@ -1741,7 +1742,13 @@ async def test_launches_from_a_run_tree_are_shared_with_the_automation_grantees(
+             auth_app.state.feature_flags.enabled_features - {Feature.SIBLING_SESSIONS}
+         )
+     task = _shared_automation(
+-        auth_app, db_uri, monkeypatch, source["agent_id"], ["bob", "carol"], notifications=False
++        auth_app,
++        db_uri,
++        monkeypatch,
++        source["agent_id"],
++        ["bob", "carol"],
++        notifications=False,
++        compact_window_tokens=200_000,
+     )
+     _as_run_session(db_uri, source["id"], task, ["bob", "carol"])
+     conversations = SqlAlchemyConversationStore(db_uri)
+@@ -1753,6 +1760,8 @@ async def test_launches_from_a_run_tree_are_shared_with_the_automation_grantees(
+         assert result.get("conversation_id"), result
+         worker = conversations.get_conversation(result["conversation_id"])
+         assert worker.labels[SCHEDULED_TASK_LAUNCH_LABEL_KEY] == task.id
++        # Every session the run's tree launches compacts at the automation's window.
++        assert worker.labels[CLAUDE_COMPACT_WINDOW_LABEL_KEY] == "200000"
+         # Notifications off mutes the sessions for the owner; grantees keep their own choice.
+         assert {
+             key: value for key, value in worker.labels.items() if key.startswith(MUTED_LABEL_KEY)
+@@ -1832,6 +1841,8 @@ async def test_a_launch_skips_grantees_who_can_no_longer_see_its_source(
+     assert worker.labels[SCHEDULED_TASK_LAUNCH_LABEL_KEY] == first.id
+     # Notifications are on by default, so the session isn't muted.
+     assert not any(key.startswith(MUTED_LABEL_KEY) for key in worker.labels)
++    # The automation sets no compaction window, so Claude Code keeps its own.
++    assert CLAUDE_COMPACT_WINDOW_LABEL_KEY not in worker.labels
+     assert _session_levels(db_uri, worker.id) == expected
+ 
+ 
+diff --git a/tests/server/integration/test_sessions_model_override.py b/tests/server/integration/test_sessions_model_override.py
+index b8d9036225b46e827c306d7c05409159b6a2ec9c..d626408c8892b12148bb95c740eaa692d4e7f2ab 100644
+--- a/tests/server/integration/test_sessions_model_override.py
++++ b/tests/server/integration/test_sessions_model_override.py
+@@ -606,6 +606,36 @@ async def test_runner_path_forwards_persisted_model_override(
+     )
+ 
+ 
++async def test_runner_path_forwards_the_compaction_window(
++    client: httpx.AsyncClient,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    """Every event carries the session's compaction window, an empty list once it is gone."""
++    from omnigent.runtime import get_conversation_store
++    from omnigent.stores.conversation_store import CLAUDE_COMPACT_WINDOW_LABEL_KEY
++
++    captured = _stub_runner_client(monkeypatch)
++    agent = await create_test_agent(client)
++    sid = (await _create_session(client, agent["id"]))["id"]
++    store = get_conversation_store()
++
++    async def send() -> Any:
++        resp = await client.post(
++            f"/v1/sessions/{sid}/events",
++            json={
++                "type": "message",
++                "data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
++            },
++        )
++        assert resp.status_code == 202, resp.text
++        return captured["body"].get("context_management")
++
++    store.set_labels(sid, {CLAUDE_COMPACT_WINDOW_LABEL_KEY: "200000"})
++    assert await send() == [{"type": "compaction", "compact_threshold": 200000}]
++    store.delete_label(sid, CLAUDE_COMPACT_WINDOW_LABEL_KEY)
++    assert await send() == []
++
++
+ async def test_create_time_model_override_forwards_on_first_event(
+     client: httpx.AsyncClient,
+     monkeypatch: pytest.MonkeyPatch,
+diff --git a/tests/server/scheduled/test_fire.py b/tests/server/scheduled/test_fire.py
+index b957e525d06b1439075892c98de5dc2bb00c485c..6a30d5bec90164672a74fad69bbb69c4e6035cd5 100644
+--- a/tests/server/scheduled/test_fire.py
++++ b/tests/server/scheduled/test_fire.py
+@@ -891,6 +891,15 @@ async def test_active_creates_session_grant_and_run(
+     assert any("last_run_conversation_id" in u for u in store.updates)
+ 
+ 
++@pytest.mark.parametrize("window", [None, 200_000])
++def test_a_compaction_window_reaches_each_new_session(window: int | None) -> None:
++    from omnigent.stores.conversation_store import CLAUDE_COMPACT_WINDOW_LABEL_KEY
++
++    labels = fire_mod._session_labels(_task(compact_window_tokens=window))
++
++    assert labels.get(CLAUDE_COMPACT_WINDOW_LABEL_KEY) == (None if window is None else str(window))
++
++
+ @pytest.mark.parametrize("user_id", [None, "alice@example.com"])
+ @pytest.mark.parametrize("notifications", [True, False])
+ def test_notifications_off_mutes_each_new_session_for_its_owner(
+@@ -3134,6 +3143,62 @@ async def test_continue_sends_the_prompt_into_the_session(
+     assert not any(key.startswith(MUTED_LABEL_KEY) for labels in written for key in labels)
+ 
+ 
++class _LabelRecordingStore(_ExistingConversationStore):
++    """Records every write of the compaction label, in order."""
++
++    def __init__(self, *conversations: _FakeConversation) -> None:
++        super().__init__(*conversations)
++        self.window_writes: list[str | None] = []
++
++    def set_labels(self, conversation_id: str, labels: dict[str, str]) -> None:
++        from omnigent.stores.conversation_store import CLAUDE_COMPACT_WINDOW_LABEL_KEY
++
++        super().set_labels(conversation_id, labels)
++        if CLAUDE_COMPACT_WINDOW_LABEL_KEY in labels:
++            self.window_writes.append(labels[CLAUDE_COMPACT_WINDOW_LABEL_KEY])
++
++    def delete_label(self, conversation_id: str, key: str) -> None:
++        from omnigent.stores.conversation_store import CLAUDE_COMPACT_WINDOW_LABEL_KEY
++
++        if key == CLAUDE_COMPACT_WINDOW_LABEL_KEY:
++            self.window_writes.append(None)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    ("kind", "saved", "window", "writes"),
++    [
++        ("automation", None, 200_000, ["200000"]),
++        ("automation", "200000", 300_000, ["300000"]),
++        ("automation", "200000", None, [None]),
++        ("automation", "200000", 200_000, []),
++        ("automation", None, None, []),
++        # A reminder wakes the session without owning its settings.
++        ("reminder", "200000", None, []),
++    ],
++    ids=["set", "changed", "cleared", "unchanged", "never-set", "reminder"],
++)
++async def test_continue_gives_the_session_the_current_compaction_window(
++    kind: str, saved: str | None, window: int | None, writes: list[str | None]
++) -> None:
++    from omnigent.stores.conversation_store import CLAUDE_COMPACT_WINDOW_LABEL_KEY
++
++    session = _continued_session()
++    if saved is not None:
++        session.labels = {**session.labels, CLAUDE_COMPACT_WINDOW_LABEL_KEY: saved}
++    conv_store = _LabelRecordingStore(session)
++    store = FakeScheduledTaskStore(
++        rows={"task_1": _continuing_task(kind=kind, compact_window_tokens=window)}
++    )
++
++    launched = await _fire_once(_deps(store, conversation_store=conv_store))
++
++    assert [conv.id for conv in launched] == ["conv_prev"]
++    assert conv_store.window_writes == writes
++    expected = saved if kind != "automation" else (None if window is None else str(window))
++    assert launched[0].labels.get(CLAUDE_COMPACT_WINDOW_LABEL_KEY) == expected
++
++
+ @pytest.mark.asyncio
+ async def test_continue_without_a_session_creates_one_and_keeps_it() -> None:
+     conv_store = FakeConversationStore()
+diff --git a/tests/stores/test_scheduled_task_store.py b/tests/stores/test_scheduled_task_store.py
+index 9aabe05b9f7e6bc04805d6efec415d809034981e..1e07f5c0a0f30d59a54d9a9bcee99bd4bd8b3e6a 100644
+--- a/tests/stores/test_scheduled_task_store.py
++++ b/tests/stores/test_scheduled_task_store.py
+@@ -374,6 +374,28 @@ def test_workflow_id_round_trips_and_clears(store: SqlAlchemyScheduledTaskStore)
+     assert cleared is not None and cleared.workflow_id is None
+ 
+ 
++def test_compact_window_round_trips_and_clears(store: SqlAlchemyScheduledTaskStore) -> None:
++    """The compaction window reads back, stays unless updated, and clears to None."""
++    created = store.create(
++        scheduled_task_id=_uid("st_cw"),
++        name="n",
++        prompt="p",
++        rrule="FREQ=DAILY",
++        user_id="u",
++        agent_id=_uid("ag"),
++        timezone="UTC",
++        compact_window_tokens=200_000,
++    )
++    assert created.compact_window_tokens == 200_000
++    renamed = store.update(_uid("st_cw"), name="renamed")
++    assert renamed is not None and renamed.compact_window_tokens == 200_000
++    changed = store.update(_uid("st_cw"), compact_window_tokens=300_000)
++    assert changed is not None and changed.compact_window_tokens == 300_000
++    cleared = store.update(_uid("st_cw"), compact_window_tokens=None)
++    assert cleared is not None and cleared.compact_window_tokens is None
++    assert store.get(_uid("st_cw")).compact_window_tokens is None
++
++
+ def test_update_state_reads_back(store: SqlAlchemyScheduledTaskStore) -> None:
+     """Updating ``state`` to ``paused`` reads back ``paused``."""
+     store.create(
+diff --git a/tests/test_claude_compact_window.py b/tests/test_claude_compact_window.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7e56b9d931202ee9c23089844336dcc4c2e9b7c9
+--- /dev/null
++++ b/tests/test_claude_compact_window.py
+@@ -0,0 +1,51 @@
++"""Tests for reading and carrying a session's Claude Code compaction window."""
++
++from __future__ import annotations
++
++import pytest
++
++from omnigent.claude_compact_window import (
++    compact_window_from_context_management,
++    compact_window_from_labels,
++    compaction_context_management,
++    valid_compact_window,
++)
++from omnigent.stores.conversation_store import CLAUDE_COMPACT_WINDOW_LABEL_KEY
++
++
++@pytest.mark.parametrize(
++    ("value", "expected"),
++    [
++        (200_000, 200_000),
++        ("200000", 200_000),
++        (" 100000 ", 100_000),
++        (10_000_000, 10_000_000),
++        (99_999, None),
++        (10_000_001, None),
++        ("2e5", None),
++        ("\u00b2", None),
++        ("\u0662\u0660\u0660\u0660\u0660\u0660", None),
++        ("2" * 5000, None),
++        ("", None),
++        ("-200000", None),
++        (200_000.0, None),
++        (True, None),
++        (None, None),
++    ],
++)
++def test_valid_compact_window(value: object, expected: int | None) -> None:
++    assert valid_compact_window(value) == expected
++
++
++def test_labels_and_context_management_round_trip() -> None:
++    labels = {CLAUDE_COMPACT_WINDOW_LABEL_KEY: "250000"}
++    window = compact_window_from_labels(labels)
++    assert window == 250_000
++    assert compact_window_from_context_management(compaction_context_management(window)) == window
++    assert compact_window_from_labels({}) is None
++    assert compact_window_from_labels(None) is None
++    assert compaction_context_management(None) == []
++    assert compact_window_from_context_management([]) is None
++    assert compact_window_from_context_management(None) is None
++    # Other strategies are not a compaction window.
++    assert compact_window_from_context_management([{"type": "other", "limit": 300_000}]) is None
+diff --git a/web/src/components/scheduled/AutomationCompactWindowField.test.tsx b/web/src/components/scheduled/AutomationCompactWindowField.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7de693e47cd906e568a6b71a23480631da634a1
+--- /dev/null
++++ b/web/src/components/scheduled/AutomationCompactWindowField.test.tsx
+@@ -0,0 +1,49 @@
++import { fireEvent, render, screen } from "@testing-library/react";
++import { describe, expect, it, vi } from "vitest";
++
++import {
++  AutomationCompactWindowField,
++  COMPACT_WINDOW_HELP,
++  parseCompactWindow,
++} from "./AutomationCompactWindowField";
++
++describe("parseCompactWindow", () => {
++  it.each([
++    ["", null],
++    ["   ", null],
++    ["200000", 200_000],
++    ["200,000", 200_000],
++    ["200k", 200_000],
++    [" 1000K ", 1_000_000],
++    ["100000", 100_000],
++    ["10000000", 10_000_000],
++  ])("reads %j", (text, expected) => {
++    expect(parseCompactWindow(text)).toBe(expected);
++  });
++
++  it.each(["99999", "99k", "10000001", "1.5k", "abc", "-200000", "200m"])("rejects %j", (text) => {
++    expect(parseCompactWindow(text)).toBeUndefined();
++  });
++});
++
++describe("AutomationCompactWindowField", () => {
++  it("shows the cost and compaction trade-off and reports edits", () => {
++    const onChange = vi.fn();
++    render(<AutomationCompactWindowField value="" onChange={onChange} invalid={false} />);
++
++    const input = screen.getByLabelText("Compact context at (tokens)");
++    expect(input).toHaveAccessibleDescription(COMPACT_WINDOW_HELP);
++    expect(input).toHaveAttribute("placeholder", "Claude default");
++
++    fireEvent.change(input, { target: { value: "200k" } });
++    expect(onChange).toHaveBeenCalledWith("200k");
++  });
++
++  it("marks an invalid value", () => {
++    render(<AutomationCompactWindowField value="5" onChange={() => {}} invalid />);
++    expect(screen.getByLabelText("Compact context at (tokens)")).toHaveAttribute(
++      "aria-invalid",
++      "true",
++    );
++  });
++});
+diff --git a/web/src/components/scheduled/AutomationCompactWindowField.tsx b/web/src/components/scheduled/AutomationCompactWindowField.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..3e397831e871a59eb1c0dab0c542c8f9689877b1
+--- /dev/null
++++ b/web/src/components/scheduled/AutomationCompactWindowField.tsx
+@@ -0,0 +1,59 @@
++import { Input } from "@/components/ui/input";
++import { MAX_COMPACT_WINDOW_TOKENS, MIN_COMPACT_WINDOW_TOKENS } from "@/lib/scheduledTasksApi";
++
++export const COMPACT_WINDOW_HELP =
++  "Claude sessions only. Claude Code compacts the context once it reaches this many tokens instead of near the model's full window, so long runs cost less per turn but compact, and lose detail, more often. Leave blank for Claude's default.";
++export const COMPACT_WINDOW_INVALID = `Enter a whole number of tokens from ${MIN_COMPACT_WINDOW_TOKENS.toLocaleString("en-US")} to ${MAX_COMPACT_WINDOW_TOKENS.toLocaleString("en-US")}, such as 200000 or 200k, or leave it blank.`;
++
++/**
++ * The window the field's text names: `null` when blank, tokens for `200000`,
++ * `200,000` or `200k`, and `undefined` for anything else or a size out of range.
++ */
++export function parseCompactWindow(text: string): number | null | undefined {
++  const compact = text
++    .trim()
++    .replace(/[,_\s]/g, "")
++    .toLowerCase();
++  if (compact === "") return null;
++  const match = /^(\d+)(k?)$/.exec(compact);
++  if (match === null) return undefined;
++  const tokens = Number(match[1]) * (match[2] === "k" ? 1000 : 1);
++  if (tokens < MIN_COMPACT_WINDOW_TOKENS || tokens > MAX_COMPACT_WINDOW_TOKENS) return undefined;
++  return tokens;
++}
++
++interface AutomationCompactWindowFieldProps {
++  value: string;
++  onChange: (value: string) => void;
++  invalid: boolean;
++}
++
++/** Advanced-settings row for the Claude Code auto-compact window of an automation's sessions. */
++export function AutomationCompactWindowField({
++  value,
++  onChange,
++  invalid,
++}: AutomationCompactWindowFieldProps) {
++  return (
++    <div className="py-px" data-testid="task-compact-window-field">
++      <div className="flex min-h-9 items-center justify-between gap-4">
++        <label htmlFor="task-compact-window" className="text-ui text-muted-foreground">
++          Compact context at (tokens)
++        </label>
++        <Input
++          id="task-compact-window"
++          inputMode="numeric"
++          placeholder="Claude default"
++          className="h-9! min-h-9! w-32 border-transparent py-2 pr-8 pl-2.5 text-right text-ui leading-5 font-normal shadow-none hover:bg-muted focus-visible:border-transparent focus-visible:bg-muted focus-visible:ring-0"
++          value={value}
++          onChange={(event) => onChange(event.target.value)}
++          aria-invalid={invalid}
++          aria-describedby="task-compact-window-help"
++        />
++      </div>
++      <p id="task-compact-window-help" className="pb-1 text-xs text-muted-foreground">
++        {COMPACT_WINDOW_HELP}
++      </p>
++    </div>
++  );
++}
+diff --git a/web/src/components/scheduled/CreateScheduledTaskDialog.test.tsx b/web/src/components/scheduled/CreateScheduledTaskDialog.test.tsx
+index e8064c58e74313a7d09530b2b6bcc6065c7c6962..876e52d901fa71dfbe6138b58774e0924ebce97b 100644
+--- a/web/src/components/scheduled/CreateScheduledTaskDialog.test.tsx
++++ b/web/src/components/scheduled/CreateScheduledTaskDialog.test.tsx
+@@ -584,6 +584,55 @@ describe("cost limit", () => {
+   });
+ });
+ 
++describe("compaction window", () => {
++  const label = "Compact context at (tokens)";
++
++  it.each([
++    ["", undefined],
++    ["200k", 200000],
++  ])("creates with an optional window (%s)", async (value, expected) => {
++    renderDialog();
++    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
++    fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
++      target: { value: "Review new issues" },
++    });
++    fireEvent.change(screen.getByLabelText(label), { target: { value } });
++    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
++    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
++    expect(mutateAsync.mock.calls[0][0].compactWindowTokens).toBe(expected);
++  });
++
++  it.each([
++    ["200000", undefined],
++    ["300000", 300000],
++    ["", null],
++  ])("preserves, changes, or clears a saved window (%s)", async (value, expected) => {
++    render(
++      <CreateScheduledTaskDialog
++        open
++        onOpenChange={vi.fn()}
++        editingTask={scheduledTask({ compactWindowTokens: 200000 })}
++      />,
++    );
++    const field = screen.getByLabelText(label);
++    expect(field).toHaveValue("200000");
++    fireEvent.change(field, { target: { value } });
++    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
++    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
++    const input = updateMutateAsync.mock.calls[0][0].input;
++    if (expected === undefined) expect(input).not.toHaveProperty("compactWindowTokens");
++    else expect(input.compactWindowTokens).toBe(expected);
++  });
++
++  it("blocks saving a window below the minimum", () => {
++    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={scheduledTask()} />);
++    const submit = screen.getByTestId("create-scheduled-task-submit");
++    fireEvent.change(screen.getByLabelText(label), { target: { value: "50000" } });
++    expect(submit).toBeDisabled();
++    expect(screen.getByRole("alert")).toHaveTextContent("Enter a whole number of tokens");
++  });
++});
++
+ describe("notifications", () => {
+   const supportsNotifications = { info: { scheduled_task_notifications: true } };
+ 
+diff --git a/web/src/components/scheduled/CreateScheduledTaskDialog.tsx b/web/src/components/scheduled/CreateScheduledTaskDialog.tsx
+index 44dc520a202fefe862c522b11b53bdd4edf8a00a..a9449dffec75eff4eff35d89a00e1b21a37e105c 100644
+--- a/web/src/components/scheduled/CreateScheduledTaskDialog.tsx
++++ b/web/src/components/scheduled/CreateScheduledTaskDialog.tsx
+@@ -57,6 +57,11 @@ import { ComposerHarnessTrigger } from "@/components/composer/ComposerControls";
+ import { PickerSectionHeader } from "@/components/composer/HarnessMenuRow";
+ import { AutomationOverlapField } from "@/components/scheduled/AutomationOverlapField";
+ import { AutomationRetryField } from "@/components/scheduled/AutomationRetryField";
++import {
++  AutomationCompactWindowField,
++  COMPACT_WINDOW_INVALID,
++  parseCompactWindow,
++} from "@/components/scheduled/AutomationCompactWindowField";
+ import {
+   TriggerTemplateFields,
+   type TriggerMcpService,
+@@ -427,6 +432,7 @@ function ScheduledTaskDialogContent({
+   const [schedule, setSchedule] = useState<ScheduleModel>(DEFAULT_SCHEDULE_MODEL);
+   const [timezone, setTimezone] = useState(localTimezone);
+   const [costLimit, setCostLimit] = useState("");
++  const [compactWindow, setCompactWindow] = useState("");
+ 
+   // Empty overrides use the agent's configured defaults when a run starts.
+   const [pickedAgentId, setPickedAgentId] = useState<string | null>(null);
+@@ -731,6 +737,9 @@ function ScheduledTaskDialogContent({
+       setSystemPrompt(parts.systemPrompt);
+       setTimezone(editingTask?.timezone ?? localTimezone());
+       setCostLimit(editingTask?.maxCostUsd == null ? "" : String(editingTask.maxCostUsd));
++      setCompactWindow(
++        editingTask?.compactWindowTokens == null ? "" : String(editingTask.compactWindowTokens),
++      );
+       setMaxRetries(editingTask ? (editingTask.maxRetries ?? 0) : DEFAULT_SCHEDULED_TASK_RETRIES);
+       setOverlapMode(editingTask?.overlapMode ?? "allow");
+       if (editingTask) {
+@@ -1653,6 +1662,8 @@ function ScheduledTaskDialogContent({
+         };
+   const maxCostUsd = costLimit.trim() === "" ? null : Number(costLimit);
+   const costLimitInvalid = maxCostUsd !== null && (!Number.isFinite(maxCostUsd) || maxCostUsd <= 0);
++  const compactWindowTokens = parseCompactWindow(compactWindow);
++  const compactWindowInvalid = compactWindowTokens === undefined;
+   const missingInstructions =
+     !startsFromSession &&
+     (effectivePrompt.trim() === "" || (trigger === null && withWorkflow(prompt).trim() === ""));
+@@ -1689,6 +1700,7 @@ function ScheduledTaskDialogContent({
+     scheduleInAdvanced && scheduleReason,
+     workspaceWithoutHost && "Pick a host before pinning a workspace.",
+     costLimitInvalid && "Enter a cost limit greater than zero, or leave it blank.",
++    compactWindowInvalid && COMPACT_WINDOW_INVALID,
+     pollingBlockedReason,
+     workerSettings !== null && workerHarnessSettings.blockedReason,
+   ];
+@@ -1704,6 +1716,7 @@ function ScheduledTaskDialogContent({
+           (!recurrenceValid || scheduleUnsupported || unsupportedByScheduler)))) ||
+       workspaceWithoutHost ||
+       costLimitInvalid ||
++      compactWindowInvalid ||
+       Boolean(pollingBlockedReason) ||
+       (workerSettings !== null && Boolean(workerHarnessSettings.blockedReason)) ||
+       (!isEdit && agents !== undefined && effectiveAgentId === null) ||
+@@ -1885,6 +1898,10 @@ function ScheduledTaskDialogContent({
+         rrule: editingTask?.rrule && scheduleUnchanged ? editingTask.rrule : buildRRule(schedule),
+         timezone,
+         ...(maxCostUsd !== (editingTask?.maxCostUsd ?? null) ? { maxCostUsd } : {}),
++        ...(compactWindowTokens !== undefined &&
++        compactWindowTokens !== (editingTask?.compactWindowTokens ?? null)
++          ? { compactWindowTokens }
++          : {}),
+         ...(sendsRetries ? { maxRetries: retriesShown ? maxRetries : 0 } : {}),
+         ...(overlapShown && overlapMode !== (editingTask?.overlapMode ?? "allow")
+           ? { overlapMode }
+@@ -2994,6 +3011,11 @@ function ScheduledTaskDialogContent({
+                               {AUTOMATION_COST_LIMIT_HELP}
+                             </span>
+                           </div>
++                          <AutomationCompactWindowField
++                            value={compactWindow}
++                            onChange={setCompactWindow}
++                            invalid={compactWindowInvalid}
++                          />
+                         </div>
+ 
+                         <WorkspacePickerDialog
+@@ -3013,6 +3035,11 @@ function ScheduledTaskDialogContent({
+                               Enter a cost limit greater than zero, or leave it blank.
+                             </p>
+                           )}
++                          {compactWindowInvalid && (
++                            <p role="alert" className="text-sm text-destructive">
++                              {COMPACT_WINDOW_INVALID}
++                            </p>
++                          )}
+                           {!sandboxMode && selectedHost?.status === "offline" && (
+                             <p className="text-sm text-muted-foreground">
+                               This host is offline. Runs fail until it reconnects.
+diff --git a/web/src/lib/scheduledTasksApi.test.ts b/web/src/lib/scheduledTasksApi.test.ts
+index 291ab06c1a74bd454e8a234f9174a49869f55548..e0df0566181a1dd8d50a7cba2f4fc8918dca7e94 100644
+--- a/web/src/lib/scheduledTasksApi.test.ts
++++ b/web/src/lib/scheduledTasksApi.test.ts
+@@ -139,6 +139,11 @@ describe("getScheduledTask", () => {
+     expect((await getScheduledTask("st_1")).maxCostUsd).toBe(maxCostUsd ?? null);
+   });
+ 
++  it.each([undefined, null, 200000])("reads the compaction window (%s)", async (tokens) => {
++    fetchMock.mockResolvedValueOnce(mockResponse({ ...TASK_WIRE, compact_window_tokens: tokens }));
++    expect((await getScheduledTask("st_1")).compactWindowTokens).toBe(tokens ?? null);
++  });
++
+   it("reads the retry count and overlap mode, defaulting to none on older servers", async () => {
+     fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
+     fetchMock.mockResolvedValueOnce(
+@@ -351,6 +356,23 @@ describe("createScheduledTask", () => {
+     else expect(body.max_cost_usd).toBe(maxCostUsd);
+   });
+ 
++  it.each([undefined, null, 200000])(
++    "sends a compaction window only when set (%s)",
++    async (tokens) => {
++      fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
++      await createScheduledTask({
++        name: "Nightly review",
++        prompt: "Review new issues",
++        rrule: "FREQ=DAILY",
++        agentId: "ag_1",
++        compactWindowTokens: tokens,
++      });
++      const body = JSON.parse(fetchMock.mock.calls[0][1].body);
++      if (tokens == null) expect(body).not.toHaveProperty("compact_window_tokens");
++      else expect(body.compact_window_tokens).toBe(tokens);
++    },
++  );
++
+   it("sends the retry count whenever one is given, and only then", async () => {
+     const base = { name: "n", prompt: "p", rrule: "FREQ=DAILY", agentId: "ag_1" };
+     fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
+@@ -538,6 +560,17 @@ describe("updateScheduledTask", () => {
+     },
+   );
+ 
++  it.each([undefined, null, 200000])(
++    "preserves, clears, or sets the compaction window (%s)",
++    async (tokens) => {
++      fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
++      await updateScheduledTask("st_1", { compactWindowTokens: tokens });
++      expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual(
++        tokens === undefined ? {} : { compact_window_tokens: tokens },
++      );
++    },
++  );
++
+   it("PATCHes only the fields present in the input", async () => {
+     fetchMock.mockResolvedValueOnce(mockResponse({ ...TASK_WIRE, state: "paused" }));
+     const updated = await updateScheduledTask("st_1", { state: "paused" });
+diff --git a/web/src/lib/scheduledTasksApi.ts b/web/src/lib/scheduledTasksApi.ts
+index a9a670392fe654119a15a1d72d0722a30c6d6260..945d6f1dee86ec2229c80b6519df28f61dcf7a28 100644
+--- a/web/src/lib/scheduledTasksApi.ts
++++ b/web/src/lib/scheduledTasksApi.ts
+@@ -20,6 +20,9 @@ export const RANDOM_WORKTREE_BASE_REF = "HEAD";
+ 
+ /** The most retries an automation can have, and how many a new one starts with, as on the server. */
+ export const MAX_SCHEDULED_TASK_RETRIES = 5;
++/** Bounds of an automation's Claude Code auto-compact window, in tokens (the server's). */
++export const MIN_COMPACT_WINDOW_TOKENS = 100_000;
++export const MAX_COMPACT_WINDOW_TOKENS = 10_000_000;
+ export const DEFAULT_SCHEDULED_TASK_RETRIES = 2;
+ 
+ /** What a due run does while the previous run is still going. */
+@@ -76,6 +79,8 @@ export interface ScheduledTask {
+   permissionMode: string | null;
+   /** Per-run cost limit in USD; null/absent adds no automation-specific cap. */
+   maxCostUsd?: number | null;
++  /** Tokens at which Claude Code compacts the automation's Claude sessions; null keeps its own. */
++  compactWindowTokens?: number | null;
+   /** Whether new run sessions, and sessions runs launch, notify the owner; false mutes them. */
+   notifications?: boolean;
+   /** Retries of a run whose startup failed before its prompt reached the agent; 0 never retries. */
+@@ -220,6 +225,8 @@ export interface CreateScheduledTaskInput {
+   permissionMode?: string | null;
+   /** Optional per-run cost limit in USD; omit for no automation-specific cap. */
+   maxCostUsd?: number | null;
++  /** Optional Claude Code auto-compact window in tokens; omit for Claude Code's own. */
++  compactWindowTokens?: number | null;
+   /** False mutes the sessions runs start for the owner; omit to keep notifications on. */
+   notifications?: boolean;
+   /**
+@@ -277,6 +284,8 @@ export interface UpdateScheduledTaskInput {
+   permissionMode?: string | null;
+   /** Omit to preserve the cost limit; null removes it for future runs. */
+   maxCostUsd?: number | null;
++  /** Omit to preserve the compaction window; null returns to Claude Code's own. */
++  compactWindowTokens?: number | null;
+   /** Applies to sessions started afterward; existing sessions keep their mute preference. */
+   notifications?: boolean;
+   maxRetries?: number;
+@@ -320,6 +329,8 @@ interface ScheduledTaskWire {
+   reasoning_effort: string | null;
+   permission_mode: string | null;
+   max_cost_usd?: number | null;
++  // Absent on servers that predate the compaction window.
++  compact_window_tokens?: number | null;
+   // Absent on servers that predate the automation notifications setting.
+   notifications?: boolean;
+   // Absent on servers that predate retries.
+@@ -426,6 +437,7 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
+     reasoningEffort: wire.reasoning_effort,
+     permissionMode: wire.permission_mode,
+     maxCostUsd: wire.max_cost_usd ?? null,
++    compactWindowTokens: wire.compact_window_tokens ?? null,
+     notifications: wire.notifications !== false,
+     maxRetries: wire.max_retries ?? 0,
+     overlapMode: wire.overlap_mode ?? "allow",
+@@ -730,6 +742,7 @@ export async function createScheduledTask(input: CreateScheduledTaskInput): Prom
+   if (input.reasoningEffort != null) body.reasoning_effort = input.reasoningEffort;
+   if (input.permissionMode != null) body.permission_mode = input.permissionMode;
+   if (input.maxCostUsd != null) body.max_cost_usd = input.maxCostUsd;
++  if (input.compactWindowTokens != null) body.compact_window_tokens = input.compactWindowTokens;
+   if (input.notifications === false) body.notifications = false;
+   // Sent whenever it is given, 0 included, so the server doesn't pick its own default.
+   if (input.maxRetries !== undefined) body.max_retries = input.maxRetries;
+@@ -828,6 +841,9 @@ export async function updateScheduledTask(
+   if (input.reasoningEffort !== undefined) body.reasoning_effort = input.reasoningEffort;
+   if (input.permissionMode !== undefined) body.permission_mode = input.permissionMode;
+   if (input.maxCostUsd !== undefined) body.max_cost_usd = input.maxCostUsd;
++  if (input.compactWindowTokens !== undefined) {
++    body.compact_window_tokens = input.compactWindowTokens;
++  }
+   if (input.notifications !== undefined) body.notifications = input.notifications;
+   if (input.maxRetries !== undefined) body.max_retries = input.maxRetries;
+   if (input.overlapMode !== undefined) body.overlap_mode = input.overlapMode;
+diff --git a/web/src/pages/TaskDetailPage.tsx b/web/src/pages/TaskDetailPage.tsx
+index 990e2fe8f9c60d76282103ee46b24bb6fbe50c34..e4c36d99cb1ef67efbe91949e4e526c26ae70944 100644
+--- a/web/src/pages/TaskDetailPage.tsx
++++ b/web/src/pages/TaskDetailPage.tsx
+@@ -818,6 +818,13 @@ function TaskDetailContent({
+               value={task.maxCostUsd == null ? "No limit" : formatSessionCostUsd(task.maxCostUsd)}
+               testId="task-detail-cost-limit"
+             />
++            {task.compactWindowTokens != null && (
++              <ConfigField
++                label="Compact context at"
++                value={`${task.compactWindowTokens.toLocaleString("en-US")} tokens`}
++                testId="task-detail-compact-window"
++              />
++            )}
+             {(task.maxRetries ?? 0) > 0 && (
+               <ConfigField
+                 label="Retries"
