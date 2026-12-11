@@ -555,10 +555,12 @@ class TestDatabricksExecutorConfig(unittest.TestCase):
             client = FakeClient(chunks)
             executor = DatabricksExecutor(client=client)
 
+            # A Claude compaction window rides every adapter turn and never reaches the API.
             config = ExecutorConfig(
                 model="claude-sonnet-4",
                 temperature=0.7,
                 max_tokens=2048,
+                extra={"auto_compact_window": None},
             )
             [
                 e
@@ -575,6 +577,7 @@ class TestDatabricksExecutorConfig(unittest.TestCase):
             self.assertEqual(kwargs["temperature"], 0.7)
             self.assertEqual(kwargs["max_tokens"], 2048)
             self.assertTrue(kwargs["stream"])
+            self.assertNotIn("auto_compact_window", kwargs)
 
         _run(_t())
 
