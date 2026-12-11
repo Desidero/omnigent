@@ -25,16 +25,33 @@ from starlette.routing import Route
 
 from omnigent.cli_auth import DATABRICKS_ORG_ID_HEADER
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.harnesses.antigravity_native.credentials import databricks_token_source
+from omnigent.harnesses.antigravity_native.credentials import (
+    DATABRICKS_PROFILE_ENV,
+    databricks_token_source,
+)
 from omnigent.inner.credential_proxy import DatabricksProfileTokenProvider
-from omnigent.models.databricks_model_discovery import discover_databricks_gemini_models
+from omnigent.models.databricks_model_discovery import (
+    _natural_model_key,
+    discover_databricks_gemini_models,
+)
 from omnigent.onboarding.gemini_gateway import GEMINI_BASE_URL_ENV
 from omnigent.util.uvicorn_server import NoSignalServer
 
 _logger = logging.getLogger(__name__)
-PROFILE_ENV = "OMNIGENT_AGY_DATABRICKS_PROFILE"
+PROFILE_ENV = DATABRICKS_PROFILE_ENV
 _GENERATE_PATH = re.compile(r"/v1beta/models/([^/:]+):(generateContent|streamGenerateContent)$")
 _RESPONSE_HEADERS = {"content-type", "content-encoding", "content-length"}
+# agy's enterprise gateway mode offers Auto mode, which its Gemini API-key mode does not.
+_GATEWAY_ENV_PREFIX = "AGY_LLM_GATEWAY_"
+GATEWAY_URL_ENV = "AGY_LLM_GATEWAY_URL"
+GATEWAY_API_KEY_ENV = "AGY_LLM_GATEWAY_API_KEY"
+GATEWAY_MODELS_ENV = "AGY_LLM_GATEWAY_MODELS"
+# Each tier agy uses for background work, and the model kinds it takes, best first.
+GATEWAY_TIER_ENVS: dict[str, tuple[str, ...]] = {
+    "AGY_LLM_GATEWAY_TIER_PRO": ("pro", "flash", "flash-lite"),
+    "AGY_LLM_GATEWAY_TIER_FLASH": ("flash", "flash-lite", "pro"),
+    "AGY_LLM_GATEWAY_TIER_FLASH_LITE": ("flash-lite", "flash", "pro"),
+}
 
 
 def wrap_agy_gateway_launch(argv: list[str], env: dict[str, str]) -> list[str]:
@@ -64,6 +81,58 @@ def resolve_model(model: str, available: Iterable[str]) -> str:
     return matches[0]
 
 
+def agy_model_name(model: str) -> str:
+    """Spell a served model as agy does: ``system.ai.gemini-3-8-flash`` → ``gemini-3.8-flash``."""
+    bare = model.lower().removeprefix("system.ai.").removeprefix("databricks-")
+    return re.sub(r"(?<=\d)-(?=\d)", ".", bare)
+
+
+def agy_model_names(available: Iterable[str]) -> tuple[str, ...]:
+    """agy spellings of the served models the adapter can route, newest first."""
+    served = tuple(available)
+    names = {agy_model_name(model) for model in served}
+    routable = []
+    for name in names:
+        try:
+            resolve_model(name, served)
+        except ValueError:
+            continue
+        routable.append(name)
+    return tuple(sorted(routable, key=_natural_model_key, reverse=True))
+
+
+def _model_kind(name: str) -> str | None:
+    if "-flash-lite" in name:
+        return "flash-lite"
+    segments = name.split("-")
+    return next((kind for kind in ("flash", "pro") if kind in segments), None)
+
+
+def gateway_environment(url: str, key: str, names: tuple[str, ...]) -> dict[str, str]:
+    """agy's gateway settings: the adapter, its served models, and a model per tier.
+
+    A tier without a served model of its kind takes the nearest kind, else the
+    newest model, so agy never falls back to a model the workspace lacks.
+    """
+    environment = {
+        GATEWAY_URL_ENV: url,
+        GATEWAY_API_KEY_ENV: key,
+        GATEWAY_MODELS_ENV: ",".join(names),
+    }
+    for variable, kinds in GATEWAY_TIER_ENVS.items():
+        environment[variable] = next(
+            (name for kind in kinds for name in names if _model_kind(name) == kind), names[0]
+        )
+    return environment
+
+
+def _presented_keys(request: Request) -> tuple[str, ...]:
+    """The session key as sent in API-key mode (``x-goog-api-key``) or gateway mode (Bearer)."""
+    scheme, _, credential = request.headers.get("authorization", "").partition(" ")
+    bearer = credential.strip() if scheme.lower() == "bearer" else ""
+    return tuple(key for key in (request.headers.get("x-goog-api-key", ""), bearer) if key)
+
+
 class GeminiDatabricksGateway:
     """Forward Gemini bodies and SSE bytes with profile auth and model translation."""
 
@@ -80,7 +149,10 @@ class GeminiDatabricksGateway:
         self.app = Starlette(routes=[Route("/{path:path}", self.forward, methods=["POST"])])
 
     async def forward(self, request: Request) -> JSONResponse | StreamingResponse:
-        if not hmac.compare_digest(request.headers.get("x-goog-api-key", ""), self.key):
+        if not any(
+            hmac.compare_digest(key.encode(), self.key.encode())
+            for key in _presented_keys(request)
+        ):
             return JSONResponse({"error": {"message": "Invalid gateway session key"}}, 401)
         match = _GENERATE_PATH.fullmatch(request.url.path)
         if match is None:
@@ -130,7 +202,8 @@ async def run(profile: str, argv: list[str]) -> int:
         token,
         workspace_id=source.workspace_id,
     )
-    if not models:
+    names = agy_model_names(models)
+    if not names:
         raise OmnigentError(
             "The selected Databricks profile exposes no Gemini model services.",
             code=ErrorCode.INVALID_INPUT,
@@ -153,14 +226,17 @@ async def run(profile: str, argv: list[str]) -> int:
                             await serving
                             raise RuntimeError("Gemini gateway did not start")
                         await asyncio.sleep(0.01)
+                # Ambient Gemini keys or another gateway must not take agy elsewhere.
                 env = {
                     **{
                         key: value
                         for key, value in os.environ.items()
-                        if not key.startswith(("DATABRICKS_", "OMNIGENT_DATABRICKS_"))
+                        if not key.startswith(
+                            ("DATABRICKS_", "OMNIGENT_DATABRICKS_", _GATEWAY_ENV_PREFIX)
+                        )
+                        and key not in {"GEMINI_API_KEY", GEMINI_BASE_URL_ENV}
                     },
-                    "GEMINI_API_KEY": gateway.key,
-                    GEMINI_BASE_URL_ENV: f"http://127.0.0.1:{port}",
+                    **gateway_environment(f"http://127.0.0.1:{port}", gateway.key, names),
                 }
                 env.pop(PROFILE_ENV, None)
                 child = await asyncio.create_subprocess_exec(*argv, env=env)
