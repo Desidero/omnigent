@@ -21,6 +21,7 @@ from omnigent.server.feature_flags import (
 from omnigent.server.pull_request_viewers import OWNER_ONLY_CHANGES_MESSAGE
 from omnigent.server.sharing_settings import write_peer_session_messaging_override
 from omnigent.stores.conversation_store import (
+    CLAUDE_COMPACT_WINDOW_LABEL_KEY,
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     MUTED_LABEL_KEY,
@@ -1741,7 +1742,13 @@ async def test_launches_from_a_run_tree_are_shared_with_the_automation_grantees(
             auth_app.state.feature_flags.enabled_features - {Feature.SIBLING_SESSIONS}
         )
     task = _shared_automation(
-        auth_app, db_uri, monkeypatch, source["agent_id"], ["bob", "carol"], notifications=False
+        auth_app,
+        db_uri,
+        monkeypatch,
+        source["agent_id"],
+        ["bob", "carol"],
+        notifications=False,
+        compact_window_tokens=200_000,
     )
     _as_run_session(db_uri, source["id"], task, ["bob", "carol"])
     conversations = SqlAlchemyConversationStore(db_uri)
@@ -1753,6 +1760,8 @@ async def test_launches_from_a_run_tree_are_shared_with_the_automation_grantees(
         assert result.get("conversation_id"), result
         worker = conversations.get_conversation(result["conversation_id"])
         assert worker.labels[SCHEDULED_TASK_LAUNCH_LABEL_KEY] == task.id
+        # Every session the run's tree launches compacts at the automation's window.
+        assert worker.labels[CLAUDE_COMPACT_WINDOW_LABEL_KEY] == "200000"
         # Notifications off mutes the sessions for the owner; grantees keep their own choice.
         assert {
             key: value for key, value in worker.labels.items() if key.startswith(MUTED_LABEL_KEY)
@@ -1832,6 +1841,8 @@ async def test_a_launch_skips_grantees_who_can_no_longer_see_its_source(
     assert worker.labels[SCHEDULED_TASK_LAUNCH_LABEL_KEY] == first.id
     # Notifications are on by default, so the session isn't muted.
     assert not any(key.startswith(MUTED_LABEL_KEY) for key in worker.labels)
+    # The automation sets no compaction window, so Claude Code keeps its own.
+    assert CLAUDE_COMPACT_WINDOW_LABEL_KEY not in worker.labels
     assert _session_levels(db_uri, worker.id) == expected
 
 
