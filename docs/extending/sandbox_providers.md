@@ -291,6 +291,20 @@ default. Override it to decide per owner when the session is archived, for
 example from a feature flag, so turning the behavior on or off needs no server
 restart.
 
+A launcher whose sandboxes reach the server through an authenticating proxy can
+provision a front-door bearer into them, as `databricks` does with
+`proxy_bearer: true`. It returns that bearer from `current_proxy_bearer()` and
+writes it into a running sandbox in `refresh_proxy_bearer(sandbox_id)`; both
+default to `None` (no bearer). The server renews the bearer before each
+runner launch and every 5 minutes while the host is connected, over the host
+tunnel (`host.proxy_bearer`, to hosts advertising `proxy_bearer_refresh`), so the
+renewal is not sandbox activity. The frame is resent each time; the host writes
+it under its runner lifecycle lock, so a launch queued after it starts with the
+new bearer. `refresh_proxy_bearer()` is used only before a launch, for a host that
+cannot take it over the tunnel, and only when the bearer changed. An
+`OwnerCredentialMissingError` from `current_proxy_bearer()` slows the renewal to
+every 15 minutes and refuses the launch with its message.
+
 Right after building a launcher, and before `prepare_for_launch()` or
 `provision()`, the server calls `bind_owner(owner)` once. It runs on every
 launch, wake, keepalive, relaunch, and teardown. The owner is the session
