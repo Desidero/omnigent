@@ -138,6 +138,16 @@ to customize.
   leaves that session's mute as it is. Saving a changed switch in the dialog also
   mutes or unmutes the session the automation continues, such as a trigger's polling
   session, as that session's menu does; other existing sessions keep their own mute.
+- `compact-window`: Advanced settings has **Compact context at (tokens)**, blank by
+  default, with a help line on its cost and compaction trade-off. It accepts a whole
+  number from 100,000 to 10,000,000 (`200000`, `200,000` or `200k`); anything else
+  shows an alert and disables Save. It applies to Claude Code sessions only (the
+  polling session and matching sessions alike), on `claude-native` and `claude-sdk`;
+  other harnesses ignore it. A continued session takes a change at its next run
+  (a running `claude-native` terminal when it next starts). The detail page's
+  Configuration lists it when set. Component coverage:
+  `web/src/components/scheduled/AutomationCompactWindowField.test.tsx` and the
+  `compaction window` cases in `CreateScheduledTaskDialog.test.tsx`.
 - `workspace`: connected-host setup disables workspace browsing while the
   selected host is offline and asks the user to connect it. Reconnecting enables
   browsing again; saved paths and sandbox setup are preserved. When the default
