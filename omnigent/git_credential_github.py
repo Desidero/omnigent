@@ -58,6 +58,7 @@ from omnigent.host.identity import HOST_TOKEN_ENV_VAR as _HOST_TOKEN_ENV_VAR
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
 from omnigent.host.identity_env import in_managed_sandbox
 from omnigent.telemetry.request_headers import client_identity_headers
+from omnigent.util.proxy_bearer import proxy_bearer_file_for, proxy_bearer_headers
 
 _TIMEOUT_S = 15.0
 
@@ -91,16 +92,26 @@ def _credential_url(server: str, host_id: str) -> str:
     return f"{server.rstrip('/')}/v1/hosts/{host_id}/credentials/github"
 
 
-def _fetch(server: str, host_id: str, host_token: str) -> dict | None:
+def _fetch(
+    server: str, host_id: str, host_token: str, proxy_bearer_file: str | None = None
+) -> dict | None:
     """Fetch the credential endpoint JSON, or ``None`` if the result is inconclusive.
 
     Only the server's explicit no-provider 404 maps to ``connected: false``.
     A generic 404 from a proxy or missing route must not enable shared credentials.
+
+    :param proxy_bearer_file: The host's proxy-bearer file, read per call, when an
+        authenticating front door sits before *server* (see
+        :mod:`omnigent.util.proxy_bearer`); ``None`` otherwise.
     """
     try:
         resp = httpx.get(
             _credential_url(server, host_id),
-            headers={**client_identity_headers(), MANAGED_HOST_TOKEN_HEADER: host_token},
+            headers={
+                **client_identity_headers(),
+                MANAGED_HOST_TOKEN_HEADER: host_token,
+                **proxy_bearer_headers(proxy_bearer_file),
+            },
             timeout=_TIMEOUT_S,
         )
     except httpx.HTTPError:
@@ -120,9 +131,11 @@ def _fetch(server: str, host_id: str, host_token: str) -> dict | None:
     return data
 
 
-def _fetch_credential(server: str, host_id: str, host_token: str) -> tuple[str, str] | None:
+def _fetch_credential(
+    server: str, host_id: str, host_token: str, proxy_bearer_file: str | None = None
+) -> tuple[str, str] | None:
     """Fetch ``(username, token)`` from the server, or ``None`` if unavailable."""
-    data = _fetch(server, host_id, host_token)
+    data = _fetch(server, host_id, host_token, proxy_bearer_file)
     if not data or not data.get("connected") or not data.get("token"):
         return None
     return str(data.get("username") or "x-access-token"), str(data["token"])
@@ -162,6 +175,10 @@ def _install_broker_helper(server_url: str, host_id: str, token: str) -> None:
         f"--server {shlex.quote(server_url)} --host-id {shlex.quote(host_id)} "
         f"--host-token {shlex.quote(token)}"
     )
+    # Behind an authenticating front door the helper also needs the proxy bearer.
+    # It keeps the file's path, never the bearer, so it always sends the current one.
+    if proxy_bearer_file := proxy_bearer_file_for(server_url):
+        helper += f" --proxy-bearer-file {shlex.quote(proxy_bearer_file)}"
     _git_config("--replace-all", "credential.https://github.com.helper", "")
     _git_config("--add", "credential.https://github.com.helper", helper)
 
@@ -194,7 +211,12 @@ def configure_host_git(server_url: str, host_id: str) -> None:
     token = (os.environ.get(_HOST_TOKEN_ENV_VAR) or "").strip()
     if not token:
         return
-    _apply_host_git(server_url, host_id, token, _fetch(server_url, host_id, token))
+    _apply_host_git(
+        server_url,
+        host_id,
+        token,
+        _fetch(server_url, host_id, token, proxy_bearer_file_for(server_url)),
+    )
 
 
 def _apply_host_git(server_url: str, host_id: str, token: str, data: dict | None) -> None:
@@ -305,7 +327,7 @@ def configure_host_gh(server_url: str, host_id: str) -> bool:
     token = (os.environ.get(_HOST_TOKEN_ENV_VAR) or "").strip()
     if not token:
         return False
-    return _apply_host_gh(_fetch(server_url, host_id, token))
+    return _apply_host_gh(_fetch(server_url, host_id, token, proxy_bearer_file_for(server_url)))
 
 
 def _apply_host_gh(data: dict | None) -> bool:
@@ -336,7 +358,7 @@ def begin_host_github_setup(server_url: str, host_id: str) -> Callable[[], None]
 
     def fetch() -> None:
         try:
-            outcome.append(_fetch(server_url, host_id, token))
+            outcome.append(_fetch(server_url, host_id, token, proxy_bearer_file_for(server_url)))
         except Exception as exc:  # noqa: BLE001 - re-raised by finish() on the caller's thread
             outcome.append(exc)
 
@@ -434,7 +456,7 @@ def configure_clone_credentials(server_url: str, host_id: str) -> bool:
     token = (os.environ.get(_HOST_TOKEN_ENV_VAR) or "").strip()
     if not token:
         return False
-    data = _fetch(server_url, host_id, token)
+    data = _fetch(server_url, host_id, token, proxy_bearer_file_for(server_url))
     if data is not None and not data.get("connected"):
         return False
     _install_broker_helper(server_url, host_id, token)
@@ -446,6 +468,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--server", required=True)
     parser.add_argument("--host-id", required=True)
     parser.add_argument("--host-token", required=True)
+    parser.add_argument("--proxy-bearer-file")
     # git passes the operation (get/store/erase) as the first positional arg.
     parser.add_argument("operation", nargs="?", default="get")
     args, _ = parser.parse_known_args(argv)
@@ -463,7 +486,7 @@ def main(argv: list[str] | None = None) -> int:
     if request.get("host") != "github.com" or request.get("protocol") != "https":
         return 0
 
-    cred = _fetch_credential(args.server, args.host_id, args.host_token)
+    cred = _fetch_credential(args.server, args.host_id, args.host_token, args.proxy_bearer_file)
     if cred is None:
         return 0  # decline; git tries the next helper / prompts
     username, token = cred

@@ -132,9 +132,14 @@ async def test_a_rejected_refresh_asks_the_owner_to_reconnect(db_uri: str) -> No
     assert await provider.credential_resolver("frank", store=store, client=client) is None
 
 
-async def test_a_failed_refresh_that_is_not_a_rejection_stays_not_connected(db_uri: str) -> None:
+@pytest.mark.parametrize(("ttl_s", "expected"), [(60, "current"), (-60, None)])
+async def test_a_failed_refresh_that_is_not_a_rejection_keeps_a_still_valid_token(
+    db_uri: str, ttl_s: int, expected: str | None
+) -> None:
+    # A token endpoint outage must not read as "reconnect Databricks" while the
+    # current token still works; an expired one has nothing to fall back on.
     store = DatabricksConnectionStore(db_uri, _MemoryCipher())
-    _connect(store, "dave", "stale", ttl_s=60)
+    _connect(store, "dave", "current", ttl_s=ttl_s)
     client = SimpleNamespace(
         refresh_token=AsyncMock(side_effect=DatabricksAppError("returned 503"))
     )
@@ -142,7 +147,10 @@ async def test_a_failed_refresh_that_is_not_a_rejection_stays_not_connected(db_u
     assert provider.owner_identity_resolver is not None
     resolve = blocking_owner_resolver(provider.owner_identity_resolver, store=store, client=client)
 
-    assert await asyncio.to_thread(resolve, "dave") is None
+    payload = await asyncio.to_thread(resolve, "dave")
+
+    client.refresh_token.assert_awaited_once_with(_WS, "refresh-dave")
+    assert payload == ({"token": expected, "workspace_host": _WS} if expected else None)
 
 
 async def test_concurrent_requests_share_one_refresh(db_uri: str) -> None:

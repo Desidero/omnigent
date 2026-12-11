@@ -11,7 +11,10 @@ from omnigent.util.proxy_bearer import (
     PROXY_BEARER_FILE_ENV_VAR,
     PROXY_BEARER_SERVER_URL_ENV_VAR,
     proxy_bearer_configured,
+    proxy_bearer_file_for,
+    proxy_bearer_headers,
     read_proxy_bearer,
+    write_proxy_bearer,
 )
 
 
@@ -158,3 +161,38 @@ def test_managed_host_withholds_the_bearer_from_another_server(
     host = _host()
     assert "Authorization" not in host._build_connect_headers()
     assert host._current_auth_token() is None
+
+
+async def test_host_writes_a_pushed_bearer_privately_and_atomically(
+    bearer_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.host.frames import HostProxyBearerFrame
+
+    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-token")
+    host = _host()
+    await host._dispatch_host_frame(None, HostProxyBearerFrame(token="renewed-token\n"))  # type: ignore[arg-type]
+
+    assert read_proxy_bearer() == "renewed-token"
+    assert host._build_connect_headers()["Authorization"] == "Bearer renewed-token"
+    assert bearer_file.stat().st_mode & 0o777 == 0o600
+    assert [path.name for path in bearer_file.parent.iterdir()] == [bearer_file.name]
+
+
+async def test_host_without_a_bearer_file_ignores_a_pushed_bearer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.host.frames import HostProxyBearerFrame
+
+    monkeypatch.delenv(PROXY_BEARER_FILE_ENV_VAR, raising=False)
+    monkeypatch.chdir(tmp_path)
+    await _host()._dispatch_host_frame(None, HostProxyBearerFrame(token="renewed"))  # type: ignore[arg-type]
+    assert list(tmp_path.iterdir()) == []
+    assert not write_proxy_bearer("renewed")
+
+
+def test_helpers_get_the_file_path_only_for_its_server(bearer_file: Path) -> None:
+    assert proxy_bearer_file_for("https://omnigent.example.com/") == str(bearer_file)
+    assert proxy_bearer_file_for("https://elsewhere.example.com") is None
+    assert proxy_bearer_headers(str(bearer_file)) == {"Authorization": "Bearer front-door-token"}
+    assert proxy_bearer_headers(None) == {}
+    assert proxy_bearer_headers(str(bearer_file.parent / "missing")) == {}
