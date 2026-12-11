@@ -384,7 +384,8 @@ def databricks_bearer_token_command(
         empty token.
     :param last_resort_command: Shell command that prints a cached bearer
         token, e.g. ``"jq -r .access_token token.json"``, run only when no
-        source above mints one. Not used when ``DATABRICKS_BEARER`` is set.
+        source above mints one. With ``DATABRICKS_BEARER`` set, the fallbacks
+        and this command run before the bearer is used.
     :returns: Shell command that prints a bearer token on stdout.
     """
     # Fallbacks tried in order after the CLI mint, each only while the token is
@@ -430,12 +431,16 @@ def databricks_bearer_token_command(
 
     fallback = "".join(run_while_empty(command) for command in fallbacks)
     last_resort = run_while_empty(last_resort_command) if last_resort_command is not None else ""
+    # A caller with a recorded command may rely on it to renew: an exported
+    # bearer must not skip it, so it backstops every source instead.
+    before_bearer = f"{fallback}{last_resort}" if last_resort_command is not None else ""
     return (
         # An ambient bearer may be injected or stale: prefer a bounded,
         # quiet profile mint, and use the bearer only when it yields nothing.
         'if [ -n "${DATABRICKS_BEARER:-}" ]; then '
         f"token=$({mint} --timeout 15s --output json 2>/dev/null "
         "| jq -r '.access_token // empty'); "
+        f"{before_bearer}"
         'if [ -z "$token" ]; then token="$DATABRICKS_BEARER"; fi; '
         'printf "%s\\n" "$token"; '
         "else token=''; "

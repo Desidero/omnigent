@@ -318,8 +318,13 @@ def test_a_cached_token_command_runs_only_when_nothing_mints(tmp_path: Path) -> 
 
 
 @pytest.mark.posix_only
-def test_an_exported_bearer_keeps_the_cached_token_command_out(tmp_path: Path) -> None:
-    """With ``DATABRICKS_BEARER`` set the mint still wins, and the bearer is its backstop."""
+def test_an_exported_bearer_backstops_a_recorded_command(tmp_path: Path) -> None:
+    """
+    An exported bearer is used only when the mints and the recorded command print nothing.
+
+    The bearer can be as stale as any cached token, and the recorded command
+    may be the one source that renews, so it must not be skipped.
+    """
     from omnigent.inner.databricks_executor import databricks_bearer_token_command
 
     command = databricks_bearer_token_command(
@@ -328,27 +333,23 @@ def test_an_exported_bearer_keeps_the_cached_token_command_out(tmp_path: Path) -
         last_resort_command=_recorded_fallback(tmp_path),
     )
 
-    assert (
-        _run_generated_helper(
+    def run(*, cached_token_works: bool) -> str:
+        return _run_generated_helper(
             command,
             tmp_path,
             force_refresh_works=False,
-            cached_token_works=True,
+            cached_token_works=cached_token_works,
             bearer="exported",
         )
-        == "cached"
-    )
-    assert (
-        _run_generated_helper(
-            command,
-            tmp_path,
-            force_refresh_works=False,
-            cached_token_works=False,
-            bearer="exported",
-        )
-        == "exported"
-    )
+
+    _stub_sdk_mint(tmp_path, "sdk")
+    assert run(cached_token_works=True) == "cached"
+    assert run(cached_token_works=False) == "sdk"
     assert not (tmp_path / "fallback-ran").exists()
+
+    _stub_sdk_mint(tmp_path, "")
+    assert run(cached_token_works=False) == "recorded"
+    assert (tmp_path / "fallback-ran").exists()
 
 
 def _write_broker_sidecar(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, workspace_host: str):
