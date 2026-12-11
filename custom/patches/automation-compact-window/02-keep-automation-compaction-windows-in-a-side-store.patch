@@ -9,6 +9,10 @@ Alembic head at the next refresh, and a rollback to a release without it
 could not locate it. So here the window lives in the `task_compact` side
 store (one row per automation that has a window), read and written in the
 scheduled-task store's own session so it commits with the task change.
+Windows are read by task id: a lookup reads those of the tasks its session
+has loaded, in batches, never the whole table.
+Deleting a task deletes its window, and creating a task clears any window
+left under its id, so a reused id never inherits one.
 A store that can't be set up reads as no window and refuses to save one.
 
 Drop this patch, and move saved windows into the column, once the upstream
@@ -20,13 +24,14 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  docs/AUTOMATIONS.md                           |   2 +-
  omnigent/db/db_models.py                      |   6 -
- ...727b5_add_scheduled_task_compact_window.py |  39 -----
- .../task_compact0001_create_windows.py        |  35 ++++
- .../scheduled_task_store/compact_windows.py   | 149 ++++++++++++++++++
- .../scheduled_task_store/sqlalchemy_store.py  |  30 ++--
- tests/db/test_migration_scheduled_tasks.py    |  36 -----
- tests/stores/test_scheduled_task_store.py     |  71 ++++++++-
- 8 files changed, 274 insertions(+), 94 deletions(-)
+ ...727b5_add_scheduled_task_compact_window.py |  39 ----
+ .../task_compact0001_create_windows.py        |  35 +++
+ .../scheduled_task_store/compact_windows.py   | 186 +++++++++++++++
+ .../scheduled_task_store/sqlalchemy_store.py  |  35 ++-
+ tests/db/test_migration_scheduled_tasks.py    |  36 ---
+ .../test_scheduled_tasks_routes.py            |  24 ++
+ tests/stores/test_scheduled_task_store.py     | 211 +++++++++++++++++-
+ 9 files changed, 480 insertions(+), 94 deletions(-)
  delete mode 100644 omnigent/db/migrations/versions/93ed3cb727b5_add_scheduled_task_compact_window.py
  create mode 100644 omnigent/stores/scheduled_task_store/compact_window_migrations/task_compact0001_create_windows.py
  create mode 100644 omnigent/stores/scheduled_task_store/compact_windows.py
@@ -156,10 +161,10 @@ index 0000000000000000000000000000000000000000..663ee8b9b99befbe5f9a33167bcea23f
 +    op.drop_table("task_compact_windows", schema=migration_schema())
 diff --git a/omnigent/stores/scheduled_task_store/compact_windows.py b/omnigent/stores/scheduled_task_store/compact_windows.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..6de1052f80a2b0557eb7bba49e34cca4a04f0845
+index 0000000000000000000000000000000000000000..442946686f09de78de3941a811978516e5a18b69
 --- /dev/null
 +++ b/omnigent/stores/scheduled_task_store/compact_windows.py
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,186 @@
 +"""Each automation's Claude Code compaction window, kept in the ``task_compact`` side store.
 +
 +The window lives apart from the main migration chain
@@ -171,8 +176,10 @@ index 0000000000000000000000000000000000000000..6de1052f80a2b0557eb7bba49e34cca4
 +
 +from __future__ import annotations
 +
++import itertools
 +import logging
 +import weakref
++from collections.abc import Iterable
 +from pathlib import Path
 +
 +from sqlalchemy import BigInteger, Integer, column, delete, insert, select, table
@@ -193,8 +200,10 @@ index 0000000000000000000000000000000000000000..6de1052f80a2b0557eb7bba49e34cca4
 +_TABLE = "task_compact_windows"
 +# The engines whose store is set up; others read no windows and save none.
 +_READY: weakref.WeakSet[Engine] = weakref.WeakSet()
-+# A session's windows by workspace, then task id: one keyed read per workspace and session.
++# A session's windows by (workspace id, task id); ``None`` for a task without one.
 +_SESSION_CACHE_KEY = "omnigent.task_compact_windows"
++# Most task ids one window read asks for.
++_READ_BATCH = 500
 +
 +
 +class TaskCompactBase(DeclarativeBase):
@@ -249,27 +258,53 @@ index 0000000000000000000000000000000000000000..6de1052f80a2b0557eb7bba49e34cca4
 +    return bind.engine in _READY
 +
 +
-+def _workspace_windows(session: Session, workspace_id: int) -> dict[str, int]:
-+    by_workspace: dict[int, dict[str, int]] = session.info.setdefault(_SESSION_CACHE_KEY, {})
-+    cached = by_workspace.get(workspace_id)
-+    if cached is None:
-+        windows = _windows_table(session)
-+        rows = session.execute(
-+            select(windows.c.scheduled_task_id, windows.c.compact_window_tokens).where(
-+                windows.c.workspace_id == workspace_id
++def _session_windows(session: Session) -> dict[tuple[int, str], int | None]:
++    return session.info.setdefault(_SESSION_CACHE_KEY, {})
++
++
++def _read_windows(session: Session, keys: Iterable[tuple[int, str]]) -> None:
++    """Cache the windows of the tasks *keys* name, in reads of at most ``_READ_BATCH`` ids."""
++    cache = _session_windows(session)
++    by_workspace: dict[int, list[str]] = {}
++    for workspace_id, task_id in keys:
++        by_workspace.setdefault(workspace_id, []).append(task_id)
++    windows = _windows_table(session)
++    for workspace_id, task_ids in by_workspace.items():
++        for batch in itertools.batched(task_ids, _READ_BATCH):
++            cache.update(dict.fromkeys(((workspace_id, task_id) for task_id in batch), None))
++            rows = session.execute(
++                select(windows.c.scheduled_task_id, windows.c.compact_window_tokens).where(
++                    windows.c.workspace_id == workspace_id,
++                    windows.c.scheduled_task_id.in_(batch),
++                )
 +            )
-+        )
-+        cached = {row[0]: row[1] for row in rows}
-+        by_workspace[workspace_id] = cached
-+    return cached
++            cache.update({(workspace_id, task_id): tokens for task_id, tokens in rows})
++
++
++def _unread_task_keys(session: Session) -> set[tuple[int, str]]:
++    """The tasks *session* has loaded whose windows it hasn't read yet."""
++    cache = _session_windows(session)
++    return {
++        identity[1]
++        for identity in session.identity_map.keys()  # noqa: SIM118 - IdentityMap types no __iter__
++        if identity[0] is SqlScheduledTask and identity[1] not in cache
++    }
 +
 +
 +def compact_window_of(row: SqlScheduledTask) -> int | None:
-+    """Return the task's window, or ``None`` when it has none or the store is unavailable."""
++    """Return the task's window, or ``None`` when it has none or the store is unavailable.
++
++    The first lookup for a task also reads the windows of every other task its
++    session has loaded, so a page of tasks costs one read per ``_READ_BATCH``.
++    """
 +    session = object_session(row)
 +    if session is None or not _ready(session):
 +        return None
-+    return _workspace_windows(session, row.workspace_id).get(row.id)
++    key = (row.workspace_id, row.id)
++    cache = _session_windows(session)
++    if key not in cache:
++        _read_windows(session, _unread_task_keys(session) | {key})
++    return cache[key]
 +
 +
 +def compact_windows_ready(row: SqlScheduledTask) -> bool:
@@ -304,29 +339,45 @@ index 0000000000000000000000000000000000000000..6de1052f80a2b0557eb7bba49e34cca4
 +                compact_window_tokens=tokens,
 +            )
 +        )
-+    cached = _workspace_windows(session, row.workspace_id)
-+    if tokens is None:
-+        cached.pop(row.id, None)
-+    else:
-+        cached[row.id] = tokens
++    _session_windows(session)[(row.workspace_id, row.id)] = tokens
++
++
++def forget_compact_window(session: Session, row: SqlScheduledTask) -> None:
++    """Delete the window of a task *session* is deleting, in the same transaction.
++
++    An unavailable store is left alone, so a delete never fails on it; creating a
++    task with that id later clears what it left.
++    """
++    if not _ready(session):
++        return
++    save_compact_window(session, row, None)
 diff --git a/omnigent/stores/scheduled_task_store/sqlalchemy_store.py b/omnigent/stores/scheduled_task_store/sqlalchemy_store.py
-index 6a748bdb0815dd3727f63602a8230656d3dc4916..ff7e4673e59d56cfd135cd88e4503c64fdbbbdb7 100644
+index 6a748bdb0815dd3727f63602a8230656d3dc4916..66501b317655380d297fe8252aa8f8b10271c6b9 100644
 --- a/omnigent/stores/scheduled_task_store/sqlalchemy_store.py
 +++ b/omnigent/stores/scheduled_task_store/sqlalchemy_store.py
-@@ -105,6 +105,12 @@ from omnigent.stores.scheduled_task_store import (
+@@ -105,6 +105,13 @@ from omnigent.stores.scheduled_task_store import (
      decode_mcp_services,
      encode_mcp_services,
  )
 +from omnigent.stores.scheduled_task_store.compact_windows import (
 +    compact_window_of,
 +    compact_windows_ready,
++    forget_compact_window,
 +    prepare_compact_windows,
 +    save_compact_window,
 +)
  from omnigent.stores.scheduled_task_store.dispatch import (
      DeletedTaskCursor,
      DispatchCursor,
-@@ -695,7 +701,7 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
+@@ -624,6 +631,7 @@ def _purge_finished_deleted_task(
+         .with_for_update()
+     )
+     if remaining is None:
++        forget_compact_window(session, task)
+         session.delete(task)
+ 
+ 
+@@ -695,7 +703,7 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
          permission_mode=row.permission_mode,
          mcp_services=decode_mcp_services(row.mcp_services),
          max_cost_usd=row.max_cost_usd,
@@ -335,7 +386,7 @@ index 6a748bdb0815dd3727f63602a8230656d3dc4916..ff7e4673e59d56cfd135cd88e4503c64
          notifications=row.notifications,
          max_retries=row.max_retries,
          overlap_mode=decode_scheduled_task_overlap_mode(row.overlap_mode),
-@@ -803,6 +809,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+@@ -803,6 +811,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
              query_name_prefix="omnigent.scheduled_task_store",
              immediate=True,
          )
@@ -343,7 +394,7 @@ index 6a748bdb0815dd3727f63602a8230656d3dc4916..ff7e4673e59d56cfd135cd88e4503c64
  
      # ── Scheduled tasks ──────────────────────────────────────────
  
-@@ -880,7 +887,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+@@ -880,7 +889,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                  permission_mode=permission_mode,
                  mcp_services=encode_mcp_services(mcp_services),
                  max_cost_usd=max_cost_usd,
@@ -351,16 +402,18 @@ index 6a748bdb0815dd3727f63602a8230656d3dc4916..ff7e4673e59d56cfd135cd88e4503c64
                  notifications=notifications,
                  max_retries=max_retries,
                  overlap_mode=encode_scheduled_task_overlap_mode(overlap_mode),
-@@ -913,6 +919,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+@@ -913,6 +921,10 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                      raise ScheduledTaskFirstRunMismatchError(first_run_at, row.next_run_at)
              session.add(row)
              session.flush()
-+            if compact_window_tokens is not None:
++            # Saved, or cleared, even without a window: a delete made while the side
++            # store was unavailable may have left one under this id.
++            if compact_window_tokens is not None or compact_windows_ready(row):
 +                save_compact_window(session, row, compact_window_tokens)
              return _to_entity(row)
  
          return run_write_transaction(self._session_immediate, "insert_task", write)
-@@ -984,13 +992,14 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+@@ -984,13 +996,14 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
          if after is not None:
              stmt = stmt.where(SqlScheduledTask.id > after)
          stmt = stmt.order_by(asc(SqlScheduledTask.id)).limit(limit + 1)
@@ -380,7 +433,7 @@ index 6a748bdb0815dd3727f63602a8230656d3dc4916..ff7e4673e59d56cfd135cd88e4503c64
  
      def list_active(self) -> builtins.list[ScheduledTask]:
          """List active scheduled tasks ordered by ``created_at ASC, id ASC``."""
-@@ -1186,11 +1195,10 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+@@ -1186,11 +1199,10 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
              if max_cost_usd is not _UNSET and row.max_cost_usd != max_cost_usd:
                  row.max_cost_usd = max_cost_usd
                  changed = True
@@ -395,6 +448,14 @@ index 6a748bdb0815dd3727f63602a8230656d3dc4916..ff7e4673e59d56cfd135cd88e4503c64
                  changed = True
              if notifications is not None and row.notifications != notifications:
                  row.notifications = notifications
+@@ -1498,6 +1510,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+                     .limit(1)
+                 )
+                 if remaining is None:
++                    forget_compact_window(session, task)
+                     session.delete(task)
+                 return None
+             cursor = (runs[-1].scheduled_at, runs[-1].id)
 diff --git a/tests/db/test_migration_scheduled_tasks.py b/tests/db/test_migration_scheduled_tasks.py
 index 3a29b1f43e0c976e49946f6955b89f9834ebe350..835ec320ae936e792b22cc55ea0c3e6ffd557d06 100644
 --- a/tests/db/test_migration_scheduled_tasks.py
@@ -463,21 +524,70 @@ index 3a29b1f43e0c976e49946f6955b89f9834ebe350..835ec320ae936e792b22cc55ea0c3e6f
  def test_completed_state_downgrade_requires_live_connection() -> None:
      config = _build_alembic_config("postgresql://")
      config.output_buffer = StringIO()
+diff --git a/tests/server/integration/test_scheduled_tasks_routes.py b/tests/server/integration/test_scheduled_tasks_routes.py
+index ebc68844088816d9cab0c16916ad2e82479d47de..d7ae8e5fba2670b2f7ba409e122a11d9cf66110a 100644
+--- a/tests/server/integration/test_scheduled_tasks_routes.py
++++ b/tests/server/integration/test_scheduled_tasks_routes.py
+@@ -2512,6 +2512,30 @@ async def test_compact_window_is_saved_changed_and_cleared(
+     assert got.json()["compact_window_tokens"] is None
+ 
+ 
++async def test_compact_window_changes_are_refused_while_its_store_is_unavailable(
++    auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """A clear that can't be saved fails, rather than reporting a window that comes back."""
++    from omnigent.stores.scheduled_task_store import compact_windows
++
++    _make_user(db_uri)
++    created = await auth_client.post(
++        "/v1/scheduled-tasks",
++        json=_create_body(compact_window_tokens=200_000),
++        headers=_headers(),
++    )
++    path = f"/v1/scheduled-tasks/{created.json()['id']}"
++    monkeypatch.setattr(compact_windows, "_READY", compact_windows.weakref.WeakSet())
++    cleared = await auth_client.patch(
++        path, json={"compact_window_tokens": None}, headers=_headers()
++    )
++    assert cleared.status_code == 503, cleared.text
++    assert cleared.json()["error"]["code"] == "storage_unavailable"
++    monkeypatch.undo()
++    got = await auth_client.get(path, headers=_headers())
++    assert got.json()["compact_window_tokens"] == 200_000
++
++
+ async def test_update_switches_the_bound_agent(
+     auth_client: httpx.AsyncClient, db_uri: str
+ ) -> None:
 diff --git a/tests/stores/test_scheduled_task_store.py b/tests/stores/test_scheduled_task_store.py
-index 1e07f5c0a0f30d59a54d9a9bcee99bd4bd8b3e6a..4f1dd2dc821faac0cf7f64b01759fccb6edf7fc8 100644
+index 1e07f5c0a0f30d59a54d9a9bcee99bd4bd8b3e6a..958bbf06edee75a6a9b8c62427c79a15c5c704fe 100644
 --- a/tests/stores/test_scheduled_task_store.py
 +++ b/tests/stores/test_scheduled_task_store.py
-@@ -4744,7 +4744,8 @@ def test_listing_one_kind_reads_only_its_rows_through_the_kind_index(
+@@ -11,11 +11,13 @@ import json
+ import uuid
+ from collections.abc import Callable
+ from datetime import UTC, datetime
++from pathlib import Path
+ from typing import Any
+ 
+ import pytest
+ 
+ from omnigent.db.db_models import current_workspace_id, workspace_scope
++from omnigent.entities import ScheduledTask
+ from omnigent.errors import ErrorCode, OmnigentError
+ from omnigent.server.scheduled.schedule import next_scheduled_time, timer_rule
+ from omnigent.stores.scheduled_task_store import ScheduledTaskStore
+@@ -4744,7 +4746,8 @@ def test_listing_one_kind_reads_only_its_rows_through_the_kind_index(
      queries = []
  
      def capture(conn, cursor, statement, parameters, context, executemany):
 -        if statement.lstrip().startswith("SELECT"):
-+        # The compaction windows are read once per session from their own side table.
++        # The page's compaction windows are read from their own side table.
 +        if statement.lstrip().startswith("SELECT") and "task_compact_windows" not in statement:
              queries.append((statement, parameters))
  
      event.listen(store._engine, "before_cursor_execute", capture)
-@@ -4797,3 +4798,71 @@ def test_inbox_failures_never_list_timers(store: SqlAlchemyScheduledTaskStore) -
+@@ -4797,3 +4800,209 @@ def test_inbox_failures_never_list_timers(store: SqlAlchemyScheduledTaskStore) -
      rest, last_cursor = store.list_inbox_failures(owner_user_id="u", after=cursor, limit=1)
      assert [failure.task_id for failure in rest] == [automation.id]
      assert last_cursor is None
@@ -506,6 +616,50 @@ index 1e07f5c0a0f30d59a54d9a9bcee99bd4bd8b3e6a..4f1dd2dc821faac0cf7f64b01759fccb
 +    assert [task.compact_window_tokens for task in by_agent] == [250_000]
 +    columns = {column["name"] for column in inspect(first._engine).get_columns("scheduled_tasks")}
 +    assert "compact_window_tokens" not in columns
++
++
++def test_compact_windows_are_read_by_task_id(db_uri: str) -> None:
++    """A task's window is read by its key, and a list page's in one read for the page."""
++    from sqlalchemy import event
++
++    writer = SqlAlchemyScheduledTaskStore(db_uri)
++    tasks = [
++        writer.create(
++            scheduled_task_id=_uid(f"st_cw_keyed_{index}"),
++            name=f"n{index}",
++            prompt="p",
++            rrule="FREQ=DAILY",
++            user_id="u",
++            agent_id=_uid("ag"),
++            timezone="UTC",
++            compact_window_tokens=windows,
++        )
++        for index, windows in enumerate((200_000, 300_000, None))
++    ]
++    reader = SqlAlchemyScheduledTaskStore(db_uri)
++    reads: list[tuple[object, ...]] = []
++
++    def capture(conn, cursor, statement, parameters, context, executemany):
++        if statement.lstrip().startswith("SELECT") and "task_compact_windows" in statement:
++            reads.append(tuple(parameters))
++
++    event.listen(reader._engine, "before_cursor_execute", capture)
++    try:
++        assert reader.get(tasks[1].id).compact_window_tokens == 300_000
++        # The workspace id and this one task id, not every window in the workspace.
++        [get_read] = reads
++        assert len(get_read) == 2
++        reads.clear()
++        listed = reader.list(owner_user_id="u")
++    finally:
++        event.remove(reader._engine, "before_cursor_execute", capture)
++    assert {task.id: task.compact_window_tokens for task in listed} == {
++        tasks[0].id: 200_000,
++        tasks[1].id: 300_000,
++        tasks[2].id: None,
++    }
++    [list_read] = reads
++    assert len(list_read) == 1 + len(tasks)
 +
 +
 +def test_an_unavailable_side_store_reads_no_window_and_refuses_one(
@@ -537,7 +691,7 @@ index 1e07f5c0a0f30d59a54d9a9bcee99bd4bd8b3e6a..4f1dd2dc821faac0cf7f64b01759fccb
 +
 +
 +def test_a_failed_side_store_setup_marks_only_its_engine_unavailable(
-+    store: SqlAlchemyScheduledTaskStore, monkeypatch: pytest.MonkeyPatch
++    store: SqlAlchemyScheduledTaskStore, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 +) -> None:
 +    from omnigent.stores.scheduled_task_store import compact_windows
 +
@@ -546,6 +700,100 @@ index 1e07f5c0a0f30d59a54d9a9bcee99bd4bd8b3e6a..4f1dd2dc821faac0cf7f64b01759fccb
 +    def fail(*_args: object) -> None:
 +        raise RuntimeError("side store revision unknown")
 +
++    other = SqlAlchemyScheduledTaskStore(f"sqlite:///{tmp_path / 'other.db'}")
++    assert other._engine is not store._engine
 +    monkeypatch.setattr(compact_windows, "ensure_side_store", fail)
 +    compact_windows.prepare_compact_windows(store._engine)
 +    assert store._engine not in compact_windows._READY
++    assert other._engine in compact_windows._READY
++
++
++def _side_window_rows(store: SqlAlchemyScheduledTaskStore) -> list[tuple[int, str, int]]:
++    from sqlalchemy.orm import Session
++
++    from omnigent.stores.scheduled_task_store import compact_windows
++
++    with Session(store._engine) as session:
++        windows = compact_windows._windows_table(session)
++        return [tuple(row) for row in session.execute(windows.select())]
++
++
++def _windowed_task(
++    store: SqlAlchemyScheduledTaskStore, seed: str, tokens: int | None
++) -> ScheduledTask:
++    return store.create(
++        scheduled_task_id=_uid(seed),
++        name=seed,
++        prompt="p",
++        rrule="FREQ=DAILY",
++        user_id="u",
++        agent_id=_uid("ag_cw"),
++        timezone="UTC",
++        compact_window_tokens=tokens,
++    )
++
++
++def test_a_deleted_task_takes_its_compact_window_with_it(
++    store: SqlAlchemyScheduledTaskStore,
++) -> None:
++    """A task created again under a deleted task's id starts without its window."""
++    from sqlalchemy import insert
++    from sqlalchemy.orm import Session
++
++    from omnigent.stores.scheduled_task_store import compact_windows
++
++    first = _windowed_task(store, "st_cw_reused", 200_000)
++    assert store.delete(first.id)
++    assert store.get(first.id) is None
++    assert _side_window_rows(store) == []
++    assert _windowed_task(store, "st_cw_reused", None).compact_window_tokens is None
++
++    # A row left by a delete made while the store was unavailable doesn't come back either.
++    assert store.delete(first.id)
++    with Session(store._engine) as session, session.begin():
++        windows = compact_windows._windows_table(session)
++        session.execute(
++            insert(windows).values(
++                workspace_id=current_workspace_id(),
++                scheduled_task_id=first.id,
++                compact_window_tokens=300_000,
++            )
++        )
++    assert _windowed_task(store, "st_cw_reused", None).compact_window_tokens is None
++    assert store.get(first.id).compact_window_tokens is None
++    assert _side_window_rows(store) == []
++
++
++def test_compact_windows_page_across_read_batches_and_list_pages(
++    store: SqlAlchemyScheduledTaskStore, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    from omnigent.stores.scheduled_task_store import compact_windows
++
++    monkeypatch.setattr(compact_windows, "_READ_BATCH", 2)
++    expected = {
++        _windowed_task(store, f"st_cw_batch_{index}", tokens).id: tokens
++        for index, tokens in enumerate((200_000, None, 300_000, 400_000, None))
++    }
++    assert {task.id: task.compact_window_tokens for task in store.list(owner_user_id="u")} == (
++        expected
++    )
++    paged: dict[str, int | None] = {}
++    cursor = None
++    while True:
++        page, cursor = store.list_for_agent(_uid("ag_cw"), after=cursor, limit=2)
++        paged.update({task.id: task.compact_window_tokens for task in page})
++        if cursor is None:
++            break
++    assert paged == expected
++
++
++def test_compact_windows_are_kept_per_workspace(store: SqlAlchemyScheduledTaskStore) -> None:
++    """The same task id in two workspaces keeps two windows."""
++    shared_id = _windowed_task(store, "st_cw_workspaces", 200_000).id
++    with workspace_scope(7):
++        assert store.get(shared_id) is None
++        assert _windowed_task(store, "st_cw_workspaces", 300_000).id == shared_id
++        assert store.get(shared_id).compact_window_tokens == 300_000
++        store.update(shared_id, compact_window_tokens=None)
++        assert store.get(shared_id).compact_window_tokens is None
++    assert store.get(shared_id).compact_window_tokens == 200_000

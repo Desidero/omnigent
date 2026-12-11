@@ -1,7 +1,7 @@
 # automation-compact-window
 
 Needs: side-schemas
-Covers: 80c0726e9bdc85d4
+Covers: e13c294050ccc809
 
 An automation can cap the context at which Claude Code auto-compacts in the
 sessions it runs: `compact_window_tokens` (100,000 to 10,000,000; blank keeps
@@ -27,6 +27,8 @@ store, not in a main-chain column.
 - PATCH with `compact_window_tokens: null` clears it; values outside 100,000 to 10,000,000, strings, floats and booleans are refused with 422.
 - The main `scheduled_tasks` table and Alembic chain don't change; the window commits in the same transaction as the task write that sets it.
 - If the side store can't be set up, tasks read as having no window, other updates still work, and setting or clearing a window fails with `storage_unavailable`.
+- Reading a task's window looks up that task's id, and a list reads its page's windows in a few batched reads, never every window in the workspace; a list and a get of the same task agree.
+- Deleting a task deletes its window; a task created under a reused id starts without one.
 - A label that isn't a short ASCII number in range reads as no window and never fails event delivery; the Databricks and open-responses executors never pass the window to the model API.
 
 ## Key code
@@ -45,7 +47,11 @@ store, not in a main-chain column.
 
 - `tests/server/integration/test_scheduled_tasks_routes.py::test_compact_window_is_saved_changed_and_cleared`
 - `tests/stores/test_scheduled_task_store.py::test_compact_windows_live_in_their_side_store`
+- `tests/stores/test_scheduled_task_store.py::test_compact_windows_are_read_by_task_id`
+- `tests/stores/test_scheduled_task_store.py::test_compact_windows_page_across_read_batches_and_list_pages`
+- `tests/stores/test_scheduled_task_store.py::test_a_deleted_task_takes_its_compact_window_with_it`
 - `tests/stores/test_scheduled_task_store.py::test_an_unavailable_side_store_reads_no_window_and_refuses_one`
+- `tests/server/integration/test_scheduled_tasks_routes.py::test_compact_window_changes_are_refused_while_its_store_is_unavailable`
 - `tests/server/scheduled/test_fire.py::test_continue_gives_the_session_the_current_compaction_window`
 - `tests/inner/test_claude_sdk_executor.py::test_compact_window_changes_rebuild_client_with_the_setting`
 - `tests/runner/test_app_claude_native_launch_args.py::test_claude_launch_metadata_reads_the_compaction_window`
