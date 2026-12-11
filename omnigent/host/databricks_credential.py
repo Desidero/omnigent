@@ -49,6 +49,7 @@ import httpx
 from omnigent.host.identity import HOST_TOKEN_ENV_VAR, MANAGED_HOST_TOKEN_HEADER
 from omnigent.host.identity_env import in_managed_sandbox
 from omnigent.telemetry.request_headers import client_identity_headers
+from omnigent.util.proxy_bearer import proxy_bearer_file_for, proxy_bearer_headers
 
 if TYPE_CHECKING:
     from omnigent.spec.types import AgentSpec
@@ -78,12 +79,17 @@ def _credential_url(server: str, host_id: str) -> str:
 _RETRY_BACKOFF_S: tuple[float, ...] = (0.5, 1.0)
 
 
-def _fetch(server: str, host_id: str, host_token: str) -> dict | None:
+def _fetch(
+    server: str, host_id: str, host_token: str, proxy_bearer_file: str | None = None
+) -> dict | None:
     """Fetch the broker JSON; ``None`` on a permanent failure or once retries run out.
 
     Connection errors, 429 and 5xx are retried; any other non-200 is final. All
     attempts share one :data:`_TIMEOUT_S` budget, so retrying never outlasts the
     single attempt the harness's helper timeout was sized for.
+
+    :param proxy_bearer_file: The host's proxy-bearer file, read per attempt, when
+        an authenticating front door sits before *server*; ``None`` otherwise.
     """
     deadline = time.monotonic() + _TIMEOUT_S
     for attempt in range(len(_RETRY_BACKOFF_S) + 1):
@@ -95,7 +101,11 @@ def _fetch(server: str, host_id: str, host_token: str) -> dict | None:
         try:
             resp = httpx.get(
                 _credential_url(server, host_id),
-                headers={**client_identity_headers(), MANAGED_HOST_TOKEN_HEADER: host_token},
+                headers={
+                    **client_identity_headers(),
+                    MANAGED_HOST_TOKEN_HEADER: host_token,
+                    **proxy_bearer_headers(proxy_bearer_file),
+                },
                 timeout=max(deadline - time.monotonic(), 0.1),
             )
         except httpx.TransportError:
@@ -113,14 +123,18 @@ def _fetch(server: str, host_id: str, host_token: str) -> dict | None:
     return None
 
 
-def fetch_broker_bearer(server: str, host_id: str, host_token: str) -> tuple[str, str] | None:
+def fetch_broker_bearer(
+    server: str, host_id: str, host_token: str, proxy_bearer_file: str | None = None
+) -> tuple[str, str] | None:
     """Return ``(workspace_host, bearer)`` from the broker, or ``None``.
 
     The broker refreshes the OAuth token server-side before vending it, so the
     bearer is always current. ``None`` when the owner hasn't connected, the
     broker is unreachable, or the response is missing either field.
+
+    :param proxy_bearer_file: See :func:`_fetch`.
     """
-    data = _fetch(server, host_id, host_token)
+    data = _fetch(server, host_id, host_token, proxy_bearer_file)
     if not data or not data.get("connected"):
         return None
     workspace_host = str(data.get("workspace_host") or "").rstrip("/")
@@ -173,10 +187,17 @@ def _write_profile(cfg_path: Path, host: str) -> bool:
 
 
 _SIDECAR_KEYS = ("server", "host_id", "host_token", "workspace_host")
+# Present only behind an authenticating front door: the proxy-bearer file's path.
+_SIDECAR_PROXY_BEARER_KEY = "proxy_bearer_file"
 
 
 def _write_sidecar(
-    cfg_path: Path, server: str, host_id: str, host_token: str, workspace_host: str
+    cfg_path: Path,
+    server: str,
+    host_id: str,
+    host_token: str,
+    workspace_host: str,
+    proxy_bearer_file: str | None = None,
 ) -> bool:
     """Persist the broker coordinates (0600) so :func:`main` can refetch."""
     path = _sidecar_path(cfg_path)
@@ -186,6 +207,8 @@ def _write_sidecar(
         "host_token": host_token,
         "workspace_host": workspace_host,
     }
+    if proxy_bearer_file:
+        payload[_SIDECAR_PROXY_BEARER_KEY] = proxy_bearer_file
     temporary_path: Path | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -220,6 +243,9 @@ def _read_sidecar(path: Path) -> dict[str, str] | None:
     coords = {key: data.get(key) for key in _SIDECAR_KEYS}
     if not all(isinstance(value, str) and value for value in coords.values()):
         return None
+    proxy_bearer_file = data.get(_SIDECAR_PROXY_BEARER_KEY)
+    if isinstance(proxy_bearer_file, str) and proxy_bearer_file:
+        coords[_SIDECAR_PROXY_BEARER_KEY] = proxy_bearer_file
     return coords  # type: ignore[return-value]
 
 
@@ -324,7 +350,8 @@ def configure_host_databricks(server_url: str, host_id: str) -> bool:
     token = (os.environ.get(HOST_TOKEN_ENV_VAR) or "").strip()
     if not token:
         return False
-    resolved = fetch_broker_bearer(server_url, host_id, token)
+    proxy_bearer_file = proxy_bearer_file_for(server_url)
+    resolved = fetch_broker_bearer(server_url, host_id, token, proxy_bearer_file)
     if resolved is None:
         return False
     # The bearer confirms the owner is connected and is discarded — only the
@@ -334,7 +361,7 @@ def configure_host_databricks(server_url: str, host_id: str) -> bool:
     if not _write_profile(cfg_path, workspace_host):
         _logger.info("Databricks credential: could not write %s", cfg_path)
         return False
-    if not _write_sidecar(cfg_path, server_url, host_id, token, workspace_host):
+    if not _write_sidecar(cfg_path, server_url, host_id, token, workspace_host, proxy_bearer_file):
         _logger.info("Databricks credential: could not write broker sidecar")
         return False
     os.environ["DATABRICKS_CONFIG_PROFILE"] = HOST_DATABRICKS_PROFILE
@@ -361,7 +388,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.workspace and coords["workspace_host"].rstrip("/") != args.workspace.rstrip("/"):
         return 1
-    resolved = fetch_broker_bearer(coords["server"], coords["host_id"], coords["host_token"])
+    resolved = fetch_broker_bearer(
+        coords["server"],
+        coords["host_id"],
+        coords["host_token"],
+        coords.get(_SIDECAR_PROXY_BEARER_KEY),
+    )
     if resolved is None:
         return 0
     refreshed_host, bearer = resolved

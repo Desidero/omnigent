@@ -1066,6 +1066,35 @@ class SandboxHostLauncher(SandboxLifecycle):
         """
         del resolve
 
+    def current_proxy_bearer(self) -> str | None:
+        """
+        The bearer this launcher provisions into its sandboxes for an
+        authenticating front door, or ``None`` when it provisions none (the default).
+
+        The server compares it with the one it last delivered to decide whether a
+        sandbox's copy needs renewing (see
+        :func:`omnigent.server.managed_host_keepalive.refresh_host_proxy_bearer`).
+        May block (store read, token refresh); call it from a worker thread.
+
+        :raises OwnerCredentialMissingError: The owner's credential can no
+            longer be resolved, e.g. its refresh was refused.
+        """
+        return None
+
+    def refresh_proxy_bearer(self, sandbox_id: str) -> bool | None:
+        """
+        Write :meth:`current_proxy_bearer` into *sandbox_id* if it is running.
+
+        The fallback for a host that cannot take the bearer over its tunnel. Must
+        never start a stopped sandbox.
+
+        :param sandbox_id: The sandbox to update.
+        :returns: ``True`` once written; ``None`` when this launcher provisions no
+            bearer or the sandbox is not running.
+        """
+        del sandbox_id
+        return None
+
     def host_online_failure_hint(self, sandbox_id: str) -> str | None:
         """Suggest recovery when a provisioned sandbox's host has not registered in time.
 

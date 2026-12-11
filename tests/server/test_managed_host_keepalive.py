@@ -490,3 +490,167 @@ async def test_keepalive_loop_refreshes_on_reports_and_keeps_its_schedule(
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     assert managed_host_keepalive._reports == {}, "the loop releases its report"
+
+
+class _BearerLauncher(_Launcher):
+    """A launcher that provisions a front-door bearer, e.g. Databricks behind the Apps proxy."""
+
+    def __init__(self, bearer: str | BaseException | None, *, written: bool = True) -> None:
+        super().__init__(returns=True)
+        self.bearer = bearer
+        self.written = written
+        self.exec_writes: list[str] = []
+
+    def current_proxy_bearer(self) -> str | None:
+        if isinstance(self.bearer, BaseException):
+            raise self.bearer
+        return self.bearer
+
+    def refresh_proxy_bearer(self, sandbox_id: str) -> bool | None:
+        self.exec_writes.append(sandbox_id)
+        return self.written or None
+
+
+def _wire_bearer(monkeypatch: pytest.MonkeyPatch, launcher: _BearerLauncher) -> list[str]:
+    """Wire one Databricks sandbox host; return the frames its tunnel would carry."""
+    _wire(
+        monkeypatch,
+        launcher=launcher,
+        host=SimpleNamespace(user_id="alice", sandbox_id="sbx1", sandbox_provider="databricks"),
+    )
+    monkeypatch.setattr(managed_host_keepalive, "_delivered_bearers", {})
+    return []
+
+
+def _sent_tokens(frames: list[str]) -> list[str]:
+    from omnigent.host.frames import HostProxyBearerFrame, decode_host_frame
+
+    tokens = []
+    for text in frames:
+        frame = decode_host_frame(text)
+        assert isinstance(frame, HostProxyBearerFrame)
+        tokens.append(frame.token)
+    return tokens
+
+
+async def test_proxy_bearer_is_sent_over_the_tunnel_only_when_it_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launcher = _BearerLauncher("token-1")
+    frames = _wire_bearer(monkeypatch, launcher)
+    renewal = managed_host_keepalive.ProxyBearerRenewal
+
+    async def refresh() -> object:
+        outcome = await managed_host_keepalive.refresh_host_proxy_bearer(
+            "host1", send_frame=frames.append
+        )
+        return outcome.status
+
+    assert await refresh() is renewal.DELIVERED
+    assert await refresh() is renewal.CURRENT
+    launcher.bearer = "token-2"  # the server refreshed the owner's token
+    assert await refresh() is renewal.DELIVERED
+    assert _sent_tokens(frames) == ["token-1", "token-2"]
+    assert launcher.exec_writes == [], "never a command in the sandbox"
+    assert launcher.calls == [], "renewing is not a keepalive"
+
+
+@pytest.mark.parametrize(
+    ("allow_exec", "written", "expected", "exec_writes"),
+    [
+        (True, True, "delivered", ["sbx1"]),
+        (True, False, "failed", ["sbx1"]),  # not running: nothing recorded, retried later
+        (False, True, "not_applicable", []),  # a timer never runs a command
+    ],
+)
+async def test_proxy_bearer_without_the_tunnel_capability(
+    monkeypatch: pytest.MonkeyPatch,
+    allow_exec: bool,
+    written: bool,
+    expected: str,
+    exec_writes: list[str],
+) -> None:
+    launcher = _BearerLauncher("token-1", written=written)
+    _wire_bearer(monkeypatch, launcher)
+    outcome = await managed_host_keepalive.refresh_host_proxy_bearer(
+        "host1", send_frame=None, allow_exec=allow_exec
+    )
+    assert outcome.status.value == expected
+    assert launcher.exec_writes == exec_writes
+    assert bool(managed_host_keepalive._delivered_bearers) == (expected == "delivered")
+
+
+async def test_refused_owner_credential_is_reported_not_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.onboarding.sandboxes.base import OwnerCredentialMissingError
+
+    launcher = _BearerLauncher(OwnerCredentialMissingError("Connect Databricks first"))
+    frames = _wire_bearer(monkeypatch, launcher)
+    outcome = await managed_host_keepalive.refresh_host_proxy_bearer(
+        "host1", send_frame=frames.append, allow_exec=True
+    )
+    assert outcome == managed_host_keepalive.ProxyBearerOutcome(
+        managed_host_keepalive.ProxyBearerRenewal.OWNER_REFUSED, "Connect Databricks first"
+    )
+    assert frames == [] and launcher.exec_writes == []
+
+
+async def test_launcher_without_a_proxy_bearer_is_not_applicable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    frames = _wire_bearer(monkeypatch, _BearerLauncher(None))
+    outcome = await managed_host_keepalive.refresh_host_proxy_bearer(
+        "host1", send_frame=frames.append
+    )
+    assert outcome.status is managed_host_keepalive.ProxyBearerRenewal.NOT_APPLICABLE
+    assert frames == []
+
+
+async def test_a_keepalive_write_counts_as_delivered(monkeypatch: pytest.MonkeyPatch) -> None:
+    # keep_alive rewrites the file itself, so the next renewal has nothing to send.
+    launcher = _BearerLauncher("token-1")
+    frames = _wire_bearer(monkeypatch, launcher)
+    managed_host_keepalive._keep_alive_for_runner("r1")
+    outcome = await managed_host_keepalive.refresh_host_proxy_bearer(
+        "host1", send_frame=frames.append
+    )
+    assert launcher.calls == ["sbx1"]
+    assert outcome.status is managed_host_keepalive.ProxyBearerRenewal.CURRENT
+    assert frames == []
+
+
+@pytest.mark.parametrize(
+    ("statuses", "expected_calls"),
+    [
+        # Renews on its timer until the owner's credential is refused, then stops.
+        (["delivered", "current", "failed", "owner_refused", "delivered"], 4),
+        # A launcher that provisions no bearer needs no loop.
+        (["not_applicable", "delivered"], 1),
+    ],
+)
+async def test_host_tunnel_renewal_loop_stops_rather_than_retrying_a_refusal(
+    monkeypatch: pytest.MonkeyPatch, statuses: list[str], expected_calls: int
+) -> None:
+    from omnigent.server.routes import host_tunnel
+
+    calls: list[object] = []
+    sent: list[tuple[str, str]] = []
+    script = iter(statuses)
+
+    async def refresh(host_id: str, *, send_frame: object) -> object:
+        calls.append(host_id)
+        send_frame("frame")  # type: ignore[operator]
+        return managed_host_keepalive.ProxyBearerOutcome(
+            managed_host_keepalive.ProxyBearerRenewal(next(script))
+        )
+
+    monkeypatch.setattr(managed_host_keepalive, "refresh_host_proxy_bearer", refresh)
+    monkeypatch.setattr(host_tunnel, "PROXY_BEARER_RENEWAL_INTERVAL_S", 0)
+    registry = SimpleNamespace(send_text=lambda conn, text: sent.append((conn, text)))
+    await asyncio.wait_for(
+        host_tunnel._proxy_bearer_renewal_loop(registry, "conn", "host1"),  # type: ignore[arg-type]
+        timeout=budget(5),
+    )
+    assert calls == ["host1"] * expected_calls
+    assert sent == [("conn", "frame")] * expected_calls

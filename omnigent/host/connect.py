@@ -146,6 +146,7 @@ from omnigent.host.frames import (
     HostPluginsResultFrame,
     HostProbeAccountsFrame,
     HostProbeAccountsResultFrame,
+    HostProxyBearerFrame,
     HostRecoverSessionsFrame,
     HostRefreshHarnessesFrame,
     HostRefreshHarnessesResultFrame,
@@ -7190,6 +7191,12 @@ class HostProcess:
             )
         elif isinstance(frame, HostChromeProfileSetupSettingsFrame):
             self._chrome_profile_setup_json = json.dumps(frame.profile_setup)
+        elif isinstance(frame, HostProxyBearerFrame):
+            from omnigent.util.proxy_bearer import write_proxy_bearer
+
+            # A host launched without a proxy-bearer file has nothing to renew.
+            if not await asyncio.to_thread(write_proxy_bearer, frame.token):
+                _logger.debug("Ignored a proxy bearer the host has no file for")
         elif isinstance(frame, HostChromeProfileSetupConfigFrame):
             await self._send_text(
                 ws, self._encode_frame(await self._handle_chrome_profile_setup_config(frame))

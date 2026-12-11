@@ -401,6 +401,34 @@ def test_main_prints_broker_bearer(
     assert capsys.readouterr().out.strip() == "dbx-tok"
 
 
+def test_broker_behind_a_proxy_sends_the_current_proxy_bearer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Behind an authenticating front door the broker needs the proxy bearer too.
+    # The sidecar keeps the file's path, never the bearer, and main reads it per call.
+    from omnigent.util.proxy_bearer import (
+        PROXY_BEARER_FILE_ENV_VAR,
+        PROXY_BEARER_SERVER_URL_ENV_VAR,
+    )
+
+    bearer_file = tmp_path / "proxy-bearer"
+    bearer_file.write_text("bearer-1")
+    monkeypatch.setenv(PROXY_BEARER_FILE_ENV_VAR, str(bearer_file))
+    monkeypatch.setenv(PROXY_BEARER_SERVER_URL_ENV_VAR, "https://omni.example")
+    seen = _connected(monkeypatch)
+    assert dc.configure_host_databricks("https://omni.example", "h") is True
+    assert seen["headers"]["Authorization"] == "Bearer bearer-1"
+    assert "bearer-1" not in (tmp_path / dc._SIDECAR_NAME).read_text()
+
+    bearer_file.write_text("bearer-2")
+    monkeypatch.delenv(PROXY_BEARER_FILE_ENV_VAR)  # a harness child may not inherit it
+    capsys.readouterr()
+    assert dc.main(["token"]) == 0
+    assert capsys.readouterr().out.strip() == "dbx-tok"
+    assert seen["headers"]["Authorization"] == "Bearer bearer-2"
+    assert seen["headers"]["X-Omnigent-Host-Token"] == "host-tok"
+
+
 def test_main_uses_explicit_coords_path(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

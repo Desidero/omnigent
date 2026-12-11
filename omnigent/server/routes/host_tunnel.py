@@ -40,6 +40,7 @@ from omnigent.host.frames import (
     CAP_CHROME_PROFILE_SETUP,
     CAP_CHROME_PROFILE_SETUP_CONFIG,
     CAP_HARNESS_ACCOUNTS,
+    CAP_PROXY_BEARER_REFRESH,
     IMPORT_SESSION_MAX_CONNECTION_REASSEMBLED_CHARS,
     SERVER_CAPABILITIES,
     SERVER_CAPABILITIES_HEADER,
@@ -128,6 +129,10 @@ _HEARTBEAT_FAILURE_LOG_INTERVAL_S = 60.0
 # Per phase: persistence/workers, diagnostics and notification total at most 15s.
 _DISCONNECT_CLEANUP_TIMEOUT_S = 5.0
 _HARNESS_ACCOUNT_PROBE_TIMEOUT_S = 30.0
+# How often a connected managed host's front-door bearer is checked for renewal.
+# Owner tokens last about an hour and are renewed 15 minutes before expiry, so a
+# host's copy always has at least 10 minutes left.
+PROXY_BEARER_RENEWAL_INTERVAL_S = 300.0
 # WebSocket close codes a host sends on purpose: 1000 normal, 1001 going away.
 _CLEAN_CLOSE_CODES = frozenset({1000, 1001})
 
@@ -615,6 +620,12 @@ def create_host_tunnel_router(
                     ),
                     name=f"host-receive:{host_id}",
                 )
+                proxy_bearer_task: asyncio.Task[None] | None = None
+                if managed_token is not None and CAP_PROXY_BEARER_REFRESH in frame.capabilities:
+                    proxy_bearer_task = asyncio.create_task(
+                        _proxy_bearer_renewal_loop(host_registry, conn, host_id),
+                        name=f"host-proxy-bearer:{host_id}",
+                    )
                 account_probe_task: asyncio.Task[None] | None = None
                 if CAP_HARNESS_ACCOUNTS in frame.capabilities and harness_install_enabled(
                     harness_install
@@ -662,6 +673,8 @@ def create_host_tunnel_router(
                             cleanup_tasks.append(conn.recovery_task)
                         if account_probe_task is not None:
                             cleanup_tasks.append(account_probe_task)
+                        if proxy_bearer_task is not None:
+                            cleanup_tasks.append(proxy_bearer_task)
                         for task in cleanup_tasks:
                             task.cancel()
                         with anyio.move_on_after(
@@ -1513,6 +1526,37 @@ async def _receive_loop(
             host_id,
             type(frame).__name__,
         )
+
+
+async def _proxy_bearer_renewal_loop(
+    host_registry: HostRegistry, conn: HostConnection, host_id: str
+) -> None:
+    """Keep a managed host's front-door bearer current while its tunnel is up.
+
+    Runs whether or not a runner is working, so the host's own calls and the next
+    runner it launches get past the proxy. The bearer goes over the tunnel, never
+    by running a command in the sandbox, so renewing it is not sandbox activity.
+    Stops when the host's launcher provisions no bearer, or once the owner's
+    credential is refused; the next runner launch then reports the refusal.
+    """
+    from omnigent.server import managed_host_keepalive
+
+    def send(text: str) -> None:
+        host_registry.send_text(conn, text)
+
+    while True:
+        outcome = await managed_host_keepalive.refresh_host_proxy_bearer(host_id, send_frame=send)
+        status = outcome.status
+        if status is managed_host_keepalive.ProxyBearerRenewal.NOT_APPLICABLE:
+            return
+        if status is managed_host_keepalive.ProxyBearerRenewal.OWNER_REFUSED:
+            _logger.warning(
+                "Host %s: its owner's credential could not be renewed; "
+                "stopped renewing its proxy bearer until the host reconnects",
+                host_id,
+            )
+            return
+        await asyncio.sleep(PROXY_BEARER_RENEWAL_INTERVAL_S)
 
 
 async def _heartbeat_loop(
