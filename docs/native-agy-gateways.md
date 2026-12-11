@@ -134,6 +134,22 @@ agy. An unavailable or ambiguous match fails; it does not silently select a
 different model version. The adapter stops with agy and is recreated on resume.
 Users do not need to manage its local URL or session key.
 
+agy reaches the adapter in its enterprise gateway mode, not its Gemini API-key
+mode, because only gateway mode offers agy's Auto permission mode. Omnigent's
+default permission mode passes no `--mode` flag, so agy starts in Auto and runs
+safe commands without asking. Omnigent sets these variables for agy; ambient
+`AGY_LLM_GATEWAY_*`, `GEMINI_API_KEY`, and `GOOGLE_GEMINI_BASE_URL` values do not
+reach a Databricks session:
+
+| Variable | Value |
+|---|---|
+| `AGY_LLM_GATEWAY_URL`, `AGY_LLM_GATEWAY_API_KEY` | The adapter's local URL and its per-session key, sent as `Authorization: Bearer`. |
+| `AGY_LLM_GATEWAY_MODELS` | The discovered Gemini model services in agy's spelling, newest first: `system.ai.gemini-3-8-flash` becomes `gemini-3.8-flash`. Ambiguous spellings are left out. |
+| `AGY_LLM_GATEWAY_TIER_PRO`, `_FLASH`, `_FLASH_LITE` | The newest served model of that kind. A missing kind takes the nearest served kind (Flash ↔ Flash-Lite, then Pro), else the newest model. agy runs background work, including Auto mode's command reviewer, on these tiers. |
+
+The session's `settings.json` does not select `modelProvider: "gemini"`; a value
+left from an earlier API-key launch is removed on resume.
+
 A workspace model page may instead show `/ai-gateway/mlflow/v1/responses`.
 That is an OpenAI Responses endpoint, even when its `model` is a Gemini service.
 The Databricks option uses the separate native Gemini route. Availability through

@@ -967,8 +967,9 @@ def ensure_agy_feedback_survey_disabled(
 
     Merge-only + idempotent: existing keys (``model``, ``trustedWorkspaces``,
     ``enableTelemetry``, …) are preserved. When ``GEMINI_API_KEY`` is present,
-    ``modelProvider`` is set to ``"gemini"``; when the key disappears that
-    bridge-owned value is removed so OAuth can take over on resume. A malformed
+    ``modelProvider`` is set to ``"gemini"``; when the key disappears, or a
+    Databricks profile launches agy in gateway mode, that bridge-owned value is
+    removed so OAuth or the gateway can take over on resume. A malformed
     / non-object file is left UNTOUCHED rather than clobbered. Best-effort — a
     read/write failure is logged and the launch proceeds.
 
@@ -1025,9 +1026,14 @@ def ensure_agy_feedback_survey_disabled(
             )
             return
         data = loaded
+    from omnigent.harnesses.antigravity_native.credentials import DATABRICKS_PROFILE_ENV
+
     desired: dict[str, object] = {_AGY_FEEDBACK_SURVEY_SETTING: False}
     environment = os.environ if launch_env is None else launch_env
-    if (environment.get("GEMINI_API_KEY") or "").strip():
+    # A Databricks launch runs agy in gateway mode, which refuses modelProvider "gemini".
+    if (environment.get("GEMINI_API_KEY") or "").strip() and not environment.get(
+        DATABRICKS_PROFILE_ENV
+    ):
         desired[_AGY_MODEL_PROVIDER_SETTING] = "gemini"
     provider_removed = False
     current_provider = data.get(_AGY_MODEL_PROVIDER_SETTING)

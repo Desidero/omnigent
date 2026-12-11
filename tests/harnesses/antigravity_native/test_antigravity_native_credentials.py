@@ -69,6 +69,43 @@ def test_saved_gateway_drives_launch_and_isolated_settings(tmp_path: Path, resum
     assert "gateway-fake-key" not in json.dumps(settings)
 
 
+@pytest.mark.parametrize("resume", [False, True])
+def test_databricks_profile_launches_gateway_mode_without_gemini_provider(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, resume: bool
+) -> None:
+    profile = tmp_path / "databrickscfg"
+    profile.write_text("[work]\nhost = https://workspace.example\ntoken = fake-token\n")
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(profile))
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "providers": {
+                    "agy-db": {
+                        "kind": "databricks",
+                        "profile": "work",
+                        "native_gemini": True,
+                        "default": ["gemini"],
+                    }
+                }
+            }
+        )
+    )
+    # The adapter sets agy's gateway variables; the launch only names the profile.
+    _, env = build_agy_launch(
+        conversation_id="existing" if resume else None, model=None, resume=resume
+    )
+    assert env == {"OMNIGENT_AGY_DATABRICKS_PROFILE": "work"}
+    settings = tmp_path / "session/.gemini/antigravity-cli/settings.json"
+    if resume:
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({"modelProvider": "gemini"}))
+    # agy's gateway mode exits when settings select the Gemini API-key provider.
+    ensure_agy_feedback_survey_disabled(
+        tmp_path / "session", launch_env={"GEMINI_API_KEY": "ambient-key", **env}
+    )
+    assert json.loads(settings.read_text()) == {"showFeedbackSurvey": False}
+
+
 def test_explicit_model_wins(tmp_path: Path) -> None:
     secrets.store_secret("gateway", "fake-key")
     save_provider(tmp_path)

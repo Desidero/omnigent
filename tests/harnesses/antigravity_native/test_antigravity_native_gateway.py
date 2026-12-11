@@ -18,6 +18,8 @@ import pytest
 from omnigent.harnesses.antigravity_native.credentials import databricks_token_source
 from omnigent.harnesses.antigravity_native.gateway import (
     GeminiDatabricksGateway,
+    agy_model_names,
+    gateway_environment,
     resolve_model,
     run,
     wrap_agy_gateway_launch,
@@ -60,6 +62,58 @@ def test_model_translation_keeps_version_and_role() -> None:
         resolve_model("gemini-2.5-pro", models)
     with pytest.raises(ValueError, match="unambiguous"):
         resolve_model("gemini-3.1-pro-preview", (*models, "databricks-gemini-3-1-pro"))
+
+
+@pytest.mark.parametrize(
+    ("served", "models", "tiers"),
+    [
+        (
+            (
+                "system.ai.gemini-4-neon",
+                "system.ai.gemini-3-7-flash",
+                "system.ai.gemini-3-8-flash",
+                "system.ai.gemini-3-1-pro-preview",
+                "system.ai.gemini-3-1-flash-lite",
+            ),
+            "gemini-4-neon,gemini-3.8-flash,gemini-3.7-flash,"
+            "gemini-3.1-pro-preview,gemini-3.1-flash-lite",
+            ("gemini-3.1-pro-preview", "gemini-3.8-flash", "gemini-3.1-flash-lite"),
+        ),
+        # Missing kinds take the nearest one served, then the newest model.
+        (
+            ("system.ai.gemini-3-1-pro", "system.ai.gemini-3-1-flash-lite"),
+            "gemini-3.1-pro,gemini-3.1-flash-lite",
+            ("gemini-3.1-pro", "gemini-3.1-flash-lite", "gemini-3.1-flash-lite"),
+        ),
+        (
+            ("system.ai.gemini-4-neon",),
+            "gemini-4-neon",
+            ("gemini-4-neon", "gemini-4-neon", "gemini-4-neon"),
+        ),
+        # Ambiguous spellings are left out rather than routed to either model.
+        (
+            ("system.ai.gemini-3-8-flash", "databricks-gemini-3-8-flash", "gemini-4-neon"),
+            "gemini-4-neon",
+            ("gemini-4-neon", "gemini-4-neon", "gemini-4-neon"),
+        ),
+    ],
+    ids=["full", "partial", "single", "ambiguous"],
+)
+def test_gateway_environment_lists_served_models_and_tiers(served, models, tiers) -> None:
+    names = agy_model_names(served)
+    environment = gateway_environment("http://127.0.0.1:1", "session-key", names)
+    assert environment == {
+        "AGY_LLM_GATEWAY_URL": "http://127.0.0.1:1",
+        "AGY_LLM_GATEWAY_API_KEY": "session-key",
+        "AGY_LLM_GATEWAY_MODELS": models,
+        "AGY_LLM_GATEWAY_TIER_PRO": tiers[0],
+        "AGY_LLM_GATEWAY_TIER_FLASH": tiers[1],
+        "AGY_LLM_GATEWAY_TIER_FLASH_LITE": tiers[2],
+    }
+    # Every name agy may request routes back to exactly one served model.
+    for name in names:
+        assert resolve_model(name, served) in served
+    assert agy_model_names(("system.ai.gemini-3-8-flash", "databricks-gemini-3-8-flash")) == ()
 
 
 def test_wrapper_is_scoped_to_resolved_launch() -> None:
@@ -110,8 +164,8 @@ def test_supervisor_uses_installed_packages_from_workspace(tmp_path: Path, shado
         "from pathlib import Path\n"
         "assert Path.cwd() == Path(sys.argv[1])\n"
         "request = urllib.request.Request(\n"
-        "    os.environ['GOOGLE_GEMINI_BASE_URL'] + '/unsupported', data=b'{}',\n"
-        "    headers={'x-goog-api-key': os.environ['GEMINI_API_KEY']})\n"
+        "    os.environ['AGY_LLM_GATEWAY_URL'] + '/unsupported', data=b'{}',\n"
+        "    headers={'Authorization': 'Bearer ' + os.environ['AGY_LLM_GATEWAY_API_KEY']})\n"
         "try:\n"
         "    urllib.request.urlopen(request, timeout=5)\n"
         "except urllib.error.HTTPError as exc:\n"
@@ -326,20 +380,30 @@ async def test_supervisor_closes_gateway_when_real_child_exits(monkeypatch, tmp_
     monkeypatch.setattr(
         gateway_module,
         "discover_databricks_gemini_models",
-        lambda *args, **kwargs: discovery_kwargs.update(kwargs) or ("model",),
+        lambda *args, **kwargs: discovery_kwargs.update(kwargs) or ("system.ai.gemini-3-8-flash",),
     )
     monkeypatch.setenv("DATABRICKS_TOKEN", "private-ambient-token")
     monkeypatch.setenv("DATABRICKS_CLIENT_SECRET", "private-ambient-secret")
     monkeypatch.setenv("OMNIGENT_DATABRICKS_TOKEN", "private-ambient-omni-token")
+    # Ambient API-key and gateway settings must not steer agy away from the adapter.
+    monkeypatch.setenv("GEMINI_API_KEY", "ambient-gemini-key")
+    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", "https://ambient.example/gemini")
+    monkeypatch.setenv("AGY_LLM_GATEWAY_URL", "https://ambient-gateway.example")
+    monkeypatch.setenv("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "openai")
     endpoint_file = tmp_path / "endpoint"
     child_code = """
 import os, sys, urllib.request, urllib.error
 from pathlib import Path
 assert not any(key.startswith(('DATABRICKS_', 'OMNIGENT_DATABRICKS_')) for key in os.environ)
-url = os.environ['GOOGLE_GEMINI_BASE_URL']
+assert 'GEMINI_API_KEY' not in os.environ and 'GOOGLE_GEMINI_BASE_URL' not in os.environ
+assert 'AGY_LLM_GATEWAY_WIRE_PROTOCOL' not in os.environ
+assert os.environ['AGY_LLM_GATEWAY_MODELS'] == 'gemini-3.8-flash'
+assert os.environ['AGY_LLM_GATEWAY_TIER_FLASH'] == 'gemini-3.8-flash'
+url = os.environ['AGY_LLM_GATEWAY_URL']
+assert url.startswith('http://127.0.0.1:')
 Path(sys.argv[1]).write_text(url)
 request = urllib.request.Request(url + '/unsupported', data=b'{}', headers={
-    'x-goog-api-key': os.environ['GEMINI_API_KEY'],
+    'Authorization': 'Bearer ' + os.environ['AGY_LLM_GATEWAY_API_KEY'],
 })
 try:
     urllib.request.urlopen(request, timeout=5)
@@ -426,17 +490,31 @@ async def test_proxy_preserves_tool_payload_stream_and_refreshes_token(
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=gateway.app), base_url="http://gateway"
         ) as client:
-            for tick in (0.0, 11.0):
+            # API-key mode sends x-goog-api-key; gateway mode sends a Bearer token.
+            for tick, auth in (
+                (0.0, {"x-goog-api-key": gateway.key}),
+                (11.0, {"Authorization": f"Bearer {gateway.key}"}),
+            ):
                 now[0] = tick
                 response = await client.post(
                     "/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse&key=local-secret",
-                    headers={"x-goog-api-key": gateway.key},
+                    headers=auth,
                     content=payload,
                 )
                 assert response.status_code == upstream_status
                 assert response.content == stream
             for path, headers, status in [
                 ("/v1beta/models/gemini-3.1-pro-preview:generateContent", {}, 401),
+                (
+                    "/v1beta/models/gemini-3.1-pro-preview:generateContent",
+                    {"Authorization": "Bearer wrong-key"},
+                    401,
+                ),
+                (
+                    "/v1beta/models/gemini-3.1-pro-preview:generateContent",
+                    {"Authorization": f"Basic {gateway.key}"},
+                    401,
+                ),
                 ("/v1beta/models/missing:generateContent", {"x-goog-api-key": gateway.key}, 404),
                 ("/api/2.0/token/create", {"x-goog-api-key": gateway.key}, 404),
             ]:
@@ -453,6 +531,7 @@ async def test_proxy_preserves_tool_payload_stream_and_refreshes_token(
             "system.ai.gemini-3-1-pro:streamGenerateContent?alt=sse"
         )
         assert "x-goog-api-key" not in request.headers
+        assert gateway.key not in request.headers["Authorization"]
         # The selector routes to the profile's workspace only when it has one.
         if workspace_id is None:
             assert "x-databricks-org-id" not in request.headers

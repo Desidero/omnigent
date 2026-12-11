@@ -636,7 +636,11 @@ the extra fields. Resolver and raw-tunnel checks:
 **Native agy gateways (own environment):** `omni setup` → Antigravity →
 Configure native agy API key / gateway → Add a credential offers a native Gemini
 URL/key or a local Databricks profile. The gateway must speak native Gemini;
-OpenAI Responses and Chat Completions endpoints are not supported.
+OpenAI Responses and Chat Completions endpoints are not supported. A Databricks
+profile launches agy in its enterprise gateway mode, so Auto mode is available;
+the launch variables, model list and tiers are covered by
+`tests/harnesses/antigravity_native/test_antigravity_native_gateway.py::test_gateway_environment_lists_served_models_and_tiers`
+and `::test_supervisor_closes_gateway_when_real_child_exits`.
 `tests/e2e_ui/shells/test_antigravity_gateway_setup.py` owns fresh daemon/host
 processes and a fake Gemini upstream. With agy and tmux installed, run
 `OMNIGENT_E2E_ANTIGRAVITY=mock uv run pytest tests/e2e_ui/shells/test_antigravity_gateway_setup.py --ui-skip-build`.
