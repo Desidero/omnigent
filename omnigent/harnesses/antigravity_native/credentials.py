@@ -24,6 +24,9 @@ from omnigent.util.env_credentials import getenv_nonempty_with_omnigent_prefix
 if TYPE_CHECKING:
     from omnigent.inner.credential_proxy import DatabricksProfileTokenProvider
 
+#: Marks a launch that runs agy through the local Databricks adapter in gateway mode.
+DATABRICKS_PROFILE_ENV = "OMNIGENT_AGY_DATABRICKS_PROFILE"
+
 
 def databricks_token_source(profile: str) -> "DatabricksProfileTokenProvider":
     """Bind the workspace and refreshed identity to the selected profile."""
@@ -76,11 +79,14 @@ class AntigravityCredentials:
     profile: str | None = None
 
     def environment(self) -> dict[str, str]:
-        """Return the environment consumed by agy's Gemini API route."""
-        environment = {"GEMINI_API_KEY": self.api_key, GEMINI_BASE_URL_ENV: self.base_url}
+        """Return the environment consumed by agy's Gemini API route.
+
+        A Databricks profile yields only the adapter marker: the adapter sets
+        agy's gateway variables once its local port and session key exist.
+        """
         if self.profile is not None:
-            environment["OMNIGENT_AGY_DATABRICKS_PROFILE"] = self.profile
-        return environment
+            return {DATABRICKS_PROFILE_ENV: self.profile}
+        return {"GEMINI_API_KEY": self.api_key, GEMINI_BASE_URL_ENV: self.base_url}
 
 
 def resolve_antigravity_credentials() -> AntigravityCredentials | None:
