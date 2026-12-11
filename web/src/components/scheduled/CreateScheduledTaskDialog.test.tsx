@@ -586,6 +586,55 @@ describe("cost limit", () => {
   });
 });
 
+describe("compaction window", () => {
+  const label = "Compact context at (tokens)";
+
+  it.each([
+    ["", undefined],
+    ["200k", 200000],
+  ])("creates with an optional window (%s)", async (value, expected) => {
+    renderDialog();
+    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Review new issues" },
+    });
+    fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync.mock.calls[0][0].compactWindowTokens).toBe(expected);
+  });
+
+  it.each([
+    ["200000", undefined],
+    ["300000", 300000],
+    ["", null],
+  ])("preserves, changes, or clears a saved window (%s)", async (value, expected) => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ compactWindowTokens: 200000 })}
+      />,
+    );
+    const field = screen.getByLabelText(label);
+    expect(field).toHaveValue("200000");
+    fireEvent.change(field, { target: { value } });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    const input = updateMutateAsync.mock.calls[0][0].input;
+    if (expected === undefined) expect(input).not.toHaveProperty("compactWindowTokens");
+    else expect(input.compactWindowTokens).toBe(expected);
+  });
+
+  it("blocks saving a window below the minimum", () => {
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={scheduledTask()} />);
+    const submit = screen.getByTestId("create-scheduled-task-submit");
+    fireEvent.change(screen.getByLabelText(label), { target: { value: "50000" } });
+    expect(submit).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent("Enter a whole number of tokens");
+  });
+});
+
 describe("notifications", () => {
   const supportsNotifications = { info: { scheduled_task_notifications: true } };
 
