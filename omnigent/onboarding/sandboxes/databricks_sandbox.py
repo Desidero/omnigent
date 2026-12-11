@@ -211,7 +211,9 @@ class DatabricksSandboxLauncher(SandboxLauncher):
         host at it (:data:`~omnigent.util.proxy_bearer.PROXY_BEARER_FILE_ENV_VAR`).
         Required when the server sits behind the Databricks Apps OAuth proxy,
         which rejects the sandbox's own PAT. Refreshed on every start, resume,
-        and keepalive. The bearer is the owner's own token.
+        and keepalive, and by the server while the host is connected (see
+        :func:`omnigent.server.managed_host_keepalive.refresh_host_proxy_bearer`).
+        The bearer is the owner's own token.
     :param workspace_host: The only workspace an owner's connection may
         target, e.g.
         ``"https://my-workspace.cloud.databricks.com"``. A connection to any
@@ -612,6 +614,22 @@ class DatabricksSandboxLauncher(SandboxLauncher):
             envs={"OMNIGENT_PROXY_BEARER_VALUE": self._current_bearer()},
         )
         return result.stdout.strip()
+
+    def current_proxy_bearer(self) -> str | None:
+        """The owner's current token when :attr:`proxy_bearer` is on, else ``None``."""
+        if not self._proxy_bearer:
+            return None
+        return self._owner_access_token()
+
+    def refresh_proxy_bearer(self, sandbox_id: str) -> bool | None:
+        """Rewrite the proxy bearer file in a RUNNING sandbox; never starts a stopped one."""
+        if not self._proxy_bearer:
+            return None
+        states = _sandbox_sdk().SandboxState
+        if _state_of(self._get(sandbox_id)) != states.SANDBOX_STATE_RUNNING:
+            return None
+        self._write_proxy_bearer(sandbox_id)
+        return True
 
     def keep_alive(self, sandbox_id: str) -> bool | None:
         """
