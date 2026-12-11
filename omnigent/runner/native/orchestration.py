@@ -10285,12 +10285,15 @@ class _ClaudeSessionLaunchMetadata:
     has_parent: bool = False
     #: A side chat resumes its parent's transcript, which is reference context only.
     side_chat: bool = False
+    #: Tokens at which Claude Code compacts (``autoCompactWindow``); ``None`` keeps its own.
+    compact_window: int | None = None
 
 
 def _claude_launch_metadata_from_envelope(
     session_init: RunnerSessionInitEnvelope,
 ) -> _ClaudeSessionLaunchMetadata:
     """Project Claude launch metadata without server callbacks."""
+    from omnigent.claude_compact_window import compact_window_from_labels
     from omnigent.models.model_metadata import concrete_reported_model
     from omnigent.runner.subagent_routing import routing_class_from_snapshot
     from omnigent.stores.conversation_store import (
@@ -10323,6 +10326,7 @@ def _claude_launch_metadata_from_envelope(
         reported_model=concrete_reported_model(snapshot.reported_model),
         has_parent=bool(snapshot.parent_session_id),
         side_chat=snapshot.labels.get(SIDE_CHAT_LABEL_KEY) == "1",
+        compact_window=compact_window_from_labels(snapshot.labels),
     )
 
 
@@ -10331,6 +10335,7 @@ async def _load_legacy_claude_launch_metadata(
     session_id: str,
 ) -> _ClaudeSessionLaunchMetadata:
     """Fetch Claude launch metadata for servers predating the init envelope."""
+    from omnigent.claude_compact_window import compact_window_from_labels
     from omnigent.harnesses.claude_native.main import _claude_resume_cost_from_snapshot
     from omnigent.runner.subagent_routing import routing_class_from_snapshot
     from omnigent.stores.conversation_store import (
@@ -10397,6 +10402,7 @@ async def _load_legacy_claude_launch_metadata(
         reported_model=_snapshot_reported_model(snapshot),
         has_parent=bool(snapshot.get("parent_session_id")),
         side_chat=labels.get(SIDE_CHAT_LABEL_KEY) == "1",
+        compact_window=compact_window_from_labels(labels),
     )
     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 
@@ -11582,6 +11588,10 @@ async def _auto_create_claude_terminal(
             requested_window=auto_compact_window,
             requested_off=auto_compact_disabled,
         )
+        # An automation's window on a role session it continues wins over the role's, so
+        # Claude Code gets one window through both its settings and its environment.
+        if claude_window is not None and launch_metadata.compact_window is not None:
+            claude_window = launch_metadata.compact_window
     except BaseException:
         await _discard_memory_guidance_prefetch(memory_guidance_task)
         raise
@@ -11623,6 +11633,7 @@ async def _auto_create_claude_terminal(
                 # The route-turn hook is registered only when this session can
                 # actually route; otherwise every submit would pay its round trip.
                 turn_routing=_claude_turn_router is not None,
+                auto_compact_window=launch_metadata.compact_window,
             )
         )
     except BaseException as augment_error:

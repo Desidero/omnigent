@@ -2885,6 +2885,7 @@ def build_hook_settings(
     subagent_router_dir: Path | None = None,
     turn_routing: bool = False,
     plugin_dirs: Sequence[Path] = (),
+    auto_compact_window: int | None = None,
 ) -> _JsonObject:
     """
     Build invocation-local Claude Code hook settings.
@@ -2944,6 +2945,9 @@ def build_hook_settings(
     :param plugin_dirs: Omnigent-materialized ``--plugin-dir`` bundles, e.g.
         ``(Path("/tmp/tmpab12/bundle"),)``. With the config edit guard on,
         agent edits under them are denied like the bridge directory's.
+    :param auto_compact_window: Tokens at which Claude Code compacts, as its
+        ``autoCompactWindow`` setting, e.g. ``200000``. ``None`` keeps Claude
+        Code's own window.
     :returns: JSON-serializable Claude settings fragment.
     """
     python = python_executable or sys.executable
@@ -3323,6 +3327,9 @@ def build_hook_settings(
     # types /compact, which an unattended run never does. This outranks the
     # user's setting; DISABLE_AUTO_COMPACT and managed policy still win.
     settings["autoCompactEnabled"] = True
+    if auto_compact_window is not None:
+        # Compact at this many tokens instead of near the model's full window.
+        settings["autoCompactWindow"] = auto_compact_window
     if launch_effort and launch_effort in CLAUDE_EFFORTS:
         settings["effortLevel"] = launch_effort
     if api_key_helper:
@@ -4928,6 +4935,7 @@ def augment_claude_args(
     turn_routing: bool = False,
     active_harnesses: Collection[str] | None = None,
     defer_inherited_mcp_discovery: bool = False,
+    auto_compact_window: int | None = None,
 ) -> list[str]:
     """
     Return Claude CLI args with Omnigent MCP/hook/skill injection.
@@ -4989,6 +4997,8 @@ def augment_claude_args(
         launch cwd and environment later and then calls
         :func:`apply_claude_launch_mcp_policy`; otherwise settings discovery uses
         *workspace* and this process's environment.
+    :param auto_compact_window: Threaded to :func:`build_hook_settings` as
+        Claude Code's ``autoCompactWindow``. ``None`` keeps Claude Code's own.
     :returns: Augmented argument list for the terminal resource.
     """
     hook_settings = build_hook_settings(
@@ -5005,6 +5015,7 @@ def augment_claude_args(
         subagent_router_dir=subagent_router_dir,
         turn_routing=turn_routing,
         plugin_dirs=() if bundle_dir is None else (bundle_dir,),
+        auto_compact_window=auto_compact_window,
     )
     hook_settings = _apply_native_mcp_settings(
         hook_settings,
