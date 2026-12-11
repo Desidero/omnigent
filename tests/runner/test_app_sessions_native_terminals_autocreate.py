@@ -9125,6 +9125,29 @@ async def test_a_window_request_wins_over_the_stored_window_from_one_read(
 
 
 @pytest.mark.asyncio
+async def test_an_automation_window_wins_over_the_role_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A role session an automation continues gets the automation's window in its env too."""
+    from omnigent.stores.conversation_store import (
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
+        CLAUDE_COMPACT_WINDOW_LABEL_KEY,
+        PROJECT_IDENTITY_LABEL_KEY,
+    )
+
+    env, _reads = await _claude_launch_with_request(
+        tmp_path,
+        monkeypatch,
+        labels={
+            PROJECT_IDENTITY_LABEL_KEY: "role-id",
+            AUTO_COMPACT_WINDOW_LABEL_KEY: "250000",
+            CLAUDE_COMPACT_WINDOW_LABEL_KEY: "300000",
+        },
+    )
+    assert env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "300000"
+
+
+@pytest.mark.asyncio
 async def test_a_failed_session_read_launches_without_a_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

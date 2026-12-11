@@ -296,6 +296,10 @@ SCHEDULED_TASK_LAUNCH_LABEL_KEY = "omnigent.scheduled_task_launch"
 # reconnect so the Inbox can ask the user to resume a turn that never did.
 RUN_INTERRUPTED_AT_LABEL_KEY = "omnigent.run_interrupted_at"
 
+# Claude Code's auto-compact window for the session, in tokens, e.g. "200000". An
+# automation sets it on the Claude sessions it starts or continues.
+CLAUDE_COMPACT_WINDOW_LABEL_KEY = "omnigent.claude.compact_window_tokens"
+
 # Server-owned monitoring state. Readers must use stuck_tool_call_labels_are_valid;
 # labels describe a stuck call only while the stored session is running.
 STUCK_LABEL_KEY = "omnigent.stuck"
