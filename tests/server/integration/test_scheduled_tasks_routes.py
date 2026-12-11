@@ -2536,6 +2536,30 @@ async def test_compact_window_is_saved_changed_and_cleared(
     assert got.json()["compact_window_tokens"] is None
 
 
+async def test_compact_window_changes_are_refused_while_its_store_is_unavailable(
+    auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A clear that can't be saved fails, rather than reporting a window that comes back."""
+    from omnigent.stores.scheduled_task_store import compact_windows
+
+    _make_user(db_uri)
+    created = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(compact_window_tokens=200_000),
+        headers=_headers(),
+    )
+    path = f"/v1/scheduled-tasks/{created.json()['id']}"
+    monkeypatch.setattr(compact_windows, "_READY", compact_windows.weakref.WeakSet())
+    cleared = await auth_client.patch(
+        path, json={"compact_window_tokens": None}, headers=_headers()
+    )
+    assert cleared.status_code == 503, cleared.text
+    assert cleared.json()["error"]["code"] == "storage_unavailable"
+    monkeypatch.undo()
+    got = await auth_client.get(path, headers=_headers())
+    assert got.json()["compact_window_tokens"] == 200_000
+
+
 async def test_update_switches_the_bound_agent(
     auth_client: httpx.AsyncClient, db_uri: str
 ) -> None:
