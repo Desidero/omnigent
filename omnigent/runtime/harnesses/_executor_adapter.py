@@ -293,6 +293,16 @@ class ExecutorAdapter(HarnessApp):
                 extra["reasoning_effort"] = effort
         if request.max_output_tokens is not None:
             extra["max_tokens"] = int(request.max_output_tokens)
+        if request.context_management is not None:
+            from omnigent.claude_compact_window import (
+                AUTO_COMPACT_WINDOW_EXTRA,
+                compact_window_from_context_management,
+            )
+
+            # An empty list clears the window; a request without the field keeps it.
+            extra[AUTO_COMPACT_WINDOW_EXTRA] = compact_window_from_context_management(
+                request.context_management
+            )
         # model_override is the per-request override; takes precedence over the spec default.
         config = ExecutorConfig(model=request.model_override, extra=extra)
         tools = _normalize_tool_schemas(request.tools or [])

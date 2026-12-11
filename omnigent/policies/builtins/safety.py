@@ -420,6 +420,7 @@ _SCHEDULED_TASK_SETTINGS = (
     "session_id",
     "permission_mode",
     "max_cost_usd",
+    "compact_window_tokens",
     "max_retries",
     "overlap_mode",
     "model_override",
