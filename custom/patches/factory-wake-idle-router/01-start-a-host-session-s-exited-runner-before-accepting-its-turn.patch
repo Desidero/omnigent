@@ -108,10 +108,10 @@ Signed-off-by: Desidero <desidero@gmail.com>
  3 files changed, 951 insertions(+), 25 deletions(-)
 
 diff --git a/feature-map/sessions.md b/feature-map/sessions.md
-index 8651cd75dc9ddeb0d089386a40433a2097794275..70a6e1943b17daebd484882d08cbcc4cfe650e2d 100644
+index 43d81e316453c6bca31c19d671268117ee1aa601..2c1dc358aca70f975bf0cd39ec4bfc8c1fa9c32d 100644
 --- a/feature-map/sessions.md
 +++ b/feature-map/sessions.md
-@@ -265,6 +265,11 @@ the header menu), and each place is a separate entry point.
+@@ -274,6 +274,11 @@ the header menu), and each place is a separate entry point.
    Under **Routing**, **Receives routed events** picks the router, and under
    **Reviews changes**, the project owner can use **Add reviewer** and each
    role's **Remove** button to keep an ordered list of up to five reviewers.
@@ -124,7 +124,7 @@ index 8651cd75dc9ddeb0d089386a40433a2097794275..70a6e1943b17daebd484882d08cbcc4c
    first listed role. Additional reviewers must be roles created by a person.
    Removing one preserves the remaining order. With an automatic review stage,
 diff --git a/omnigent/server/startup_inputs.py b/omnigent/server/startup_inputs.py
-index c1bee9abf1b1084458eb33050d497eeb650a31db..b37419fb6d497a12aedfefc8aeda1a8a79509bd5 100644
+index eba4ee0195835c4dadf82da1ddfb7bd35640badc..e2cb4dc230b70077e728b729d2380509e4b5b5d3 100644
 --- a/omnigent/server/startup_inputs.py
 +++ b/omnigent/server/startup_inputs.py
 @@ -5,6 +5,7 @@ from __future__ import annotations
@@ -135,7 +135,7 @@ index c1bee9abf1b1084458eb33050d497eeb650a31db..b37419fb6d497a12aedfefc8aeda1a8a
  import re
  import time
  import weakref
-@@ -79,6 +80,11 @@ _UNCONFIRMED_INPUT_NOTE = (
+@@ -82,6 +83,11 @@ _UNCONFIRMED_INPUT_NOTE = (
  # How many transcript items on each side of an undelivered input its snapshot names.
  # Not every item renders, so clients place the message next to the nearest one they show.
  _NEIGHBOR_ITEM_LIMIT = 20
@@ -146,8 +146,8 @@ index c1bee9abf1b1084458eb33050d497eeb650a31db..b37419fb6d497a12aedfefc8aeda1a8a
 +_RUNNER_WAKE_BACKOFF_CAP_S = 15 * 60.0
  
  
- def _feature_enabled(app: Any, feature: Feature) -> bool:
-@@ -302,30 +308,56 @@ async def deliver_turn_result(
+ def catch_up_message(*, since: int, count: int, now: float, on_board: bool) -> str:
+@@ -378,30 +384,56 @@ async def deliver_turn_result(
  ) -> Literal["delivering", "saved", False] | None:
      """Save *text* as the session's next user turn and start delivering it.
  
@@ -217,7 +217,7 @@ index c1bee9abf1b1084458eb33050d497eeb650a31db..b37419fb6d497a12aedfefc8aeda1a8a
          if not remote and conv.runner_id:
              liveness = await asyncio.to_thread(inputs.conversations.get_runner_liveness, conv.id)
              remote = (
-@@ -368,6 +400,34 @@ async def deliver_turn_result(
+@@ -444,6 +476,34 @@ async def deliver_turn_result(
      return "delivering" if started else None
  
  
@@ -252,7 +252,7 @@ index c1bee9abf1b1084458eb33050d497eeb650a31db..b37419fb6d497a12aedfefc8aeda1a8a
  class ManagedStartupInputs:
      """Recover pending conversation items on the replica connected to their host."""
  
-@@ -384,6 +444,9 @@ class ManagedStartupInputs:
+@@ -460,6 +520,9 @@ class ManagedStartupInputs:
          self._receipt_watches: dict[tuple[int, str, str], asyncio.Task[None]] = {}
          # Sessions without a managed host, each drained by its own task while it has inputs.
          self._drains: dict[tuple[int, str], tuple[asyncio.Task[None], asyncio.Event]] = {}
@@ -262,7 +262,7 @@ index c1bee9abf1b1084458eb33050d497eeb650a31db..b37419fb6d497a12aedfefc8aeda1a8a
          #: The session access the server's projects confer. Saved inputs are delivered
          #: with it, as requests are, since their senders may be projects' members.
          self.session_access: ProjectSessionAccess | None = None
-@@ -794,7 +857,7 @@ class ManagedStartupInputs:
+@@ -966,7 +1029,7 @@ class ManagedStartupInputs:
                  wake.set()
                  return
              worker.cancel()
@@ -271,9 +271,9 @@ index c1bee9abf1b1084458eb33050d497eeb650a31db..b37419fb6d497a12aedfefc8aeda1a8a
              return
          wake = asyncio.Event()
  
-@@ -822,7 +885,30 @@ class ManagedStartupInputs:
-                     await asyncio.wait_for(wake.wait(), timeout=delay)
-                 wake.clear()
+@@ -1007,7 +1070,30 @@ class ManagedStartupInputs:
+                     # The wake may be for a session on a page this scan already passed.
+                     scan_busy = True
  
 -        task = asyncio.create_task(serve(), name=f"startup-inputs-{host_id}")
 +        async def resume() -> None:
@@ -303,7 +303,7 @@ index c1bee9abf1b1084458eb33050d497eeb650a31db..b37419fb6d497a12aedfefc8aeda1a8a
          self._workers[key] = (connection, task, wake)
  
          def remove_worker(done: asyncio.Task[None]) -> None:
-@@ -837,6 +923,11 @@ class ManagedStartupInputs:
+@@ -1022,6 +1108,11 @@ class ManagedStartupInputs:
          tunnels = app.state.tunnel_registry
          connection = tunnels.get(runner_id)
          existing = self._runner_workers.get(key)
@@ -315,7 +315,7 @@ index c1bee9abf1b1084458eb33050d497eeb650a31db..b37419fb6d497a12aedfefc8aeda1a8a
          if not _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY):
              if existing is not None:
                  existing[1].cancel()
-@@ -889,15 +980,27 @@ class ManagedStartupInputs:
+@@ -1079,15 +1170,27 @@ class ManagedStartupInputs:
  
          task.add_done_callback(remove_worker)
  
@@ -348,7 +348,7 @@ index c1bee9abf1b1084458eb33050d497eeb650a31db..b37419fb6d497a12aedfefc8aeda1a8a
          tunnels = getattr(app.state, "tunnel_registry", None)
          return (
              conv.runner_id is not None
-@@ -905,6 +1008,126 @@ class ManagedStartupInputs:
+@@ -1095,6 +1198,126 @@ class ManagedStartupInputs:
              and bool(tunnels.get(conv.runner_id))
          )
  
@@ -475,7 +475,7 @@ index c1bee9abf1b1084458eb33050d497eeb650a31db..b37419fb6d497a12aedfefc8aeda1a8a
      async def deliver_pending(
          self,
          app: Any,
-@@ -940,6 +1163,10 @@ class ManagedStartupInputs:
+@@ -1130,6 +1353,10 @@ class ManagedStartupInputs:
                      return not conv.archived
          if not self.drains_here(app, conv):
              return False
@@ -486,7 +486,7 @@ index c1bee9abf1b1084458eb33050d497eeb650a31db..b37419fb6d497a12aedfefc8aeda1a8a
          wake = asyncio.Event()
          task = asyncio.create_task(
              self._drain(
-@@ -1438,9 +1665,11 @@ class ManagedStartupInputs:
+@@ -1773,6 +2000,7 @@ class ManagedStartupInputs:
              *(task for task, _ in self._drains.values()),
              *self._deliveries.values(),
              *self._receipt_watches.values(),
@@ -494,42 +494,48 @@ index c1bee9abf1b1084458eb33050d497eeb650a31db..b37419fb6d497a12aedfefc8aeda1a8a
          ]
          for task in tasks:
              task.cancel()
-         await asyncio.gather(*tasks, return_exceptions=True)
+@@ -1780,3 +2008,4 @@ class ManagedStartupInputs:
          self._workers.clear()
          self._runner_workers.clear()
+         self._catch_up_refusals.clear()
 +        self._runner_wakes.clear()
 diff --git a/tests/server/test_session_turn_delivery.py b/tests/server/test_session_turn_delivery.py
-index b409c77c9a0c0a850e13e1413038b85fe8704603..98002471cd627f95a131f1a845dc8c732e1e4590 100644
+index 0641473a2860985be0f4e85adb8da424de15b129..55d381e51b70500a0440213a7db67852a58d1b02 100644
 --- a/tests/server/test_session_turn_delivery.py
 +++ b/tests/server/test_session_turn_delivery.py
-@@ -4,35 +4,43 @@ with the session access projects confer."""
+@@ -4,6 +4,7 @@ with the session access projects confer."""
  from __future__ import annotations
  
  import asyncio
 +import functools
+ import json
  import linecache
  import sys
- import threading
+@@ -11,7 +12,7 @@ import threading
  import time
  import traceback
  import uuid
--from collections.abc import Awaitable, Iterator, Sequence
-+from collections.abc import Awaitable, Callable, Iterator, Sequence
+-from collections.abc import AsyncIterator, Awaitable, Iterator, Sequence
++from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
  from contextlib import contextmanager
-+from dataclasses import replace
+ from dataclasses import replace
  from types import SimpleNamespace
- from typing import Any
- from unittest.mock import AsyncMock
+@@ -20,21 +21,26 @@ from unittest.mock import AsyncMock
  
+ import httpx
  import pytest
 +from starlette.datastructures import Headers
  
+ from omnigent.db.account_authority import account_authority_scope, current_account_user
+ from omnigent.db.db_models import current_workspace_id, workspace_scope
 -from omnigent.entities import MessageData, NewConversationItem
--from omnigent.server.auth import LEVEL_EDIT
 +from omnigent.entities import Conversation, MessageData, NewConversationItem
 +from omnigent.errors import ErrorCode, OmnigentError
+ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 +from omnigent.host.frames import HostHelloFrame
-+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+ from omnigent.server.accounts_store import SqlAlchemyAccountStore
+-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER
++from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
  from omnigent.server.feature_flags import Feature, FeatureFlags
  from omnigent.server.host_registry import HostRegistry
 +from omnigent.server.managed_hosts import unattended_relaunch_backoff_s
@@ -541,15 +547,18 @@ index b409c77c9a0c0a850e13e1413038b85fe8704603..98002471cd627f95a131f1a845dc8c73
      StartupInputContext,
 +    _runner_wake_backoff_s,
      deliver_turn,
+     deliver_turn_result,
  )
- from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
- from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
- from omnigent.stores.host_store import HostStore
-+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
- from tests._helpers.polling import poll_until_async
- from tests._helpers.statements import recorded_statements
- from tests.budgets import budget
-@@ -187,8 +195,14 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
+@@ -150,6 +156,8 @@ async def test_idle_factory_remote_turn_uses_the_real_saved_input_path_once(
+         project_id=project,
+     )
+     app.state.tunnel_registry = {RUNNER: object()}
++    # A connected runner stamps its liveness, which lets another replica save its turn.
++    store.touch_runner_liveness([RUNNER], int(time.time()))
+     inputs = app.state.session_inputs
+     inputs.start_factory_idle_drain(app)
+     sent: list[dict[str, Any]] = []
+@@ -435,8 +443,14 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
              )
              if host_id is not None:
                  hosts.upsert_on_connect(host_id, "Remote host", "owner@example.com")
@@ -566,7 +575,7 @@ index b409c77c9a0c0a850e13e1413038b85fe8704603..98002471cd627f95a131f1a845dc8c73
              elsewhere.state.host_sharded = False
              with recorded_statements(db_uri) as single_server_statements:
                  assert (
-@@ -471,6 +485,582 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
+@@ -723,6 +737,582 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
              original_error.add_note(message)
  
  
@@ -1147,9 +1156,9 @@ index b409c77c9a0c0a850e13e1413038b85fe8704603..98002471cd627f95a131f1a845dc8c73
 +
 +
  @pytest.mark.asyncio
- @pytest.mark.parametrize("automatic", [None, "ticket_update"])
- @pytest.mark.parametrize("host_id", [None, "e" * 32], ids=["no-host", "reconnecting-host"])
-@@ -548,6 +1138,43 @@ async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
+ @pytest.mark.parametrize(
+     ("automatic", "accounting_enabled"),
+@@ -855,6 +1445,43 @@ async def test_dropped_automatic_turn_gets_one_note_and_refused_notes_fail_visib
          await runner.aclose()
  
  
@@ -1193,7 +1202,7 @@ index b409c77c9a0c0a850e13e1413038b85fe8704603..98002471cd627f95a131f1a845dc8c73
  class _Projects:
      """Project session access that gives *member* Editor access to every session."""
  
-@@ -594,6 +1221,71 @@ async def test_saved_inputs_are_delivered_with_the_access_projects_confer(
+@@ -901,6 +1528,71 @@ async def test_saved_inputs_are_delivered_with_the_access_projects_confer(
      assert seen == [("editor@example.com", levels)]
  
  

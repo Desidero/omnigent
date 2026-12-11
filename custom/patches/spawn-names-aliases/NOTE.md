@@ -1,7 +1,7 @@
 # spawn-names-aliases
 
 Needs: none
-Covers: 9346901d1eeb8db9
+Covers: 857996e28a0c8d97
 
 Agents that start other sessions can pass the inputs they would naturally
 try. `sys_session_create` takes a built-in agent's name in `agent_id` (exact,

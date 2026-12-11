@@ -1,7 +1,7 @@
 # sandbox-connection-gate
 
 Needs: none
-Covers: af0d3c890d05bb32
+Covers: b24574fcafc51dcb
 
 On a server whose sandbox provider launches each sandbox as the signed-in user
 (the Databricks provider), the New session host menu shows that provider

@@ -1,7 +1,7 @@
 # factory-sandbox-role-start
 
 Needs: none
-Covers: 6f991d75273930d3
+Covers: f868edb45e27e95f
 
 In a project that runs on sandboxes, Factory roles start in a new sandbox, as
 the project's new chats do. Before, the Lead and every other role of such a

@@ -1,7 +1,7 @@
 # chat-item-comments
 
 Needs: chat-item-labels
-Covers: 504598b06af12cd0
+Covers: 8eaed4cfff1af402
 
 Reply to labelled items in their cards, like comments on a document, and send
 the replies together as one structured message the agent answers item by item.

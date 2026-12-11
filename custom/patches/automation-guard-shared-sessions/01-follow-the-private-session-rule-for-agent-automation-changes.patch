@@ -51,10 +51,10 @@ Signed-off-by: Desidero <desidero@gmail.com>
  12 files changed, 499 insertions(+), 31 deletions(-)
 
 diff --git a/docs/AUTOMATIONS.md b/docs/AUTOMATIONS.md
-index 741f52066e481d0e2d65b787c0d386ee76ea7de1..1a16c2dcdc0dabfa7b34c7c2061209d0bb95026b 100644
+index ac5433f817c6d5fe13f88e43a97aa95aa34063a6..47d35c60c3ec2d3e092e950c1a48265f0d0cf91a 100644
 --- a/docs/AUTOMATIONS.md
 +++ b/docs/AUTOMATIONS.md
-@@ -175,6 +175,8 @@ prompt, host and permission settings in that request. This also applies when
+@@ -177,6 +177,8 @@ prompt, host and permission settings in that request. This also applies when
  the call inherits defaults. Direct changes you make in the UI or REST API keep
  their existing authorization rules.
  
@@ -64,10 +64,10 @@ index 741f52066e481d0e2d65b787c0d386ee76ea7de1..1a16c2dcdc0dabfa7b34c7c2061209d0
  
  New automations default to the **Omnigent Automation** project, which is created or reused when you save. That includes an automation created from a session's **Create automation** menu item, and one an agent creates with `sys_scheduled_task_create` without naming a project (see **Agent tools** above). Choose another project or remove the selection to opt out. Run sessions and their workers inherit the project, keeping automated work together in the sidebar. Existing automations keep their selected project.
 diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
-index d5c213735e8d6fb6f7162e01b588db346d3e7f42..cd33824e77af6abc7b4f92159776a077b6ff544c 100644
+index 757b9d3a7fc99a340b07c9683a0e161ebe0ca87a..2aa06c88ff4b54f7179bc35e0f0c949dfa549b6c 100644
 --- a/omnigent/runner/tool_dispatch.py
 +++ b/omnigent/runner/tool_dispatch.py
-@@ -5736,7 +5736,11 @@ _REMINDER_SESSION_PARAMS = {
+@@ -5782,7 +5782,11 @@ _REMINDER_SESSION_PARAMS = {
  
  
  async def _reminder_schedule_mismatch(
@@ -80,7 +80,7 @@ index d5c213735e8d6fb6f7162e01b588db346d3e7f42..cd33824e77af6abc7b4f92159776a077
  ) -> str | None:
      """
      An error for a reminder the server scheduled at another time, or ``None``.
-@@ -5761,7 +5765,7 @@ async def _reminder_schedule_mismatch(
+@@ -5807,7 +5811,7 @@ async def _reminder_schedule_mismatch(
      if task_url is None:
          return json.dumps({"error": f"{problem}; it returned no task id to delete"})
      try:
@@ -89,7 +89,7 @@ index d5c213735e8d6fb6f7162e01b588db346d3e7f42..cd33824e77af6abc7b4f92159776a077
          removed = deleted.status_code < 400
      except Exception:  # noqa: BLE001
          removed = False
-@@ -5884,7 +5888,9 @@ async def _execute_reminder_set(
+@@ -5930,7 +5934,9 @@ async def _execute_reminder_set(
      except ValueError:
          # Accepted, but the body can't be read: the reminder likely exists.
          return _reminder_may_exist(tool_name, "the server's reply to the create was unreadable")
@@ -100,7 +100,7 @@ index d5c213735e8d6fb6f7162e01b588db346d3e7f42..cd33824e77af6abc7b4f92159776a077
      if mismatch is not None:
          return mismatch
      return json.dumps(
-@@ -6057,7 +6063,7 @@ async def _execute_scheduled_task_tool(
+@@ -6103,7 +6109,7 @@ async def _execute_scheduled_task_tool(
                      }
                  )
              if tool_name == "sys_scheduled_task_delete":
@@ -110,7 +110,7 @@ index d5c213735e8d6fb6f7162e01b588db346d3e7f42..cd33824e77af6abc7b4f92159776a077
                  payload = {k: args[k] for k in _SCHEDULED_TASK_UPDATE_FIELDS if k in args}
                  refusal = await _scheduled_task_session_fields_refusal(
 diff --git a/omnigent/server/routes/_agent_origin.py b/omnigent/server/routes/_agent_origin.py
-index df14ef2359fade9820d529c0787867977ee562da..0439f3442d374b42f9ad21e0b9c59ecb82b1c787 100644
+index 22c21b6a0b832fd06b37a722b453a9dbc5e7e111..0218a22e8e15c2ea828c855423ad174671432032 100644
 --- a/omnigent/server/routes/_agent_origin.py
 +++ b/omnigent/server/routes/_agent_origin.py
 @@ -26,6 +26,7 @@ from omnigent.server.routes.runner_tunnel import _expected_runner_id_from_header
@@ -121,7 +121,7 @@ index df14ef2359fade9820d529c0787867977ee562da..0439f3442d374b42f9ad21e0b9c59ecb
  from omnigent.util.uuid import normalize_uuid
  
  # A request that carries only a runner token is checked against at most this many of the
-@@ -272,6 +273,81 @@ def runner_hosts_session(
+@@ -283,6 +284,81 @@ def runner_hosts_session(
      return True
  
  
@@ -203,7 +203,7 @@ index df14ef2359fade9820d529c0787867977ee562da..0439f3442d374b42f9ad21e0b9c59ecb
  def require_agent_origin(
      request: Request,
      *,
-@@ -282,6 +358,7 @@ def require_agent_origin(
+@@ -293,6 +369,7 @@ def require_agent_origin(
      permission_store: PermissionStore | None,
      required: bool = False,
      extra_label_keys: tuple[str, ...] = (),
@@ -211,7 +211,7 @@ index df14ef2359fade9820d529c0787867977ee562da..0439f3442d374b42f9ad21e0b9c59ecb
  ) -> str | None:
      """Bind a runner-marked request to the owner's source session and runner.
  
-@@ -294,6 +371,10 @@ def require_agent_origin(
+@@ -305,6 +382,10 @@ def require_agent_origin(
      :param required: Reject requests without a verified source session,
          including on servers without auth. Otherwise UI/API callers and older
          runners, which never send the header, skip verification.
@@ -222,7 +222,7 @@ index df14ef2359fade9820d529c0787867977ee562da..0439f3442d374b42f9ad21e0b9c59ecb
      :returns: The source session's canonical id, or ``None`` when verification
          was skipped.
      :raises OmnigentError: 403 when verification fails.
-@@ -303,6 +384,10 @@ def require_agent_origin(
+@@ -314,6 +395,10 @@ def require_agent_origin(
          raise OmnigentError(f"{action} require a source session", code=ErrorCode.FORBIDDEN)
      auth_off = auth_provider is None or owner == RESERVED_USER_LOCAL
      if not required and (auth_off or ORCHESTRATION_SOURCE_HEADER not in request.headers):
@@ -233,7 +233,7 @@ index df14ef2359fade9820d529c0787867977ee562da..0439f3442d374b42f9ad21e0b9c59ecb
          return None
      origin = resolve_agent_origin(
          request,
-@@ -316,4 +401,6 @@ def require_agent_origin(
+@@ -327,4 +412,6 @@ def require_agent_origin(
      if origin.missing is not None:
          raise OmnigentError(f"{action} require {origin.missing}", code=ErrorCode.FORBIDDEN)
      (verified_id,) = origin.session_ids
@@ -471,7 +471,7 @@ index aa9c494e553e27c77bb0fca00600b1ea84db720a..3697b5c2aa502ecd4f54ca7c09b33246
              raise httpx.ConnectError("server unreachable")
  
 diff --git a/tests/server/integration/test_scheduled_tasks_routes.py b/tests/server/integration/test_scheduled_tasks_routes.py
-index 8cb90cc2d5f45c4ffaff336f92afebfe191c56d1..b3a238e2448ffbb56af243658582e6346d82a6a5 100644
+index 81381d0cea0f54fda1e9d296de04debc19a50032..f1f616ff19f93b02157b18266bc7258e3942b53b 100644
 --- a/tests/server/integration/test_scheduled_tasks_routes.py
 +++ b/tests/server/integration/test_scheduled_tasks_routes.py
 @@ -37,6 +37,7 @@ from omnigent.runner.identity import (
@@ -500,7 +500,7 @@ index 8cb90cc2d5f45c4ffaff336f92afebfe191c56d1..b3a238e2448ffbb56af243658582e634
  from tests.budgets import budget
  from tests.debug_log_helpers import capture_debug_rows
  from tests.server.conftest import ControllableMockClient
-@@ -739,6 +744,7 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
+@@ -743,6 +748,7 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
      mode: str,
      expected_status: int,
  ) -> None:
@@ -508,7 +508,7 @@ index 8cb90cc2d5f45c4ffaff336f92afebfe191c56d1..b3a238e2448ffbb56af243658582e634
      token = "scheduled-approval-token"
      conversations = SqlAlchemyConversationStore(db_uri)
      source = conversations.create_conversation()
-@@ -789,6 +795,12 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
+@@ -793,6 +799,12 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
          assert updated.status_code == expected_status, updated.text
          stored = await auth_client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
          assert stored.json()["state"] == ("paused" if expected_status == 200 else "active")
@@ -521,7 +521,7 @@ index 8cb90cc2d5f45c4ffaff336f92afebfe191c56d1..b3a238e2448ffbb56af243658582e634
  
  
  async def test_automations_gate_is_checked_per_request(
-@@ -1273,14 +1285,26 @@ async def test_database_scheduler_accepts_a_one_time_rule(
+@@ -1277,14 +1289,26 @@ async def test_database_scheduler_accepts_a_one_time_rule(
  
  
  @pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
@@ -549,7 +549,7 @@ index 8cb90cc2d5f45c4ffaff336f92afebfe191c56d1..b3a238e2448ffbb56af243658582e634
      rule, fire_at = _one_time_rule_in(hours=2)
      when = datetime.fromtimestamp(fire_at, UTC)
      # The request body sys_reminder_set sends: no host or workspace, the session's own
-@@ -1299,7 +1323,7 @@ async def test_the_reminder_tools_request_continues_its_session(
+@@ -1303,7 +1327,7 @@ async def test_the_reminder_tools_request_continues_its_session(
              "kind": "reminder",
              "first_run_at": fire_at,
          },
@@ -558,7 +558,7 @@ index 8cb90cc2d5f45c4ffaff336f92afebfe191c56d1..b3a238e2448ffbb56af243658582e634
      )
      assert resp.status_code == 200, resp.text
      assert resp.json()["kind"] == "reminder"
-@@ -7189,6 +7213,11 @@ async def test_agents_cannot_reach_an_automations_permissions(
+@@ -7193,6 +7217,11 @@ async def test_agents_cannot_reach_an_automations_permissions(
      assert _task_grantees(db_uri, task_id) == ["bob@example.com"]
  
  
@@ -570,7 +570,7 @@ index 8cb90cc2d5f45c4ffaff336f92afebfe191c56d1..b3a238e2448ffbb56af243658582e634
  def _agent_headers(db_uri: str) -> dict[str, str]:
      """Headers of an agent tool call from a session Alice owns, on its bound runner."""
      token = "scheduled-approval-token"
-@@ -7367,6 +7396,215 @@ async def test_manual_agent_runs_preserve_the_authorized_target(
+@@ -7371,6 +7400,215 @@ async def test_manual_agent_runs_preserve_the_authorized_target(
              assert snapshot.session_id == target
  
  

@@ -1,7 +1,7 @@
 # factory-role-host-picker
 
 Needs: factory-sandbox-role-start
-Covers: 3cb60cd6a5620b1f
+Covers: 37c704c8b2c5da0b
 
 The project owner picks where each Factory role runs, in the role's
 **Agent & model** settings: **Project default**, the sandbox option when the
