@@ -18,37 +18,38 @@ turns everything off.
 On the server, a create with an explicit `project_id` and no
 `mcp_registry_services` takes the project's list. Child sessions, nested
 agents and named sub-agents don't. Saved services the registry no longer
-offers the caller (the project's, or a Factory role's) are dropped instead
-of failing the create.
+offers the caller (the project's, or a Factory role's, on both role-start
+paths) are dropped and logged instead of failing the create.
 
 Not upstream yet: proposed from feat/project-default-mcp-servers; drop this
 copy once it merges.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- designs/MCP_REGISTRY_API.md                   | 17 ++++
- feature-map/composer.md                       | 18 +++-
- omnigent/server/API.md                        | 10 +++
- .../routes/_session_create_validation.py      | 60 +++++++++++++
- .../server/routes/_sessions/orchestration.py  |  1 +
- .../server/routes/sessions/routes_core.py     |  1 +
- omnigent/tools/builtins/spawn.py              |  5 +-
- ...test_session_create_project_consistency.py | 85 +++++++++++++++++++
- web/src/hooks/useMcpRegistry.test.tsx         | 76 ++++++++++++++++-
- web/src/hooks/useMcpRegistry.ts               | 61 ++++++++++---
- web/src/lib/projectsApi.ts                    |  7 ++
- web/src/shell/NewChatDialog.flow.test.tsx     | 40 ++++++++-
- web/src/shell/NewChatDialog.tsx               | 17 +++-
- web/src/shell/ProjectSettingsDialog.test.tsx  | 81 ++++++++++++++++++
- web/src/shell/ProjectSettingsDialog.tsx       | 77 ++++++++++++++++-
- web/src/shell/projectPrefill.ts               | 15 ++++
- 16 files changed, 549 insertions(+), 22 deletions(-)
+ designs/MCP_REGISTRY_API.md                   |  18 ++++
+ feature-map/composer.md                       |  19 +++-
+ omnigent/server/API.md                        |  12 +++
+ .../routes/_session_create_validation.py      | 101 ++++++++++++++++++
+ .../server/routes/_sessions/orchestration.py  |  13 ++-
+ .../server/routes/sessions/routes_core.py     |   1 +
+ omnigent/tools/builtins/spawn.py              |   5 +-
+ .../routes/test_factory_identity_sessions.py  |  61 +++++++++++
+ ...test_session_create_project_consistency.py |  85 +++++++++++++++
+ web/src/hooks/useMcpRegistry.test.tsx         |  76 ++++++++++++-
+ web/src/hooks/useMcpRegistry.ts               |  61 +++++++++--
+ web/src/lib/projectsApi.ts                    |   7 ++
+ web/src/shell/NewChatDialog.flow.test.tsx     |  40 ++++++-
+ web/src/shell/NewChatDialog.tsx               |  17 ++-
+ web/src/shell/ProjectSettingsDialog.test.tsx  |  81 ++++++++++++++
+ web/src/shell/ProjectSettingsDialog.tsx       |  77 ++++++++++++-
+ web/src/shell/projectPrefill.ts               |  15 +++
+ 17 files changed, 665 insertions(+), 24 deletions(-)
 
 diff --git a/designs/MCP_REGISTRY_API.md b/designs/MCP_REGISTRY_API.md
-index 63d623792ac0130bd24f5c5fbf84a003b40e2567..921d6749a3206a2afd507000505557af66f38cca 100644
+index 63d623792ac0130bd24f5c5fbf84a003b40e2567..8c9445af7d6744c142b482dcf5c69fbba3cc2717 100644
 --- a/designs/MCP_REGISTRY_API.md
 +++ b/designs/MCP_REGISTRY_API.md
-@@ -201,6 +201,23 @@ OAuth connection failures return to the UI as sign-in errors, with the storage-l
+@@ -201,6 +201,24 @@ OAuth connection failures return to the UI as sign-in errors, with the storage-l
  diagnosis in the server log. A refresh response that omits a refresh token or returns
  null keeps the existing refresh token.
  
@@ -63,9 +64,10 @@ index 63d623792ac0130bd24f5c5fbf84a003b40e2567..921d6749a3206a2afd507000505557af
 +too, so API and `sys_session_create` sessions filed in the project get it; `[]`
 +starts with none. The server keeps only the ids the registry still offers the
 +caller, so a service removed from the registry, or not offered to that user,
-+is dropped instead of failing the create. Factory role sessions keep taking
-+their services from Factory's own overlay of the role over the project, as
-+before, without this filtering. Child sessions,
++is dropped instead of failing the create. A Factory role session takes its
++role's `mcp_services` or, without them, the project's, and drops the same way
++services the registry doesn't offer the owner; the server logs each dropped
++id with the project or role it came from. Child sessions,
 +nested agents and named sub-agents don't take the project's list, and
 +scheduled tasks keep their own saved selection.
 +
@@ -73,10 +75,10 @@ index 63d623792ac0130bd24f5c5fbf84a003b40e2567..921d6749a3206a2afd507000505557af
  
  Two kinds of session are created for an owner rather than from the composer,
 diff --git a/feature-map/composer.md b/feature-map/composer.md
-index 8b1aaa3db5665bfe49adf7fd84f46d93693ce324..c06134049c137888bc01aacb04c191adb0ccb02e 100644
+index 8b1aaa3db5665bfe49adf7fd84f46d93693ce324..ab3586e9225fb0cd9e32d16a26498a655a047df9 100644
 --- a/feature-map/composer.md
 +++ b/feature-map/composer.md
-@@ -122,7 +122,14 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
+@@ -122,7 +122,15 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
    agent chosen, and a configured agent that picker curation
    (`restrict_to_agent_names`, see `native-harnesses.md`) does not offer, which
    New Chat reports as unavailable until the user picks an offered agent while
@@ -86,13 +88,14 @@ index 8b1aaa3db5665bfe49adf7fd84f46d93693ce324..c06134049c137888bc01aacb04c191ad
 +  from them (an unsent draft from the same project first, the browser's
 +  remembered selection when the project saves none), and API creates with an
 +  explicit `project_id` and no MCP services take them, minus services the
-+  registry no longer offers. Until the user toggles a service, switching
++  registry no longer offers; Factory role sessions drop those from their role's
++  or project's services too, so a removed service doesn't block a role start. Until the user toggles a service, switching
 +  projects (or saving the project's settings) replaces the seeded selection;
 +  after a toggle the user's selection stays.
  - `project-factory-slack-links`: Connections → **Manage channel links** shows
    **Slack channels · Beta** only to the project owner when Factory and beta storage
    are available. The owner can page through linked channels and link or unlink
-@@ -167,7 +174,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
+@@ -167,7 +175,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
    agents, and a connected host too old to start Codex in Plan mode (create refused).
  - `managed-mcp-picker`: choose administrator-configured services before launch
    on a host or sandbox. States: loading, empty, error/retry, selected, unavailable,
@@ -102,7 +105,7 @@ index 8b1aaa3db5665bfe49adf7fd84f46d93693ce324..c06134049c137888bc01aacb04c191ad
  - `managed-mcp-sign-in`: selecting an unconnected service opens inline sign-in;
    selection and launch wait for success. States: connected, pending, cancelled,
    failed, popup blocked, Databricks workspace prompt, bearer token needed.
-@@ -726,6 +734,12 @@ and opens the composer with its prompt`).
+@@ -726,6 +735,12 @@ and opens the composer with its prompt`).
    Reload to verify both remembered selections and choosing none.
    If the catalog fails, retry or turn off saved services by ID to launch without
    MCPs. The error itself leaves preferences intact.
@@ -116,10 +119,10 @@ index 8b1aaa3db5665bfe49adf7fd84f46d93693ce324..c06134049c137888bc01aacb04c191ad
    to select it; for Databricks, first enter the workspace URL and choose
    **Connect workspace**. Bearer-token services require **Manage MCP accounts**
 diff --git a/omnigent/server/API.md b/omnigent/server/API.md
-index 35e91fab4669f1b187670399e637627471ce1448..f698b0ea5109eb925bf17507af5eacbe99274c23 100644
+index 35e91fab4669f1b187670399e637627471ce1448..3732ae37e9c9f524198e7be03385460cda97bcf8 100644
 --- a/omnigent/server/API.md
 +++ b/omnigent/server/API.md
-@@ -656,6 +656,16 @@ already uploaded or registered an agent. The response is the full
+@@ -656,6 +656,18 @@ already uploaded or registered an agent. The response is the full
      Bundled managed creates can also include `initial_input` in their metadata
      and `initial_files` alongside the agent bundle.
  
@@ -131,13 +134,15 @@ index 35e91fab4669f1b187670399e637627471ce1448..f698b0ea5109eb925bf17507af5eacbe
 +    (`config.mcp_services`), keeping only the services the registry still
 +    offers the caller; send `[]` to start with none. Child sessions
 +    (`parent_session_id`), nested agents (`sibling_source_id`) and named
-+    sub-agents don't take the project's list.
++    sub-agents don't take the project's list. A Factory role session
++    (`project_identity_id`) takes its role's saved services, or the
++    project's, filtered the same way.
 +
    host_type (string, "external" | "managed", default "external")
      How the session's host is obtained. `"external"` (the default,
      and the pre-existing behavior): the session runs on
 diff --git a/omnigent/server/routes/_session_create_validation.py b/omnigent/server/routes/_session_create_validation.py
-index 71645413a14e180c234012f1ad0f734d5faca4e1..b7765b93bc4ee194edc719a6f8ed5a0762532075 100644
+index 71645413a14e180c234012f1ad0f734d5faca4e1..06d2165a80c515c3a8e996369ae6f1db59dc8129 100644
 --- a/omnigent/server/routes/_session_create_validation.py
 +++ b/omnigent/server/routes/_session_create_validation.py
 @@ -10,6 +10,7 @@ from __future__ import annotations
@@ -164,27 +169,37 @@ index 71645413a14e180c234012f1ad0f734d5faca4e1..b7765b93bc4ee194edc719a6f8ed5a07
  ) -> ProjectCreateResolution:
      """Apply opt-in project defaults before any create-side validation.
  
-@@ -98,6 +101,11 @@ async def resolve_project_session_create(
+@@ -98,6 +101,12 @@ async def resolve_project_session_create(
      *source_session_id* (the verified agent session a server route starts an
      identity's session for) and *from_agent* (whether a runner sent the request)
      decide which identities it may start.
 +
 +    The project's saved ``mcp_services`` fill ``mcp_registry_services`` for a
-+    top-level session that doesn't name a sub-agent, minus any that
-+    *mcp_registry* doesn't offer the user, so a removed service can't block a
-+    start; without *mcp_registry* none are filled.
++    top-level session that doesn't name a sub-agent, and an identity's saved
++    services replace them. Saved services *mcp_registry* doesn't offer the user
++    are dropped, so a removed service can't block a start; without
++    *mcp_registry* none are kept.
      """
      fields_set = set(body.model_fields_set)
      project_id = getattr(body, "project_id", None)
-@@ -166,6 +174,7 @@ async def resolve_project_session_create(
+@@ -166,6 +175,16 @@ async def resolve_project_session_create(
              updates[field] = config[field]
      if repository is not None and not {"workspace", "workspaces"} & fields_set:
          updates["workspaces"] = [repository]
-+    _fill_saved_mcp_services(body, fields_set, updates, config, mcp_registry, user_id)
++    _fill_saved_mcp_services(
++        body,
++        fields_set,
++        updates,
++        config,
++        mcp_registry,
++        user_id,
++        project_id=project_id,
++        identity_id=identity_id,
++    )
      saved_provider = config.get("sandbox_provider")
      if (
          managed
-@@ -208,6 +217,57 @@ async def resolve_project_session_create(
+@@ -208,6 +227,88 @@ async def resolve_project_session_create(
      )
  
  
@@ -195,45 +210,76 @@ index 71645413a14e180c234012f1ad0f734d5faca4e1..b7765b93bc4ee194edc719a6f8ed5a07
 +    config: Mapping[str, Any],
 +    registry: McpRegistry | None,
 +    user_id: str | None,
++    *,
++    project_id: str,
++    identity_id: str | None,
 +) -> None:
-+    """Fill a create's MCP services from the project's, keeping only offered ones.
++    """Fill a create's MCP services from saved settings, keeping only offered ones.
 +
-+    A Factory role's services (already in *updates*) are left as they are. A
-+    child session inherits its parent's instead, and a named sub-agent uses
-+    its authored servers.
++    A Factory role's services (already in *updates*) win over the project's. A
++    child session inherits its parent's instead, and a named sub-agent uses its
++    authored servers.
 +    """
 +    field = "mcp_registry_services"
-+    if field in fields_set or field in updates or field not in body.__class__.model_fields:
++    if field in fields_set or field not in body.__class__.model_fields:
 +        return
-+    if getattr(body, "sub_agent_name", None) is not None:
++    if field in updates:
++        source = f"role {identity_id}"
++        saved = updates.pop(field)
++    elif (
++        getattr(body, "sub_agent_name", None) is not None
++        or getattr(body, "parent_session_id", None) is not None
++    ):
 +        return
-+    if getattr(body, "parent_session_id", None) is not None:
-+        return
-+    services = offered_mcp_services(config.get("mcp_services"), registry, user_id)
++    else:
++        source = f"project {project_id}"
++        saved = config.get("mcp_services")
++    services = offered_mcp_services(saved, registry, user_id, source=source)
 +    if services:
 +        updates[field] = services
 +
 +
++def without_unoffered_role_mcp_services(
++    body: Any, registry: McpRegistry | None, user_id: str | None, identity_id: str
++) -> Any:
++    """*body* of a Factory role start, minus saved MCP services the registry doesn't offer."""
++    saved = body.mcp_registry_services
++    if not saved:
++        return body
++    services = offered_mcp_services(saved, registry, user_id, source=f"role {identity_id}")
++    if services == saved:
++        return body
++    return body.model_copy(update={"mcp_registry_services": services})
++
++
 +def offered_mcp_services(
-+    saved: Any, registry: McpRegistry | None, user_id: str | None
++    saved: Any, registry: McpRegistry | None, user_id: str | None, *, source: str
 +) -> list[str]:
 +    """The service ids in *saved* that *registry* offers *user_id*, in order, once each.
 +
 +    *saved* is untyped stored JSON, so anything but a list of valid ids yields
-+    nothing. Without a registry no service is offered.
++    nothing. Without a registry no service is offered. Each dropped id is
++    logged with *source*, the saved setting it came from.
 +    """
 +    from omnigent.server.routes.connections_base import ConnectionError
 +    from omnigent.server.schemas import MAX_MCP_REGISTRY_SERVICES, MCP_REGISTRY_SERVICE_ID_PATTERN
 +
-+    if registry is None or not isinstance(saved, list):
++    if not isinstance(saved, list):
 +        return []
 +    offered: list[str] = []
 +    for service_id in dict.fromkeys(s for s in saved if isinstance(s, str)):
 +        if not re.fullmatch(MCP_REGISTRY_SERVICE_ID_PATTERN, service_id):
 +            continue
 +        try:
++            if registry is None:
++                raise ConnectionError("MCP registry is not configured")
 +            registry.service(service_id, user_id or RESERVED_USER_LOCAL)
 +        except ConnectionError:
++            _logger.info(
++                "Dropped saved MCP service %s from %s: the registry doesn't offer it",
++                service_id,
++                source,
++            )
 +            continue
 +        offered.append(service_id)
 +    return offered[:MAX_MCP_REGISTRY_SERVICES]
@@ -243,17 +289,33 @@ index 71645413a14e180c234012f1ad0f734d5faca4e1..b7765b93bc4ee194edc719a6f8ed5a07
      request: Any,
      body: Any,
 diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
-index 1deceb4d591b57e71c5c11c2f748e1a0f15e4690..2b7c92bbde2ec230d7cd62c819439d2f78ccb476 100644
+index 1deceb4d591b57e71c5c11c2f748e1a0f15e4690..2e549c60b1012299572677c61ccfc48834c615a2 100644
 --- a/omnigent/server/routes/_sessions/orchestration.py
 +++ b/omnigent/server/routes/_sessions/orchestration.py
-@@ -13558,6 +13558,7 @@ async def _create_session_from_existing_agent(
+@@ -13558,12 +13558,21 @@ async def _create_session_from_existing_agent(
              # Only the start route's caller: an agent creating sessions itself is refused.
              source_session_id=identity_source_session_id,
              from_agent=request_from_agent(request),
 +            mcp_registry=getattr(request.app.state, "mcp_registry", None),
          )
      else:
-         from omnigent.server.routes._session_create_validation import ProjectCreateResolution
+-        from omnigent.server.routes._session_create_validation import ProjectCreateResolution
++        from omnigent.server.routes._session_create_validation import (
++            ProjectCreateResolution,
++            without_unoffered_role_mcp_services,
++        )
+ 
+         project_resolution = ProjectCreateResolution(
+-            body=body,
++            body=without_unoffered_role_mcp_services(
++                body,
++                getattr(request.app.state, "mcp_registry", None),
++                user_id,
++                role_session.identity_id,
++            ),
+             project_id=role_session.project_id,
+             project_identity_id=role_session.identity_id,
+         )
 diff --git a/omnigent/server/routes/sessions/routes_core.py b/omnigent/server/routes/sessions/routes_core.py
 index 1bced724637f6434dcc4cc80bf818bdcdc7ed6b8..05f64379d7ddb0f83bd6be4147cb1b2a186cc34a 100644
 --- a/omnigent/server/routes/sessions/routes_core.py
@@ -289,6 +351,92 @@ index 74aa10b5d1b1dc08de4710c18ff1e8810fd60671..b841369066ffa3ffc4bf3c125d9843af
                              ),
                          },
                          "sandbox_provider": {
+diff --git a/tests/server/routes/test_factory_identity_sessions.py b/tests/server/routes/test_factory_identity_sessions.py
+index d4b8513e0beaa525ddd0ffec88b83eb5549b587e..95537a28f234966d37e8dca4a5c80491b6369902 100644
+--- a/tests/server/routes/test_factory_identity_sessions.py
++++ b/tests/server/routes/test_factory_identity_sessions.py
+@@ -25,6 +25,7 @@ from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjec
+ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+ from omnigent.factory.runtime import FactoryRuntime
+ from omnigent.factory.session_overlay import identity_create_fields
++from omnigent.mcp_selection import MCP_SELECTION_PREFIX
+ from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
+ from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+ from omnigent.planes.api import PLANE_API_VERSION, RoleSessionRequest
+@@ -66,6 +67,7 @@ from tests._helpers.session import bundle_files
+ from tests._helpers.statements import recorded_statements
+ from tests.factory.test_session_ids import DECIMAL, OWNER, _project
+ from tests.server.routes.test_factory_routes import AS_BOB, BOB, _from_agent, _share, _token_only
++from tests.server.routes.test_session_create_project_consistency import _registry
+ 
+ pytestmark = pytest.mark.asyncio
+ 
+@@ -1988,6 +1990,65 @@ async def test_the_owner_starts_an_identity_session_in_person_and_later_starts_r
+     assert (await _start(client, project_id, "0" * 31 + "2")).status_code == 404
+ 
+ 
++@pytest.mark.parametrize("path", ["inprocess", "http", "session-create"])
++@pytest.mark.parametrize(
++    ("role_services", "expected"),
++    [(None, {"docs"}), (["private", "docs", "retired"], {"docs"}), (["private"], set())],
++    ids=["project-default", "role-picks", "none-offered"],
++)
++async def test_a_role_start_drops_saved_mcp_services_the_registry_does_not_offer(
++    client_for: Any,
++    db_uri: str,
++    caplog: pytest.LogCaptureFixture,
++    path: str,
++    role_services: list[str] | None,
++    expected: set[str],
++) -> None:
++    client = client_for("factory")
++    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
++    client._transport.app.state.mcp_registry = _registry(("docs", None), ("private", [BOB]))
++    SqlAlchemyProjectStore(db_uri).update(
++        project_id,
++        user_id=ALICE,
++        config={
++            "agent_id": PROJECT_AGENT_ID,
++            "workspace": "/work/p",
++            "mcp_services": ["docs", "retired"],
++        },
++    )
++    if role_services is not None:
++        SqlAlchemyProjectIdentityStore(db_uri).update_identity(
++            project_id,
++            identity_id,
++            actor_user_id=ALICE,
++            session_overrides={"workspace": "/work/reviewer", "mcp_services": role_services},
++        )
++    caplog.set_level("INFO", logger="omnigent.server.routes._session_create_validation")
++    if path == "session-create":
++        response = await client.post(
++            "/v1/sessions",
++            json={"project_id": project_id, "project_identity_id": identity_id},
++            headers=HEADERS,
++        )
++        assert response.status_code == 201, response.text
++        session_id = response.json()["id"]
++    else:
++        _use_role_form(client, path)
++        response = await _start(client, project_id, identity_id)
++        assert response.status_code == 200, response.text
++        session_id = response.json()["session_id"]
++    session = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
++    assert session is not None
++    selected = {
++        key.removeprefix(MCP_SELECTION_PREFIX)
++        for key in session.labels
++        if key.startswith(MCP_SELECTION_PREFIX)
++    }
++    assert selected == expected
++    dropped = "retired" if role_services is None else "private"
++    assert f"Dropped saved MCP service {dropped} from role {identity_id}" in caplog.text
++
++
+ @pytest.mark.parametrize("form", ["inprocess", "http"])
+ @pytest.mark.parametrize(
+     "actor",
 diff --git a/tests/server/routes/test_session_create_project_consistency.py b/tests/server/routes/test_session_create_project_consistency.py
 index ef548bf6358df70ea44a9a8f86dae590f242c9cd..461adf6f1b949ad17d0fb5a16e994fc7b0586bc1 100644
 --- a/tests/server/routes/test_session_create_project_consistency.py
