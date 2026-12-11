@@ -1,14 +1,16 @@
 # new-chat-project-prompt
 
 Needs: none
-Covers: ecad3451c001a365
+Covers: f82555579dc44ac2
 
 Starting a new session asks which project it belongs to: the new-session hotkey,
 the sidebar's New session links and ⌘K's New chat (either palette) open a
 "Start a new session in…" picker with No project first, then every project.
-Picking one opens the composer with that project's defaults. On a project's
-home page they don't ask: the session starts in that project. Below the `md`
-breakpoint the prompt is a bottom sheet without a search field.
+On desktop it is shaped as the QuickPick ⌘K palette: same place and width, a
+New session heading, Ctrl-N/Ctrl-P stepping. Picking one opens the composer
+with that project's defaults. On a project's home page they don't ask: the
+session starts in that project. Below the `md` breakpoint the prompt is a
+bottom sheet without a search field.
 
 - **Turn on:** on by default once you have a project; turn it off with
   Settings → General → Sessions → **Ask for a project when starting a session**
@@ -25,6 +27,7 @@ breakpoint the prompt is a bottom sheet without a search field.
 
 - With the prompt on and at least one project, away from a project's home page, a plain click on either sidebar New session link, the new-session shortcut, and New chat in either palette open the prompt instead of the composer, leaving the current page as it is until a choice is made. Escape or a click outside changes nothing.
 - No project opens `/`; a project opens `/?project=<url-encoded name>`.
+- On desktop the prompt opens where and as wide as ⌘K, headed New session, with projects under a Projects heading; Ctrl-N/Ctrl-P step its rows.
 - On a project's home page, with the prompt on, all three entry points start the session in that project without showing the prompt: on desktop the home's composer opens over the board, as the home's New session button does; on phones `/?project=<name>` opens. This holds even before the project list has loaded. The prompt is only for places with no project home in view.
 - On the composer filed under a project (`/?project=<name>`) the prompt still asks, with that project highlighted on desktop so Enter starts the session there; the sheet marks it Current.
 - With the prompt off, with no project, or when the project list fails to load, the same entry points open the plain composer. A prompt opened before the list loaded lists projects as they arrive and steps aside if none do.
