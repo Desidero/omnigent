@@ -634,6 +634,11 @@ class ConversationStore(ABC):
     updates, and deletion.
     """
 
+    def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
+        """Find saved inputs among at most 200 sessions in the current workspace."""
+        del session_ids
+        return []
+
     def list_pending_inputs_page(
         self,
         conversation_id: str,  # noqa: ARG002
@@ -667,9 +672,30 @@ class ConversationStore(ABC):
         *,
         expected: str,
         status: str | None,
+        expired_since: int | None = None,
+        created_at: int | None = None,
     ) -> bool:
-        """Compare-and-set delivery state; None discards a canceled, unsent input."""
+        """
+        Compare-and-set delivery state; None discards a canceled, unsent input.
+
+        With ``expired_since``, a discard also counts the input in the automatic
+        expiry ledger in the same write, so a failed count leaves the input in place.
+        Pass the input's ``created_at`` when the caller already loaded it, so the
+        write can address the row by its full primary key; omitting it gives the
+        same result.
+        """
         raise NotImplementedError
+
+    def replace_automatic_expiry(
+        self, conversation_id: str, *, expected: str | None, value: str | None
+    ) -> bool:
+        """Compare and replace the private catch-up ledger without exposing it to clients."""
+        raise NotImplementedError
+
+    def get_automatic_expiry(self, conversation_id: str) -> str | None:
+        """Read the private catch-up ledger, or nothing for an unsupported store."""
+        del conversation_id
+        return None
 
     def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:
         """Atomically settle the startup label against current pending rows.
@@ -2495,6 +2521,36 @@ class ConversationStore(ABC):
             last_id=page.last_id,
             has_more=page.has_more,
         )
+
+    def list_spawn_tree_usage_page(
+        self,
+        root_conversation_id: str,  # noqa: ARG002 — default hook; backends override it
+        *,
+        limit: int,  # noqa: ARG002
+        after: str | None = None,  # noqa: ARG002
+    ) -> PagedList[SpawnTreeUsage] | None:
+        """
+        Read one page of a spawn tree's hierarchy and usage for the usage roll-up.
+
+        The roll-up sums the whole tree, so unlike :meth:`list_spawn_tree_usage`
+        this pages rather than capping. It serves callers that have already
+        authorized the session whose subtree they sum, so members are returned
+        without per-member access checks, though still only from the current
+        workspace, like every other read. Pages must cover every member the
+        full-row listing returns, archived sessions and every kind included, or
+        the roll-up undercounts. A store whose listing does per-member work the
+        sums don't need (hydrating payloads, checking access) overrides this to
+        read ids, parents and usage alone.
+
+        :param root_conversation_id: Root of the spawn tree.
+        :param limit: Maximum members to return.
+        :param after: Id of the previous page's last member, or ``None``.
+        :returns: A page of members in a stable order, or ``None`` when the
+            store has no such read for this tree; the roll-up then lists full
+            rows with :meth:`list_conversations`. The default returns ``None``.
+        :raises StaleCursorError: If *after* is no longer in the tree.
+        """
+        return None
 
     @abstractmethod
     def list_conversations_by_runner_id(

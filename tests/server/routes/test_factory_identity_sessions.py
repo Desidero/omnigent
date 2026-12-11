@@ -1,4 +1,4 @@
-"""Sessions started as a Factory project identity: its overrides, label and binding."""
+"""Factory role creation and Start preserve session settings, binding and caller authority."""
 
 from __future__ import annotations
 
@@ -125,6 +125,8 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
         permissions: SqlAlchemyPermissionStore | None = None,
         plane: str = "all",
         authenticated: bool = True,
+        auth_provider: UnifiedAuthProvider | None = None,
+        account_store: Any = None,
     ) -> httpx.AsyncClient:
         """A server with *features*. Without *authenticated*, it has no sign-in, like a
         local server for one person."""
@@ -150,7 +152,10 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
             ),
             project_store=SqlAlchemyProjectStore(db_uri),
             host_store=HostStore(db_uri),
-            auth_provider=UnifiedAuthProvider(source="header") if authenticated else None,
+            auth_provider=(auth_provider or UnifiedAuthProvider(source="header"))
+            if authenticated
+            else None,
+            account_store=account_store,
             feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
             plane=plane,
         )
@@ -165,6 +170,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
         role_sessions = client._transport.app.state.role_sessions
         if isinstance(role_sessions, HttpRoleSessions):
             await role_sessions.aclose()
+        client._transport.app.state.factory.close()
         await client.aclose()
 
 
@@ -190,6 +196,118 @@ async def _project_with_identity(
         session_overrides={"workspace": "/work/reviewer"},
     )
     return project_id, identity.id
+
+
+@pytest.mark.parametrize("form", ["inprocess", "http"])
+@pytest.mark.parametrize(
+    "actor", ["owner", "manager", "revoked", "revoked-during-start", "agent", "no-host"]
+)
+async def test_role_creation_starts_once_with_the_creators_authority(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, form: str, actor: str
+) -> None:
+    # This route grid catches elevation and revocation between committed create and Start.
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    _use_role_form(client, form)
+    projects = SqlAlchemyProjectStore(db_uri)
+    project = projects.get(project_id, user_id=ALICE)
+    assert project is not None
+    config = dict(project.config)
+    if actor == "no-host":
+        config.pop("agent_id")
+    else:
+        config["host_id"] = _online_host(app, monkeypatch)
+    projects.update(project_id, config=config, user_id=ALICE)
+    manager = actor in {"manager", "revoked", "revoked-during-start"}
+    headers = AS_BOB if manager else _agent_in(db_uri, project_id) if actor == "agent" else HEADERS
+    shares = SqlProjectShareProvider(db_uri)
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    if actor == "revoked":
+        shares.revoke(project, BOB, actor=ALICE)
+    inserted = revoked = False
+
+    def revoke_before_start(_connection, _cursor, statement, *_args):
+        nonlocal inserted, revoked
+        if "INSERT INTO project_identities " in statement:
+            inserted = True
+        elif (
+            inserted
+            and not revoked
+            and "SELECT" in statement
+            and "project_identities" in statement
+        ):
+            revoked = True
+            shares.revoke(project, BOB, actor=ALICE)
+
+    engine = get_or_create_engine(db_uri)
+    if actor == "revoked-during-start":
+        sa.event.listen(engine, "before_cursor_execute", revoke_before_start)
+    try:
+        response = await client.post(
+            f"/v1/projects/{project_id}/identities",
+            json={"name": "Created reviewer", "instructions": "Review the changes"},
+            headers=headers,
+        )
+    finally:
+        if actor == "revoked-during-start":
+            sa.event.remove(engine, "before_cursor_execute", revoke_before_start)
+    assert response.status_code == (404 if actor == "revoked" else 200), response.text
+    if actor == "revoked":
+        return
+    if actor == "revoked-during-start":
+        assert revoked
+    role_id = response.json()["id"]
+    identity = app.state.factory.identities.get_identity(project_id, role_id)
+    assert identity is not None
+    if actor not in {"owner", "manager"}:
+        assert identity.active_session_id is None
+        assert response.json()["active_session_id"] is None
+        assert not app.state.factory._role_finishers
+        return
+    assert identity.active_session_id is not None
+    assert response.json()["active_session_id"] == identity.active_session_id
+    store = app.state.factory.conversation_store
+    session = store.get_conversation(identity.active_session_id)
+    assert session is not None
+    assert store.get_session_owner(session.id, owner_only=True) == ALICE
+    assert (session.project_id, session.host_id, session.agent_id, session.workspace) == (
+        project_id,
+        config["host_id"],
+        PROJECT_AGENT_ID,
+        "/work/p",
+    )
+    assert session.labels[PROJECT_IDENTITY_LABEL_KEY] == identity.id
+    assert session.labels.get(FACTORY_STARTED_BY_LABEL_KEY) == (BOB if manager else None)
+    assert (await _start(client, project_id, role_id, AS_BOB)).status_code == 403
+    assert (
+        len(
+            [
+                row
+                for row in store.list_conversations(limit=10).data
+                if row.project_id == project_id
+            ]
+        )
+        == 1
+    )
+
+
+@pytest.mark.parametrize("state", ["flag-off", "project-off"])
+async def test_role_creation_off_path_matches_mains_statement_count(
+    client_for: Any, db_uri: str, state: str
+) -> None:
+    # An exact real-route SQL budget detects hidden work before the Factory gate.
+    client = client_for("" if state == "flag-off" else "factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=state == "flag-off")
+    with recorded_statements(db_uri) as statements:
+        response = await client.post(
+            f"/v1/projects/{project_id}/identities", json={"name": "Not started"}, headers=HEADERS
+        )
+    assert response.status_code == 404, response.text
+    assert len(statements) == {"flag-off": 0, "project-off": 3}[state], statements
 
 
 async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_binding(
@@ -2276,7 +2394,7 @@ async def test_manager_start_preserves_actor_authority_across_the_plane(
 
     client = client_for("factory")
     app = client._transport.app
-    project_id, _role = await _project_with_identity(client, db_uri, factory_on=True)
+    project_id, role = await _project_with_identity(client, db_uri, factory_on=True)
     _share(db_uri, project_id, LEVEL_MANAGE)
     SqlAlchemyPermissionStore(db_uri).ensure_user(BOB)
     engine = get_or_create_engine(db_uri)
@@ -2360,6 +2478,20 @@ async def test_manager_start_preserves_actor_authority_across_the_plane(
                 )
             assert calls == [*manager_calls, ("POST", "/internal/v1/role-sessions")]
             session = app.state.factory.conversation_store.get_conversation(owner["session_id"])
+            assert session is not None and FACTORY_STARTED_BY_LABEL_KEY not in session.labels
+            with account_authority_scope(ALICE, None):
+                routed = await start_identity_session(
+                    request,
+                    app.state.factory,
+                    FactoryCaller(ALICE, project, LEVEL_OWNER, source_session_id=session.id),
+                    role,
+                )
+            assert calls == [
+                *manager_calls,
+                ("POST", "/internal/v1/role-sessions"),
+                ("POST", "/internal/v1/role-sessions"),
+            ]
+            session = app.state.factory.conversation_store.get_conversation(routed["session_id"])
             assert session is not None and FACTORY_STARTED_BY_LABEL_KEY not in session.labels
         return
 
@@ -4295,6 +4427,8 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
         fields["agent_id"] = agent_id
     role = await client.post(f"/v1/projects/{pid}/identities", json=fields, headers=HEADERS)
     assert role.status_code == 200, role.text
+    if session_id := role.json()["active_session_id"]:
+        assert await app.state.factory.conversation_store.delete_conversation(session_id)
     if saved_agent:
         assert app.state.agent_store.delete(agent_id)
     _online_host(app, monkeypatch)
@@ -4313,3 +4447,106 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
         )
         assert session is not None
         assert session.agent_id == (PROJECT_AGENT_ID if project_default else NATIVE_AGENT_ID)
+
+
+async def _filed_session(client: httpx.AsyncClient, project_id: str, **fields: Any) -> str:
+    response = await client.post(
+        "/v1/sessions", json={"project_id": project_id, **fields}, headers=HEADERS
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
+
+
+# A role session stays in its Factory project on every move path, which the UI's row gate
+# can't promise for a family's hidden role member or for API callers.
+async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_moves(
+    client_for: Any, db_uri: str
+) -> None:
+    on = client_for(f"factory,{Feature.SIBLING_SESSIONS.value}")
+    project_id, identity_id = await _project_with_identity(on, db_uri, factory_on=True)
+    second = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+        project_id, actor_user_id=ALICE, name="Engineer", agent_id=IDENTITY_AGENT_ID
+    )
+    elsewhere = await on.post("/v1/projects", json={"name": "Elsewhere"}, headers=HEADERS)
+    assert elsewhere.status_code == 200, elsewhere.text
+    other_id = elsewhere.json()["id"]
+    plain = await _filed_session(on, project_id, agent_id=PROJECT_AGENT_ID)
+    solo_plain = await _filed_session(on, project_id, agent_id=PROJECT_AGENT_ID)
+    solo_role = await _filed_session(on, project_id, project_identity_id=identity_id)
+    hidden_role = await _filed_session(on, project_id, project_identity_id=second.id)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    # The plain session was created first, so it represents the family the role joins.
+    conversations.add_new_sibling(plain, hidden_role, user_id=ALICE, move_existing=True)
+    assert [m.id for m in conversations.get_session_family(plain)] == [plain, hidden_role]
+
+    async def move(client: httpx.AsyncClient, session_id: str, target: str) -> httpx.Response:
+        return await client.patch(
+            f"/v1/sessions/{session_id}", json={"project_id": target}, headers=HEADERS
+        )
+
+    for session_id in (solo_role, plain):
+        for target in (other_id, ""):
+            refused = await move(on, session_id, target)
+            assert refused.status_code == 409, refused.text
+            assert refused.json()["error"]["code"] == "conflict"
+            assert "Factory role's session stays in its project" in refused.text
+    kept = await move(on, solo_role, project_id)
+    assert kept.status_code == 200, kept.text
+    # The destination is still checked: another owner's project or an unknown id is a 404.
+    foreign = await on.post("/v1/projects", json={"name": "Not yours"}, headers=AS_BOB)
+    assert foreign.status_code == 200, foreign.text
+    for destination in (foreign.json()["id"], uuid.uuid4().hex):
+        missing = await move(on, solo_plain, destination)
+        assert missing.status_code == 404, missing.text
+        unchanged = conversations.get_conversation(solo_plain)
+        assert unchanged is not None and unchanged.project_id == project_id
+    # Joining a nest copies the source's project, so it can't pull a role session out.
+    outside = await _filed_session(on, other_id, agent_id=PROJECT_AGENT_ID)
+    nested = await on.patch(
+        f"/v1/sessions/{solo_role}", json={"nest_source_id": outside}, headers=HEADERS
+    )
+    assert nested.status_code == 409, nested.text
+    assert "Factory role's session stays in its project" in nested.text
+    still_home = conversations.get_conversation(solo_role)
+    assert still_home is not None and still_home.project_id == project_id
+    assert still_home.family_id is None
+    # A role session can still join a nest inside its own project.
+    third = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+        project_id, actor_user_id=ALICE, name="Designer", agent_id=IDENTITY_AGENT_ID
+    )
+    joining_role = await _filed_session(on, project_id, project_identity_id=third.id)
+    host = await _filed_session(on, project_id, agent_id=PROJECT_AGENT_ID)
+    joined = await on.patch(
+        f"/v1/sessions/{joining_role}", json={"nest_source_id": host}, headers=HEADERS
+    )
+    assert joined.status_code == 200, joined.text
+    # A refused move writes nothing, not even the runner detach it carries.
+    assert conversations.set_runner_id(solo_role, "f" * 32)
+    before = conversations.get_conversation(solo_role)
+    items_before = (await on.get(f"/v1/sessions/{solo_role}", headers=HEADERS)).json()["items"]
+    combined = await on.patch(
+        f"/v1/sessions/{solo_role}",
+        json={"project_id": other_id, "runner_id": ""},
+        headers=HEADERS,
+    )
+    assert combined.status_code == 409, combined.text
+    after = conversations.get_conversation(solo_role)
+    assert after == before and after is not None and after.runner_id == "f" * 32
+    shown = (await on.get(f"/v1/sessions/{solo_role}", headers=HEADERS)).json()
+    assert shown["items"] == items_before
+    # A bulk move sends one request per session: only the plain session leaves.
+    bulk = await asyncio.gather(*(move(on, s, other_id) for s in (solo_plain, solo_role, plain)))
+    assert [r.status_code for r in bulk] == [200, 409, 409]
+    stored = {s: conversations.get_conversation(s) for s in (plain, solo_role, hidden_role)}
+    assert all(row is not None and row.project_id == project_id for row in stored.values())
+
+    # With Factory off, the same moves succeed within the route's statement budget.
+    off = client_for(Feature.SIBLING_SESSIONS.value)
+    with recorded_statements(db_uri) as statements:
+        moved = await move(off, solo_role, other_id)
+    assert moved.status_code == 200, moved.text
+    # An exact real-route SQL budget: the off path reads no session owner.
+    assert len(statements) == 87, statements
+    unfiled = await move(off, plain, "")
+    assert unfiled.status_code == 200, unfiled.text
+    assert {m.project_id for m in conversations.get_session_family(plain)} == {None}

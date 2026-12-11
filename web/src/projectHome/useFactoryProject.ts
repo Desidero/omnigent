@@ -32,7 +32,16 @@ export class AmbiguousFactoryProjectError extends Error {
   }
 }
 
-async function findSharedProject(
+/** The shared project a name-only lookup resolved to: its last result, unless the name is ambiguous. */
+export function resolvedSharedProjectId(lookup: {
+  data?: string | null;
+  error: unknown;
+}): string | null {
+  return lookup.error instanceof AmbiguousFactoryProjectError ? null : (lookup.data ?? null);
+}
+
+/** Finds the one shared project with this name, walking every page; a second match is ambiguous. */
+export async function findSharedProject(
   projectName: string,
   after: string | null = null,
   cursors = new Set<string>(),
@@ -65,16 +74,25 @@ export async function readFactorySettings(projectId: string) {
   }
 }
 
+/** Whether tickets go to a reviewer on entering the settings' review stage. */
+export function hasReviewWorkflow(reviewStage: string | null | undefined): boolean {
+  return reviewStage !== null && reviewStage !== undefined;
+}
+
 /** Resolve the name-based project route, then let the server decide its Factory opt-in. */
 export function useFactoryProject(projectName: string): {
   projectId: string | null;
   canEdit: boolean;
   /** Beta availability from the existing Factory settings read. */
   betaAvailable?: boolean;
+  /** Whether the server reports `home_space_id` on owner Factory settings. */
+  homeSpaceSupported?: boolean;
   /** Initial stage from the same gated settings read as projectId. */
   initialStage?: FactoryStage;
   /** The caller's level on the project, as its Factory settings report it, once read. */
   permissionLevel: number | null;
+  /** Whether tickets go to a reviewer on entering a review stage, from the same read. */
+  reviewWorkflow: boolean;
   canCreateSession: boolean;
   owner: boolean;
   pending: boolean;
@@ -110,8 +128,7 @@ export function useFactoryProject(projectName: string): {
   const candidateId =
     (featureOn ? requestedId : null) ??
     ownId ??
-    (lookShared && !sharedAmbiguous ? shared.data : null) ??
-    null;
+    (lookShared ? resolvedSharedProjectId(shared) : null);
   const settings = useQuery({
     queryKey: factoryKeys.settings(candidateId ?? ""),
     queryFn: () => readFactorySettings(candidateId!),
@@ -125,6 +142,8 @@ export function useFactoryProject(projectName: string): {
   return {
     owner: ownProject !== undefined,
     betaAvailable: featureOn && !denied && settings.data?.beta_available === true,
+    homeSpaceSupported:
+      featureOn && !denied && settings.data !== undefined && "home_space_id" in settings.data,
     initialStage: featureOn && !denied ? settings.data?.stages.stages[0] : undefined,
     projectId: featureOn && settings.data !== undefined && !denied ? candidateId : null,
     // Session filing resolves personal project names, independently of ticket permissions.
@@ -144,6 +163,7 @@ export function useFactoryProject(projectName: string): {
       canEditBoard(settings.data.permission_level),
     permissionLevel:
       featureOn && !denied && settings.data !== undefined ? settings.data.permission_level : null,
+    reviewWorkflow: featureOn && !denied && hasReviewWorkflow(settings.data?.review_stage),
     pending:
       serverInfo === "loading" ||
       (featureOn &&
