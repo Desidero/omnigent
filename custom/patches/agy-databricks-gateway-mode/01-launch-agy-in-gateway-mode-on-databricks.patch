@@ -1,0 +1,503 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Fri, 11 Dec 2026 09:51:50 +0000
+Subject: [PATCH] fix(antigravity-native): launch agy in gateway mode on
+ Databricks
+
+With a Databricks profile as the Gemini default, agy ran in its Gemini
+API-key mode against the local adapter. agy offers no Auto mode to API-key
+connections, so every tool call, even `echo`, needed approval.
+
+Launch agy in its enterprise gateway mode against the same adapter instead:
+
+- The adapter accepts its session key as `Authorization: Bearer`, which
+  gateway mode sends, as well as `x-goog-api-key`.
+- The supervisor sets AGY_LLM_GATEWAY_URL/_API_KEY in place of
+  GEMINI_API_KEY/GOOGLE_GEMINI_BASE_URL, and drops ambient Gemini key and
+  gateway variables from the child.
+- AGY_LLM_GATEWAY_MODELS lists the discovered model services in agy's
+  spelling, so agy does not fall back to its built-in catalog; every listed
+  name routes back to exactly one served model.
+- AGY_LLM_GATEWAY_TIER_PRO/_FLASH/_FLASH_LITE name served models, so
+  background work, including Auto mode's command reviewer, runs on a model
+  agy recognises instead of failing over to asking the user.
+- The launch no longer carries a placeholder GEMINI_API_KEY, and settings
+  seeding never selects `modelProvider: "gemini"` for a Databricks launch
+  (gateway mode exits on it); a stale value is removed on resume.
+
+Token refresh and model-name translation in the adapter are unchanged, and
+other agy setups launch as before.
+
+Not upstream yet: proposed from fix/agy-databricks-gateway-mode; drop this copy once it merges.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ docs/native-agy-gateways.md                   | 16 ++++
+ feature-map/native-harnesses.md               |  6 +-
+ .../harnesses/antigravity_native/bridge.py    | 12 ++-
+ .../antigravity_native/credentials.py         | 14 ++-
+ .../harnesses/antigravity_native/gateway.py   | 92 ++++++++++++++++--
+ .../test_antigravity_native_credentials.py    | 37 ++++++++
+ .../test_antigravity_native_gateway.py        | 93 +++++++++++++++++--
+ 7 files changed, 247 insertions(+), 23 deletions(-)
+
+diff --git a/docs/native-agy-gateways.md b/docs/native-agy-gateways.md
+index fa90043d8eed36479ba86a0431a35977d5d490f8..0c9792c3822c91aa537b997093aad6439e5dc5e6 100644
+--- a/docs/native-agy-gateways.md
++++ b/docs/native-agy-gateways.md
+@@ -134,6 +134,22 @@ agy. An unavailable or ambiguous match fails; it does not silently select a
+ different model version. The adapter stops with agy and is recreated on resume.
+ Users do not need to manage its local URL or session key.
+ 
++agy reaches the adapter in its enterprise gateway mode, not its Gemini API-key
++mode, because only gateway mode offers agy's Auto permission mode. Omnigent's
++default permission mode passes no `--mode` flag, so agy starts in Auto and runs
++safe commands without asking. Omnigent sets these variables for agy; ambient
++`AGY_LLM_GATEWAY_*`, `GEMINI_API_KEY`, and `GOOGLE_GEMINI_BASE_URL` values do not
++reach a Databricks session:
++
++| Variable | Value |
++|---|---|
++| `AGY_LLM_GATEWAY_URL`, `AGY_LLM_GATEWAY_API_KEY` | The adapter's local URL and its per-session key, sent as `Authorization: Bearer`. |
++| `AGY_LLM_GATEWAY_MODELS` | The discovered Gemini model services in agy's spelling, newest first: `system.ai.gemini-3-8-flash` becomes `gemini-3.8-flash`. Ambiguous spellings are left out. |
++| `AGY_LLM_GATEWAY_TIER_PRO`, `_FLASH`, `_FLASH_LITE` | The newest served model of that kind. A missing kind takes the nearest served kind (Flash ↔ Flash-Lite, then Pro), else the newest model. agy runs background work, including Auto mode's command reviewer, on these tiers. |
++
++The session's `settings.json` does not select `modelProvider: "gemini"`; a value
++left from an earlier API-key launch is removed on resume.
++
+ A workspace model page may instead show `/ai-gateway/mlflow/v1/responses`.
+ That is an OpenAI Responses endpoint, even when its `model` is a Gemini service.
+ The Databricks option uses the separate native Gemini route. Availability through
+diff --git a/feature-map/native-harnesses.md b/feature-map/native-harnesses.md
+index a0cf90ea550b79caacb94f8f64ad102823ecccd8..afae4d4497446e53adc096a60ce19848ddb53bc2 100644
+--- a/feature-map/native-harnesses.md
++++ b/feature-map/native-harnesses.md
+@@ -636,7 +636,11 @@ the extra fields. Resolver and raw-tunnel checks:
+ **Native agy gateways (own environment):** `omni setup` → Antigravity →
+ Configure native agy API key / gateway → Add a credential offers a native Gemini
+ URL/key or a local Databricks profile. The gateway must speak native Gemini;
+-OpenAI Responses and Chat Completions endpoints are not supported.
++OpenAI Responses and Chat Completions endpoints are not supported. A Databricks
++profile launches agy in its enterprise gateway mode, so Auto mode is available;
++the launch variables, model list and tiers are covered by
++`tests/harnesses/antigravity_native/test_antigravity_native_gateway.py::test_gateway_environment_lists_served_models_and_tiers`
++and `::test_supervisor_closes_gateway_when_real_child_exits`.
+ `tests/e2e_ui/shells/test_antigravity_gateway_setup.py` owns fresh daemon/host
+ processes and a fake Gemini upstream. With agy and tmux installed, run
+ `OMNIGENT_E2E_ANTIGRAVITY=mock uv run pytest tests/e2e_ui/shells/test_antigravity_gateway_setup.py --ui-skip-build`.
+diff --git a/omnigent/harnesses/antigravity_native/bridge.py b/omnigent/harnesses/antigravity_native/bridge.py
+index 4cc60ed73d9ade18d80e124babf27d8f44e7b3f0..4186b758312c1e8022a1af62069eb9a6f0946ebb 100644
+--- a/omnigent/harnesses/antigravity_native/bridge.py
++++ b/omnigent/harnesses/antigravity_native/bridge.py
+@@ -967,8 +967,9 @@ def ensure_agy_feedback_survey_disabled(
+ 
+     Merge-only + idempotent: existing keys (``model``, ``trustedWorkspaces``,
+     ``enableTelemetry``, …) are preserved. When ``GEMINI_API_KEY`` is present,
+-    ``modelProvider`` is set to ``"gemini"``; when the key disappears that
+-    bridge-owned value is removed so OAuth can take over on resume. A malformed
++    ``modelProvider`` is set to ``"gemini"``; when the key disappears, or a
++    Databricks profile launches agy in gateway mode, that bridge-owned value is
++    removed so OAuth or the gateway can take over on resume. A malformed
+     / non-object file is left UNTOUCHED rather than clobbered. Best-effort — a
+     read/write failure is logged and the launch proceeds.
+ 
+@@ -1025,9 +1026,14 @@ def ensure_agy_feedback_survey_disabled(
+             )
+             return
+         data = loaded
++    from omnigent.harnesses.antigravity_native.credentials import DATABRICKS_PROFILE_ENV
++
+     desired: dict[str, object] = {_AGY_FEEDBACK_SURVEY_SETTING: False}
+     environment = os.environ if launch_env is None else launch_env
+-    if (environment.get("GEMINI_API_KEY") or "").strip():
++    # A Databricks launch runs agy in gateway mode, which refuses modelProvider "gemini".
++    if (environment.get("GEMINI_API_KEY") or "").strip() and not environment.get(
++        DATABRICKS_PROFILE_ENV
++    ):
+         desired[_AGY_MODEL_PROVIDER_SETTING] = "gemini"
+     provider_removed = False
+     current_provider = data.get(_AGY_MODEL_PROVIDER_SETTING)
+diff --git a/omnigent/harnesses/antigravity_native/credentials.py b/omnigent/harnesses/antigravity_native/credentials.py
+index 509e73c873cfffd1fa5b074d54f2db7b36110274..f10b7f1fe52512531722f43a514308aa5ccfa47d 100644
+--- a/omnigent/harnesses/antigravity_native/credentials.py
++++ b/omnigent/harnesses/antigravity_native/credentials.py
+@@ -24,6 +24,9 @@ from omnigent.util.env_credentials import getenv_nonempty_with_omnigent_prefix
+ if TYPE_CHECKING:
+     from omnigent.inner.credential_proxy import DatabricksProfileTokenProvider
+ 
++#: Marks a launch that runs agy through the local Databricks adapter in gateway mode.
++DATABRICKS_PROFILE_ENV = "OMNIGENT_AGY_DATABRICKS_PROFILE"
++
+ 
+ def databricks_token_source(profile: str) -> "DatabricksProfileTokenProvider":
+     """Bind the workspace and refreshed identity to the selected profile."""
+@@ -76,11 +79,14 @@ class AntigravityCredentials:
+     profile: str | None = None
+ 
+     def environment(self) -> dict[str, str]:
+-        """Return the environment consumed by agy's Gemini API route."""
+-        environment = {"GEMINI_API_KEY": self.api_key, GEMINI_BASE_URL_ENV: self.base_url}
++        """Return the environment consumed by agy's Gemini API route.
++
++        A Databricks profile yields only the adapter marker: the adapter sets
++        agy's gateway variables once its local port and session key exist.
++        """
+         if self.profile is not None:
+-            environment["OMNIGENT_AGY_DATABRICKS_PROFILE"] = self.profile
+-        return environment
++            return {DATABRICKS_PROFILE_ENV: self.profile}
++        return {"GEMINI_API_KEY": self.api_key, GEMINI_BASE_URL_ENV: self.base_url}
+ 
+ 
+ def resolve_antigravity_credentials() -> AntigravityCredentials | None:
+diff --git a/omnigent/harnesses/antigravity_native/gateway.py b/omnigent/harnesses/antigravity_native/gateway.py
+index 2084954e1f1c7fd39d6b3e7cccbcb778796c3efa..28ea6e5e8a5553fe51bb656f5e0678587e8cb123 100644
+--- a/omnigent/harnesses/antigravity_native/gateway.py
++++ b/omnigent/harnesses/antigravity_native/gateway.py
+@@ -25,16 +25,33 @@ from starlette.routing import Route
+ 
+ from omnigent.cli_auth import DATABRICKS_ORG_ID_HEADER
+ from omnigent.errors import ErrorCode, OmnigentError
+-from omnigent.harnesses.antigravity_native.credentials import databricks_token_source
++from omnigent.harnesses.antigravity_native.credentials import (
++    DATABRICKS_PROFILE_ENV,
++    databricks_token_source,
++)
+ from omnigent.inner.credential_proxy import DatabricksProfileTokenProvider
+-from omnigent.models.databricks_model_discovery import discover_databricks_gemini_models
++from omnigent.models.databricks_model_discovery import (
++    _natural_model_key,
++    discover_databricks_gemini_models,
++)
+ from omnigent.onboarding.gemini_gateway import GEMINI_BASE_URL_ENV
+ from omnigent.util.uvicorn_server import NoSignalServer
+ 
+ _logger = logging.getLogger(__name__)
+-PROFILE_ENV = "OMNIGENT_AGY_DATABRICKS_PROFILE"
++PROFILE_ENV = DATABRICKS_PROFILE_ENV
+ _GENERATE_PATH = re.compile(r"/v1beta/models/([^/:]+):(generateContent|streamGenerateContent)$")
+ _RESPONSE_HEADERS = {"content-type", "content-encoding", "content-length"}
++# agy's enterprise gateway mode offers Auto mode, which its Gemini API-key mode does not.
++_GATEWAY_ENV_PREFIX = "AGY_LLM_GATEWAY_"
++GATEWAY_URL_ENV = "AGY_LLM_GATEWAY_URL"
++GATEWAY_API_KEY_ENV = "AGY_LLM_GATEWAY_API_KEY"
++GATEWAY_MODELS_ENV = "AGY_LLM_GATEWAY_MODELS"
++# Each tier agy uses for background work, and the model kinds it takes, best first.
++GATEWAY_TIER_ENVS: dict[str, tuple[str, ...]] = {
++    "AGY_LLM_GATEWAY_TIER_PRO": ("pro", "flash", "flash-lite"),
++    "AGY_LLM_GATEWAY_TIER_FLASH": ("flash", "flash-lite", "pro"),
++    "AGY_LLM_GATEWAY_TIER_FLASH_LITE": ("flash-lite", "flash", "pro"),
++}
+ 
+ 
+ def wrap_agy_gateway_launch(argv: list[str], env: dict[str, str]) -> list[str]:
+@@ -64,6 +81,58 @@ def resolve_model(model: str, available: Iterable[str]) -> str:
+     return matches[0]
+ 
+ 
++def agy_model_name(model: str) -> str:
++    """Spell a served model as agy does: ``system.ai.gemini-3-8-flash`` → ``gemini-3.8-flash``."""
++    bare = model.lower().removeprefix("system.ai.").removeprefix("databricks-")
++    return re.sub(r"(?<=\d)-(?=\d)", ".", bare)
++
++
++def agy_model_names(available: Iterable[str]) -> tuple[str, ...]:
++    """agy spellings of the served models the adapter can route, newest first."""
++    served = tuple(available)
++    names = {agy_model_name(model) for model in served}
++    routable = []
++    for name in names:
++        try:
++            resolve_model(name, served)
++        except ValueError:
++            continue
++        routable.append(name)
++    return tuple(sorted(routable, key=_natural_model_key, reverse=True))
++
++
++def _model_kind(name: str) -> str | None:
++    if "-flash-lite" in name:
++        return "flash-lite"
++    segments = name.split("-")
++    return next((kind for kind in ("flash", "pro") if kind in segments), None)
++
++
++def gateway_environment(url: str, key: str, names: tuple[str, ...]) -> dict[str, str]:
++    """agy's gateway settings: the adapter, its served models, and a model per tier.
++
++    A tier without a served model of its kind takes the nearest kind, else the
++    newest model, so agy never falls back to a model the workspace lacks.
++    """
++    environment = {
++        GATEWAY_URL_ENV: url,
++        GATEWAY_API_KEY_ENV: key,
++        GATEWAY_MODELS_ENV: ",".join(names),
++    }
++    for variable, kinds in GATEWAY_TIER_ENVS.items():
++        environment[variable] = next(
++            (name for kind in kinds for name in names if _model_kind(name) == kind), names[0]
++        )
++    return environment
++
++
++def _presented_keys(request: Request) -> tuple[str, ...]:
++    """The session key as sent in API-key mode (``x-goog-api-key``) or gateway mode (Bearer)."""
++    scheme, _, credential = request.headers.get("authorization", "").partition(" ")
++    bearer = credential.strip() if scheme.lower() == "bearer" else ""
++    return tuple(key for key in (request.headers.get("x-goog-api-key", ""), bearer) if key)
++
++
+ class GeminiDatabricksGateway:
+     """Forward Gemini bodies and SSE bytes with profile auth and model translation."""
+ 
+@@ -80,7 +149,10 @@ class GeminiDatabricksGateway:
+         self.app = Starlette(routes=[Route("/{path:path}", self.forward, methods=["POST"])])
+ 
+     async def forward(self, request: Request) -> JSONResponse | StreamingResponse:
+-        if not hmac.compare_digest(request.headers.get("x-goog-api-key", ""), self.key):
++        if not any(
++            hmac.compare_digest(key.encode(), self.key.encode())
++            for key in _presented_keys(request)
++        ):
+             return JSONResponse({"error": {"message": "Invalid gateway session key"}}, 401)
+         match = _GENERATE_PATH.fullmatch(request.url.path)
+         if match is None:
+@@ -130,7 +202,8 @@ async def run(profile: str, argv: list[str]) -> int:
+         token,
+         workspace_id=source.workspace_id,
+     )
+-    if not models:
++    names = agy_model_names(models)
++    if not names:
+         raise OmnigentError(
+             "The selected Databricks profile exposes no Gemini model services.",
+             code=ErrorCode.INVALID_INPUT,
+@@ -153,14 +226,17 @@ async def run(profile: str, argv: list[str]) -> int:
+                             await serving
+                             raise RuntimeError("Gemini gateway did not start")
+                         await asyncio.sleep(0.01)
++                # Ambient Gemini keys or another gateway must not take agy elsewhere.
+                 env = {
+                     **{
+                         key: value
+                         for key, value in os.environ.items()
+-                        if not key.startswith(("DATABRICKS_", "OMNIGENT_DATABRICKS_"))
++                        if not key.startswith(
++                            ("DATABRICKS_", "OMNIGENT_DATABRICKS_", _GATEWAY_ENV_PREFIX)
++                        )
++                        and key not in {"GEMINI_API_KEY", GEMINI_BASE_URL_ENV}
+                     },
+-                    "GEMINI_API_KEY": gateway.key,
+-                    GEMINI_BASE_URL_ENV: f"http://127.0.0.1:{port}",
++                    **gateway_environment(f"http://127.0.0.1:{port}", gateway.key, names),
+                 }
+                 env.pop(PROFILE_ENV, None)
+                 child = await asyncio.create_subprocess_exec(*argv, env=env)
+diff --git a/tests/harnesses/antigravity_native/test_antigravity_native_credentials.py b/tests/harnesses/antigravity_native/test_antigravity_native_credentials.py
+index 91db634914352ceba5c18cb1cb7b3216ad2c27e8..1348ef67675aff9a392469dff1d515cc1f0e7157 100644
+--- a/tests/harnesses/antigravity_native/test_antigravity_native_credentials.py
++++ b/tests/harnesses/antigravity_native/test_antigravity_native_credentials.py
+@@ -69,6 +69,43 @@ def test_saved_gateway_drives_launch_and_isolated_settings(tmp_path: Path, resum
+     assert "gateway-fake-key" not in json.dumps(settings)
+ 
+ 
++@pytest.mark.parametrize("resume", [False, True])
++def test_databricks_profile_launches_gateway_mode_without_gemini_provider(
++    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, resume: bool
++) -> None:
++    profile = tmp_path / "databrickscfg"
++    profile.write_text("[work]\nhost = https://workspace.example\ntoken = fake-token\n")
++    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(profile))
++    (tmp_path / "config.yaml").write_text(
++        yaml.safe_dump(
++            {
++                "providers": {
++                    "agy-db": {
++                        "kind": "databricks",
++                        "profile": "work",
++                        "native_gemini": True,
++                        "default": ["gemini"],
++                    }
++                }
++            }
++        )
++    )
++    # The adapter sets agy's gateway variables; the launch only names the profile.
++    _, env = build_agy_launch(
++        conversation_id="existing" if resume else None, model=None, resume=resume
++    )
++    assert env == {"OMNIGENT_AGY_DATABRICKS_PROFILE": "work"}
++    settings = tmp_path / "session/.gemini/antigravity-cli/settings.json"
++    if resume:
++        settings.parent.mkdir(parents=True)
++        settings.write_text(json.dumps({"modelProvider": "gemini"}))
++    # agy's gateway mode exits when settings select the Gemini API-key provider.
++    ensure_agy_feedback_survey_disabled(
++        tmp_path / "session", launch_env={"GEMINI_API_KEY": "ambient-key", **env}
++    )
++    assert json.loads(settings.read_text()) == {"showFeedbackSurvey": False}
++
++
+ def test_explicit_model_wins(tmp_path: Path) -> None:
+     secrets.store_secret("gateway", "fake-key")
+     save_provider(tmp_path)
+diff --git a/tests/harnesses/antigravity_native/test_antigravity_native_gateway.py b/tests/harnesses/antigravity_native/test_antigravity_native_gateway.py
+index 9323551d2bb9d09625e92725375aad170eeef2e6..99bbc6225acd56e79214d520144d7862d3a2fd8d 100644
+--- a/tests/harnesses/antigravity_native/test_antigravity_native_gateway.py
++++ b/tests/harnesses/antigravity_native/test_antigravity_native_gateway.py
+@@ -18,6 +18,8 @@ import pytest
+ from omnigent.harnesses.antigravity_native.credentials import databricks_token_source
+ from omnigent.harnesses.antigravity_native.gateway import (
+     GeminiDatabricksGateway,
++    agy_model_names,
++    gateway_environment,
+     resolve_model,
+     run,
+     wrap_agy_gateway_launch,
+@@ -62,6 +64,58 @@ def test_model_translation_keeps_version_and_role() -> None:
+         resolve_model("gemini-3.1-pro-preview", (*models, "databricks-gemini-3-1-pro"))
+ 
+ 
++@pytest.mark.parametrize(
++    ("served", "models", "tiers"),
++    [
++        (
++            (
++                "system.ai.gemini-4-neon",
++                "system.ai.gemini-3-7-flash",
++                "system.ai.gemini-3-8-flash",
++                "system.ai.gemini-3-1-pro-preview",
++                "system.ai.gemini-3-1-flash-lite",
++            ),
++            "gemini-4-neon,gemini-3.8-flash,gemini-3.7-flash,"
++            "gemini-3.1-pro-preview,gemini-3.1-flash-lite",
++            ("gemini-3.1-pro-preview", "gemini-3.8-flash", "gemini-3.1-flash-lite"),
++        ),
++        # Missing kinds take the nearest one served, then the newest model.
++        (
++            ("system.ai.gemini-3-1-pro", "system.ai.gemini-3-1-flash-lite"),
++            "gemini-3.1-pro,gemini-3.1-flash-lite",
++            ("gemini-3.1-pro", "gemini-3.1-flash-lite", "gemini-3.1-flash-lite"),
++        ),
++        (
++            ("system.ai.gemini-4-neon",),
++            "gemini-4-neon",
++            ("gemini-4-neon", "gemini-4-neon", "gemini-4-neon"),
++        ),
++        # Ambiguous spellings are left out rather than routed to either model.
++        (
++            ("system.ai.gemini-3-8-flash", "databricks-gemini-3-8-flash", "gemini-4-neon"),
++            "gemini-4-neon",
++            ("gemini-4-neon", "gemini-4-neon", "gemini-4-neon"),
++        ),
++    ],
++    ids=["full", "partial", "single", "ambiguous"],
++)
++def test_gateway_environment_lists_served_models_and_tiers(served, models, tiers) -> None:
++    names = agy_model_names(served)
++    environment = gateway_environment("http://127.0.0.1:1", "session-key", names)
++    assert environment == {
++        "AGY_LLM_GATEWAY_URL": "http://127.0.0.1:1",
++        "AGY_LLM_GATEWAY_API_KEY": "session-key",
++        "AGY_LLM_GATEWAY_MODELS": models,
++        "AGY_LLM_GATEWAY_TIER_PRO": tiers[0],
++        "AGY_LLM_GATEWAY_TIER_FLASH": tiers[1],
++        "AGY_LLM_GATEWAY_TIER_FLASH_LITE": tiers[2],
++    }
++    # Every name agy may request routes back to exactly one served model.
++    for name in names:
++        assert resolve_model(name, served) in served
++    assert agy_model_names(("system.ai.gemini-3-8-flash", "databricks-gemini-3-8-flash")) == ()
++
++
+ def test_wrapper_is_scoped_to_resolved_launch() -> None:
+     args = ["/test/agy", "--conversation", "existing"]
+     assert wrap_agy_gateway_launch(args, {}) == args
+@@ -110,8 +164,8 @@ def test_supervisor_uses_installed_packages_from_workspace(tmp_path: Path, shado
+         "from pathlib import Path\n"
+         "assert Path.cwd() == Path(sys.argv[1])\n"
+         "request = urllib.request.Request(\n"
+-        "    os.environ['GOOGLE_GEMINI_BASE_URL'] + '/unsupported', data=b'{}',\n"
+-        "    headers={'x-goog-api-key': os.environ['GEMINI_API_KEY']})\n"
++        "    os.environ['AGY_LLM_GATEWAY_URL'] + '/unsupported', data=b'{}',\n"
++        "    headers={'Authorization': 'Bearer ' + os.environ['AGY_LLM_GATEWAY_API_KEY']})\n"
+         "try:\n"
+         "    urllib.request.urlopen(request, timeout=5)\n"
+         "except urllib.error.HTTPError as exc:\n"
+@@ -326,20 +380,30 @@ async def test_supervisor_closes_gateway_when_real_child_exits(monkeypatch, tmp_
+     monkeypatch.setattr(
+         gateway_module,
+         "discover_databricks_gemini_models",
+-        lambda *args, **kwargs: discovery_kwargs.update(kwargs) or ("model",),
++        lambda *args, **kwargs: discovery_kwargs.update(kwargs) or ("system.ai.gemini-3-8-flash",),
+     )
+     monkeypatch.setenv("DATABRICKS_TOKEN", "private-ambient-token")
+     monkeypatch.setenv("DATABRICKS_CLIENT_SECRET", "private-ambient-secret")
+     monkeypatch.setenv("OMNIGENT_DATABRICKS_TOKEN", "private-ambient-omni-token")
++    # Ambient API-key and gateway settings must not steer agy away from the adapter.
++    monkeypatch.setenv("GEMINI_API_KEY", "ambient-gemini-key")
++    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", "https://ambient.example/gemini")
++    monkeypatch.setenv("AGY_LLM_GATEWAY_URL", "https://ambient-gateway.example")
++    monkeypatch.setenv("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "openai")
+     endpoint_file = tmp_path / "endpoint"
+     child_code = """
+ import os, sys, urllib.request, urllib.error
+ from pathlib import Path
+ assert not any(key.startswith(('DATABRICKS_', 'OMNIGENT_DATABRICKS_')) for key in os.environ)
+-url = os.environ['GOOGLE_GEMINI_BASE_URL']
++assert 'GEMINI_API_KEY' not in os.environ and 'GOOGLE_GEMINI_BASE_URL' not in os.environ
++assert 'AGY_LLM_GATEWAY_WIRE_PROTOCOL' not in os.environ
++assert os.environ['AGY_LLM_GATEWAY_MODELS'] == 'gemini-3.8-flash'
++assert os.environ['AGY_LLM_GATEWAY_TIER_FLASH'] == 'gemini-3.8-flash'
++url = os.environ['AGY_LLM_GATEWAY_URL']
++assert url.startswith('http://127.0.0.1:')
+ Path(sys.argv[1]).write_text(url)
+ request = urllib.request.Request(url + '/unsupported', data=b'{}', headers={
+-    'x-goog-api-key': os.environ['GEMINI_API_KEY'],
++    'Authorization': 'Bearer ' + os.environ['AGY_LLM_GATEWAY_API_KEY'],
+ })
+ try:
+     urllib.request.urlopen(request, timeout=5)
+@@ -426,17 +490,31 @@ async def test_proxy_preserves_tool_payload_stream_and_refreshes_token(
+         async with httpx.AsyncClient(
+             transport=httpx.ASGITransport(app=gateway.app), base_url="http://gateway"
+         ) as client:
+-            for tick in (0.0, 11.0):
++            # API-key mode sends x-goog-api-key; gateway mode sends a Bearer token.
++            for tick, auth in (
++                (0.0, {"x-goog-api-key": gateway.key}),
++                (11.0, {"Authorization": f"Bearer {gateway.key}"}),
++            ):
+                 now[0] = tick
+                 response = await client.post(
+                     "/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse&key=local-secret",
+-                    headers={"x-goog-api-key": gateway.key},
++                    headers=auth,
+                     content=payload,
+                 )
+                 assert response.status_code == upstream_status
+                 assert response.content == stream
+             for path, headers, status in [
+                 ("/v1beta/models/gemini-3.1-pro-preview:generateContent", {}, 401),
++                (
++                    "/v1beta/models/gemini-3.1-pro-preview:generateContent",
++                    {"Authorization": "Bearer wrong-key"},
++                    401,
++                ),
++                (
++                    "/v1beta/models/gemini-3.1-pro-preview:generateContent",
++                    {"Authorization": f"Basic {gateway.key}"},
++                    401,
++                ),
+                 ("/v1beta/models/missing:generateContent", {"x-goog-api-key": gateway.key}, 404),
+                 ("/api/2.0/token/create", {"x-goog-api-key": gateway.key}, 404),
+             ]:
+@@ -453,6 +531,7 @@ async def test_proxy_preserves_tool_payload_stream_and_refreshes_token(
+             "system.ai.gemini-3-1-pro:streamGenerateContent?alt=sse"
+         )
+         assert "x-goog-api-key" not in request.headers
++        assert gateway.key not in request.headers["Authorization"]
+         # The selector routes to the profile's workspace only when it has one.
+         if workspace_id is None:
+             assert "x-databricks-org-id" not in request.headers
