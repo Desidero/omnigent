@@ -21,6 +21,14 @@ Providers that cannot extend a sandbox (``kubernetes`` today) raise
 :class:`SandboxCapabilityError` and are skipped, leaving their behaviour exactly
 as it is now.
 
+The same resolution renews a host's front-door bearer
+(:func:`refresh_host_proxy_bearer`, for launchers that provision one, e.g.
+Databricks Sandboxes behind the Databricks Apps OAuth proxy): before the server
+launches a runner on the host, and on a timer while the host's tunnel is up, so a
+runner started after the keepalive stopped (an automation on an idle session)
+does not present an expired bearer. The renewal goes over the host tunnel, so it
+is not sandbox activity and does not keep an idle sandbox from stopping.
+
 Rate-limited per runner at a provider-scoped cadence
 (:func:`~omnigent.onboarding.sandboxes.base.resolve_managed_keepalive_interval_s`):
 ``keep_alive`` is a provider API call — on Kubernetes-style backends an apiserver
@@ -32,22 +40,27 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import hashlib
 import logging
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import TYPE_CHECKING
 
 from omnigent.onboarding.sandboxes.base import (
+    OwnerCredentialMissingError,
     SandboxCapabilityError,
     resolve_managed_keepalive_interval_s,
 )
 
 if TYPE_CHECKING:
+    from omnigent.onboarding.sandboxes.base import SandboxHostLauncher
     from omnigent.server.managed_hosts import ManagedSandboxDeployment
     from omnigent.stores.conversation_store import ConversationStore
-    from omnigent.stores.host_store import HostStore
+    from omnigent.stores.host_store import Host, HostStore
 
 _logger = logging.getLogger(__name__)
 
@@ -80,6 +93,17 @@ _last_kept: dict[str, float] = {}
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by runner_id
 _inflight: set[str] = set()
 _inflight_lock = threading.Lock()
+
+# (host_id, sandbox_id) -> SHA-256 of the proxy bearer a command in the sandbox
+# last wrote (keepalive or launch), so a launch on a host without the tunnel
+# frame skips a command that would rewrite the same bearer. Lost on restart:
+# the next launch then writes once more.
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by host and sandbox id
+_delivered_bearers: dict[tuple[str, str], str] = {}
+# host_id -> SHA-256 of the bearer last queued on its tunnel, only to log a
+# changed bearer at INFO; a tunnel send is never skipped (it is unacknowledged).
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by host id
+_tunnel_bearers: dict[str, str] = {}
 
 
 @dataclass
@@ -299,23 +323,10 @@ def _keep_alive_for_runner(runner_id: str) -> None:
         }
         for host_id in host_ids:
             host = host_store.get_host(host_id)
-            # Only a server-provisioned sandbox has one to extend; a CLI host has
-            # no sandbox_id / provider and is left alone.
             if host is None or not host.sandbox_id or not host.sandbox_provider:
                 continue
-            # for_provider, NOT recorded: recorded() falls back to the deployment
-            # default when the host's provider is no longer offered, which is safe
-            # only for callers that then compare launcher.provider against the row
-            # (see _launcher_for_teardown). Extending is best-effort with nothing
-            # to fall back to, so a config for some OTHER provider would push a
-            # deadline on the wrong backend using a foreign sandbox id. Skip.
-            config = deployment.for_provider(host.sandbox_provider)
-            if config is None:
-                _logger.debug(
-                    "provider %s no longer offered; skipping sandbox %s",
-                    host.sandbox_provider,
-                    host.sandbox_id,
-                )
+            launcher_for_host = _owner_launcher_for(host, deployment)
+            if launcher_for_host is None:
                 continue
             # Cache the provider's cadence so the loop sleep and throttle settle
             # onto it (agent_sandbox stays fast; others fall back to the default).
@@ -323,12 +334,10 @@ def _keep_alive_for_runner(runner_id: str) -> None:
                 host.sandbox_provider
             )
             try:
-                # Owner-identity launchers (e.g. Databricks) refresh with the
-                # host owner's own credential, never a server identity.
-                from omnigent.server.managed_hosts import build_owner_launcher
-
-                launcher = build_owner_launcher(config, deployment, host.user_id)
+                launcher = launcher_for_host()
                 extended = launcher.keep_alive(host.sandbox_id)
+                if extended is True:
+                    _note_keepalive_bearer(launcher, host_id, host.sandbox_id)
                 # INFO from the server layer so the keepalive is visible in the
                 # server log (onboarding-layer loggers do not surface there); the
                 # provider logs the new deadline at debug. A provider returns
@@ -355,3 +364,187 @@ def _keep_alive_for_runner(runner_id: str) -> None:
     finally:
         with _inflight_lock:
             _inflight.discard(runner_id)
+
+
+def _owner_launcher_for(
+    host: Host, deployment: ManagedSandboxDeployment
+) -> Callable[[], SandboxHostLauncher] | None:
+    """A builder for *host*'s launcher, bound to its owner, or ``None`` when it has none.
+
+    Only a server-provisioned sandbox has a launcher; a CLI host has no
+    sandbox_id / provider and is left alone.
+    """
+    if not host.sandbox_id or not host.sandbox_provider:
+        return None
+    # for_provider, NOT recorded: recorded() falls back to the deployment
+    # default when the host's provider is no longer offered, which is safe
+    # only for callers that then compare launcher.provider against the row
+    # (see _launcher_for_teardown). These calls are best-effort with nothing
+    # to fall back to, so a config for some OTHER provider would act on the
+    # wrong backend using a foreign sandbox id. Skip.
+    config = deployment.for_provider(host.sandbox_provider)
+    if config is None:
+        _logger.debug(
+            "provider %s no longer offered; skipping sandbox %s",
+            host.sandbox_provider,
+            host.sandbox_id,
+        )
+        return None
+
+    def build() -> SandboxHostLauncher:
+        # Owner-identity launchers (e.g. Databricks) act with the host owner's
+        # own credential, never a server identity.
+        from omnigent.server.managed_hosts import build_owner_launcher
+
+        return build_owner_launcher(config, deployment, host.user_id)
+
+    return build
+
+
+def _note_keepalive_bearer(launcher: SandboxHostLauncher, host_id: str, sandbox_id: str) -> None:
+    """Record the bearer a keepalive just wrote, so the next renewal need not resend it."""
+    # getattr: embedding deployments may inject duck-typed launchers.
+    current = getattr(launcher, "current_proxy_bearer", None)
+    if current is None:
+        return
+    try:
+        bearer = current()
+    except OwnerCredentialMissingError:
+        return
+    if bearer:
+        _record_delivered(host_id, sandbox_id, bearer)
+
+
+def _fingerprint(bearer: str) -> str:
+    return hashlib.sha256(bearer.encode("utf-8")).hexdigest()
+
+
+def _record_delivered(host_id: str, sandbox_id: str, bearer: str) -> None:
+    _delivered_bearers.pop((host_id, sandbox_id), None)
+    _delivered_bearers[(host_id, sandbox_id)] = _fingerprint(bearer)
+    while len(_delivered_bearers) > _THROTTLE_MAX_ENTRIES:
+        del _delivered_bearers[next(iter(_delivered_bearers))]
+
+
+def _record_tunnel_send(host_id: str, fingerprint: str) -> None:
+    _tunnel_bearers.pop(host_id, None)
+    _tunnel_bearers[host_id] = fingerprint
+    while len(_tunnel_bearers) > _THROTTLE_MAX_ENTRIES:
+        del _tunnel_bearers[next(iter(_tunnel_bearers))]
+
+
+class ProxyBearerRenewal(Enum):
+    """What :func:`refresh_host_proxy_bearer` did."""
+
+    #: The host is not a managed sandbox, or its launcher provisions no bearer.
+    NOT_APPLICABLE = "not_applicable"
+    #: The sandbox's command-written bearer is already the current one.
+    CURRENT = "current"
+    #: A renewed bearer was sent to the host.
+    DELIVERED = "delivered"
+    #: The owner's credential can no longer be renewed; they must reconnect.
+    OWNER_REFUSED = "owner_refused"
+    #: A transient failure; the host keeps its previous bearer.
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class ProxyBearerOutcome:
+    """The result of one :func:`refresh_host_proxy_bearer` call.
+
+    :param status: What happened.
+    :param message: For :attr:`ProxyBearerRenewal.OWNER_REFUSED`, the launcher's
+        user-facing reason, e.g. "Connect Databricks first: …". Never a secret.
+    """
+
+    status: ProxyBearerRenewal
+    message: str | None = None
+
+
+def _resolve_proxy_bearer(host_id: str) -> tuple[SandboxHostLauncher, str, str] | None:
+    """``(launcher, sandbox_id, bearer)`` for *host_id*'s sandbox, or ``None`` without one.
+
+    Blocking (store reads, and a token refresh when the owner's is near expiry).
+
+    :raises OwnerCredentialMissingError: The owner's credential can't be resolved.
+    """
+    host_store, deployment = _host_store, _sandbox_config
+    if host_store is None or deployment is None:
+        return None
+    host = host_store.get_host(host_id)
+    if host is None or not host.sandbox_id:
+        return None
+    launcher_for_host = _owner_launcher_for(host, deployment)
+    if launcher_for_host is None:
+        return None
+    launcher = launcher_for_host()
+    current = getattr(launcher, "current_proxy_bearer", None)
+    bearer = current() if current is not None else None
+    if not bearer:
+        return None
+    return launcher, host.sandbox_id, bearer
+
+
+async def refresh_host_proxy_bearer(
+    host_id: str,
+    *,
+    send_frame: Callable[[str], None] | None,
+    allow_exec: bool = False,
+) -> ProxyBearerOutcome:
+    """Make sure *host_id*'s sandbox holds its owner's current front-door bearer.
+
+    Resolves the owner's token (the resolver refreshes it when it is near expiry,
+    so a delivered bearer stays valid for at least
+    :data:`~omnigent.server.databricks_identity.OWNER_IDENTITY_REFRESH_MARGIN_S`).
+    Over the tunnel it is always sent: the frame is unacknowledged, so a frame
+    lost with the tunnel or a failed write on the host is repaired by the next
+    call. A command in the sandbox runs only when the bearer it last wrote
+    changed. Never raises.
+
+    :param host_id: The connected host, e.g. ``"host_a1b2c3d4"``.
+    :param send_frame: Queues an encoded ``host.proxy_bearer`` frame on the host's
+        tunnel; ``None`` for a host that does not advertise
+        :data:`~omnigent.host.frames.CAP_PROXY_BEARER_REFRESH`.
+    :param allow_exec: Without *send_frame*, write the file by running a command
+        in the sandbox instead (:meth:`SandboxHostLauncher.refresh_proxy_bearer`).
+        That counts as sandbox activity, so only a runner launch allows it.
+    :returns: What was done.
+    """
+    if not is_enabled():
+        return ProxyBearerOutcome(ProxyBearerRenewal.NOT_APPLICABLE)
+    try:
+        resolved = await asyncio.to_thread(_resolve_proxy_bearer, host_id)
+    except OwnerCredentialMissingError as exc:
+        return ProxyBearerOutcome(ProxyBearerRenewal.OWNER_REFUSED, exc.message)
+    except Exception:
+        _logger.warning("Could not resolve the proxy bearer for host %s", host_id, exc_info=True)
+        return ProxyBearerOutcome(ProxyBearerRenewal.FAILED)
+    if resolved is None:
+        return ProxyBearerOutcome(ProxyBearerRenewal.NOT_APPLICABLE)
+    launcher, sandbox_id, bearer = resolved
+    fingerprint = _fingerprint(bearer)
+    try:
+        if send_frame is not None:
+            from omnigent.host.frames import HostProxyBearerFrame, encode_host_frame
+
+            send_frame(encode_host_frame(HostProxyBearerFrame(token=bearer)))
+            changed = _tunnel_bearers.get(host_id) != fingerprint
+            _record_tunnel_send(host_id, fingerprint)
+        elif not allow_exec:
+            return ProxyBearerOutcome(ProxyBearerRenewal.NOT_APPLICABLE)
+        elif _delivered_bearers.get((host_id, sandbox_id)) == fingerprint:
+            return ProxyBearerOutcome(ProxyBearerRenewal.CURRENT)
+        elif not await asyncio.to_thread(launcher.refresh_proxy_bearer, sandbox_id):
+            return ProxyBearerOutcome(ProxyBearerRenewal.FAILED)
+        else:
+            changed = True
+            _record_delivered(host_id, sandbox_id, bearer)
+    except Exception:
+        _logger.warning("Could not renew the proxy bearer for host %s", host_id, exc_info=True)
+        return ProxyBearerOutcome(ProxyBearerRenewal.FAILED)
+    _logger.log(
+        logging.INFO if changed else logging.DEBUG,
+        "Renewed the proxy bearer of managed host %s",
+        host_id,
+    )
+    return ProxyBearerOutcome(ProxyBearerRenewal.DELIVERED)

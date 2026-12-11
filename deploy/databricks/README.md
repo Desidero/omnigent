@@ -374,6 +374,33 @@ the session's next turn, and its host is re-bootstrapped. While a runner is
 connected, the keepalive runs a command in the Sandbox so it does not idle-stop,
 and refreshes the proxy bearer.
 
+**Proxy bearer renewal.** The proxy bearer is the owner's OAuth access token,
+which lasts about an hour. The keepalive stops once the runner has been idle for
+its idle timeout, but the host stays connected until the Sandbox stops, so the
+server also renews the bearer:
+
+- while the host's tunnel is up, every 5 minutes, sending it over the tunnel. The
+  host writes it to `~/.omnigent/proxy-bearer`. This runs no command in the
+  Sandbox, so it does not keep an idle Sandbox from stopping.
+- before it launches a runner on the host, for example when an automation fires
+  on an idle session. A host too old to take the bearer over its tunnel gets the
+  file written by a command in the Sandbox instead.
+
+The server refreshes the owner's token when it is within 15 minutes of expiry,
+so the bearer in the Sandbox always has at least 10 minutes left. If that
+refresh fails while the current token is still valid (the token endpoint is
+briefly down, say), the server keeps sending the current token. The git
+credential helper and the Databricks credential broker in the Sandbox send the
+bearer too, so they also reach the server through the proxy.
+
+If the workspace rejects the owner's refresh token (it lapsed or was revoked),
+or they disconnected and their token has expired, the server logs a warning,
+checks again only every 15 minutes, and the next runner launch fails with the
+"Reconnect Databricks" (or, with no connection, "Connect Databricks first")
+message (an automation run records it as `owner_identity_unavailable`) instead
+of a runner that cannot connect. The owner reconnects under
+**Settings → Connections → Databricks**.
+
 **Cleanup after a user disconnects.** Teardown also acts as the owner, so if the
 owner has disconnected, their Sandbox stays after the session is deleted. With
 the managed-sandbox reaper enabled (`sandbox.reaper.enabled: true`; it is off by
