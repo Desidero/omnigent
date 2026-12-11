@@ -303,6 +303,16 @@ class ExecutorAdapter(HarnessApp):
         conversation_id = ctx.session_id or bound_session_id()
         if conversation_id:
             extra[CONVERSATION_ID_EXTRA_KEY] = conversation_id
+        if request.context_management is not None:
+            from omnigent.claude_compact_window import (
+                AUTO_COMPACT_WINDOW_EXTRA,
+                compact_window_from_context_management,
+            )
+
+            # An empty list clears the window; a request without the field keeps it.
+            extra[AUTO_COMPACT_WINDOW_EXTRA] = compact_window_from_context_management(
+                request.context_management
+            )
         # model_override is the per-request override; takes precedence over the spec default.
         config = ExecutorConfig(
             model=request.model_override,
