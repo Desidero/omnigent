@@ -1,0 +1,12 @@
+<!-- Draft comment for https://github.com/omnigent-ai/omnigent/pull/15426 (recommended route). Not posted. -->
+
+Thanks for this. One case I hit while reading it against the Databricks Sandbox launcher: there the sandbox is not the host image, and Omnigent is often installed by the provider's `bootstrap_command` (for example `uv tool install omnigent==<server version>`) into its own environment. `start_host` then runs `omnigent` from `~/.local/bin`, but the system `python3` cannot import omnigent. With this PR the credential step runs `python3 -Ic …`, exits 1 with `No module named 'omnigent'`, and every launch with a repository aborts, public repositories included. The helper that `configure_clone_credentials` records is `!python3 -m omnigent.git_credential_github …`, so even a step run under the right Python would leave git calling a `python3` that cannot import it.
+
+A way to handle it, which I tried on a branch for Databricks only (https://github.com/omnigent-ai/omnigent/compare/main...Desidero:omnigent:fix/databricks-sandbox-private-repo-clone):
+
+- Find the Python the host itself runs under: resolve `command -v omnigent`, then take `python3` or `python` beside the resolved script (uv tool, pipx and venv installs), else the script's `#!` interpreter. Use the first that imports the broker under `-I`.
+- Record the helper with that interpreter (`sys.executable`) instead of `python3`.
+- If no such Python exists, skip the wiring, clone as before and log why. A public repository needs no credential, so it still clones, and a private one fails as it does today instead of every launch failing.
+- As in the Kubernetes workspace prep, write the helper into a temporary `GIT_CONFIG_GLOBAL` used only by the clones and deleted afterwards. The helper reads the launch token from its environment, so the token is neither in argv nor in a file. On Databricks the token and `GIT_CONFIG_GLOBAL` ride in the exec request's `envs`. Each run of the step writes its own `mktemp` file and publishes it by rename only after the read-back passes, because the Databricks exec API can replay a command.
+
+The "not linked" exit 10, the read-back of the helper chain and the token redaction are the same as yours and Kubernetes'. If it helps, I can open the interpreter lookup as a follow-up on top of this PR once it lands, or you could fold it into the shared `render_clone_credentials_command` so every exec-model provider gets it. I'd rather not open a competing PR for #11257.
