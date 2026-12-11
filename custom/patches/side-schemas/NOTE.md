@@ -1,7 +1,7 @@
 # side-schemas
 
 Needs: none
-Covers: b860ebec08407cdf
+Covers: db864250a8012612
 
 Infrastructure for other series, nothing a user sees: a feature outside the
 main Alembic chain can keep its own tables as a side store, with its own

@@ -1,7 +1,7 @@
 # subagent-only-routing
 
 Needs: none
-Covers: eaea5e874f42521b
+Covers: bff8949057c51ecf
 
 A Claude Code or Codex session keeps the model you picked and lets Smart
 Routing choose the model of each sub-agent it starts. Before, the CLI's own

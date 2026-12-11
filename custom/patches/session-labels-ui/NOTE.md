@@ -1,7 +1,7 @@
 # session-labels-ui
 
 Needs: none
-Covers: e9cfb040e884cd12
+Covers: 1807456743513f11
 
 View and edit a session's labels in the web UI, delete labels through the API
 (a `null` value), and give projects default labels for the sessions created in

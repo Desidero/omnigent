@@ -1,7 +1,7 @@
 # open-items-toggle
 
 Needs: open-items-panel, chat-item-comments
-Covers: 38d8cb097db8575c
+Covers: 06492042bbcadb95
 
 A server-wide switch for open items and the item labels under them: the
 `open_items` release feature, on by default. Turned off, agents get no item

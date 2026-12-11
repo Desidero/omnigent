@@ -51,7 +51,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  .../server/routes/sessions/routes_agent.py    | 11 +++-
  omnigent/spec/types.py                        |  5 ++
  openapi.json                                  |  5 ++
- .../app_server/test_session_profiles.py       | 13 +++++
+ .../app_server/test_session_profiles.py       | 14 +++++
  tests/runner/test_runner_entry.py             | 55 +++++++++++++++++++
  tests/runtime/test_prompt.py                  | 35 ++++++++++++
  tests/server/routes/test_open_items_routes.py | 50 +++++++++++++++++
@@ -62,15 +62,15 @@ Signed-off-by: Desidero <desidero@gmail.com>
  web/src/lib/capabilities.ts                   |  7 +++
  web/src/pages/ChatPage.tsx                    |  5 +-
  web/src/pages/QueuedMessagesStrip.tsx         |  7 ++-
- 26 files changed, 402 insertions(+), 34 deletions(-)
+ 26 files changed, 403 insertions(+), 34 deletions(-)
  create mode 100644 web/src/hooks/useOpenItemsOff.test.tsx
  create mode 100644 web/src/hooks/useOpenItemsOff.ts
 
 diff --git a/docs/AGENT_YAML_SPEC.md b/docs/AGENT_YAML_SPEC.md
-index 710e106e9a08407d0d9cadeca9a501b67613af59..33015082651ce8e167fb978338fe80b608630895 100644
+index 7c42ca0a406271a873a08995432e92b603066989..2cb1c782909f30a14cfb97eb008b38cb3de9413b 100644
 --- a/docs/AGENT_YAML_SPEC.md
 +++ b/docs/AGENT_YAML_SPEC.md
-@@ -1382,7 +1382,9 @@ The `open_items` group keeps the session's questions, risks, findings,
+@@ -1389,7 +1389,9 @@ The `open_items` group keeps the session's questions, risks, findings,
  follow-ups and pinned links with labels the server allocates (see
  [Open items](open-items.md)); the runner drops it when the server does not
  store open items, and turning it off gives the agent the text-label instruction
@@ -169,10 +169,10 @@ index a201bd39f12db221ebf3e143c45a01c5c0140bd2..9a490f994ece88f520c677a8e0b21948
  - Web merge and rows: `web/src/lib/openItems.test.ts`; panel, badge and user changes: `web/src/components/chat/StoredOpenItemsPanel.test.tsx`; the live event: `web/src/store/chatStore.openItems.test.ts`.
  - Human check (panel): with items raised as above, open the header's bookmark button. Expect the badge to count the open items, each row its stored title, and an answered or closed one under its group. Tap ✕ on one: it moves to **Closed (N)**, the badge drops, its chips in the chat strike through, and `sys_open_items_list` shows it `closed_by: user`. On a server without the store the panel looks as before.
 diff --git a/omnigent/harnesses/codex_native/app_server.py b/omnigent/harnesses/codex_native/app_server.py
-index fba2af916ca19e3a9c897a2503e41f4df80654ce..5fcb01fe92af7b12b1a3ecacfeb75d4c080fa2bf 100644
+index a359b50997fe397408b7d990c73f5562f6590817..6e88f0db202a9eb019257abac1e266476b12b838 100644
 --- a/omnigent/harnesses/codex_native/app_server.py
 +++ b/omnigent/harnesses/codex_native/app_server.py
-@@ -121,6 +121,7 @@ from omnigent.inner.databricks_executor import (
+@@ -122,6 +122,7 @@ from omnigent.inner.databricks_executor import (
  )
  from omnigent.models.codex_model_vocabulary import codex_spawn_model
  from omnigent.native import native_bridge_common, policy_allow_cache
@@ -250,10 +250,10 @@ index 79bf6286f7240a78a066dc344e2e925ab2e582a3..024b7af1d2b5fc89fa1f569be64348ec
 +        _logger.warning("Could not read OMNIGENT_FEATURES; keeping open items on", exc_info=True)
 +        return True
 diff --git a/omnigent/runner/_entry.py b/omnigent/runner/_entry.py
-index d36e6a175309dd1ea15f3fc2ba7da28a3c9ce1ec..7c6119ceb5d49e13076e86d1ab80d89f0894b17d 100644
+index d10f737791b41266a87b2ee028c64c6f7492e7b6..39f7265711e7bbc3fe0e89b5d87894cdf61aa539 100644
 --- a/omnigent/runner/_entry.py
 +++ b/omnigent/runner/_entry.py
-@@ -1653,7 +1653,13 @@ def _load_agent_spec_bundle(
+@@ -1787,7 +1787,13 @@ def _load_agent_spec_bundle(
          without_memory_search,
          without_memory_tools,
      )
@@ -268,7 +268,7 @@ index d36e6a175309dd1ea15f3fc2ba7da28a3c9ce1ec..7c6119ceb5d49e13076e86d1ab80d89f
      from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER
      from omnigent.runner.native import ResolvedSpec
      from omnigent.spec import load
-@@ -1692,7 +1698,10 @@ def _load_agent_spec_bundle(
+@@ -1826,7 +1832,10 @@ def _load_agent_spec_bundle(
          # Only a server with spaces on sends "1"; older ones send nothing.
          if resp.headers.get(SPACES_HEADER) != "1":
              spec = without_space_tools(spec)
@@ -281,10 +281,10 @@ index d36e6a175309dd1ea15f3fc2ba7da28a3c9ce1ec..7c6119ceb5d49e13076e86d1ab80d89f
          if resp.headers.get(MEMORY_HEADER) != "1":
              spec = without_memory_tools(spec)
 diff --git a/omnigent/runner/native/orchestration.py b/omnigent/runner/native/orchestration.py
-index dc5164ef4e598afe8dba693023521baa876be9c4..5e11e316548d57695ba3af9e5ddf9c63087db44a 100644
+index 6b706adc6a2788e1a970120c64283404f4839bbf..74fdf334c24eb31d11e5fc8d70749a6fed3906ae 100644
 --- a/omnigent/runner/native/orchestration.py
 +++ b/omnigent/runner/native/orchestration.py
-@@ -4421,8 +4421,17 @@ async def _auto_create_devin_terminal(
+@@ -4385,8 +4385,17 @@ async def _auto_create_devin_terminal(
      spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
      authored = raw_author_instructions(spec) if spec is not None else None
      rule_is_live = write_devin_agent_rule(workspace_path, authored, session_id=session_id)
@@ -358,10 +358,10 @@ index 561af6d2ffe3dcdd8d4f39c8fd0ee569cf13a15e..75900800fbafb9f8d33fd51bd080c7fb
      :param spec: The parsed AgentSpec.
      :returns: The applicable spec-level framework instructions.
 diff --git a/omnigent/server/API.md b/omnigent/server/API.md
-index a694fee27d5d1a3bc69b94a4bc58e64d0e50017d..f085ff173aa1bda45835dd8842a59a977626b397 100644
+index f528895e2679e713e426ec94dff606920738b2ec..b7132e6b11bf3418739d7f266587bb86a3a2a635 100644
 --- a/omnigent/server/API.md
 +++ b/omnigent/server/API.md
-@@ -1555,7 +1555,9 @@ the original selection. Non-managed sessions return an empty repository list.
+@@ -1564,7 +1564,9 @@ the original selection. Non-managed sessions return an empty repository list.
  The questions, risks, findings, follow-ups and pinned links a session's agent
  raises, each named by a label the server allocates (`Q7`). Not the transcript,
  which is `GET /v1/sessions/{id}/items`. `GET /v1/info` reports
@@ -373,10 +373,10 @@ index a694fee27d5d1a3bc69b94a4bc58e64d0e50017d..f085ff173aa1bda45835dd8842a59a97
  
  ```
 diff --git a/omnigent/server/app.py b/omnigent/server/app.py
-index d2ecd13e8b94c7c12f75303045009b4e2090b543..067702cf280763f4d1e710649da3e813c19c6d25 100644
+index dbc2e65e2586321a728000166d188195998d35a5..6c9fa37837959286e1633847d43aff79bc4dcc13 100644
 --- a/omnigent/server/app.py
 +++ b/omnigent/server/app.py
-@@ -481,6 +481,8 @@ class ServerInfoResponse(BaseModel):
+@@ -484,6 +484,8 @@ class ServerInfoResponse(BaseModel):
      # GET/POST/PATCH /v1/sessions/{id}/open-items and session.open_items.changed;
      # absent on older servers, which clients treat as unsupported.
      open_items: bool = False
@@ -385,7 +385,7 @@ index d2ecd13e8b94c7c12f75303045009b4e2090b543..067702cf280763f4d1e710649da3e813
      # /v1/workflows, the caller's saved workflows; absent on older servers, which
      # clients treat as unsupported.
      workflows: bool = False
-@@ -3128,6 +3130,8 @@ def create_app(
+@@ -3180,6 +3182,8 @@ def create_app(
      app.state.branding_snapshot = branding_snapshot
      app.state.picker_curation = picker_curation
      app.state.feature_flags = resolved_feature_flags
@@ -394,7 +394,7 @@ index d2ecd13e8b94c7c12f75303045009b4e2090b543..067702cf280763f4d1e710649da3e813
      if project_access_provider is None:
          # Only consulted under the Factory gate, which also needs a project store.
          project_access_provider = (
-@@ -4773,7 +4777,9 @@ def create_app(
+@@ -4833,7 +4837,9 @@ def create_app(
                  is not None,
                  "session_journal": frontend_features[Feature.WORKFLOWS.value]
                  and session_journal.open_store(conversation_store) is not None,
@@ -405,7 +405,7 @@ index d2ecd13e8b94c7c12f75303045009b4e2090b543..067702cf280763f4d1e710649da3e813
                  "workflows": workflows_available,
                  "workflow_sharing": workflows_available
                  and stores_workflow_grants(permission_store),
-@@ -5132,17 +5138,18 @@ def create_app(
+@@ -5205,17 +5211,18 @@ def create_app(
          prefix="/v1",
          tags=["session_journal"],
      )
@@ -436,10 +436,10 @@ index d2ecd13e8b94c7c12f75303045009b4e2090b543..067702cf280763f4d1e710649da3e813
          workflows.create_workflows_router(
              conversation_store,
 diff --git a/omnigent/server/feature_flags.py b/omnigent/server/feature_flags.py
-index 894430670890955b3f46682bcc460783846e0cdb..e8def9b1c2f348be8bc841ec6e632edab8973001 100644
+index ecf69e6028bf05ddab583244c895fdecee79b617..4a06d32ff944a270ffc6205acd5f0fe00065d0bf 100644
 --- a/omnigent/server/feature_flags.py
 +++ b/omnigent/server/feature_flags.py
-@@ -88,6 +88,7 @@ class Feature(StrEnum):
+@@ -94,6 +94,7 @@ class Feature(StrEnum):
      HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
      SERVING_CAPACITY = "serving_capacity"
      SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
@@ -447,7 +447,7 @@ index 894430670890955b3f46682bcc460783846e0cdb..e8def9b1c2f348be8bc841ec6e632eda
  
  
  class FeatureIntent(StrEnum):
-@@ -485,6 +486,19 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
+@@ -524,6 +525,19 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
          frontend_visible=False,
          default_enabled=True,
      ),
@@ -468,7 +468,7 @@ index 894430670890955b3f46682bcc460783846e0cdb..e8def9b1c2f348be8bc841ec6e632eda
          feature=Feature.QUICK_PICK_PALETTE,
          description="Run the ⌘K command palette on the fuzzy-matching QuickPick list",
 diff --git a/omnigent/server/routes/sessions/routes_agent.py b/omnigent/server/routes/sessions/routes_agent.py
-index 5b1a00c347e0e94d2f60d3a083802dc5e7c5b001..5a1c75910909cfea62cfde9e5d7dfb4ff61b6b5c 100644
+index 203532ca69dc04b227f55b472a418b48f40fed89..a1a3bab24e6f3735547f1b7c82c86d06688e4e66 100644
 --- a/omnigent/server/routes/sessions/routes_agent.py
 +++ b/omnigent/server/routes/sessions/routes_agent.py
 @@ -36,7 +36,7 @@ from omnigent.mcp_selection import (
@@ -480,7 +480,7 @@ index 5b1a00c347e0e94d2f60d3a083802dc5e7c5b001..5a1c75910909cfea62cfde9e5d7dfb4f
  from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER, POLICY_MODULES_HEADER
  from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN, RUNNER_TUNNEL_TOKEN_HEADER
  from omnigent.runner.routing import RunnerRouter
-@@ -404,9 +404,14 @@ def register_agent_routes(
+@@ -406,9 +406,14 @@ def register_agent_routes(
          selection_headers[MEMORY_SEARCH_HEADER] = (
              "1" if memory_search_available is not None and memory_search_available() else "0"
          )
@@ -521,10 +521,10 @@ index 08ab91e9d29879d60a178ed62cb792be55582350..176f01de3cd28312159a323252e6f28f
      source_rel_dir: str | None = field(default=None, compare=False)
  
 diff --git a/openapi.json b/openapi.json
-index debe1c1cc9c7616f4f6672a4f5b69c584bdd16c9..141d7a6972d1113b1d19f6f236a347320fc5c604 100644
+index a402aa333a9eb7e806fe81ef37fe988931ba3abe..e4d484aa8f2f06e21ca4f15ed3646d2c88d86594 100644
 --- a/openapi.json
 +++ b/openapi.json
-@@ -8904,6 +8904,11 @@
+@@ -8979,6 +8979,11 @@
              "title": "Open Items",
              "type": "boolean"
            },
@@ -537,10 +537,10 @@ index debe1c1cc9c7616f4f6672a4f5b69c584bdd16c9..141d7a6972d1113b1d19f6f236a34732
              "$ref": "#/components/schemas/PickerInfo",
              "default": {
 diff --git a/tests/harnesses/codex_native/app_server/test_session_profiles.py b/tests/harnesses/codex_native/app_server/test_session_profiles.py
-index 4fbb3e9e433088046161727dee5e764d5f64f67c..d4bf39d7cc229480a78bf0e43fc29c67cbb971d3 100644
+index 3cf0deedbac88c6a0bd6e54f6efa91d2c4100ac0..60676a190001d7f10fc2b97f961392da0968b862 100644
 --- a/tests/harnesses/codex_native/app_server/test_session_profiles.py
 +++ b/tests/harnesses/codex_native/app_server/test_session_profiles.py
-@@ -73,6 +73,19 @@ def test_the_open_items_tools_run_without_a_prompt_and_no_other_tool_is_added(
+@@ -75,6 +75,20 @@ def test_the_open_items_tools_run_without_a_prompt_and_no_other_tool_is_added(
      }
  
  
@@ -552,6 +552,7 @@ index 4fbb3e9e433088046161727dee5e764d5f64f67c..d4bf39d7cc229480a78bf0e43fc29c67
 +
 +    assert set(section["mcp_servers"]["omnigent"]["tools"]) == {
 +        "sys_session_rename",
++        "sys_session_compact",
 +        "sys_scheduled_task_create",
 +        "sys_scheduled_task_update",
 +    }
@@ -561,10 +562,10 @@ index 4fbb3e9e433088046161727dee5e764d5f64f67c..d4bf39d7cc229480a78bf0e43fc29c67
  #
  # Everything below is a per-class snapshot of the private CODEX_HOME a
 diff --git a/tests/runner/test_runner_entry.py b/tests/runner/test_runner_entry.py
-index c76a883609b9841474661b15c31b37928605e34a..7981d140ecbc76420d7bcd682d87d54b019b8406 100644
+index 890e199ef8e01c29ae22d5516e93bd2651df3bdc..39a2201a688a9b80628ef550630106972d232b8f 100644
 --- a/tests/runner/test_runner_entry.py
 +++ b/tests/runner/test_runner_entry.py
-@@ -4504,6 +4504,61 @@ async def test_runner_keeps_open_items_tools_only_when_the_server_stores_them(tm
+@@ -4948,6 +4948,61 @@ async def test_runner_keeps_open_items_tools_only_when_the_server_stores_them(tm
      ] == [False, True, False]
  
  
@@ -748,18 +749,18 @@ index 314edf6125d8925416c1e660dc25c9790001df64..4d292686467ac68b46ba6c9aed786485
      raise RuntimeError(f"no open items store at {storage_location}")
  
 diff --git a/tests/server/test_feature_flags.py b/tests/server/test_feature_flags.py
-index 7afa783d582670d59d23c3215151a15d14b6a451..2cce32dd7223cedac0839b31f5cf44a621c11b26 100644
+index fea072ae2fa1156713cfcb50062daea7fc0fa14d..ad4a39cc79f4315c58d76b16e5e38387fe041a6b 100644
 --- a/tests/server/test_feature_flags.py
 +++ b/tests/server/test_feature_flags.py
-@@ -32,6 +32,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
-             Feature.CODEX_PLAN_AT_LAUNCH,
+@@ -33,6 +33,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
+             Feature.COMPARISON_PATCH_DIFFS,
              Feature.GRID_SESSIONS_DISPLAY_UI,
              Feature.HOST_SAVED_INPUT_SCAN,
 +            Feature.OPEN_ITEMS,
              Feature.PEER_SESSION_MESSAGING,
              Feature.PROJECT_KANBAN,
              Feature.PROJECT_REPOSITORY_CREATION,
-@@ -98,6 +99,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
+@@ -103,6 +104,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
          "grid_sessions_display_ui",
          "harness_install",
          "host_saved_input_scan",
@@ -767,7 +768,7 @@ index 7afa783d582670d59d23c3215151a15d14b6a451..2cce32dd7223cedac0839b31f5cf44a6
          "peer_session_messaging",
          "project_kanban",
          "project_repository_creation",
-@@ -129,6 +131,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
+@@ -135,6 +137,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
          "claude_osc_status",
          "grid_sessions_display_ui",
          "host_saved_input_scan",
@@ -775,24 +776,24 @@ index 7afa783d582670d59d23c3215151a15d14b6a451..2cce32dd7223cedac0839b31f5cf44a6
          "peer_session_messaging",
          "project_kanban",
          "project_repository_creation",
-@@ -153,6 +156,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
-         "codex_plan_at_launch",
+@@ -161,6 +164,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
+         "comparison_patch_diffs",
          "grid_sessions_display_ui",
          "host_saved_input_scan",
 +        "open_items",
          "peer_session_messaging",
          "project_kanban",
          "project_repository_creation",
-@@ -179,6 +183,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
-         "codex_plan_at_launch",
+@@ -189,6 +193,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
+         "comparison_patch_diffs",
          "grid_sessions_display_ui",
          "host_saved_input_scan",
 +        "open_items",
          "peer_session_messaging",
          "project_kanban",
          "project_repository_creation",
-@@ -243,6 +248,7 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
-         "codex_plan_at_launch",
+@@ -255,6 +260,7 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
+         "comparison_patch_diffs",
          "grid_sessions_display_ui",
          "host_saved_input_scan",
 +        "open_items",
@@ -800,7 +801,7 @@ index 7afa783d582670d59d23c3215151a15d14b6a451..2cce32dd7223cedac0839b31f5cf44a6
          "project_kanban",
          "project_repository_creation",
 diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
-index 51b922c6e0e7801b0e980b87159040b8bdc13e48..3760d1fb11c3e5bcb0e9362825231f4d723972ff 100644
+index 20dd16e26d63028f06c31be7104b9627eb8e3987..a75c0a3d8e6e81b6e9c7637217112da79727d621 100644
 --- a/web/src/components/chat/Transcript.tsx
 +++ b/web/src/components/chat/Transcript.tsx
 @@ -41,6 +41,7 @@ import { FloatingBannerStack, StreamBudgetBanner } from "@/components/StreamBudg
@@ -811,7 +812,7 @@ index 51b922c6e0e7801b0e980b87159040b8bdc13e48..3760d1fb11c3e5bcb0e9362825231f4d
  import { mergeStoredOpenItems, withStoredLinks } from "@/lib/openItems";
  import { useSearchParams } from "@/lib/routing";
  import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
-@@ -483,9 +484,11 @@ function TranscriptImpl({
+@@ -500,9 +501,11 @@ function TranscriptImpl({
    const itemsHeaderHost = useSessionItemsHeaderHost(display.conversationId);
    const showWorkingIndicator =
      !sandboxFailed && shouldShowWorkingIndicator(display.showsWorking, display.bubbles);
@@ -825,7 +826,7 @@ index 51b922c6e0e7801b0e980b87159040b8bdc13e48..3760d1fb11c3e5bcb0e9362825231f4d
    );
    // The composer renders apart from the transcript; it orders and titles
    // comment drafts from the index published here.
-@@ -513,7 +516,7 @@ function TranscriptImpl({
+@@ -530,7 +533,7 @@ function TranscriptImpl({
                className="mt-14 md:mt-12"
              />
            ))}
@@ -895,10 +896,10 @@ index 0000000000000000000000000000000000000000..34c44c5ef1f24d2cf87c696056792d72
 +  return info !== "loading" && info.open_items_disabled === true;
 +}
 diff --git a/web/src/lib/capabilities.ts b/web/src/lib/capabilities.ts
-index 7a6ee0db29ba88229308a7cdaaefb58182cb259a..217beb3cb84bbc68311d59aeb041b090987da3cd 100644
+index 1fd316f4e9c367c93782ca0c615b59da87a19ffb..59c3020b8829a9117a2e289a800ee53061abe252 100644
 --- a/web/src/lib/capabilities.ts
 +++ b/web/src/lib/capabilities.ts
-@@ -416,6 +416,12 @@ export interface ServerInfo {
+@@ -420,6 +420,12 @@ export interface ServerInfo {
     * older servers (off), where the panel reads the chat's item labels alone.
     */
    open_items?: boolean;
@@ -911,16 +912,16 @@ index 7a6ee0db29ba88229308a7cdaaefb58182cb259a..217beb3cb84bbc68311d59aeb041b090
    /**
     * True when the server keeps each user's saved workflows (``/v1/workflows``), which
     * Run a workflow offers; absent on older servers (off).
-@@ -911,6 +917,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
-           session_pull_requests: data.session_pull_requests === true,
-           session_journal: data.session_journal === true,
-           open_items: data.open_items === true,
-+          open_items_disabled: data.open_items_disabled === true,
-           workflows: data.workflows === true,
-           workflow_sharing: data.workflow_sharing === true,
-           space_sharing: data.space_sharing === true,
+@@ -977,6 +983,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
+         session_pull_requests: data.session_pull_requests === true,
+         session_journal: data.session_journal === true,
+         open_items: data.open_items === true,
++        open_items_disabled: data.open_items_disabled === true,
+         workflows: data.workflows === true,
+         workflow_sharing: data.workflow_sharing === true,
+         space_sharing: data.space_sharing === true,
 diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
-index 435cbf03fe95843be97a4a6ed7efc2ee70cf0259..08c56a6feca50de6db4d921906dd0d73decf2614 100644
+index 2fc3b7fc805a5fb969d9d339f2adb06c3a9fc263..7b12c0617c5f96f1af5fa714b09ffd73c7764acb 100644
 --- a/web/src/pages/ChatPage.tsx
 +++ b/web/src/pages/ChatPage.tsx
 @@ -90,6 +90,7 @@ import {
@@ -931,7 +932,7 @@ index 435cbf03fe95843be97a4a6ed7efc2ee70cf0259..08c56a6feca50de6db4d921906dd0d73
  import {
    serverSwitcherHiddenForSurface,
    useSurfaceFrontmost,
-@@ -3695,8 +3696,10 @@ function ComposerImpl(
+@@ -3704,8 +3705,10 @@ function ComposerImpl(
    // attachments, paste, @-mentions and dictation all work in the comment.
    // Declared before the history hooks it calls back into; `write` only runs
    // from events and effects, after this render has defined them.
@@ -944,10 +945,10 @@ index 435cbf03fe95843be97a4a6ed7efc2ee70cf0259..08c56a6feca50de6db4d921906dd0d73
      enabled:
        !isReadOnly &&
 diff --git a/web/src/pages/QueuedMessagesStrip.tsx b/web/src/pages/QueuedMessagesStrip.tsx
-index dc121d39eae1c4b08a93cee85e705545dd78b488..abdeef4959c4756cff02cea973c84189fd5d086a 100644
+index f3f9adcc099dfbad0eef4ee4a2517185461ef597..9ca0aa2ef7114fd06830cf6d730794d6646d90e0 100644
 --- a/web/src/pages/QueuedMessagesStrip.tsx
 +++ b/web/src/pages/QueuedMessagesStrip.tsx
-@@ -34,6 +34,7 @@ import type { QueuedMessage } from "@/store/chatStore";
+@@ -34,6 +34,7 @@ import { isRateLimitHeld, isRateLimitRefused, type QueuedMessage } from "@/store
  import { attachmentFilename } from "@/lib/attachments";
  import { summarizeItemCommentMessage } from "@/lib/itemComments";
  import { cn } from "@/lib/utils";
@@ -955,7 +956,7 @@ index dc121d39eae1c4b08a93cee85e705545dd78b488..abdeef4959c4756cff02cea973c84189
  
  /** Keep touch targets large without enlarging the visible glyphs. */
  const ACTION_BUTTON_CLASS =
-@@ -138,7 +139,11 @@ function QueuedRow({
+@@ -156,7 +157,11 @@ function QueuedRow({
    };
    const hasText = message.text.trim().length > 0;
    // A comment message reads as one row: "3 comments on Q2 R1".

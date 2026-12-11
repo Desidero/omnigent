@@ -66,7 +66,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  .../server/routes/sessions/routes_core.py     |  52 +--
  omnigent/server/schemas.py                    |  23 +-
  .../stores/conversation_store/__init__.py     |  25 +-
- .../conversation_store/sqlalchemy_store.py    |  28 +-
+ .../conversation_store/sqlalchemy_store.py    |  29 +-
  omnigent/util/cost_plan.py                    |   2 +-
  openapi.json                                  |  40 ++-
  ...test_session_create_project_consistency.py | 145 +++++++-
@@ -90,7 +90,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  web/src/shell/NewChatDialog.tsx               |  49 ++-
  web/src/shell/ProjectSettingsDialog.test.tsx  | 194 +++++++++-
  web/src/shell/ProjectSettingsDialog.tsx       | 114 ++++--
- 34 files changed, 2039 insertions(+), 133 deletions(-)
+ 34 files changed, 2040 insertions(+), 133 deletions(-)
  create mode 100644 web/src/components/LabelEditor.tsx
  create mode 100644 web/src/components/composer/NewSessionLabels.tsx
  create mode 100644 web/src/hooks/useSessionLabels.ts
@@ -98,10 +98,10 @@ Signed-off-by: Desidero <desidero@gmail.com>
  create mode 100644 web/src/lib/sessionLabels.ts
 
 diff --git a/feature-map/sessions.md b/feature-map/sessions.md
-index 8651cd75dc9ddeb0d089386a40433a2097794275..cd50c1bae37fef35c7635e60dc5f3373d1356c6e 100644
+index 43d81e316453c6bca31c19d671268117ee1aa601..51f1e39c1deb767aec250a8b36ea6336ba535025 100644
 --- a/feature-map/sessions.md
 +++ b/feature-map/sessions.md
-@@ -477,6 +477,12 @@ the header menu), and each place is a separate entry point.
+@@ -498,6 +498,12 @@ the header menu), and each place is a separate entry point.
    device); turning off "Collapse project sessions behind "Show more"" lists
    every loaded session and loads more as the sidebar scrolls, with no Show more
    row.
@@ -114,7 +114,7 @@ index 8651cd75dc9ddeb0d089386a40433a2097794275..cd50c1bae37fef35c7635e60dc5f3373
  - `bulk-actions`: select several rows, then mark as read or unread, archive,
    unarchive, or delete them.
  - `fork`: fork the whole session or from a message; the fork keeps images and
-@@ -1077,6 +1083,15 @@ project still opens that folder. Folders keep listing your sessions while the
+@@ -1121,6 +1127,15 @@ project still opens that folder. Folders keep listing your sessions while the
  sidebar retries `/v1/me`. A folder whose fetch fails shows "Couldn't load
  sessions." with Retry below any rows it already lists, instead of "No sessions".
  
@@ -130,7 +130,7 @@ index 8651cd75dc9ddeb0d089386a40433a2097794275..cd50c1bae37fef35c7635e60dc5f3373
  **Pinned section drag:** drag a pinned row onto another pinned row to reorder
  the Pinned section, or drop an unpinned row onto a pinned row to pin it into
  that slot: the line marks whether it lands above or below the row. Release it
-@@ -1663,6 +1678,18 @@ feature overrides cannot enable unavailable ticket routes.
+@@ -1714,6 +1729,18 @@ feature overrides cannot enable unavailable ticket routes.
    desktop widths in `web/src/shell/Sidebar.heldFamily.test.tsx`. Open a nested
    session's parent while its project folder is collapsed and expect its nested
    rows under the folder header, on a phone and on desktop.
@@ -150,10 +150,10 @@ index 8651cd75dc9ddeb0d089386a40433a2097794275..cd50c1bae37fef35c7635e60dc5f3373
    `tests/e2e_ui/sessions/test_sidebar_context_menu.py::test_right_click_opens_session_actions_menu`
  - **`project-rename`, project header right-click and three-dot menus:**
 diff --git a/omnigent/db/db_models.py b/omnigent/db/db_models.py
-index 9d07718088dfbac5a7298d44187bef2ba9500ffb..c0c67b67ca2c901231579635055940805039d034 100644
+index 7adb98876754473b585afad7b3dbc371662b7924..857e97f9fe8f70b3c6559afa932c5b368994b04f 100644
 --- a/omnigent/db/db_models.py
 +++ b/omnigent/db/db_models.py
-@@ -1636,6 +1636,8 @@ class SqlConversationItem(ConversationBase):
+@@ -1643,6 +1643,8 @@ class SqlConversationItem(ConversationBase):
  # (and the session-status error-label path) can clamp values to fit instead
  # of letting an over-length write raise ``DataError`` on PostgreSQL.
  LABEL_VALUE_MAX_LEN = 256
@@ -162,7 +162,7 @@ index 9d07718088dfbac5a7298d44187bef2ba9500ffb..c0c67b67ca2c90123157963505594080
  
  
  class SqlConversationLabel(ConversationBase):
-@@ -1682,7 +1684,7 @@ class SqlConversationLabel(ConversationBase):
+@@ -1688,7 +1690,7 @@ class SqlConversationLabel(ConversationBase):
          Uuid16(),
          primary_key=True,
      )
@@ -172,7 +172,7 @@ index 9d07718088dfbac5a7298d44187bef2ba9500ffb..c0c67b67ca2c90123157963505594080
      updated_at: Mapped[int] = mapped_column(Integer)
  
 diff --git a/omnigent/server/API.md b/omnigent/server/API.md
-index 35e91fab4669f1b187670399e637627471ce1448..706c8bacf9df3f73dee5b0840b775f48c72deaa9 100644
+index 2747a84076c8420199cfa954d3124426890509e7..dafa49bf649dcb05507ebbb113ff801c67ff4d6f 100644
 --- a/omnigent/server/API.md
 +++ b/omnigent/server/API.md
 @@ -719,6 +719,12 @@ already uploaded or registered an agent. The response is the full
@@ -287,7 +287,7 @@ index 71645413a14e180c234012f1ad0f734d5faca4e1..dc75cd37b3aea96a0ee819d3c7be4f80
      resolved_data.update(updates)
      # Re-validate project hints because config is intentionally stored as
 diff --git a/omnigent/server/routes/_sessions/helpers.py b/omnigent/server/routes/_sessions/helpers.py
-index 053d5380e816fbdc8c04e444174604a7005896ad..81a98d4ad916618d5b8e95a6b806c160e8c98de2 100644
+index 178c09078b409396f9560faebafa71e57a25a307..b6098874b943ff2b61ba3c716bf330f3214cb10e 100644
 --- a/omnigent/server/routes/_sessions/helpers.py
 +++ b/omnigent/server/routes/_sessions/helpers.py
 @@ -44,6 +44,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError, StatementError
@@ -306,7 +306,7 @@ index 053d5380e816fbdc8c04e444174604a7005896ad..81a98d4ad916618d5b8e95a6b806c160
      validate_existing_host_workspace,
      validate_session_model_metadata,
  )
-@@ -11994,7 +11996,7 @@ def _repl_terminal_ui_labels(
+@@ -12078,7 +12080,7 @@ def _repl_terminal_ui_labels(
      return {_CLAUDE_NATIVE_UI_LABEL_KEY: _CLAUDE_NATIVE_UI_LABEL_VALUE}
  
  
@@ -315,7 +315,7 @@ index 053d5380e816fbdc8c04e444174604a7005896ad..81a98d4ad916618d5b8e95a6b806c160
      """
      Reject a session-create body that seeds policy-owned labels.
  
-@@ -12037,7 +12039,7 @@ def _scope_muted_label_seed(labels: dict[str, str], user_id: str | None) -> None
+@@ -12121,7 +12123,7 @@ def _scope_muted_label_seed(labels: dict[str, str], user_id: str | None) -> None
  
  
  def _reject_server_reserved_label_seed(
@@ -324,7 +324,7 @@ index 053d5380e816fbdc8c04e444174604a7005896ad..81a98d4ad916618d5b8e95a6b806c160
      *,
      at_creation: bool = False,
  ) -> None:
-@@ -12257,6 +12259,24 @@ def _reject_server_reserved_label_seed(
+@@ -12341,6 +12343,24 @@ def _reject_server_reserved_label_seed(
          )
  
  
@@ -349,7 +349,7 @@ index 053d5380e816fbdc8c04e444174604a7005896ad..81a98d4ad916618d5b8e95a6b806c160
  def _require_cost_control_label_authority(
      *,
      reserved_keys: Sequence[str],
-@@ -12357,7 +12377,7 @@ def _persist_stored_session_bundle(
+@@ -12441,7 +12461,7 @@ def _persist_stored_session_bundle(
              agent_bundle_location=agent_bundle_location,
              agent_description=agent_description,
              title=metadata.title,
@@ -358,7 +358,7 @@ index 053d5380e816fbdc8c04e444174604a7005896ad..81a98d4ad916618d5b8e95a6b806c160
              reasoning_effort=metadata.reasoning_effort,
              workspace=metadata.workspace,
              git_branch=git_branch,
-@@ -12446,7 +12466,7 @@ def _persist_session_for_uploaded_agent(
+@@ -12530,7 +12550,7 @@ def _persist_session_for_uploaded_agent(
              terminal_launch_args=metadata.terminal_launch_args,
              project_id=metadata.project_id,
              inference_snapshot=inference_snapshot,
@@ -368,7 +368,7 @@ index 053d5380e816fbdc8c04e444174604a7005896ad..81a98d4ad916618d5b8e95a6b806c160
              model_override=inference_model,
          )
 diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
-index 1deceb4d591b57e71c5c11c2f748e1a0f15e4690..3b878d5ee3d7e06e5a49add657292dc8a8d7bd3c 100644
+index 69609b6af6dadee561951bbe10099acc225890b4..a1161925364c00d7263f7472c4f750f64644dc7a 100644
 --- a/omnigent/server/routes/_sessions/orchestration.py
 +++ b/omnigent/server/routes/_sessions/orchestration.py
 @@ -201,6 +201,7 @@ from omnigent.server.routes._session_create_validation import (
@@ -379,7 +379,7 @@ index 1deceb4d591b57e71c5c11c2f748e1a0f15e4690..3b878d5ee3d7e06e5a49add657292dc8
      validate_session_agent,
      validate_session_model_metadata,
  )
-@@ -373,6 +374,7 @@ from omnigent.server.routes._sessions.helpers import (
+@@ -374,6 +375,7 @@ from omnigent.server.routes._sessions.helpers import (
      _query_host_runner_status,
      _read_state_entry,
      _record_daily_cost,
@@ -387,7 +387,7 @@ index 1deceb4d591b57e71c5c11c2f748e1a0f15e4690..3b878d5ee3d7e06e5a49add657292dc8
      _reject_reserved_cost_control_label_seed,
      _reject_server_reserved_label_seed,
      _relay_persist,
-@@ -13296,7 +13298,7 @@ async def _inherited_mcp_labels(
+@@ -13549,7 +13551,7 @@ async def _inherited_mcp_labels(
      state = request.app.state
      deployment = getattr(state, "sandbox_config", None)
      services = session_mcp_services(deployment, created_by.labels)
@@ -396,7 +396,7 @@ index 1deceb4d591b57e71c5c11c2f748e1a0f15e4690..3b878d5ee3d7e06e5a49add657292dc8
          return {}
      new_sandbox = body.host_type == "managed"
      host_id = body.host_id
-@@ -13548,6 +13550,11 @@ async def _create_session_from_existing_agent(
+@@ -13803,6 +13805,11 @@ async def _create_session_from_existing_agent(
          # Continuations retain live filing, without applying new-project launch defaults.
          body.model_fields_set.discard("project_id")
      factory = getattr(request.app.state, "factory", None)
@@ -408,7 +408,7 @@ index 1deceb4d591b57e71c5c11c2f748e1a0f15e4690..3b878d5ee3d7e06e5a49add657292dc8
      if role_session is None:
          project_resolution = await resolve_project_session_create(
              body=body,
-@@ -13615,8 +13622,6 @@ async def _create_session_from_existing_agent(
+@@ -13870,8 +13877,6 @@ async def _create_session_from_existing_agent(
      )
      assert body.agent_id is not None
  
@@ -431,7 +431,7 @@ index b4c0871043f1ca6131f7d1d203888244bdacdfac..db8d165246acdbeb9b1e414b74156e58
                  IMPORT_SOURCE_LABEL_KEY: source,
                  IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY: external_session_id,
 diff --git a/omnigent/server/routes/sessions/routes_core.py b/omnigent/server/routes/sessions/routes_core.py
-index 1bced724637f6434dcc4cc80bf818bdcdc7ed6b8..8ce781ac8e90dc6caa3dbd52411e768b16fd4788 100644
+index 3211d4f6cbe0be5a51db9fb34630997a83e73ad6..9026c99f50b6879307566d3263124e9d70d485fd 100644
 --- a/omnigent/server/routes/sessions/routes_core.py
 +++ b/omnigent/server/routes/sessions/routes_core.py
 @@ -221,6 +221,7 @@ from omnigent.server.routes._sessions.helpers import (
@@ -442,7 +442,7 @@ index 1bced724637f6434dcc4cc80bf818bdcdc7ed6b8..8ce781ac8e90dc6caa3dbd52411e768b
      _reject_reserved_cost_control_label_seed,
      _reject_server_reserved_label_seed,
      _remove_session_worktree_best_effort,
-@@ -2548,6 +2549,9 @@ def register_core_routes(
+@@ -2636,6 +2637,9 @@ def register_core_routes(
              parent_session_id=parsed_metadata.parent_session_id,
              host_type=parsed_metadata.host_type,
          )
@@ -452,7 +452,7 @@ index 1bced724637f6434dcc4cc80bf818bdcdc7ed6b8..8ce781ac8e90dc6caa3dbd52411e768b
          from omnigent.server.routes._session_create_validation import (
              resolve_project_session_create,
              server_sandbox_providers,
-@@ -2573,8 +2577,6 @@ def register_core_routes(
+@@ -2661,8 +2665,6 @@ def register_core_routes(
              parent_session_id=parsed_metadata.parent_session_id,
              host_type=parsed_metadata.host_type,
          )
@@ -461,7 +461,7 @@ index 1bced724637f6434dcc4cc80bf818bdcdc7ed6b8..8ce781ac8e90dc6caa3dbd52411e768b
          _scope_muted_label_seed(parsed_metadata.labels, user_id)
          from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
  
-@@ -4592,6 +4594,7 @@ def register_core_routes(
+@@ -4688,6 +4690,7 @@ def register_core_routes(
                      code=ErrorCode.FORBIDDEN,
                  )
          if body.labels:
@@ -469,7 +469,7 @@ index 1bced724637f6434dcc4cc80bf818bdcdc7ed6b8..8ce781ac8e90dc6caa3dbd52411e768b
              _reject_server_reserved_label_seed(body.labels)
              # Advisor-owned cost_control.* labels are written only by the
              # session's bound runner; gate them on runner proof BEFORE any
-@@ -4716,7 +4719,7 @@ def register_core_routes(
+@@ -4812,7 +4815,7 @@ def register_core_routes(
                  require_owned_session, session_id, user_id, conversation_store, permission_store
              )
              family_pin_value = str(int(time.time() * 1000)) if body.family_pinned else ""
@@ -478,7 +478,7 @@ index 1bced724637f6434dcc4cc80bf818bdcdc7ed6b8..8ce781ac8e90dc6caa3dbd52411e768b
          if PROJECT_LABEL_KEY in labels_to_set and (
              not set_project or labels_to_set[PROJECT_LABEL_KEY]
          ):
-@@ -4753,13 +4756,15 @@ def register_core_routes(
+@@ -4849,13 +4852,15 @@ def register_core_routes(
                  active = [member for member in members if not member.archived]
                  retained = active or members
                  if retained and retained[0].id == session_id:
@@ -496,7 +496,7 @@ index 1bced724637f6434dcc4cc80bf818bdcdc7ed6b8..8ce781ac8e90dc6caa3dbd52411e768b
          if PINNED_LABEL_KEY in labels_to_set:
              labels_to_set[pinned_label_key(user_id)] = labels_to_set.pop(PINNED_LABEL_KEY)
          if MUTED_LABEL_KEY in labels_to_set:
-@@ -5612,30 +5617,37 @@ def register_core_routes(
+@@ -5741,30 +5746,37 @@ def register_core_routes(
              await _set_session_archived(
                  request, session_id, body.archived, delete_worktree=body.delete_worktree
              )
@@ -550,7 +550,7 @@ index 1bced724637f6434dcc4cc80bf818bdcdc7ed6b8..8ce781ac8e90dc6caa3dbd52411e768b
          # Archiving means "get this out of my way", which contradicts a pin
          # ("keep it at the top"), so drop the archiver's own pin — otherwise the
 diff --git a/omnigent/server/schemas.py b/omnigent/server/schemas.py
-index 98caaeba08bb1f066f431e1a2f6b4fff2d4d6225..80ca8d71dc5d54243c22b1f028db4094b5f9834a 100644
+index fc54ee21430e43e696f69a4d0829e99bea36843f..7729947bdc2a37ae7656cc7313f0cec4652d5321 100644
 --- a/omnigent/server/schemas.py
 +++ b/omnigent/server/schemas.py
 @@ -1656,7 +1656,9 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
@@ -613,7 +613,7 @@ index 98caaeba08bb1f066f431e1a2f6b4fff2d4d6225..80ca8d71dc5d54243c22b1f028db4094
      reasoning_effort: str | None = None
      model_override: str | None = None
      collaboration_mode: str | None = None
-@@ -6591,7 +6597,10 @@ class ProjectObject(BaseModel):
+@@ -6610,7 +6616,10 @@ class ProjectObject(BaseModel):
          workspace, harness, model, reasoning effort, git base-branch, …). Empty
          when the project stores no defaults. The key vocabulary is owned by the
          client; the server persists and returns it whole. Values are hints the
@@ -626,7 +626,7 @@ index 98caaeba08bb1f066f431e1a2f6b4fff2d4d6225..80ca8d71dc5d54243c22b1f028db4094
  
      id: str
 diff --git a/omnigent/stores/conversation_store/__init__.py b/omnigent/stores/conversation_store/__init__.py
-index 712124e11b4c8ea036bb8a54c49a5c9bf393af36..cae2dccce2f7cd52767c09dcf2859fee6f727025 100644
+index 1a17bd743e6d401c657008a80ba050754c1bb9c4..ea2b2d17c7aeb5129ef044e8ae87676a99fd8f75 100644
 --- a/omnigent/stores/conversation_store/__init__.py
 +++ b/omnigent/stores/conversation_store/__init__.py
 @@ -5,7 +5,7 @@ import logging
@@ -667,7 +667,7 @@ index 712124e11b4c8ea036bb8a54c49a5c9bf393af36..cae2dccce2f7cd52767c09dcf2859fee
  
  class DailyCostState(TypedDict):
      """Daily cost state record returned by list_daily_cost_states.
-@@ -1584,12 +1599,17 @@ class ConversationStore(ABC):
+@@ -1610,12 +1625,17 @@ class ConversationStore(ABC):
          conversation_id: str,
          updates: dict[str, str],
          updated_at: int | None = None,
@@ -685,7 +685,7 @@ index 712124e11b4c8ea036bb8a54c49a5c9bf393af36..cae2dccce2f7cd52767c09dcf2859fee
          Overwrites existing rows for the same keys;
          non-mentioned keys are left untouched. The caller is
          responsible for schema validation (``values`` /
-@@ -1620,6 +1640,9 @@ class ConversationStore(ABC):
+@@ -1646,6 +1666,9 @@ class ConversationStore(ABC):
              audit trails aligned with the enforcement site
              rather than wall-clock drift between evaluate()
              and the actual DB write.
@@ -696,19 +696,19 @@ index 712124e11b4c8ea036bb8a54c49a5c9bf393af36..cae2dccce2f7cd52767c09dcf2859fee
          ...
  
 diff --git a/omnigent/stores/conversation_store/sqlalchemy_store.py b/omnigent/stores/conversation_store/sqlalchemy_store.py
-index 35fb049370739b0fc535a4dd94e698ced4d76f23..afa1771f48cc7be68a5514811ca9995fb516c362 100644
+index 21f2c9bb491287696eb1c71900d6bc7bb9ae70ae..87487c1c7fe0f6761e3b49b7af7df4fb82ff6c78 100644
 --- a/omnigent/stores/conversation_store/sqlalchemy_store.py
 +++ b/omnigent/stores/conversation_store/sqlalchemy_store.py
 @@ -6,7 +6,7 @@ import asyncio
  import json
  import logging
  import uuid
--from collections.abc import Iterator, Mapping
-+from collections.abc import Iterable, Iterator, Mapping
+-from collections.abc import Callable, Iterator, Mapping, Sequence
++from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
  from contextlib import contextmanager, nullcontext, suppress
  from dataclasses import asdict, fields, replace
  from itertools import batched
-@@ -1983,6 +1983,8 @@ class SqlAlchemyConversationStore(ConversationStore):
+@@ -2272,6 +2272,8 @@ class SqlAlchemyConversationStore(ConversationStore):
          conversation_id: str,
          updates: dict[str, str],
          updated_at: int | None = None,
@@ -717,11 +717,12 @@ index 35fb049370739b0fc535a4dd94e698ced4d76f23..afa1771f48cc7be68a5514811ca9995f
      ) -> None:
          """
          Upsert guardrails labels on a conversation.
-@@ -1992,19 +1994,24 @@ class SqlAlchemyConversationStore(ConversationStore):
-         path dispatches to ``INSERT ... ON CONFLICT`` on
-         SQLite / PostgreSQL; other dialects fall back to
-         SELECT-then-INSERT/UPDATE inside the same transaction.
--        Empty updates is a no-op.
+@@ -2279,19 +2281,25 @@ class SqlAlchemyConversationStore(ConversationStore):
+         Single-transaction batched UPSERT — either every key
+         lands or none do (POLICIES.md §6.3). Keys whose value
+         is unchanged are not rewritten, so their ``updated_at``
+-        stays at the last real change. Empty updates is a no-op.
++        stays at the last real change.
 +        *delete_keys* are removed first, in that transaction.
 +        Empty updates and no deletes is a no-op.
  
@@ -746,7 +747,7 @@ index 35fb049370739b0fc535a4dd94e698ced4d76f23..afa1771f48cc7be68a5514811ca9995f
              return
          stamp = updated_at if updated_at is not None else now_epoch()
          stable_updates = dict(updates)
-@@ -2019,7 +2026,16 @@ class SqlAlchemyConversationStore(ConversationStore):
+@@ -2306,7 +2314,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                      _write_session_recovery(
                          session, conversation_id, replace(recovery, phase="stopped")
                      )
@@ -778,10 +779,10 @@ index 20aaadf64e88f0250355cf57f8bec965caeccc54..9482e5654c1c3bc31d2eaa303a162048
      Return the policy-owned ``cost_control.*`` keys present in *labels*.
  
 diff --git a/openapi.json b/openapi.json
-index a46b5c64bff651df6f843c370820bb486226fa4c..3a41c09cb020c6792da6c076161769b7c17dd6cc 100644
+index ed05ad21b46d36ca93a2154ac6a55a66c28aee19..f64c70b74b34710a2d2a69cfc96ce4bcfb26dfeb 100644
 --- a/openapi.json
 +++ b/openapi.json
-@@ -7208,7 +7208,14 @@
+@@ -7283,7 +7283,14 @@
            },
            "labels": {
              "additionalProperties": {
@@ -797,7 +798,7 @@ index a46b5c64bff651df6f843c370820bb486226fa4c..3a41c09cb020c6792da6c076161769b7
              },
              "title": "Labels",
              "type": "object"
-@@ -10007,9 +10014,16 @@
+@@ -10082,9 +10089,16 @@
            },
            "labels": {
              "additionalProperties": {
@@ -816,7 +817,7 @@ index a46b5c64bff651df6f843c370820bb486226fa4c..3a41c09cb020c6792da6c076161769b7
              "title": "Labels",
              "type": "object"
            },
-@@ -10284,7 +10298,14 @@
+@@ -10359,7 +10373,14 @@
            },
            "labels": {
              "additionalProperties": {
@@ -832,7 +833,7 @@ index a46b5c64bff651df6f843c370820bb486226fa4c..3a41c09cb020c6792da6c076161769b7
              },
              "title": "Labels",
              "type": "object"
-@@ -17271,7 +17292,14 @@
+@@ -17347,7 +17368,14 @@
              "anyOf": [
                {
                  "additionalProperties": {
@@ -848,7 +849,7 @@ index a46b5c64bff651df6f843c370820bb486226fa4c..3a41c09cb020c6792da6c076161769b7
                  },
                  "type": "object"
                },
-@@ -17279,7 +17307,7 @@
+@@ -17355,7 +17383,7 @@
                  "type": "null"
                }
              ],
@@ -1099,10 +1100,10 @@ index 5d0f7e4efd1edc33406ebf250458de874f78d2a4..a4918748fcd0d7ae95ca6800c26d0c3a
  
  # ── PATCH: the bound runner's write keeps working ────────────────────────────
 diff --git a/tests/server/routes/test_sessions_crud.py b/tests/server/routes/test_sessions_crud.py
-index 9307475eff0da4090f90672552cd285a1b16138b..4224eb7c523b3b7775df2a338d6db561e07714bc 100644
+index 657e8aa596adf3de5ff52fb4dd1232634435dbf8..5e2b8a2aea81ffdcb95dabc45937791c2da21ef0 100644
 --- a/tests/server/routes/test_sessions_crud.py
 +++ b/tests/server/routes/test_sessions_crud.py
-@@ -1481,19 +1481,22 @@ async def test_patch_session_sets_project_label(
+@@ -1513,19 +1513,22 @@ async def test_patch_session_sets_project_label(
      assert conv.labels.get("omni_project") == "Sprint 42"
  
  
@@ -1128,7 +1129,7 @@ index 9307475eff0da4090f90672552cd285a1b16138b..4224eb7c523b3b7775df2a338d6db561
          headers={"Content-Type": "application/json"},
      )
      assert resp.status_code == 200
-@@ -1503,18 +1506,133 @@ async def test_patch_session_empty_project_removes_label(
+@@ -1535,18 +1538,133 @@ async def test_patch_session_empty_project_removes_label(
      assert "omni_project" not in conv.labels
  
  
@@ -1263,7 +1264,7 @@ index 9307475eff0da4090f90672552cd285a1b16138b..4224eb7c523b3b7775df2a338d6db561
      from omnigent.stores.conversation_store import pinned_label_key
  
      conv_store = SqlAlchemyConversationStore(db_uri)
-@@ -1535,10 +1653,10 @@ async def test_patch_session_pins_and_unpins(
+@@ -1567,10 +1685,10 @@ async def test_patch_session_pins_and_unpins(
      # …but the response collapses it back to the canonical key for the caller.
      assert resp.json()["labels"].get("omnigent.pinned") == "1721760000000"
  
@@ -1277,7 +1278,7 @@ index 9307475eff0da4090f90672552cd285a1b16138b..4224eb7c523b3b7775df2a338d6db561
      )
      assert resp.status_code == 200
 diff --git a/tests/stores/test_conversation_labels.py b/tests/stores/test_conversation_labels.py
-index 35ecb4635a1fdc7fbd4cdb27d76b94976fbba57a..3083f197bf1e4dd04871e0483976d10c7333b8b4 100644
+index 66441d8a5103ad5e4bc9f7a5393669f14d5fdeeb..77dcadf01a905f7b52575f70f252ede4f9e0810e 100644
 --- a/tests/stores/test_conversation_labels.py
 +++ b/tests/stores/test_conversation_labels.py
 @@ -18,7 +18,7 @@ from omnigent.entities import (
@@ -1289,7 +1290,7 @@ index 35ecb4635a1fdc7fbd4cdb27d76b94976fbba57a..3083f197bf1e4dd04871e0483976d10c
  from omnigent.stores.conversation_store.sqlalchemy_store import (
      SqlAlchemyConversationStore,
  )
-@@ -152,6 +152,46 @@ def test_set_labels_many_keys_atomic(
+@@ -153,6 +153,46 @@ def test_set_labels_many_keys_atomic(
  # ── Survival across conversation_items churn ───────────
  
  
@@ -1336,7 +1337,7 @@ index 35ecb4635a1fdc7fbd4cdb27d76b94976fbba57a..3083f197bf1e4dd04871e0483976d10c
  def test_labels_survive_item_appends(
      conversation_store: SqlAlchemyConversationStore,
  ) -> None:
-@@ -518,3 +558,23 @@ def test_label_reads_use_exact_projection(
+@@ -653,3 +693,23 @@ def test_label_reads_use_exact_projection(
      finally:
          event.remove(conversation_store._conv_engine, "before_cursor_execute", capture)
      assert len(queries) == 1
@@ -2185,7 +2186,7 @@ index 0000000000000000000000000000000000000000..564a5d965120a7644f5cdc9b959a337d
 +  };
 +}
 diff --git a/web/src/lib/projectsApi.ts b/web/src/lib/projectsApi.ts
-index 6e75e941dd0b0bdc82cd371616d6cf9da4e8b50e..ae1b509d608e9048d8163bc1560f9872ba6b8a14 100644
+index 386f87f09512a39d8d4dabfe6569d57b5ab84bdf..fd4c414e2625853bde9f01505763601cfe818f65 100644
 --- a/web/src/lib/projectsApi.ts
 +++ b/web/src/lib/projectsApi.ts
 @@ -17,7 +17,8 @@ import { apiErrorFromResponse } from "./sessionsApi";
@@ -2469,10 +2470,10 @@ index d4857a655a640c2bcbb0c195c4dc3a36cfa3159d..46e9fe39aeb9448e20f4c55e6194a008
    const candidate = (id: string, extra: Partial<Conversation> = {}) =>
      new Map<string, SessionListWireItem>([[id, { id, updated_at: 100, ...extra }]]);
 diff --git a/web/src/lib/sessionListCache.ts b/web/src/lib/sessionListCache.ts
-index 94f1794e44a2db8685e2ce9c49c75ccb7c3753fd..852a03fdfc002f788aea1f50a3cd77e53cc92e9e 100644
+index dc7f09054e5d9a62b82ab9f3bb9d82745711dc45..be87a7a068575428dfd74f73e85cf1fe61e1e88f 100644
 --- a/web/src/lib/sessionListCache.ts
 +++ b/web/src/lib/sessionListCache.ts
-@@ -603,6 +603,30 @@ export function filtersFromProjectQueryKey(key: readonly unknown[]): Conversatio
+@@ -605,6 +605,30 @@ export function filtersFromProjectQueryKey(key: readonly unknown[]): Conversatio
    };
  }
  
@@ -2503,7 +2504,7 @@ index 94f1794e44a2db8685e2ce9c49c75ccb7c3753fd..852a03fdfc002f788aea1f50a3cd77e5
  /**
   * Overlay a title into every cache that holds a row for one session.
   *
-@@ -635,23 +659,7 @@ export function overlayTitleIntoCaches(
+@@ -637,23 +661,7 @@ export function overlayTitleIntoCaches(
      title,
      ...(updatedAt !== undefined ? { updated_at: updatedAt } : {}),
    };
@@ -2528,7 +2529,7 @@ index 94f1794e44a2db8685e2ce9c49c75ccb7c3753fd..852a03fdfc002f788aea1f50a3cd77e5
    queryClient.setQueryData<Conversation | null>(["conversation-backfill", id], (old) =>
      old ? { ...old, title, ...(updatedAt !== undefined ? { updated_at: updatedAt } : {}) } : old,
    );
-@@ -682,23 +690,7 @@ export function overlayArchivedIntoCaches(
+@@ -684,23 +692,7 @@ export function overlayArchivedIntoCaches(
    id: string,
    archived: boolean,
  ): void {
@@ -2553,9 +2554,9 @@ index 94f1794e44a2db8685e2ce9c49c75ccb7c3753fd..852a03fdfc002f788aea1f50a3cd77e5
    queryClient.setQueryData<Conversation | null>(["conversation-backfill", id], (old) =>
      old ? { ...old, archived } : old,
    );
-@@ -767,3 +759,24 @@ export function settleOpenSessionRow(
+@@ -770,3 +762,24 @@ export function settleOpenSessionRow(
    }
-   if (fetching) void queryClient.invalidateQueries({ queryKey, exact: true });
+   if (fetching && !validating) void queryClient.invalidateQueries({ queryKey, exact: true });
  }
 +
 +/**
@@ -2579,10 +2580,10 @@ index 94f1794e44a2db8685e2ce9c49c75ccb7c3753fd..852a03fdfc002f788aea1f50a3cd77e5
 +  queryClient.setQueryData<Session>(["session", id], (old) => (old ? { ...old, labels } : old));
 +}
 diff --git a/web/src/lib/sessionsApi.ts b/web/src/lib/sessionsApi.ts
-index eebe296de18084ecec0d75ba3c2f9312b941b649..3e115856a24165f93669039c8f651f0fdad436c2 100644
+index 538d81d024eda8b820110bd916c58653ec92c400..e15c30a483eb0e2d21bfec66c451f849bc72682b 100644
 --- a/web/src/lib/sessionsApi.ts
 +++ b/web/src/lib/sessionsApi.ts
-@@ -957,7 +957,8 @@ export async function createBundledSession(
+@@ -867,7 +867,8 @@ export async function createBundledSession(
      sandbox_profile_revision?: string;
      project_id?: string;
      sibling_source_id?: string;
@@ -2592,7 +2593,7 @@ index eebe296de18084ecec0d75ba3c2f9312b941b649..3e115856a24165f93669039c8f651f0f
      initial_input?: SessionEventInput;
      terminal_launch_args?: string[];
      git?: { branch_name: string; base_branch?: string; existing_worktree?: boolean } | null;
-@@ -1480,10 +1481,11 @@ export async function updateSession(
+@@ -1391,10 +1392,11 @@ export async function updateSession(
      shareWorkspaceFiles?: boolean;
      runnerId?: string;
      silent?: boolean;
@@ -2606,7 +2607,7 @@ index eebe296de18084ecec0d75ba3c2f9312b941b649..3e115856a24165f93669039c8f651f0f
    if ("reasoningEffort" in updates) {
      body.reasoning_effort = updates.reasoningEffort ?? "default";
    }
-@@ -1512,8 +1514,8 @@ export async function updateSession(
+@@ -1423,8 +1425,8 @@ export async function updateSession(
      body.runner_id = updates.runnerId;
    }
    if (updates.labels !== undefined) {
@@ -2618,7 +2619,7 @@ index eebe296de18084ecec0d75ba3c2f9312b941b649..3e115856a24165f93669039c8f651f0f
    }
    if (updates.silent) {
 diff --git a/web/src/shell/NewChatDialog.projectCreate.test.tsx b/web/src/shell/NewChatDialog.projectCreate.test.tsx
-index 0fc083270a7693c5a077cb3744bdb31f56c9daad..aa5d6b4079b2d5837a581511a7262b7a762ac96d 100644
+index 01c74151fdc48c4650aea708c94304a58a06ef04..0a4c00feb9f5175f256a80b9d46a8006ca0df472 100644
 --- a/web/src/shell/NewChatDialog.projectCreate.test.tsx
 +++ b/web/src/shell/NewChatDialog.projectCreate.test.tsx
 @@ -48,7 +48,7 @@ import type * as SessionHostModule from "@/lib/sessionHost";
@@ -2630,7 +2631,7 @@ index 0fc083270a7693c5a077cb3744bdb31f56c9daad..aa5d6b4079b2d5837a581511a7262b7a
  import type { ReactNode } from "react";
  
  import { authenticatedFetch } from "@/lib/identity";
-@@ -623,6 +623,93 @@ describe("NewChatLandingScreen project-aware create (first-class project_id)", (
+@@ -624,6 +624,93 @@ describe("NewChatLandingScreen project-aware create (first-class project_id)", (
      });
    });
  
@@ -2725,10 +2726,10 @@ index 0fc083270a7693c5a077cb3744bdb31f56c9daad..aa5d6b4079b2d5837a581511a7262b7a
      const config = { host_id: "host_1", workspace: REPO, agent_id: "ag_other" };
      setProjectConfig(config);
 diff --git a/web/src/shell/NewChatDialog.test.tsx b/web/src/shell/NewChatDialog.test.tsx
-index f65e12863c77f6e94549e353e0169ba3693d23e3..36a82224624abd6e769887907fd862312194be4f 100644
+index d4aa178d3ff550356d5633ae151c5641ab8ec081..339970e195111e8a19f225dbca7a6f48ff17ac5e 100644
 --- a/web/src/shell/NewChatDialog.test.tsx
 +++ b/web/src/shell/NewChatDialog.test.tsx
-@@ -233,6 +233,25 @@ describe("ComposerAddMenu", () => {
+@@ -234,6 +234,25 @@ describe("ComposerAddMenu", () => {
      expect(onProjectSelect).toHaveBeenCalledWith("docs");
    });
  
@@ -2755,7 +2756,7 @@ index f65e12863c77f6e94549e353e0169ba3693d23e3..36a82224624abd6e769887907fd86231
      const onPlan = vi.fn();
      render(
 diff --git a/web/src/shell/NewChatDialog.tsx b/web/src/shell/NewChatDialog.tsx
-index b4f42a11c7461715ebd14e9373ec5b4a6ee328e7..718154afd020b9d401a5f97ee0e0b2a79b89eac8 100644
+index a6a7d2b345036c499c53787dff3d6a57c88158fb..1c1e318922c7cca278d1d957d39693e8d8da7aac 100644
 --- a/web/src/shell/NewChatDialog.tsx
 +++ b/web/src/shell/NewChatDialog.tsx
 @@ -89,6 +89,12 @@ import {
@@ -2771,7 +2772,7 @@ index b4f42a11c7461715ebd14e9373ec5b4a6ee328e7..718154afd020b9d401a5f97ee0e0b2a7
  import { useQuery, useQueryClient } from "@tanstack/react-query";
  import {
    MonitorCloudIcon,
-@@ -2184,6 +2190,9 @@ export interface LandingDraft {
+@@ -2196,6 +2202,9 @@ export interface LandingDraft {
    // neither turns an untouched seed into an "explicit" value nor the reverse.
    agentFromConfig: boolean;
    workspaceFromConfig: boolean;
@@ -2781,7 +2782,7 @@ index b4f42a11c7461715ebd14e9373ec5b4a6ee328e7..718154afd020b9d401a5f97ee0e0b2a7
  }
  
  const LANDING_IMPORT_DISMISSED_STORAGE_KEY = "omnigent:landing-import-dismissed";
-@@ -2687,6 +2696,11 @@ function NewChatLandingContent({
+@@ -2699,6 +2708,11 @@ function NewChatLandingContent({
            // the other visit's workspace — drop the marker with it so the
            // seed/retract machinery starts clean for this visit.
            autoSeededBranch: "",
@@ -2793,7 +2794,7 @@ index b4f42a11c7461715ebd14e9373ec5b4a6ee328e7..718154afd020b9d401a5f97ee0e0b2a7
          };
  
    // Restore from storage only without a parked draft. A parked draft with the
-@@ -3142,6 +3156,17 @@ function NewChatLandingContent({
+@@ -3154,6 +3168,17 @@ function NewChatLandingContent({
    // Pre-filled from the `?project=` param so the sidebar's per-project
    // "new session" pencil lands here with the project already selected.
    const [selectedProject, setSelectedProject] = useState<string>(() => projectParam);
@@ -2811,7 +2812,7 @@ index b4f42a11c7461715ebd14e9373ec5b4a6ee328e7..718154afd020b9d401a5f97ee0e0b2a7
    // The landing screen stays mounted while the `?project=` param changes (e.g.
    // clicking a different project's pencil), so the lazy initializer above won't
    // re-run — sync the selection to the param whenever it changes.
-@@ -3325,6 +3350,7 @@ function NewChatLandingContent({
+@@ -3337,6 +3362,7 @@ function NewChatLandingContent({
      agentFromConfig: agentFromConfigRef.current,
      workspaceFromConfig: workspaceFromConfigRef.current,
      spaceId: linkSpaceRef.current,
@@ -2819,7 +2820,7 @@ index b4f42a11c7461715ebd14e9373ec5b4a6ee328e7..718154afd020b9d401a5f97ee0e0b2a7
    };
    useEffect(() => {
      // Re-set on setup so StrictMode's setup→cleanup→setup double-invoke
-@@ -6641,7 +6667,9 @@ function NewChatLandingContent({
+@@ -6666,7 +6692,9 @@ function NewChatLandingContent({
          } else if (startInExistingWorktree) {
            bundledGitOptions = { branchName: activeWorktree!.branch!, existingWorktree: true };
          }
@@ -2830,7 +2831,7 @@ index b4f42a11c7461715ebd14e9373ec5b4a6ee328e7..718154afd020b9d401a5f97ee0e0b2a7
          if (siblingSourceId) metadata.sibling_source_id = siblingSourceId;
          // The new sandbox's host id, minted client-side as the JSON create does.
          const managedBundleHostId = sandboxSelected ? await managedSandboxHostId(info) : undefined;
-@@ -6817,7 +6845,10 @@ function NewChatLandingContent({
+@@ -6842,7 +6870,10 @@ function NewChatLandingContent({
            // placeholder, so the placeholder's wrapper labels, launch args and
            // model would all describe a CLI the router may not pick. The
            // server stamps the routed wrapper's labels once it has rebound.
@@ -2841,7 +2842,7 @@ index b4f42a11c7461715ebd14e9373ec5b4a6ee328e7..718154afd020b9d401a5f97ee0e0b2a7
              ...(smartRoutingHarnessSelected ? {} : createLabels),
              [CLIENT_CREATE_TOKEN_LABEL]: createToken,
            },
-@@ -7933,6 +7964,11 @@ function NewChatLandingContent({
+@@ -7965,6 +7996,11 @@ function NewChatLandingContent({
                          }
                        }}
                      />
@@ -2853,7 +2854,7 @@ index b4f42a11c7461715ebd14e9373ec5b4a6ee328e7..718154afd020b9d401a5f97ee0e0b2a7
                      {/* Pending attachments — image thumbnails (click to view) + file rows. */}
                      <ComposerAttachments files={files} onRemove={removeFile} />
                      {/* Rejected-attachment feedback: unsupported type or too large */}
-@@ -7982,6 +8018,8 @@ function NewChatLandingContent({
+@@ -8014,6 +8050,8 @@ function NewChatLandingContent({
                                  : undefined
                              : undefined
                          }
@@ -2862,7 +2863,7 @@ index b4f42a11c7461715ebd14e9373ec5b4a6ee328e7..718154afd020b9d401a5f97ee0e0b2a7
                          projects={projectList ?? []}
                          onProjectSelect={(name) => {
                            if (projectHomeName !== undefined) {
-@@ -8867,6 +8905,15 @@ function NewChatLandingContent({
+@@ -8899,6 +8937,15 @@ function NewChatLandingContent({
              : undefined
          }
        />
