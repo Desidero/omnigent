@@ -71,9 +71,13 @@ and honor `RepoWorkspace.git_clone`. Exec providers that override
 `materialize_workspace` must accept its optional `git_clone` argument when
 opting in. With default settings, legacy overrides receive no new keyword.
 
-Clone settings do not contain credentials. Kubernetes and Agent Sandbox keep
-using the owner-bound GitHub broker for initial clones and the host's existing
-credential helper for later Git operations. Private-repo deepening and lazy
+Clone settings do not contain credentials. Kubernetes, Agent Sandbox and
+Databricks Sandbox keep using the owner-bound GitHub broker for initial clones
+and the host's existing credential helper for later Git operations. Databricks
+Sandbox runs the broker with the Python of the sandbox's `omnigent`, and clones
+without it when that Python cannot import omnigent. The helper the host records
+for later Git operations runs under the host's own Python, not `python3` on
+`PATH`. Private-repo deepening and lazy
 blob fetches require continuing access to the remote and valid credentials.
 Vault and Databricks connector configuration is independent of this policy.
 

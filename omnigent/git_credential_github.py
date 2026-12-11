@@ -117,6 +117,9 @@ def _fetch(server: str, host_id: str, host_token: str) -> dict | None:
         if data.get("detail") != "unknown credential provider":
             return None
         return {"connected": False}
+    # Nor may a 200 without a boolean ``connected``: only ``false`` means not linked.
+    if not isinstance(data.get("connected"), bool):
+        return None
     return data
 
 
@@ -139,6 +142,16 @@ def _git_config(*args: str) -> None:
         )
 
 
+def _helper_python() -> str:
+    """The shell-quoted Python for the recorded helper: this process's own, else ``python3``.
+
+    The host may run from its own environment (e.g. a ``uv tool install``) that the
+    sandbox's ``python3`` cannot import omnigent from, so the helper uses the
+    interpreter that installed it.
+    """
+    return shlex.quote(sys.executable) if sys.executable else "python3"
+
+
 def _install_broker_helper(server_url: str, host_id: str, token: str) -> None:
     """Make the per-user broker the sole github.com credential helper.
 
@@ -156,9 +169,11 @@ def _install_broker_helper(server_url: str, host_id: str, token: str) -> None:
     host both wire the broker into the same shared ~/.gitconfig (and the host
     re-runs on every resume). A plain set can't overwrite the 2+ values that
     leaves, so without ``--replace-all`` broker entries would pile up.
+
+    The helper runs under this process's own Python (see :func:`_helper_python`).
     """
     helper = (
-        "!python3 -m omnigent.git_credential_github "
+        f"!{_helper_python()} -m omnigent.git_credential_github "
         f"--server {shlex.quote(server_url)} --host-id {shlex.quote(host_id)} "
         f"--host-token {shlex.quote(token)}"
     )

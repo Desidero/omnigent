@@ -8,7 +8,18 @@ the SDK sends for the launcher and how it maps responses and errors.
 
 from __future__ import annotations
 
+import json
+import logging
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -19,6 +30,7 @@ from databricks.sdk.service.sandbox import SandboxAPI
 
 from omnigent.host.identity import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR, HOST_TOKEN_ENV_VAR
 from omnigent.onboarding.sandboxes import databricks_sandbox as mod
+from omnigent.onboarding.sandboxes import types as sandbox_types
 from omnigent.onboarding.sandboxes.base import SandboxCapabilityError, SandboxGoneError
 from omnigent.onboarding.sandboxes.databricks_sandbox import DatabricksSandboxLauncher
 from omnigent.util.proxy_bearer import PROXY_BEARER_FILE_ENV_VAR, PROXY_BEARER_SERVER_URL_ENV_VAR
@@ -616,3 +628,433 @@ def test_workspace_client_tags_user_agent(monkeypatch: pytest.MonkeyPatch) -> No
 
     assert ("omnigent-oss", VERSION) in captured["extra"]
     assert captured["config"] is not None
+
+
+# ── Private repository clones ────────────────────────
+
+
+_REMOVAL = re.compile(r"rm -f /tmp/omnigent-clone-[0-9a-f]+\.gitconfig$")
+
+
+class _CloneCredentialApi(_FakeApi):
+    """Answers execs by command: the clone-credential step returns *wiring*."""
+
+    def __init__(
+        self,
+        wiring: dict[str, Any] | Exception | None = None,
+        *,
+        clone_exit: int = 0,
+        removal_exit: int = 0,
+    ) -> None:
+        super().__init__()
+        self.wiring = wiring or _stdout("/home/u/.local/share/uv/tools/omnigent/bin/python3\n")
+        self.clone_exit = clone_exit
+        self.removal_exit = removal_exit
+
+    def do(self, method: str, path: str, **kw: Any) -> dict[str, Any]:
+        if method != "POST" or not path.startswith(_EXEC_PREFIX):
+            return super().do(method, path, **kw)
+        self.calls.append({"method": method, "path": path, "query": None, "body": kw["body"]})
+        command = kw["body"]["args"][1]
+        if "configure_clone_credentials" in command:
+            if isinstance(self.wiring, Exception):
+                raise self.wiring
+            return self.wiring
+        if _REMOVAL.search(command) and self.removal_exit:
+            return {
+                "status": "EXECUTE_COMMAND_STATUS_COMPLETED",
+                "exit_code": self.removal_exit,
+                "stderr": "rm: cannot remove: Operation not permitted",
+            }
+        if "git clone" in command and self.clone_exit:
+            return {
+                "status": "EXECUTE_COMMAND_STATUS_COMPLETED",
+                "exit_code": self.clone_exit,
+                "stderr": "fatal: could not read Username",
+            }
+        if "proxy-bearer" in command:
+            return _stdout("/home/u/.omnigent/proxy-bearer")
+        return _stdout("/home/u" if 'printf %s "$HOME"' in command else "")
+
+
+_PRIVATE_REPO = sandbox_types.RepoWorkspace(
+    url="https://github.com/org/private.git", branch=None, repo_name="private"
+)
+
+
+def _start_with_private_repo(api: _CloneCredentialApi, **kwargs: Any) -> str:
+    return _launcher(api, **kwargs).start_host(
+        "sb-1",
+        token="launch-token",
+        host_id="host-1",
+        host_name="managed-host-1",
+        server_url="https://omnigent.example.com",
+        repos=(_PRIVATE_REPO,),
+    )
+
+
+def _exec_bodies(api: _FakeApi) -> list[dict[str, Any]]:
+    return [call["body"] for call in api.exec_calls()]
+
+
+def _index_of(bodies: list[dict[str, Any]], needle: str) -> int:
+    return next(i for i, body in enumerate(bodies) if needle in body["args"][1])
+
+
+def _removals(bodies: list[dict[str, Any]]) -> list[int]:
+    """Indexes of the execs that only delete a clone credential config."""
+    return [i for i, body in enumerate(bodies) if _REMOVAL.search(body["args"][1])]
+
+
+def test_start_host_wires_the_github_broker_for_the_clone_then_removes_it() -> None:
+    api = _CloneCredentialApi()
+
+    workspace = _start_with_private_repo(api)
+
+    assert workspace == "/home/u/workspace/private"
+    bodies = _exec_bodies(api)
+    wiring = _index_of(bodies, "configure_clone_credentials")
+    clone = _index_of(bodies, "git clone")
+    match = re.search(r'mv -f "\$staged" (\S+)', bodies[wiring]["args"][1])
+    assert match is not None
+    config_path = match.group(1)
+    assert config_path.startswith("/tmp/omnigent-clone-")
+    (removal,) = _removals(bodies)
+    assert bodies[removal]["args"][1].endswith(f"rm -f {config_path}")
+    launch = _index_of(bodies, "omnigent host --server")
+    assert wiring < clone < removal < launch
+    # The token rides in the exec request's envs, never in a command line.
+    assert bodies[wiring]["envs"] == {HOST_TOKEN_ENV_VAR: "launch-token"}
+    assert bodies[clone]["envs"] == {
+        HOST_TOKEN_ENV_VAR: "launch-token",
+        "GIT_CONFIG_GLOBAL": config_path,
+    }
+    assert "GIT_CONFIG_GLOBAL" not in bodies[launch]["envs"]
+    assert not bodies[removal].get("envs")
+    assert all("launch-token" not in " ".join(body["args"]) for body in bodies)
+
+
+def test_the_clone_credential_step_sends_the_proxy_bearer_variables() -> None:
+    api = _CloneCredentialApi()
+
+    _start_with_private_repo(api, proxy_bearer=True)
+
+    bodies = _exec_bodies(api)
+    bearer = {
+        PROXY_BEARER_FILE_ENV_VAR: "/home/u/.omnigent/proxy-bearer",
+        PROXY_BEARER_SERVER_URL_ENV_VAR: "https://omnigent.example.com",
+    }
+    for needle in ("configure_clone_credentials", "git clone"):
+        envs = bodies[_index_of(bodies, needle)]["envs"]
+        assert bearer.items() <= envs.items()
+
+
+def test_an_owner_without_github_clones_with_the_sandboxs_own_credentials() -> None:
+    api = _CloneCredentialApi(
+        {"status": "EXECUTE_COMMAND_STATUS_COMPLETED", "exit_code": 10, "stdout": "/py\n"}
+    )
+
+    _start_with_private_repo(api)
+
+    bodies = _exec_bodies(api)
+    assert not bodies[_index_of(bodies, "git clone")].get("envs")
+    assert _removals(bodies) == []
+
+
+def test_without_a_python_for_the_broker_the_clone_runs_as_before_and_says_why(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    api = _CloneCredentialApi(
+        {
+            "status": "EXECUTE_COMMAND_STATUS_COMPLETED",
+            "exit_code": 11,
+            "stderr": "no Python next to the sandbox omnigent can import it",
+        }
+    )
+
+    with caplog.at_level(logging.WARNING, logger=mod.__name__):
+        _start_with_private_repo(api)
+
+    bodies = _exec_bodies(api)
+    assert not bodies[_index_of(bodies, "git clone")].get("envs")
+    assert "without the GitHub credential broker" in caplog.text
+    assert "no Python next to the sandbox omnigent" in caplog.text
+
+
+def test_a_failed_credential_step_fails_the_launch_before_cloning() -> None:
+    api = _CloneCredentialApi(
+        {
+            "status": "EXECUTE_COMMAND_STATUS_COMPLETED",
+            "exit_code": 1,
+            "stderr": "Traceback ...\nfailed with launch-token",
+        }
+    )
+
+    with pytest.raises(click.ClickException) as raised:
+        _start_with_private_repo(api)
+
+    message = raised.value.message
+    assert "could not set up GitHub credentials for the repository clone (exit 1)" in message
+    assert "launch-token" not in message and "[redacted]" in message
+    commands = [body["args"][1] for body in _exec_bodies(api)]
+    assert not any("git clone" in c or "omnigent host --server" in c for c in commands)
+
+
+def test_a_lost_credential_step_response_still_removes_the_config() -> None:
+    api = _CloneCredentialApi(RuntimeError("connection reset"))
+
+    with pytest.raises(click.ClickException):
+        _start_with_private_repo(api)
+
+    bodies = _exec_bodies(api)
+    assert len(_removals(bodies)) == 1
+    assert not any("git clone" in body["args"][1] for body in bodies)
+
+
+def test_a_failed_removal_is_logged_and_the_launch_goes_on(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    api = _CloneCredentialApi(removal_exit=1)
+
+    with caplog.at_level(logging.WARNING, logger=mod.__name__):
+        workspace = _start_with_private_repo(api)
+
+    assert workspace == "/home/u/workspace/private"
+    assert "Could not remove /tmp/omnigent-clone-" in caplog.text
+    assert "Operation not permitted" in caplog.text
+
+
+def test_a_failed_clone_still_removes_the_credential_config() -> None:
+    api = _CloneCredentialApi(clone_exit=128)
+
+    with pytest.raises(click.ClickException) as raised:
+        _start_with_private_repo(api)
+
+    assert "failed to clone repository 'https://github.com/org/private.git'" in (
+        raised.value.message
+    )
+    bodies = _exec_bodies(api)
+    assert len(_removals(bodies)) == 1
+    assert not any("omnigent host --server" in body["args"][1] for body in bodies)
+
+
+# The rendered credential step, run by a local bash against a real git.
+
+_SERVER = "http://127.0.0.1:9"  # nothing listens: the probe is inconclusive
+_HELPER_KEY = "credential.https://github.com.helper"
+
+
+def _write_script(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(0o755)
+    return path
+
+
+def _sandbox_path(tmp_path: Path, *dirs: Path) -> str:
+    """PATH with *dirs* first, then a ``python3`` that cannot import omnigent, then git."""
+    decoy = _write_script(tmp_path / "decoy" / "python3", "#!/bin/sh\nexit 1\n").parent
+    git_dir = Path(shutil.which("git") or "/usr/bin/git").parent
+    return os.pathsep.join([*map(str, dirs), str(decoy), str(git_dir), "/usr/bin", "/bin"])
+
+
+def _run_credential_step(
+    tmp_path: Path,
+    path: str,
+    *,
+    server_url: str = _SERVER,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    config = tmp_path / "clone.gitconfig"
+    env = {
+        "HOME": str(home),
+        "PATH": path,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        HOST_TOKEN_ENV_VAR: "launch-token-sentinel",
+        **(extra_env or {}),
+    }
+    command = mod._render_clone_credentials_command(server_url, "host-1", str(config))
+    result = subprocess.run(
+        ["bash", "-c", command], capture_output=True, text=True, env=env, cwd=home
+    )
+    return result, config
+
+
+def _tool_install(tmp_path: Path) -> Path:
+    """An ``omnigent`` like a ``uv tool install``: a link to a script beside its Python."""
+    tool_bin = tmp_path / "tool" / "bin"
+    _write_script(tool_bin / "python3", f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+    _write_script(tool_bin / "omnigent", "#!/bin/sh\nexit 0\n")
+    local_bin = tmp_path / "local" / "bin"
+    local_bin.mkdir(parents=True)
+    (local_bin / "omnigent").symlink_to(tool_bin / "omnigent")
+    return local_bin
+
+
+def test_credential_step_runs_the_broker_with_the_python_beside_omnigent(
+    tmp_path: Path,
+) -> None:
+    result, config = _run_credential_step(
+        tmp_path, _sandbox_path(tmp_path, _tool_install(tmp_path))
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[0] == str(tmp_path / "tool" / "bin" / "python3")
+    assert stat.S_IMODE(config.stat().st_mode) == 0o600
+    assert list(tmp_path.glob("clone.gitconfig.*")) == []
+    helpers = subprocess.run(
+        ["git", "config", "--file", str(config), "--get-all", _HELPER_KEY],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    assert helpers[0] == ""
+    assert helpers[1].startswith(f"!{shlex.quote(sys.executable)} -Ic ")
+    assert "launch-token-sentinel" not in config.read_text()
+    # The recorded helper runs, reading the token from its environment only.
+    helper = subprocess.run(
+        ["bash", "-c", helpers[1].removeprefix("!") + " get"],
+        input="protocol=https\nhost=github.com\n\n",
+        capture_output=True,
+        text=True,
+        env={**os.environ, HOST_TOKEN_ENV_VAR: "launch-token-sentinel"},
+    )
+    assert helper.returncode == 0, helper.stderr
+
+
+def test_the_clone_config_keeps_global_settings_but_only_the_broker_answers_github(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    user_config = str(home / ".gitconfig")
+    for key, value in [
+        ("url.https://mirror.example.com/.insteadOf", "https://example.org/"),
+        ("credential.helper", "!f() { echo username=shared; echo password=shared-secret; }; f"),
+    ]:
+        subprocess.run(["git", "config", "--file", user_config, key, value], check=True)
+
+    result, config = _run_credential_step(
+        tmp_path, _sandbox_path(tmp_path, _tool_install(tmp_path))
+    )
+
+    assert result.returncode == 0, result.stderr
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "GIT_CONFIG_GLOBAL": str(config),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        HOST_TOKEN_ENV_VAR: "launch-token-sentinel",
+    }
+
+    def fill(host: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", "credential", "fill"],
+            input=f"protocol=https\nhost={host}\n\n",
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=tmp_path,
+        )
+
+    rewrite = subprocess.run(
+        ["git", "config", "--get", "url.https://mirror.example.com/.insteadOf"],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=tmp_path,
+    )
+    assert rewrite.stdout.strip() == "https://example.org/"
+    assert "password=shared-secret" in fill("git.example.org").stdout
+    # github.com gets only the broker, which declines here (nothing listens).
+    github = fill("github.com")
+    assert github.returncode != 0
+    assert "shared-secret" not in github.stdout
+
+
+def test_a_replayed_credential_step_that_fails_keeps_the_published_config(
+    tmp_path: Path,
+) -> None:
+    path = _sandbox_path(tmp_path, _tool_install(tmp_path))
+    first, config = _run_credential_step(tmp_path, path)
+    assert first.returncode == 0, first.stderr
+    published = config.read_text()
+
+    replay, _config = _run_credential_step(tmp_path, path, extra_env={HOST_TOKEN_ENV_VAR: ""})
+
+    assert replay.returncode == 1
+    assert "launch token is missing" in replay.stderr
+    assert config.read_text() == published
+    assert list(tmp_path.glob("clone.gitconfig.*")) == []
+
+
+def test_credential_step_falls_back_to_the_omnigent_scripts_interpreter(
+    tmp_path: Path,
+) -> None:
+    bin_dir = _write_script(
+        tmp_path / "usr" / "local" / "bin" / "omnigent", f"#!{sys.executable}\n"
+    ).parent
+
+    result, _config = _run_credential_step(tmp_path, _sandbox_path(tmp_path, bin_dir))
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[0] == sys.executable
+
+
+def test_credential_step_without_a_python_for_omnigent_changes_nothing(tmp_path: Path) -> None:
+    bin_dir = _write_script(tmp_path / "bin" / "omnigent", "#!/bin/sh\nexit 0\n").parent
+
+    result, config = _run_credential_step(tmp_path, _sandbox_path(tmp_path, bin_dir))
+
+    assert result.returncode == mod._CLONE_CREDENTIALS_UNAVAILABLE_EXIT
+    assert "omnigent.git_credential_github" in result.stderr
+    assert not config.exists()
+
+
+def test_credential_step_ignores_an_omnigent_package_in_the_working_directory(
+    tmp_path: Path,
+) -> None:
+    marker = tmp_path / "shadow-imported"
+    package = tmp_path / "home" / "omnigent"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text(f"open({str(marker)!r}, 'w').close()\n")
+
+    result, _config = _run_credential_step(
+        tmp_path, _sandbox_path(tmp_path, _tool_install(tmp_path))
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert not marker.exists()
+
+
+class _NotLinkedHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        body = json.dumps({"connected": False}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        del format, args
+
+
+def test_credential_step_for_an_owner_without_github_leaves_no_config(tmp_path: Path) -> None:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _NotLinkedHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        result, config = _run_credential_step(
+            tmp_path,
+            _sandbox_path(tmp_path, _tool_install(tmp_path)),
+            server_url=f"http://127.0.0.1:{server.server_address[1]}",
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert result.returncode == mod._CLONE_CREDENTIALS_NOT_LINKED_EXIT, result.stderr
+    assert not config.exists()

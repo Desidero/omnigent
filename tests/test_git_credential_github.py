@@ -90,6 +90,27 @@ def test_configure_host_git_resets_then_adds_broker_helper(
     assert any("user.name octo" in c for c in flat)
 
 
+@pytest.mark.parametrize(
+    ("executable", "expected"),
+    [
+        ("/opt/omni gent/bin/python3", "!'/opt/omni gent/bin/python3' -m "),
+        ("", "!python3 -m "),
+    ],
+    ids=["own-python", "unknown-python"],
+)
+def test_broker_helper_runs_under_the_hosts_own_python(
+    monkeypatch: pytest.MonkeyPatch, executable: str, expected: str
+) -> None:
+    monkeypatch.setattr(h.sys, "executable", executable)
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(h, "_git_config", lambda *args: calls.append(args))
+
+    h._install_broker_helper("http://srv", "host1", "launch-tok")
+
+    helper = calls[-1][-1]
+    assert helper.startswith(expected + "omnigent.git_credential_github --server http://srv")
+
+
 def test_configure_host_git_noop_without_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(HOST_TOKEN_ENV_VAR, raising=False)
     calls: list[object] = []
@@ -145,6 +166,24 @@ def test_fetch_sends_launch_token_as_header_not_url(monkeypatch: pytest.MonkeyPa
     assert seen["url"] == "http://s/v1/hosts/hid/credentials/github"
     assert seen["headers"][h.MANAGED_HOST_TOKEN_HEADER] == "launch-tok"
     assert "launch-tok" not in seen["url"]
+
+
+@pytest.mark.parametrize("body", [{}, {"connected": None}, {"connected": "false"}, {"error": "x"}])
+def test_fetch_treats_a_200_without_a_boolean_connected_as_inconclusive(
+    monkeypatch: pytest.MonkeyPatch, body: dict
+) -> None:
+    class _Resp:
+        status_code = 200
+
+        def json(self) -> dict:
+            return body
+
+    monkeypatch.setattr(h.httpx, "get", lambda *a, **k: _Resp())
+    assert h._fetch("http://s", "hid", "launch-tok") is None
+    # Inconclusive, so the clone wiring installs the broker instead of falling back.
+    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-tok")
+    monkeypatch.setattr(h, "_git_config", lambda *args: None)
+    assert h.configure_clone_credentials("http://s", "hid") is True
 
 
 def test_configure_clone_credentials_wires_broker_when_connected(

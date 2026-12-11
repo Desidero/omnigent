@@ -18,6 +18,7 @@ import secrets
 import shlex
 import threading
 import time
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import click
@@ -79,6 +80,130 @@ _HOME_PRELUDE: str = (
     # must shadow the image's baked /usr/local/bin/omnigent.
     'export PATH="$HOME/.local/bin:$PATH"; '
 )
+
+
+# Exit codes of the clone-credential step (:func:`_render_clone_credentials_command`).
+# The owner has not linked GitHub: clone with the sandbox's own git credentials.
+# Kubernetes workspace prep uses the same code for the same case.
+_CLONE_CREDENTIALS_NOT_LINKED_EXIT: int = 10
+# No interpreter beside the sandbox's omnigent can run the broker: clone as before.
+_CLONE_CREDENTIALS_UNAVAILABLE_EXIT: int = 11
+_GITHUB_HELPER_KEY: str = "credential.https://github.com.helper"
+
+# Extra exec environment for the commands of one repository clone phase; set
+# only around :meth:`DatabricksSandboxLauncher.prepare_workspace` in
+# :meth:`~DatabricksSandboxLauncher.start_host`, and per thread.
+_clone_envs: ContextVar[Mapping[str, str] | None] = ContextVar(
+    "databricks_sandbox_clone_envs", default=None
+)
+
+
+def _render_clone_credentials_command(server_url: str, host_id: str, config_path: str) -> str:
+    """
+    Build the command that wires the owner's GitHub broker for the repository clones.
+
+    It finds the Python that runs the sandbox's ``omnigent`` (the one ``omnigent
+    host`` will run under): ``python3`` or ``python`` next to the resolved
+    ``omnigent`` script, else the script's ``#!`` interpreter. The image's
+    ``python3`` is not used, since a bootstrap may install omnigent elsewhere.
+    With that Python it creates a private file beside *config_path* that includes
+    the usual global git config and, with it as ``GIT_CONFIG_GLOBAL``, runs
+    :func:`~omnigent.git_credential_github.configure_clone_credentials` the way
+    Kubernetes workspace prep does: the helper it records reads the launch token
+    from its environment, so the token is in neither argv nor the file, and the
+    helper chain is read back. Only a verified file is renamed to *config_path*,
+    so an execution the exec API replays never changes or deletes a config
+    another execution published. Exits:
+
+    - ``0``: *config_path* holds the broker as the only github.com helper;
+    - :data:`_CLONE_CREDENTIALS_NOT_LINKED_EXIT`: the server confirmed the owner
+      has not linked GitHub; nothing is left behind;
+    - :data:`_CLONE_CREDENTIALS_UNAVAILABLE_EXIT`: no such Python can import
+      the broker (with the names this uses); nothing was written;
+    - anything else, with the reason on stderr: the wiring failed.
+
+    :param server_url: The server the sandbox reaches, e.g. ``"https://omnigent.example.com"``.
+    :param host_id: The managed host's id.
+    :param config_path: Absolute path of the git config to create, e.g.
+        ``"/tmp/omnigent-clone-1a2b.gitconfig"``.
+    :returns: A shell command; the caller supplies
+        :data:`~omnigent.host.identity.HOST_TOKEN_ENV_VAR` in its environment.
+    """
+    helper_source = (
+        "import os,sys; from omnigent.git_credential_github import main; "
+        f"sys.exit(main(['--server',{server_url!r},'--host-id',{host_id!r},"
+        f"'--host-token',os.environ[{HOST_TOKEN_ENV_VAR!r}],*sys.argv[1:]]))"
+    )
+    wire = "\n".join(
+        [
+            "import os, shlex, subprocess, sys",
+            "import omnigent.git_credential_github as g",
+            # The helper runs under this same Python, whatever is on PATH.
+            f"source = {helper_source!r}",
+            "helper = '!' + shlex.quote(sys.executable) + ' -Ic ' + shlex.quote(source)",
+            "write = g._git_config",
+            "g._install_broker_helper = lambda *_args: (",
+            f"    write('--replace-all', {_GITHUB_HELPER_KEY!r}, ''),",
+            f"    write('--add', {_GITHUB_HELPER_KEY!r}, helper),",
+            ")",
+            # Without a token the library reports "not linked"; that must not
+            # fall back to the sandbox's own credentials.
+            f"if not (os.environ.get({HOST_TOKEN_ENV_VAR!r}) or '').strip():",
+            "    sys.exit('the launch token is missing from the environment')",
+            f"wired = g.configure_clone_credentials({server_url!r}, {host_id!r})",
+            "if wired is False:",
+            f"    sys.exit({_CLONE_CREDENTIALS_NOT_LINKED_EXIT})",
+            # The library's git writes are best-effort, so read the chain back.
+            "helpers = subprocess.run(",
+            f"    ['git', 'config', '--global', '--get-all', {_GITHUB_HELPER_KEY!r}],",
+            "    capture_output=True, text=True,",
+            ").stdout.splitlines()",
+            "if wired is not True or helpers != ['', helper]:",
+            "    sys.exit('git did not record the GitHub credential helper')",
+        ]
+    )
+    # Every name the wiring uses, so an omnigent without them clones as before.
+    check = (
+        "from omnigent.git_credential_github import "
+        "_git_config, _install_broker_helper, configure_clone_credentials, main"
+    )
+    config = shlex.quote(config_path)
+    return (
+        "python=''\n"
+        "if entry=$(command -v omnigent); then\n"
+        '  script=$(readlink -f "$entry") || script=$entry\n'
+        "  shebang=$(sed -n '1s/^#![[:space:]]*\\([^[:space:]]*\\).*/\\1/p' \"$script\" "
+        "2>/dev/null)\n"
+        "  case ${shebang##*/} in python*) ;; *) shebang= ;; esac\n"
+        '  for candidate in "${script%/*}/python3" "${script%/*}/python" "$shebang"; do\n'
+        '    if [ -n "$candidate" ] && [ -x "$candidate" ] &&\n'
+        f'       "$candidate" -I -c {shlex.quote(check)} >/dev/null 2>&1; then\n'
+        "      python=$candidate\n"
+        "      break\n"
+        "    fi\n"
+        "  done\n"
+        "fi\n"
+        'if [ -z "$python" ]; then\n'
+        "  echo 'no Python next to the sandbox omnigent can import "
+        "omnigent.git_credential_github' >&2\n"
+        f"  exit {_CLONE_CREDENTIALS_UNAVAILABLE_EXIT}\n"
+        "fi\n"
+        "printf '%s\\n' \"$python\"\n"
+        # mktemp creates the file 0600; each execution writes only its own.
+        f"staged=$(mktemp {shlex.quote(config_path + '.XXXXXX')}) || exit 1\n"
+        # Keep the usual global settings (proxies, URL rewrites, other hosts'
+        # helpers); the github.com helper reset written after them still wins.
+        'git config --file "$staged" --add include.path '
+        '"${XDG_CONFIG_HOME:-$HOME/.config}/git/config" &&\n'
+        '  git config --file "$staged" --add include.path "$HOME/.gitconfig" ||\n'
+        '  { rm -f "$staged"; exit 1; }\n'
+        f'GIT_CONFIG_GLOBAL="$staged" "$python" -I -c {shlex.quote(wire)}\n'
+        "status=$?\n"
+        f'[ "$status" -eq 0 ] && mv -f "$staged" {config} && exit 0\n'
+        'rm -f "$staged"\n'
+        '[ "$status" -eq 0 ] && exit 1\n'
+        'exit "$status"'
+    )
 
 
 def _sandbox_sdk() -> Any:
@@ -487,8 +612,13 @@ class DatabricksSandboxLauncher(SandboxLauncher):
         :param envs: Extra environment for the remote process. Carried in the
             API request body, so secrets passed here never appear in the
             sandbox's process argv (unlike an ``ENV=value cmd`` prefix).
+            During a repository clone phase the clone's own environment
+            (:data:`_clone_envs`) is added under it.
         """
         statuses = _sandbox_sdk().ExecuteCommandStatus
+        clone_envs = _clone_envs.get()
+        if clone_envs:
+            envs = {**clone_envs, **(envs or {})}
         try:
             response = self._sandboxes().execute_command_sync(
                 _resource_name(sandbox_id),
@@ -629,6 +759,133 @@ class DatabricksSandboxLauncher(SandboxLauncher):
             return False
         return True
 
+    def _wire_clone_credentials(
+        self,
+        sandbox_id: str,
+        *,
+        server_url: str,
+        host_id: str,
+        envs: Mapping[str, str],
+        config_path: str,
+    ) -> bool:
+        """
+        Wire the owner's GitHub broker into a private git config for the clones.
+
+        Runs :func:`_render_clone_credentials_command` with *envs* (the launch
+        token and any proxy-bearer variables) in the exec request, never in argv.
+
+        :param sandbox_id: The sandbox about to clone.
+        :param server_url: The server the sandbox reaches.
+        :param host_id: The managed host's id.
+        :param envs: Exec environment, including
+            :data:`~omnigent.host.identity.HOST_TOKEN_ENV_VAR`.
+        :param config_path: Where to publish the git config, e.g.
+            ``"/tmp/omnigent-clone-1a2b.gitconfig"``.
+        :returns: ``True`` when *config_path* is the git config to clone with as
+            ``GIT_CONFIG_GLOBAL``; ``False`` to clone with the sandbox's own git
+            configuration: the owner has not linked GitHub, or no Python beside
+            the sandbox's omnigent can run the broker (logged).
+        :raises click.ClickException: When the wiring fails for any other reason;
+            cloning anyway could clone a linked owner's private repository with
+            other credentials, as Kubernetes workspace prep also refuses.
+        """
+        result = self.run(
+            sandbox_id,
+            _render_clone_credentials_command(server_url, host_id, config_path),
+            check=False,
+            envs=dict(envs),
+        )
+        token = envs[HOST_TOKEN_ENV_VAR]
+        output = (result.stderr.strip() or result.stdout.strip()).replace(token, "[redacted]")
+        reason = output.splitlines()[-1] if output else ""
+        if result.returncode == 0:
+            python = result.stdout.strip().splitlines()[:1]
+            _logger.info(
+                "Wired the GitHub credential broker in Databricks Sandbox %s with %s",
+                sandbox_id,
+                python[0] if python else "the sandbox omnigent's Python",
+            )
+            return True
+        if result.returncode == _CLONE_CREDENTIALS_NOT_LINKED_EXIT:
+            _logger.info(
+                "GitHub is not linked for the owner of Databricks Sandbox %s; cloning "
+                "with the sandbox's own git credentials",
+                sandbox_id,
+            )
+            return False
+        if result.returncode == _CLONE_CREDENTIALS_UNAVAILABLE_EXIT:
+            _logger.warning(
+                "Cloning in Databricks Sandbox %s without the GitHub credential broker, "
+                "so private GitHub repositories will not clone: %s",
+                sandbox_id,
+                reason,
+            )
+            return False
+        message = (
+            "could not set up GitHub credentials for the repository clone "
+            f"(exit {result.returncode})"
+        )
+        raise click.ClickException(f"{message}: {reason}" if reason else message)
+
+    def _remove_clone_config(self, sandbox_id: str, config_path: str) -> None:
+        """Delete the clone's git config; a failure is logged, not raised."""
+        try:
+            result = self.run(sandbox_id, f"rm -f {shlex.quote(config_path)}", check=False)
+        except click.ClickException as exc:
+            reason = exc.message
+        else:
+            if result.returncode == 0:
+                return
+            reason = (result.stderr.strip() or result.stdout.strip() or "no output")[-500:]
+        _logger.warning(
+            "Could not remove %s from Databricks Sandbox %s: %s", config_path, sandbox_id, reason
+        )
+
+    def _prepare_workspace_as_owner(
+        self,
+        sandbox_id: str,
+        *,
+        repos: Sequence[RepoWorkspace],
+        on_stage: Callable[[str], None] | None,
+        server_url: str,
+        host_id: str,
+        envs: Mapping[str, str],
+    ) -> str:
+        """
+        Prepare the workspace, cloning *repos* with the owner's GitHub credentials.
+
+        The clones run before ``omnigent host``, which installs the broker for
+        in-session git, so the broker is wired first in a private git config,
+        used only by the clone commands and removed afterwards. See
+        :meth:`_wire_clone_credentials` for when it is not.
+        """
+        if not repos:
+            return self.prepare_workspace(sandbox_id, repos=repos, on_stage=on_stage)
+        if on_stage is not None:
+            on_stage("cloning")
+        config_path = f"/tmp/omnigent-clone-{secrets.token_hex(8)}.gitconfig"
+        # Removed unless the step reported it left nothing: a lost or timed-out
+        # response may still have published the config.
+        remove = True
+        try:
+            if not self._wire_clone_credentials(
+                sandbox_id,
+                server_url=server_url,
+                host_id=host_id,
+                envs=envs,
+                config_path=config_path,
+            ):
+                remove = False
+                return self.prepare_workspace(sandbox_id, repos=repos, on_stage=on_stage)
+            reset = _clone_envs.set({**envs, "GIT_CONFIG_GLOBAL": config_path})
+            try:
+                return self.prepare_workspace(sandbox_id, repos=repos, on_stage=on_stage)
+            finally:
+                _clone_envs.reset(reset)
+        finally:
+            if remove:
+                self._remove_clone_config(sandbox_id, config_path)
+
     def start_host(
         self,
         sandbox_id: str,
@@ -648,8 +905,9 @@ class DatabricksSandboxLauncher(SandboxLauncher):
         but not its processes). Any previous host supervisor is stopped first
         so a wake racing a still-alive host never leaves two hosts flapping one
         registration; then the optional :attr:`bootstrap_command` runs, then the
-        workspace is prepared and the host is started detached under the
-        standard restart supervisor.
+        workspace is prepared (repositories cloned with the owner's GitHub
+        credentials) and the host is started detached under the standard
+        restart supervisor.
         """
         self.run(
             sandbox_id,
@@ -666,7 +924,14 @@ class DatabricksSandboxLauncher(SandboxLauncher):
             if on_stage is not None:
                 on_stage("starting")
             self.run(sandbox_id, self._bootstrap_command)
-        workspace = self.prepare_workspace(sandbox_id, repos=repos, on_stage=on_stage)
+        workspace = self._prepare_workspace_as_owner(
+            sandbox_id,
+            repos=repos,
+            on_stage=on_stage,
+            server_url=server_url,
+            host_id=host_id,
+            envs={HOST_TOKEN_ENV_VAR: token, **launch_envs},
+        )
         if on_stage is not None:
             on_stage("starting")
         # Resumable: always (re)write, so a removed host_config is cleaned up.

@@ -344,6 +344,24 @@ the Sandbox's `omnigent` must include proxy-bearer support, so pin it with a
 `bootstrap_command` (e.g. `uv tool install omnigent==<server version>`) if the
 image's built-in copy is older than the server.
 
+**Private GitHub repositories.** A session's repositories are cloned before the
+host starts, with the GitHub account the session's owner connected under
+**Settings → Connections → GitHub**, as on Kubernetes. The launcher wires the
+owner's GitHub credential broker into a temporary git config used only by the
+clones and deleted afterwards. That config includes the Sandbox's usual global
+git config, so only the github.com credential helper changes. The launch token
+reaches the broker in the exec request's environment, never in a command line or
+a file. It runs the broker with the Python
+of the Sandbox's `omnigent` (the one `bootstrap_command` installs, or the image's
+own): `python3` or `python` next to the resolved `omnigent` script, else the
+script's `#!` interpreter. When the server confirms the owner has not connected
+GitHub, the clones use the Sandbox's own git credentials. When no such Python
+can import omnigent, the clones also run without the broker, so public
+repositories still clone, and the server logs `Cloning in Databricks Sandbox
+<id> without the GitHub credential broker`. Any other failure to set the broker
+up, or a failed clone, fails the launch. Once the host starts, it installs the
+same broker for git in the session (fetch, push), run with the host's own Python.
+
 **Databricks account connection.** The server needs an account-level [custom OAuth
 app integration](https://docs.databricks.com/aws/en/integrations/enable-disable-oauth)
 with the redirect URL `<server_url>/v1/connections/databricks/callback` and the
