@@ -1,0 +1,452 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Fri, 11 Dec 2026 09:59:38 +0000
+Subject: [PATCH] fix(claude-native): mint a fresh gateway token before a
+ cached-token helper
+
+On the Databricks profile route, Claude Code's apiKeyHelper is the token
+command recorded by the gateway setup, rewritten to a refreshing
+`databricks auth token --profile <p>` only when it already had that shape.
+Any other recorded command was installed as-is. A command that only
+re-prints a cached token (a read of a token file, an exported bearer)
+cannot renew it, so about an hour into a session Claude Code sends an
+expired token and every turn fails with "API Error: 401 Invalid Token".
+Re-running the helper on a 401 does not help, because it prints the same
+token again.
+
+Such commands now run as the last resort of the generated helper: the
+named profile's CLI mint, the credential broker on the connect profile,
+the databricks-sdk mint and the retried CLI mint all run first. Commands
+that already mint (`databricks auth token`, Omnigent's broker and sdk
+mints) keep their current handling, and provider auth_commands on other
+routes are still used as written. `databricks_bearer_token_command` gains
+a keyword-only `last_resort_command` for this; its other callers are
+unchanged. The helper names no token value: it holds the recorded
+command, quoted, and the log names only the profile.
+
+With DATABRICKS_BEARER set, such a recorded command, the broker and the
+sdk mint also run before the exported bearer is used, so a recorded
+command that renews its own token is never skipped for a stale bearer.
+
+Docs: feature-map/native-harnesses.md (gateway-token-refresh).
+
+Not upstream yet: proposed from fix/claude-native-databricks-helper-refresh; drop this copy once it merges.
+
+Signed-off-by: Desidero <desidero@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ feature-map/native-harnesses.md               |  10 ++
+ omnigent/harnesses/claude_native/main.py      |  41 ++++---
+ omnigent/inner/databricks_executor.py         |  25 ++++-
+ .../claude_native/test_claude_native.py       |  74 ++++++++++---
+ tests/inner/test_databricks_auth_command.py   | 100 ++++++++++++++++++
+ 5 files changed, 218 insertions(+), 32 deletions(-)
+
+diff --git a/feature-map/native-harnesses.md b/feature-map/native-harnesses.md
+index a0cf90ea550b79caacb94f8f64ad102823ecccd8..26548426fe95766cf4d0bc44b5a2bae4a5e6d075 100644
+--- a/feature-map/native-harnesses.md
++++ b/feature-map/native-harnesses.md
+@@ -85,6 +85,16 @@ implements them separately, so a fix for one harness does not reach the others.
+   starts without them.
+ - `gateway-attribution`: Unity Gateway requests name the coding agent and the
+   interface that created its session: desktop app, web UI, mobile, or CLI.
++- `gateway-token-refresh`: a Claude Code session routed through a
++  `kind: databricks` profile gets an `apiKeyHelper` that mints a current token
++  for that profile each time Claude Code runs it (Databricks CLI, then the
++  credential broker on a managed connect host, then the databricks-sdk). A
++  recorded token command that only re-prints a cached token, such as a read of a
++  token file or of an exported bearer, runs only when none of those mints a
++  token, so a long session keeps working after the cached token expires.
++  Provider `auth_command`s on other routes are used as written. Coverage:
++  `tests/harnesses/claude_native/test_claude_native.py::test_a_token_command_that_may_not_renew_runs_last`
++  and `tests/inner/test_databricks_auth_command.py::test_a_cached_token_command_runs_only_when_nothing_mints`.
+ - `gemini-gateways`: configure native Gemini URL/key or Databricks profile routing,
+   repair conflicting defaults, and keep the connection across tool turns.
+ - `needs-auth`: a harness without usable credentials is shown as needing
+diff --git a/omnigent/harnesses/claude_native/main.py b/omnigent/harnesses/claude_native/main.py
+index 12974099e2d1d4d3bce88bc9377d44eb7a0c32ab..c2895b0a62892847669d6af71bdf646fd9af5cbb 100644
+--- a/omnigent/harnesses/claude_native/main.py
++++ b/omnigent/harnesses/claude_native/main.py
+@@ -3616,12 +3616,19 @@ def _ucode_config_for_profile(
+     )
+ 
+ 
++# Omnigent's own token commands, which mint a current token on every run.
++_OMNIGENT_TOKEN_MINT_MODULES = (
++    "omnigent.host.databricks_credential",
++    "omnigent.inner.databricks_token",
++)
++
++
+ def _profile_pinned_auth_command(
+     auth_command: str,
+     workspace_url: str,
+     profile: str,
+ ) -> str:
+-    """Pin a Databricks-CLI token helper to the profile the config named.
++    """Make the recorded token command mint a current token for the named profile.
+ 
+     ucode writes its own token command into ``~/.ucode/state.json``, and it
+     selects the workspace however ucode was configured — often by host. The
+@@ -3630,16 +3637,15 @@ def _profile_pinned_auth_command(
+     one host, those are two different identities: re-authing one leaves the
+     other's token expired, and the pane and the router disagree about whether
+     the workspace is reachable. The named profile is the authority, so the
+-    helper is regenerated against it.
++    helper mints from it first.
+ 
+-    Preference, not exclusion: the named profile may itself hold no usable
+-    credential (the config names ``DEFAULT`` while the user authenticated under
+-    another profile), so ucode's recorded command stays in the helper as the
+-    last resort. Without it the pane 401s on the first turn.
+-
+-    Only the recognizable ``databricks auth token`` shape is rewritten — an
+-    enterprise deployment can configure a wholly different token command, and
+-    this has no business guessing at its selector.
++    A recorded ``databricks auth token`` command stays as the fallback before
++    the databricks-sdk mint: the named profile may hold no usable credential
++    (the config names ``DEFAULT`` while the user authenticated under another
++    profile). Omnigent's own mints are kept as they are. Any other command, such
++    as a read of a cached token file or of an exported bearer, may not renew its
++    token, and Claude Code would keep sending it after it expires; it runs only
++    when nothing else mints one.
+ 
+     :param auth_command: The token command ucode recorded for this agent.
+     :param workspace_url: The profile's workspace, e.g.
+@@ -3647,10 +3653,21 @@ def _profile_pinned_auth_command(
+     :param profile: The ``~/.databrickscfg`` profile the config named.
+     :returns: The command to install as ``apiKeyHelper``.
+     """
+-    if "databricks auth token" not in auth_command:
+-        return auth_command
+     from omnigent.inner.databricks_executor import databricks_bearer_token_command
+ 
++    if "databricks auth token" not in auth_command:
++        if any(module in auth_command for module in _OMNIGENT_TOKEN_MINT_MODULES):
++            return auth_command
++        # Name the profile only: the recorded command may carry a token.
++        log_info_once(
++            _logger,
++            "native-claude: the recorded token command may serve a cached token; minting "
++            "from Databricks profile %r first and keeping it as the last resort",
++            profile,
++        )
++        return databricks_bearer_token_command(
++            workspace_url, profile, last_resort_command=auth_command
++        )
+     pinned = databricks_bearer_token_command(workspace_url, profile)
+     if pinned == auth_command:
+         return auth_command
+diff --git a/omnigent/inner/databricks_executor.py b/omnigent/inner/databricks_executor.py
+index 1eb0da3c2c203c8858c78afcac8ff06c6d3304cd..aefb005526cdf99265ed0565d043bf661aebeb7d 100644
+--- a/omnigent/inner/databricks_executor.py
++++ b/omnigent/inner/databricks_executor.py
+@@ -331,6 +331,8 @@ def databricks_bearer_token_command(
+     host: str,
+     profile: str | None = None,
+     fallback_command: str | None = None,
++    *,
++    last_resort_command: str | None = None,
+ ) -> str:
+     """Build the shell command a harness runs to mint a workspace bearer token.
+ 
+@@ -364,6 +366,10 @@ def databricks_bearer_token_command(
+     resolves — for every harness, including one that passed its own
+     ``fallback_command``.
+ 
++    **Last resort.** A command that only serves a token someone else cached (a
++    token file, an exported value) cannot renew it, so it runs after every
++    minting source above, including the retried CLI mint, has printed nothing.
++
+     **Ambient bearer.** Prefer the configured profile because
+     ``DATABRICKS_BEARER`` may be stale. Bound and silence that mint attempt so
+     a profile without usable OAuth state quickly falls back to the bearer,
+@@ -376,6 +382,10 @@ def databricks_bearer_token_command(
+     :param fallback_command: Shell command printing a bearer token on stdout,
+         run (before the databricks-sdk mint) when the profile above yields an
+         empty token.
++    :param last_resort_command: Shell command that prints a cached bearer
++        token, e.g. ``"jq -r .access_token token.json"``, run only when no
++        source above mints one. With ``DATABRICKS_BEARER`` set, the fallbacks
++        and this command run before the bearer is used.
+     :returns: Shell command that prints a bearer token on stdout.
+     """
+     # Fallbacks tried in order after the CLI mint, each only while the token is
+@@ -413,18 +423,24 @@ def databricks_bearer_token_command(
+         else f"--host {_sh_double_quote(host.rstrip('/'))}"
+     )
+     mint = f"env -u DATABRICKS_CONFIG_PROFILE databricks auth token {selector}"
+-    fallback = "".join(
++
++    def run_while_empty(command: str) -> str:
+         # ``eval`` on a quoted string: a recorded command is opaque shell, and
+         # inlining it bare would let its own quoting reshape this script.
+-        f'if [ -z "$token" ]; then token=$(eval {shlex.quote(fc)}); fi; '
+-        for fc in fallbacks
+-    )
++        return f'if [ -z "$token" ]; then token=$(eval {shlex.quote(command)}); fi; '
++
++    fallback = "".join(run_while_empty(command) for command in fallbacks)
++    last_resort = run_while_empty(last_resort_command) if last_resort_command is not None else ""
++    # A caller with a recorded command may rely on it to renew: an exported
++    # bearer must not skip it, so it backstops every source instead.
++    before_bearer = f"{fallback}{last_resort}" if last_resort_command is not None else ""
+     return (
+         # An ambient bearer may be injected or stale: prefer a bounded,
+         # quiet profile mint, and use the bearer only when it yields nothing.
+         'if [ -n "${DATABRICKS_BEARER:-}" ]; then '
+         f"token=$({mint} --timeout 15s --output json 2>/dev/null "
+         "| jq -r '.access_token // empty'); "
++        f"{before_bearer}"
+         'if [ -z "$token" ]; then token="$DATABRICKS_BEARER"; fi; '
+         'printf "%s\\n" "$token"; '
+         "else token=''; "
+@@ -440,6 +456,7 @@ def databricks_bearer_token_command(
+         'if [ -z "$token" ]; then sleep 1; '
+         f"token=$({mint} --output json | jq -r '.access_token // empty'); "
+         "fi; "
++        f"{last_resort}"
+         'printf "%s\\n" "$token"; fi'
+     )
+ 
+diff --git a/tests/harnesses/claude_native/test_claude_native.py b/tests/harnesses/claude_native/test_claude_native.py
+index 2b6aa6c08b09b583a27d9a8ba17d3eb1933679d3..ab080f8c40355f89b9d39dba88b2da470872a9e3 100644
+--- a/tests/harnesses/claude_native/test_claude_native.py
++++ b/tests/harnesses/claude_native/test_claude_native.py
+@@ -639,6 +639,7 @@ def test_ucode_config_for_profile_reads_allowlisted_claude_state(
+     the native wrapper must not blindly forward arbitrary state-file
+     environment values into the terminal launch body.
+     """
++    from omnigent.inner.databricks_executor import databricks_bearer_token_command
+     from omnigent.onboarding.ucode_state import UcodeAgentState, UcodeWorkspaceState
+ 
+     workspace_url = "https://example.cloud.databricks.com"
+@@ -692,7 +693,9 @@ def test_ucode_config_for_profile_reads_allowlisted_claude_state(
+             # negotiates the anthropic-beta set with the gateway and keeps MCP
+             # tool search on (it rides on the advanced-tool-use beta).
+         },
+-        api_key_helper="printf token",
++        api_key_helper=databricks_bearer_token_command(
++            workspace_url, "test-profile", last_resort_command="printf token"
++        ),
+         model="databricks-claude-opus-test",
+     )
+ 
+@@ -753,23 +756,53 @@ def test_ucode_config_pins_the_token_helper_to_the_named_profile(
+     assert fallback.startswith(shlex.quote(recorded))
+ 
+ 
+-def test_ucode_config_leaves_a_non_databricks_token_command_alone(
+-    monkeypatch: pytest.MonkeyPatch,
++@pytest.mark.parametrize(
++    "recorded",
++    [
++        pytest.param("jq -r .access_token /home/user/.cache/token.json", id="cached-token-file"),
++        pytest.param('printf %s "$DATABRICKS_BEARER"', id="exported-bearer"),
++        pytest.param("corp-auth print-token --scope llm", id="unknown-command"),
++    ],
++)
++def test_a_token_command_that_may_not_renew_runs_last(
++    caplog: pytest.LogCaptureFixture,
++    recorded: str,
+ ) -> None:
+-    """An enterprise deployment's own token command has a selector we don't know."""
+-    monkeypatch.setattr(
+-        "omnigent.onboarding.databricks_config.get_workspace_url_for_profile",
+-        lambda profile: "https://example.databricks.com",
+-    )
+-    monkeypatch.setattr(
+-        "omnigent.onboarding.ucode_state.read_ucode_state",
+-        lambda workspace_url: _ucode_state_with_auth_command("corp-auth print-token --scope llm"),
++    """
++    A recorded command that may only serve a cached token runs last.
++
++    Claude Code keeps calling ``apiKeyHelper`` for the whole session, so a
++    helper that re-prints a cached gateway token 401s every turn once that
++    token expires. The named profile is minted first and the recorded command
++    is the last resort.
++    """
++    from omnigent.inner.databricks_executor import databricks_bearer_token_command
++
++    with caplog.at_level(logging.INFO, logger=claude_native._logger.name):
++        helper = claude_native._profile_pinned_auth_command(
++            recorded, "https://workspace.example", "agent"
++        )
++
++    assert helper == databricks_bearer_token_command(
++        "https://workspace.example", "agent", last_resort_command=recorded
+     )
++    assert recorded not in caplog.text
+ 
+-    config = claude_native._ucode_config_for_profile("agent", refresh_models=False)
+ 
+-    assert config is not None
+-    assert config.api_key_helper == "corp-auth print-token --scope llm"
++def test_a_token_command_that_already_mints_is_kept() -> None:
++    """A command that already mints for the named profile is installed as recorded."""
++    from omnigent.inner.databricks_executor import databricks_bearer_token_command
++
++    for recorded in (
++        databricks_bearer_token_command("https://workspace.example", "agent"),
++        "python3 -m omnigent.host.databricks_credential token --coords /home/user/sidecar",
++    ):
++        assert (
++            claude_native._profile_pinned_auth_command(
++                recorded, "https://workspace.example", "agent"
++            )
++            == recorded
++        )
+ 
+ 
+ def test_ucode_config_for_profile_sets_model_tier_env_vars(
+@@ -10570,8 +10603,17 @@ def test_provider_config_for_native_claude_explicit_tier_key_beats_the_default(
+     assert cfg.env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "system.ai.claude-opus-5"
+ 
+ 
++@pytest.mark.parametrize(
++    "auth_command",
++    [
++        "my-cli print-token",
++        # Not a Databricks route: even a cached-token read is the provider's own.
++        "jq -r .access_token /home/user/.databricks/model-serving-token.json",
++    ],
++)
+ def test_provider_config_for_native_claude_uses_auth_command_verbatim(
+     monkeypatch: pytest.MonkeyPatch,
++    auth_command: str,
+ ) -> None:
+     """A provider ``auth_command`` is used as the apiKeyHelper verbatim."""
+     from omnigent.onboarding.provider_config import load_providers
+@@ -10585,7 +10627,7 @@ def test_provider_config_for_native_claude_uses_auth_command_verbatim(
+                     "kind": "gateway",
+                     "anthropic": {
+                         "base_url": "https://gw.example/v1",
+-                        "auth_command": "my-cli print-token",
++                        "auth_command": auth_command,
+                     },
+                 }
+             }
+@@ -10594,7 +10636,7 @@ def test_provider_config_for_native_claude_uses_auth_command_verbatim(
+ 
+     cfg = claude_native._provider_config_for_native_claude(entry)
+     assert cfg is not None
+-    assert cfg.api_key_helper == "my-cli print-token"
++    assert cfg.api_key_helper == auth_command
+     assert cfg.env == {
+         "ANTHROPIC_BASE_URL": "https://gw.example/v1",
+         "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
+diff --git a/tests/inner/test_databricks_auth_command.py b/tests/inner/test_databricks_auth_command.py
+index f9ff7bed29f9db8e634980cffda2c48b5441d28e..2e0553d2c30f8df515af490ca9ca5f4a6f5ac71d 100644
+--- a/tests/inner/test_databricks_auth_command.py
++++ b/tests/inner/test_databricks_auth_command.py
+@@ -267,6 +267,91 @@ def test_without_a_recorded_command_an_unauthenticated_profile_stays_empty(
+     )
+ 
+ 
++def _stub_sdk_mint(tmp_path: Path, token: str) -> None:
++    """Put a ``python3`` on the helper's ``PATH`` whose databricks-sdk mint prints *token*.
++
++    :param tmp_path: Directory on the helper's ``PATH``.
++    :param token: What the mint prints, e.g. ``"sdk"``; ``""`` mints nothing.
++    """
++    stub = tmp_path / "python3"
++    stub.write_text(f"#!/bin/sh\nprintf '%s' {token!r}\n")
++    stub.chmod(0o755)
++
++
++@pytest.mark.posix_only
++def test_a_cached_token_command_runs_only_when_nothing_mints(tmp_path: Path) -> None:
++    """
++    A command that re-prints a cached token must not shadow a mint.
++
++    Its token expires after about an hour and it cannot renew it, so the
++    profile's CLI mint and the databricks-sdk mint both run first.
++    """
++    from omnigent.inner.databricks_executor import databricks_bearer_token_command
++
++    command = databricks_bearer_token_command(
++        "https://workspace.example",
++        "agent",
++        last_resort_command=_recorded_fallback(tmp_path),
++    )
++
++    _stub_sdk_mint(tmp_path, "sdk")
++    assert (
++        _run_generated_helper(command, tmp_path, force_refresh_works=True, cached_token_works=True)
++        == "fresh"
++    )
++    assert (
++        _run_generated_helper(
++            command, tmp_path, force_refresh_works=False, cached_token_works=False
++        )
++        == "sdk"
++    )
++    assert not (tmp_path / "fallback-ran").exists()
++
++    _stub_sdk_mint(tmp_path, "")
++    assert (
++        _run_generated_helper(
++            command, tmp_path, force_refresh_works=False, cached_token_works=False
++        )
++        == "recorded"
++    )
++    assert (tmp_path / "fallback-ran").exists()
++
++
++@pytest.mark.posix_only
++def test_an_exported_bearer_backstops_a_recorded_command(tmp_path: Path) -> None:
++    """
++    An exported bearer is used only when the mints and the recorded command print nothing.
++
++    The bearer can be as stale as any cached token, and the recorded command
++    may be the one source that renews, so it must not be skipped.
++    """
++    from omnigent.inner.databricks_executor import databricks_bearer_token_command
++
++    command = databricks_bearer_token_command(
++        "https://workspace.example",
++        "agent",
++        last_resort_command=_recorded_fallback(tmp_path),
++    )
++
++    def run(*, cached_token_works: bool) -> str:
++        return _run_generated_helper(
++            command,
++            tmp_path,
++            force_refresh_works=False,
++            cached_token_works=cached_token_works,
++            bearer="exported",
++        )
++
++    _stub_sdk_mint(tmp_path, "sdk")
++    assert run(cached_token_works=True) == "cached"
++    assert run(cached_token_works=False) == "sdk"
++    assert not (tmp_path / "fallback-ran").exists()
++
++    _stub_sdk_mint(tmp_path, "")
++    assert run(cached_token_works=False) == "recorded"
++    assert (tmp_path / "fallback-ran").exists()
++
++
+ def _write_broker_sidecar(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, workspace_host: str):
+     """Point the config file at *tmp_path* and drop a broker sidecar for *workspace_host*."""
+     from omnigent.host import databricks_credential as dc
+@@ -616,3 +701,18 @@ def test_shell_metacharacters_in_the_selector_stay_literal(
+         )
+         assert completed.stdout.strip() == "stub-token"
+         assert not marker.exists(), "the selector was executed by the shell"
++
++
++def test_the_broker_runs_before_a_cached_token_command_on_the_connect_profile(
++    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
++) -> None:
++    """The broker renews the owner's token, so a cached-token read stays behind it."""
++    from omnigent.inner.databricks_executor import databricks_bearer_token_command
++
++    _write_broker_sidecar(monkeypatch, tmp_path, "https://workspace.example")
++    command = databricks_bearer_token_command(
++        "https://workspace.example", "omnigent", last_resort_command="read-cached-token"
++    )
++    broker = command.index("python3 -m omnigent.host.databricks_credential token")
++    sdk = command.index("python3 -m omnigent.inner.databricks_token")
++    assert broker < sdk < command.index("read-cached-token")
