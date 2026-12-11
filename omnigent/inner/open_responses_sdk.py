@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 import pydantic
 
+from omnigent.claude_compact_window import AUTO_COMPACT_WINDOW_EXTRA
 from omnigent.databricks_ai_gateway import gateway_request_tag_headers
 from omnigent.llms.adapters._content import redact_inline_data_uris
 from omnigent.models import model_catalog
@@ -77,6 +78,8 @@ _OPENAI_KEY_PLACEHOLDER = "unused"
 _SESSION_ONLY_EXECUTOR_EXTRA_KEYS = {
     "new_user_messages_flushed",
     "stepwise_internal_turns",
+    # Claude Code's compaction window, which every executor adapter turn carries.
+    AUTO_COMPACT_WINDOW_EXTRA,
 }
 
 

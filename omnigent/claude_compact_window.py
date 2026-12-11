@@ -33,7 +33,8 @@ def valid_compact_window(value: object) -> int | None:
         return None
     if isinstance(value, str):
         value = value.strip()
-        if not value.isdigit():
+        # ASCII digits only: ``isdigit`` also accepts characters ``int`` rejects, like "²".
+        if not 0 < len(value) <= 8 or not value.isascii() or not value.isdigit():
             return None
         value = int(value)
     if not isinstance(value, int):
