@@ -381,7 +381,7 @@ def test_begin_host_github_setup_configures_git_and_gh_from_one_fetch(
     assert not (tmp_path / "gh" / "hosts.yml").exists()
     finish()
 
-    assert fetches == [("http://srv", "host1", "launch-tok")]
+    assert fetches == [("http://srv", "host1", "launch-tok", None)]  # no front door here
     assert apply_threads == {threading.current_thread()}
     assert any("user.name octo" in " ".join(call) for call in git_calls)
     written = yaml.safe_load((tmp_path / "gh" / "hosts.yml").read_text())
@@ -475,3 +475,51 @@ def test_start_host_gh_refresh_rewrites_hosts_on_tick(
     assert t is not None
     assert refreshed.wait(timeout=5), "refresher never re-materialized hosts.yml"
     assert calls == [("http://srv", "host1")]
+
+
+def test_helper_behind_a_proxy_sends_the_current_proxy_bearer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    # Behind an authenticating front door the broker is unreachable without the
+    # proxy bearer. The helper keeps the file's path and reads it per git op.
+    import shlex
+
+    from omnigent.util.proxy_bearer import (
+        PROXY_BEARER_FILE_ENV_VAR,
+        PROXY_BEARER_SERVER_URL_ENV_VAR,
+    )
+
+    bearer_file = tmp_path / "proxy-bearer"
+    bearer_file.write_text("bearer-1")
+    monkeypatch.setenv(PROXY_BEARER_FILE_ENV_VAR, str(bearer_file))
+    monkeypatch.setenv(PROXY_BEARER_SERVER_URL_ENV_VAR, "https://srv")
+    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-tok")
+    sent: list[dict] = []
+
+    class _Resp:
+        status_code = 200
+
+        def json(self) -> dict:
+            return {"connected": True, "token": "T", "username": "x-access-token"}
+
+    def fake_get(url: str, headers: dict, timeout: float) -> _Resp:
+        sent.append(headers)
+        return _Resp()
+
+    calls: list[list[str]] = []
+    monkeypatch.setattr(h.subprocess, "run", lambda args, **k: calls.append(args) or None)
+    monkeypatch.setattr(h.httpx, "get", fake_get)
+    h.configure_host_git("https://srv", "host1")
+    helper = next(c[-1] for c in calls if c[3:4] == ["--add"])
+    assert "bearer-1" not in helper, "the bearer itself is never stored in git config"
+
+    bearer_file.write_text("bearer-2")  # renewed since the helper was installed
+    monkeypatch.setattr(sys, "stdin", io.StringIO("protocol=https\nhost=github.com\n\n"))
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    monkeypatch.delenv(PROXY_BEARER_FILE_ENV_VAR)  # git's child may not inherit it
+    assert h.main([*shlex.split(helper.removeprefix("!"))[3:], "get"]) == 0
+    assert [headers.get("Authorization") for headers in sent] == [
+        "Bearer bearer-1",
+        "Bearer bearer-2",
+    ]
+    assert sent[-1][h.MANAGED_HOST_TOKEN_HEADER] == "launch-tok"

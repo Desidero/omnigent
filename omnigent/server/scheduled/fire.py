@@ -88,6 +88,7 @@ from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.slack_manager_fire import manager_fire_problem, skip_disabled_manager_fire
 from omnigent.factory.slack_trigger import factory_target, manager_marker_policy
+from omnigent.host.frames import OWNER_CREDENTIAL_REQUIRED_ERROR_CODE
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -3205,10 +3206,45 @@ async def _stop_unused_runner(
     await _stop_session_host_runner(session_id, host_id, runner_id, deps.host_registry)
 
 
+class RunnerStartFailed(RuntimeError):
+    """The runner for a run didn't start, for a reason safe to record on the run.
+
+    :param reason: Recorded as the run's error, e.g. "the runner didn't connect
+        to the server in time". Never host output or a secret.
+    :param error_code: The run's error code; ``launch_failed`` unless the cause
+        has its own, e.g. ``owner_identity_unavailable``.
+    :param detail: Extra context for the server log only, e.g. the host's own
+        refusal text.
+    """
+
+    def __init__(
+        self, reason: str, *, error_code: str = "launch_failed", detail: str | None = None
+    ) -> None:
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+        self.reason = reason
+        self.error_code = error_code
+
+
 def _launch_failure(exc: Exception) -> dict[str, str]:
-    """The error and code a failed launch or dispatch records; a rate-limited start is deferred."""
+    """The error and code a failed launch or dispatch records; a rate-limited start is deferred.
+
+    The error says why the runner didn't start when that is safe to show: a
+    :class:`RunnerStartFailed`, or an :class:`OmnigentError`, whose message is
+    already meant for the user. A launch refused because the owner must reconnect
+    the account their sandbox runs as records ``owner_identity_unavailable``.
+    """
     if isinstance(exc, RunnerConnectRateLimited):
         return {"error": _RATE_LIMITED_START_ERROR, "error_code": RATE_LIMITED_STARTUP_ERROR_CODE}
+    if isinstance(exc, RunnerStartFailed):
+        return {"error": exc.reason, "error_code": exc.error_code}
+    if isinstance(exc, OmnigentError):
+        from omnigent.onboarding.sandboxes.base import OwnerCredentialMissingError
+
+        owner_refused = isinstance(exc.__cause__, OwnerCredentialMissingError)
+        return {
+            "error": exc.message,
+            "error_code": "owner_identity_unavailable" if owner_refused else "launch_failed",
+        }
     return {"error": "runner launch/dispatch failed", "error_code": "launch_failed"}
 
 
@@ -3255,7 +3291,14 @@ def _make_connected_host_dispatch(deps: FireDeps) -> LaunchDispatch:
                 target.conn,
             )
             if attempt.error is not None:
-                raise RuntimeError(f"host launch failed: {attempt.error}")
+                if attempt.error_code == OWNER_CREDENTIAL_REQUIRED_ERROR_CODE:
+                    # The server's own message: the owner must reconnect their account.
+                    raise RunnerStartFailed(attempt.error, error_code="owner_identity_unavailable")
+                raise RunnerStartFailed(
+                    "the host refused to start the runner"
+                    + (f" ({attempt.error_code})" if attempt.error_code else ""),
+                    detail=attempt.error,
+                )
 
             runner_client = await _wait_for_runner_client(
                 conv.id,
@@ -3272,7 +3315,7 @@ def _make_connected_host_dispatch(deps: FireDeps) -> LaunchDispatch:
                     # got the prompt, rather than leave it redialing through the limit.
                     await _stop_unused_runner(deps, conv.id, host_id, attempt.runner_id)
                     raise
-                raise RuntimeError("runner did not connect before timeout")
+                raise RunnerStartFailed("the runner didn't connect to the server in time")
 
             # Re-read the row: the launch wrote runner_id, and the session-init
             # handshake wants the current agent binding.
@@ -3361,6 +3404,9 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                 app_state=deps.app_state,
                 conversation_store=deps.conversation_store,
                 runner_router=deps.runner_router,
+                # A refusal no retry can fix (e.g. the owner must reconnect an
+                # account) raises with its reason, which the run records.
+                raise_host_refusal=True,
                 unattended=True,
             )
             if runner_client is None:
@@ -3370,7 +3416,7 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                     else None
                 )
                 await _raise_if_runner_alive(deps, host_conn, conv.runner_id)
-                raise RuntimeError(f"no runner can be reached or woken for session {conv.id}")
+                raise RunnerStartFailed("no runner could be reached or woken for the session")
         await _send_prompt(deps, conv, runner_client, task)
 
     return _dispatch

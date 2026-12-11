@@ -12,6 +12,9 @@ session, while session-linked failures keep their existing session Inbox entry.
   its run with `source_session_missing` and pauses itself.
 - `workflow-missing`: an automation that runs a saved workflow its owner can no longer run
   fails its run with `workflow_missing` and pauses itself.
+- `owner-reconnect`: a run whose sandbox can't start because its owner must reconnect the
+  account it runs as (a lapsed Databricks connection) fails with `owner_identity_unavailable`
+  ("Couldn't act as the owner"), not a generic launch failure.
 - `inbox-failure`: Inbox All and Unread show the automation name, time and failure reason.
 - `session-deduplication`: a failure linked to a session creates no automation Inbox item,
   even when the session is already read or outside the loaded session pages.

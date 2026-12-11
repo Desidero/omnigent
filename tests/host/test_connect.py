@@ -11979,6 +11979,52 @@ async def test_stop_frame_never_overtakes_launch(
     assert order == ["launch:start", "launch:end", "stop"]
 
 
+async def test_launch_waits_for_a_proxy_bearer_queued_before_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A renewed bearer sent ahead of a launch is on disk before the runner starts."""
+    from omnigent.host.frames import HostProxyBearerFrame
+    from omnigent.util import proxy_bearer
+
+    host = _make_host_process()
+    ws = _CollectingWs()
+    order: list[str] = []
+    write_started = threading.Event()
+    release_write = threading.Event()
+
+    def _slow_write(token: str) -> bool:
+        write_started.set()
+        release_write.wait(5.0)
+        order.append(f"write:{token}")
+        return True
+
+    async def _launch(
+        self_: HostProcess, frame: HostLaunchRunnerFrame
+    ) -> HostLaunchRunnerResultFrame:
+        order.append("launch")
+        return HostLaunchRunnerResultFrame(
+            request_id=frame.request_id, status="launched", runner_id="runner_x"
+        )
+
+    monkeypatch.setattr(proxy_bearer, "write_proxy_bearer", _slow_write)
+    monkeypatch.setattr(HostProcess, "_handle_launch", _launch)
+    host._start_frame_task(ws, encode_host_frame(HostProxyBearerFrame(token="fresh")))  # type: ignore[arg-type]
+    host._start_frame_task(
+        ws,  # type: ignore[arg-type] — duck-typed ws
+        encode_host_frame(
+            HostLaunchRunnerFrame(request_id="rq1", binding_token="tok", workspace="/w")
+        ),
+    )
+    try:
+        assert await asyncio.to_thread(write_started.wait, 5.0)
+        await asyncio.sleep(0.05)
+        assert order == [], "the launch waits for the bearer write"
+    finally:
+        release_write.set()
+    await _drain_frame_tasks(host)
+    assert order == ["write:fresh", "launch"]
+
+
 async def test_slow_runner_exit_does_not_hold_back_later_launches(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

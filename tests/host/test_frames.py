@@ -12,6 +12,7 @@ from omnigent.harness_availability import HarnessAvailability
 from omnigent.host.frames import (
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     LAUNCH_HANDLER_FAILED_ERROR_CODE,
+    OWNER_CREDENTIAL_REQUIRED_ERROR_CODE,
     SERVER_CAP_TMUX_READINESS,
     WORKSPACE_MISSING_ERROR_CODE,
     HostCloneRepositoryFrame,
@@ -2928,6 +2929,8 @@ def test_fs_result_null_payload_round_trip() -> None:
     [
         (HARNESS_NOT_CONFIGURED_ERROR_CODE, "any text", HARNESS_NOT_CONFIGURED_ERROR_CODE),
         (WORKSPACE_MISSING_ERROR_CODE, "any text", WORKSPACE_MISSING_ERROR_CODE),
+        # The server's own refusal: the owner must reconnect an account.
+        (OWNER_CREDENTIAL_REQUIRED_ERROR_CODE, "any text", OWNER_CREDENTIAL_REQUIRED_ERROR_CODE),
         # Rolling upgrade: an older host sends the reason with no code.
         (None, "workspace path does not exist: /w", WORKSPACE_MISSING_ERROR_CODE),
         # Uncategorized failures stay generic, however they are worded.
@@ -2943,7 +2946,7 @@ def test_fs_result_null_payload_round_trip() -> None:
 def test_classify_launch_refusal(
     error_code: str | None, error: str | None, expected: str | None
 ) -> None:
-    """Only the two categorical refusals classify; everything else is generic."""
+    """Only the categorical refusals classify; everything else is generic."""
     assert classify_launch_refusal(error_code, error, "/w") == expected
 
 
@@ -3346,6 +3349,22 @@ def test_disk_status_accepts_maximum_int64_byte_counts() -> None:
         volumes=[HostDiskVolume(path="/workspace", free_bytes=2**63 - 1, total_bytes=2**63 - 1)]
     )
     assert decode_host_frame(encode_host_frame(valid)) == valid
+
+
+def test_proxy_bearer_frame_round_trips_and_never_shows_its_token() -> None:
+    from omnigent.host.frames import (
+        CAP_PROXY_BEARER_REFRESH,
+        HOST_CAPABILITIES,
+        HostProxyBearerFrame,
+    )
+
+    frame = HostProxyBearerFrame(token="owner-access-token")
+
+    assert CAP_PROXY_BEARER_REFRESH in HOST_CAPABILITIES
+    assert decode_host_frame(encode_host_frame(frame)) == frame
+    assert "owner-access-token" not in repr(frame)
+    with pytest.raises(ValueError, match="token"):
+        decode_host_frame(json.dumps({"kind": "host.proxy_bearer"}))
 
 
 def test_chrome_profile_setup_settings_frame_round_trips() -> None:
