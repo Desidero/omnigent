@@ -72,8 +72,10 @@ async def resolve_databricks_token(
 
     Reads the stored connection and transparently refreshes a token at/near
     expiry (persisting the refresh, workspace-scoped). Concurrent requests for
-    one user share a single refresh. Best-effort: any failure (no connection,
-    no refresh token, refresh failed or rejected) returns ``None``.
+    one user share a single refresh. Best-effort: when the refresh fails for
+    another reason than a rejection (the token endpoint is down, say) a token
+    that has not expired yet is still returned; otherwise any failure (no
+    connection, no refresh token, refresh failed or rejected) returns ``None``.
 
     :param refresh_margin_s: Refresh when the token expires within this many
         seconds, so the returned token stays valid at least that long.
@@ -95,8 +97,9 @@ async def resolve_databricks_token(
         workspace_host = connection.workspace_host
         if not _expires_within(connection.token_expires_at, refresh_margin_s):
             return connection.access_token, workspace_host
+        still_valid = not _expires_within(connection.token_expires_at, 0)
         if not connection.refresh_token:
-            return None
+            return (connection.access_token, workspace_host) if still_valid else None
         digest = hashlib.sha256(connection.refresh_token.encode()).hexdigest()
         if not _recently_rejected(user_id, digest):
             try:
@@ -106,7 +109,7 @@ async def resolve_databricks_token(
                 _rejected_refreshes[user_id] = (digest, time.monotonic())
             except DatabricksAppError as exc:
                 _logger.warning("Databricks token refresh failed for %s: %s", user_id, exc)
-                return None
+                return (connection.access_token, workspace_host) if still_valid else None
             else:
                 _rejected_refreshes.pop(user_id, None)
                 await _run_sync(store.update_tokens, user_id, refreshed)
