@@ -6848,6 +6848,10 @@ def create_runner_app(
         harness_body.update(input_attributes(msg_body))
         if msg_body.get("factory_capped_input") is True:
             harness_body["factory_capped_input"] = True
+        # The session's Claude Code compaction window, for harnesses that set one.
+        _context_management = msg_body.get("context_management")
+        if isinstance(_context_management, list):
+            harness_body["context_management"] = _context_management
         # Resolve the effort for this turn — an explicit per-event value, else
         # the session's remembered one — then deliver only what this harness can
         # accept. The persisted effort is validated at create against the union

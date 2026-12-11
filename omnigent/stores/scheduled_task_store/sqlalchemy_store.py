@@ -695,6 +695,7 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
         permission_mode=row.permission_mode,
         mcp_services=decode_mcp_services(row.mcp_services),
         max_cost_usd=row.max_cost_usd,
+        compact_window_tokens=row.compact_window_tokens,
         notifications=row.notifications,
         max_retries=row.max_retries,
         overlap_mode=decode_scheduled_task_overlap_mode(row.overlap_mode),
@@ -820,6 +821,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         permission_mode: str | None = None,
         mcp_services: tuple[str, ...] = (),
         max_cost_usd: float | None = None,
+        compact_window_tokens: int | None = None,
         notifications: bool = True,
         max_retries: int = 0,
         overlap_mode: str = "allow",
@@ -878,6 +880,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 permission_mode=permission_mode,
                 mcp_services=encode_mcp_services(mcp_services),
                 max_cost_usd=max_cost_usd,
+                compact_window_tokens=compact_window_tokens,
                 notifications=notifications,
                 max_retries=max_retries,
                 overlap_mode=encode_scheduled_task_overlap_mode(overlap_mode),
@@ -1058,6 +1061,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         permission_mode: str | None = _UNSET,
         mcp_services: tuple[str, ...] | None = None,
         max_cost_usd: float | None = _UNSET,
+        compact_window_tokens: int | None = _UNSET,
         notifications: bool | None = None,
         max_retries: int | None = None,
         overlap_mode: str | None = None,
@@ -1080,7 +1084,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         ``None`` leaves most fields unchanged. For the per-task overrides
         (``model_override``, ``reasoning_effort``, ``permission_mode``),
         ``workspace``, ``base_branch``, ``host_id``, ``project_id``, ``max_cost_usd``,
-        ``session_id``, ``workflow_id``, and ``last_run_conversation_id``, the
+        ``compact_window_tokens``, ``session_id``, ``workflow_id``, and
+        ``last_run_conversation_id``, the
         sentinel default means "not provided / leave unchanged"; passing ``None``
         explicitly sets the column to NULL —
         so resetting an override to the agent default actually clears it (a set
@@ -1180,6 +1185,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     changed = True
             if max_cost_usd is not _UNSET and row.max_cost_usd != max_cost_usd:
                 row.max_cost_usd = max_cost_usd
+                changed = True
+            if (
+                compact_window_tokens is not _UNSET
+                and row.compact_window_tokens != compact_window_tokens
+            ):
+                row.compact_window_tokens = compact_window_tokens
                 changed = True
             if notifications is not None and row.notifications != notifications:
                 row.notifications = notifications

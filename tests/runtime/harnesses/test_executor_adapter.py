@@ -2673,6 +2673,56 @@ async def test_executor_adapter_builds_config_from_request() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("context_management", "expected"),
+    [
+        (None, {}),
+        ([], {"auto_compact_window": None}),
+        (
+            [{"type": "compaction", "compact_threshold": 200000}],
+            {"auto_compact_window": 200000},
+        ),
+        ([{"type": "compaction", "compact_threshold": 5}], {"auto_compact_window": None}),
+    ],
+    ids=["absent", "cleared", "set", "refused"],
+)
+async def test_executor_adapter_passes_the_compaction_window(
+    context_management: list[dict[str, object]] | None, expected: dict[str, object]
+) -> None:
+    """A request's compaction entry reaches the executor; one without the field keeps it."""
+    import asyncio
+
+    from omnigent.inner.executor import Executor, ExecutorConfig, Message, ToolSpec, TurnComplete
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    captured: dict[str, object] = {}
+
+    class _CaptureExecutor(Executor):
+        async def run_turn(
+            self,
+            messages: list[Message],
+            tools: list[ToolSpec],
+            system_prompt: str,
+            config: ExecutorConfig | None = None,
+        ):
+            assert config is not None
+            captured.update(config.extra)
+            yield TurnComplete(response="ok")
+
+    adapter = ExecutorAdapter(executor_factory=lambda: _CaptureExecutor())
+    ctx = TurnContext(
+        response_id="resp_window", event_queue=asyncio.Queue(), cancelled=asyncio.Event()
+    )
+    request = CreateResponseRequest(
+        model="agent", input="hi", context_management=context_management
+    )
+    await adapter.run_turn(request, ctx)
+    assert captured == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["complete", "cancelled", "error"])
 async def test_turn_usage_keeps_its_connection_and_legacy_usage_clears_the_binding(
     outcome: str,

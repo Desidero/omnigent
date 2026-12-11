@@ -127,6 +127,7 @@ async def test_create_posts_payload() -> None:
                 "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
                 "agent_id": "ag_1",
                 "max_cost_usd": 2.5,
+                "compact_window_tokens": 200000,
                 "workspace": "/repo",
                 "host_id": "host_1",
                 "project_id": "proj_1",
@@ -149,6 +150,7 @@ async def test_create_posts_payload() -> None:
         "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
         "agent_id": "ag_1",
         "max_cost_usd": 2.5,
+        "compact_window_tokens": 200000,
         "workspace": "/repo",
         "host_id": "host_1",
         "project_id": "proj_1",
@@ -648,11 +650,11 @@ async def test_update_patches_by_id(placement: dict[str, str | None]) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("max_cost_usd", [2.5, None])
+@pytest.mark.parametrize(("max_cost_usd", "compact_window_tokens"), [(2.5, 200000), (None, None)])
 async def test_update_forwards_agent_switch_cost_cap_and_project(
-    max_cost_usd: float | None,
+    max_cost_usd: float | None, compact_window_tokens: int | None
 ) -> None:
-    """``agent_id`` / ``max_cost_usd`` / ``project_id`` reach the PATCH instead of being dropped.
+    """Agent switches, cost caps, compaction windows and projects reach the PATCH.
 
     The dispatch allowlist is what an agent's ``sys_scheduled_task_update`` call
     actually travels through, so a field missing from it is silently ignored —
@@ -664,6 +666,7 @@ async def test_update_forwards_agent_switch_cost_cap_and_project(
         "scheduled_task_id": _TASK_ID,
         "agent_id": "ag_pi",
         "max_cost_usd": max_cost_usd,
+        "compact_window_tokens": compact_window_tokens,
         "project_id": None,
     }
     jsonschema.validate(
@@ -679,6 +682,7 @@ async def test_update_forwards_agent_switch_cost_cap_and_project(
         **_REVIEW_FIELDS,
         "agent_id": "ag_pi",
         "max_cost_usd": max_cost_usd,
+        "compact_window_tokens": compact_window_tokens,
         "project_id": None,
     }
 

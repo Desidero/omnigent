@@ -1323,6 +1323,51 @@ async def test_forwarded_reasoning_effort_reaches_the_harness() -> None:
 
 
 @pytest.mark.asyncio
+async def test_forwarded_compaction_window_reaches_the_harness() -> None:
+    """The session's compaction window rides the forwarded message to the harness.
+
+    The harness body is built field by field, so the window must be threaded for
+    claude-sdk to set Claude Code's ``autoCompactWindow``. A message without the
+    field adds none, so the harness keeps the window it has.
+    """
+    hc = _ScriptedHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+            _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
+        ]
+    )
+    pm = _FakeProcessManager(hc)
+    app = create_runner_app(
+        process_manager=pm,  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    session = "ee1f2b3c4d5e6f708192a3b4c5d6e7f9"
+    window = [{"type": "compaction", "compact_threshold": 200000}]
+
+    async with _runner_client(app) as client:
+        for text, extra in (("hi", {"context_management": window}), ("again", {})):
+            hc.posted_bodies.clear()
+            resp = await client.post(
+                f"/v1/sessions/{session}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "model": "test-agent",
+                    "content": [{"type": "input_text", "text": text}],
+                    "harness": "claude-sdk",
+                    **extra,
+                },
+            )
+            assert resp.status_code == 202
+            for _ in range(200):
+                if hc.posted_bodies:
+                    break
+                await asyncio.sleep(0.01)
+            assert hc.posted_bodies, f"harness never received {text!r}"
+            assert hc.posted_bodies[0].get("context_management") == extra.get("context_management")
+
+
+@pytest.mark.asyncio
 async def test_forwarded_reasoning_effort_keeps_codex_native_full_ladder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

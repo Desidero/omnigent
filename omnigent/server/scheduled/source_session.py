@@ -19,6 +19,7 @@ from typing import Any
 
 from omnigent.entities import NON_CONTENT_ITEM_TYPES, Agent, Conversation, ScheduledTask
 from omnigent.stores.conversation_store import (
+    CLAUDE_COMPACT_WINDOW_LABEL_KEY,
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
@@ -266,8 +267,8 @@ def run_copy_dropped_label_keys(
 ) -> frozenset[str]:
     """Labels of the automation's copy that a run leaves off.
 
-    Drops placement, permission and presentation labels, plus MCP picks on an
-    agent switch.
+    Drops placement, permission, compaction and presentation labels, plus MCP
+    picks on an agent switch.
 
     :param source_labels: The copy's labels.
     :param agent_changed: Whether the run binds a different agent than the copy.
@@ -287,6 +288,8 @@ def run_copy_dropped_label_keys(
         _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
         UI_MODE_LABEL_KEY,
         WRAPPER_LABEL_KEY,
+        # A run takes the task's own compaction window, or none.
+        CLAUDE_COMPACT_WINDOW_LABEL_KEY,
     }
     if agent_changed:
         dropped.update(key for key in source_labels if key.startswith(MCP_SELECTION_PREFIX))

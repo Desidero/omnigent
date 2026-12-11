@@ -476,6 +476,7 @@ from omnigent.spec.types import (
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
+    CLAUDE_COMPACT_WINDOW_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
@@ -9376,6 +9377,16 @@ async def _forward_event_to_runner(
     # raw dict (extra keys ignored) and the value never changes after create.
     if conv.reasoning_effort is not None:
         runner_body["reasoning"] = {"effort": conv.reasoning_effort}
+    # The session's Claude Code compaction window, on every event so a changed or
+    # cleared one reaches claude-sdk on its next turn. Other harnesses ignore it.
+    from omnigent.claude_compact_window import (
+        compact_window_from_labels,
+        compaction_context_management,
+    )
+
+    runner_body["context_management"] = compaction_context_management(
+        compact_window_from_labels(conv.labels)
+    )
     # Per-session brain-harness override — create-time only, so no
     # per-event value exists; the persisted column is the source.
     # _routed_harness is non-None when the child routing path resolved one
@@ -13683,6 +13694,7 @@ async def _create_session_from_existing_agent(
     created_by: Conversation | None = None,
     launched_by_scheduled_task_id: str | None = None,
     mute_launched_session: bool = False,
+    launched_compact_window_tokens: int | None = None,
     on_persisted: (
         Callable[[str | None, Conversation | None, Callable[[], Awaitable[None]] | None], None]
         | None
@@ -13731,6 +13743,8 @@ async def _create_session_from_existing_agent(
         is in, if any, stamped as the worker's ``SCHEDULED_TASK_LAUNCH_LABEL_KEY``.
     :param mute_launched_session: Whether that automation's notifications are off, so
         the worker starts muted for ``user_id``.
+    :param launched_compact_window_tokens: That automation's Claude Code compaction
+        window, which the worker gets as its own; ``None`` sets none.
     :param on_persisted: Told a coroutine function removing a worktree made for the
         session just before the insert (with no id or conversation yet), then the
         inserted session's id, its conversation and that function right after it.
@@ -14672,6 +14686,8 @@ async def _create_session_from_existing_agent(
         initial_labels[SCHEDULED_TASK_LAUNCH_LABEL_KEY] = launched_by_scheduled_task_id
     if mute_launched_session:
         initial_labels.update(muted_labels(user_id))
+    if launched_compact_window_tokens is not None:
+        initial_labels[CLAUDE_COMPACT_WINDOW_LABEL_KEY] = str(launched_compact_window_tokens)
     initial_labels.update(registry_labels)
     initial_labels.update(automation_permission_labels)
     initial_labels.update(creator_permission_labels)

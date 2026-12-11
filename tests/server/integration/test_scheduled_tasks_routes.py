@@ -2464,6 +2464,54 @@ async def test_update_changes_fields_and_validates_rrule(
     assert deleted_state.status_code == 422, deleted_state.text
 
 
+async def test_compact_window_is_saved_changed_and_cleared(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """The window is optional, bounded, and a PATCH null clears it."""
+    _make_user(db_uri)
+    for bad in (99_999, 10_000_001, 200_000.5, "200000", True):
+        refused = await auth_client.post(
+            "/v1/scheduled-tasks",
+            json=_create_body(compact_window_tokens=bad),
+            headers=_headers(),
+        )
+        assert refused.status_code == 422, (bad, refused.text)
+
+    plain = (
+        await auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    ).json()
+    assert plain["compact_window_tokens"] is None
+
+    created = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(compact_window_tokens=200_000),
+        headers=_headers(),
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    assert created.json()["compact_window_tokens"] == 200_000
+
+    path = f"/v1/scheduled-tasks/{task_id}"
+    untouched = await auth_client.patch(path, json={"name": "renamed"}, headers=_headers())
+    assert untouched.json()["compact_window_tokens"] == 200_000
+    changed = await auth_client.patch(
+        path, json={"compact_window_tokens": 300_000}, headers=_headers()
+    )
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["compact_window_tokens"] == 300_000
+    too_small = await auth_client.patch(
+        path, json={"compact_window_tokens": 1}, headers=_headers()
+    )
+    assert too_small.status_code == 422, too_small.text
+    cleared = await auth_client.patch(
+        path, json={"compact_window_tokens": None}, headers=_headers()
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["compact_window_tokens"] is None
+    got = await auth_client.get(path, headers=_headers())
+    assert got.json()["compact_window_tokens"] is None
+
+
 async def test_update_switches_the_bound_agent(
     auth_client: httpx.AsyncClient, db_uri: str
 ) -> None:

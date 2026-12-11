@@ -12,6 +12,7 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -8657,6 +8658,65 @@ async def test_effort_changes_rebuild_client_with_history(initial_effort, compac
 
     assert len(fake_sdk.created_clients) == 3
     assert [call.args[0] for call in close.await_args_list] == fake_sdk.created_clients[:2]
+
+
+@pytest.mark.asyncio
+async def test_compact_window_changes_rebuild_client_with_the_setting() -> None:
+    """A turn's compaction window reaches Claude Code's settings; a changed one relaunches it.
+
+    A turn that carries no window keeps the client's, so it doesn't relaunch.
+    """
+    from omnigent.claude_compact_window import AUTO_COMPACT_WINDOW_EXTRA
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.executor import ExecutorConfig
+
+    def launched_window(client: Any) -> int | None:
+        settings = client.options.settings
+        return json.loads(settings).get("autoCompactWindow") if settings else None
+
+    fake_sdk = _make_recovery_fake_sdk()
+    executor = ClaudeSDKExecutor()
+    messages: list[dict[str, Any]] = []
+    turns: list[tuple[dict[str, Any], int | None]] = [
+        ({AUTO_COMPACT_WINDOW_EXTRA: 200_000}, 200_000),
+        ({}, 200_000),
+        ({AUTO_COMPACT_WINDOW_EXTRA: 200_000}, 200_000),
+        ({AUTO_COMPACT_WINDOW_EXTRA: 300_000}, 300_000),
+        ({AUTO_COMPACT_WINDOW_EXTRA: None}, None),
+    ]
+    with (
+        patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk),
+        patch.object(executor, "_force_close_client", new_callable=AsyncMock),
+    ):
+        for index, (extra, expected) in enumerate(turns):
+            messages.append(
+                {"role": "user", "content": f"question {index}", "session_id": "window"}
+            )
+            events = [
+                event
+                async for event in executor.run_turn(messages, [], "", ExecutorConfig(extra=extra))
+            ]
+            assert not [event for event in events if isinstance(event, ExecutorError)]
+            state = executor._clients["window"]
+            assert state.compact_window == expected
+            assert launched_window(state.client) == expected
+            messages.append({"role": "assistant", "content": f"answer {index}"})
+
+    assert len(fake_sdk.created_clients) == 3
+
+
+def test_auto_compact_window_joins_the_launch_settings() -> None:
+    from omnigent.inner.claude_sdk_executor import _with_auto_compact_window
+
+    assert _with_auto_compact_window(None, None) is None
+    assert _with_auto_compact_window('{"a":1}', None) == '{"a":1}'
+    assert json.loads(_with_auto_compact_window(None, 200_000) or "") == {
+        "autoCompactWindow": 200_000
+    }
+    assert json.loads(_with_auto_compact_window('{"a":1}', 200_000) or "") == {
+        "a": 1,
+        "autoCompactWindow": 200_000,
+    }
 
 
 def test_tool_call_metadata_marks_only_omnigent_mcp_tools_as_dispatched() -> None:

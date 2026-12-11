@@ -38,7 +38,9 @@ from omnigent.db.account_authority import account_generation, current_account_us
 from omnigent.entities import Agent, Conversation, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import (
     DEFAULT_SCHEDULED_TASK_RETRIES,
+    MAX_COMPACT_WINDOW_TOKENS,
     MAX_SCHEDULED_TASK_RETRIES,
+    MIN_COMPACT_WINDOW_TOKENS,
     ScheduledTaskOverlapMode,
 )
 from omnigent.entities.workflow import Workflow
@@ -277,6 +279,10 @@ class CreateScheduledTaskRequest(BaseModel):
     # deployment's service names; validated against the owner's connections.
     mcp_services: list[str] = Field(default_factory=list, max_length=MAX_SESSION_MCP_SERVICES)
     max_cost_usd: float | None = Field(default=None, gt=0)
+    # Claude Code compacts its sessions at this many tokens; other harnesses ignore it.
+    compact_window_tokens: int | None = Field(
+        default=None, ge=MIN_COMPACT_WINDOW_TOKENS, le=MAX_COMPACT_WINDOW_TOKENS, strict=True
+    )
     # False mutes, for the owner, the sessions its runs start and any sessions those launch.
     notifications: bool = True
     # Retries of a run whose startup failed before its prompt reached the agent. Above 0
@@ -369,6 +375,10 @@ class UpdateScheduledTaskRequest(BaseModel):
     # Replaces the task's MCP services; [] clears them.
     mcp_services: list[str] | None = Field(default=None, max_length=MAX_SESSION_MCP_SERVICES)
     max_cost_usd: float | None = Field(default=None, gt=0)  # null clears the cap
+    # Null returns the task's Claude sessions to Claude Code's own window.
+    compact_window_tokens: int | None = Field(
+        default=None, ge=MIN_COMPACT_WINDOW_TOKENS, le=MAX_COMPACT_WINDOW_TOKENS, strict=True
+    )
     # Applies to sessions started afterward; existing sessions keep their mute.
     notifications: bool | None = None
     max_retries: int | None = Field(default=None, ge=0, le=MAX_SCHEDULED_TASK_RETRIES)
@@ -551,6 +561,7 @@ def _to_response(
         "permission_mode": task.permission_mode,
         "mcp_services": list(task.mcp_services),
         "max_cost_usd": task.max_cost_usd,
+        "compact_window_tokens": task.compact_window_tokens,
         "notifications": task.notifications,
         "max_retries": task.max_retries,
         "overlap_mode": task.overlap_mode,
@@ -796,6 +807,7 @@ def _clone_request(task: ScheduledTask) -> CreateScheduledTaskRequest:
         permission_mode=task.permission_mode,
         mcp_services=list(task.mcp_services),
         max_cost_usd=task.max_cost_usd,
+        compact_window_tokens=task.compact_window_tokens,
         notifications=task.notifications,
         max_retries=task.max_retries,
         # The request model rejects a mode this release doesn't accept.
@@ -1855,6 +1867,7 @@ def create_scheduled_tasks_router(
                         permission_mode=permission_mode,
                         mcp_services=mcp_services,
                         max_cost_usd=body.max_cost_usd,
+                        compact_window_tokens=body.compact_window_tokens,
                         notifications=body.notifications,
                         max_retries=max_retries,
                         overlap_mode=body.overlap_mode,

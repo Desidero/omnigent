@@ -194,6 +194,7 @@ from omnigent.server.session_mcp_selection import (
 )
 from omnigent.server.workflows import workflows_enabled
 from omnigent.stores.conversation_store import (
+    CLAUDE_COMPACT_WINDOW_LABEL_KEY,
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
@@ -1555,6 +1556,15 @@ async def _continue_session(
         app_state=deps.app_state,
         host_registry=deps.host_registry,
     )
+    try:
+        await _sync_compact_window(deps, task, conv)
+    except Exception:
+        # The prompt still goes in; the session keeps the window it had.
+        _logger.exception(
+            "scheduled fire: task %s could not update the compaction window of session %s",
+            task.id,
+            session_id,
+        )
     progress = _PromptSendProgress(recorder.dispatching)
     progress_token = _PROMPT_SEND_PROGRESS.set(progress)
     # Stamped before the prompt goes in, so the journal entries the session records
@@ -2482,7 +2492,8 @@ def _session_labels(
     sandbox host id it was launched under, so the host routes by that id from
     its first connection and a relaunch keeps the same replica. A task with no
     services writes no selection labels, so a copied session keeps its own. A
-    task with notifications off mutes each one for its owner.
+    task with notifications off mutes each one for its owner, and a task with a
+    compaction window gives it to Claude Code.
     """
     selection_labels = (
         (mcp_selection or mcp_selection_for(None)).session_labels(task.mcp_services)
@@ -2500,7 +2511,37 @@ def _session_labels(
         labels[REQUESTED_HOST_ID_LABEL_KEY] = managed_host_id
     if not task.notifications:
         labels.update(muted_labels(task.user_id))
+    if task.compact_window_tokens is not None:
+        labels[CLAUDE_COMPACT_WINDOW_LABEL_KEY] = str(task.compact_window_tokens)
     return labels
+
+
+async def _sync_compact_window(deps: FireDeps, task: ScheduledTask, conv: Conversation) -> None:
+    """Give the session an automation continues the automation's current compaction window.
+
+    Clears the window when the automation has none. Reminders and timers wake a
+    session without owning its settings, so they leave it alone. Claude Code reads
+    the window when it starts, so a running claude-native process keeps its own
+    until it restarts; claude-sdk takes it on the next turn.
+    """
+    if task.kind != "automation":
+        return
+    current = conv.labels.get(CLAUDE_COMPACT_WINDOW_LABEL_KEY)
+    wanted = None if task.compact_window_tokens is None else str(task.compact_window_tokens)
+    if current == wanted:
+        return
+    if wanted is None:
+        await asyncio.to_thread(
+            deps.conversation_store.delete_label, conv.id, CLAUDE_COMPACT_WINDOW_LABEL_KEY
+        )
+        conv.labels.pop(CLAUDE_COMPACT_WINDOW_LABEL_KEY, None)
+    else:
+        await asyncio.to_thread(
+            deps.conversation_store.set_labels,
+            conv.id,
+            {CLAUDE_COMPACT_WINDOW_LABEL_KEY: wanted},
+        )
+        conv.labels[CLAUDE_COMPACT_WINDOW_LABEL_KEY] = wanted
 
 
 async def _create_session(

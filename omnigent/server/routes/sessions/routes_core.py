@@ -2273,6 +2273,11 @@ def register_core_routes(
                     ),
                     mute_launched_session=launching_task is not None
                     and not launching_task.notifications,
+                    launched_compact_window_tokens=(
+                        launching_task.compact_window_tokens
+                        if launching_task is not None
+                        else None
+                    ),
                     on_persisted=unreturned.persisted,
                     identity_source_session_id=identity_source,
                     continuation=continuation,

@@ -5031,6 +5031,26 @@ def test_augment_claude_args_keeps_auto_compaction_on(tmp_path: Path) -> None:
     assert settings.get("autoCompactEnabled") is True
 
 
+@pytest.mark.parametrize("window", [None, 200_000])
+def test_augment_claude_args_sets_the_auto_compact_window(
+    tmp_path: Path, window: int | None
+) -> None:
+    """A session's compaction window becomes Claude Code's ``autoCompactWindow``.
+
+    Without one the sidecar leaves the key out, so Claude Code keeps its own window.
+    """
+    args = augment_claude_args(
+        (),
+        bridge_dir=tmp_path,
+        python_executable="/venv/bin/python",
+        auto_compact_window=window,
+    )
+
+    settings = _load_invocation_settings(args)
+    assert settings.get("autoCompactWindow") == window
+    assert settings.get("autoCompactEnabled") is True
+
+
 # Omnigent tools Claude runs without its own prompt or auto-mode classifier: scheduled-task
 # changes get Omnigent's human review, and a workflow run's timer and journal calls happen
 # unattended.

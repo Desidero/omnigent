@@ -57,6 +57,7 @@ from typing import Any, NamedTuple, Protocol, TypeAlias, cast
 from urllib.parse import urlsplit
 
 from omnigent._platform import IS_WINDOWS, resolve_cli_binary, stable_user_id
+from omnigent.claude_compact_window import AUTO_COMPACT_WINDOW_EXTRA, valid_compact_window
 from omnigent.cli_invocation import cli_invocation
 from omnigent.databricks_ai_gateway import (
     CLAUDE_CODE_AGENT,
@@ -1148,6 +1149,8 @@ class _ClaudeClientState:
     loop: asyncio.AbstractEventLoop | None = None
     task: asyncio.Task[None] | None = None
     effort: str | None = None
+    # The ``autoCompactWindow`` the CLI launched with; ``None`` for Claude Code's own.
+    compact_window: int | None = None
     transcript: ClaudeCompactionTranscript = field(default_factory=ClaudeCompactionTranscript)
     # Host-reported account state of each Claude MCP server when last checked.
     mcp_auth: dict[str, str] = field(default_factory=dict)
@@ -1813,6 +1816,21 @@ def _init_mcp_server_names(data: Mapping[str, object]) -> tuple[str, ...]:
         for row in servers
         if isinstance(row, dict) and isinstance(row.get("name"), str)
     )
+
+
+def _with_auto_compact_window(settings_json: str | None, window: int | None) -> str | None:
+    """Add Claude Code's ``autoCompactWindow`` to launch settings JSON.
+
+    :param settings_json: Compact settings JSON, or ``None`` for none.
+    :param window: Tokens at which Claude Code compacts, e.g. ``200000``;
+        ``None`` keeps Claude Code's own window.
+    :returns: The settings JSON, or ``None`` when there is nothing to configure.
+    """
+    if window is None:
+        return settings_json
+    settings: dict[str, Any] = json.loads(settings_json) if settings_json else {}
+    settings["autoCompactWindow"] = window
+    return json.dumps(settings, separators=(",", ":"))
 
 
 def _claude_settings_payload(
@@ -3004,6 +3022,7 @@ class ClaudeSDKExecutor(Executor):
         options: SdkOptions,
         model: str | None,
         static_api_key: str | None = None,
+        compact_window: int | None = None,
     ) -> _ClaudeClientState:
         state = self._clients.get(session_key)
         if state is None:
@@ -3157,6 +3176,7 @@ class ClaudeSDKExecutor(Executor):
                 loop=asyncio.get_running_loop(),
                 task=current_task,
                 effort=getattr(options, "effort", None),
+                compact_window=compact_window,
                 transcript=transcript,
                 mcp_auth=mcp_auth,
             )
@@ -4440,15 +4460,25 @@ class ClaudeSDKExecutor(Executor):
             return
 
         state = self._clients.get(session_key)
+        # A turn without the field keeps the window the session's client has.
+        compact_window = (
+            valid_compact_window(cfg.extra.get(AUTO_COMPACT_WINDOW_EXTRA))
+            if AUTO_COMPACT_WINDOW_EXTRA in cfg.extra
+            else (state.compact_window if state is not None else None)
+        )
         if state is not None and prompt == "/compact" and state.mcp_control_timed_out:
             # The busy CLI would hold the command, and a new one has nothing to compact.
             yield ExecutorError(message=_MCP_BUSY_COMPACT_MESSAGE)
             return
         if state is not None and prompt != "/compact":
-            # Effort is a launch option, and a CLI busy with a timed-out MCP reconnect
-            # holds the prompt. Rebuild with history for conversational turns, but let
-            # /compact operate on the existing client's context.
-            rebuild = state.effort != reasoning_effort or state.mcp_control_timed_out
+            # Effort and the compaction window are launch options, and a CLI busy with a
+            # timed-out MCP reconnect holds the prompt. Rebuild with history for
+            # conversational turns, but let /compact operate on the existing client's context.
+            rebuild = (
+                state.effort != reasoning_effort
+                or state.compact_window != compact_window
+                or state.mcp_control_timed_out
+            )
             if not rebuild:
                 try:
                     rebuild = not await self._reconnect_signed_in_mcp_servers(state)
@@ -4572,10 +4602,13 @@ class ClaudeSDKExecutor(Executor):
         from omnigent.mcp_disabled_servers import apply_claude_settings
 
         settings_payload = apply_claude_settings(
-            _claude_settings_payload(
-                None if brokered else api_key_helper,
-                model_overrides,
-                disable_claude_ai_connectors=hermetic,
+            _with_auto_compact_window(
+                _claude_settings_payload(
+                    None if brokered else api_key_helper,
+                    model_overrides,
+                    disable_claude_ai_connectors=hermetic,
+                ),
+                compact_window,
             ),
             executor="claude-sdk",
             active_harnesses=self._mcp_active_harnesses,
@@ -4808,13 +4841,19 @@ class ClaudeSDKExecutor(Executor):
             mcp_relay, cli_launcher = await self._prepare_managed_cli(
                 options, managed_relay_tools if managed_mcp else None, session_key
             )
+        # Optional arguments go only when set, so test doubles keep the older signature.
+        client_options: dict[str, Any] = {}
+        if static_api_key is not None:
+            client_options["static_api_key"] = static_api_key
+        if compact_window is not None:
+            client_options["compact_window"] = compact_window
         try:
             client_state = await self._get_or_create_client_state(
                 sdk,
                 session_key=session_key,
                 options=options,
                 model=model,
-                **({"static_api_key": static_api_key} if static_api_key is not None else {}),
+                **client_options,
             )
         except BaseException:
             await asyncio.to_thread(_release_client_cli, mcp_relay, cli_launcher)

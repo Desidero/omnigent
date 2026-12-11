@@ -1080,6 +1080,45 @@ async def test_legacy_claude_metadata_keeps_one_request_and_defaults(result: int
         assert metadata == orchestration._ClaudeSessionLaunchMetadata()
 
 
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [("200000", 200_000), (None, None), ("50000", None), ("lots", None)],
+    ids=["set", "unset", "below-minimum", "not-a-number"],
+)
+async def test_claude_launch_metadata_reads_the_compaction_window(
+    label: str | None, expected: int | None
+) -> None:
+    """Both loaders read the session's compaction window, ignoring one Claude Code refuses."""
+    import httpx
+
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PROTOCOL_VERSION,
+        RunnerSessionInitEnvelope,
+    )
+    from omnigent.stores.conversation_store import CLAUDE_COMPACT_WINDOW_LABEL_KEY
+
+    labels = {} if label is None else {CLAUDE_COMPACT_WINDOW_LABEL_KEY: label}
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+        server_version="test",
+        session_id="conv_window",
+        agent_id="agent",
+        snapshot={"created_at": 0, "updated_at": 0, "labels": labels},
+    )
+    assert _claude_launch_metadata_from_envelope(envelope).compact_window == expected
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"labels": labels})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://runner"
+    ) as client:
+        legacy = await _load_claude_launch_metadata(
+            server_client=client, session_id="conv_window", session_init=None
+        )
+    assert legacy.compact_window == expected
+
+
 @pytest.mark.parametrize("labels", [None, {}, {"ordinary": "1"}, "invalid"])
 def test_ordinary_launch_args_do_not_import_factory(
     monkeypatch: pytest.MonkeyPatch, labels: object
