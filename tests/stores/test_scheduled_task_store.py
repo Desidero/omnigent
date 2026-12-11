@@ -4744,7 +4744,8 @@ def test_listing_one_kind_reads_only_its_rows_through_the_kind_index(
     queries = []
 
     def capture(conn, cursor, statement, parameters, context, executemany):
-        if statement.lstrip().startswith("SELECT"):
+        # The compaction windows are read once per session from their own side table.
+        if statement.lstrip().startswith("SELECT") and "task_compact_windows" not in statement:
             queries.append((statement, parameters))
 
     event.listen(store._engine, "before_cursor_execute", capture)
@@ -4797,3 +4798,71 @@ def test_inbox_failures_never_list_timers(store: SqlAlchemyScheduledTaskStore) -
     rest, last_cursor = store.list_inbox_failures(owner_user_id="u", after=cursor, limit=1)
     assert [failure.task_id for failure in rest] == [automation.id]
     assert last_cursor is None
+
+
+def test_compact_windows_live_in_their_side_store(db_uri: str) -> None:
+    """The window survives a new store on the same database and never touches the main table."""
+    from sqlalchemy import inspect
+
+    first = SqlAlchemyScheduledTaskStore(db_uri)
+    created = first.create(
+        scheduled_task_id=_uid("st_cw_side"),
+        name="n",
+        prompt="p",
+        rrule="FREQ=DAILY",
+        user_id="u",
+        agent_id=_uid("ag"),
+        timezone="UTC",
+        compact_window_tokens=250_000,
+    )
+    assert created.compact_window_tokens == 250_000
+    second = SqlAlchemyScheduledTaskStore(db_uri)
+    assert second.get(created.id).compact_window_tokens == 250_000
+    assert [task.compact_window_tokens for task in second.list(owner_user_id="u")] == [250_000]
+    by_agent, _ = second.list_for_agent(created.agent_id)
+    assert [task.compact_window_tokens for task in by_agent] == [250_000]
+    columns = {column["name"] for column in inspect(first._engine).get_columns("scheduled_tasks")}
+    assert "compact_window_tokens" not in columns
+
+
+def test_an_unavailable_side_store_reads_no_window_and_refuses_one(
+    store: SqlAlchemyScheduledTaskStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.errors import OmnigentError
+    from omnigent.stores.scheduled_task_store import compact_windows
+
+    created = store.create(
+        scheduled_task_id=_uid("st_cw_down"),
+        name="n",
+        prompt="p",
+        rrule="FREQ=DAILY",
+        user_id="u",
+        agent_id=_uid("ag"),
+        timezone="UTC",
+        compact_window_tokens=250_000,
+    )
+    monkeypatch.setattr(compact_windows, "_READY", compact_windows.weakref.WeakSet())
+
+    assert store.get(created.id).compact_window_tokens is None
+    assert store.update(created.id, name="renamed").name == "renamed"
+    # Clearing fails too: a cleared window would come back with the store.
+    for tokens in (None, 300_000):
+        with pytest.raises(OmnigentError, match="compaction window"):
+            store.update(created.id, compact_window_tokens=tokens)
+    monkeypatch.undo()
+    assert store.get(created.id).compact_window_tokens == 250_000
+
+
+def test_a_failed_side_store_setup_marks_only_its_engine_unavailable(
+    store: SqlAlchemyScheduledTaskStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores.scheduled_task_store import compact_windows
+
+    assert store._engine in compact_windows._READY
+
+    def fail(*_args: object) -> None:
+        raise RuntimeError("side store revision unknown")
+
+    monkeypatch.setattr(compact_windows, "ensure_side_store", fail)
+    compact_windows.prepare_compact_windows(store._engine)
+    assert store._engine not in compact_windows._READY

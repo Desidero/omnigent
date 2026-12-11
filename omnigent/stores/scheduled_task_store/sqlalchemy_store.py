@@ -105,6 +105,12 @@ from omnigent.stores.scheduled_task_store import (
     decode_mcp_services,
     encode_mcp_services,
 )
+from omnigent.stores.scheduled_task_store.compact_windows import (
+    compact_window_of,
+    compact_windows_ready,
+    prepare_compact_windows,
+    save_compact_window,
+)
 from omnigent.stores.scheduled_task_store.dispatch import (
     DeletedTaskCursor,
     DispatchCursor,
@@ -695,7 +701,7 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
         permission_mode=row.permission_mode,
         mcp_services=decode_mcp_services(row.mcp_services),
         max_cost_usd=row.max_cost_usd,
-        compact_window_tokens=row.compact_window_tokens,
+        compact_window_tokens=compact_window_of(row),
         notifications=row.notifications,
         max_retries=row.max_retries,
         overlap_mode=decode_scheduled_task_overlap_mode(row.overlap_mode),
@@ -803,6 +809,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             query_name_prefix="omnigent.scheduled_task_store",
             immediate=True,
         )
+        prepare_compact_windows(self._engine)
 
     # ── Scheduled tasks ──────────────────────────────────────────
 
@@ -880,7 +887,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 permission_mode=permission_mode,
                 mcp_services=encode_mcp_services(mcp_services),
                 max_cost_usd=max_cost_usd,
-                compact_window_tokens=compact_window_tokens,
                 notifications=notifications,
                 max_retries=max_retries,
                 overlap_mode=encode_scheduled_task_overlap_mode(overlap_mode),
@@ -913,6 +919,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     raise ScheduledTaskFirstRunMismatchError(first_run_at, row.next_run_at)
             session.add(row)
             session.flush()
+            if compact_window_tokens is not None:
+                save_compact_window(session, row, compact_window_tokens)
             return _to_entity(row)
 
         return run_write_transaction(self._session_immediate, "insert_task", write)
@@ -984,13 +992,14 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         if after is not None:
             stmt = stmt.where(SqlScheduledTask.id > after)
         stmt = stmt.order_by(asc(SqlScheduledTask.id)).limit(limit + 1)
+        deleted = encode_scheduled_task_state("deleted")
         with self._session("list_tasks_for_agent") as session:
             rows = session.execute(stmt).scalars().all()
-        page = rows[:limit]
-        cursor = page[-1].id if len(rows) > limit else None
-        deleted = encode_scheduled_task_state("deleted")
-        # Deleted tasks are dropped after paging so each query examines at most limit + 1 rows.
-        return [_to_entity(row) for row in page if row.state != deleted], cursor
+            page = rows[:limit]
+            cursor = page[-1].id if len(rows) > limit else None
+            # Deleted tasks are dropped after paging so each query examines at most
+            # limit + 1 rows. Read inside the session, which the side store's windows need.
+            return [_to_entity(row) for row in page if row.state != deleted], cursor
 
     def list_active(self) -> builtins.list[ScheduledTask]:
         """List active scheduled tasks ordered by ``created_at ASC, id ASC``."""
@@ -1186,11 +1195,10 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             if max_cost_usd is not _UNSET and row.max_cost_usd != max_cost_usd:
                 row.max_cost_usd = max_cost_usd
                 changed = True
-            if (
-                compact_window_tokens is not _UNSET
-                and row.compact_window_tokens != compact_window_tokens
+            if compact_window_tokens is not _UNSET and (
+                not compact_windows_ready(row) or compact_window_of(row) != compact_window_tokens
             ):
-                row.compact_window_tokens = compact_window_tokens
+                save_compact_window(session, row, compact_window_tokens)
                 changed = True
             if notifications is not None and row.notifications != notifications:
                 row.notifications = notifications
