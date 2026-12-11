@@ -20,6 +20,9 @@ export const RANDOM_WORKTREE_BASE_REF = "HEAD";
 
 /** The most retries an automation can have, and how many a new one starts with, as on the server. */
 export const MAX_SCHEDULED_TASK_RETRIES = 5;
+/** Bounds of an automation's Claude Code auto-compact window, in tokens (the server's). */
+export const MIN_COMPACT_WINDOW_TOKENS = 100_000;
+export const MAX_COMPACT_WINDOW_TOKENS = 10_000_000;
 export const DEFAULT_SCHEDULED_TASK_RETRIES = 2;
 
 /** What a due run does while the previous run is still going. */
@@ -76,6 +79,8 @@ export interface ScheduledTask {
   permissionMode: string | null;
   /** Per-run cost limit in USD; null/absent adds no automation-specific cap. */
   maxCostUsd?: number | null;
+  /** Tokens at which Claude Code compacts the automation's Claude sessions; null keeps its own. */
+  compactWindowTokens?: number | null;
   /** Whether new run sessions, and sessions runs launch, notify the owner; false mutes them. */
   notifications?: boolean;
   /** Retries of a run whose startup failed before its prompt reached the agent; 0 never retries. */
@@ -220,6 +225,8 @@ export interface CreateScheduledTaskInput {
   permissionMode?: string | null;
   /** Optional per-run cost limit in USD; omit for no automation-specific cap. */
   maxCostUsd?: number | null;
+  /** Optional Claude Code auto-compact window in tokens; omit for Claude Code's own. */
+  compactWindowTokens?: number | null;
   /** False mutes the sessions runs start for the owner; omit to keep notifications on. */
   notifications?: boolean;
   /**
@@ -277,6 +284,8 @@ export interface UpdateScheduledTaskInput {
   permissionMode?: string | null;
   /** Omit to preserve the cost limit; null removes it for future runs. */
   maxCostUsd?: number | null;
+  /** Omit to preserve the compaction window; null returns to Claude Code's own. */
+  compactWindowTokens?: number | null;
   /** Applies to sessions started afterward; existing sessions keep their mute preference. */
   notifications?: boolean;
   maxRetries?: number;
@@ -320,6 +329,8 @@ interface ScheduledTaskWire {
   reasoning_effort: string | null;
   permission_mode: string | null;
   max_cost_usd?: number | null;
+  // Absent on servers that predate the compaction window.
+  compact_window_tokens?: number | null;
   // Absent on servers that predate the automation notifications setting.
   notifications?: boolean;
   // Absent on servers that predate retries.
@@ -426,6 +437,7 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     reasoningEffort: wire.reasoning_effort,
     permissionMode: wire.permission_mode,
     maxCostUsd: wire.max_cost_usd ?? null,
+    compactWindowTokens: wire.compact_window_tokens ?? null,
     notifications: wire.notifications !== false,
     maxRetries: wire.max_retries ?? 0,
     overlapMode: wire.overlap_mode ?? "allow",
@@ -730,6 +742,7 @@ export async function createScheduledTask(input: CreateScheduledTaskInput): Prom
   if (input.reasoningEffort != null) body.reasoning_effort = input.reasoningEffort;
   if (input.permissionMode != null) body.permission_mode = input.permissionMode;
   if (input.maxCostUsd != null) body.max_cost_usd = input.maxCostUsd;
+  if (input.compactWindowTokens != null) body.compact_window_tokens = input.compactWindowTokens;
   if (input.notifications === false) body.notifications = false;
   // Sent whenever it is given, 0 included, so the server doesn't pick its own default.
   if (input.maxRetries !== undefined) body.max_retries = input.maxRetries;
@@ -828,6 +841,9 @@ export async function updateScheduledTask(
   if (input.reasoningEffort !== undefined) body.reasoning_effort = input.reasoningEffort;
   if (input.permissionMode !== undefined) body.permission_mode = input.permissionMode;
   if (input.maxCostUsd !== undefined) body.max_cost_usd = input.maxCostUsd;
+  if (input.compactWindowTokens !== undefined) {
+    body.compact_window_tokens = input.compactWindowTokens;
+  }
   if (input.notifications !== undefined) body.notifications = input.notifications;
   if (input.maxRetries !== undefined) body.max_retries = input.maxRetries;
   if (input.overlapMode !== undefined) body.overlap_mode = input.overlapMode;
