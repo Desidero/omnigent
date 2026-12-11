@@ -331,6 +331,8 @@ def databricks_bearer_token_command(
     host: str,
     profile: str | None = None,
     fallback_command: str | None = None,
+    *,
+    last_resort_command: str | None = None,
 ) -> str:
     """Build the shell command a harness runs to mint a workspace bearer token.
 
@@ -364,6 +366,10 @@ def databricks_bearer_token_command(
     resolves — for every harness, including one that passed its own
     ``fallback_command``.
 
+    **Last resort.** A command that only serves a token someone else cached (a
+    token file, an exported value) cannot renew it, so it runs after every
+    minting source above, including the retried CLI mint, has printed nothing.
+
     **Ambient bearer.** Prefer the configured profile because
     ``DATABRICKS_BEARER`` may be stale. Bound and silence that mint attempt so
     a profile without usable OAuth state quickly falls back to the bearer,
@@ -376,6 +382,10 @@ def databricks_bearer_token_command(
     :param fallback_command: Shell command printing a bearer token on stdout,
         run (before the databricks-sdk mint) when the profile above yields an
         empty token.
+    :param last_resort_command: Shell command that prints a cached bearer
+        token, e.g. ``"jq -r .access_token token.json"``, run only when no
+        source above mints one. With ``DATABRICKS_BEARER`` set, the fallbacks
+        and this command run before the bearer is used.
     :returns: Shell command that prints a bearer token on stdout.
     """
     # Fallbacks tried in order after the CLI mint, each only while the token is
@@ -413,18 +423,24 @@ def databricks_bearer_token_command(
         else f"--host {_sh_double_quote(host.rstrip('/'))}"
     )
     mint = f"env -u DATABRICKS_CONFIG_PROFILE databricks auth token {selector}"
-    fallback = "".join(
+
+    def run_while_empty(command: str) -> str:
         # ``eval`` on a quoted string: a recorded command is opaque shell, and
         # inlining it bare would let its own quoting reshape this script.
-        f'if [ -z "$token" ]; then token=$(eval {shlex.quote(fc)}); fi; '
-        for fc in fallbacks
-    )
+        return f'if [ -z "$token" ]; then token=$(eval {shlex.quote(command)}); fi; '
+
+    fallback = "".join(run_while_empty(command) for command in fallbacks)
+    last_resort = run_while_empty(last_resort_command) if last_resort_command is not None else ""
+    # A caller with a recorded command may rely on it to renew: an exported
+    # bearer must not skip it, so it backstops every source instead.
+    before_bearer = f"{fallback}{last_resort}" if last_resort_command is not None else ""
     return (
         # An ambient bearer may be injected or stale: prefer a bounded,
         # quiet profile mint, and use the bearer only when it yields nothing.
         'if [ -n "${DATABRICKS_BEARER:-}" ]; then '
         f"token=$({mint} --timeout 15s --output json 2>/dev/null "
         "| jq -r '.access_token // empty'); "
+        f"{before_bearer}"
         'if [ -z "$token" ]; then token="$DATABRICKS_BEARER"; fi; '
         'printf "%s\\n" "$token"; '
         "else token=''; "
@@ -440,6 +456,7 @@ def databricks_bearer_token_command(
         'if [ -z "$token" ]; then sleep 1; '
         f"token=$({mint} --output json | jq -r '.access_token // empty'); "
         "fi; "
+        f"{last_resort}"
         'printf "%s\\n" "$token"; fi'
     )
 
