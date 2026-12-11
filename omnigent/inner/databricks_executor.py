@@ -33,6 +33,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
+from omnigent.claude_compact_window import AUTO_COMPACT_WINDOW_EXTRA
 from omnigent.models import model_catalog
 from omnigent.util.threaded_auth import ThreadedAuth
 
@@ -73,6 +74,8 @@ _CLI_TOKEN_DEFAULT_TTL_SECONDS = 50 * 60.0
 _SESSION_ONLY_EXECUTOR_EXTRA_KEYS = {
     "new_user_messages_flushed",
     "stepwise_internal_turns",
+    # Claude Code's compaction window, which every executor adapter turn carries.
+    AUTO_COMPACT_WINDOW_EXTRA,
 }
 
 

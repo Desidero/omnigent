@@ -2152,6 +2152,9 @@ class SqlScheduledTask(OmnigentBase):
         a fixed model: on (1) or off (2). ``None`` until the owner chooses.
     :param notifications: Whether the sessions the task's runs start notify its
         owner; ``False`` starts them muted. Defaults to ``True``.
+    :param compact_window_tokens: The context size, in tokens, at which Claude
+        Code compacts automatically in the task's Claude sessions. ``None`` keeps
+        Claude Code's own window.
     :param max_retries: How many times a run whose startup failed is started
         again. Defaults to ``0``, which never retries.
     :param overlap_mode: What a due occurrence does while the task's previous
@@ -2204,6 +2207,9 @@ class SqlScheduledTask(OmnigentBase):
     # Per-firing cost budget in USD. When set, the fire path attaches a
     # cost_budget policy to each spawned session. NULL = no per-firing cap.
     max_cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Claude Code auto-compact window, in tokens, for every Claude session the
+    # task starts or continues. NULL keeps Claude Code's own window.
+    compact_window_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     workspace: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     # Git base ref a firing branches from when it creates a worktree at fire
     # time (mirrors session-create's git.base_branch input). None when unset.

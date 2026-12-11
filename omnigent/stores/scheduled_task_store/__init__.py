@@ -149,6 +149,7 @@ class ScheduledTaskStore(ABC):
         permission_mode: str | None = None,
         mcp_services: tuple[str, ...] = (),
         max_cost_usd: float | None = None,
+        compact_window_tokens: int | None = None,
         notifications: bool = True,
         max_retries: int = 0,
         overlap_mode: str = "allow",
@@ -186,6 +187,8 @@ class ScheduledTaskStore(ABC):
             (Claude Code), e.g. ``"acceptEdits"``.
         :param mcp_services: MCP service names every fired session starts with.
         :param max_cost_usd: Optional per-firing cost budget in USD.
+        :param compact_window_tokens: Optional Claude Code auto-compact window,
+            in tokens, for the task's Claude sessions.
         :param notifications: Whether the sessions the task's runs start notify
             ``user_id``; ``False`` starts them muted.
         :param max_retries: How many times a run whose startup failed before
@@ -346,6 +349,7 @@ class ScheduledTaskStore(ABC):
         permission_mode: str | None = _UNSET,
         mcp_services: tuple[str, ...] | None = None,
         max_cost_usd: float | None = _UNSET,
+        compact_window_tokens: int | None = _UNSET,
         notifications: bool | None = None,
         max_retries: int | None = None,
         overlap_mode: str | None = None,
@@ -368,8 +372,9 @@ class ScheduledTaskStore(ABC):
 
         Most parameters use ``None`` to mean "leave unchanged". For the per-task overrides
         (``model_override``, ``reasoning_effort``, ``permission_mode``), ``base_branch``,
-        ``host_id``, ``project_id``, ``max_cost_usd``, ``session_id``, ``workflow_id``, and
-        ``last_run_conversation_id``, the sentinel default means "not provided / leave unchanged";
+        ``host_id``, ``project_id``, ``max_cost_usd``, ``compact_window_tokens``, ``session_id``,
+        ``workflow_id``, and ``last_run_conversation_id``, the sentinel default means "not
+        provided / leave unchanged";
         passing ``None`` explicitly sets the column to NULL — so resetting an override to the agent
         default actually clears it (e.g. turning a set ``bypassPermissions`` back off), and
         clearing a host binding or nulling out a deleted last-run conversation.

@@ -25,7 +25,9 @@ from typing import Any
 from omnigent.entities.scheduled_task import (
     DEFAULT_AUTOMATION_PROJECT_NAME,
     DEFAULT_SCHEDULED_TASK_RETRIES,
+    MAX_COMPACT_WINDOW_TOKENS,
     MAX_SCHEDULED_TASK_RETRIES,
+    MIN_COMPACT_WINDOW_TOKENS,
 )
 from omnigent.tools.base import Tool
 
@@ -69,6 +71,14 @@ _MAX_RETRIES_PROPERTY: dict[str, Any] = {
         "delivered is never retried."
     ),
 }
+_COMPACT_WINDOW_DESC = (
+    "Tokens at which Claude Code compacts its context automatically in every Claude "
+    "session the automation starts or continues, e.g. 200000; at least "
+    f"{MIN_COMPACT_WINDOW_TOKENS}. Claude Code otherwise compacts only near the model's "
+    "full window, so a long-running continued session keeps paying for a large context. "
+    "A smaller window costs less per turn but compacts, and loses detail, more often. "
+    "Only Claude harnesses use it. Set it only when the user asks for it."
+)
 # The overlap mode, the same in the create and update schemas.
 _OVERLAP_MODE_PROPERTY: dict[str, Any] = {
     "type": "string",
@@ -200,6 +210,12 @@ class SysScheduledTaskCreateTool(Tool):
                                 "and tool calls and may leave the task incomplete. "
                                 "Omit for no automation-specific cap."
                             ),
+                        },
+                        "compact_window_tokens": {
+                            "type": "integer",
+                            "minimum": MIN_COMPACT_WINDOW_TOKENS,
+                            "maximum": MAX_COMPACT_WINDOW_TOKENS,
+                            "description": "Optional. " + _COMPACT_WINDOW_DESC,
                         },
                         "max_retries": _MAX_RETRIES_PROPERTY,
                         "overlap_mode": _OVERLAP_MODE_PROPERTY,
@@ -416,6 +432,18 @@ class SysScheduledTaskUpdateTool(Tool):
                                 "null only when the user requests removing the cap. "
                                 "Reaching the limit blocks further model requests and tool "
                                 "calls and may leave the task incomplete."
+                            ),
+                        },
+                        "compact_window_tokens": {
+                            "type": ["integer", "null"],
+                            "minimum": MIN_COMPACT_WINDOW_TOKENS,
+                            "maximum": MAX_COMPACT_WINDOW_TOKENS,
+                            "description": (
+                                "Omit to keep the current setting; send JSON null to go "
+                                "back to Claude Code's own window. A session the task "
+                                "continues takes the change on its next run, or for a "
+                                "Claude Code terminal already running, when it next starts. "
+                                + _COMPACT_WINDOW_DESC
                             ),
                         },
                         "max_retries": _MAX_RETRIES_PROPERTY,
