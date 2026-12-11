@@ -29,6 +29,11 @@ from pydantic import BaseModel, ConfigDict
 MAX_SCHEDULED_TASK_RETRIES = 5
 DEFAULT_SCHEDULED_TASK_RETRIES = 2
 
+# Bounds of a task's Claude Code auto-compact window, in tokens. Claude Code
+# ignores a window below 100,000; the top keeps the value in a 32-bit column.
+MIN_COMPACT_WINDOW_TOKENS = 100_000
+MAX_COMPACT_WINDOW_TOKENS = 10_000_000
+
 # The project an agent-created automation's new sessions are filed into when the
 # call names none; the web dialog's DEFAULT_AUTOMATION_PROJECT uses the same name.
 DEFAULT_AUTOMATION_PROJECT_NAME = "Omnigent Automation"
@@ -129,6 +134,10 @@ class ScheduledTask:
         prompt is sent, and a continued session is given again on each run. A
         session one of them launches with ``sys_session_create`` is given them
         too, and sub-agents inherit them. Empty means none.
+    :param compact_window_tokens: The context size, in tokens, at which Claude
+        Code compacts automatically in every Claude session the task starts or
+        continues, e.g. ``200000``. ``None`` keeps Claude Code's own window.
+        Other harnesses ignore it.
     :param notifications: Whether the sessions its runs start, and the sessions
         those runs launch, notify ``user_id``. ``False`` starts them muted;
         sessions already started keep their own mute.
@@ -193,6 +202,7 @@ class ScheduledTask:
     mcp_services: tuple[str, ...] = ()
     max_cost_usd: float | None = None
     policies: tuple[ScheduledTaskPolicy, ...] = ()
+    compact_window_tokens: int | None = None
     notifications: bool = True
     max_retries: int = 0
     overlap_mode: str = "allow"

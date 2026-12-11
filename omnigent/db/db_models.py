@@ -2195,6 +2195,9 @@ class SqlScheduledTask(OmnigentBase):
         creator. ``None`` when no team owns it.
     :param notifications: Whether the sessions the task's runs start notify its
         owner; ``False`` starts them muted. Defaults to ``True``.
+    :param compact_window_tokens: The context size, in tokens, at which Claude
+        Code compacts automatically in the task's Claude sessions. ``None`` keeps
+        Claude Code's own window.
     :param max_retries: How many times a run whose startup failed is started
         again. Defaults to ``0``, which never retries.
     :param overlap_mode: What a due occurrence does while the task's previous
@@ -2259,6 +2262,9 @@ class SqlScheduledTask(OmnigentBase):
         ),
         nullable=True,
     )
+    # Claude Code auto-compact window, in tokens, for every Claude session the
+    # task starts or continues. NULL keeps Claude Code's own window.
+    compact_window_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     workspace: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     # Git base ref a firing branches from when it creates a worktree at fire
     # time (mirrors session-create's git.base_branch input). None when unset.
