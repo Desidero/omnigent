@@ -7317,6 +7317,55 @@ async def _launch_runner_on_host_impl(
         return attempt
 
 
+async def _renew_host_proxy_bearer(
+    conv: Conversation, host_registry: HostRegistry, host_conn: HostConnection
+) -> _HostLaunchAttempt | None:
+    """
+    Renew a managed host's front-door bearer before it launches a runner.
+
+    The runner presents that bearer to the proxy in front of the server. The
+    keepalive renews it only while a runner works, so a runner started later (an
+    automation on an idle session) would otherwise present an expired one.
+
+    :returns: A refusal when the owner's credential can no longer be renewed, so
+        the owner is told to reconnect instead of the runner failing to connect;
+        ``None`` otherwise, including on a transient failure.
+    """
+    from omnigent.host.frames import (
+        CAP_PROXY_BEARER_REFRESH,
+        OWNER_CREDENTIAL_REQUIRED_ERROR_CODE,
+    )
+    from omnigent.server import managed_host_keepalive
+
+    if conv.host_id is None or not managed_host_keepalive.is_enabled():
+        return None
+
+    def send(text: str) -> None:
+        host_registry.send_text(host_conn, text)
+
+    # Queued ahead of the launch frame on the same tunnel. A host that cannot
+    # take it gets the file written by a command in the sandbox instead.
+    hello = getattr(host_conn, "hello", None)
+    over_tunnel = CAP_PROXY_BEARER_REFRESH in (getattr(hello, "capabilities", None) or ())
+    outcome = await managed_host_keepalive.refresh_host_proxy_bearer(
+        conv.host_id,
+        send_frame=send if over_tunnel else None,
+        allow_exec=not over_tunnel,
+    )
+    if outcome.status is not managed_host_keepalive.ProxyBearerRenewal.OWNER_REFUSED:
+        return None
+    _logger.warning(
+        "Not launching a runner on host %s: its owner's credential could not be renewed",
+        conv.host_id,
+        extra={"session_id": conv.id},
+    )
+    return _HostLaunchAttempt(
+        runner_id=conv.runner_id or "",
+        error_code=OWNER_CREDENTIAL_REQUIRED_ERROR_CODE,
+        error=outcome.message,
+    )
+
+
 def _move_in_progress_attempt(claim: str) -> _HostLaunchAttempt:
     """
     The refusal for a launch that finds a move's claim on the session.
@@ -7352,6 +7401,8 @@ async def _launch_runner_on_host_locked(
     if is_move_claim(conv.runner_id) and not replace_move_claim:
         # The session is moving onto a new sandbox; that launch starts its runner.
         return _move_in_progress_attempt(conv.runner_id or "")
+    if (refusal := await _renew_host_proxy_bearer(conv, host_registry, host_conn)) is not None:
+        return refusal
     await host_registry.admit_launch(host_conn, conv.id)
     if recovery is not None and (
         recovery_allowed is None

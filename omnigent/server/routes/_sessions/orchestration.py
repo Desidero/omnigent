@@ -71,6 +71,9 @@ from omnigent.host.frames import (
     HARNESS_NOT_CONFIGURED_ERROR_CODE as _HARNESS_NOT_CONFIGURED_ERROR_CODE,
 )
 from omnigent.host.frames import (
+    OWNER_CREDENTIAL_REQUIRED_ERROR_CODE as _OWNER_CREDENTIAL_REQUIRED_ERROR_CODE,
+)
+from omnigent.host.frames import (
     WORKSPACE_MISSING_ERROR_CODE as _WORKSPACE_MISSING_ERROR_CODE,
 )
 from omnigent.host.frames import (
@@ -6191,7 +6194,11 @@ async def _bind_and_launch_managed_runner(
                     runner_launch_acknowledged = launch_attempt.acknowledged
                     reason = (
                         launch_attempt.error or "harness not configured on the sandbox host"
-                        if launch_attempt.error_code == _HARNESS_NOT_CONFIGURED_ERROR_CODE
+                        if launch_attempt.error_code
+                        in (
+                            _HARNESS_NOT_CONFIGURED_ERROR_CODE,
+                            _OWNER_CREDENTIAL_REQUIRED_ERROR_CODE,
+                        )
                         else None
                     )
                     if launch_attempt.error_code == "session_binding_changed":
@@ -6855,19 +6862,24 @@ async def ensure_runner_connected(
             else:
                 _refusal_message = launch_attempt.error or ""
             if _refusal_code is not None and raise_host_refusal:
-                raise OmnigentError(
+                refusal = OmnigentError(
                     _refusal_message
                     or (
                         "The session harness is not configured on this host."
                         if _refusal_code == _HARNESS_NOT_CONFIGURED_ERROR_CODE
                         else "The session workspace no longer exists on the host."
                     ),
-                    code=(
-                        ErrorCode.HARNESS_NOT_CONFIGURED
-                        if _refusal_code == _HARNESS_NOT_CONFIGURED_ERROR_CODE
-                        else ErrorCode.WORKSPACE_MISSING
-                    ),
+                    code={
+                        _HARNESS_NOT_CONFIGURED_ERROR_CODE: ErrorCode.HARNESS_NOT_CONFIGURED,
+                        _OWNER_CREDENTIAL_REQUIRED_ERROR_CODE: ErrorCode.CONFLICT,
+                    }.get(_refusal_code, ErrorCode.WORKSPACE_MISSING),
                 )
+                if _refusal_code == _OWNER_CREDENTIAL_REQUIRED_ERROR_CODE:
+                    from omnigent.onboarding.sandboxes.base import OwnerCredentialMissingError
+
+                    # Chained so callers such as automations can tell the owner must reconnect.
+                    raise refusal from OwnerCredentialMissingError(_refusal_message)
+                raise refusal
             if _refusal_code is not None and _refusal_message:
                 _rer = getattr(app_state, "runner_exit_reports", None)
                 if _rer is not None:
@@ -7608,7 +7620,10 @@ async def _run_managed_wake(
                 host_registry,
                 host_conn,
             )
-            if launch_attempt.error_code == _HARNESS_NOT_CONFIGURED_ERROR_CODE:
+            if launch_attempt.error_code in (
+                _HARNESS_NOT_CONFIGURED_ERROR_CODE,
+                _OWNER_CREDENTIAL_REQUIRED_ERROR_CODE,
+            ):
                 reason = launch_attempt.error or "harness not configured on the sandbox host"
                 tracker.fail(session_id, reason)
                 _publish_sandbox_status(session_id, "failed", reason)
@@ -8116,6 +8131,8 @@ def _host_launch_failure_message(host_error: str | None, host_error_code: str) -
             "the agent's harness is not configured on the selected host — "
             f"run `{cli_invocation()} setup`"
         )
+    if host_error_code == _OWNER_CREDENTIAL_REQUIRED_ERROR_CODE:
+        return "The session owner's connected account must be reconnected."
     return "The session workspace no longer exists on the selected host."
 
 
@@ -8163,6 +8180,7 @@ async def _persist_host_launch_failure_turn(
     if host_error_code not in {
         _HARNESS_NOT_CONFIGURED_ERROR_CODE,
         _WORKSPACE_MISSING_ERROR_CODE,
+        _OWNER_CREDENTIAL_REQUIRED_ERROR_CODE,
     }:
         raise ValueError(f"unsafe host launch error code: {host_error_code!r}")
     error = ErrorData(
