@@ -2896,10 +2896,11 @@ export const JumpToTopButton = memo(function JumpToTopButton({
       clearTimeout(hideTimer);
       setScrolledUp(false);
     };
-    // Not when already pinned to the top or bottom: (re)arm the idle timer
-    // that fades the pill out once scrolling settles.
+    // Not when already at the top: (re)arm the idle timer that fades the pill
+    // out once scrolling settles. Input arrives before the scroll it causes, so
+    // the bottom is not checked here; the scroll handler hides it there.
     const revealUp = () => {
-      if (scrollEl.scrollTop <= 1 || atBottom()) return;
+      if (scrollEl.scrollTop <= 1) return;
       setScrolledUp(true);
       clearTimeout(hideTimer);
       hideTimer = setTimeout(() => setScrolledUp(false), SCROLL_REVEAL_MS);

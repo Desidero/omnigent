@@ -2011,6 +2011,19 @@ describe("JumpToTopButton", () => {
     expect(pill().className).toContain("pointer-events-none");
   });
 
+  it("reveals for the first wheel notch up from the bottom", () => {
+    const metrics = { scrollTop: 3_600, scrollHeight: 4000, clientHeight: 400 };
+    const { container, scroll, scroller } = makeScroller(metrics);
+    render(<JumpToTopButton containerEl={container} scroller={scroller} hasMoreHistory={true} />);
+    // The wheel event comes before the scroll it causes.
+    act(() => {
+      fireEvent.wheel(scroll, { deltaY: -120 });
+      metrics.scrollTop = 3_480;
+      fireEvent.scroll(scroll);
+    });
+    expect(pill().className).toContain("pointer-events-auto");
+  });
+
   it("follows the reader's keys and scrollbar drags", () => {
     const metrics = { scrollTop: 500, scrollHeight: 4000, clientHeight: 400 };
     const { container, scroll, scroller } = makeScroller(metrics);
