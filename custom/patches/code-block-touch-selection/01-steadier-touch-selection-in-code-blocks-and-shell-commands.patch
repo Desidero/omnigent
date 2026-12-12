@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Sat, 12 Dec 2026 18:01:36 +0000
+Subject: [PATCH] fix(web): steadier touch selection in code blocks and shell
+ commands
+
+On an iPhone, selecting text in a code block or a shell command is
+unreliable: a selection end often lands between two lines instead of on
+the text under the finger, and dragging it is choppy, more so in a
+popover than in the transcript.
+
+- Chat code blocks (Streamdown) and the tool cards' code panels render
+  each line as a display:block span inside an inline <code>, so the
+  lines are blocks inside an inline. WebKit splits such an inline around
+  an anonymous block, and positions between the line spans belong to the
+  split <code> rather than to a block between lines. <code> is now a
+  block in both, so the lines are plain blocks in a block. This is the
+  likely cause of the misplaced ends; it has not been confirmed on a
+  device.
+- Streamdown puts content-visibility: auto on every code block. The
+  transcript already turns that off; code in a popover kept it, with its
+  containment and relevance checks while the popover scrolls and the
+  selection moves. It is turned off there too.
+
+Layout is unchanged.
+
+Not upstream yet: proposed from fix/code-block-touch-selection; drop this copy once it merges.
+
+Docs: none (fix; no setting or API, code blocks look the same)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ web/src/components/ai-elements/code-block.test.tsx | 10 ++++++++++
+ web/src/components/ai-elements/code-block.tsx      |  3 ++-
+ web/src/index.css                                  | 10 ++++++++++
+ 3 files changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/web/src/components/ai-elements/code-block.test.tsx b/web/src/components/ai-elements/code-block.test.tsx
+index 64f0d9711b3a9243e7345c31c3ec3ffcceaae089..fd96e453b94bd55f99535b37f714eb96c6267b11 100644
+--- a/web/src/components/ai-elements/code-block.test.tsx
++++ b/web/src/components/ai-elements/code-block.test.tsx
+@@ -72,3 +72,13 @@ describe("CodeBlock — soft wrap", () => {
+     expect(pre!.className).toContain("wrap-anywhere");
+   });
+ });
++
++describe("CodeBlock — line layout", () => {
++  it("makes <code> a block, so its block line spans are not blocks inside an inline", () => {
++    const { container } = render(<CodeBlock code={"first\nsecond"} language="text" />);
++
++    const code = container.querySelector("pre > code");
++    expect(code?.classList.contains("block")).toBe(true);
++    expect(container.querySelectorAll("pre > code > span.block")).toHaveLength(2);
++  });
++});
+diff --git a/web/src/components/ai-elements/code-block.tsx b/web/src/components/ai-elements/code-block.tsx
+index 3cb66f1589b2cf3b60f43f31a6c142f413f4dc6f..d4dac08620786290689b89de70e7ba5e6701a432 100644
+--- a/web/src/components/ai-elements/code-block.tsx
++++ b/web/src/components/ai-elements/code-block.tsx
+@@ -310,7 +310,8 @@ const CodeBlockBody = memo(
+       >
+         <code
+           className={cn(
+-            "literal-code font-mono text-ui",
++            // Block, like the line spans inside it: see the code-block-body rule in index.css.
++            "literal-code block font-mono text-ui",
+             showLineNumbers && "[counter-increment:line_0] [counter-reset:line]",
+           )}
+         >
+diff --git a/web/src/index.css b/web/src/index.css
+index c167cacaddf6dec029035507b73d145d56cc54f0..bfc1d3f2d29504c1fd918de1e271e55bace5129e 100644
+--- a/web/src/index.css
++++ b/web/src/index.css
+@@ -2354,6 +2354,11 @@ body {
+ [data-streamdown="code-block-body"] {
+   font-size: 0.875em;
+ }
++/* Each line is a block span; keep them out of an inline <code> (blocks inside an
++ * inline), where iOS touch selection ends can land between lines. */
++[data-streamdown="code-block-body"] code {
++  display: block;
++}
+ /* Fallback mono fonts (e.g. JetBrains Mono) ship ligatures that can visually
+  * swallow spaces in CLI flags like `-c --markdown`; code must render literally. */
+ [data-streamdown="inline-code"],
+@@ -2412,6 +2417,11 @@ body {
+ [role="log"] [data-streamdown="code-block"] {
+   content-visibility: visible !important;
+ }
++/* A popover's code is short and is read and selected where it is: containment
++ * and on-scroll relevance checks there only slow a touch selection inside it. */
++[data-slot="popover-content"] [data-streamdown="code-block"] {
++  content-visibility: visible !important;
++}
+ 
+ /* Streamdown pins `text-sm` on table cells and h6. That tier is the caption
+  * step, so inside chat prose those read as a shrink rather than body text —
