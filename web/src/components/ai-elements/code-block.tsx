@@ -310,7 +310,8 @@ const CodeBlockBody = memo(
       >
         <code
           className={cn(
-            "literal-code font-mono text-ui",
+            // Block, like the line spans inside it: see the code-block-body rule in index.css.
+            "literal-code block font-mono text-ui",
             showLineNumbers && "[counter-increment:line_0] [counter-reset:line]",
           )}
         >
