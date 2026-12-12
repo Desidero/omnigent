@@ -8,6 +8,8 @@ import { Reasoning, ReasoningContent, ReasoningTrigger } from "@/components/ai-e
 import { firstLine } from "@/lib/toolValue";
 
 interface ReasoningViewProps {
+  /** The reasoning item's id: the reader's open/closed choice survives a virtual remount. */
+  rememberKey?: string | null;
   text: string;
   isStreaming: boolean;
   duration: number | undefined;
@@ -38,6 +40,7 @@ function reasoningPreview(text: string): string {
 
 // Later deltas rebuild the whole turn, including its already settled thoughts.
 export const ReasoningView = memo(function ReasoningView({
+  rememberKey,
   text,
   isStreaming,
   duration,
@@ -59,7 +62,12 @@ export const ReasoningView = memo(function ReasoningView({
       )
     : undefined;
   return (
-    <Reasoning isStreaming={isStreaming} duration={duration} expandable={expandable}>
+    <Reasoning
+      isStreaming={isStreaming}
+      duration={duration}
+      expandable={expandable}
+      rememberKey={rememberKey ? `reasoning:${rememberKey}` : undefined}
+    >
       <ReasoningTrigger getThinkingMessage={getThinkingMessage} />
       <ReasoningContent>{text}</ReasoningContent>
     </Reasoning>
