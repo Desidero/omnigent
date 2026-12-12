@@ -2895,7 +2895,11 @@ export const JumpToTopButton = memo(function JumpToTopButton({
     if (!scrollEl) return;
     let hideTimer: ReturnType<typeof setTimeout> | undefined;
     const atBottom = () => scrollEl.scrollTop >= scrollEl.scrollHeight - scrollEl.clientHeight - 1;
+    // Upward input reveals the pill once the transcript actually scrolls: the
+    // input comes first, and input inside a nested scroller never moves it.
+    let upIntentAt = -Infinity;
     const hide = () => {
+      upIntentAt = -Infinity;
       clearTimeout(hideTimer);
       setScrolledUp(false);
     };
@@ -2907,9 +2911,6 @@ export const JumpToTopButton = memo(function JumpToTopButton({
       clearTimeout(hideTimer);
       hideTimer = setTimeout(() => setScrolledUp(false), SCROLL_REVEAL_MS);
     };
-    // Upward input reveals the pill once the transcript actually scrolls: the
-    // input comes first, and input inside a nested scroller never moves it.
-    let upIntentAt = -Infinity;
     const noteUpIntent = () => {
       upIntentAt = performance.now();
     };

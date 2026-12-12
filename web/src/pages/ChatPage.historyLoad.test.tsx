@@ -2024,6 +2024,19 @@ describe("JumpToTopButton", () => {
     expect(pill().className).toContain("pointer-events-auto");
   });
 
+  it("does not reveal when the reader turns back down right after an upward notch", () => {
+    const metrics = { scrollTop: 2_000, scrollHeight: 4000, clientHeight: 400 };
+    const { container, scroll, scroller } = makeScroller(metrics);
+    render(<JumpToTopButton containerEl={container} scroller={scroller} hasMoreHistory={true} />);
+    act(() => {
+      fireEvent.wheel(scroll, { deltaY: -120 });
+      fireEvent.wheel(scroll, { deltaY: 120 });
+      metrics.scrollTop = 2_120;
+      fireEvent.scroll(scroll);
+    });
+    expect(pill().className).not.toContain("pointer-events-auto");
+  });
+
   it("does not reveal for a wheel inside a nested scroller", () => {
     const metrics = { scrollTop: 3_600, scrollHeight: 4000, clientHeight: 400 };
     const { container, scroll, scroller } = makeScroller(metrics);
