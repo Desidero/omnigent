@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
 } from "react";
+import type { ComponentProps } from "react";
 import { createPortal, flushSync } from "react-dom";
 import {
   type VirtualItem,
@@ -109,6 +110,7 @@ import {
 } from "@/components/chat/transcriptFollow";
 import { usePeerSessionMessageDisplay } from "@/lib/peerSessionMessagePreferences";
 import { SCROLL_RESTORE_BUDGET_MS } from "@/shell/useScrollRestore";
+import { ExpansionMemoryProvider } from "@/hooks/expansionMemory";
 
 export interface TranscriptProps {
   /** Ref callback for the conversation wrapper element (SelectionPopup scope +
@@ -1068,7 +1070,16 @@ export function pinUntilSettled(
   return finish;
 }
 
-export function VirtualBubbleList({
+/** The transcript's rows; remembers what the reader opened in them across virtual remounts. */
+export function VirtualBubbleList(props: ComponentProps<typeof VirtualBubbleListRows>) {
+  return (
+    <ExpansionMemoryProvider scope={props.conversationId ?? undefined}>
+      <VirtualBubbleListRows {...props} />
+    </ExpansionMemoryProvider>
+  );
+}
+
+function VirtualBubbleListRows({
   bubbles,
   scrollEl,
   lastAssistantIndex,

@@ -54,6 +54,7 @@ import {
 import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
 import { useFileViewer, useWorkspacePaths } from "@/shell/FileViewerContext";
 import { useChatStore } from "@/store/chatStore";
+import { useExpansionMemory } from "@/hooks/expansionMemory";
 import {
   DIFF_TONE_CLASS,
   CodePanel,
@@ -116,11 +117,15 @@ export function formatToolDuration(seconds: number): string {
 // Skip Radix's hidden content and style reads until first open; keep it mounted
 // afterward. Radix suppresses the enter animation of a body that mounts open, so
 // the owner's layout effect (after Radix's) clears that suppression before paint.
-function useMountOnFirstOpen() {
-  const [bodyMounted, setBodyMounted] = useState(false);
+// A body that mounts open because the row remounted keeps it: nothing fades in.
+function useMountOnFirstOpen(initiallyOpen = false) {
+  const [bodyMounted, setBodyMounted] = useState(initiallyOpen);
   const bodyRef = useRef<HTMLDivElement>(null);
+  // Read, never cleared: a body mounted open stays mounted, so this effect runs
+  // again only under StrictMode's replay, which must keep the suppression too.
+  const keepSuppressedRef = useRef(initiallyOpen);
   useLayoutEffect(() => {
-    if (!bodyMounted) return;
+    if (!bodyMounted || keepSuppressedRef.current) return;
     const node = bodyRef.current;
     if (node) {
       node.style.animationName = "";
@@ -133,6 +138,8 @@ function useMountOnFirstOpen() {
 interface ToolCardProps {
   /** Display name for the tool. For native tools, this is the friendly label. */
   name: string;
+  /** The tool item's id: the reader's open/closed choice survives a virtual remount. */
+  rememberKey?: string | null;
   /**
    * Set for native (provider-managed) tools — the underlying type
    * (e.g. "web_search_call"). Used to pick the category icon.
@@ -168,6 +175,7 @@ export function ToolCard({
   duration,
   resultItemId,
   truncatedOutputLength,
+  rememberKey,
 }: ToolCardProps) {
   const view = toolViewFor(name);
   const call = useMemo<ToolCall>(
@@ -211,8 +219,10 @@ export function ToolCard({
       () => setOutputLoad("failed"),
     );
   }, [conversationId, loadToolOutput, resultItemId]);
-  const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen();
-  const [open, setOpen] = useState(false);
+  const expansion = useExpansionMemory(rememberKey ? `tool:${rememberKey}` : undefined);
+  const initiallyOpen = expansion.remembered ?? false;
+  const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen(initiallyOpen);
+  const [open, setOpen] = useState(initiallyOpen);
   // Also covers a row that is already open when a reconnect swaps a loaded
   // result back to its preview. The store shares one request per item.
   useEffect(() => {
@@ -221,10 +231,11 @@ export function ToolCard({
 
   return (
     <Collapsible
-      defaultOpen={false}
+      defaultOpen={initiallyOpen}
       onOpenChange={(next) => {
         handleOpenChange(next);
         setOpen(next);
+        expansion.remember(next);
       }}
       className="group not-prose w-full"
     >
@@ -551,7 +562,10 @@ function RawToggleButton({ pressed, onToggle }: { pressed: boolean; onToggle: ()
  */
 export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
   const label = formatToolRunLabel(tools.map(toolRunCall));
-  const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen();
+  const firstId = tools[0]?.itemId;
+  const expansion = useExpansionMemory(firstId ? `tool-group:${firstId}` : undefined);
+  const initiallyOpen = expansion.remembered ?? false;
+  const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen(initiallyOpen);
   return (
     // Named `group/tool-summary` so this collapsible only rotates its
     // OWN chevron (line 296 in `ToolTriggerRow` uses an unnamed
@@ -559,8 +573,11 @@ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
     // any ancestor `.group[data-state=open]` and incorrectly rotate
     // chevrons of inner tool cards when this outer group is open).
     <Collapsible
-      defaultOpen={false}
-      onOpenChange={handleOpenChange}
+      defaultOpen={initiallyOpen}
+      onOpenChange={(next) => {
+        handleOpenChange(next);
+        expansion.remember(next);
+      }}
       className="group/tool-summary not-prose w-full"
     >
       <CollapsibleTrigger className="flex cursor-pointer items-center gap-1.5 py-0.5 text-left text-muted-foreground text-ui transition-colors hover:text-foreground mobile-touch-target">
@@ -577,6 +594,7 @@ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
               return (
                 <ToolCard
                   key={`tool:${item.execution.callId}`}
+                  rememberKey={item.itemId}
                   name={item.execution.name}
                   arguments={item.execution.arguments}
                   output={item.output}
@@ -592,6 +610,7 @@ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
               return (
                 <ToolCard
                   key={`native:${item.itemId ?? item.label}`}
+                  rememberKey={item.itemId}
                   name={item.label}
                   nativeToolType={item.toolType}
                   arguments={item.data}

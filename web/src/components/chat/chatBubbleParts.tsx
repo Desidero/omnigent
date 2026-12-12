@@ -129,6 +129,7 @@ import {
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { supersedePlanStop } from "@/store/planStops";
 import { useConversationEntryState } from "@/hooks/useConversationEntryState";
+import { useExpansionMemory } from "@/hooks/expansionMemory";
 import {
   ConversationScopeContext,
   useScopedConversationId,
@@ -1559,7 +1560,10 @@ function UserBubble({
   // Collapse long prompts by default to avoid expensive Markdown parsing and
   // a large DOM for text the user hasn't asked to read yet.
   const isLong = renderedText.length > COLLAPSE_THRESHOLD;
-  const [isCollapsed, setIsCollapsed] = useState(isLong);
+  const promptExpansion = useExpansionMemory(`prompt:${bubble.itemId}`);
+  const [isCollapsed, setIsCollapsed] = useState(() =>
+    promptExpansion.remembered === undefined ? isLong : !promptExpansion.remembered,
+  );
   const visibleText = isCollapsed
     ? omitIncompleteLocalReviewComment(sliceByCodePoint(renderedText, COLLAPSE_THRESHOLD))
     : renderedText;
@@ -1821,7 +1825,10 @@ function UserBubble({
                     {isLong && (
                       <button
                         type="button"
-                        onClick={() => setIsCollapsed((c) => !c)}
+                        onClick={() => {
+                          promptExpansion.remember(isCollapsed);
+                          setIsCollapsed(!isCollapsed);
+                        }}
                         className="mt-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors"
                       >
                         {isCollapsed

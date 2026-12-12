@@ -2632,6 +2632,39 @@ describe("buildBubbles — reasoning", () => {
   });
 });
 
+describe("buildBubbles — reasoning remember keys", () => {
+  const reasoningOf = (blocks: AnyBlock[]) =>
+    (buildBubbles(blocks, null)[0] as Extract<Bubble, { kind: "assistant" }>)
+      .items[0] as Extract<RenderItem, { kind: "reasoning" }>;
+
+  it("keys a loaded reasoning section by its item, though it carries no item id", () => {
+    const [block] = itemsToBlocks([
+      {
+        type: "reasoning",
+        id: "rs_loaded",
+        response_id: "resp_r",
+        summary: [{ type: "summary_text", text: "Weighing the options" }],
+      } as unknown as ConversationItem,
+    ]);
+    const reasoning = reasoningOf([block!]);
+    expect(reasoning.itemId).toBeNull();
+    expect(reasoning.rememberKey).toBe("rs_loaded");
+  });
+
+  it("keys a streamed section once its item is saved, and not before", () => {
+    const streaming: AnyBlock[] = [
+      { type: "reasoning_start", ctx: ctx() },
+      { type: "reasoning_chunk", ctx: ctx(), text: "thinking" },
+    ];
+    expect(reasoningOf(streaming).rememberKey).toBeUndefined();
+    const saved: AnyBlock[] = [
+      { type: "reasoning_start", ctx: ctx(), streamedItemId: "rs_streamed" },
+      { type: "reasoning_chunk", ctx: ctx(), text: "thinking" },
+    ];
+    expect(reasoningOf(saved).rememberKey).toBe("rs_streamed");
+  });
+});
+
 describe("buildBubbles — slash_command items", () => {
   it("slash_command block becomes a slash_command RenderItem inside its bubble", () => {
     const blocks: AnyBlock[] = [
