@@ -2139,14 +2139,36 @@ export const KeepBottomOnResize = memo(function KeepBottomOnResize() {
   return null;
 });
 
-export function HistoryLoadingIndicator() {
+/** How long a page has to be loading before the spinner shows: a page from memory never flashes it. */
+export const HISTORY_LOADING_REVEAL_MS = 300;
+
+/**
+ * The slot above the transcript where older pages arrive. It keeps its height
+ * whether or not a page is loading, so a page starting or finishing never moves
+ * the rows below it; the spinner shows only once a page has been loading for a
+ * moment, while screen readers hear the status at once.
+ */
+export function HistoryLoadingIndicator({ loading }: { loading: boolean }) {
+  const [revealed, setRevealed] = useState(false);
+  useEffect(() => {
+    if (!loading) {
+      setRevealed(false);
+      return;
+    }
+    const timer = setTimeout(() => setRevealed(true), HISTORY_LOADING_REVEAL_MS);
+    return () => clearTimeout(timer);
+  }, [loading]);
   return (
     <div
       role="status"
+      data-testid="history-loading-slot"
       className="flex items-center justify-center gap-2 py-2 text-muted-foreground text-ui"
     >
-      <Loader2Icon className="size-4 animate-spin" aria-hidden />
-      Loading earlier messages…
+      <span className={cn("flex items-center gap-2", !revealed && "invisible")} aria-hidden>
+        <Loader2Icon className="size-4 animate-spin" />
+        Loading earlier messages…
+      </span>
+      {loading && <span className="sr-only">Loading earlier messages…</span>}
     </div>
   );
 }
@@ -2861,34 +2883,79 @@ export const JumpToTopButton = memo(function JumpToTopButton({
   }, [containerEl]);
 
   // Track whether the loaded window is scrolled to its very top, and reveal the
-  // pill whenever the user scrolls up (auto-hiding after they pause).
+  // pill while the reader scrolls up (auto-hiding after they pause). Only the
+  // reader's own input sets the direction: the transcript moves scrollTop
+  // itself to keep their place while rows above load or re-measure, and
+  // reading those writes as scrolling down blinked the pill off and on.
   const scrollEl = scroller?.el ?? null;
   useEffect(() => {
     if (!scrollEl) return;
-    let lastTop = scrollEl.scrollTop;
     let hideTimer: ReturnType<typeof setTimeout> | undefined;
+    const atBottom = () => scrollEl.scrollTop >= scrollEl.scrollHeight - scrollEl.clientHeight - 1;
+    const hide = () => {
+      clearTimeout(hideTimer);
+      setScrolledUp(false);
+    };
+    // Not when already pinned to the top or bottom: (re)arm the idle timer
+    // that fades the pill out once scrolling settles.
+    const revealUp = () => {
+      if (scrollEl.scrollTop <= 1 || atBottom()) return;
+      setScrolledUp(true);
+      clearTimeout(hideTimer);
+      hideTimer = setTimeout(() => setScrolledUp(false), SCROLL_REVEAL_MS);
+    };
     const onScroll = () => {
-      const top = scrollEl.scrollTop;
-      const next = top <= 1;
-      const atBottom = top >= scrollEl.scrollHeight - scrollEl.clientHeight - 1;
+      const next = scrollEl.scrollTop <= 1;
       setAtTop((prev) => (prev === next ? prev : next));
-      // Upward scroll (and not already pinned to the top): show the pill and
-      // (re)arm the idle timer that fades it out once scrolling settles.
-      if (top < lastTop - 1 && top > 1 && !atBottom) {
-        setScrolledUp(true);
-        clearTimeout(hideTimer);
-        hideTimer = setTimeout(() => setScrolledUp(false), SCROLL_REVEAL_MS);
-      } else if (top > lastTop + 1 || atBottom) {
-        clearTimeout(hideTimer);
-        setScrolledUp(false);
-      }
-      lastTop = top;
+      if (atBottom()) hide();
+    };
+    const onWheel = (event: WheelEvent) => {
+      if (event.deltaY < 0) revealUp();
+      else if (event.deltaY > 0) hide();
+    };
+    const onScrollbarDrag = (event: Event) => {
+      const { direction } = (event as CustomEvent<TranscriptScrollbarDragDetail>).detail;
+      if (direction === "down") hide();
+      else revealUp();
+    };
+    let touchY: number | null = null;
+    const onTouchStart = (event: TouchEvent) => {
+      touchY = event.touches[0]?.clientY ?? null;
+    };
+    // A finger moving down the pane scrolls it up.
+    const onTouchMove = (event: TouchEvent) => {
+      const y = event.touches[0]?.clientY;
+      if (y === undefined || touchY === null) return;
+      if (y > touchY + 1) revealUp();
+      else if (y < touchY - 1) hide();
+      touchY = y;
+    };
+    const doc = scrollEl.ownerDocument;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || isEditableTarget(event.target)) return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.shiftKey && event.key !== " ") return;
+      const target = event.target;
+      if (!(target instanceof Node) || (target !== doc.body && !scrollEl.contains(target))) return;
+      const key = event.key === " " ? (event.shiftKey ? "PageUp" : "PageDown") : event.key;
+      if (HISTORY_SCROLL_KEYS.has(key)) revealUp();
+      else if (HISTORY_LEAVE_KEYS.has(key)) hide();
     };
     onScroll();
     scrollEl.addEventListener("scroll", onScroll, { passive: true });
+    scrollEl.addEventListener("wheel", onWheel, { passive: true });
+    scrollEl.addEventListener("touchstart", onTouchStart, { passive: true });
+    scrollEl.addEventListener("touchmove", onTouchMove, { passive: true });
+    scrollEl.addEventListener(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, onScrollbarDrag);
+    doc.addEventListener("keydown", onKeyDown);
     return () => {
       clearTimeout(hideTimer);
       scrollEl.removeEventListener("scroll", onScroll);
+      scrollEl.removeEventListener("wheel", onWheel);
+      scrollEl.removeEventListener("touchstart", onTouchStart);
+      scrollEl.removeEventListener("touchmove", onTouchMove);
+      scrollEl.removeEventListener(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, onScrollbarDrag);
+      doc.removeEventListener("keydown", onKeyDown);
     };
   }, [scrollEl]);
 

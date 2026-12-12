@@ -1,11 +1,13 @@
-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { Profiler, useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UserMessageBlock } from "@/lib/blocks";
 import { TRANSCRIPT_SCROLLBAR_DRAG_EVENT } from "@/pages/TranscriptScrollbar";
 import { useChatStore } from "@/store/chatStore";
+import { HISTORY_LOADING_REVEAL_MS } from "@/components/chat/chatBubbleParts";
 import {
   HistoryAutoLoader,
+  HistoryLoadingIndicator,
   JumpToTopButton,
   KeepBottomOnResize,
   LatestTurnSpacer,
@@ -1799,6 +1801,48 @@ describe("LatestTurnSpacer", () => {
   });
 });
 
+describe("HistoryLoadingIndicator", () => {
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it("keeps its slot while a page loads, and shows the spinner only for a slow page", () => {
+    vi.useFakeTimers();
+    const view = render(<HistoryLoadingIndicator loading={false} />);
+    const slot = screen.getByTestId("history-loading-slot");
+    const spinner = () => slot.firstElementChild!;
+    // What screen readers hear: the spinner itself is aria-hidden.
+    const announced = () => slot.querySelector(".sr-only")?.textContent ?? null;
+    expect(spinner()).toHaveClass("invisible");
+    expect(spinner()).toHaveAttribute("aria-hidden", "true");
+    expect(announced()).toBeNull();
+
+    // A page from memory starts and lands within the reveal delay: nothing flashes,
+    // the slot (and so every row below it) stays where it was.
+    view.rerender(<HistoryLoadingIndicator loading />);
+    expect(screen.getByTestId("history-loading-slot")).toBe(slot);
+    expect(spinner()).toHaveClass("invisible");
+    expect(announced()).toBe("Loading earlier messages…");
+    act(() => {
+      vi.advanceTimersByTime(HISTORY_LOADING_REVEAL_MS - 50);
+    });
+    view.rerender(<HistoryLoadingIndicator loading={false} />);
+    act(() => {
+      vi.advanceTimersByTime(1_000);
+    });
+    expect(spinner()).toHaveClass("invisible");
+
+    // A slow page shows the spinner in the same slot.
+    view.rerender(<HistoryLoadingIndicator loading />);
+    act(() => {
+      vi.advanceTimersByTime(HISTORY_LOADING_REVEAL_MS);
+    });
+    expect(screen.getByTestId("history-loading-slot")).toBe(slot);
+    expect(spinner()).not.toHaveClass("invisible");
+  });
+});
+
 describe("JumpToTopButton", () => {
   afterEach(() => {
     cleanup();
@@ -1888,7 +1932,7 @@ describe("JumpToTopButton", () => {
     expect(pill().className).toContain("pointer-events-none");
   });
 
-  it("reveals when the user scrolls up, then auto-hides after the linger timeout", () => {
+  it("reveals when the reader scrolls up, then auto-hides after the linger timeout", () => {
     vi.useFakeTimers();
     const { container, scroll, scroller } = makeScroller({
       scrollTop: 500,
@@ -1901,8 +1945,9 @@ describe("JumpToTopButton", () => {
     // Mount reads the initial position; no scroll yet, so the pill stays hidden.
     expect(pill().className).toContain("pointer-events-none");
 
-    // Scroll up (scrollTop decreases): the pill reveals without any hover.
+    // The reader scrolls up: the pill reveals without any hover.
     act(() => {
+      fireEvent.wheel(scroll, { deltaY: -120 });
       metrics.scrollTop = 300;
       fireEvent.scroll(scroll);
     });
@@ -1925,10 +1970,69 @@ describe("JumpToTopButton", () => {
 
     render(<JumpToTopButton containerEl={container} scroller={scroller} hasMoreHistory={true} />);
 
-    // Scrolling down (scrollTop increases) must not surface the pill.
+    // Scrolling down must not surface the pill.
     act(() => {
+      fireEvent.wheel(scroll, { deltaY: 120 });
       metrics.scrollTop = 600;
       fireEvent.scroll(scroll);
+    });
+    expect(pill().className).toContain("pointer-events-none");
+  });
+
+  it("ignores the transcript's own scroll writes while the reader scrolls up", () => {
+    vi.useFakeTimers();
+    const metrics = { scrollTop: 500, scrollHeight: 4000, clientHeight: 400 };
+    const { container, scroll, scroller } = makeScroller(metrics);
+    render(<JumpToTopButton containerEl={container} scroller={scroller} hasMoreHistory={true} />);
+    act(() => {
+      fireEvent.wheel(scroll, { deltaY: -120 });
+      metrics.scrollTop = 400;
+      fireEvent.scroll(scroll);
+    });
+    expect(pill().className).toContain("pointer-events-auto");
+
+    // A row above re-measures and the transcript holds the reader's place by
+    // moving scrollTop down: the reader is still scrolling up, so the pill stays.
+    act(() => {
+      metrics.scrollTop = 1_400;
+      fireEvent.scroll(scroll);
+    });
+    expect(pill().className).toContain("pointer-events-auto");
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(pill().className).toContain("pointer-events-none");
+
+    // Nor does a hold that moves scrollTop up bring it back without the reader.
+    act(() => {
+      metrics.scrollTop = 900;
+      fireEvent.scroll(scroll);
+    });
+    expect(pill().className).toContain("pointer-events-none");
+  });
+
+  it("follows the reader's keys and scrollbar drags", () => {
+    const metrics = { scrollTop: 500, scrollHeight: 4000, clientHeight: 400 };
+    const { container, scroll, scroller } = makeScroller(metrics);
+    render(<JumpToTopButton containerEl={container} scroller={scroller} hasMoreHistory={true} />);
+    act(() => {
+      fireEvent.keyDown(document.body, { key: "PageUp" });
+    });
+    expect(pill().className).toContain("pointer-events-auto");
+    act(() => {
+      fireEvent.keyDown(document.body, { key: "End" });
+    });
+    expect(pill().className).toContain("pointer-events-none");
+    act(() => {
+      scroll.dispatchEvent(
+        new CustomEvent(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, { detail: { direction: "up" } }),
+      );
+    });
+    expect(pill().className).toContain("pointer-events-auto");
+    act(() => {
+      scroll.dispatchEvent(
+        new CustomEvent(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, { detail: { direction: "down" } }),
+      );
     });
     expect(pill().className).toContain("pointer-events-none");
   });
