@@ -493,3 +493,67 @@ it("keeps a renamed top bubble's row across a history prepend", () => {
   expect(switchedGetItemKey).not.toBe(prependedGetItemKey);
   expect(switchedGetItemKey(1)).toBe("assistant:assistant-0");
 });
+
+it("keeps a row's opened parts open when the row unmounts and comes back", () => {
+  const prompt: Bubble = {
+    kind: "user",
+    itemId: "long-prompt",
+    content: [{ type: "input_text", text: "x".repeat(12_001) + "TAIL" }],
+  };
+  const reply: Bubble = {
+    kind: "assistant",
+    responseId: "remount-reply",
+    stableId: "remount-reply",
+    lifecycle: "completed",
+    error: null,
+    items: [
+      {
+        kind: "reasoning",
+        itemId: null,
+        rememberKey: "think-1",
+        text: "Weighing the options",
+        duration: 2,
+      },
+      {
+        kind: "tool",
+        itemId: "fc_remount",
+        execution: {
+          name: "remount_tool",
+          arguments: {},
+          argsSummary: "",
+          callId: "c_remount",
+          agentName: "nessie",
+          executedBy: "server",
+          output: "ok",
+        },
+        output: "ok",
+        state: "output-available",
+        startedAt: null,
+        duration: undefined,
+      },
+      { kind: "text", itemId: "remount-done", text: "Done.", final: true },
+    ],
+  };
+  const other: Bubble = { ...bubble, itemId: "stays" };
+  const view = render(messageList([prompt, reply, other], false, true));
+  fireEvent.click(screen.getByRole("button", { name: /show full prompt/i }));
+  fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
+  fireEvent.click(screen.getByRole("button", { name: /Called 1 tool/ }));
+  fireEvent.click(screen.getByRole("button", { name: /Remount tool/ }));
+  fireEvent.click(screen.getByRole("button", { name: /Weighing the options/i }));
+  const opened = () => ({
+    prompt: screen.queryByRole("button", { name: /collapse prompt/i }) !== null,
+    fold: screen.queryByRole("button", { name: /^Worked/ })?.getAttribute("aria-expanded"),
+    group: screen.queryByRole("button", { name: /Called 1 tool/ })?.getAttribute("aria-expanded"),
+    tool: screen.queryByRole("button", { name: /Remount tool/ })?.getAttribute("aria-expanded"),
+    reasoning: screen
+      .getByRole("button", { name: /Weighing the options/i })
+      .getAttribute("aria-expanded"),
+  });
+  const expanded = { prompt: true, fold: "true", group: "true", tool: "true", reasoning: "true" };
+  expect(opened()).toEqual(expanded);
+  // Scrolled out of the virtual window and back: the rows remount.
+  view.rerender(messageList([other], false, true));
+  view.rerender(messageList([prompt, reply, other], false, true));
+  expect(opened()).toEqual(expanded);
+});
