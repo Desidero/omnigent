@@ -72,3 +72,13 @@ describe("CodeBlock — soft wrap", () => {
     expect(pre!.className).toContain("wrap-anywhere");
   });
 });
+
+describe("CodeBlock — line layout", () => {
+  it("makes <code> a block, so its block line spans are not blocks inside an inline", () => {
+    const { container } = render(<CodeBlock code={"first\nsecond"} language="text" />);
+
+    const code = container.querySelector("pre > code");
+    expect(code?.classList.contains("block")).toBe(true);
+    expect(container.querySelectorAll("pre > code > span.block")).toHaveLength(2);
+  });
+});
