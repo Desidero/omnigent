@@ -43,6 +43,7 @@
 //     deduping by item id.
 
 import { startVisibleInterval } from "@/lib/visibleInterval";
+import { isReaderAwayFromEnd } from "@/lib/readerPlace";
 import { isSupersededWrite } from "@/lib/supersededWrite";
 import { getCachedServerInfo, reducedUiPollingEnabled } from "@/lib/capabilities";
 import type { InfiniteData, QueryClient } from "@tanstack/react-query";
@@ -7695,6 +7696,14 @@ function dropEphemeralInFlightBlocks(
 const RECONNECT_BACKFILL_MAX_PAGES = 4;
 
 /**
+ * Past those pages, how many items in all a reconnect reads back, in
+ * older-history pages, to reach the loaded transcript while its reader is
+ * reading older history. Re-hydrating instead drops every loaded item older
+ * than the fresh window, the one the reader is reading included.
+ */
+const RECONNECT_BACKFILL_MAX_ITEMS = 1_000;
+
+/**
  * Launch stages are not replayed, so a launch last seen in flight takes a snapshot's
  * stage; one that settled unseen starts the runner grace a live `ready` would.
  */
@@ -8262,7 +8271,8 @@ async function rehydrateWindowOnReconnect(
   get: Getter,
   ignoredNativeMessageIds: Set<string>,
   statusPatchFor: (s: ChatState) => Partial<ChatState>,
-): Promise<ReconnectBackfill> {
+  pageInstead: () => boolean = () => false,
+): Promise<ReconnectBackfill | "paging"> {
   // Pinned at entry (still the caller's generation — its guards just passed).
   const generation = get().historyGeneration;
   let fresh: SessionItemsPage;
@@ -8274,6 +8284,8 @@ async function rehydrateWindowOnReconnect(
     return "failed";
   }
   if (isConversationDisposed(id) || get().historyGeneration !== generation) return "skipped";
+  // The reader scrolled up into loaded history meanwhile: page back to it instead.
+  if (pageInstead()) return "paging";
   const snapshotNativeMessageIds = nativeCompletedMessageIds(fresh.items);
   snapshotNativeMessageIds.forEach((messageId) => ignoredNativeMessageIds.add(messageId));
   const freshBlocks = itemsToBlocks(fresh.items);
@@ -8476,34 +8488,56 @@ async function reconcileOnReconnect(
   let items = page.items;
   let hasMore = page.hasMore;
   let covered = !hasMore || items.some((it) => preGapIds.has(it.id));
-  // Each page starts before the cursor returned by the prior page.
+  // Each page starts before the cursor returned by the prior page. While the
+  // reader is reading older history (asked per page: they may scroll up
+  // meanwhile), a gap longer than the small pages continues in older-history
+  // pages so the re-hydrate doesn't drop it.
+  const keepsHistory = () => preGapIds.size > 0 && isReaderAwayFromEnd(id);
+  // False once paging can't make progress (stale cursor, empty page).
+  let canPage = true;
+  let fetched = 1;
   /* oxlint-disable no-await-in-loop */
-  for (let fetched = 1; !covered && fetched < RECONNECT_BACKFILL_MAX_PAGES; fetched += 1) {
-    const cursor = items[0]?.id;
-    if (!cursor) break;
-    let older: SessionItemsPage;
-    try {
-      older = await withReadTimeout((signal) =>
-        fetchHistoryPage(id, { olderThan: cursor, signal }),
-      );
-    } catch (error) {
-      // A cursor whose item was deleted can never be paged past. Stop the
-      // backfill with the gap still uncovered so the full rehydrate below
-      // runs, instead of leaving items no path can fetch.
-      if (isStaleCursorError(error)) break;
-      return "failed";
+  for (;;) {
+    for (; !covered; fetched += 1) {
+      const cursor = items[0]?.id;
+      if (!cursor) {
+        canPage = false;
+        break;
+      }
+      const extended = fetched >= RECONNECT_BACKFILL_MAX_PAGES;
+      if (extended && (!keepsHistory() || items.length >= RECONNECT_BACKFILL_MAX_ITEMS)) break;
+      let older: SessionItemsPage;
+      try {
+        older = await withReadTimeout((signal) =>
+          fetchHistoryPage(id, {
+            olderThan: cursor,
+            signal,
+            ...(extended ? { limit: OLDER_HISTORY_PAGE_ITEMS } : {}),
+          }),
+        );
+      } catch (error) {
+        // A cursor whose item was deleted can never be paged past. Stop the
+        // backfill with the gap still uncovered so the full rehydrate below
+        // runs, instead of leaving items no path can fetch.
+        if (isStaleCursorError(error)) {
+          canPage = false;
+          break;
+        }
+        return "failed";
+      }
+      if (stale()) return "skipped";
+      items = [...older.items, ...items];
+      hasMore = older.hasMore;
+      covered = !hasMore || older.items.some((it) => preGapIds.has(it.id));
+      if (older.items.length === 0) {
+        canPage = false; // no progress; avoid refetching the same cursor
+        break;
+      }
     }
-    if (stale()) return "skipped";
-    items = [...older.items, ...items];
-    hasMore = older.hasMore;
-    covered = !hasMore || older.items.some((it) => preGapIds.has(it.id));
-    if (older.items.length === 0) break; // no progress; avoid refetching the same cursor
-  }
-  /* oxlint-enable no-await-in-loop */
-  const snapshotNativeMessageIds = nativeCompletedMessageIds(items);
-  snapshotNativeMessageIds.forEach((messageId) => ignoredNativeMessageIds.add(messageId));
-  if (!covered) {
-    return rehydrateWindowOnReconnect(
+    if (covered) break;
+    // Completed native messages in the pages stay suppressed even if the fresh window misses them.
+    nativeCompletedMessageIds(items).forEach((messageId) => ignoredNativeMessageIds.add(messageId));
+    const rehydrated = await rehydrateWindowOnReconnect(
       id,
       session,
       preGapIds,
@@ -8512,8 +8546,14 @@ async function reconcileOnReconnect(
       get,
       ignoredNativeMessageIds,
       statusPatchFor,
+      () => canPage && keepsHistory() && items.length < RECONNECT_BACKFILL_MAX_ITEMS,
     );
+    if (rehydrated !== "paging") return rehydrated;
+    fetched = Math.max(fetched, RECONNECT_BACKFILL_MAX_PAGES);
   }
+  /* oxlint-enable no-await-in-loop */
+  const snapshotNativeMessageIds = nativeCompletedMessageIds(items);
+  snapshotNativeMessageIds.forEach((messageId) => ignoredNativeMessageIds.add(messageId));
 
   const snapshotBlocks = itemsToBlocks(items);
   const snapshotPending = pendingElicitationBlocksFromSnapshot(session);
