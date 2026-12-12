@@ -7,6 +7,8 @@ import { Reasoning, ReasoningContent, ReasoningTrigger } from "@/components/ai-e
 import { firstLine } from "@/lib/toolValue";
 
 interface ReasoningViewProps {
+  /** The reasoning item's id: the reader's open/closed choice survives a virtual remount. */
+  rememberKey?: string | null;
   text: string;
   isStreaming: boolean;
   duration: number | undefined;
@@ -35,7 +37,7 @@ function reasoningPreview(text: string): string {
   return "";
 }
 
-export function ReasoningView({ text, isStreaming, duration }: ReasoningViewProps) {
+export function ReasoningView({ rememberKey, text, isStreaming, duration }: ReasoningViewProps) {
   // A reasoning section is only worth expanding when it has something to
   // show. While streaming we keep it expandable even before the first
   // chunk lands (the "Thinking..." shimmer is live feedback, and content
@@ -53,7 +55,12 @@ export function ReasoningView({ text, isStreaming, duration }: ReasoningViewProp
       )
     : undefined;
   return (
-    <Reasoning isStreaming={isStreaming} duration={duration} expandable={expandable}>
+    <Reasoning
+      isStreaming={isStreaming}
+      duration={duration}
+      expandable={expandable}
+      rememberKey={rememberKey ? `reasoning:${rememberKey}` : undefined}
+    >
       <ReasoningTrigger getThinkingMessage={getThinkingMessage} />
       <ReasoningContent>{text}</ReasoningContent>
     </Reasoning>
