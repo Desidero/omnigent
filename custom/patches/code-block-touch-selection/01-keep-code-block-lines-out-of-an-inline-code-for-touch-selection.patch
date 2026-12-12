@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Sat, 12 Dec 2026 18:01:36 +0000
+Subject: [PATCH] fix(web): keep code block lines out of an inline <code> for
+ touch selection
+
+Selecting text in a code block or a shell command on an iPhone is
+unreliable: a selection end often lands between two lines instead of on
+the text under the finger. Both chat code blocks (Streamdown) and the
+code panels of tool cards render each line as a display:block span
+inside an inline <code>, so every line is a block inside an inline.
+WebKit lays that out with anonymous continuation boxes, and the caret
+positions between the line spans belong to those zero-height boxes,
+which sit between the lines.
+
+Make <code> a block in both: the line spans are then plain blocks in a
+block, and a position between two lines resolves to the end or start of
+a line's text. Layout is unchanged.
+
+Not upstream yet: proposed from fix/code-block-touch-selection; drop this copy once it merges.
+
+Docs: none (fix; no setting or API, code blocks look the same)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ web/src/components/ai-elements/code-block.test.tsx | 10 ++++++++++
+ web/src/components/ai-elements/code-block.tsx      |  3 ++-
+ web/src/index.css                                  |  5 +++++
+ 3 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/web/src/components/ai-elements/code-block.test.tsx b/web/src/components/ai-elements/code-block.test.tsx
+index 64f0d9711b3a9243e7345c31c3ec3ffcceaae089..fd96e453b94bd55f99535b37f714eb96c6267b11 100644
+--- a/web/src/components/ai-elements/code-block.test.tsx
++++ b/web/src/components/ai-elements/code-block.test.tsx
+@@ -72,3 +72,13 @@ describe("CodeBlock — soft wrap", () => {
+     expect(pre!.className).toContain("wrap-anywhere");
+   });
+ });
++
++describe("CodeBlock — line layout", () => {
++  it("makes <code> a block, so its block line spans are not blocks inside an inline", () => {
++    const { container } = render(<CodeBlock code={"first\nsecond"} language="text" />);
++
++    const code = container.querySelector("pre > code");
++    expect(code?.classList.contains("block")).toBe(true);
++    expect(container.querySelectorAll("pre > code > span.block")).toHaveLength(2);
++  });
++});
+diff --git a/web/src/components/ai-elements/code-block.tsx b/web/src/components/ai-elements/code-block.tsx
+index 3cb66f1589b2cf3b60f43f31a6c142f413f4dc6f..d4dac08620786290689b89de70e7ba5e6701a432 100644
+--- a/web/src/components/ai-elements/code-block.tsx
++++ b/web/src/components/ai-elements/code-block.tsx
+@@ -310,7 +310,8 @@ const CodeBlockBody = memo(
+       >
+         <code
+           className={cn(
+-            "literal-code font-mono text-ui",
++            // Block, like the line spans inside it: see the code-block-body rule in index.css.
++            "literal-code block font-mono text-ui",
+             showLineNumbers && "[counter-increment:line_0] [counter-reset:line]",
+           )}
+         >
+diff --git a/web/src/index.css b/web/src/index.css
+index c167cacaddf6dec029035507b73d145d56cc54f0..0725b5f13d4ce057e9768e9de9ac6be96229397d 100644
+--- a/web/src/index.css
++++ b/web/src/index.css
+@@ -2354,6 +2354,11 @@ body {
+ [data-streamdown="code-block-body"] {
+   font-size: 0.875em;
+ }
++/* Each line is a block span. In an inline <code> those lines are blocks inside an
++ * inline, which WebKit hit-tests poorly: a touch selection's ends land between lines. */
++[data-streamdown="code-block-body"] code {
++  display: block;
++}
+ /* Fallback mono fonts (e.g. JetBrains Mono) ship ligatures that can visually
+  * swallow spaces in CLI flags like `-c --markdown`; code must render literally. */
+ [data-streamdown="inline-code"],
