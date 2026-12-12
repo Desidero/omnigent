@@ -43,11 +43,11 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
  .../test_touch_drag_bounded_history_paging.py |  13 +-
- web/src/components/chat/chatBubbleParts.tsx   | 109 +++++--
- web/src/pages/ChatPage.historyLoad.test.tsx   | 267 +++++++++++++++++-
- web/src/store/chatStore.navigation.test.ts    | 165 +++++++++++
+ web/src/components/chat/chatBubbleParts.tsx   | 120 +++++--
+ web/src/pages/ChatPage.historyLoad.test.tsx   | 296 +++++++++++++++++-
+ web/src/store/chatStore.navigation.test.ts    | 165 ++++++++++
  web/src/store/chatStore.ts                    |  75 ++++-
- 5 files changed, 588 insertions(+), 41 deletions(-)
+ 5 files changed, 625 insertions(+), 44 deletions(-)
 
 diff --git a/tests/e2e_ui/mobile/test_touch_drag_bounded_history_paging.py b/tests/e2e_ui/mobile/test_touch_drag_bounded_history_paging.py
 index d41f94eee422298e58520ed8bdb15e007c96e38f..01fcf8a09fc31093d11162d5c0ebc196b010e1b4 100644
@@ -88,7 +88,7 @@ index d41f94eee422298e58520ed8bdb15e007c96e38f..01fcf8a09fc31093d11162d5c0ebc196
          expect(page.get_by_text("FINAL SUMMARY 0", exact=False)).to_be_attached()
          # And the loading row must not still be churning after the settle.
 diff --git a/web/src/components/chat/chatBubbleParts.tsx b/web/src/components/chat/chatBubbleParts.tsx
-index 41669c81c652911cff57e3e35b299b62f2e95e95..0d309c2bd5dbbe5fb0e4fe56ee7319a31d29038d 100644
+index 41669c81c652911cff57e3e35b299b62f2e95e95..c43081fa8b93e8581a89eebf820e0fe218c01005 100644
 --- a/web/src/components/chat/chatBubbleParts.tsx
 +++ b/web/src/components/chat/chatBubbleParts.tsx
 @@ -110,7 +110,12 @@ import { forkFromResponseAvailability, userMessageLinkId } from "./messageAction
@@ -124,7 +124,22 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..0d309c2bd5dbbe5fb0e4fe56ee7319a3
  
  /**
   * Quiet time after the last scroll event before a touch-armed page may land.
-@@ -2258,6 +2264,16 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2219,11 +2225,13 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+     scrollRef: React.RefObject<HTMLElement>;
+   };
+   const historyGeneration = useChatStore((s) => s.historyGeneration);
++  // Each conversation keeps its own generation, so a switch can leave it unchanged.
++  const conversationId = useChatStore((s) => s.conversationId);
+   const loadingMoreHistory = useChatStore((s) => s.loadingMoreHistory);
+   // A successful page updates this cursor in the same store transaction that
+   // prepends its items and clears loadingMoreHistory.
+   const oldestItemId = useChatStore((s) => s.oldestItemId);
+-  const generationRef = useRef(historyGeneration);
++  const generationRef = useRef({ conversationId, historyGeneration });
+   const [scrollRevision, setScrollRevision] = useState(0);
+   const handledScrollRevisionRef = useRef(scrollRevision);
+   const oldestItemIdRef = useRef(oldestItemId);
+@@ -2258,6 +2266,16 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
    // later one — chained or from a further tick of the same gesture — spends
    // the budget, even after a page that added a row ended the seek.
    const gestureFetchedRef = useRef(false);
@@ -141,7 +156,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..0d309c2bd5dbbe5fb0e4fe56ee7319a3
  
    // Position across a prepend is held by the transcript (VirtualBubbleList), not
    // by this component. Writing scrollTop here instead used to interrupt the
-@@ -2265,9 +2281,48 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2265,9 +2283,48 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
    useLayoutEffect(() => {
      const el = scrollElement ?? ctx.scrollRef?.current;
      if (!el) return;
@@ -190,7 +205,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..0d309c2bd5dbbe5fb0e4fe56ee7319a3
        // A fresh gesture seeks from what is on screen now, with a fresh budget.
        seekBaseRowsRef.current = null;
        seekPagesLeftRef.current = seekPages;
-@@ -2278,6 +2333,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2278,6 +2335,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
      // lands, but nothing chains after it.
      const noteDownwardGesture = () => {
        scrolledUpRef.current = false;
@@ -198,7 +213,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..0d309c2bd5dbbe5fb0e4fe56ee7319a3
        seekBaseRowsRef.current = null;
      };
      // Scroll movement alone is never intent: the virtualizer, the bottom lock,
-@@ -2286,6 +2342,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2286,6 +2344,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
      const handleScroll = () => {
        lastScrollAtRef.current = performance.now();
        setScrollRevision((revision) => revision + 1);
@@ -206,7 +221,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..0d309c2bd5dbbe5fb0e4fe56ee7319a3
      };
      // One upward tick of a wheel, a scrollbar drag, or a repeating key. The
      // first after a quiet gap is a fresh gesture; later ticks keep the request
-@@ -2300,6 +2357,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2300,6 +2359,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
          return;
        }
        scrolledUpRef.current = true;
@@ -214,7 +229,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..0d309c2bd5dbbe5fb0e4fe56ee7319a3
        setScrollRevision((revision) => revision + 1);
      };
      // The transcript draws its own scrollbar; a thumb drag reports its direction
-@@ -2314,14 +2372,20 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2314,14 +2374,20 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
        else if (event.deltaY < 0) noteUpwardTick();
      };
      const handleTouchStart = (event: TouchEvent) => {
@@ -236,7 +251,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..0d309c2bd5dbbe5fb0e4fe56ee7319a3
      };
      const handleTouchMove = (event: TouchEvent) => {
        const start = touchStartYRef.current;
-@@ -2371,8 +2435,8 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2371,8 +2437,8 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
      el.addEventListener("wheel", handleWheel, { passive: true });
      el.addEventListener("touchstart", handleTouchStart, { passive: true });
      el.addEventListener("touchmove", handleTouchMove, { passive: true });
@@ -247,7 +262,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..0d309c2bd5dbbe5fb0e4fe56ee7319a3
      el.addEventListener(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, handleScrollbarDrag);
      doc.addEventListener("pointerdown", handlePointerDown, { passive: true });
      doc.addEventListener("focusin", handleFocusIn);
-@@ -2382,9 +2446,16 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2382,9 +2448,16 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
        el.removeEventListener("wheel", handleWheel);
        el.removeEventListener("touchstart", handleTouchStart);
        el.removeEventListener("touchmove", handleTouchMove);
@@ -266,15 +281,30 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..0d309c2bd5dbbe5fb0e4fe56ee7319a3
        el.removeEventListener(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, handleScrollbarDrag);
        doc.removeEventListener("pointerdown", handlePointerDown);
        doc.removeEventListener("focusin", handleFocusIn);
-@@ -2409,6 +2480,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
-       generationRef.current = historyGeneration;
+@@ -2398,7 +2471,9 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+     const el = scrollElement ?? ctx.scrollRef?.current;
+     if (!el) return;
+ 
+-    const generationChanged = generationRef.current !== historyGeneration;
++    const generationChanged =
++      generationRef.current.historyGeneration !== historyGeneration ||
++      generationRef.current.conversationId !== conversationId;
+     const itemsChanged = !generationChanged && oldestItemIdRef.current !== oldestItemId;
+     const scrollPositionChanged =
+       !generationChanged && handledScrollRevisionRef.current !== scrollRevision;
+@@ -2406,9 +2481,10 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+     handledScrollRevisionRef.current = scrollRevision;
+ 
+     if (generationChanged) {
+-      generationRef.current = historyGeneration;
++      generationRef.current = { conversationId, historyGeneration };
        // A new window is a new open: require a fresh gesture, with a fresh budget.
        scrolledUpRef.current = false;
 +      prefetchArmedRef.current = false;
        seekBaseRowsRef.current = null;
        seekPagesLeftRef.current = SEEK_PAGES_PER_GESTURE;
        gestureFetchedRef.current = false;
-@@ -2416,15 +2488,14 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2416,15 +2492,14 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
      }
  
      const state = useChatStore.getState();
@@ -295,7 +325,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..0d309c2bd5dbbe5fb0e4fe56ee7319a3
      // A finger-armed request waits while the pane is still moving, so the page
      // cannot land mid-fling. A pane that has been still for the settle window
      // fetches at once — a slow drag that stopped at the top has no momentum to
-@@ -2454,7 +2525,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2454,7 +2529,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
        }
        gestureFetchedRef.current = true;
        seekBaseRowsRef.current ??= rowCount;
@@ -304,7 +334,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..0d309c2bd5dbbe5fb0e4fe56ee7319a3
        return;
      }
      // No open request: a settled page chains only while the gesture is still
-@@ -2465,7 +2536,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2465,9 +2540,10 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
        return;
      }
      seekPagesLeftRef.current -= 1;
@@ -312,9 +342,12 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..0d309c2bd5dbbe5fb0e4fe56ee7319a3
 +    void state.loadMoreHistory(undefined, { beforeLanding: whenPaneSettledRef.current });
    }, [
      ctx.scrollRef,
++    conversationId,
      historyGeneration,
+     loadingMoreHistory,
+     oldestItemId,
 diff --git a/web/src/pages/ChatPage.historyLoad.test.tsx b/web/src/pages/ChatPage.historyLoad.test.tsx
-index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..d04c610f8427febb41aa6a6134b74716c792113b 100644
+index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..b1781f54c68b0c3ec48028f754a18ad4776ec9d2 100644
 --- a/web/src/pages/ChatPage.historyLoad.test.tsx
 +++ b/web/src/pages/ChatPage.historyLoad.test.tsx
 @@ -1,7 +1,9 @@
@@ -355,7 +388,43 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..d04c610f8427febb41aa6a6134b74716
      vi.unstubAllGlobals();
      vi.useRealTimers();
    });
-@@ -1027,14 +1035,88 @@ describe("HistoryAutoLoader", () => {
+@@ -897,6 +905,35 @@ describe("HistoryAutoLoader", () => {
+     expect(loadMoreHistory.mock.calls.length).toBeLessThanOrEqual(31);
+   });
+ 
++  it("does not carry a gesture into a conversation switched to with the same generation", () => {
++    const loadMoreHistory = vi.fn(async () => {
++      useChatStore.setState({ loadingMoreHistory: true });
++    });
++    useChatStore.setState({ hasMoreHistory: true, loadMoreHistory });
++    const scrollRoot = document.createElement("div");
++    const metrics = { scrollTop: 500, scrollHeight: 1000 };
++    setScrollMetrics(scrollRoot, metrics);
++    stickContext.scrollRef.current = scrollRoot;
++
++    render(<HistoryAutoLoader rowCount={1} />);
++    fireEvent.wheel(scrollRoot, { deltaY: -120 });
++    metrics.scrollTop = 100;
++    fireEvent.scroll(scrollRoot);
++    expect(loadMoreHistory).toHaveBeenCalledTimes(1);
++
++    // A warm switch keeps each conversation's own generation: both are 0 here.
++    act(() => {
++      useChatStore.setState({
++        conversationId: "session-2",
++        hasMoreHistory: true,
++        loadingMoreHistory: false,
++        oldestItemId: "other_5",
++      });
++    });
++    fireEvent.scroll(scrollRoot);
++    expect(loadMoreHistory).toHaveBeenCalledTimes(1);
++  });
++
+   it("opens a new window with a fresh gesture budget", () => {
+     const loadMoreHistory = vi.fn(async () => {
+       useChatStore.setState({ loadingMoreHistory: true });
+@@ -1027,14 +1064,88 @@ describe("HistoryAutoLoader", () => {
        stalled = loadMoreHistory.mock.calls.length === before;
      }
      expect(stalled).toBe(true);
@@ -447,7 +516,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..d04c610f8427febb41aa6a6134b74716
    });
  
    it("ignores a wheel-down, which is not a request for older history", () => {
-@@ -1125,8 +1207,11 @@ describe("HistoryAutoLoader", () => {
+@@ -1125,8 +1236,11 @@ describe("HistoryAutoLoader", () => {
      expect(loadMoreHistory).toHaveBeenCalledTimes(1);
  
      // Page after page folds into the turn already on screen and shows the
@@ -461,7 +530,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..d04c610f8427febb41aa6a6134b74716
        const before = loadMoreHistory.mock.calls.length;
        act(() => {
          useChatStore.setState({ loadingMoreHistory: false, oldestItemId: cursor });
-@@ -1141,7 +1226,7 @@ describe("HistoryAutoLoader", () => {
+@@ -1141,7 +1255,7 @@ describe("HistoryAutoLoader", () => {
      // standalone, the store notification renders on its own, so the row first.
      rerender(<HistoryAutoLoader rowCount={2} />);
      act(() => {
@@ -470,7 +539,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..d04c610f8427febb41aa6a6134b74716
      });
      expect(loadMoreHistory).toHaveBeenCalledTimes(before);
    });
-@@ -1224,6 +1309,168 @@ describe("HistoryAutoLoader", () => {
+@@ -1224,6 +1338,168 @@ describe("HistoryAutoLoader", () => {
      expect(loadMoreHistory).toHaveBeenCalledTimes(1);
    });
  
@@ -639,7 +708,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..d04c610f8427febb41aa6a6134b74716
    it("seeks from a touch drag and stops at the first new row", () => {
      const loadMoreHistory = vi.fn(async () => {
        useChatStore.setState({ loadingMoreHistory: true });
-@@ -1283,8 +1530,8 @@ describe("HistoryAutoLoader", () => {
+@@ -1283,8 +1559,8 @@ describe("HistoryAutoLoader", () => {
        stalled = loadMoreHistory.mock.calls.length === before;
      }
      expect(stalled).toBe(true);

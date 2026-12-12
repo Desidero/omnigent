@@ -1,7 +1,7 @@
 # history-prefetch
 
 Needs: none
-Covers: 177fd5bafd2b759f
+Covers: edcb5cc1104331bd
 
 The next older page of history is fetched as soon as a scroll-up comes near
 the top, ahead of the moment it is shown, so paging back through a long
@@ -20,7 +20,7 @@ before it lands, so it never stops a fling or snaps a bounce.
 - A page lands only on the window it was fetched for: if the conversation was rebuilt (a new history generation) or its top cursor moved while the page waited, the page is dropped and the loading state cleared; a prefetched page is used only for the same cursor and generation.
 - One page per cursor is ever fetched: a repeat prefetch for the same cursor, one while a page is loading, or one after history is exhausted does nothing.
 - A prefetch shows nothing (no rows, no loading row). A failed one is forgotten silently and the reader's own request fetches the page again; a prefetched page is dropped with its conversation.
-- Only a gesture asking for older history prefetches: opening a conversation, the pane moving on its own or a downward gesture never does.
+- Only a gesture asking for older history prefetches: opening a conversation, the pane moving on its own or a downward gesture never does. Switching conversations starts a fresh gesture and budget even when both have the same history generation.
 - One gesture chains at most 600 items beyond its first page (six 100-item pages), counted in items so a larger page size does not raise the bound.
 
 ## Key code
@@ -31,5 +31,5 @@ before it lands, so it never stops a fling or snaps a bounce.
 ## Tests
 
 - `web/src/store/chatStore.navigation.test.ts` ("lands a prefetched page from memory and never fetches the same cursor twice", and the two tests after it; "lands a fetched page only once beforeLanding lets it, on the window top it came from"; "does not land a page prefetched for an earlier history window")
-- `web/src/pages/ChatPage.historyLoad.test.tsx` ("prefetches only for a gesture that asked for older history", the item budget counts, and the "holds a page"/"holds a fetched page" landing tests)
+- `web/src/pages/ChatPage.historyLoad.test.tsx` ("prefetches only for a gesture that asked for older history", "does not carry a gesture into a conversation switched to with the same generation", the item budget counts, and the "holds a page"/"holds a fetched page" landing tests)
 - `tests/e2e_ui/mobile/test_touch_drag_bounded_history_paging.py::test_one_touch_drag_loads_bounded_history`
