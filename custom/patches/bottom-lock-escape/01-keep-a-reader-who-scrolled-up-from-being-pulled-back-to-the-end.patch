@@ -1,0 +1,329 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Sat, 12 Dec 2026 23:32:46 +0000
+Subject: [PATCH] fix(web): keep a reader who scrolled up from being pulled
+ back to the end
+
+use-stick-to-bottom re-locks to the end whenever its resize observer sees
+the content shrink while the view is within 70px of the bottom, even when
+the reader had scrolled away: a tool group folding or a margin being
+folded near the end snaps a reader who had just escaped back to the
+bottom, and the next streamed token then follows. It also ignores every
+scroll event while a resize is pending, so an upward touch drag during a
+streaming reply does not escape the lock at all (the wheel handler covers
+the mouse, nothing covers a finger), and the next resize scrolls the
+reader back down.
+
+Guard the library's lock state: once the reader has escaped, a shrink
+cannot un-escape them unless the view really is at the end, and an
+upward touch drag on the transcript (not inside a nested scroller that
+can still scroll up) escapes the lock as an upward wheel does. Returning
+to the end by hand, or an explicit jump to the latest, re-locks as
+before.
+
+Not upstream yet: proposed from fix/bottom-lock-escape; drop this copy once it merges.
+
+Docs: none (fix: a reader scrolled up in a streaming transcript stays put; no setting)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../ai-elements/conversation.test.tsx         | 151 ++++++++++++++++++
+ .../components/ai-elements/conversation.tsx   | 121 ++++++++++++++
+ 2 files changed, 272 insertions(+)
+ create mode 100644 web/src/components/ai-elements/conversation.test.tsx
+
+diff --git a/web/src/components/ai-elements/conversation.test.tsx b/web/src/components/ai-elements/conversation.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..0c6d10ae0c269e67b7177a53b6c47bc74cb488a4
+--- /dev/null
++++ b/web/src/components/ai-elements/conversation.test.tsx
+@@ -0,0 +1,151 @@
++import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
++import { afterEach, beforeEach, expect, it, vi } from "vitest";
++import { Conversation, ConversationContent } from "./conversation";
++
++// The real use-stick-to-bottom, with the layout jsdom lacks: a 500px viewport
++// over content of a set height, and ResizeObserver deliveries the test triggers.
++const viewport = 500;
++let contentHeight = 3_000;
++const observers: { callback: ResizeObserverCallback; targets: Element[] }[] = [];
++
++beforeEach(() => {
++  vi.useFakeTimers({
++    toFake: [
++      "requestAnimationFrame",
++      "cancelAnimationFrame",
++      "setTimeout",
++      "clearTimeout",
++      "performance",
++      "Date",
++    ],
++  });
++  contentHeight = 3_000;
++  observers.length = 0;
++  vi.stubGlobal(
++    "ResizeObserver",
++    class {
++      targets: Element[] = [];
++      constructor(callback: ResizeObserverCallback) {
++        observers.push({ callback, targets: this.targets });
++      }
++      observe(target: Element) {
++        this.targets.push(target);
++      }
++      unobserve() {}
++      disconnect() {
++        this.targets.length = 0;
++      }
++    },
++  );
++});
++
++afterEach(() => {
++  cleanup();
++  vi.unstubAllGlobals();
++  vi.useRealTimers();
++});
++
++function mountConversation() {
++  render(
++    <Conversation>
++      <ConversationContent>
++        <div />
++      </ConversationContent>
++    </Conversation>,
++  );
++  const scrollEl = screen.getByRole("log").firstElementChild as HTMLElement;
++  scrollEl.style.overflow = "auto";
++  let top = 0;
++  Object.defineProperties(scrollEl, {
++    clientHeight: { value: viewport },
++    scrollHeight: { get: () => contentHeight },
++    scrollTop: {
++      get: () => (top = Math.max(0, Math.min(top, contentHeight - viewport))),
++      set: (value: number) => {
++        top = Math.max(0, Math.min(value, contentHeight - viewport));
++      },
++    },
++  });
++  const content = scrollEl.firstElementChild as HTMLElement;
++  /** The content resizes: deliver it to every observer of the content element, in order. */
++  const resize = (height: number) => {
++    contentHeight = height;
++    for (const { callback, targets } of observers) {
++      if (!targets.includes(content)) continue;
++      const entry = { target: content, contentRect: { height } } as unknown as ResizeObserverEntry;
++      callback([entry], {} as ResizeObserver);
++    }
++  };
++  // The library chains its frames through promises: let those settle between them.
++  const frames = (ms = 100) =>
++    act(async () => {
++      await vi.advanceTimersByTimeAsync(ms);
++    });
++  return { scrollEl, resize, frames };
++}
++
++/** A fixed point of the content: how far down the viewport it sits. */
++const viewportYOf = (scrollEl: HTMLElement, contentY: number) => contentY - scrollEl.scrollTop;
++
++it("keeps a reader who scrolled away from following when content shrinks within reach of the end", async () => {
++  const { scrollEl, resize, frames } = mountConversation();
++  act(() => resize(3_000));
++  await frames();
++  expect(scrollEl.scrollTop).toBeGreaterThanOrEqual(contentHeight - viewport - 1);
++  // The reader scrolls up to 60px short of the end, inside the library's 70px reach.
++  act(() => {
++    fireEvent.wheel(scrollEl, { deltaY: -60 });
++    scrollEl.scrollTop = contentHeight - viewport - 60;
++    fireEvent.scroll(scrollEl);
++  });
++  await frames();
++  // Nothing above the reader changes, so this point stays where the reader sees it.
++  const point = scrollEl.scrollTop + viewport / 2;
++  // A fold below the reader shrinks the content by 10px, then the reply grows.
++  act(() => resize(2_990));
++  await frames();
++  act(() => resize(3_400));
++  await frames(500);
++  expect(Math.abs(viewportYOf(scrollEl, point) - viewport / 2)).toBeLessThanOrEqual(1);
++});
++
++it("lets an upward touch scroll escape the lock while a resize is pending", async () => {
++  const { scrollEl, resize, frames } = mountConversation();
++  act(() => resize(3_000));
++  await frames();
++  // The reply grows; before its scroll-to-bottom frame, the reader drags the pane down.
++  act(() => resize(3_100));
++  act(() => {
++    fireEvent.touchStart(scrollEl, { touches: [{ clientY: 200 }] });
++    fireEvent.touchMove(scrollEl, { touches: [{ clientY: 500 }] });
++    scrollEl.scrollTop -= 300;
++    fireEvent.scroll(scrollEl);
++  });
++  const point = scrollEl.scrollTop + viewport / 2;
++  act(() => resize(3_300));
++  await frames(500);
++  expect(Math.abs(viewportYOf(scrollEl, point) - viewport / 2)).toBeLessThanOrEqual(1);
++});
++
++it("still follows the end after the reader returns to it, and after an explicit jump", async () => {
++  const { scrollEl, resize, frames } = mountConversation();
++  act(() => resize(3_000));
++  await frames();
++  act(() => {
++    fireEvent.wheel(scrollEl, { deltaY: -60 });
++    scrollEl.scrollTop = contentHeight - viewport - 300;
++    fireEvent.scroll(scrollEl);
++  });
++  await frames();
++  // Back down to the physical end: following resumes.
++  act(() => {
++    scrollEl.scrollTop = contentHeight - viewport;
++    fireEvent.scroll(scrollEl);
++  });
++  await frames();
++  act(() => resize(2_990));
++  await frames();
++  act(() => resize(3_400));
++  await frames(500);
++  expect(scrollEl.scrollTop).toBeGreaterThanOrEqual(contentHeight - viewport - 1);
++});
+diff --git a/web/src/components/ai-elements/conversation.tsx b/web/src/components/ai-elements/conversation.tsx
+index d924d7547588d2cdfe4dd261e8a91bcf211fac11..04199bc2d41732093c19ae348ccfd68444c2a112 100644
+--- a/web/src/components/ai-elements/conversation.tsx
++++ b/web/src/components/ai-elements/conversation.tsx
+@@ -34,6 +34,121 @@ export function releaseConversationScrollLock(): void {
+   activeScrollLock.state.escapedFromLock = true;
+ }
+ 
++/** The parts of use-stick-to-bottom's internal state the escape guard reads and wraps. */
++interface StickToBottomInternals {
++  isAtBottom: boolean;
++  escapedFromLock: boolean;
++  resizeDifference?: number;
++  animation?: { ignoreEscapes?: boolean };
++}
++
++/** True when an element between the target and the transcript would take an upward scroll. */
++function nestedScrollerCanScrollUp(target: EventTarget | null, scrollEl: HTMLElement): boolean {
++  for (let node = target instanceof Element ? target : null; node && node !== scrollEl;) {
++    const { overflowY } = getComputedStyle(node);
++    if ((overflowY === "auto" || overflowY === "scroll") && node.scrollTop > 0) return true;
++    node = node.parentElement;
++  }
++  return false;
++}
++
++/**
++ * Keeps a reader who left the bottom away from it until they return to the
++ * physical end or something explicitly follows it again (Jump to latest, a send).
++ * use-stick-to-bottom re-locks when a content shrink lands the reader within
++ * 70px of the end, and ignores scroll events while a resize is pending, so an
++ * upward touch scroll then never escapes; the next growth pulls the reader down.
++ * The guard refuses that shrink re-lock and escapes on upward touch drags itself.
++ */
++export function guardReaderEscape(
++  state: StickToBottomInternals,
++  scrollEl: HTMLElement | null,
++  stopScroll: () => void,
++): () => void {
++  let escaped = state.escapedFromLock;
++  let atBottom = state.isAtBottom;
++  let readerAway = escaped;
++  let relockRefused = false;
++  let resyncQueued = false;
++  const atPhysicalEnd = () =>
++    !scrollEl || scrollEl.scrollTop >= scrollEl.scrollHeight - scrollEl.clientHeight - 1;
++  // The library already pushed the re-lock into React state: put it back.
++  const resync = () => {
++    if (resyncQueued) return;
++    resyncQueued = true;
++    queueMicrotask(() => {
++      resyncQueued = false;
++      if (readerAway) stopScroll();
++    });
++  };
++  Object.defineProperty(state, "escapedFromLock", {
++    configurable: true,
++    enumerable: true,
++    get: () => escaped,
++    set: (value: boolean) => {
++      relockRefused = false;
++      if (value) {
++        escaped = true;
++        readerAway = true;
++        return;
++      }
++      // The shrink branch un-escapes, then sets isAtBottom: refuse both.
++      if (readerAway && (state.resizeDifference ?? 0) < 0 && !atPhysicalEnd()) {
++        relockRefused = true;
++        resync();
++        return;
++      }
++      escaped = false;
++      if (atPhysicalEnd()) readerAway = false;
++    },
++  });
++  Object.defineProperty(state, "isAtBottom", {
++    configurable: true,
++    enumerable: true,
++    get: () => atBottom,
++    set: (value: boolean) => {
++      const refused = relockRefused;
++      relockRefused = false;
++      if (value && refused) return;
++      atBottom = value;
++      if (value) readerAway = false;
++    },
++  });
++
++  let touchY: number | null = null;
++  const onTouchStart = (event: TouchEvent) => {
++    touchY = event.touches[0]?.clientY ?? null;
++  };
++  // A finger moving down the pane scrolls it up: escape now, as the library does for the wheel.
++  const onTouchMove = (event: TouchEvent) => {
++    const y = event.touches[0]?.clientY;
++    if (y === undefined || touchY === null) return;
++    const scrollsUp = y > touchY + 1;
++    touchY = y;
++    if (!scrollsUp || !scrollEl || scrollEl.scrollTop <= 0 || state.animation?.ignoreEscapes)
++      return;
++    if (nestedScrollerCanScrollUp(event.target, scrollEl)) return;
++    if (!escaped || atBottom) stopScroll();
++  };
++  scrollEl?.addEventListener("touchstart", onTouchStart, { passive: true });
++  scrollEl?.addEventListener("touchmove", onTouchMove, { passive: true });
++  return () => {
++    scrollEl?.removeEventListener("touchstart", onTouchStart);
++    scrollEl?.removeEventListener("touchmove", onTouchMove);
++    for (const [key, value] of [
++      ["escapedFromLock", escaped],
++      ["isAtBottom", atBottom],
++    ] as const) {
++      Object.defineProperty(state, key, {
++        configurable: true,
++        enumerable: true,
++        writable: true,
++        value,
++      });
++    }
++  };
++}
++
+ /**
+  * Exposes the bottom-lock controls to deep descendants without the
+  * library's throwing hook: a component that repositions the scroll (the
+@@ -50,6 +165,12 @@ const ScrollLockBridge = ({ children }: { children: ReactNode }) => {
+     () => ({ stopScroll: ctx.stopScroll, state: ctx.state }),
+     [ctx.stopScroll, ctx.state],
+   );
++  const scrollRef = (ctx as { scrollRef?: { current: HTMLElement | null } }).scrollRef;
++  useLayoutEffect(() => {
++    const state = ctx.state as StickToBottomInternals | undefined;
++    if (!state) return;
++    return guardReaderEscape(state, scrollRef?.current ?? null, ctx.stopScroll);
++  }, [ctx.state, ctx.stopScroll, scrollRef]);
+   // Layout so the module handle is live before sibling/parent useEffects
+   // (message deep links) try to scroll away from the bottom.
+   useLayoutEffect(() => {
