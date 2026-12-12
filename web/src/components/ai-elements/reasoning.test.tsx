@@ -1,5 +1,6 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
+import { ExpansionMemoryProvider } from "@/hooks/expansionMemory";
 import { Reasoning, ReasoningContent, ReasoningTrigger } from "./reasoning";
 
 afterEach(cleanup);
@@ -89,5 +90,41 @@ describe("Reasoning — non-expandable (nothing to show)", () => {
     // affordance is gone.
     renderReasoning(false, false);
     expect(screen.getByText("Thought for a few seconds")).toBeTruthy();
+  });
+});
+
+describe("Reasoning — remembered state", () => {
+  function streamingReasoning(mounted: boolean, rememberKey: string | null = "item_1") {
+    return (
+      <ExpansionMemoryProvider scope="conv">
+        {mounted && (
+          <Reasoning isStreaming rememberKey={rememberKey ?? undefined}>
+            <ReasoningTrigger />
+            <ReasoningContent>Some reasoning text</ReasoningContent>
+          </Reasoning>
+        )}
+      </ExpansionMemoryProvider>
+    );
+  }
+
+  it("keeps a collapse of streaming reasoning when the row remounts mid-stream", () => {
+    const view = render(streamingReasoning(true));
+    const trigger = () => screen.getByRole("button", { name: /Thinking/ });
+    expect(trigger().getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(trigger());
+    expect(trigger().getAttribute("aria-expanded")).toBe("false");
+    view.rerender(streamingReasoning(false));
+    view.rerender(streamingReasoning(true));
+    expect(trigger().getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("keeps a collapse made before the streamed section's item was saved", () => {
+    const view = render(streamingReasoning(true, null));
+    const trigger = () => screen.getByRole("button", { name: /Thinking/ });
+    fireEvent.click(trigger());
+    view.rerender(streamingReasoning(true, "item_1"));
+    view.rerender(streamingReasoning(false));
+    view.rerender(streamingReasoning(true));
+    expect(trigger().getAttribute("aria-expanded")).toBe("false");
   });
 });
