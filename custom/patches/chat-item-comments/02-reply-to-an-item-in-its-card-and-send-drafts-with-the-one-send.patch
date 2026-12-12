@@ -18,13 +18,17 @@ pending, sent with the next message, with Edit (back into the box) and
 Delete. A mouse click (or key) that opens or pins the card puts the cursor
 in the box, so a reply is one click away; a tap does not, since a phone
 keyboard would cover the card, and a hover preview never moves focus. The
-reply section stays at the bottom of a card that scrolls. The box uses a
+reply section stays at the bottom of a card that scrolls, on an opaque
+backing that also covers the card's bottom padding, since the popover
+colour is translucent. The box uses a
 16px font on phones so focusing it does not zoom, and scrolls itself into
 view when focused and as a phone keyboard resizes the viewport. iOS does
 not shrink the layout viewport for its keyboard, so a card placed against
 it would sit under the keyboard: while a keyboard is up, the card is capped
 to the visible band (WebKit's visual viewport, cut by the keyboard the iOS
-app reports) and moved into it, even when its chip is under the keyboard. A
+app reports) and moved into it, even when its chip is under the keyboard.
+The move applies to the popper's wrapper, not the card, because on phones
+the card's glass background sits beside it in that wrapper. A
 paperclip beside Reply still opens the composer's comment mode for the
 item, which is where files, pastes and tags can go on a comment; the
 Comment button and its "C" shortcut are gone ("C" now moves to the box).
@@ -45,19 +49,19 @@ Signed-off-by: Desidero <desidero@gmail.com>
  docs/chat-item-labels.md                      |  52 ++--
  tests/e2e_ui/chat/test_item_label_chips.py    |  93 +++---
  .../blocks/ChatMarkdown.itemLabels.test.tsx   | 125 ++++++++-
- web/src/components/blocks/ChatMarkdown.tsx    | 158 +++++------
+ web/src/components/blocks/ChatMarkdown.tsx    | 160 +++++------
  web/src/components/chat/ItemReplyBox.test.tsx | 188 +++++++++++++
  web/src/components/chat/ItemReplyBox.tsx      | 264 ++++++++++++++++++
  .../composer/ItemCommentTray.test.tsx         |  39 +--
  .../components/composer/ItemCommentTray.tsx   |  94 +------
  web/src/hooks/useItemCommentMode.test.tsx     |  34 ---
  web/src/hooks/useItemCommentMode.ts           |  23 +-
- .../hooks/usePopoverAboveKeyboard.test.tsx    | 141 ++++++++++
- web/src/hooks/usePopoverAboveKeyboard.ts      | 154 ++++++++++
+ .../hooks/usePopoverAboveKeyboard.test.tsx    | 154 ++++++++++
+ web/src/hooks/usePopoverAboveKeyboard.ts      | 159 +++++++++++
  web/src/lib/itemCommentDrafts.ts              |   5 +
  web/src/pages/ChatPage.composer.test.tsx      |  62 +---
  web/src/pages/ChatPage.tsx                    |  34 +--
- 15 files changed, 1059 insertions(+), 407 deletions(-)
+ 15 files changed, 1079 insertions(+), 407 deletions(-)
  create mode 100644 web/src/components/chat/ItemReplyBox.test.tsx
  create mode 100644 web/src/components/chat/ItemReplyBox.tsx
  create mode 100644 web/src/hooks/usePopoverAboveKeyboard.test.tsx
@@ -443,7 +447,7 @@ index 8ad97d4751527d12f9685d9549f25af3bacac881..ecf15bba4af2fa2f7f5aada3930917a0
    });
  
 diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
-index 0f310bd766f77262ea97031251b9ae985f5b7ae8..aa662c373cebcf00c3d7984cdc78db0d228903c9 100644
+index 0f310bd766f77262ea97031251b9ae985f5b7ae8..8bb414f09ff9e97e910e74a397235b060c0e6840 100644
 --- a/web/src/components/blocks/ChatMarkdown.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.tsx
 @@ -15,7 +15,15 @@
@@ -498,16 +502,18 @@ index 0f310bd766f77262ea97031251b9ae985f5b7ae8..aa662c373cebcf00c3d7984cdc78db0d
  import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
  import { relativeTime } from "@/lib/relativeTime";
  import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-@@ -1104,6 +1110,8 @@ function ItemCommentAttachments({ files }: { files: readonly ItemLabelFile[] })
+@@ -1104,6 +1110,10 @@ function ItemCommentAttachments({ files }: { files: readonly ItemLabelFile[] })
  const POPOVER_SECTION_CLASS = "flex flex-col gap-2 border-t border-border pt-2";
  const POPOVER_META_CLASS = "flex items-center justify-between gap-3 text-xs text-muted-foreground";
  const POPOVER_ACTION_CLASS = "shrink-0 text-link hover:underline";
-+// The reply box stays at the bottom of a card that scrolls, over what passes under it.
-+const REPLY_SECTION_CLASS = "sticky bottom-0 z-10 -mb-2 bg-popover pb-2";
++// The reply box stays at the bottom of a card that scrolls, over what passes under it:
++// opaque (the popover colour is translucent), and stuck over the card's bottom padding.
++const REPLY_SECTION_CLASS =
++  "sticky -bottom-2.5 z-10 -mb-2.5 pb-2.5 [background:linear-gradient(var(--popover),var(--popover)),var(--background)]";
  
  /** The block that defines an item, rendered as in its message (or the whole message). */
  export function ItemLabelDefinition({ item }: { item: ItemLabelEntry }) {
-@@ -1119,9 +1127,19 @@ export function ItemLabelDefinition({ item }: { item: ItemLabelEntry }) {
+@@ -1119,9 +1129,19 @@ export function ItemLabelDefinition({ item }: { item: ItemLabelEntry }) {
  
  /**
   * The block that defined an item, the comments sent on it (with the agent's
@@ -529,7 +535,7 @@ index 0f310bd766f77262ea97031251b9ae985f5b7ae8..aa662c373cebcf00c3d7984cdc78db0d
    const { label, source, closedBy, comments } = item;
    // Only mounted inside a transcript, which always sits under a router.
    const [, setSearchParams] = useSearchParams();
-@@ -1141,24 +1159,21 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
+@@ -1141,24 +1161,21 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
        return next;
      });
    };
@@ -562,7 +568,7 @@ index 0f310bd766f77262ea97031251b9ae985f5b7ae8..aa662c373cebcf00c3d7984cdc78db0d
        }}
      >
        <div className={POPOVER_META_CLASS}>
-@@ -1216,47 +1231,6 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
+@@ -1216,47 +1233,6 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
            )}
          </section>
        )}
@@ -610,7 +616,7 @@ index 0f310bd766f77262ea97031251b9ae985f5b7ae8..aa662c373cebcf00c3d7984cdc78db0d
        {closedBy && (
          <div className={cn(POPOVER_SECTION_CLASS, "gap-1")}>
            <div className={POPOVER_META_CLASS}>
-@@ -1276,19 +1250,18 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
+@@ -1276,19 +1252,18 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
            )}
          </div>
        )}
@@ -642,7 +648,7 @@ index 0f310bd766f77262ea97031251b9ae985f5b7ae8..aa662c373cebcf00c3d7984cdc78db0d
        )}
      </div>
    );
-@@ -1307,18 +1280,47 @@ export function ItemLabelPopover({
+@@ -1307,18 +1282,47 @@ export function ItemLabelPopover({
    openOnHover?: boolean;
    children: React.ReactElement;
  }) {
@@ -694,7 +700,7 @@ index 0f310bd766f77262ea97031251b9ae985f5b7ae8..aa662c373cebcf00c3d7984cdc78db0d
        </PopoverContent>
      </Popover>
    );
-@@ -1326,7 +1328,7 @@ export function ItemLabelPopover({
+@@ -1326,7 +1330,7 @@ export function ItemLabelPopover({
  
  /**
   * Renders an item label as a chip whose popover previews the defining block,
@@ -1550,10 +1556,10 @@ index b8e8219cfa2d7651c1fcbc06035536103b3d137b..ce5ae97936ccc03f0c4a1320c28445a9
          const sendFiles = files.length > 0 ? files : undefined;
 diff --git a/web/src/hooks/usePopoverAboveKeyboard.test.tsx b/web/src/hooks/usePopoverAboveKeyboard.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..47b0a84650cb18baafe247fbd22464b265d83719
+index 0000000000000000000000000000000000000000..971519a349fa6858a8e10448299940ac5014a7ed
 --- /dev/null
 +++ b/web/src/hooks/usePopoverAboveKeyboard.test.tsx
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,154 @@
 +import { act, cleanup, renderHook } from "@testing-library/react";
 +import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 +import {
@@ -1659,22 +1665,21 @@ index 0000000000000000000000000000000000000000..47b0a84650cb18baafe247fbd22464b2
 +    wrapper.appendChild(marker);
 +    const hook = renderHook(() => usePopoverAboveKeyboard(true));
 +    act(() => hook.result.current.markerRef(marker));
-+    return hook;
++    return { hook, wrapper };
 +  }
 +
 +  it("leaves the popover alone until a keyboard rises, then fits and lifts it", () => {
 +    vi.stubGlobal("CSS", { supports: () => true });
-+    const hook = openPopoverAt({ top: 400, bottom: 800 });
++    const { hook, wrapper } = openPopoverAt({ top: 400, bottom: 800 });
 +    expect(hook.result.current.style).toBeUndefined();
 +
 +    act(() => {
 +      viewport.height = 480;
 +      viewport.dispatchEvent(new Event("resize"));
 +    });
-+    expect(hook.result.current.style).toMatchObject({
-+      "--popover-visible-height": "464px",
-+      translate: "0 -328px",
-+    });
++    expect(hook.result.current.style).toEqual({ "--popover-visible-height": "464px" });
++    // The wrapper moves, so the glass background beside the content moves with it.
++    expect(wrapper.style.translate).toBe("0 -328px");
 +    expect(hook.result.current.collisionPadding).toBeUndefined();
 +
 +    act(() => {
@@ -1682,25 +1687,39 @@ index 0000000000000000000000000000000000000000..47b0a84650cb18baafe247fbd22464b2
 +      viewport.dispatchEvent(new Event("resize"));
 +    });
 +    expect(hook.result.current.style).toBeUndefined();
++    expect(wrapper.style.translate).toBe("");
++  });
++
++  it("measures the wrapper without its own shift on later frames", () => {
++    vi.stubGlobal("CSS", { supports: () => true });
++    const { wrapper } = openPopoverAt({ top: 400, bottom: 800 });
++    act(() => {
++      viewport.height = 480;
++      viewport.dispatchEvent(new Event("resize"));
++    });
++    // The browser now reports the moved rect; the shift must hold, not grow.
++    wrapper.getBoundingClientRect = () => ({ top: 72, bottom: 472 }) as DOMRect;
++    act(() => frames.at(-1)?.(0));
++    expect(wrapper.style.translate).toBe("0 -328px");
 +  });
 +
 +  it("leaves a card that fits a panned WebKit viewport where it is", () => {
 +    vi.stubGlobal("CSS", { supports: () => true });
-+    const hook = openPopoverAt({ top: 100, bottom: 450 });
++    const { hook, wrapper } = openPopoverAt({ top: 100, bottom: 450 });
 +    act(() => {
 +      Object.assign(viewport, { height: 480, offsetTop: 200 });
 +      viewport.dispatchEvent(new Event("scroll"));
 +    });
 +    expect(hook.result.current.style).toMatchObject({ "--popover-visible-height": "464px" });
-+    expect(hook.result.current.style?.translate).toBeUndefined();
++    expect(wrapper.style.translate).toBe("");
 +  });
 +});
 diff --git a/web/src/hooks/usePopoverAboveKeyboard.ts b/web/src/hooks/usePopoverAboveKeyboard.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..2e40839ac8f76ac21d53fd2d7a79abfd8b31f425
+index 0000000000000000000000000000000000000000..ddebed458e583c453f55ebbc09dcd9e81837a965
 --- /dev/null
 +++ b/web/src/hooks/usePopoverAboveKeyboard.ts
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,159 @@
 +// Keeps an anchored popover inside the part of the screen a phone's on-screen
 +// keyboard leaves visible. iOS does not shrink the layout viewport for the
 +// keyboard, so a popover placed against it can end up under the keyboard.
@@ -1771,11 +1790,10 @@ index 0000000000000000000000000000000000000000..2e40839ac8f76ac21d53fd2d7a79abfd
 +/**
 + * While `open` and a keyboard covers part of the screen, props for a Radix
 + * popover's content: a height cap that fits the visible band (as
-+ * `--popover-visible-height`, for the content's own `max-h`), a shift that
-+ * moves it into the band even when its anchor sits under the keyboard, and
-+ * collision padding for keyboard the visual viewport does not exclude (the
-+ * iOS shell's). Put `markerRef`
-+ * on any element inside the content; the shift follows the positioned wrapper.
++ * `--popover-visible-height`, for the content's own `max-h`) and collision
++ * padding for keyboard the visual viewport does not exclude (the iOS shell's).
++ * Put `markerRef` on any element inside the content: the hook also moves the
++ * positioned wrapper into the band, even when its anchor sits under the keyboard.
 + */
 +export function usePopoverAboveKeyboard(open: boolean): {
 +  markerRef: (element: HTMLElement | null) => void;
@@ -1785,7 +1803,6 @@ index 0000000000000000000000000000000000000000..2e40839ac8f76ac21d53fd2d7a79abfd
 +  const nativeInset = useIOSNativeKeyboardInset(open);
 +  const [marker, setMarker] = useState<HTMLElement | null>(null);
 +  const [band, setBand] = useState<VisibleBand | null>(null);
-+  const [shift, setShift] = useState(0);
 +
 +  useEffect(() => {
 +    if (!open) {
@@ -1820,25 +1837,33 @@ index 0000000000000000000000000000000000000000..2e40839ac8f76ac21d53fd2d7a79abfd
 +  }, [open, nativeInset]);
 +
 +  useEffect(() => {
-+    if (band === null || marker === null) {
-+      setShift(0);
-+      return;
-+    }
++    if (band === null || marker === null) return;
++    // Move the popper's wrapper rather than the content: on phones the card's
++    // glass background sits beside the content in that wrapper.
++    const placed =
++      marker.closest<HTMLElement>(POPPER_WRAPPER_SELECTOR) ?? marker.parentElement ?? marker;
++    let applied = 0;
++    let frame = 0;
 +    // The popper positions its wrapper asynchronously (scrolls, resizes, flips),
 +    // so follow it each frame while the keyboard is up.
-+    const placed = marker.closest<HTMLElement>(POPPER_WRAPPER_SELECTOR) ?? marker;
-+    let frame = 0;
 +    const follow = () => {
++      const rect = placed.getBoundingClientRect();
 +      const next = popoverShiftIntoBand(
-+        placed.getBoundingClientRect(),
++        { top: rect.top - applied, bottom: rect.bottom - applied },
 +        band,
 +        POPOVER_KEYBOARD_MARGIN_PX,
 +      );
-+      setShift((current) => (current === next ? current : next));
++      if (next !== applied) {
++        applied = next;
++        placed.style.translate = next === 0 ? "" : `0 ${next}px`;
++      }
 +      frame = requestAnimationFrame(follow);
 +    };
 +    follow();
-+    return () => cancelAnimationFrame(frame);
++    return () => {
++      cancelAnimationFrame(frame);
++      placed.style.translate = "";
++    };
 +  }, [band, marker]);
 +
 +  const style =
@@ -1846,7 +1871,6 @@ index 0000000000000000000000000000000000000000..2e40839ac8f76ac21d53fd2d7a79abfd
 +      ? undefined
 +      : ({
 +          "--popover-visible-height": `${band.bottom - band.top - 2 * POPOVER_KEYBOARD_MARGIN_PX}px`,
-+          translate: shift === 0 ? undefined : `0 ${shift}px`,
 +        } as CSSProperties);
 +  return {
 +    markerRef: setMarker,
