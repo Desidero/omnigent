@@ -35,6 +35,7 @@ import { cn } from "@/lib/utils";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 import { ElicitationCard } from "./ApprovalCard";
 import { ReasoningView } from "./ReasoningView";
+import { useExpansionMemory } from "@/hooks/expansionMemory";
 import { OutboundSessionMessageCard } from "./SessionMessageCard";
 import { SlashCommandCard } from "./SlashCommandCard";
 import { SmartRoutingCard } from "./SmartRoutingCard";
@@ -349,6 +350,7 @@ export function BlockRenderer({
       rendered.push(
         <TurnWorkedFold
           key={`worked:${segment.startIndex}`}
+          rememberKey={rememberKeyOf(segment.items[0])}
           workedForS={durations.get(segment)}
           animateCollapse={animateCollapse}
           defaultOpen={defaultExpanded}
@@ -689,6 +691,11 @@ function isProvisionalItem(item: RenderItem): boolean {
   return item.itemId === null || item.itemId.startsWith(LIVE_ITEM_PREFIX);
 }
 
+/** The id a part's open/closed choice is remembered under: reasoning has no item id of its own. */
+function rememberKeyOf(item: RenderItem | undefined): string | null | undefined {
+  return item?.kind === "reasoning" ? item.rememberKey : item?.itemId;
+}
+
 /**
  * Disclosure for one work run between visible assistant messages.
  *
@@ -706,22 +713,29 @@ function isProvisionalItem(item: RenderItem): boolean {
  * Row expanding + trace shrinking nets a single monotonic shrink.
  */
 function TurnWorkedFold({
+  rememberKey,
   workedForS,
   animateCollapse,
   defaultOpen,
   children,
 }: {
+  /** The first folded item's id: the reader's choice survives a virtual remount. */
+  rememberKey?: string | null;
   workedForS?: number;
   animateCollapse: boolean;
   defaultOpen: boolean;
   children: ReactNode;
 }) {
   const label = workedForS !== undefined ? `Worked for ${formatDuration(workedForS)}` : "Worked";
-  const [open, setOpen] = useState(animateCollapse || defaultOpen);
+  const expansion = useExpansionMemory(rememberKey ? `worked:${rememberKey}` : undefined);
+  const remembered = expansion.remembered;
+  const [open, setOpen] = useState(remembered ?? (animateCollapse || defaultOpen));
   // Closing over the trace it replaces, the fold keeps that trace laid out as it was on
   // screen, so only its height changes; an opened fold indents it under the row.
-  const [inPlace, setInPlace] = useState(animateCollapse && !defaultOpen);
-  const userChangedOpenRef = useRef(false);
+  const [inPlace, setInPlace] = useState(
+    remembered === undefined && animateCollapse && !defaultOpen,
+  );
+  const userChangedOpenRef = useRef(remembered !== undefined);
   useLayoutEffect(() => {
     // History hydration can identify an interjection after this fold mounted.
     // Honor that late default unless the user has already made their own choice.
@@ -754,6 +768,7 @@ function TurnWorkedFold({
   const follow = useTranscriptScroll()?.follow ?? null;
   const handleOpenChange = (next: boolean) => {
     userChangedOpenRef.current = true;
+    expansion.remember(next);
     scrollOnOpenRef.current = next;
     setUserOpened(next);
     setInPlace(false);
@@ -980,6 +995,7 @@ function renderItem(
       return (
         <ReasoningView
           key={key}
+          rememberKey={item.rememberKey}
           text={item.text}
           isStreaming={isReasoningStreaming}
           duration={suppressReasoningDuration ? undefined : item.duration}
@@ -1013,6 +1029,7 @@ function renderItem(
       return (
         <ToolCard
           key={key}
+          rememberKey={item.itemId}
           name={item.execution.name}
           arguments={item.execution.arguments}
           output={item.output}
@@ -1031,6 +1048,7 @@ function renderItem(
       return (
         <ToolCard
           key={key}
+          rememberKey={item.itemId}
           name={item.label}
           nativeToolType={item.toolType}
           arguments={item.data}
