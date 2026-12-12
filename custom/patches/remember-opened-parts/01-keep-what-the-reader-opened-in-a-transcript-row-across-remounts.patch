@@ -1,0 +1,556 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Sat, 12 Dec 2026 23:39:40 +0000
+Subject: [PATCH] fix(web): keep what the reader opened in a transcript row
+ across remounts
+
+The virtual transcript unmounts rows that scroll far out of view, and a
+row's tool cards, tool groups, "Worked for" fold, reasoning and long
+prompt keep their open state in component state. Scrolling away and
+back closed everything the reader had opened, which also changed the
+row's height under them, so the view moved as the row came back.
+
+Remember each part's open state per conversation, keyed by the item it
+shows, in a provider around the transcript's rows; a part that remounts
+starts in the state the reader left it in, without its open animation.
+A reasoning block that starts streaming again forgets the choice and
+follows the stream as before. Outside the transcript nothing is
+remembered.
+
+Not upstream yet: proposed from fix/remember-opened-parts; drop this copy once it merges.
+
+Docs: none (fix: opened parts of a reply stay open when it scrolls out of view and back; no setting)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ web/src/components/ai-elements/reasoning.tsx  | 28 +++++--
+ web/src/components/blocks/BlockRenderer.tsx   | 19 ++++-
+ web/src/components/blocks/ReasoningView.tsx   | 11 ++-
+ web/src/components/blocks/ToolCard.tsx        | 37 ++++++++--
+ web/src/components/chat/Transcript.tsx        | 13 +++-
+ .../chat/Transcript.virtualList.test.tsx      | 58 +++++++++++++++
+ web/src/components/chat/chatBubbleParts.tsx   | 11 ++-
+ web/src/hooks/expansionMemory.tsx             | 73 +++++++++++++++++++
+ 8 files changed, 227 insertions(+), 23 deletions(-)
+ create mode 100644 web/src/hooks/expansionMemory.tsx
+
+diff --git a/web/src/components/ai-elements/reasoning.tsx b/web/src/components/ai-elements/reasoning.tsx
+index d49b8ef13c703f7164bd99fdb46b8a5c6fddc67d..05100e173eeef006a3caa26fe18d39ef8556278b 100644
+--- a/web/src/components/ai-elements/reasoning.tsx
++++ b/web/src/components/ai-elements/reasoning.tsx
+@@ -2,6 +2,7 @@
+ 
+ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+ import { cn } from "@/lib/utils";
++import { useExpansionMemory } from "@/hooks/expansionMemory";
+ import { ChevronRightIcon, SparklesIcon } from "lucide-react";
+ import type { ComponentProps, ReactNode } from "react";
+ import { createContext, memo, useCallback, useContext, useEffect, useMemo, useState } from "react";
+@@ -45,6 +46,8 @@ export const useReasoning = () => {
+ 
+ export type ReasoningProps = ComponentProps<typeof Collapsible> & {
+   isStreaming?: boolean;
++  /** Keeps the reader's open/closed choice across a virtual remount of its row. */
++  rememberKey?: string;
+   duration?: number;
+   /**
+    * Whether the section has content worth expanding. Defaults to `true`
+@@ -61,24 +64,35 @@ export const Reasoning = memo(
+     isStreaming = false,
+     duration,
+     expandable = true,
++    rememberKey,
+     children,
+     ...props
+   }: ReasoningProps) => {
++    const expansion = useExpansionMemory(rememberKey);
+     // Open state follows isStreaming by default, but a manual user
+     // toggle takes precedence until the next time streaming starts.
+     // Resetting on the next stream means a new reasoning section
+     // doesn't inherit the user's choice from the previous one.
+-    const [userOverride, setUserOverride] = useState<boolean | null>(null);
++    const [userOverride, setUserOverride] = useState<boolean | null>(
++      () => expansion.remembered ?? null,
++    );
+     // A non-expandable section is always closed — there's nothing inside.
+     const isOpen = expandable ? (userOverride ?? isStreaming) : false;
+ 
++    const { remember } = expansion;
+     useEffect(() => {
+-      if (isStreaming) setUserOverride(null);
+-    }, [isStreaming]);
+-
+-    const handleOpenChange = useCallback((newOpen: boolean) => {
+-      setUserOverride(newOpen);
+-    }, []);
++      if (!isStreaming) return;
++      setUserOverride(null);
++      remember(undefined);
++    }, [isStreaming, remember]);
++
++    const handleOpenChange = useCallback(
++      (newOpen: boolean) => {
++        setUserOverride(newOpen);
++        remember(newOpen);
++      },
++      [remember],
++    );
+ 
+     const contextValue = useMemo(
+       () => ({ duration, isOpen, isStreaming, setIsOpen: handleOpenChange, expandable }),
+diff --git a/web/src/components/blocks/BlockRenderer.tsx b/web/src/components/blocks/BlockRenderer.tsx
+index ce35dd8f12114c114f06379b7adcd8b3b8285c0c..16755e197ac801f7bf680412d97d89e79f492537 100644
+--- a/web/src/components/blocks/BlockRenderer.tsx
++++ b/web/src/components/blocks/BlockRenderer.tsx
+@@ -35,6 +35,7 @@ import { cn } from "@/lib/utils";
+ import { FilePathAwareMessageResponse } from "./ChatMarkdown";
+ import { ElicitationCard } from "./ApprovalCard";
+ import { ReasoningView } from "./ReasoningView";
++import { useExpansionMemory } from "@/hooks/expansionMemory";
+ import { OutboundSessionMessageCard } from "./SessionMessageCard";
+ import { SlashCommandCard } from "./SlashCommandCard";
+ import { SmartRoutingCard } from "./SmartRoutingCard";
+@@ -349,6 +350,7 @@ export function BlockRenderer({
+       rendered.push(
+         <TurnWorkedFold
+           key={`worked:${segment.startIndex}`}
++          rememberKey={segment.items[0]?.itemId}
+           workedForS={durations.get(segment)}
+           animateCollapse={animateCollapse}
+           defaultOpen={defaultExpanded}
+@@ -706,22 +708,29 @@ function isProvisionalItem(item: RenderItem): boolean {
+  * Row expanding + trace shrinking nets a single monotonic shrink.
+  */
+ function TurnWorkedFold({
++  rememberKey,
+   workedForS,
+   animateCollapse,
+   defaultOpen,
+   children,
+ }: {
++  /** The first folded item's id: the reader's choice survives a virtual remount. */
++  rememberKey?: string | null;
+   workedForS?: number;
+   animateCollapse: boolean;
+   defaultOpen: boolean;
+   children: ReactNode;
+ }) {
+   const label = workedForS !== undefined ? `Worked for ${formatDuration(workedForS)}` : "Worked";
+-  const [open, setOpen] = useState(animateCollapse || defaultOpen);
++  const expansion = useExpansionMemory(rememberKey ? `worked:${rememberKey}` : undefined);
++  const remembered = expansion.remembered;
++  const [open, setOpen] = useState(remembered ?? (animateCollapse || defaultOpen));
+   // Closing over the trace it replaces, the fold keeps that trace laid out as it was on
+   // screen, so only its height changes; an opened fold indents it under the row.
+-  const [inPlace, setInPlace] = useState(animateCollapse && !defaultOpen);
+-  const userChangedOpenRef = useRef(false);
++  const [inPlace, setInPlace] = useState(
++    remembered === undefined && animateCollapse && !defaultOpen,
++  );
++  const userChangedOpenRef = useRef(remembered !== undefined);
+   useLayoutEffect(() => {
+     // History hydration can identify an interjection after this fold mounted.
+     // Honor that late default unless the user has already made their own choice.
+@@ -754,6 +763,7 @@ function TurnWorkedFold({
+   const scrollLock = useContext(ConversationScrollLockContext);
+   const handleOpenChange = (next: boolean) => {
+     userChangedOpenRef.current = true;
++    expansion.remember(next);
+     scrollOnOpenRef.current = next;
+     setUserOpened(next);
+     setInPlace(false);
+@@ -985,6 +995,7 @@ function renderItem(
+       return (
+         <ReasoningView
+           key={key}
++          rememberKey={item.itemId}
+           text={item.text}
+           isStreaming={isReasoningStreaming}
+           duration={suppressReasoningDuration ? undefined : item.duration}
+@@ -1018,6 +1029,7 @@ function renderItem(
+       return (
+         <ToolCard
+           key={key}
++          rememberKey={item.itemId}
+           name={item.execution.name}
+           arguments={item.execution.arguments}
+           output={item.output}
+@@ -1036,6 +1048,7 @@ function renderItem(
+       return (
+         <ToolCard
+           key={key}
++          rememberKey={item.itemId}
+           name={item.label}
+           nativeToolType={item.toolType}
+           arguments={item.data}
+diff --git a/web/src/components/blocks/ReasoningView.tsx b/web/src/components/blocks/ReasoningView.tsx
+index 6d8addd539e02dd565fa813fb68cd8b0c4a7d51e..ef55b925353c31a6ca322f3eeeda84d55c817716 100644
+--- a/web/src/components/blocks/ReasoningView.tsx
++++ b/web/src/components/blocks/ReasoningView.tsx
+@@ -7,6 +7,8 @@ import { Reasoning, ReasoningContent, ReasoningTrigger } from "@/components/ai-e
+ import { firstLine } from "@/lib/toolValue";
+ 
+ interface ReasoningViewProps {
++  /** The reasoning item's id: the reader's open/closed choice survives a virtual remount. */
++  rememberKey?: string | null;
+   text: string;
+   isStreaming: boolean;
+   duration: number | undefined;
+@@ -35,7 +37,7 @@ function reasoningPreview(text: string): string {
+   return "";
+ }
+ 
+-export function ReasoningView({ text, isStreaming, duration }: ReasoningViewProps) {
++export function ReasoningView({ rememberKey, text, isStreaming, duration }: ReasoningViewProps) {
+   // A reasoning section is only worth expanding when it has something to
+   // show. While streaming we keep it expandable even before the first
+   // chunk lands (the "Thinking..." shimmer is live feedback, and content
+@@ -53,7 +55,12 @@ export function ReasoningView({ text, isStreaming, duration }: ReasoningViewProp
+       )
+     : undefined;
+   return (
+-    <Reasoning isStreaming={isStreaming} duration={duration} expandable={expandable}>
++    <Reasoning
++      isStreaming={isStreaming}
++      duration={duration}
++      expandable={expandable}
++      rememberKey={rememberKey ? `reasoning:${rememberKey}` : undefined}
++    >
+       <ReasoningTrigger getThinkingMessage={getThinkingMessage} />
+       <ReasoningContent>{text}</ReasoningContent>
+     </Reasoning>
+diff --git a/web/src/components/blocks/ToolCard.tsx b/web/src/components/blocks/ToolCard.tsx
+index fd4e98cd536e9027753130b32f468a9a3d27c10a..b5bdb60b5ca4d46630fb2c109975150fd72620eb 100644
+--- a/web/src/components/blocks/ToolCard.tsx
++++ b/web/src/components/blocks/ToolCard.tsx
+@@ -54,6 +54,7 @@ import {
+ import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
+ import { useFileViewer, useWorkspacePaths } from "@/shell/FileViewerContext";
+ import { useChatStore } from "@/store/chatStore";
++import { useExpansionMemory } from "@/hooks/expansionMemory";
+ import {
+   DIFF_TONE_CLASS,
+   CodePanel,
+@@ -116,11 +117,17 @@ export function formatToolDuration(seconds: number): string {
+ // Skip Radix's hidden content and style reads until first open; keep it mounted
+ // afterward. Radix suppresses the enter animation of a body that mounts open, so
+ // the owner's layout effect (after Radix's) clears that suppression before paint.
+-function useMountOnFirstOpen() {
+-  const [bodyMounted, setBodyMounted] = useState(false);
++// A body that mounts open because the row remounted keeps it: nothing fades in.
++function useMountOnFirstOpen(initiallyOpen = false) {
++  const [bodyMounted, setBodyMounted] = useState(initiallyOpen);
+   const bodyRef = useRef<HTMLDivElement>(null);
++  const keepSuppressedRef = useRef(initiallyOpen);
+   useLayoutEffect(() => {
+     if (!bodyMounted) return;
++    if (keepSuppressedRef.current) {
++      keepSuppressedRef.current = false;
++      return;
++    }
+     const node = bodyRef.current;
+     if (node) {
+       node.style.animationName = "";
+@@ -133,6 +140,8 @@ function useMountOnFirstOpen() {
+ interface ToolCardProps {
+   /** Display name for the tool. For native tools, this is the friendly label. */
+   name: string;
++  /** The tool item's id: the reader's open/closed choice survives a virtual remount. */
++  rememberKey?: string | null;
+   /**
+    * Set for native (provider-managed) tools — the underlying type
+    * (e.g. "web_search_call"). Used to pick the category icon.
+@@ -168,6 +177,7 @@ export function ToolCard({
+   duration,
+   resultItemId,
+   truncatedOutputLength,
++  rememberKey,
+ }: ToolCardProps) {
+   const view = toolViewFor(name);
+   const call = useMemo<ToolCall>(
+@@ -211,8 +221,10 @@ export function ToolCard({
+       () => setOutputLoad("failed"),
+     );
+   }, [conversationId, loadToolOutput, resultItemId]);
+-  const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen();
+-  const [open, setOpen] = useState(false);
++  const expansion = useExpansionMemory(rememberKey ? `tool:${rememberKey}` : undefined);
++  const initiallyOpen = expansion.remembered ?? false;
++  const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen(initiallyOpen);
++  const [open, setOpen] = useState(initiallyOpen);
+   // Also covers a row that is already open when a reconnect swaps a loaded
+   // result back to its preview. The store shares one request per item.
+   useEffect(() => {
+@@ -221,10 +233,11 @@ export function ToolCard({
+ 
+   return (
+     <Collapsible
+-      defaultOpen={false}
++      defaultOpen={initiallyOpen}
+       onOpenChange={(next) => {
+         handleOpenChange(next);
+         setOpen(next);
++        expansion.remember(next);
+       }}
+       className="group not-prose w-full"
+     >
+@@ -551,7 +564,10 @@ function RawToggleButton({ pressed, onToggle }: { pressed: boolean; onToggle: ()
+  */
+ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
+   const label = formatToolRunLabel(tools.map(toolRunCall));
+-  const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen();
++  const firstId = tools[0]?.itemId;
++  const expansion = useExpansionMemory(firstId ? `tool-group:${firstId}` : undefined);
++  const initiallyOpen = expansion.remembered ?? false;
++  const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen(initiallyOpen);
+   return (
+     // Named `group/tool-summary` so this collapsible only rotates its
+     // OWN chevron (line 296 in `ToolTriggerRow` uses an unnamed
+@@ -559,8 +575,11 @@ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
+     // any ancestor `.group[data-state=open]` and incorrectly rotate
+     // chevrons of inner tool cards when this outer group is open).
+     <Collapsible
+-      defaultOpen={false}
+-      onOpenChange={handleOpenChange}
++      defaultOpen={initiallyOpen}
++      onOpenChange={(next) => {
++        handleOpenChange(next);
++        expansion.remember(next);
++      }}
+       className="group/tool-summary not-prose w-full"
+     >
+       <CollapsibleTrigger className="flex cursor-pointer items-center gap-1.5 py-0.5 text-left text-muted-foreground text-ui transition-colors hover:text-foreground mobile-touch-target">
+@@ -577,6 +596,7 @@ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
+               return (
+                 <ToolCard
+                   key={`tool:${item.execution.callId}`}
++                  rememberKey={item.itemId}
+                   name={item.execution.name}
+                   arguments={item.execution.arguments}
+                   output={item.output}
+@@ -592,6 +612,7 @@ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
+               return (
+                 <ToolCard
+                   key={`native:${item.itemId ?? item.label}`}
++                  rememberKey={item.itemId}
+                   name={item.label}
+                   nativeToolType={item.toolType}
+                   arguments={item.data}
+diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
+index 90917756137aa5ae98b11e414d146d596aebd0bb..6bb8105197ff1893a73fc3d4992e6a622157b609 100644
+--- a/web/src/components/chat/Transcript.tsx
++++ b/web/src/components/chat/Transcript.tsx
+@@ -9,6 +9,7 @@ import {
+   useRef,
+   useState,
+ } from "react";
++import type { ComponentProps } from "react";
+ import { createPortal, flushSync } from "react-dom";
+ import {
+   elementScroll,
+@@ -87,6 +88,7 @@ import {
+ import { TranscriptPaletteCommands } from "@/components/chat/TranscriptPaletteCommands";
+ import { usePeerSessionMessageDisplay } from "@/lib/peerSessionMessagePreferences";
+ import { SCROLL_RESTORE_BUDGET_MS } from "@/shell/useScrollRestore";
++import { ExpansionMemoryProvider } from "@/hooks/expansionMemory";
+ 
+ export interface TranscriptProps {
+   /** Ref callback for the conversation wrapper element (SelectionPopup scope +
+@@ -1054,7 +1056,16 @@ export function pinUntilSettled(
+   return finish;
+ }
+ 
+-export function VirtualBubbleList({
++/** The transcript's rows; remembers what the reader opened in them across virtual remounts. */
++export function VirtualBubbleList(props: ComponentProps<typeof VirtualBubbleListRows>) {
++  return (
++    <ExpansionMemoryProvider scope={props.conversationId ?? undefined}>
++      <VirtualBubbleListRows {...props} />
++    </ExpansionMemoryProvider>
++  );
++}
++
++function VirtualBubbleListRows({
+   bubbles,
+   scrollEl,
+   lastAssistantIndex,
+diff --git a/web/src/components/chat/Transcript.virtualList.test.tsx b/web/src/components/chat/Transcript.virtualList.test.tsx
+index 512623c7547b3719e6d5e44c917f3085db76c837..ec5e81369fd1c2221fef47b1c43fb3b1ea97fdd0 100644
+--- a/web/src/components/chat/Transcript.virtualList.test.tsx
++++ b/web/src/components/chat/Transcript.virtualList.test.tsx
+@@ -1073,3 +1073,61 @@ it("adds a second hold to one the browser clamped before the list grew", () => {
+     held.restore();
+   }
+ });
++
++it("keeps a row's opened parts open when the row unmounts and comes back", () => {
++  const prompt: Bubble = {
++    kind: "user",
++    itemId: "long-prompt",
++    content: [{ type: "input_text", text: "x".repeat(12_001) + "TAIL" }],
++  };
++  const reply: Bubble = {
++    kind: "assistant",
++    responseId: "remount-reply",
++    stableId: "remount-reply",
++    lifecycle: "completed",
++    error: null,
++    items: [
++      { kind: "reasoning", itemId: "think-1", text: "Weighing the options", duration: 2 },
++      {
++        kind: "tool",
++        itemId: "fc_remount",
++        execution: {
++          name: "remount_tool",
++          arguments: {},
++          argsSummary: "",
++          callId: "c_remount",
++          agentName: "nessie",
++          executedBy: "server",
++          output: "ok",
++        },
++        output: "ok",
++        state: "output-available",
++        startedAt: null,
++        duration: undefined,
++      },
++      { kind: "text", itemId: "remount-done", text: "Done.", final: true },
++    ],
++  };
++  const other: Bubble = { ...bubble, itemId: "stays" };
++  const view = render(messageList([prompt, reply, other], false, true));
++  fireEvent.click(screen.getByRole("button", { name: /show full prompt/i }));
++  fireEvent.click(screen.getByRole("button", { name: /^Worked/ }));
++  fireEvent.click(screen.getByRole("button", { name: /Called 1 tool/ }));
++  fireEvent.click(screen.getByRole("button", { name: /Remount tool/ }));
++  fireEvent.click(screen.getByRole("button", { name: /Weighing the options/i }));
++  const opened = () => ({
++    prompt: screen.queryByRole("button", { name: /collapse prompt/i }) !== null,
++    fold: screen.queryByRole("button", { name: /^Worked/ })?.getAttribute("aria-expanded"),
++    group: screen.queryByRole("button", { name: /Called 1 tool/ })?.getAttribute("aria-expanded"),
++    tool: screen.queryByRole("button", { name: /Remount tool/ })?.getAttribute("aria-expanded"),
++    reasoning: screen
++      .getByRole("button", { name: /Weighing the options/i })
++      .getAttribute("aria-expanded"),
++  });
++  const expanded = { prompt: true, fold: "true", group: "true", tool: "true", reasoning: "true" };
++  expect(opened()).toEqual(expanded);
++  // Scrolled out of the virtual window and back: the rows remount.
++  view.rerender(messageList([other], false, true));
++  view.rerender(messageList([prompt, reply, other], false, true));
++  expect(opened()).toEqual(expanded);
++});
+diff --git a/web/src/components/chat/chatBubbleParts.tsx b/web/src/components/chat/chatBubbleParts.tsx
+index c43081fa8b93e8581a89eebf820e0fe218c01005..7e5ae61ab99f2c6ea38c07fa0a2ce299b2346830 100644
+--- a/web/src/components/chat/chatBubbleParts.tsx
++++ b/web/src/components/chat/chatBubbleParts.tsx
+@@ -129,6 +129,7 @@ import {
+ import { conversationRegistry } from "@/store/conversationRegistry";
+ import { supersedePlanStop } from "@/store/planStops";
+ import { useConversationEntryState } from "@/hooks/useConversationEntryState";
++import { useExpansionMemory } from "@/hooks/expansionMemory";
+ import {
+   ConversationScopeContext,
+   useScopedConversationId,
+@@ -1383,7 +1384,10 @@ function UserBubble({
+   // Collapse long prompts by default to avoid expensive Markdown parsing and
+   // a large DOM for text the user hasn't asked to read yet.
+   const isLong = renderedText.length > COLLAPSE_THRESHOLD;
+-  const [isCollapsed, setIsCollapsed] = useState(isLong);
++  const promptExpansion = useExpansionMemory(`prompt:${bubble.itemId}`);
++  const [isCollapsed, setIsCollapsed] = useState(() =>
++    promptExpansion.remembered === undefined ? isLong : !promptExpansion.remembered,
++  );
+   const visibleText = isCollapsed
+     ? omitIncompleteLocalReviewComment(sliceByCodePoint(renderedText, COLLAPSE_THRESHOLD))
+     : renderedText;
+@@ -1650,7 +1654,10 @@ function UserBubble({
+                     {isLong && (
+                       <button
+                         type="button"
+-                        onClick={() => setIsCollapsed((c) => !c)}
++                        onClick={() => {
++                          promptExpansion.remember(isCollapsed);
++                          setIsCollapsed(!isCollapsed);
++                        }}
+                         className="mt-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors"
+                       >
+                         {isCollapsed
+diff --git a/web/src/hooks/expansionMemory.tsx b/web/src/hooks/expansionMemory.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a743e8ac8bdc3a378ec4650f5d29b8fce684292
+--- /dev/null
++++ b/web/src/hooks/expansionMemory.tsx
+@@ -0,0 +1,73 @@
++import {
++  createContext,
++  type ReactNode,
++  useCallback,
++  useContext,
++  useMemo,
++  useRef,
++  useState,
++} from "react";
++
++/**
++ * The reader's explicit open/closed choices for collapsibles inside transcript
++ * rows. The virtual list unmounts rows that leave its window; without this a
++ * row scrolled back into view comes back collapsed while the list still holds
++ * its expanded height, and the content below it jumps.
++ */
++interface ExpansionMemory {
++  get: (key: string) => boolean | undefined;
++  set: (key: string, open: boolean | undefined) => void;
++}
++
++const ExpansionMemoryContext = createContext<ExpansionMemory | null>(null);
++
++/** Choices kept per transcript; the oldest are dropped past this many. */
++const MAX_REMEMBERED = 2_000;
++
++/** Remembers choices for the transcript below it, per conversation (`scope`). */
++export function ExpansionMemoryProvider({
++  scope,
++  children,
++}: {
++  scope: string | undefined;
++  children: ReactNode;
++}) {
++  const choicesRef = useRef(new Map<string, boolean>());
++  const memory = useMemo<ExpansionMemory>(() => {
++    const choices = choicesRef.current;
++    const scoped = (key: string) => `${scope ?? ""}\u0000${key}`;
++    return {
++      get: (key) => choices.get(scoped(key)),
++      set: (key, open) => {
++        const full = scoped(key);
++        choices.delete(full);
++        if (open === undefined) return;
++        choices.set(full, open);
++        if (choices.size > MAX_REMEMBERED) {
++          const oldest = choices.keys().next().value;
++          if (oldest !== undefined) choices.delete(oldest);
++        }
++      },
++    };
++  }, [scope]);
++  return (
++    <ExpansionMemoryContext.Provider value={memory}>{children}</ExpansionMemoryContext.Provider>
++  );
++}
++
++/**
++ * A collapsible's remembered choice, read once when it mounts, and a setter
++ * that records a new choice (undefined forgets it). Without a key or outside a
++ * transcript nothing is remembered.
++ */
++export function useExpansionMemory(key: string | undefined) {
++  const memory = useContext(ExpansionMemoryContext);
++  const [remembered] = useState(() => (key === undefined ? undefined : memory?.get(key)));
++  const remember = useCallback(
++    (open: boolean | undefined) => {
++      if (key !== undefined) memory?.set(key, open);
++    },
++    [memory, key],
++  );
++  return { remembered, remember };
++}
