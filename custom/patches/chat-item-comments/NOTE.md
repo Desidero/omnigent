@@ -1,7 +1,7 @@
 # chat-item-comments
 
 Needs: chat-item-labels
-Covers: acd1945ba9bab92b
+Covers: 83c66fbb609da700
 
 Reply to labelled items in their cards, like comments on a document, and send
 the replies together as one structured message the agent answers item by item.
@@ -23,7 +23,7 @@ does; commands and `!` shell inputs go alone.
 - The card's paperclip puts the composer in comment mode for that item (for files, pastes and tags): what was typed is set aside, and Enter saves the comment as a draft in the tray and never sends.
 - Outside comment mode the composer's send, its only send button, sends every draft and the typed message (as a `#### General` section) as one user message through the normal send path, so it queues like any message, and Mod+Enter with Always steer on queues it behind the turn; with nothing typed it sends just the drafts. Sections follow the order the items were defined, and comments are numbered only when an item has several.
 - A slash command, skill or `!` shell input goes alone and leaves the drafts in the tray. The tray has no send button.
-- While a send takes drafts along (never for a command, Save comment or Interrupt), Send grows left of its fixed arrow with a bookmark and the draft count (`99+` at most), `+` first when the typed message goes too, and is still one button named "Send 3 item replies" / "Send message and 3 item replies". The count stays, with a spinner, while the send is prepared. On phones the collapsed input's right reservation (`--composer-compact-end`) grows by the button's extra width.
+- While a send takes drafts along (never for a command, Save comment or Interrupt), Send grows left of its fixed arrow with a bookmark and the draft count (`99+` at most), `+` first when the typed message goes too, and is still one button named "Send 3 item replies" / "Send message and 3 item replies". While the send is prepared it keeps a spinner and the count and `+` it started with, whatever is typed meanwhile. On phones the collapsed input's right reservation (`--composer-compact-end`) grows by the button's extra width.
 - Sent comments are stored nowhere new: the label index parses them back out of user messages, so `parseItemCommentMessage` must read what `buildItemCommentMessage` writes. A comment heading counts as a mention but leaves the item open or closed as it was.
 - Drafts stay in the browser (localStorage per session, synced between tabs, attachment bytes in IndexedDB). Submitted drafts are kept until the message posts; a cancelled, edited, failed or orphaned send puts them back as drafts.
 - Web only, with no server, protocol or schema change, apart from the reply rule added to the item-label instruction: answer each commented item by its label, and a comment on a closed item does not reopen it.
