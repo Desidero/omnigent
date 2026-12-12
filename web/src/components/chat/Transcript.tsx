@@ -599,8 +599,11 @@ function TranscriptImpl({
                     header={
                       <>
                         {sessionIdentity}
-                        {/* Older pages prepend here while their request is in flight. */}
-                        {display.loadingMoreHistory && <HistoryLoadingIndicator />}
+                        {/* Older pages prepend here. The slot stays while older history
+                        remains, so loading a page never moves the rows below it. */}
+                        {(display.hasMoreHistory || display.loadingMoreHistory) && (
+                          <HistoryLoadingIndicator loading={display.loadingMoreHistory} />
+                        )}
                       </>
                     }
                     bubbles={display.streamBubbles}
