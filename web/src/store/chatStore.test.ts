@@ -5,6 +5,7 @@ import { journalEntry, journalPage } from "@/test/journalFixtures";
 import * as capabilities from "@/lib/capabilities";
 import type * as IdentityModule from "@/lib/identity";
 import { sideChatSettingsMutationKey } from "@/lib/sideChat";
+import { noteReaderAwayFromEnd } from "@/lib/readerPlace";
 import { RATE_LIMITED_WAIT_MAX_MS } from "@/lib/rateLimitedRetry";
 import { HOST_HOLD_RECHECK_MS } from "@/lib/hostHeldSends";
 
@@ -11400,6 +11401,221 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     await drainAsync(2);
     await loop;
   });
+
+  it("keeps loaded history when a reconnect gap outruns the small backfill pages", async () => {
+    // The reader paged back through 150 items and is reading the oldest.
+    const preGap = Array.from({ length: 150 }, (_, i) => gapUser("hpre", i));
+    seedSession("conv_hold_history", preGap);
+    noteReaderAwayFromEnd("conv_hold_history", true);
+    const sinks = routeStreamOpens();
+    const controller = new AbortController();
+    useChatStore.setState({
+      conversationId: "conv_hold_history",
+      abortController: controller,
+      blocks: itemsToBlocks(preGap),
+      loadedItemIds: preGap.map((item) => item.id),
+      hasMoreHistory: false,
+      oldestItemId: preGap[0]!.id,
+    });
+    const loop = startStreamPump("conv_hold_history", controller, setState, getState);
+    await drainAsync();
+    expect(sinks).toHaveLength(1);
+
+    // 300 items commit while the stream is down: past the four small backfill pages.
+    const gap = Array.from({ length: 300 }, (_, i) => gapUser("hgap", i));
+    seedSessionItems("conv_hold_history", [...preGap, ...gap]);
+    sinks[0]!.error();
+    await drainAsync(10);
+    expect(sinks).toHaveLength(2);
+
+    // Nothing the reader had loaded is dropped, and nothing is repeated or skipped.
+    const state = useChatStore.getState();
+    expect(state.blocks.map((b) => b.ctx.itemId)).toEqual([...preGap, ...gap].map((i) => i.id));
+    expect(state.hasMoreHistory).toBe(false);
+    expect(state.oldestItemId).toBe(preGap[0]!.id);
+
+    noteReaderAwayFromEnd("conv_hold_history", false);
+    const last = sinks[1]!;
+    last.push("data: [DONE]\n\n");
+    last.close();
+    await drainAsync(2);
+    await loop;
+  });
+
+  it("keeps loaded history when the reader leaves the end while a reconnect backfills", async () => {
+    const id = "conv_hold_late";
+    const preGap = Array.from({ length: 150 }, (_, i) => gapUser("lpre", i));
+    seedSession(id, preGap);
+    noteReaderAwayFromEnd(id, false);
+    const sinks = routeStreamOpens();
+    const controller = new AbortController();
+    useChatStore.setState({
+      conversationId: id,
+      abortController: controller,
+      blocks: itemsToBlocks(preGap),
+      loadedItemIds: preGap.map((item) => item.id),
+      hasMoreHistory: false,
+      oldestItemId: preGap[0]!.id,
+    });
+    const loop = startStreamPump(id, controller, setState, getState);
+    await drainAsync();
+    expect(sinks).toHaveLength(1);
+
+    // The reader scrolls up into loaded history once the first backfill page is in.
+    const route = fetchMock.getMockImplementation()!;
+    let itemPages = 0;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.startsWith(`/v1/sessions/${id}/items?`) && ++itemPages === 2) {
+        noteReaderAwayFromEnd(id, true);
+      }
+      return route(input, init);
+    });
+    const gap = Array.from({ length: 300 }, (_, i) => gapUser("lgap", i));
+    seedSessionItems(id, [...preGap, ...gap]);
+    sinks[0]!.error();
+    await drainAsync(10);
+    expect(sinks).toHaveLength(2);
+
+    const state = useChatStore.getState();
+    expect(state.blocks.map((b) => b.ctx.itemId)).toEqual([...preGap, ...gap].map((i) => i.id));
+    expect(state.oldestItemId).toBe(preGap[0]!.id);
+
+    noteReaderAwayFromEnd(id, false);
+    fetchMock.mockImplementation(route);
+    const last = sinks[1]!;
+    last.push("data: [DONE]\n\n");
+    last.close();
+    await drainAsync(2);
+    await loop;
+  });
+
+  it("keeps loaded history when the reader leaves the end while the fresh window loads", async () => {
+    const id = "conv_hold_window";
+    const preGap = Array.from({ length: 150 }, (_, i) => gapUser("wpre", i));
+    seedSession(id, preGap);
+    noteReaderAwayFromEnd(id, false);
+    const sinks = routeStreamOpens();
+    const controller = new AbortController();
+    useChatStore.setState({
+      conversationId: id,
+      abortController: controller,
+      blocks: itemsToBlocks(preGap),
+      loadedItemIds: preGap.map((item) => item.id),
+      hasMoreHistory: false,
+      oldestItemId: preGap[0]!.id,
+    });
+    const loop = startStreamPump(id, controller, setState, getState);
+    await drainAsync();
+    expect(sinks).toHaveLength(1);
+
+    // The small pages run out with the reader at the end; while the fresh
+    // window (the newest-items request, no cursor) loads, the reader scrolls up.
+    const route = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const fresh =
+        new RegExp(`[?&]limit=${INITIAL_WINDOW_ITEMS}(&|$)`).test(url) && !url.includes("after=");
+      if (url.startsWith(`/v1/sessions/${id}/items?`) && fresh) noteReaderAwayFromEnd(id, true);
+      return route(input, init);
+    });
+    const gap = Array.from({ length: 300 }, (_, i) => gapUser("wgap", i));
+    seedSessionItems(id, [...preGap, ...gap]);
+    sinks[0]!.error();
+    await drainAsync(12);
+    expect(sinks).toHaveLength(2);
+
+    const state = useChatStore.getState();
+    expect(state.blocks.map((b) => b.ctx.itemId)).toEqual([...preGap, ...gap].map((i) => i.id));
+    expect(state.oldestItemId).toBe(preGap[0]!.id);
+
+    noteReaderAwayFromEnd(id, false);
+    fetchMock.mockImplementation(route);
+    const last = sinks[1]!;
+    last.push("data: [DONE]\n\n");
+    last.close();
+    await drainAsync(2);
+    await loop;
+  });
+
+  it.each([
+    {
+      scenario: "the gap is longer than the bound",
+      gapLength: 1_400,
+      returnsAtPage: null,
+      olderPages: 4,
+    },
+    {
+      scenario: "the reader returns to the end while it pages",
+      gapLength: 900,
+      returnsAtPage: 6,
+      olderPages: 2,
+    },
+  ])(
+    "re-hydrates the fresh window when $scenario",
+    async ({ gapLength, returnsAtPage, olderPages }) => {
+      const id = `conv_hold_bound_${gapLength}`;
+      const preGap = Array.from({ length: 150 }, (_, i) => gapUser(`bpre${gapLength}`, i));
+      seedSession(id, preGap);
+      noteReaderAwayFromEnd(id, true);
+      const sinks = routeStreamOpens();
+      const controller = new AbortController();
+      useChatStore.setState({
+        conversationId: id,
+        abortController: controller,
+        blocks: itemsToBlocks(preGap),
+        loadedItemIds: preGap.map((item) => item.id),
+        hasMoreHistory: false,
+        oldestItemId: preGap[0]!.id,
+      });
+      const loop = startStreamPump(id, controller, setState, getState);
+      await drainAsync();
+      expect(sinks).toHaveLength(1);
+
+      const route = fetchMock.getMockImplementation()!;
+      let itemPages = 0;
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.startsWith(`/v1/sessions/${id}/items?`) && ++itemPages === returnsAtPage) {
+          noteReaderAwayFromEnd(id, false);
+        }
+        return route(input, init);
+      });
+      const gap = Array.from({ length: gapLength }, (_, i) => gapUser(`bgap${gapLength}`, i));
+      const all = [...preGap, ...gap];
+      seedSessionItems(id, all);
+      sinks[0]!.error();
+      await drainAsync(40);
+      expect(sinks).toHaveLength(2);
+      // It paged on in older-history pages until the bound or the reader's return,
+      // then fetched the newest window.
+      const itemRequests = fetchMock.mock.calls
+        .map(([input]) => String(input))
+        .filter((url) => url.startsWith(`/v1/sessions/${id}/items?`));
+      expect(itemRequests.filter((url) => /limit=300&.*after=/.test(url))).toHaveLength(olderPages);
+      expect(itemRequests.at(-1)).not.toContain("after=");
+
+      // Paging stopped short of the loaded history: the newest window replaces it.
+      const state = useChatStore.getState();
+      const ids = state.blocks.map((b) => b.ctx.itemId);
+      expect(ids).toEqual(all.slice(-INITIAL_WINDOW_ITEMS).map((item) => item.id));
+      expect(state.hasMoreHistory).toBe(true);
+      expect(state.oldestItemId).toBe(ids[0]);
+      // Its cursor pages on into the older items, none skipped.
+      await useChatStore.getState().loadMoreHistory();
+      const paged = useChatStore.getState().blocks.map((b) => b.ctx.itemId);
+      expect(paged.length).toBeGreaterThan(ids.length);
+      expect(paged).toEqual(all.slice(-paged.length).map((item) => item.id));
+
+      noteReaderAwayFromEnd(id, false);
+      fetchMock.mockImplementation(route);
+      const last = sinks[1]!;
+      last.push("data: [DONE]\n\n");
+      last.close();
+      await drainAsync(2);
+      await loop;
+    },
+  );
 
   it("re-hydrate restores itemless blocks at their transcript time", async () => {
     const preGap = Array.from({ length: 30 }, (_, i) => gapUser("kpre", i));

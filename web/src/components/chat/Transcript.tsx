@@ -30,6 +30,7 @@ import { TaskMarkersProvider } from "@/components/blocks/TaskActivityMessage";
 import { readTaskActivity, taskMarkerId } from "@/lib/taskActivity";
 import { cn } from "@/lib/utils";
 import { getCurrentAuthorId } from "@/lib/identity";
+import { noteReaderAwayFromEnd } from "@/lib/readerPlace";
 import { hasCommandModifier } from "@/lib/hotkeys";
 import { isSystemUserContent, parseSystemMessage } from "@/lib/systemMessage";
 import { isTerminalCommandInput, isTextBlock, orderedTranscriptItemIds } from "@/lib/blocks";
@@ -1550,8 +1551,9 @@ export function VirtualBubbleList({
       const bottom = scrollEl.scrollHeight - scrollEl.clientHeight;
       if (restoringRef.current === conversationId) return;
       // Following, not nearness, is what a return restores.
-      const following = followRef.current?.following;
-      if (following ?? bottom - top <= BOTTOM_EPSILON_PX) {
+      const atEnd = followRef.current?.following ?? bottom - top <= BOTTOM_EPSILON_PX;
+      noteReaderAwayFromEnd(conversationId, !atEnd);
+      if (atEnd) {
         const snapshot = { atBottom: true } as const;
         latestSnapshotRef.current = { conversationId, snapshot };
         rememberTranscriptView(conversationId, snapshot);
