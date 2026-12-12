@@ -65,11 +65,11 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- .../chat/Transcript.scrollRestore.test.ts     | 104 ++++
- web/src/components/chat/Transcript.tsx        | 578 +++++++++++++++---
- .../chat/Transcript.virtualList.test.tsx      | 192 ++++++
- .../chat/Transcript.windowing.test.tsx        | 320 +++++++++-
- 4 files changed, 1095 insertions(+), 99 deletions(-)
+ .../chat/Transcript.scrollRestore.test.ts     | 104 +++
+ web/src/components/chat/Transcript.tsx        | 591 +++++++++++++++---
+ .../chat/Transcript.virtualList.test.tsx      | 193 ++++++
+ .../chat/Transcript.windowing.test.tsx        | 327 +++++++++-
+ 4 files changed, 1116 insertions(+), 99 deletions(-)
 
 diff --git a/web/src/components/chat/Transcript.scrollRestore.test.ts b/web/src/components/chat/Transcript.scrollRestore.test.ts
 index ef2fac216c935c317423e6dc2317084457b16239..3c0a600ab9abac8ad5954e020c0d2bbf0772ca3d 100644
@@ -192,7 +192,7 @@ index ef2fac216c935c317423e6dc2317084457b16239..3c0a600ab9abac8ad5954e020c0d2bbf
 +  });
 +});
 diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
-index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..0a63b2acede5ef2e2e7c64b74493b82865d02d37 100644
+index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..777fa8214426fbdbce2087d4efb52b55a83ea132 100644
 --- a/web/src/components/chat/Transcript.tsx
 +++ b/web/src/components/chat/Transcript.tsx
 @@ -5,11 +5,17 @@ import {
@@ -540,7 +540,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..0a63b2acede5ef2e2e7c64b74493b828
          virtualizer.resizeItem(Number(node.dataset.index), node.getBoundingClientRect().height);
        });
      },
-@@ -1367,6 +1514,270 @@ export function VirtualBubbleList({
+@@ -1367,6 +1514,283 @@ export function VirtualBubbleList({
    bubblesRef.current = bubbles;
    const virtualizerRef = useRef(virtualizer);
    virtualizerRef.current = virtualizer;
@@ -614,21 +614,32 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..0a63b2acede5ef2e2e7c64b74493b828
 +    // Rebuilds the measurements a resize or a new page left stale.
 +    virtualizer.getTotalSize();
 +    const previous = rowSnapshotRef.current;
++    const pending = pendingClampRef.current;
++    const before = snapshotTopRef.current;
++    const now = viewportTop(el);
++    // Content shrinking under a reader near the end makes the browser clamp
++    // scrollTop up to the new bottom before the hold runs: give that back too.
++    const clamped =
++      pending === null &&
++      before !== null &&
++      now < before - 0.5 &&
++      el.scrollTop >= el.scrollHeight - el.clientHeight - 0.5;
++    // Rows are chosen where the reader meant to be, not where a clamp left them.
++    const intendedTop = pending
++      ? pending.target + deviationRef.current - listOffset()
++      : clamped
++        ? before
++        : now;
 +    const candidates = holdCandidates(
 +      previous.length > 0 ? previous : fallbackRowsRef.current,
-+      viewportTop(el),
++      intendedTop,
 +      el.clientHeight,
 +    );
 +    const delta = resolveHoldDelta(candidates, locateRow, (key) =>
 +      renamedRowKeysRef.current.has(key),
 +    );
 +    if (delta === undefined) return undefined;
-+    // Content shrinking under a reader near the end makes the browser clamp
-+    // scrollTop up to the new bottom before the hold runs: give that back too.
-+    const before = snapshotTopRef.current;
-+    const now = viewportTop(el);
-+    const clamped = before !== null && el.scrollTop >= el.scrollHeight - el.clientHeight - 0.5;
-+    return clamped && now < before - 0.5 ? delta + before - now : delta;
++    return clamped ? delta + before - now : delta;
 +  };
 +  // Keep the virtualizer's offset, and so its rendered range, on the position
 +  // the hold just set, instead of waiting for the write's scroll event.
@@ -778,6 +789,8 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..0a63b2acede5ef2e2e7c64b74493b828
 +    };
 +    const onScroll = () => {
 +      touch.lastScrollAt = performance.now();
++      // A scroll moves no row: the next hold compares against where the reader is now.
++      snapshotTopRef.current = viewportTop(scrollEl);
 +      const held = heldScrollTopRef.current;
 +      heldScrollTopRef.current = null;
 +      // The reader scrolled: a clamped hold write no longer applies.
@@ -811,7 +824,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..0a63b2acede5ef2e2e7c64b74493b828
    // Where a row's top sits, by key, as the virtualizer currently measures it.
    const anchorStart = useCallback((key: string): number | undefined => {
      const index = bubblesRef.current.findIndex((bubble) => bubbleKey(bubble) === key);
-@@ -1391,11 +1802,13 @@ export function VirtualBubbleList({
+@@ -1391,11 +1815,13 @@ export function VirtualBubbleList({
          rememberTranscriptView(conversationId, snapshot);
          return;
        }
@@ -827,7 +840,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..0a63b2acede5ef2e2e7c64b74493b828
          anchor: anchor && bubble ? { key: bubbleKey(bubble), start: anchor.start } : undefined,
        });
        latestSnapshotRef.current = { conversationId, snapshot };
-@@ -1466,6 +1879,8 @@ export function VirtualBubbleList({
+@@ -1466,6 +1892,8 @@ export function VirtualBubbleList({
      // A task marker can appear twice, so its newest occurrence wins.
      const index = bubbleIndexForItem(bubblesRef.current, itemId);
      if (index < 0) return false;
@@ -836,7 +849,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..0a63b2acede5ef2e2e7c64b74493b828
      const c = ctxRef.current;
      c.stopScroll();
      c.state.isAtBottom = false;
-@@ -1495,34 +1910,37 @@ export function VirtualBubbleList({
+@@ -1495,34 +1923,37 @@ export function VirtualBubbleList({
      // eslint-disable-next-line react-hooks/exhaustive-deps
    }, [bubbles, scrollEl, range, totalSize, virtualizer]);
  
@@ -897,7 +910,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..0a63b2acede5ef2e2e7c64b74493b828
      const wrapper = wrapperRef.current;
      if (wrapper && prependCommitRef.current) {
        for (const node of wrapper.querySelectorAll<HTMLElement>("[data-index]")) {
-@@ -1535,50 +1953,14 @@ export function VirtualBubbleList({
+@@ -1535,50 +1966,14 @@ export function VirtualBubbleList({
        if (conversationId && restoringRef.current === conversationId)
          measureListOffsetRef.current?.(true);
      }
@@ -954,10 +967,10 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..0a63b2acede5ef2e2e7c64b74493b828
    // Publish geometry (scroll handle, active turn, range nonce) up to the rail
    // and spacer. rangeNonce bumps on any mounted-range change so a windowed-out
 diff --git a/web/src/components/chat/Transcript.virtualList.test.tsx b/web/src/components/chat/Transcript.virtualList.test.tsx
-index 0bd2397e1f38d8dac6307b0d8822a0f4fb79fadb..1df13f7e14ef4b4b6f24beb2bc96ef5dba92f095 100644
+index 0bd2397e1f38d8dac6307b0d8822a0f4fb79fadb..512623c7547b3719e6d5e44c917f3085db76c837 100644
 --- a/web/src/components/chat/Transcript.virtualList.test.tsx
 +++ b/web/src/components/chat/Transcript.virtualList.test.tsx
-@@ -880,3 +880,195 @@ it("leaves the above-list shift to the observer during normal paging", () => {
+@@ -880,3 +880,196 @@ it("leaves the above-list shift to the observer during normal paging", () => {
      vi.unstubAllGlobals();
    }
  });
@@ -1144,7 +1157,8 @@ index 0bd2397e1f38d8dac6307b0d8822a0f4fb79fadb..1df13f7e14ef4b4b6f24beb2bc96ef5d
 +    model.rows = heldRows(8, 1, 600);
 +    held.notify();
 +    expect(held.scroller.scrollTop).toBe(1_500);
-+    model.rows = heldRows(8, 1, 600, [[0, 50]]);
++    // Row 5 sits above where the reader meant to be, though below where the clamp left them.
++    model.rows = heldRows(8, 1, 600, [[5, 50]]);
 +    held.notify();
 +    sizer = 3_000;
 +    held.rerender();
@@ -1154,7 +1168,7 @@ index 0bd2397e1f38d8dac6307b0d8822a0f4fb79fadb..1df13f7e14ef4b4b6f24beb2bc96ef5d
 +  }
 +});
 diff --git a/web/src/components/chat/Transcript.windowing.test.tsx b/web/src/components/chat/Transcript.windowing.test.tsx
-index 02ffd38fd0d82a04377ae4f7de8be501e0b9e2ba..5706f89e565a47d6084d0fb63a9d7ef3e53c4199 100644
+index 02ffd38fd0d82a04377ae4f7de8be501e0b9e2ba..969365f0e604f5df67e7c02bf2b92474dd9fc85a 100644
 --- a/web/src/components/chat/Transcript.windowing.test.tsx
 +++ b/web/src/components/chat/Transcript.windowing.test.tsx
 @@ -1,7 +1,7 @@
@@ -1166,7 +1180,7 @@ index 02ffd38fd0d82a04377ae4f7de8be501e0b9e2ba..5706f89e565a47d6084d0fb63a9d7ef3
  import type * as ChatBubblePartsModule from "./chatBubbleParts";
  import type * as ReactVirtualModule from "@tanstack/react-virtual";
  import type { Bubble } from "@/lib/renderItems";
-@@ -503,3 +503,321 @@ it("mounts a loaded deep-link target on the first switch commit", async () => {
+@@ -503,3 +503,328 @@ it("mounts a loaded deep-link target on the first switch commit", async () => {
    expect(lock.state.escapedFromLock).toBe(true);
    expect(scrollEl.scrollTop).toBeGreaterThan(10_000);
  });
@@ -1434,13 +1448,14 @@ index 02ffd38fd0d82a04377ae4f7de8be501e0b9e2ba..5706f89e565a47d6084d0fb63a9d7ef3
 +    expect((reader.scrollEl.firstElementChild as HTMLElement).style.marginTop).toBe("");
 +    expect(Math.abs(reader.viewportYOf(point) - viewport / 2)).toBeLessThanOrEqual(1);
 +  });
-+  /** A touch down on the pane, and a row above the reader shrinking by `shrink` under it. */
++  /** A touch down on the pane, and a row wholly above the viewport shrinking by `shrink`. */
 +  async function shrinkAboveDuringTouch(
 +    reader: Awaited<ReturnType<typeof openScrolledTo>>,
 +    shrink: number,
 +  ) {
 +    const above = [...reader.rowTops()].findLast(
-+      ([key, rowTop]) => rowTop + 10 < reader.scrollEl.scrollTop && heightOf(key) > shrink + 20,
++      ([key, rowTop]) =>
++        rowTop + heightOf(key) < reader.scrollEl.scrollTop && heightOf(key) > shrink + 20,
 +    )!;
 +    const virtualizer = virtualizerState.current!;
 +    const row = reader.scrollEl.querySelector<HTMLElement>(`[data-bubble-key="${above[0]}"]`)!;
@@ -1465,26 +1480,32 @@ index 02ffd38fd0d82a04377ae4f7de8be501e0b9e2ba..5706f89e565a47d6084d0fb63a9d7ef3
 +    expect(Math.abs(reader.viewportYOf(point) - viewport / 2)).toBeLessThanOrEqual(1);
 +  });
 +
-+  it("folds a touch margin near the bottom where dropping it clamps scrollTop", async () => {
-+    const items = conversation("end", 40);
-+    for (const item of items) heights.set(bubbleKeyOf(item), 300);
-+    const reader = await openScrolledTo(items, 20_000);
-+    // A reader who stopped just short of the end, above the bottom lock's reach.
-+    act(() => {
-+      fireEvent.wheel(reader.scrollEl, { deltaY: 100 });
-+      reader.scrollEl.scrollTop = reader.scrollEl.scrollHeight - viewport - 150;
-+      fireEvent.scroll(reader.scrollEl);
-+    });
-+    await settle();
-+    const point = reader.contentAt(viewport / 2);
-+    await shrinkAboveDuringTouch(reader, 250);
-+    expect(Math.abs(reader.viewportYOf(point) - viewport / 2)).toBeLessThanOrEqual(1);
-+    act(() => {
-+      fireEvent.touchEnd(reader.scrollEl, { touches: [] });
-+    });
-+    act(() => vi.advanceTimersByTime(200));
-+    await settle();
-+    expect((reader.scrollEl.firstElementChild as HTMLElement).style.marginTop).toBe("");
-+    expect(Math.abs(reader.viewportYOf(point) - viewport / 2)).toBeLessThanOrEqual(1);
-+  });
++  it.each([
++    [300, 250],
++    [1_200, 800],
++  ])(
++    "folds a touch margin near the bottom where dropping it clamps scrollTop (%ipx rows, %ipx shrink)",
++    async (rowHeight, shrink) => {
++      const items = conversation("end", 40);
++      for (const item of items) heights.set(bubbleKeyOf(item), rowHeight);
++      const reader = await openScrolledTo(items, 20_000);
++      // A reader who stopped just short of the end, above the bottom lock's reach.
++      act(() => {
++        fireEvent.wheel(reader.scrollEl, { deltaY: 100 });
++        reader.scrollEl.scrollTop = reader.scrollEl.scrollHeight - viewport - 150;
++        fireEvent.scroll(reader.scrollEl);
++      });
++      await settle();
++      const point = reader.contentAt(viewport / 2);
++      await shrinkAboveDuringTouch(reader, shrink);
++      expect(Math.abs(reader.viewportYOf(point) - viewport / 2)).toBeLessThanOrEqual(1);
++      act(() => {
++        fireEvent.touchEnd(reader.scrollEl, { touches: [] });
++      });
++      act(() => vi.advanceTimersByTime(200));
++      await settle();
++      expect((reader.scrollEl.firstElementChild as HTMLElement).style.marginTop).toBe("");
++      expect(Math.abs(reader.viewportYOf(point) - viewport / 2)).toBeLessThanOrEqual(1);
++    },
++  );
 +});

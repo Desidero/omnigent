@@ -32,9 +32,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
  web/src/components/chat/Transcript.tsx      |   7 +-
- web/src/components/chat/chatBubbleParts.tsx | 106 ++++++++++++++---
- web/src/pages/ChatPage.historyLoad.test.tsx | 125 +++++++++++++++++++-
- 3 files changed, 213 insertions(+), 25 deletions(-)
+ web/src/components/chat/chatBubbleParts.tsx | 115 +++++++++++++---
+ web/src/pages/ChatPage.historyLoad.test.tsx | 140 +++++++++++++++++++-
+ 3 files changed, 237 insertions(+), 25 deletions(-)
 
 diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
 index fb9a9e309a4c725152cbd8b1823cbc25098092d1..d8a437b5338c5cff9141d9f61761aa9d812a89de 100644
@@ -55,7 +55,7 @@ index fb9a9e309a4c725152cbd8b1823cbc25098092d1..d8a437b5338c5cff9141d9f61761aa9d
                      bubbles={display.streamBubbles}
                      scrollEl={scroller?.el ?? null}
 diff --git a/web/src/components/chat/chatBubbleParts.tsx b/web/src/components/chat/chatBubbleParts.tsx
-index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..f17ea51549e0520e283667adedc93ddd2f79a9cb 100644
+index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..b2b3faaeb9e5bb8d0cd0afde2083501943bf7c09 100644
 --- a/web/src/components/chat/chatBubbleParts.tsx
 +++ b/web/src/components/chat/chatBubbleParts.tsx
 @@ -2189,14 +2189,36 @@ export const KeepBottomOnResize = memo(function KeepBottomOnResize() {
@@ -98,7 +98,17 @@ index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..f17ea51549e0520e283667adedc93ddd
      </div>
    );
  }
-@@ -2911,34 +2933,80 @@ export const JumpToTopButton = memo(function JumpToTopButton({
+@@ -2894,6 +2916,9 @@ export const JumpToTopButton = memo(function JumpToTopButton({
+   // Pixels below the conversation's top edge that count as "hovering the top".
+   const HOVER_BAND_PX = 140;
+ 
++  // How long upward input counts toward the scroll that follows it.
++  const UP_INTENT_MS = 300;
++
+   // Hover detection on the wrapper so the pill (a wrapper child) stays in-band.
+   useEffect(() => {
+     if (!containerEl) return;
+@@ -2911,34 +2936,86 @@ export const JumpToTopButton = memo(function JumpToTopButton({
    }, [containerEl]);
  
    // Track whether the loaded window is scrolled to its very top, and reveal the
@@ -118,13 +128,18 @@ index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..f17ea51549e0520e283667adedc93ddd
 +      setScrolledUp(false);
 +    };
 +    // Not when already at the top: (re)arm the idle timer that fades the pill
-+    // out once scrolling settles. Input arrives before the scroll it causes, so
-+    // the bottom is not checked here; the scroll handler hides it there.
++    // out once scrolling settles.
 +    const revealUp = () => {
 +      if (scrollEl.scrollTop <= 1) return;
 +      setScrolledUp(true);
 +      clearTimeout(hideTimer);
 +      hideTimer = setTimeout(() => setScrolledUp(false), SCROLL_REVEAL_MS);
++    };
++    // Upward input reveals the pill once the transcript actually scrolls: the
++    // input comes first, and input inside a nested scroller never moves it.
++    let upIntentAt = -Infinity;
++    const noteUpIntent = () => {
++      upIntentAt = performance.now();
 +    };
      const onScroll = () => {
 -      const top = scrollEl.scrollTop;
@@ -144,9 +159,10 @@ index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..f17ea51549e0520e283667adedc93ddd
 -      }
 -      lastTop = top;
 +      if (atBottom()) hide();
++      else if (performance.now() - upIntentAt < UP_INTENT_MS) revealUp();
 +    };
 +    const onWheel = (event: WheelEvent) => {
-+      if (event.deltaY < 0) revealUp();
++      if (event.deltaY < 0) noteUpIntent();
 +      else if (event.deltaY > 0) hide();
 +    };
 +    const onScrollbarDrag = (event: Event) => {
@@ -162,7 +178,7 @@ index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..f17ea51549e0520e283667adedc93ddd
 +    const onTouchMove = (event: TouchEvent) => {
 +      const y = event.touches[0]?.clientY;
 +      if (y === undefined || touchY === null) return;
-+      if (y > touchY + 1) revealUp();
++      if (y > touchY + 1) noteUpIntent();
 +      else if (y < touchY - 1) hide();
 +      touchY = y;
 +    };
@@ -174,7 +190,7 @@ index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..f17ea51549e0520e283667adedc93ddd
 +      const target = event.target;
 +      if (!(target instanceof Node) || (target !== doc.body && !scrollEl.contains(target))) return;
 +      const key = event.key === " " ? (event.shiftKey ? "PageUp" : "PageDown") : event.key;
-+      if (HISTORY_SCROLL_KEYS.has(key)) revealUp();
++      if (HISTORY_SCROLL_KEYS.has(key)) noteUpIntent();
 +      else if (HISTORY_LEAVE_KEYS.has(key)) hide();
      };
      onScroll();
@@ -196,7 +212,7 @@ index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..f17ea51549e0520e283667adedc93ddd
    }, [scrollEl]);
  
 diff --git a/web/src/pages/ChatPage.historyLoad.test.tsx b/web/src/pages/ChatPage.historyLoad.test.tsx
-index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..8a3e78d208c998bd11365018bb228a1053127862 100644
+index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..e9e151ac4d3170d5137f3a51b6925bd3a41eefab 100644
 --- a/web/src/pages/ChatPage.historyLoad.test.tsx
 +++ b/web/src/pages/ChatPage.historyLoad.test.tsx
 @@ -1,11 +1,13 @@
@@ -283,7 +299,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..8a3e78d208c998bd11365018bb228a10
        metrics.scrollTop = 300;
        fireEvent.scroll(scroll);
      });
-@@ -1925,14 +1970,86 @@ describe("JumpToTopButton", () => {
+@@ -1925,14 +1970,101 @@ describe("JumpToTopButton", () => {
  
      render(<JumpToTopButton containerEl={container} scroller={scroller} hasMoreHistory={true} />);
  
@@ -319,14 +335,14 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..8a3e78d208c998bd11365018bb228a10
 +    act(() => {
 +      vi.advanceTimersByTime(2000);
 +    });
-+    expect(pill().className).toContain("pointer-events-none");
++    expect(pill().className).not.toContain("pointer-events-auto");
 +
 +    // Nor does a hold that moves scrollTop up bring it back without the reader.
 +    act(() => {
 +      metrics.scrollTop = 900;
 +      fireEvent.scroll(scroll);
 +    });
-+    expect(pill().className).toContain("pointer-events-none");
++    expect(pill().className).not.toContain("pointer-events-auto");
 +  });
 +
 +  it("reveals for the first wheel notch up from the bottom", () => {
@@ -342,18 +358,33 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..8a3e78d208c998bd11365018bb228a10
 +    expect(pill().className).toContain("pointer-events-auto");
 +  });
 +
++  it("does not reveal for a wheel inside a nested scroller", () => {
++    const metrics = { scrollTop: 3_600, scrollHeight: 4000, clientHeight: 400 };
++    const { container, scroll, scroller } = makeScroller(metrics);
++    const nested = document.createElement("pre");
++    scroll.append(nested);
++    render(<JumpToTopButton containerEl={container} scroller={scroller} hasMoreHistory={true} />);
++    // The nested output scrolls; the transcript does not.
++    act(() => {
++      fireEvent.wheel(nested, { deltaY: -120 });
++    });
++    expect(pill().className).not.toContain("pointer-events-auto");
++  });
++
 +  it("follows the reader's keys and scrollbar drags", () => {
 +    const metrics = { scrollTop: 500, scrollHeight: 4000, clientHeight: 400 };
 +    const { container, scroll, scroller } = makeScroller(metrics);
 +    render(<JumpToTopButton containerEl={container} scroller={scroller} hasMoreHistory={true} />);
 +    act(() => {
 +      fireEvent.keyDown(document.body, { key: "PageUp" });
++      metrics.scrollTop = 200;
++      fireEvent.scroll(scroll);
 +    });
 +    expect(pill().className).toContain("pointer-events-auto");
 +    act(() => {
 +      fireEvent.keyDown(document.body, { key: "End" });
 +    });
-+    expect(pill().className).toContain("pointer-events-none");
++    expect(pill().className).not.toContain("pointer-events-auto");
 +    act(() => {
 +      scroll.dispatchEvent(
 +        new CustomEvent(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, { detail: { direction: "up" } }),
@@ -365,7 +396,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..8a3e78d208c998bd11365018bb228a10
 +        new CustomEvent(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, { detail: { direction: "down" } }),
 +      );
 +    });
-+    expect(pill().className).toContain("pointer-events-none");
++    expect(pill().className).not.toContain("pointer-events-auto");
 +  });
 +
    it("does not mistake bottom re-anchoring for an upward scroll", () => {

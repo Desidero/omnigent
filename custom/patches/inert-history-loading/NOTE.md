@@ -1,7 +1,7 @@
 # inert-history-loading
 
 Needs: chat-item-labels
-Covers: d8853570c602c0d6
+Covers: f6d3c6cd1b00003e
 
 Loading an older page of history no longer moves the transcript: the row
 where pages arrive keeps its place and height for as long as there is older
@@ -18,7 +18,7 @@ it no longer blinks while the transcript holds your place.
 
 - While older history remains, the slot above the list has the same height whether or not a page is loading, so a page starting or finishing moves no row below it; it goes away only once history is exhausted.
 - The spinner shows only after a page has been loading for 300 ms; a quicker page shows nothing. Screen readers hear "Loading earlier messages…" as soon as a page starts.
-- The Jump-to-top pill shows for the reader's own upward input (wheel up, finger moving down the pane, scrollbar drag up, ArrowUp/PageUp/Home/Shift+Space) and hides for downward input or at the bottom; scroll offset changes the transcript makes itself neither show nor hide it. Hover near the top and the linger timeout are unchanged.
+- The Jump-to-top pill shows for the reader's own upward input (wheel up, finger moving down the pane, scrollbar drag up, ArrowUp/PageUp/Home/Shift+Space) once the transcript then scrolls (input inside a nested scroller does not count), and hides for downward input or at the bottom; scroll offset changes the transcript makes itself neither show nor hide it. Hover near the top and the linger timeout are unchanged.
 
 ## Key code
 
@@ -27,4 +27,4 @@ it no longer blinks while the transcript holds your place.
 
 ## Tests
 
-- `web/src/pages/ChatPage.historyLoad.test.tsx` ("keeps its slot while a page loads, and shows the spinner only for a slow page", "ignores the transcript's own scroll writes while the reader scrolls up", "follows the reader's keys and scrollbar drags", "reveals for the first wheel notch up from the bottom")
+- `web/src/pages/ChatPage.historyLoad.test.tsx` ("keeps its slot while a page loads, and shows the spinner only for a slow page", "ignores the transcript's own scroll writes while the reader scrolls up", "follows the reader's keys and scrollbar drags", "reveals for the first wheel notch up from the bottom", "does not reveal for a wheel inside a nested scroller")
