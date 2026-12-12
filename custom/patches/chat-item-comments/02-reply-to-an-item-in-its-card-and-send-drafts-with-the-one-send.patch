@@ -40,38 +40,51 @@ just the drafts, which is what "only the comments" did. The tray now says
 the drafts go with the next message. The message format ("Comments on N
 items:") and the agent's instruction are unchanged.
 
+On a phone neither the tray's "sent with your next message" nor a hover
+tooltip shows, so Send itself shows what a press takes along: while it
+carries drafts it grows to the left of its arrow, which keeps its place,
+with a bookmark and the number of replies (99+ at most), and a "+" ahead
+of them when a typed message goes too. It stays one button named "Send 3
+item replies" or "Send message and 3 item replies"; commands, Save
+comment and Interrupt show no count, since they do not send the drafts.
+The count and a spinner stay while the send is prepared. On phones the
+collapsed input's right reservation widens by the same amount, so the
+text never runs under the wider button.
+
 Not upstream yet: to be proposed together with chat-item-comments and the
 labelled-items renderer; drop this copy once it merges.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- docs/chat-item-labels.md                      |  52 ++--
+ docs/chat-item-labels.md                      |  54 ++--
  tests/e2e_ui/chat/test_item_label_chips.py    |  93 +++---
  .../blocks/ChatMarkdown.itemLabels.test.tsx   | 125 ++++++++-
  web/src/components/blocks/ChatMarkdown.tsx    | 160 +++++------
  web/src/components/chat/ItemReplyBox.test.tsx | 188 +++++++++++++
  web/src/components/chat/ItemReplyBox.tsx      | 264 ++++++++++++++++++
- .../composer/ItemCommentTray.test.tsx         |  39 +--
- .../components/composer/ItemCommentTray.tsx   |  94 +------
+ web/src/components/composer/ChatComposer.tsx  |   8 +-
+ .../composer/ItemCommentTray.test.tsx         |  65 +++--
+ .../components/composer/ItemCommentTray.tsx   | 128 +++------
  web/src/hooks/useItemCommentMode.test.tsx     |  34 ---
- web/src/hooks/useItemCommentMode.ts           |  23 +-
+ web/src/hooks/useItemCommentMode.ts           |  29 +-
  .../hooks/usePopoverAboveKeyboard.test.tsx    | 154 ++++++++++
  web/src/hooks/usePopoverAboveKeyboard.ts      | 159 +++++++++++
+ web/src/index.css                             |  51 ++++
  web/src/lib/itemCommentDrafts.ts              |   5 +
- web/src/pages/ChatPage.composer.test.tsx      |  62 +---
- web/src/pages/ChatPage.tsx                    |  34 +--
- 15 files changed, 1079 insertions(+), 407 deletions(-)
+ web/src/pages/ChatPage.composer.test.tsx      | 161 +++++++----
+ web/src/pages/ChatPage.tsx                    |  46 ++-
+ 17 files changed, 1311 insertions(+), 413 deletions(-)
  create mode 100644 web/src/components/chat/ItemReplyBox.test.tsx
  create mode 100644 web/src/components/chat/ItemReplyBox.tsx
  create mode 100644 web/src/hooks/usePopoverAboveKeyboard.test.tsx
  create mode 100644 web/src/hooks/usePopoverAboveKeyboard.ts
 
 diff --git a/docs/chat-item-labels.md b/docs/chat-item-labels.md
-index dffbf892fc99a75f9d41490cf57d98ce62a72ea0..4c80ece535ed8465974ff340f8011f573d48eb51 100644
+index dffbf892fc99a75f9d41490cf57d98ce62a72ea0..a678e11e6c220483f890526dd740762d729cc34f 100644
 --- a/docs/chat-item-labels.md
 +++ b/docs/chat-item-labels.md
-@@ -59,33 +59,39 @@ you or the agent write them.
+@@ -59,33 +59,43 @@ you or the agent write them.
  
  ## Comment on items
  
@@ -92,10 +105,6 @@ index dffbf892fc99a75f9d41490cf57d98ce62a72ea0..4c80ece535ed8465974ff340f8011f57
 -   it never sends.
 -4. Send as usual: outside comment mode, Enter or the composer's send button
 -   (which then reads **Send N comments + message**) sends every draft, with
--   anything you typed as the General section, as one message. With nothing
--   typed it sends just the drafts. The tray's own **Send N comments** button
--   does the same, also from comment mode. It queues like any message while the
--   agent is busy, and a failed or cancelled send puts the drafts back.
 +   its own defining message). Its card ends with a **Reply to Q2…** box that
 +   stays at the bottom of the card while the card scrolls. A mouse click (or
 +   the keyboard) that opens the card, or pins a hover preview, puts the
@@ -116,11 +125,18 @@ index dffbf892fc99a75f9d41490cf57d98ce62a72ea0..4c80ece535ed8465974ff340f8011f57
 +4. Drafts collect in **Comment drafts**, a one-line tray above the composer
 +   that says they go with your next message; expanded, it lists them with
 +   edit (in the composer) and delete. The tray has no send button of its own.
-+5. Send as usual: Enter or the composer's send button (which then reads
-+   **Send N comments + message**) sends every draft, with anything you typed
-+   as the General section, as one message. With nothing typed it sends just
-+   the drafts. It queues like any message while the agent is busy, and a
-+   failed or cancelled send puts the drafts back.
++5. Send as usual: Enter or the composer's send button sends every draft, with
+    anything you typed as the General section, as one message. With nothing
+-   typed it sends just the drafts. The tray's own **Send N comments** button
+-   does the same, also from comment mode. It queues like any message while the
+-   agent is busy, and a failed or cancelled send puts the drafts back.
++   typed it sends just the drafts. It queues like any message while the agent
++   is busy, and a failed or cancelled send puts the drafts back. While a send
++   takes drafts along, the button grows to the left of its arrow to show a
++   bookmark and the number of replies (capped at `99+`), with a `+` ahead of
++   them when a typed message goes too; its name reads **Send 3 item replies**
++   or **Send message and 3 item replies**. Commands, **Save comment** and
++   **Interrupt** show no count, since they don't send the drafts.
  
  A slash command or skill (including `/btw` and `/side`) or a `!` shell input
 -always goes on its own and leaves the drafts in the tray. To send only one
@@ -135,7 +151,7 @@ index dffbf892fc99a75f9d41490cf57d98ce62a72ea0..4c80ece535ed8465974ff340f8011f57
  The message is plain markdown that the agent is instructed to answer item by
  item:
 diff --git a/tests/e2e_ui/chat/test_item_label_chips.py b/tests/e2e_ui/chat/test_item_label_chips.py
-index 7769081c819bb117c0b84140f0f3f9d151e9791c..2d17a0d34a5389e8a0e72f3a5c5c2c34de5bd77a 100644
+index 7769081c819bb117c0b84140f0f3f9d151e9791c..9f88f296690a9c4b93e0e73f79b2b40fed5cb81b 100644
 --- a/tests/e2e_ui/chat/test_item_label_chips.py
 +++ b/tests/e2e_ui/chat/test_item_label_chips.py
 @@ -156,12 +156,12 @@ def test_item_comments_submit_together_and_thread_in_popover(
@@ -207,7 +223,7 @@ index 7769081c819bb117c0b84140f0f3f9d151e9791c..2d17a0d34a5389e8a0e72f3a5c5c2c34
      composer.fill(f"General note {run}: the audit can resume after this.")
 -    tray.get_by_role("button", name="Send 2 comments + message").click()
 +    expect(tray.get_by_role("button", name=re.compile(r"^Send"))).to_have_count(0)
-+    page.get_by_role("button", name="Send 2 comments + message").click()
++    page.get_by_role("button", name="Send message and 2 item replies").click()
      _settle(page, 3)
      review = page.locator(_USER).last
      expect(review).to_contain_text("Comments on 2 items")
@@ -265,7 +281,7 @@ index 7769081c819bb117c0b84140f0f3f9d151e9791c..2d17a0d34a5389e8a0e72f3a5c5c2c34
 -            assert send_box is not None and tray_box is not None
 -            assert send_box["x"] + send_box["width"] <= tray_box["x"] + tray_box["width"]
 -            assert tray_box["x"] + tray_box["width"] <= width
-+    send = page.get_by_role("button", name="Send 1 comment + message")
++    send = page.get_by_role("button", name="Send message and 1 item reply")
 +    expect(send).to_be_in_viewport()
 +    for width in (430, 375, 320):
 +        page.set_viewport_size({"width": width, "height": 844})
@@ -1173,19 +1189,58 @@ index 0000000000000000000000000000000000000000..e382aef50de3e713598571b1b7062ad2
 +    </div>
 +  );
 +});
+diff --git a/web/src/components/composer/ChatComposer.tsx b/web/src/components/composer/ChatComposer.tsx
+index 3f6414475d99e2af418d76398ccb94ca5c761445..9c1bb0e46293d3be9811e8d2aa48cc12fb3dec70 100644
+--- a/web/src/components/composer/ChatComposer.tsx
++++ b/web/src/components/composer/ChatComposer.tsx
+@@ -768,11 +768,14 @@ export const ComposerSendButton = forwardRef<
+     label: string;
+     busy?: boolean;
+     interrupt?: boolean;
++    /** Shown ahead of the arrow; Send grows to the left and keeps the arrow in place. */
++    leading?: ReactNode;
+   }
+ >(function ComposerSendButton(
+   { label, busy = false, interrupt = false, className, ...props },
+   ref,
+ ) {
++  const { leading, ...buttonProps } = props;
+   return (
+     <Button
+       ref={ref}
+@@ -783,13 +786,16 @@ export const ComposerSendButton = forwardRef<
+         "size-8 mobile-touch-target shrink-0 rounded-lg transition-opacity md:size-7",
+         !interrupt &&
+           "hover:opacity-80 disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100",
++        leading != null && "w-auto gap-1.5 pr-2 pl-2 md:w-auto md:pr-1.5",
+         className,
+       )}
+       aria-label={label}
+       aria-busy={busy}
+       data-composer-action="send"
+-      {...props}
++      data-composer-send-leading={leading != null ? "" : undefined}
++      {...buttonProps}
+     >
++      {leading}
+       {busy ? (
+         <Loader2Icon className="size-4 animate-spin" />
+       ) : interrupt ? (
 diff --git a/web/src/components/composer/ItemCommentTray.test.tsx b/web/src/components/composer/ItemCommentTray.test.tsx
-index 149030e2243af5e6ef006f62e0fec4a3309e0fad..a34586da5bc2bcd9742fee7e508aa1c2ddf59377 100644
+index 149030e2243af5e6ef006f62e0fec4a3309e0fad..c1f1833ab316a72927cc92d84358625ab02405c5 100644
 --- a/web/src/components/composer/ItemCommentTray.test.tsx
 +++ b/web/src/components/composer/ItemCommentTray.test.tsx
-@@ -7,7 +7,6 @@ import {
+@@ -6,8 +6,8 @@ import { scanItemLabelSource } from "@/lib/itemComments";
+ import {
    ItemCommentModeHeader,
    ItemCommentTray,
++  ItemReplySendSummary,
    itemCommentSendLabel,
 -  itemCommentSendShortLabel,
    summarizeItemCommentDrafts,
  } from "./ItemCommentTray";
  
-@@ -37,7 +36,6 @@ function renderTray(overrides: Partial<React.ComponentProps<typeof ItemCommentTr
+@@ -37,7 +37,6 @@ function renderTray(overrides: Partial<React.ComponentProps<typeof ItemCommentTr
    const props = {
      drafts: DRAFTS,
      editingDraftId: null,
@@ -1193,7 +1248,7 @@ index 149030e2243af5e6ef006f62e0fec4a3309e0fad..a34586da5bc2bcd9742fee7e508aa1c2
      onEdit: vi.fn(),
      onDelete: vi.fn(),
      onDiscardAll: vi.fn(),
-@@ -102,33 +100,19 @@ describe("ItemCommentTray", () => {
+@@ -102,33 +101,19 @@ describe("ItemCommentTray", () => {
      expect(screen.queryAllByTestId("item-comment-draft-row")).toEqual([]);
    });
  
@@ -1216,15 +1271,15 @@ index 149030e2243af5e6ef006f62e0fec4a3309e0fad..a34586da5bc2bcd9742fee7e508aa1c2
 +    expect(tray.textContent).toContain("3 comments · Q2 ×2 · R1 · sent with your next message");
      expandTray();
 -    expect(screen.getByRole("button", { name: "Send 3 comments" })).toBeTruthy();
--  });
--
++    expect(within(tray).queryByRole("button", { name: /^Send/ })).toBeNull();
+   });
+ 
 -  it("names the typed message on the send button and describes where it goes", () => {
 -    renderTray({ drafts: [DRAFTS[2]], withMessage: true });
 -    const send = screen.getByRole("button", { name: "Send 1 comment + message" });
 -    expect(send).toHaveAccessibleDescription("The message you typed goes along as a General note.");
-+    expect(within(tray).queryByRole("button", { name: /^Send/ })).toBeNull();
-   });
- 
+-  });
+-
 -  it("counts a new comment still being written and disables sending with a reason", () => {
 -    renderTray({ composingLabel: "R1", sendDisabledReason: "Waiting for agents…" });
 +  it("counts a new comment still being written", () => {
@@ -1236,7 +1291,7 @@ index 149030e2243af5e6ef006f62e0fec4a3309e0fad..a34586da5bc2bcd9742fee7e508aa1c2
      expandTray();
      expect(screen.getByRole("list", { name: "Comment drafts" }).textContent).toContain(
        "R1Writing…",
-@@ -140,7 +124,6 @@ describe("ItemCommentTray", () => {
+@@ -140,7 +125,6 @@ describe("ItemCommentTray", () => {
      expandTray();
      fireEvent.click(screen.getByRole("button", { name: "Discard all" }));
      expect(props.onDiscardAll).not.toHaveBeenCalled();
@@ -1244,28 +1299,53 @@ index 149030e2243af5e6ef006f62e0fec4a3309e0fad..a34586da5bc2bcd9742fee7e508aa1c2
      fireEvent.click(screen.getByRole("button", { name: "Keep drafts" }));
      fireEvent.click(screen.getByRole("button", { name: "Discard all" }));
      fireEvent.click(screen.getByRole("button", { name: "Confirm discard all drafts" }));
-@@ -158,12 +141,10 @@ describe("ItemCommentTray", () => {
+@@ -158,13 +142,32 @@ describe("ItemCommentTray", () => {
      expect(screen.queryByTestId("item-comment-tray")).toBeNull();
    });
  
 -  it("summarizes drafts by item and labels the send button", () => {
 +  it("summarizes drafts by item and names the composer's send button", () => {
      expect(summarizeItemCommentDrafts([DRAFTS[2]])).toBe("1 comment · R1");
-     expect(itemCommentSendLabel(1, false)).toBe("Send 1 comment");
-     expect(itemCommentSendLabel(3, true)).toBe("Send 3 comments + message");
+-    expect(itemCommentSendLabel(1, false)).toBe("Send 1 comment");
+-    expect(itemCommentSendLabel(3, true)).toBe("Send 3 comments + message");
 -    expect(itemCommentSendShortLabel(1, false)).toBe("Send 1");
 -    expect(itemCommentSendShortLabel(3, true)).toBe("Send 3 + message");
++    expect(itemCommentSendLabel(1, false)).toBe("Send 1 item reply");
++    expect(itemCommentSendLabel(3, false)).toBe("Send 3 item replies");
++    expect(itemCommentSendLabel(3, true)).toBe("Send message and 3 item replies");
++    expect(itemCommentSendLabel(3, true, true)).toBe("Sending message and 3 item replies");
    });
++
++  it.each([
++    [1, false, "1"],
++    [3, true, "+3"],
++    [99, false, "99"],
++    [100, false, "99+"],
++    [250, true, "+99+"],
++  ])(
++    "shows %i replies on Send (message %s) as %s, hidden from assistive tech",
++    (count, withMessage, text) => {
++      const { container } = render(
++        <ItemReplySendSummary count={count} withMessage={withMessage} />,
++      );
++      const summary = container.querySelector("[data-item-reply-summary]");
++      expect(summary).toHaveAttribute("aria-hidden", "true");
++      expect(summary?.textContent).toBe(text);
++      expect(summary?.querySelector("svg")).toBeTruthy();
++    },
++  );
  });
  
+ describe("ItemCommentModeHeader", () => {
 diff --git a/web/src/components/composer/ItemCommentTray.tsx b/web/src/components/composer/ItemCommentTray.tsx
-index cf344fae712c84464e04e1fcce94036b09951322..59155e026d96533e6342497d72ae6207af46628a 100644
+index cf344fae712c84464e04e1fcce94036b09951322..ba6c189e6bebb01966a85e28fe85665e16c1c550 100644
 --- a/web/src/components/composer/ItemCommentTray.tsx
 +++ b/web/src/components/composer/ItemCommentTray.tsx
-@@ -1,10 +1,8 @@
+@@ -1,10 +1,9 @@
  import { useId, useState } from "react";
  import {
 -  ArrowUpIcon,
++  BookmarkIcon,
    CheckIcon,
    ChevronDownIcon,
    ChevronUpIcon,
@@ -1273,7 +1353,7 @@ index cf344fae712c84464e04e1fcce94036b09951322..59155e026d96533e6342497d72ae6207
    MessageSquareTextIcon,
    PaperclipIcon,
    PencilIcon,
-@@ -14,12 +12,6 @@ import {
+@@ -14,12 +13,6 @@ import {
  
  import { ItemLabelDefinition, itemLabelChipClass } from "@/components/blocks/ChatMarkdown";
  import { Button } from "@/components/ui/button";
@@ -1286,25 +1366,56 @@ index cf344fae712c84464e04e1fcce94036b09951322..59155e026d96533e6342497d72ae6207
  import {
    ITEM_COMMENT_TRAY_ID,
    useItemCommentTrayExpanded,
-@@ -52,16 +44,11 @@ export function summarizeItemCommentDrafts(
+@@ -52,14 +45,42 @@ export function summarizeItemCommentDrafts(
    return [plural(labels.length, "comment"), ...parts].join(" · ");
  }
  
 -/** The tray's send button text, e.g. "Send 3 comments + message". */
-+/** The composer's send button name while drafts go along, e.g. "Send 3 comments + message". */
- export function itemCommentSendLabel(commentCount: number, withMessage: boolean): string {
-   return `Send ${plural(commentCount, "comment")}${withMessage ? " + message" : ""}`;
+-export function itemCommentSendLabel(commentCount: number, withMessage: boolean): string {
+-  return `Send ${plural(commentCount, "comment")}${withMessage ? " + message" : ""}`;
++/** The composer's send button name while drafts go along, e.g. "Send message and 3 item replies". */
++export function itemCommentSendLabel(
++  commentCount: number,
++  withMessage: boolean,
++  sending = false,
++): string {
++  const replies = `${commentCount} item ${commentCount === 1 ? "reply" : "replies"}`;
++  return `${sending ? "Sending" : "Send"} ${withMessage ? `message and ${replies}` : replies}`;
  }
  
 -/** The phone-width send button text, e.g. "Send 3 + message". */
 -export function itemCommentSendShortLabel(commentCount: number, withMessage: boolean): string {
 -  return `Send ${commentCount}${withMessage ? " + message" : ""}`;
--}
--
- function firstLine(text: string): string {
-   return text.split("\n").find((line) => line.trim() !== "") ?? "";
++/** What Send shows ahead of its arrow while it takes drafts along: "+ ⚐ 3" with a message. */
++export function ItemReplySendSummary({
++  count,
++  withMessage,
++}: {
++  count: number;
++  withMessage: boolean;
++}) {
++  const shown = count > 99 ? "99+" : String(count);
++  return (
++    <span
++      aria-hidden="true"
++      data-item-reply-summary=""
++      className="inline-flex items-center gap-[3px] text-xs font-medium tabular-nums motion-safe:animate-in motion-safe:fade-in motion-safe:duration-[140ms]"
++    >
++      {withMessage && (
++        <span data-item-reply-plus="" className="text-center">
++          +
++        </span>
++      )}
++      <BookmarkIcon data-icon-size="" className="size-3.5" />
++      <span data-item-reply-count={shown.length} className="text-center">
++        {shown}
++      </span>
++    </span>
++  );
  }
-@@ -135,15 +122,6 @@ interface ItemCommentTrayProps {
+ 
+ function firstLine(text: string): string {
+@@ -135,15 +156,6 @@ interface ItemCommentTrayProps {
    editingDraftId: string | null;
    /** The item of a new comment being written, which sending includes. */
    composingLabel?: string | null;
@@ -1320,7 +1431,7 @@ index cf344fae712c84464e04e1fcce94036b09951322..59155e026d96533e6342497d72ae6207
    onEdit: (draftId: string) => void;
    onDelete: (draftId: string) => void;
    onDiscardAll: () => void;
-@@ -156,18 +134,13 @@ interface ItemCommentTrayProps {
+@@ -156,18 +168,13 @@ interface ItemCommentTrayProps {
  
  /**
   * Comment drafts, docked above the composer like the queued-messages strip.
@@ -1341,7 +1452,7 @@ index cf344fae712c84464e04e1fcce94036b09951322..59155e026d96533e6342497d72ae6207
    onEdit,
    onDelete,
    onDiscardAll,
-@@ -177,9 +150,7 @@ export function ItemCommentTray({
+@@ -177,9 +184,7 @@ export function ItemCommentTray({
  }: ItemCommentTrayProps) {
    const [expanded, setExpanded] = useItemCommentTrayExpanded();
    const [confirmingDiscard, setConfirmingDiscard] = useState(false);
@@ -1351,7 +1462,7 @@ index cf344fae712c84464e04e1fcce94036b09951322..59155e026d96533e6342497d72ae6207
    const showDiscard = expanded && drafts.length > 0;
  
    return (
-@@ -210,6 +181,9 @@ export function ItemCommentTray({
+@@ -210,6 +215,9 @@ export function ItemCommentTray({
            ) : (
              <span className="truncate text-foreground">
                {summarizeItemCommentDrafts(drafts, composingLabel)}
@@ -1361,7 +1472,7 @@ index cf344fae712c84464e04e1fcce94036b09951322..59155e026d96533e6342497d72ae6207
              </span>
            )}
            {expanded ? (
-@@ -258,62 +232,6 @@ export function ItemCommentTray({
+@@ -258,62 +266,6 @@ export function ItemCommentTray({
              )}
            </span>
          )}
@@ -1470,7 +1581,7 @@ index be214929ccab50a1f1d51a2554b51d7bb9d86779..4e81fb3c6e973bd3eba99ca231aabd3b
      const { result } = renderCommentMode();
      comment(result, "R1", "Batch it.");
 diff --git a/web/src/hooks/useItemCommentMode.ts b/web/src/hooks/useItemCommentMode.ts
-index b8e8219cfa2d7651c1fcbc06035536103b3d137b..ce5ae97936ccc03f0c4a1320c28445a9f24a9b2c 100644
+index b8e8219cfa2d7651c1fcbc06035536103b3d137b..3d99dff98cad1ffa2246aa289df5cb8cad427348 100644
 --- a/web/src/hooks/useItemCommentMode.ts
 +++ b/web/src/hooks/useItemCommentMode.ts
 @@ -32,6 +32,7 @@ import {
@@ -1501,7 +1612,16 @@ index b8e8219cfa2d7651c1fcbc06035536103b3d137b..ce5ae97936ccc03f0c4a1320c28445a9
  /** The text after an item's title in its defining block, for the collapsed header card. */
  function itemExcerpt(entry: ItemLabelEntry | null, label: string): string {
    return entry ? itemLabelTitleParts(entry.source.text, label).rest : "";
-@@ -242,7 +237,7 @@ export function useItemCommentMode({
+@@ -211,6 +206,8 @@ export function useItemCommentMode({
+   const targetRef = useRef(target);
+   targetRef.current = target;
+   const submittingRef = useRef(false);
++  // Drafts are being prepared to send (attachments read, threads written).
++  const [submitting, setSubmitting] = useState(false);
+   const io = useRef({ read, write, focus, expandMentions, send });
+   io.current = { read, write, focus, expandMentions, send };
+ 
+@@ -242,7 +239,7 @@ export function useItemCommentMode({
        : undefined;
      if (isEmpty(content)) return false;
      saveItemCommentDraft(sessionId, {
@@ -1510,7 +1630,7 @@ index b8e8219cfa2d7651c1fcbc06035536103b3d137b..ce5ae97936ccc03f0c4a1320c28445a9
        label: current.label,
        title: current.title,
        text: content.text,
-@@ -401,20 +396,19 @@ export function useItemCommentMode({
+@@ -401,20 +398,20 @@ export function useItemCommentMode({
    /**
     * Sends every unsent draft as one message; resolves whether it sent one.
     * The typed message goes along as the General section, with `appendGeneral`
@@ -1523,6 +1643,7 @@ index b8e8219cfa2d7651c1fcbc06035536103b3d137b..ce5ae97936ccc03f0c4a1320c28445a9
 +      const { appendGeneral = "", queue = false } = options;
        if (sessionId === null || submittingRef.current) return false;
        submittingRef.current = true;
++      setSubmitting(true);
        try {
          const inComment = targetRef.current !== null;
          if (inComment) commitComment();
@@ -1535,7 +1656,7 @@ index b8e8219cfa2d7651c1fcbc06035536103b3d137b..ce5ae97936ccc03f0c4a1320c28445a9
              ? typed
              : {
                  ...typed,
-@@ -475,7 +469,7 @@ export function useItemCommentMode({
+@@ -475,7 +472,7 @@ export function useItemCommentMode({
            ...general.files.map((file, i) => renamed(file, generalNames[i])),
          ];
          const submission: ItemCommentSubmission = {
@@ -1544,7 +1665,7 @@ index b8e8219cfa2d7651c1fcbc06035536103b3d137b..ce5ae97936ccc03f0c4a1320c28445a9
            text: message,
            ...(general.text.trim() !== ""
              ? {
-@@ -497,8 +491,7 @@ export function useItemCommentMode({
+@@ -497,8 +494,7 @@ export function useItemCommentMode({
          setAsideRef.current = null;
          setTarget(null);
          targetRef.current = null;
@@ -1554,6 +1675,23 @@ index b8e8219cfa2d7651c1fcbc06035536103b3d137b..ce5ae97936ccc03f0c4a1320c28445a9
          if (missing > 0)
            toast.error("Some draft attachments were no longer available and were left out.");
          const sendFiles = files.length > 0 ? files : undefined;
+@@ -507,6 +503,7 @@ export function useItemCommentMode({
+         return true;
+       } finally {
+         submittingRef.current = false;
++        setSubmitting(false);
+       }
+     },
+     [sessionId, commitComment, setAsideRef],
+@@ -597,6 +594,8 @@ export function useItemCommentMode({
+     item,
+     excerpt: target ? itemExcerpt(item, target.label) : "",
+     unsentDrafts,
++    /** Whether a send of the drafts is being prepared. */
++    submitting,
+     sendingElsewhere,
+     startComment,
+     saveComment,
 diff --git a/web/src/hooks/usePopoverAboveKeyboard.test.tsx b/web/src/hooks/usePopoverAboveKeyboard.test.tsx
 new file mode 100644
 index 0000000000000000000000000000000000000000..971519a349fa6858a8e10448299940ac5014a7ed
@@ -1879,6 +2017,75 @@ index 0000000000000000000000000000000000000000..ddebed458e583c453f55ebbc09dcd9e8
 +      band === null || band.belowViewport === 0 ? undefined : { bottom: band.belowViewport },
 +  };
 +}
+diff --git a/web/src/index.css b/web/src/index.css
+index c167cacaddf6dec029035507b73d145d56cc54f0..ef8fcd59ac68a1570902af35b3a030bbd071a812 100644
+--- a/web/src/index.css
++++ b/web/src/index.css
+@@ -633,6 +633,32 @@
+       --composer-compact-end: 104px;
+     }
+ 
++    /* Send grows left by its start padding, bookmark, gap, count and "+". */
++    &:has([data-item-reply-count]) {
++      --item-reply-count-width: 9px;
++      --item-reply-plus-width: 0px;
++      --composer-send-grow: calc(
++        33px + var(--item-reply-count-width) + var(--item-reply-plus-width)
++      );
++      --composer-compact-end: calc(56px + var(--composer-send-grow));
++    }
++
++    &:has([data-item-reply-count="2"]) {
++      --item-reply-count-width: 18px;
++    }
++
++    &:has([data-item-reply-count="3"]) {
++      --item-reply-count-width: 27px;
++    }
++
++    &:has([data-item-reply-plus]) {
++      --item-reply-plus-width: 12px;
++    }
++
++    &:has([data-item-reply-count]):has([data-composer-action="microphone"]) {
++      --composer-compact-end: calc(104px + var(--composer-send-grow));
++    }
++
+     > [data-composer-input-area] {
+       min-height: 0;
+       padding: 16px 16px 8px;
+@@ -685,6 +711,31 @@
+       border-radius: 100%;
+     }
+ 
++    /* The arrow keeps its place in the right 44px; the replies sit to its left. */
++    [data-composer-action="send"][data-composer-send-leading] {
++      width: auto;
++      gap: 12px;
++      padding-inline: 12px;
++      border-radius: 22px;
++    }
++
++    [data-composer-action="send"] [data-item-reply-summary] {
++      font-size: 14px;
++    }
++
++    [data-composer-action="send"] [data-item-reply-summary] svg {
++      width: 18px !important;
++      height: 18px !important;
++    }
++
++    [data-item-reply-count] {
++      min-width: var(--item-reply-count-width);
++    }
++
++    [data-item-reply-plus] {
++      width: calc(var(--item-reply-plus-width) - 3px);
++    }
++
+     [data-composer-action="permission"] {
+       gap: 0;
+       padding: 0;
 diff --git a/web/src/lib/itemCommentDrafts.ts b/web/src/lib/itemCommentDrafts.ts
 index cb8c75beba844022e351c8847d7507d9063d3caa..15fdf813a5d177b630340373ddc420664716ec3d 100644
 --- a/web/src/lib/itemCommentDrafts.ts
@@ -1896,7 +2103,7 @@ index cb8c75beba844022e351c8847d7507d9063d3caa..15fdf813a5d177b630340373ddc42066
  export function saveItemCommentDraft(sessionId: string, draft: ItemCommentDraft): void {
    const previous = getItemCommentState(sessionId).drafts.find((d) => d.id === draft.id);
 diff --git a/web/src/pages/ChatPage.composer.test.tsx b/web/src/pages/ChatPage.composer.test.tsx
-index 050e39ef2af29ab8695f49eefb8d97772971a951..a23c1a22081d2274a33193f38be4b6cbdc1c73a5 100644
+index 050e39ef2af29ab8695f49eefb8d97772971a951..ebc4731854fe23783e6b28940c72b6b4b3adb81c 100644
 --- a/web/src/pages/ChatPage.composer.test.tsx
 +++ b/web/src/pages/ChatPage.composer.test.tsx
 @@ -978,13 +978,13 @@ describe("Composer item comments", () => {
@@ -1913,7 +2120,7 @@ index 050e39ef2af29ab8695f49eefb8d97772971a951..a23c1a22081d2274a33193f38be4b6cb
 -    );
 +    expect(
 +      within(screen.getByTestId("composer-action-row")).getByRole("button", { name: /^Send/ }),
-+    ).toHaveAccessibleName("Send 1 comment + message");
++    ).toHaveAccessibleName("Send message and 1 item reply");
      fireEvent.click(within(tray).getByRole("button", { name: "Show comment drafts" }));
      expect(screen.getByTestId("item-comment-draft-row").textContent).toContain(
        "Use the account's zone.",
@@ -1930,6 +2137,10 @@ index 050e39ef2af29ab8695f49eefb8d97772971a951..a23c1a22081d2274a33193f38be4b6cb
      fireEvent.keyDown(textarea(), { key: "Enter" });
  
 -    const send = screen.getByTestId("submit-item-comments");
+-    expect(send).toHaveAccessibleName("Send 1 comment");
+-    expect(
+-      within(screen.getByTestId("composer-action-row")).queryByTestId("submit-item-comments"),
+-    ).toBeNull();
 +    const tray = screen.getByTestId("item-comment-tray");
 +    expect(within(tray).queryByRole("button", { name: /^Send/ })).toBeNull();
 +    expect(within(tray).queryByRole("button", { name: "More send options" })).toBeNull();
@@ -1937,13 +2148,11 @@ index 050e39ef2af29ab8695f49eefb8d97772971a951..a23c1a22081d2274a33193f38be4b6cb
 +    const send = within(screen.getByTestId("composer-action-row")).getByRole("button", {
 +      name: /^Send/,
 +    });
-     expect(send).toHaveAccessibleName("Send 1 comment");
--    expect(
--      within(screen.getByTestId("composer-action-row")).queryByTestId("submit-item-comments"),
--    ).toBeNull();
++    expect(send).toHaveAccessibleName("Send 1 item reply");
      fireEvent.change(textarea(), { target: { value: "Thanks." } });
-     expect(send).toHaveAccessibleName("Send 1 comment + message");
+-    expect(send).toHaveAccessibleName("Send 1 comment + message");
 -    expect(send).toHaveAccessibleDescription("The message you typed goes along as a General note.");
++    expect(send).toHaveAccessibleName("Send message and 1 item reply");
    });
  
    it("leaves comment mode on Escape and keeps what was typed as a draft", async () => {
@@ -1952,22 +2161,139 @@ index 050e39ef2af29ab8695f49eefb8d97772971a951..a23c1a22081d2274a33193f38be4b6cb
      fireEvent.change(textarea(), { target: { value: "Thanks." } });
  
 -    fireEvent.click(screen.getByTestId("submit-item-comments"));
-+    fireEvent.click(screen.getByRole("button", { name: "Send 1 comment + message" }));
++    fireEvent.click(screen.getByRole("button", { name: "Send message and 1 item reply" }));
  
      await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
      const [text, files] = onSend.mock.calls[0];
-@@ -1100,10 +1102,6 @@ describe("Composer item comments", () => {
+@@ -1100,10 +1102,98 @@ describe("Composer item comments", () => {
        getItemCommentState("conv_comments").drafts.filter((d) => !d.submissionId);
      const composerSend = () =>
        within(screen.getByTestId("composer-action-row")).getByRole("button", { name: /^Send/ });
 -    const openSendOptions = () =>
 -      fireEvent.pointerDown(screen.getByRole("button", { name: "More send options" }), {
 -        button: 0,
--      });
++    const replySummary = () => document.querySelector("[data-item-reply-summary]");
++
++    describe("the replies it shows", () => {
++      it("shows nothing extra without drafts", () => {
++        render(<Composer {...composerProps()} />);
++        fireEvent.change(textarea(), { target: { value: "Thanks." } });
++        expect(composerSend()).toHaveAccessibleName("Send");
++        expect(composerSend()).not.toHaveAttribute("data-composer-send-leading");
++        expect(replySummary()).toBeNull();
++      });
++
++      it("shows the bookmark and count, with a plus while a message goes too", () => {
++        render(<Composer {...composerProps()} />);
++        saveDraft("d1", "Q2", "Use the account's zone.");
++        saveDraft("d2", "Q2", "Or UTC.");
++        saveDraft("d3", "R1", "Batch it.");
++        const send = composerSend();
++        expect(send).toHaveAccessibleName("Send 3 item replies");
++        expect(send).toBeEnabled();
++        expect(send).toHaveAttribute("data-composer-send-leading");
++        expect(send).toContainElement(replySummary() as HTMLElement);
++        expect(replySummary()).toHaveAttribute("aria-hidden", "true");
++        expect(replySummary()?.textContent).toBe("3");
++
++        fireEvent.change(textarea(), { target: { value: "Go ahead." } });
++        expect(send).toHaveAccessibleName("Send message and 3 item replies");
++        expect(replySummary()?.textContent).toBe("+3");
++
++        fireEvent.change(textarea(), { target: { value: "" } });
++        expect(replySummary()?.textContent).toBe("3");
++        // One button, one focus stop.
++        expect(screen.getAllByRole("button", { name: /item repl/ })).toEqual([send]);
++      });
++
++      it("keeps the count while it prepares the send, then clears it", async () => {
++        const onSend = vi.fn();
++        render(<Composer {...composerProps({ onSend })} />);
++        saveDraft("d1", "R1", "Batch it.");
++        fireEvent.change(textarea(), { target: { value: "Thanks." } });
++
++        fireEvent.click(composerSend());
++
++        const send = within(screen.getByTestId("composer-action-row")).getByRole("button", {
++          name: "Sending message and 1 item reply",
++        });
++        expect(send).toHaveAttribute("aria-busy", "true");
++        expect(replySummary()?.textContent).toBe("+1");
++        await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
++        expect(replySummary()).toBeNull();
++        expect(composerSend()).toHaveAttribute("aria-busy", "false");
++      });
++
++      it("caps the count at 99+ and names every reply", () => {
++        render(<Composer {...composerProps()} />);
++        for (let at = 1; at <= 100; at += 1) saveDraft(`d${at}`, "R1", `Reply ${at}`);
++        expect(composerSend()).toHaveAccessibleName("Send 100 item replies");
++        expect(replySummary()?.textContent).toBe("99+");
++      });
++
++      it("shows no count on Save comment", async () => {
++        render(<Composer {...composerProps()} />);
++        saveDraft("d1", "R1", "Batch it.");
++        startComment("Q2", "Report cutoff timezone");
++        await screen.findByTestId("item-comment-mode");
++        fireEvent.change(textarea(), { target: { value: "Use the account's zone." } });
++        expect(
++          within(screen.getByTestId("composer-action-row")).getByRole("button", {
++            name: "Save comment",
++          }),
++        ).toBeInTheDocument();
++        expect(replySummary()).toBeNull();
++      });
++
++      it("shows no count on Interrupt", () => {
++        onTestFinished(() => setComposerState({ pendingUserMessages: [] }));
++        setComposerState({
++          pendingUserMessages: [
++            {
++              tempId: "pend_initial",
++              content: [{ type: "input_text", text: "original task" }],
++              initialDraft: { text: "original task", files: [] },
++            },
++          ],
++        });
++        render(<Composer {...composerProps({ isWorking: true, status: "streaming" })} />);
++        saveDraft("d1", "R1", "Batch it.");
++        fireEvent.change(textarea(), { target: { value: "Thanks." } });
++        expect(screen.getByRole("button", { name: "Interrupt" })).toBeInTheDocument();
++        expect(screen.queryByRole("button", { name: /item repl/ })).toBeNull();
++        expect(replySummary()).toBeNull();
+       });
++    });
  
      it("sends the drafts and the typed message as one comment message on Enter", async () => {
        const onSend = vi.fn();
-@@ -1241,46 +1239,12 @@ describe("Composer item comments", () => {
+@@ -1111,7 +1201,7 @@ describe("Composer item comments", () => {
+       saveDraft("d1", "Q2", "Use the account's zone.");
+       saveDraft("d2", "R1", "Batch it.");
+       fireEvent.change(textarea(), { target: { value: "Thanks." } });
+-      expect(composerSend()).toHaveAccessibleName("Send 2 comments + message");
++      expect(composerSend()).toHaveAccessibleName("Send message and 2 item replies");
+ 
+       fireEvent.keyDown(textarea(), { key: "Enter" });
+ 
+@@ -1139,7 +1229,7 @@ describe("Composer item comments", () => {
+       );
+       saveDraft("d1", "R1", "Batch it.");
+       const send = composerSend();
+-      expect(send).toHaveAccessibleName("Send 1 comment");
++      expect(send).toHaveAccessibleName("Send 1 item reply");
+       expect(send).toBeEnabled();
+ 
+       fireEvent.click(send);
+@@ -1231,6 +1321,7 @@ describe("Composer item comments", () => {
+         saveDraft("d1", "R1", "Batch it.");
+         fireEvent.change(textarea(), { target: { value: command } });
+         expect(composerSend()).toHaveAccessibleName("Send");
++        expect(replySummary()).toBeNull();
+ 
+         fireEvent.keyDown(textarea(), { key: "Enter" });
+ 
+@@ -1241,46 +1332,12 @@ describe("Composer item comments", () => {
        },
      );
  
@@ -2015,10 +2341,18 @@ index 050e39ef2af29ab8695f49eefb8d97772971a951..a23c1a22081d2274a33193f38be4b6cb
  
        fireEvent.keyDown(textarea(), { key: "Enter" });
 diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
-index 0a4deee8a99f595809a4c492e418da86e52e7adc..2fc3b7fc805a5fb969d9d339f2adb06c3a9fc263 100644
+index 0a4deee8a99f595809a4c492e418da86e52e7adc..5f32c4155c804ca9d790210a3a102cba7d67dcdc 100644
 --- a/web/src/pages/ChatPage.tsx
 +++ b/web/src/pages/ChatPage.tsx
-@@ -3752,10 +3752,6 @@ function ComposerImpl(
+@@ -87,6 +87,7 @@ import { DesignOutboxStrip } from "@/components/BrowserPane/designTools/LazyDesi
+ import {
+   ItemCommentModeHeader,
+   ItemCommentTray,
++  ItemReplySendSummary,
+   itemCommentSendLabel,
+ } from "@/components/composer/ItemCommentTray";
+ import { useItemCommentMode, type ComposerContent } from "@/hooks/useItemCommentMode";
+@@ -3752,10 +3753,6 @@ function ComposerImpl(
    // A new comment being written goes out with the drafts if they're sent first.
    const composingCommentLabel =
      commentTarget && !commentTarget.draftId && hasDraft ? commentTarget.label : null;
@@ -2029,7 +2363,26 @@ index 0a4deee8a99f595809a4c492e418da86e52e7adc..2fc3b7fc805a5fb969d9d339f2adb06c
    const showCommentTray =
      commentMode.unsentDrafts.length > 0 || commentMode.sendingElsewhere.length > 0;
    const commentSendDisabledReason =
-@@ -4601,21 +4597,20 @@ function ComposerImpl(
+@@ -3774,7 +3771,7 @@ function ComposerImpl(
+     commentMode.unsentDrafts.length > 0 &&
+     !sendsWithoutCommentDrafts(fullText, slashCommandNames);
+   const sendLabel = sendCarriesCommentDrafts
+-    ? itemCommentSendLabel(commentMode.unsentDrafts.length, hasDraft)
++    ? itemCommentSendLabel(commentMode.unsentDrafts.length, hasDraft, commentMode.submitting)
+     : "Send";
+   const showInterruptButton =
+     isWorking &&
+@@ -3782,6 +3779,9 @@ function ComposerImpl(
+       hasPendingElicitation ||
+       isTempConvId(conversationId) ||
+       hasPendingInitialMessage);
++  // Send shows the replies it takes along; "+" when the typed message goes too.
++  const itemReplyCount =
++    sendCarriesCommentDrafts && !showInterruptButton ? commentMode.unsentDrafts.length : 0;
+ 
+   // Restore the text (and attachments) of a send that failed, so the user can
+   // fix and resend instead of retyping. The composer is empty in the normal
+@@ -4601,21 +4601,20 @@ function ComposerImpl(
    };
  
    /**
@@ -2056,7 +2409,7 @@ index 0a4deee8a99f595809a4c492e418da86e52e7adc..2fc3b7fc805a5fb969d9d339f2adb06c
        .then((sent) => {
          if (sent && reviewContext && reviewSessionId) clearLocalReviewContexts(reviewSessionId);
        });
-@@ -4623,16 +4618,14 @@ function ComposerImpl(
+@@ -4623,16 +4622,14 @@ function ComposerImpl(
  
    /**
     * Sends what the composer holds. Outside comment mode the unsent comment
@@ -2075,7 +2428,7 @@ index 0a4deee8a99f595809a4c492e418da86e52e7adc..2fc3b7fc805a5fb969d9d339f2adb06c
    } & ComposerSendOptions = {}): Promise<void> | void => {
      // The /btw overlay locks the composer — never send while it's open.
      if (composerLockedByBtw) return;
-@@ -4642,7 +4635,7 @@ function ComposerImpl(
+@@ -4642,7 +4639,7 @@ function ComposerImpl(
        return;
      }
      const trimmed = fullText.trim();
@@ -2084,7 +2437,7 @@ index 0a4deee8a99f595809a4c492e418da86e52e7adc..2fc3b7fc805a5fb969d9d339f2adb06c
      // Allow send if there's text, attached files, "@"-tagged paths, or comment drafts.
      if (
        (!trimmed &&
-@@ -4690,7 +4683,7 @@ function ComposerImpl(
+@@ -4690,7 +4687,7 @@ function ComposerImpl(
  
      if (withDrafts) {
        setMention(null);
@@ -2093,7 +2446,7 @@ index 0a4deee8a99f595809a4c492e418da86e52e7adc..2fc3b7fc805a5fb969d9d339f2adb06c
      }
  
      // Generic `/side <question>` forks server-side on the source's host and seeds the child's
-@@ -5304,15 +5297,6 @@ function ComposerImpl(
+@@ -5304,15 +5301,6 @@ function ComposerImpl(
            drafts={commentMode.unsentDrafts}
            editingDraftId={commentTarget?.draftId ?? null}
            composingLabel={composingCommentLabel}
@@ -2109,3 +2462,16 @@ index 0a4deee8a99f595809a4c492e418da86e52e7adc..2fc3b7fc805a5fb969d9d339f2adb06c
            onEdit={commentMode.editDraft}
            onDelete={commentMode.deleteDraft}
            onDiscardAll={commentMode.discardAll}
+@@ -5808,6 +5796,12 @@ function ComposerImpl(
+                             : (sendDisabledReason ?? sendBlockedReason ?? undefined)
+                         }
+                         label={showInterruptButton ? "Interrupt" : sendLabel}
++                        busy={itemReplyCount > 0 && commentMode.submitting}
++                        leading={
++                          itemReplyCount > 0 ? (
++                            <ItemReplySendSummary count={itemReplyCount} withMessage={hasDraft} />
++                          ) : undefined
++                        }
+                       />
+                     </TooltipTrigger>
+                     {showInterruptButton ? (

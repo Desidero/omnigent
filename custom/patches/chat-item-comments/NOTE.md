@@ -1,13 +1,14 @@
 # chat-item-comments
 
 Needs: chat-item-labels
-Covers: abb98f351cad6290
+Covers: acd1945ba9bab92b
 
 Reply to labelled items in their cards, like comments on a document, and send
 the replies together as one structured message the agent answers item by item.
 A reply typed in an item's card is saved as a comment draft as it is typed and
 shows there as pending; the composer's one send button takes the drafts along
-with the typed message, or alone; commands and `!` shell inputs go alone.
+with the typed message, or alone, and shows a bookmark and their count while it
+does; commands and `!` shell inputs go alone.
 
 - **Turn on:** on by default; type in the **Reply** box of an item's card.
 - **Docs:** [Item labels in chat](../chat-item-labels.md) (Comment on items).
@@ -22,6 +23,7 @@ with the typed message, or alone; commands and `!` shell inputs go alone.
 - The card's paperclip puts the composer in comment mode for that item (for files, pastes and tags): what was typed is set aside, and Enter saves the comment as a draft in the tray and never sends.
 - Outside comment mode the composer's send, its only send button, sends every draft and the typed message (as a `#### General` section) as one user message through the normal send path, so it queues like any message, and Mod+Enter with Always steer on queues it behind the turn; with nothing typed it sends just the drafts. Sections follow the order the items were defined, and comments are numbered only when an item has several.
 - A slash command, skill or `!` shell input goes alone and leaves the drafts in the tray. The tray has no send button.
+- While a send takes drafts along (never for a command, Save comment or Interrupt), Send grows left of its fixed arrow with a bookmark and the draft count (`99+` at most), `+` first when the typed message goes too, and is still one button named "Send 3 item replies" / "Send message and 3 item replies". The count stays, with a spinner, while the send is prepared. On phones the collapsed input's right reservation (`--composer-compact-end`) grows by the button's extra width.
 - Sent comments are stored nowhere new: the label index parses them back out of user messages, so `parseItemCommentMessage` must read what `buildItemCommentMessage` writes. A comment heading counts as a mention but leaves the item open or closed as it was.
 - Drafts stay in the browser (localStorage per session, synced between tabs, attachment bytes in IndexedDB). Submitted drafts are kept until the message posts; a cancelled, edited, failed or orphaned send puts them back as drafts.
 - Web only, with no server, protocol or schema change, apart from the reply rule added to the item-label instruction: answer each commented item by its label, and a comment on a closed item does not reopen it.
@@ -32,7 +34,9 @@ with the typed message, or alone; commands and `!` shell inputs go alone.
 - `web/src/hooks/useItemCommentMode.ts`: `useItemCommentMode`, `itemCommentSubmissionFate`
 - `web/src/lib/itemCommentDrafts.ts`: `markItemCommentsSubmitted`, `completeItemCommentSubmission`, `restoreItemCommentSubmission`
 - `web/src/pages/ChatPage.tsx`: `sendsWithoutCommentDrafts`
-- `web/src/components/composer/ItemCommentTray.tsx`: `ItemCommentTray`, `ItemCommentModeHeader`
+- `web/src/components/composer/ItemCommentTray.tsx`: `ItemCommentTray`, `ItemCommentModeHeader`, `ItemReplySendSummary`
+- `web/src/components/composer/ChatComposer.tsx`: `ComposerSendButton`
+- `web/src/index.css`: `data-item-reply-count`
 - `web/src/components/chat/ItemReplyBox.tsx`: `ItemReplyBox`
 - `web/src/hooks/usePopoverAboveKeyboard.ts`: `usePopoverAboveKeyboard`, `keyboardVisibleBand`, `popoverShiftIntoBand`
 
@@ -41,6 +45,7 @@ with the typed message, or alone; commands and `!` shell inputs go alone.
 - `web/src/lib/itemComments.test.ts`
 - `web/src/hooks/useItemCommentMode.test.tsx`
 - `web/src/pages/ChatPage.composer.test.tsx`
+- `web/src/components/composer/ItemCommentTray.test.tsx`
 - `web/src/lib/itemCommentDrafts.test.ts`
 - `web/src/components/chat/ItemReplyBox.test.tsx`
 - `web/src/hooks/usePopoverAboveKeyboard.test.tsx`
