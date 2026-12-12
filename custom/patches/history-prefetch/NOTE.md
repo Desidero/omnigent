@@ -1,7 +1,7 @@
 # history-prefetch
 
 Needs: none
-Covers: 9e86cf489d323eda
+Covers: 177fd5bafd2b759f
 
 The next older page of history is fetched as soon as a scroll-up comes near
 the top, ahead of the moment it is shown, so paging back through a long
@@ -16,7 +16,7 @@ before it lands, so it never stops a fling or snaps a bounce.
 ## Must hold
 
 - A scroll-up gesture that brings the pane within the load threshold starts fetching the next older page at once, before the loader decides to land it; `loadMoreHistory` then lands that page from memory with no second request.
-- A page fetched for a touch scroll lands only once the pane has settled: no finger on it, no scroll event for the settle window, and not past either end. A wheel, key or scrollbar page lands as soon as it arrives.
+- A page fetched for a touch scroll lands only once the pane has settled: no finger on it (the last finger may lift outside the pane), no scroll event for the settle window, and not past either end (with a pixel of slack for fractional offsets). A wheel, key or scrollbar page lands as soon as it arrives.
 - A page lands only on the window it was fetched for: if the conversation was rebuilt (a new history generation) or its top cursor moved while the page waited, the page is dropped and the loading state cleared; a prefetched page is used only for the same cursor and generation.
 - One page per cursor is ever fetched: a repeat prefetch for the same cursor, one while a page is loading, or one after history is exhausted does nothing.
 - A prefetch shows nothing (no rows, no loading row). A failed one is forgotten silently and the reader's own request fetches the page again; a prefetched page is dropped with its conversation.

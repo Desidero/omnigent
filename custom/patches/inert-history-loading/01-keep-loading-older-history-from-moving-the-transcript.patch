@@ -32,9 +32,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
  web/src/components/chat/Transcript.tsx      |   7 +-
- web/src/components/chat/chatBubbleParts.tsx | 105 ++++++++++++++----
- web/src/pages/ChatPage.historyLoad.test.tsx | 112 +++++++++++++++++++-
- 3 files changed, 199 insertions(+), 25 deletions(-)
+ web/src/components/chat/chatBubbleParts.tsx | 106 ++++++++++++++---
+ web/src/pages/ChatPage.historyLoad.test.tsx | 125 +++++++++++++++++++-
+ 3 files changed, 213 insertions(+), 25 deletions(-)
 
 diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
 index fb9a9e309a4c725152cbd8b1823cbc25098092d1..d8a437b5338c5cff9141d9f61761aa9d812a89de 100644
@@ -55,7 +55,7 @@ index fb9a9e309a4c725152cbd8b1823cbc25098092d1..d8a437b5338c5cff9141d9f61761aa9d
                      bubbles={display.streamBubbles}
                      scrollEl={scroller?.el ?? null}
 diff --git a/web/src/components/chat/chatBubbleParts.tsx b/web/src/components/chat/chatBubbleParts.tsx
-index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..d3fac74745c8d3d1687cae411de368c2d692daa4 100644
+index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..f17ea51549e0520e283667adedc93ddd2f79a9cb 100644
 --- a/web/src/components/chat/chatBubbleParts.tsx
 +++ b/web/src/components/chat/chatBubbleParts.tsx
 @@ -2189,14 +2189,36 @@ export const KeepBottomOnResize = memo(function KeepBottomOnResize() {
@@ -98,7 +98,7 @@ index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..d3fac74745c8d3d1687cae411de368c2
      </div>
    );
  }
-@@ -2911,34 +2933,79 @@ export const JumpToTopButton = memo(function JumpToTopButton({
+@@ -2911,34 +2933,80 @@ export const JumpToTopButton = memo(function JumpToTopButton({
    }, [containerEl]);
  
    // Track whether the loaded window is scrolled to its very top, and reveal the
@@ -117,10 +117,11 @@ index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..d3fac74745c8d3d1687cae411de368c2
 +      clearTimeout(hideTimer);
 +      setScrolledUp(false);
 +    };
-+    // Not when already pinned to the top or bottom: (re)arm the idle timer
-+    // that fades the pill out once scrolling settles.
++    // Not when already at the top: (re)arm the idle timer that fades the pill
++    // out once scrolling settles. Input arrives before the scroll it causes, so
++    // the bottom is not checked here; the scroll handler hides it there.
 +    const revealUp = () => {
-+      if (scrollEl.scrollTop <= 1 || atBottom()) return;
++      if (scrollEl.scrollTop <= 1) return;
 +      setScrolledUp(true);
 +      clearTimeout(hideTimer);
 +      hideTimer = setTimeout(() => setScrolledUp(false), SCROLL_REVEAL_MS);
@@ -195,7 +196,7 @@ index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..d3fac74745c8d3d1687cae411de368c2
    }, [scrollEl]);
  
 diff --git a/web/src/pages/ChatPage.historyLoad.test.tsx b/web/src/pages/ChatPage.historyLoad.test.tsx
-index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1498fae14285c9e6c0490179d09a0e708148bf45 100644
+index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..8a3e78d208c998bd11365018bb228a1053127862 100644
 --- a/web/src/pages/ChatPage.historyLoad.test.tsx
 +++ b/web/src/pages/ChatPage.historyLoad.test.tsx
 @@ -1,11 +1,13 @@
@@ -282,7 +283,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1498fae14285c9e6c0490179d09a0e70
        metrics.scrollTop = 300;
        fireEvent.scroll(scroll);
      });
-@@ -1925,14 +1970,73 @@ describe("JumpToTopButton", () => {
+@@ -1925,14 +1970,86 @@ describe("JumpToTopButton", () => {
  
      render(<JumpToTopButton containerEl={container} scroller={scroller} hasMoreHistory={true} />);
  
@@ -326,6 +327,19 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1498fae14285c9e6c0490179d09a0e70
 +      fireEvent.scroll(scroll);
 +    });
 +    expect(pill().className).toContain("pointer-events-none");
++  });
++
++  it("reveals for the first wheel notch up from the bottom", () => {
++    const metrics = { scrollTop: 3_600, scrollHeight: 4000, clientHeight: 400 };
++    const { container, scroll, scroller } = makeScroller(metrics);
++    render(<JumpToTopButton containerEl={container} scroller={scroller} hasMoreHistory={true} />);
++    // The wheel event comes before the scroll it causes.
++    act(() => {
++      fireEvent.wheel(scroll, { deltaY: -120 });
++      metrics.scrollTop = 3_480;
++      fireEvent.scroll(scroll);
++    });
++    expect(pill().className).toContain("pointer-events-auto");
 +  });
 +
 +  it("follows the reader's keys and scrollbar drags", () => {

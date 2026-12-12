@@ -43,11 +43,11 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
  .../test_touch_drag_bounded_history_paging.py |  13 +-
- web/src/components/chat/chatBubbleParts.tsx   |  98 ++++++--
- web/src/pages/ChatPage.historyLoad.test.tsx   | 238 +++++++++++++++++-
- web/src/store/chatStore.navigation.test.ts    | 165 ++++++++++++
- web/src/store/chatStore.ts                    |  75 +++++-
- 5 files changed, 552 insertions(+), 37 deletions(-)
+ web/src/components/chat/chatBubbleParts.tsx   | 109 +++++--
+ web/src/pages/ChatPage.historyLoad.test.tsx   | 267 +++++++++++++++++-
+ web/src/store/chatStore.navigation.test.ts    | 165 +++++++++++
+ web/src/store/chatStore.ts                    |  75 ++++-
+ 5 files changed, 588 insertions(+), 41 deletions(-)
 
 diff --git a/tests/e2e_ui/mobile/test_touch_drag_bounded_history_paging.py b/tests/e2e_ui/mobile/test_touch_drag_bounded_history_paging.py
 index d41f94eee422298e58520ed8bdb15e007c96e38f..01fcf8a09fc31093d11162d5c0ebc196b010e1b4 100644
@@ -88,7 +88,7 @@ index d41f94eee422298e58520ed8bdb15e007c96e38f..01fcf8a09fc31093d11162d5c0ebc196
          expect(page.get_by_text("FINAL SUMMARY 0", exact=False)).to_be_attached()
          # And the loading row must not still be churning after the settle.
 diff --git a/web/src/components/chat/chatBubbleParts.tsx b/web/src/components/chat/chatBubbleParts.tsx
-index 41669c81c652911cff57e3e35b299b62f2e95e95..9a9fa5927640be853b3031f3b89615fc8a1d8d02 100644
+index 41669c81c652911cff57e3e35b299b62f2e95e95..0d309c2bd5dbbe5fb0e4fe56ee7319a31d29038d 100644
 --- a/web/src/components/chat/chatBubbleParts.tsx
 +++ b/web/src/components/chat/chatBubbleParts.tsx
 @@ -110,7 +110,12 @@ import { forkFromResponseAvailability, userMessageLinkId } from "./messageAction
@@ -141,7 +141,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..9a9fa5927640be853b3031f3b89615fc
  
    // Position across a prepend is held by the transcript (VirtualBubbleList), not
    // by this component. Writing scrollTop here instead used to interrupt the
-@@ -2265,9 +2281,47 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2265,9 +2281,48 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
    useLayoutEffect(() => {
      const el = scrollElement ?? ctx.scrollRef?.current;
      if (!el) return;
@@ -153,7 +153,8 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..9a9fa5927640be853b3031f3b89615fc
 +    let landingTimer: ReturnType<typeof setTimeout> | null = null;
 +    const paneMoving = () => {
 +      if (touchingRef.current) return true;
-+      if (el.scrollTop < 0 || el.scrollTop > Math.max(0, el.scrollHeight - el.clientHeight)) {
++      // A pixel of slack: scrollTop is fractional, the bound is not.
++      if (el.scrollTop < -1 || el.scrollTop > Math.max(0, el.scrollHeight - el.clientHeight) + 1) {
 +        return true;
 +      }
 +      if (!touchScrollRef.current) return false;
@@ -189,7 +190,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..9a9fa5927640be853b3031f3b89615fc
        // A fresh gesture seeks from what is on screen now, with a fresh budget.
        seekBaseRowsRef.current = null;
        seekPagesLeftRef.current = seekPages;
-@@ -2278,6 +2332,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2278,6 +2333,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
      // lands, but nothing chains after it.
      const noteDownwardGesture = () => {
        scrolledUpRef.current = false;
@@ -197,7 +198,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..9a9fa5927640be853b3031f3b89615fc
        seekBaseRowsRef.current = null;
      };
      // Scroll movement alone is never intent: the virtualizer, the bottom lock,
-@@ -2286,6 +2341,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2286,6 +2342,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
      const handleScroll = () => {
        lastScrollAtRef.current = performance.now();
        setScrollRevision((revision) => revision + 1);
@@ -205,7 +206,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..9a9fa5927640be853b3031f3b89615fc
      };
      // One upward tick of a wheel, a scrollbar drag, or a repeating key. The
      // first after a quiet gap is a fresh gesture; later ticks keep the request
-@@ -2300,6 +2356,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2300,6 +2357,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
          return;
        }
        scrolledUpRef.current = true;
@@ -213,7 +214,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..9a9fa5927640be853b3031f3b89615fc
        setScrollRevision((revision) => revision + 1);
      };
      // The transcript draws its own scrollbar; a thumb drag reports its direction
-@@ -2314,14 +2371,18 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2314,14 +2372,20 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
        else if (event.deltaY < 0) noteUpwardTick();
      };
      const handleTouchStart = (event: TouchEvent) => {
@@ -226,16 +227,34 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..9a9fa5927640be853b3031f3b89615fc
      // Lift: re-evaluate at once, so a drag that stopped still fetches without
      // waiting for another scroll event.
 -    const handleTouchEnd = () => {
++    // On the document: the last finger to lift may have started outside the pane.
 +    const handleTouchEnd = (event: TouchEvent) => {
-+      if (event.touches.length === 0) touchingRef.current = false;
++      if (!touchingRef.current || event.touches.length > 0) return;
++      touchingRef.current = false;
        setScrollRevision((revision) => revision + 1);
 +      releaseLandings();
      };
      const handleTouchMove = (event: TouchEvent) => {
        const start = touchStartYRef.current;
-@@ -2385,6 +2446,13 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
-       el.removeEventListener("touchend", handleTouchEnd);
-       el.removeEventListener("touchcancel", handleTouchEnd);
+@@ -2371,8 +2435,8 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+     el.addEventListener("wheel", handleWheel, { passive: true });
+     el.addEventListener("touchstart", handleTouchStart, { passive: true });
+     el.addEventListener("touchmove", handleTouchMove, { passive: true });
+-    el.addEventListener("touchend", handleTouchEnd, { passive: true });
+-    el.addEventListener("touchcancel", handleTouchEnd, { passive: true });
++    doc.addEventListener("touchend", handleTouchEnd, { capture: true, passive: true });
++    doc.addEventListener("touchcancel", handleTouchEnd, { capture: true, passive: true });
+     el.addEventListener(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, handleScrollbarDrag);
+     doc.addEventListener("pointerdown", handlePointerDown, { passive: true });
+     doc.addEventListener("focusin", handleFocusIn);
+@@ -2382,9 +2446,16 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+       el.removeEventListener("wheel", handleWheel);
+       el.removeEventListener("touchstart", handleTouchStart);
+       el.removeEventListener("touchmove", handleTouchMove);
+-      el.removeEventListener("touchend", handleTouchEnd);
+-      el.removeEventListener("touchcancel", handleTouchEnd);
++      doc.removeEventListener("touchend", handleTouchEnd, { capture: true });
++      doc.removeEventListener("touchcancel", handleTouchEnd, { capture: true });
        if (settleTimerRef.current !== null) clearTimeout(settleTimerRef.current);
 +      // The pane is going away: let held pages land (or drop, if stale) rather than hang.
 +      if (landingTimer !== null) clearTimeout(landingTimer);
@@ -247,7 +266,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..9a9fa5927640be853b3031f3b89615fc
        el.removeEventListener(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, handleScrollbarDrag);
        doc.removeEventListener("pointerdown", handlePointerDown);
        doc.removeEventListener("focusin", handleFocusIn);
-@@ -2409,6 +2477,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2409,6 +2480,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
        generationRef.current = historyGeneration;
        // A new window is a new open: require a fresh gesture, with a fresh budget.
        scrolledUpRef.current = false;
@@ -255,7 +274,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..9a9fa5927640be853b3031f3b89615fc
        seekBaseRowsRef.current = null;
        seekPagesLeftRef.current = SEEK_PAGES_PER_GESTURE;
        gestureFetchedRef.current = false;
-@@ -2416,15 +2485,14 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2416,15 +2488,14 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
      }
  
      const state = useChatStore.getState();
@@ -276,7 +295,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..9a9fa5927640be853b3031f3b89615fc
      // A finger-armed request waits while the pane is still moving, so the page
      // cannot land mid-fling. A pane that has been still for the settle window
      // fetches at once — a slow drag that stopped at the top has no momentum to
-@@ -2454,7 +2522,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2454,7 +2525,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
        }
        gestureFetchedRef.current = true;
        seekBaseRowsRef.current ??= rowCount;
@@ -285,7 +304,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..9a9fa5927640be853b3031f3b89615fc
        return;
      }
      // No open request: a settled page chains only while the gesture is still
-@@ -2465,7 +2533,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2465,7 +2536,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
        return;
      }
      seekPagesLeftRef.current -= 1;
@@ -295,7 +314,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..9a9fa5927640be853b3031f3b89615fc
      ctx.scrollRef,
      historyGeneration,
 diff --git a/web/src/pages/ChatPage.historyLoad.test.tsx b/web/src/pages/ChatPage.historyLoad.test.tsx
-index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..bf42d09f093dfb8f79fe73dd5bf5d9e3e3110b72 100644
+index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..d04c610f8427febb41aa6a6134b74716c792113b 100644
 --- a/web/src/pages/ChatPage.historyLoad.test.tsx
 +++ b/web/src/pages/ChatPage.historyLoad.test.tsx
 @@ -1,7 +1,9 @@
@@ -451,7 +470,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..bf42d09f093dfb8f79fe73dd5bf5d9e3
      });
      expect(loadMoreHistory).toHaveBeenCalledTimes(before);
    });
-@@ -1224,6 +1309,139 @@ describe("HistoryAutoLoader", () => {
+@@ -1224,6 +1309,168 @@ describe("HistoryAutoLoader", () => {
      expect(loadMoreHistory).toHaveBeenCalledTimes(1);
    });
  
@@ -494,6 +513,9 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..bf42d09f093dfb8f79fe73dd5bf5d9e3
 +      loadMoreHistory: load.loadMoreHistory,
 +    });
 +    const el = document.createElement("div");
++    // Attached, so touch events reach the document as they do in the app.
++    document.body.append(el);
++    onTestFinished(() => el.remove());
 +    const metrics = { scrollTop: 100, scrollHeight: 4000, clientHeight: 800 };
 +    setScrollMetrics(el, metrics);
 +    stickContext.scrollRef.current = el;
@@ -571,6 +593,32 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..bf42d09f093dfb8f79fe73dd5bf5d9e3
 +    expect(load.landed).toHaveBeenCalledTimes(1);
 +  });
 +
++  it("lands a held page once the pane rests a fraction of a pixel past its end", async () => {
++    const load = heldPageLoad();
++    const pane = touchPane(load);
++    await pane.pass(200);
++    // Settled, with the fractional offset a zoomed page reports at its end.
++    pane.metrics.scrollTop = 3200.4;
++    fireEvent.scroll(pane.el);
++    await load.arrive();
++    await pane.pass(200);
++    expect(load.landed).toHaveBeenCalledTimes(1);
++  });
++
++  it("lands a held page when the last finger lifts outside the pane", async () => {
++    const load = heldPageLoad();
++    const pane = touchPane(load);
++    await pane.pass(200);
++    fireEvent.touchStart(pane.el, { touches: [{ clientY: 300 }] });
++    await load.arrive();
++    // The pane's finger lifts while another rests elsewhere, then that one lifts.
++    fireEvent.touchEnd(pane.el, { touches: [{ clientY: 50 }] });
++    expect(load.landed).not.toHaveBeenCalled();
++    fireEvent.touchEnd(document.body, { touches: [] });
++    await act(async () => {});
++    expect(load.landed).toHaveBeenCalledTimes(1);
++  });
++
 +  it("lands a wheel-armed page as soon as it arrives", async () => {
 +    const load = heldPageLoad();
 +    useChatStore.setState({
@@ -591,7 +639,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..bf42d09f093dfb8f79fe73dd5bf5d9e3
    it("seeks from a touch drag and stops at the first new row", () => {
      const loadMoreHistory = vi.fn(async () => {
        useChatStore.setState({ loadingMoreHistory: true });
-@@ -1283,8 +1501,8 @@ describe("HistoryAutoLoader", () => {
+@@ -1283,8 +1530,8 @@ describe("HistoryAutoLoader", () => {
        stalled = loadMoreHistory.mock.calls.length === before;
      }
      expect(stalled).toBe(true);
