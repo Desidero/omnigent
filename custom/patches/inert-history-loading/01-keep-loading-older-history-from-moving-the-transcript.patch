@@ -32,9 +32,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
  web/src/components/chat/Transcript.tsx      |   7 +-
- web/src/components/chat/chatBubbleParts.tsx | 115 +++++++++++++---
- web/src/pages/ChatPage.historyLoad.test.tsx | 140 +++++++++++++++++++-
- 3 files changed, 237 insertions(+), 25 deletions(-)
+ web/src/components/chat/chatBubbleParts.tsx | 116 ++++++++++++---
+ web/src/pages/ChatPage.historyLoad.test.tsx | 153 +++++++++++++++++++-
+ 3 files changed, 251 insertions(+), 25 deletions(-)
 
 diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
 index fb9a9e309a4c725152cbd8b1823cbc25098092d1..d8a437b5338c5cff9141d9f61761aa9d812a89de 100644
@@ -55,7 +55,7 @@ index fb9a9e309a4c725152cbd8b1823cbc25098092d1..d8a437b5338c5cff9141d9f61761aa9d
                      bubbles={display.streamBubbles}
                      scrollEl={scroller?.el ?? null}
 diff --git a/web/src/components/chat/chatBubbleParts.tsx b/web/src/components/chat/chatBubbleParts.tsx
-index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..b2b3faaeb9e5bb8d0cd0afde2083501943bf7c09 100644
+index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..fa7145733cc8b7b464e3daddfb8073ad2af24cae 100644
 --- a/web/src/components/chat/chatBubbleParts.tsx
 +++ b/web/src/components/chat/chatBubbleParts.tsx
 @@ -2189,14 +2189,36 @@ export const KeepBottomOnResize = memo(function KeepBottomOnResize() {
@@ -108,7 +108,7 @@ index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..b2b3faaeb9e5bb8d0cd0afde20835019
    // Hover detection on the wrapper so the pill (a wrapper child) stays in-band.
    useEffect(() => {
      if (!containerEl) return;
-@@ -2911,34 +2936,86 @@ export const JumpToTopButton = memo(function JumpToTopButton({
+@@ -2911,34 +2936,87 @@ export const JumpToTopButton = memo(function JumpToTopButton({
    }, [containerEl]);
  
    // Track whether the loaded window is scrolled to its very top, and reveal the
@@ -123,7 +123,11 @@ index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..b2b3faaeb9e5bb8d0cd0afde20835019
 -    let lastTop = scrollEl.scrollTop;
      let hideTimer: ReturnType<typeof setTimeout> | undefined;
 +    const atBottom = () => scrollEl.scrollTop >= scrollEl.scrollHeight - scrollEl.clientHeight - 1;
++    // Upward input reveals the pill once the transcript actually scrolls: the
++    // input comes first, and input inside a nested scroller never moves it.
++    let upIntentAt = -Infinity;
 +    const hide = () => {
++      upIntentAt = -Infinity;
 +      clearTimeout(hideTimer);
 +      setScrolledUp(false);
 +    };
@@ -135,9 +139,6 @@ index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..b2b3faaeb9e5bb8d0cd0afde20835019
 +      clearTimeout(hideTimer);
 +      hideTimer = setTimeout(() => setScrolledUp(false), SCROLL_REVEAL_MS);
 +    };
-+    // Upward input reveals the pill once the transcript actually scrolls: the
-+    // input comes first, and input inside a nested scroller never moves it.
-+    let upIntentAt = -Infinity;
 +    const noteUpIntent = () => {
 +      upIntentAt = performance.now();
 +    };
@@ -212,7 +213,7 @@ index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..b2b3faaeb9e5bb8d0cd0afde20835019
    }, [scrollEl]);
  
 diff --git a/web/src/pages/ChatPage.historyLoad.test.tsx b/web/src/pages/ChatPage.historyLoad.test.tsx
-index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..e9e151ac4d3170d5137f3a51b6925bd3a41eefab 100644
+index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..d7616ae98757fd12091189281dd6fec7a5656f29 100644
 --- a/web/src/pages/ChatPage.historyLoad.test.tsx
 +++ b/web/src/pages/ChatPage.historyLoad.test.tsx
 @@ -1,11 +1,13 @@
@@ -299,7 +300,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..e9e151ac4d3170d5137f3a51b6925bd3
        metrics.scrollTop = 300;
        fireEvent.scroll(scroll);
      });
-@@ -1925,14 +1970,101 @@ describe("JumpToTopButton", () => {
+@@ -1925,14 +1970,114 @@ describe("JumpToTopButton", () => {
  
      render(<JumpToTopButton containerEl={container} scroller={scroller} hasMoreHistory={true} />);
  
@@ -356,6 +357,19 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..e9e151ac4d3170d5137f3a51b6925bd3
 +      fireEvent.scroll(scroll);
 +    });
 +    expect(pill().className).toContain("pointer-events-auto");
++  });
++
++  it("does not reveal when the reader turns back down right after an upward notch", () => {
++    const metrics = { scrollTop: 2_000, scrollHeight: 4000, clientHeight: 400 };
++    const { container, scroll, scroller } = makeScroller(metrics);
++    render(<JumpToTopButton containerEl={container} scroller={scroller} hasMoreHistory={true} />);
++    act(() => {
++      fireEvent.wheel(scroll, { deltaY: -120 });
++      fireEvent.wheel(scroll, { deltaY: 120 });
++      metrics.scrollTop = 2_120;
++      fireEvent.scroll(scroll);
++    });
++    expect(pill().className).not.toContain("pointer-events-auto");
 +  });
 +
 +  it("does not reveal for a wheel inside a nested scroller", () => {

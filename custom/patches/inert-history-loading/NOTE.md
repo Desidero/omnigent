@@ -1,7 +1,7 @@
 # inert-history-loading
 
 Needs: chat-item-labels
-Covers: f6d3c6cd1b00003e
+Covers: 43c76a9d2c99948b
 
 Loading an older page of history no longer moves the transcript: the row
 where pages arrive keeps its place and height for as long as there is older
@@ -27,4 +27,4 @@ it no longer blinks while the transcript holds your place.
 
 ## Tests
 
-- `web/src/pages/ChatPage.historyLoad.test.tsx` ("keeps its slot while a page loads, and shows the spinner only for a slow page", "ignores the transcript's own scroll writes while the reader scrolls up", "follows the reader's keys and scrollbar drags", "reveals for the first wheel notch up from the bottom", "does not reveal for a wheel inside a nested scroller")
+- `web/src/pages/ChatPage.historyLoad.test.tsx` ("keeps its slot while a page loads, and shows the spinner only for a slow page", "ignores the transcript's own scroll writes while the reader scrolls up", "follows the reader's keys and scrollbar drags", "reveals for the first wheel notch up from the bottom", "does not reveal for a wheel inside a nested scroller", "does not reveal when the reader turns back down right after an upward notch")

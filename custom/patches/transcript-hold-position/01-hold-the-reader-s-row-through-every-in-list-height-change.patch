@@ -66,10 +66,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
  .../chat/Transcript.scrollRestore.test.ts     | 104 +++
- web/src/components/chat/Transcript.tsx        | 591 +++++++++++++++---
+ web/src/components/chat/Transcript.tsx        | 593 +++++++++++++++---
  .../chat/Transcript.virtualList.test.tsx      | 193 ++++++
  .../chat/Transcript.windowing.test.tsx        | 327 +++++++++-
- 4 files changed, 1116 insertions(+), 99 deletions(-)
+ 4 files changed, 1118 insertions(+), 99 deletions(-)
 
 diff --git a/web/src/components/chat/Transcript.scrollRestore.test.ts b/web/src/components/chat/Transcript.scrollRestore.test.ts
 index ef2fac216c935c317423e6dc2317084457b16239..3c0a600ab9abac8ad5954e020c0d2bbf0772ca3d 100644
@@ -192,7 +192,7 @@ index ef2fac216c935c317423e6dc2317084457b16239..3c0a600ab9abac8ad5954e020c0d2bbf
 +  });
 +});
 diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
-index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..777fa8214426fbdbce2087d4efb52b55a83ea132 100644
+index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db59752c431977 100644
 --- a/web/src/components/chat/Transcript.tsx
 +++ b/web/src/components/chat/Transcript.tsx
 @@ -5,11 +5,17 @@ import {
@@ -540,7 +540,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..777fa8214426fbdbce2087d4efb52b55
          virtualizer.resizeItem(Number(node.dataset.index), node.getBoundingClientRect().height);
        });
      },
-@@ -1367,6 +1514,283 @@ export function VirtualBubbleList({
+@@ -1367,6 +1514,285 @@ export function VirtualBubbleList({
    bubblesRef.current = bubbles;
    const virtualizerRef = useRef(virtualizer);
    virtualizerRef.current = virtualizer;
@@ -590,7 +590,9 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..777fa8214426fbdbce2087d4efb52b55
 +    const el = scrollElRef.current;
 +    if (!el) return [];
 +    const margin = scrollMarginRef.current;
-+    const top = viewportTop(el);
++    // Around where a clamped hold write is still meant to land, if one is.
++    const pending = pendingClampRef.current;
++    const top = pending ? pending.target + deviationRef.current - listOffset() : viewportTop(el);
 +    const height = el.clientHeight;
 +    const mounted = virtualizer.getVirtualItems();
 +    const near = virtualizer.getVirtualItemForOffset(Math.max(0, top - height) + margin);
@@ -824,7 +826,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..777fa8214426fbdbce2087d4efb52b55
    // Where a row's top sits, by key, as the virtualizer currently measures it.
    const anchorStart = useCallback((key: string): number | undefined => {
      const index = bubblesRef.current.findIndex((bubble) => bubbleKey(bubble) === key);
-@@ -1391,11 +1815,13 @@ export function VirtualBubbleList({
+@@ -1391,11 +1817,13 @@ export function VirtualBubbleList({
          rememberTranscriptView(conversationId, snapshot);
          return;
        }
@@ -840,7 +842,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..777fa8214426fbdbce2087d4efb52b55
          anchor: anchor && bubble ? { key: bubbleKey(bubble), start: anchor.start } : undefined,
        });
        latestSnapshotRef.current = { conversationId, snapshot };
-@@ -1466,6 +1892,8 @@ export function VirtualBubbleList({
+@@ -1466,6 +1894,8 @@ export function VirtualBubbleList({
      // A task marker can appear twice, so its newest occurrence wins.
      const index = bubbleIndexForItem(bubblesRef.current, itemId);
      if (index < 0) return false;
@@ -849,7 +851,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..777fa8214426fbdbce2087d4efb52b55
      const c = ctxRef.current;
      c.stopScroll();
      c.state.isAtBottom = false;
-@@ -1495,34 +1923,37 @@ export function VirtualBubbleList({
+@@ -1495,34 +1925,37 @@ export function VirtualBubbleList({
      // eslint-disable-next-line react-hooks/exhaustive-deps
    }, [bubbles, scrollEl, range, totalSize, virtualizer]);
  
@@ -910,7 +912,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..777fa8214426fbdbce2087d4efb52b55
      const wrapper = wrapperRef.current;
      if (wrapper && prependCommitRef.current) {
        for (const node of wrapper.querySelectorAll<HTMLElement>("[data-index]")) {
-@@ -1535,50 +1966,14 @@ export function VirtualBubbleList({
+@@ -1535,50 +1968,14 @@ export function VirtualBubbleList({
        if (conversationId && restoringRef.current === conversationId)
          measureListOffsetRef.current?.(true);
      }
