@@ -2866,6 +2866,9 @@ export const JumpToTopButton = memo(function JumpToTopButton({
   // Pixels below the conversation's top edge that count as "hovering the top".
   const HOVER_BAND_PX = 140;
 
+  // How long upward input counts toward the scroll that follows it.
+  const UP_INTENT_MS = 300;
+
   // Hover detection on the wrapper so the pill (a wrapper child) stays in-band.
   useEffect(() => {
     if (!containerEl) return;
@@ -2897,21 +2900,27 @@ export const JumpToTopButton = memo(function JumpToTopButton({
       setScrolledUp(false);
     };
     // Not when already at the top: (re)arm the idle timer that fades the pill
-    // out once scrolling settles. Input arrives before the scroll it causes, so
-    // the bottom is not checked here; the scroll handler hides it there.
+    // out once scrolling settles.
     const revealUp = () => {
       if (scrollEl.scrollTop <= 1) return;
       setScrolledUp(true);
       clearTimeout(hideTimer);
       hideTimer = setTimeout(() => setScrolledUp(false), SCROLL_REVEAL_MS);
     };
+    // Upward input reveals the pill once the transcript actually scrolls: the
+    // input comes first, and input inside a nested scroller never moves it.
+    let upIntentAt = -Infinity;
+    const noteUpIntent = () => {
+      upIntentAt = performance.now();
+    };
     const onScroll = () => {
       const next = scrollEl.scrollTop <= 1;
       setAtTop((prev) => (prev === next ? prev : next));
       if (atBottom()) hide();
+      else if (performance.now() - upIntentAt < UP_INTENT_MS) revealUp();
     };
     const onWheel = (event: WheelEvent) => {
-      if (event.deltaY < 0) revealUp();
+      if (event.deltaY < 0) noteUpIntent();
       else if (event.deltaY > 0) hide();
     };
     const onScrollbarDrag = (event: Event) => {
@@ -2927,7 +2936,7 @@ export const JumpToTopButton = memo(function JumpToTopButton({
     const onTouchMove = (event: TouchEvent) => {
       const y = event.touches[0]?.clientY;
       if (y === undefined || touchY === null) return;
-      if (y > touchY + 1) revealUp();
+      if (y > touchY + 1) noteUpIntent();
       else if (y < touchY - 1) hide();
       touchY = y;
     };
@@ -2939,7 +2948,7 @@ export const JumpToTopButton = memo(function JumpToTopButton({
       const target = event.target;
       if (!(target instanceof Node) || (target !== doc.body && !scrollEl.contains(target))) return;
       const key = event.key === " " ? (event.shiftKey ? "PageUp" : "PageDown") : event.key;
-      if (HISTORY_SCROLL_KEYS.has(key)) revealUp();
+      if (HISTORY_SCROLL_KEYS.has(key)) noteUpIntent();
       else if (HISTORY_LEAVE_KEYS.has(key)) hide();
     };
     onScroll();

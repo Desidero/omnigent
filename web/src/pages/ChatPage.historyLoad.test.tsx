@@ -2001,14 +2001,14 @@ describe("JumpToTopButton", () => {
     act(() => {
       vi.advanceTimersByTime(2000);
     });
-    expect(pill().className).toContain("pointer-events-none");
+    expect(pill().className).not.toContain("pointer-events-auto");
 
     // Nor does a hold that moves scrollTop up bring it back without the reader.
     act(() => {
       metrics.scrollTop = 900;
       fireEvent.scroll(scroll);
     });
-    expect(pill().className).toContain("pointer-events-none");
+    expect(pill().className).not.toContain("pointer-events-auto");
   });
 
   it("reveals for the first wheel notch up from the bottom", () => {
@@ -2024,18 +2024,33 @@ describe("JumpToTopButton", () => {
     expect(pill().className).toContain("pointer-events-auto");
   });
 
+  it("does not reveal for a wheel inside a nested scroller", () => {
+    const metrics = { scrollTop: 3_600, scrollHeight: 4000, clientHeight: 400 };
+    const { container, scroll, scroller } = makeScroller(metrics);
+    const nested = document.createElement("pre");
+    scroll.append(nested);
+    render(<JumpToTopButton containerEl={container} scroller={scroller} hasMoreHistory={true} />);
+    // The nested output scrolls; the transcript does not.
+    act(() => {
+      fireEvent.wheel(nested, { deltaY: -120 });
+    });
+    expect(pill().className).not.toContain("pointer-events-auto");
+  });
+
   it("follows the reader's keys and scrollbar drags", () => {
     const metrics = { scrollTop: 500, scrollHeight: 4000, clientHeight: 400 };
     const { container, scroll, scroller } = makeScroller(metrics);
     render(<JumpToTopButton containerEl={container} scroller={scroller} hasMoreHistory={true} />);
     act(() => {
       fireEvent.keyDown(document.body, { key: "PageUp" });
+      metrics.scrollTop = 200;
+      fireEvent.scroll(scroll);
     });
     expect(pill().className).toContain("pointer-events-auto");
     act(() => {
       fireEvent.keyDown(document.body, { key: "End" });
     });
-    expect(pill().className).toContain("pointer-events-none");
+    expect(pill().className).not.toContain("pointer-events-auto");
     act(() => {
       scroll.dispatchEvent(
         new CustomEvent(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, { detail: { direction: "up" } }),
@@ -2047,7 +2062,7 @@ describe("JumpToTopButton", () => {
         new CustomEvent(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, { detail: { direction: "down" } }),
       );
     });
-    expect(pill().className).toContain("pointer-events-none");
+    expect(pill().className).not.toContain("pointer-events-auto");
   });
 
   it("does not mistake bottom re-anchoring for an upward scroll", () => {
