@@ -2,9 +2,19 @@
 
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { cn } from "@/lib/utils";
+import { useExpansionMemory } from "@/hooks/expansionMemory";
 import { ChevronRightIcon, SparklesIcon } from "lucide-react";
 import type { ComponentProps, ReactNode } from "react";
-import { createContext, memo, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import {
+  createContext,
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Streamdown } from "streamdown";
 import { MERMAID_STREAMDOWN_PROPS } from "@/components/ai-elements/MermaidBlock";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
@@ -45,6 +55,8 @@ export const useReasoning = () => {
 
 export type ReasoningProps = ComponentProps<typeof Collapsible> & {
   isStreaming?: boolean;
+  /** Keeps the reader's open/closed choice across a virtual remount of its row. */
+  rememberKey?: string;
   duration?: number;
   /**
    * Whether the section has content worth expanding. Defaults to `true`
@@ -61,24 +73,45 @@ export const Reasoning = memo(
     isStreaming = false,
     duration,
     expandable = true,
+    rememberKey,
     children,
     ...props
   }: ReasoningProps) => {
+    const expansion = useExpansionMemory(rememberKey);
     // Open state follows isStreaming by default, but a manual user
     // toggle takes precedence until the next time streaming starts.
     // Resetting on the next stream means a new reasoning section
     // doesn't inherit the user's choice from the previous one.
-    const [userOverride, setUserOverride] = useState<boolean | null>(null);
+    const [userOverride, setUserOverride] = useState<boolean | null>(
+      () => expansion.remembered ?? null,
+    );
     // A non-expandable section is always closed — there's nothing inside.
     const isOpen = expandable ? (userOverride ?? isStreaming) : false;
 
+    const { remember } = expansion;
+    // Only a stream that starts after mount resets: a remount mid-stream keeps the choice.
+    const wasStreamingRef = useRef(isStreaming);
     useEffect(() => {
-      if (isStreaming) setUserOverride(null);
-    }, [isStreaming]);
+      const started = isStreaming && !wasStreamingRef.current;
+      wasStreamingRef.current = isStreaming;
+      if (!started) return;
+      setUserOverride(null);
+      remember(undefined);
+    }, [isStreaming, remember]);
 
-    const handleOpenChange = useCallback((newOpen: boolean) => {
-      setUserOverride(newOpen);
-    }, []);
+    // Streaming reasoning gets its key once its item is saved: keep a choice made before that.
+    useEffect(() => {
+      if (userOverride !== null) remember(userOverride);
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- only when the key arrives.
+    }, [remember]);
+
+    const handleOpenChange = useCallback(
+      (newOpen: boolean) => {
+        setUserOverride(newOpen);
+        remember(newOpen);
+      },
+      [remember],
+    );
 
     const contextValue = useMemo(
       () => ({ duration, isOpen, isStreaming, setIsOpen: handleOpenChange, expandable }),
