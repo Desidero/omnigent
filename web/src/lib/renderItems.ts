@@ -86,6 +86,8 @@ export type RenderItem =
   | {
       kind: "reasoning";
       itemId: string | null;
+      /** The persisted item the section shows, for the reader's open/closed choice. */
+      rememberKey?: string;
       text: string;
       duration: number | undefined;
     }
@@ -2025,6 +2027,8 @@ function reasoningItem(run: AnyBlock[]): RenderItem {
     first && last && first.ctx.timestamp > 0 && last.ctx.timestamp > first.ctx.timestamp
       ? last.ctx.timestamp - first.ctx.timestamp
       : undefined;
+  const rememberKey = run.flatMap(itemIdsShownBy).find((id) => !id.startsWith(LIVE_ITEM_PREFIX));
+  const remembered = rememberKey === undefined ? {} : { rememberKey };
 
   // If chunks are present, concatenate them. Otherwise fall back to a
   // closed reasoning_block's reasoningText / summaryText.
@@ -2033,7 +2037,7 @@ function reasoningItem(run: AnyBlock[]): RenderItem {
     .map((b) => (b as Extract<AnyBlock, { type: "reasoning_chunk" }>).text)
     .join("");
   if (chunkText.length > 0) {
-    return { kind: "reasoning", itemId: null, text: chunkText, duration };
+    return { kind: "reasoning", itemId: null, ...remembered, text: chunkText, duration };
   }
   for (let i = run.length - 1; i >= 0; i -= 1) {
     const b = run[i]!;
@@ -2042,13 +2046,14 @@ function reasoningItem(run: AnyBlock[]): RenderItem {
       return {
         kind: "reasoning",
         itemId: null,
+        ...remembered,
         text: parts.join("\n\n"),
         duration,
       };
     }
   }
   // reasoning_start with nothing else — empty section.
-  return { kind: "reasoning", itemId: null, text: "", duration };
+  return { kind: "reasoning", itemId: null, ...remembered, text: "", duration };
 }
 
 function toolItem(
