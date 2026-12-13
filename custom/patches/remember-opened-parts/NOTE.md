@@ -1,7 +1,7 @@
 # remember-opened-parts
 
 Needs: lean-history-items, transcript-hold-position
-Covers: 16ac73241cf79b81
+Covers: ca82376eb6cdd06c
 
 What you open in a reply (a tool card or tool group, the "Worked for" fold,
 reasoning, a long prompt) stays open when the reply scrolls far out of view
@@ -15,7 +15,7 @@ reply came back at a different height under you.
 ## Must hold
 
 - A tool card, tool group, "Worked for" fold, reasoning block or long prompt the reader opened or closed comes back in that state after its row unmounts and remounts, without an open animation.
-- A part nobody toggled keeps its default (a live "Worked for" fold, streaming reasoning); reasoning that starts streaming again follows the stream as before.
+- A part nobody toggled keeps its default (a live "Worked for" fold, streaming reasoning); reasoning that starts streaming again after mount follows the stream as before, but a remount mid-stream keeps the reader's choice.
 - The memory is per conversation and per transcript mount, holds at most 2,000 parts, and is not used outside the transcript.
 
 ## Key code
@@ -28,3 +28,4 @@ reply came back at a different height under you.
 ## Tests
 
 - `web/src/components/chat/Transcript.virtualList.test.tsx` ("keeps a row's opened parts open when the row unmounts and comes back")
+- `web/src/components/ai-elements/reasoning.test.tsx` ("keeps a collapse of streaming reasoning when the row remounts mid-stream")

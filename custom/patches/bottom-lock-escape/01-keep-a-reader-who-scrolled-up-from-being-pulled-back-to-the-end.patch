@@ -4,41 +4,41 @@ Date: Sat, 12 Dec 2026 23:32:46 +0000
 Subject: [PATCH] fix(web): keep a reader who scrolled up from being pulled
  back to the end
 
-use-stick-to-bottom re-locks to the end whenever its resize observer sees
-the content shrink while the view is within 70px of the bottom, even when
-the reader had scrolled away: a tool group folding or a margin being
-folded near the end snaps a reader who had just escaped back to the
-bottom, and the next streamed token then follows. It also ignores every
-scroll event while a resize is pending, so an upward touch drag during a
-streaming reply does not escape the lock at all (the wheel handler covers
-the mouse, nothing covers a finger), and the next resize scrolls the
-reader back down.
+use-stick-to-bottom re-locks to the end whenever the view is within 70px
+of the bottom, even when the reader had scrolled away: a tool group
+folding near the end, or the reader scrolling back down part of the way,
+re-locks them, and the next streamed token pulls them to the end. It also
+ignores every scroll event while a resize is pending, so an upward touch
+drag during a streaming reply does not escape the lock at all (the wheel
+handler covers the mouse, nothing covers a finger), and a reader who
+scrolls back to the end then is not followed.
 
-Guard the library's lock state: once the reader has escaped, a shrink
-cannot un-escape them unless the view really is at the end, and an
-upward touch drag on the transcript (not inside a nested scroller that
-can still scroll up) escapes the lock as an upward wheel does. Returning
-to the end by hand, or an explicit jump to the latest, re-locks as
-before.
+Guard the library's lock state: once the reader has escaped, nothing
+un-escapes them short of the physical end. An upward touch drag on the
+transcript (not inside a nested scroller that can still scroll up)
+escapes the lock as an upward wheel does, and reaching the end while a
+resize is pending follows again. Returning to the end by hand, or Jump
+to latest, re-locks as before.
 
 Not upstream yet: proposed from fix/bottom-lock-escape; drop this copy once it merges.
 
 Docs: none (fix: a reader scrolled up in a streaming transcript stays put; no setting)
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../ai-elements/conversation.test.tsx         | 151 ++++++++++++++++++
- .../components/ai-elements/conversation.tsx   | 121 ++++++++++++++
- 2 files changed, 272 insertions(+)
+ .../ai-elements/conversation.test.tsx         | 222 ++++++++++++++++++
+ .../components/ai-elements/conversation.tsx   | 143 +++++++++++
+ 2 files changed, 365 insertions(+)
  create mode 100644 web/src/components/ai-elements/conversation.test.tsx
 
 diff --git a/web/src/components/ai-elements/conversation.test.tsx b/web/src/components/ai-elements/conversation.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..0c6d10ae0c269e67b7177a53b6c47bc74cb488a4
+index 0000000000000000000000000000000000000000..dcad5fe98876dda5e6120b9a9dbe1cb7d11c00f8
 --- /dev/null
 +++ b/web/src/components/ai-elements/conversation.test.tsx
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,222 @@
 +import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 +import { afterEach, beforeEach, expect, it, vi } from "vitest";
++import { useStickToBottomContext } from "use-stick-to-bottom";
 +import { Conversation, ConversationContent } from "./conversation";
 +
 +// The real use-stick-to-bottom, with the layout jsdom lacks: a 500px viewport
@@ -84,11 +84,19 @@ index 0000000000000000000000000000000000000000..0c6d10ae0c269e67b7177a53b6c47bc7
 +  vi.useRealTimers();
 +});
 +
++let jumpToLatest: (() => void) | null = null;
++function JumpHandle() {
++  const { scrollToBottom } = useStickToBottomContext();
++  // As the Jump to latest button does.
++  jumpToLatest = () => void scrollToBottom("instant");
++  return <div />;
++}
++
 +function mountConversation() {
 +  render(
 +    <Conversation>
 +      <ConversationContent>
-+        <div />
++        <JumpHandle />
 +      </ConversationContent>
 +    </Conversation>,
 +  );
@@ -166,7 +174,69 @@ index 0000000000000000000000000000000000000000..0c6d10ae0c269e67b7177a53b6c47bc7
 +  expect(Math.abs(viewportYOf(scrollEl, point) - viewport / 2)).toBeLessThanOrEqual(1);
 +});
 +
-+it("still follows the end after the reader returns to it, and after an explicit jump", async () => {
++it("keeps a reader who scrolled back down part of the way from following", async () => {
++  const { scrollEl, resize, frames } = mountConversation();
++  act(() => resize(3_000));
++  await frames();
++  act(() => {
++    fireEvent.wheel(scrollEl, { deltaY: -100 });
++    scrollEl.scrollTop = contentHeight - viewport - 100;
++    fireEvent.scroll(scrollEl);
++  });
++  await frames();
++  // Back down 50px: still 50px short of the end, inside the library's 70px reach.
++  act(() => {
++    scrollEl.scrollTop += 50;
++    fireEvent.scroll(scrollEl);
++  });
++  await frames();
++  const point = scrollEl.scrollTop + viewport / 2;
++  act(() => resize(3_400));
++  await frames(500);
++  expect(Math.abs(viewportYOf(scrollEl, point) - viewport / 2)).toBeLessThanOrEqual(1);
++});
++
++it("follows again when the reader reaches the end while a resize is pending", async () => {
++  const { scrollEl, resize, frames } = mountConversation();
++  act(() => resize(3_000));
++  await frames();
++  act(() => {
++    fireEvent.wheel(scrollEl, { deltaY: -60 });
++    scrollEl.scrollTop = contentHeight - viewport - 300;
++    fireEvent.scroll(scrollEl);
++  });
++  await frames();
++  // The reply grows and, before the library takes scroll events again, the reader reaches the end.
++  act(() => {
++    resize(3_100);
++    scrollEl.scrollTop = contentHeight - viewport;
++    fireEvent.scroll(scrollEl);
++  });
++  await frames();
++  act(() => resize(3_400));
++  await frames(500);
++  expect(scrollEl.scrollTop).toBeGreaterThanOrEqual(contentHeight - viewport - 1);
++});
++
++it("follows again after Jump to latest", async () => {
++  const { scrollEl, resize, frames } = mountConversation();
++  act(() => resize(3_000));
++  await frames();
++  act(() => {
++    fireEvent.wheel(scrollEl, { deltaY: -60 });
++    scrollEl.scrollTop = contentHeight - viewport - 300;
++    fireEvent.scroll(scrollEl);
++  });
++  await frames();
++  act(() => jumpToLatest?.());
++  await frames(500);
++  expect(scrollEl.scrollTop).toBeGreaterThanOrEqual(contentHeight - viewport - 1);
++  act(() => resize(3_400));
++  await frames(500);
++  expect(scrollEl.scrollTop).toBeGreaterThanOrEqual(contentHeight - viewport - 1);
++});
++
++it("still follows the end after the reader returns to it", async () => {
 +  const { scrollEl, resize, frames } = mountConversation();
 +  act(() => resize(3_000));
 +  await frames();
@@ -189,10 +259,10 @@ index 0000000000000000000000000000000000000000..0c6d10ae0c269e67b7177a53b6c47bc7
 +  expect(scrollEl.scrollTop).toBeGreaterThanOrEqual(contentHeight - viewport - 1);
 +});
 diff --git a/web/src/components/ai-elements/conversation.tsx b/web/src/components/ai-elements/conversation.tsx
-index d924d7547588d2cdfe4dd261e8a91bcf211fac11..04199bc2d41732093c19ae348ccfd68444c2a112 100644
+index d924d7547588d2cdfe4dd261e8a91bcf211fac11..bdebf634c4e4585a0dac3cf0b77f40027c67cf0e 100644
 --- a/web/src/components/ai-elements/conversation.tsx
 +++ b/web/src/components/ai-elements/conversation.tsx
-@@ -34,6 +34,121 @@ export function releaseConversationScrollLock(): void {
+@@ -34,6 +34,140 @@ export function releaseConversationScrollLock(): void {
    activeScrollLock.state.escapedFromLock = true;
  }
  
@@ -217,15 +287,17 @@ index d924d7547588d2cdfe4dd261e8a91bcf211fac11..04199bc2d41732093c19ae348ccfd684
 +/**
 + * Keeps a reader who left the bottom away from it until they return to the
 + * physical end or something explicitly follows it again (Jump to latest, a send).
-+ * use-stick-to-bottom re-locks when a content shrink lands the reader within
-+ * 70px of the end, and ignores scroll events while a resize is pending, so an
-+ * upward touch scroll then never escapes; the next growth pulls the reader down.
-+ * The guard refuses that shrink re-lock and escapes on upward touch drags itself.
++ * use-stick-to-bottom re-locks whenever the reader is within 70px of the end
++ * (after a content shrink or a partial scroll back down), and ignores scroll
++ * events while a resize is pending, so an upward touch scroll then never
++ * escapes and a return to the end never re-locks. The guard refuses re-locks
++ * short of the end, and handles touch escapes and returns to the end itself.
 + */
 +export function guardReaderEscape(
 +  state: StickToBottomInternals,
 +  scrollEl: HTMLElement | null,
 +  stopScroll: () => void,
++  follow: () => void,
 +): () => void {
 +  let escaped = state.escapedFromLock;
 +  let atBottom = state.isAtBottom;
@@ -240,6 +312,8 @@ index d924d7547588d2cdfe4dd261e8a91bcf211fac11..04199bc2d41732093c19ae348ccfd684
 +    resyncQueued = true;
 +    queueMicrotask(() => {
 +      resyncQueued = false;
++      // The library sets isAtBottom right after an un-escape, if at all.
++      relockRefused = false;
 +      if (readerAway) stopScroll();
 +    });
 +  };
@@ -254,8 +328,8 @@ index d924d7547588d2cdfe4dd261e8a91bcf211fac11..04199bc2d41732093c19ae348ccfd684
 +        readerAway = true;
 +        return;
 +      }
-+      // The shrink branch un-escapes, then sets isAtBottom: refuse both.
-+      if (readerAway && (state.resizeDifference ?? 0) < 0 && !atPhysicalEnd()) {
++      // A shrink or a scroll down un-escapes, then sets isAtBottom: refuse both short of the end.
++      if (readerAway && !atPhysicalEnd()) {
 +        relockRefused = true;
 +        resync();
 +        return;
@@ -292,11 +366,26 @@ index d924d7547588d2cdfe4dd261e8a91bcf211fac11..04199bc2d41732093c19ae348ccfd684
 +    if (nestedScrollerCanScrollUp(event.target, scrollEl)) return;
 +    if (!escaped || atBottom) stopScroll();
 +  };
++  // The library skips scroll events while a resize is pending: a reader who
++  // scrolls down to the end then would stay unlocked, so follow from here.
++  let lastTop = scrollEl?.scrollTop ?? 0;
++  const onScroll = () => {
++    if (!scrollEl) return;
++    const top = scrollEl.scrollTop;
++    const movedDown = top > lastTop;
++    lastTop = top;
++    if (!movedDown || !readerAway || !state.resizeDifference || !atPhysicalEnd()) return;
++    escaped = false;
++    readerAway = false;
++    follow();
++  };
 +  scrollEl?.addEventListener("touchstart", onTouchStart, { passive: true });
 +  scrollEl?.addEventListener("touchmove", onTouchMove, { passive: true });
++  scrollEl?.addEventListener("scroll", onScroll, { passive: true });
 +  return () => {
 +    scrollEl?.removeEventListener("touchstart", onTouchStart);
 +    scrollEl?.removeEventListener("touchmove", onTouchMove);
++    scrollEl?.removeEventListener("scroll", onScroll);
 +    for (const [key, value] of [
 +      ["escapedFromLock", escaped],
 +      ["isAtBottom", atBottom],
@@ -314,16 +403,19 @@ index d924d7547588d2cdfe4dd261e8a91bcf211fac11..04199bc2d41732093c19ae348ccfd684
  /**
   * Exposes the bottom-lock controls to deep descendants without the
   * library's throwing hook: a component that repositions the scroll (the
-@@ -50,6 +165,12 @@ const ScrollLockBridge = ({ children }: { children: ReactNode }) => {
+@@ -50,6 +184,15 @@ const ScrollLockBridge = ({ children }: { children: ReactNode }) => {
      () => ({ stopScroll: ctx.stopScroll, state: ctx.state }),
      [ctx.stopScroll, ctx.state],
    );
 +  const scrollRef = (ctx as { scrollRef?: { current: HTMLElement | null } }).scrollRef;
++  const { scrollToBottom } = ctx;
 +  useLayoutEffect(() => {
 +    const state = ctx.state as StickToBottomInternals | undefined;
 +    if (!state) return;
-+    return guardReaderEscape(state, scrollRef?.current ?? null, ctx.stopScroll);
-+  }, [ctx.state, ctx.stopScroll, scrollRef]);
++    return guardReaderEscape(state, scrollRef?.current ?? null, ctx.stopScroll, () => {
++      void scrollToBottom("instant");
++    });
++  }, [ctx.state, ctx.stopScroll, scrollRef, scrollToBottom]);
    // Layout so the module handle is live before sibling/parent useEffects
    // (message deep links) try to scroll away from the bottom.
    useLayoutEffect(() => {

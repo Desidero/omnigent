@@ -22,7 +22,8 @@ Not upstream yet: proposed from fix/remember-opened-parts; drop this copy once i
 Docs: none (fix: opened parts of a reply stay open when it scrolls out of view and back; no setting)
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- web/src/components/ai-elements/reasoning.tsx  | 28 +++++--
+ .../components/ai-elements/reasoning.test.tsx | 29 +++++++-
+ web/src/components/ai-elements/reasoning.tsx  | 43 +++++++++--
  web/src/components/blocks/BlockRenderer.tsx   | 19 ++++-
  web/src/components/blocks/ReasoningView.tsx   | 11 ++-
  web/src/components/blocks/ToolCard.tsx        | 37 ++++++++--
@@ -30,22 +31,77 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../chat/Transcript.virtualList.test.tsx      | 58 +++++++++++++++
  web/src/components/chat/chatBubbleParts.tsx   | 11 ++-
  web/src/hooks/expansionMemory.tsx             | 73 +++++++++++++++++++
- 8 files changed, 227 insertions(+), 23 deletions(-)
+ 9 files changed, 269 insertions(+), 25 deletions(-)
  create mode 100644 web/src/hooks/expansionMemory.tsx
 
+diff --git a/web/src/components/ai-elements/reasoning.test.tsx b/web/src/components/ai-elements/reasoning.test.tsx
+index aa0720b9810d2e376a3ed12bc44ad292f80177c7..13ab6c137db6d4944d8d3725dc016157ce03f0fb 100644
+--- a/web/src/components/ai-elements/reasoning.test.tsx
++++ b/web/src/components/ai-elements/reasoning.test.tsx
+@@ -1,5 +1,6 @@
+-import { cleanup, render, screen, waitFor } from "@testing-library/react";
++import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+ import { afterEach, describe, expect, it } from "vitest";
++import { ExpansionMemoryProvider } from "@/hooks/expansionMemory";
+ import { Reasoning, ReasoningContent, ReasoningTrigger } from "./reasoning";
+ 
+ afterEach(cleanup);
+@@ -91,3 +92,29 @@ describe("Reasoning — non-expandable (nothing to show)", () => {
+     expect(screen.getByText("Thought for a few seconds")).toBeTruthy();
+   });
+ });
++
++describe("Reasoning — remembered state", () => {
++  function streamingReasoning(mounted: boolean) {
++    return (
++      <ExpansionMemoryProvider scope="conv">
++        {mounted && (
++          <Reasoning isStreaming rememberKey="item_1">
++            <ReasoningTrigger />
++            <ReasoningContent>Some reasoning text</ReasoningContent>
++          </Reasoning>
++        )}
++      </ExpansionMemoryProvider>
++    );
++  }
++
++  it("keeps a collapse of streaming reasoning when the row remounts mid-stream", () => {
++    const view = render(streamingReasoning(true));
++    const trigger = () => screen.getByRole("button", { name: /Thinking/ });
++    expect(trigger().getAttribute("aria-expanded")).toBe("true");
++    fireEvent.click(trigger());
++    expect(trigger().getAttribute("aria-expanded")).toBe("false");
++    view.rerender(streamingReasoning(false));
++    view.rerender(streamingReasoning(true));
++    expect(trigger().getAttribute("aria-expanded")).toBe("false");
++  });
++});
 diff --git a/web/src/components/ai-elements/reasoning.tsx b/web/src/components/ai-elements/reasoning.tsx
-index d49b8ef13c703f7164bd99fdb46b8a5c6fddc67d..05100e173eeef006a3caa26fe18d39ef8556278b 100644
+index d49b8ef13c703f7164bd99fdb46b8a5c6fddc67d..a52840718908c159a9b116c56e77d909a301a3e2 100644
 --- a/web/src/components/ai-elements/reasoning.tsx
 +++ b/web/src/components/ai-elements/reasoning.tsx
-@@ -2,6 +2,7 @@
+@@ -2,9 +2,19 @@
  
  import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
  import { cn } from "@/lib/utils";
 +import { useExpansionMemory } from "@/hooks/expansionMemory";
  import { ChevronRightIcon, SparklesIcon } from "lucide-react";
  import type { ComponentProps, ReactNode } from "react";
- import { createContext, memo, useCallback, useContext, useEffect, useMemo, useState } from "react";
-@@ -45,6 +46,8 @@ export const useReasoning = () => {
+-import { createContext, memo, useCallback, useContext, useEffect, useMemo, useState } from "react";
++import {
++  createContext,
++  memo,
++  useCallback,
++  useContext,
++  useEffect,
++  useMemo,
++  useRef,
++  useState,
++} from "react";
+ import { Streamdown } from "streamdown";
+ import { MERMAID_STREAMDOWN_PROPS } from "@/components/ai-elements/MermaidBlock";
+ import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
+@@ -45,6 +55,8 @@ export const useReasoning = () => {
  
  export type ReasoningProps = ComponentProps<typeof Collapsible> & {
    isStreaming?: boolean;
@@ -54,7 +110,7 @@ index d49b8ef13c703f7164bd99fdb46b8a5c6fddc67d..05100e173eeef006a3caa26fe18d39ef
    duration?: number;
    /**
     * Whether the section has content worth expanding. Defaults to `true`
-@@ -61,24 +64,35 @@ export const Reasoning = memo(
+@@ -61,24 +73,39 @@ export const Reasoning = memo(
      isStreaming = false,
      duration,
      expandable = true,
@@ -75,6 +131,8 @@ index d49b8ef13c703f7164bd99fdb46b8a5c6fddc67d..05100e173eeef006a3caa26fe18d39ef
      const isOpen = expandable ? (userOverride ?? isStreaming) : false;
  
 +    const { remember } = expansion;
++    // Only a stream that starts after mount resets: a remount mid-stream keeps the choice.
++    const wasStreamingRef = useRef(isStreaming);
      useEffect(() => {
 -      if (isStreaming) setUserOverride(null);
 -    }, [isStreaming]);
@@ -82,7 +140,9 @@ index d49b8ef13c703f7164bd99fdb46b8a5c6fddc67d..05100e173eeef006a3caa26fe18d39ef
 -    const handleOpenChange = useCallback((newOpen: boolean) => {
 -      setUserOverride(newOpen);
 -    }, []);
-+      if (!isStreaming) return;
++      const started = isStreaming && !wasStreamingRef.current;
++      wasStreamingRef.current = isStreaming;
++      if (!started) return;
 +      setUserOverride(null);
 +      remember(undefined);
 +    }, [isStreaming, remember]);
@@ -336,7 +396,7 @@ index fd4e98cd536e9027753130b32f468a9a3d27c10a..b5bdb60b5ca4d46630fb2c109975150f
                    nativeToolType={item.toolType}
                    arguments={item.data}
 diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
-index 90917756137aa5ae98b11e414d146d596aebd0bb..6bb8105197ff1893a73fc3d4992e6a622157b609 100644
+index dc7284b69e2c2a0d788c5c1a2c614220cf12ce51..82ab00d60ec4d86f9036665cf47bc44101e5a08c 100644
 --- a/web/src/components/chat/Transcript.tsx
 +++ b/web/src/components/chat/Transcript.tsx
 @@ -9,6 +9,7 @@ import {
@@ -355,7 +415,7 @@ index 90917756137aa5ae98b11e414d146d596aebd0bb..6bb8105197ff1893a73fc3d4992e6a62
  
  export interface TranscriptProps {
    /** Ref callback for the conversation wrapper element (SelectionPopup scope +
-@@ -1054,7 +1056,16 @@ export function pinUntilSettled(
+@@ -1064,7 +1066,16 @@ export function pinUntilSettled(
    return finish;
  }
  

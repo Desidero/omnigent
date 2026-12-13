@@ -20,15 +20,17 @@ Not upstream yet: proposed from fix/reconnect-keeps-history; drop this copy once
 Docs: none (fix: a reconnect no longer drops the history the reader is reading; no setting)
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- web/src/components/chat/Transcript.tsx |  2 ++
- web/src/lib/readerPlace.ts             | 15 ++++++++++
- web/src/store/chatStore.test.ts        | 41 ++++++++++++++++++++++++++
- web/src/store/chatStore.ts             | 24 +++++++++++++--
- 4 files changed, 79 insertions(+), 3 deletions(-)
+ web/src/components/chat/Transcript.tsx |  2 +
+ web/src/lib/readerPlace.test.ts        | 17 +++++
+ web/src/lib/readerPlace.ts             | 23 +++++++
+ web/src/store/chatStore.test.ts        | 89 ++++++++++++++++++++++++++
+ web/src/store/chatStore.ts             | 25 +++++++-
+ 5 files changed, 153 insertions(+), 3 deletions(-)
+ create mode 100644 web/src/lib/readerPlace.test.ts
  create mode 100644 web/src/lib/readerPlace.ts
 
 diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
-index 90917756137aa5ae98b11e414d146d596aebd0bb..e0fec4b925807236600a7e9d2fe40e85be74fa70 100644
+index dc7284b69e2c2a0d788c5c1a2c614220cf12ce51..a32b325cbf74c1841fa09b9a1a34f7818a8c3375 100644
 --- a/web/src/components/chat/Transcript.tsx
 +++ b/web/src/components/chat/Transcript.tsx
 @@ -29,6 +29,7 @@ import { TaskMarkersProvider } from "@/components/blocks/TaskActivityMessage";
@@ -39,7 +41,7 @@ index 90917756137aa5ae98b11e414d146d596aebd0bb..e0fec4b925807236600a7e9d2fe40e85
  import { hasCommandModifier } from "@/lib/hotkeys";
  import { isSystemUserContent, parseSystemMessage } from "@/lib/systemMessage";
  import { isTerminalCommandInput, isTextBlock, orderedTranscriptItemIds } from "@/lib/blocks";
-@@ -1920,6 +1921,7 @@ export function VirtualBubbleList({
+@@ -1930,6 +1931,7 @@ export function VirtualBubbleList({
        const bottom = scrollEl.scrollHeight - scrollEl.clientHeight;
        lastBottomPositionRef.current = bottom - top <= 2 ? { conversationId, top, bottom } : null;
        if (restoringRef.current === conversationId) return;
@@ -47,29 +49,60 @@ index 90917756137aa5ae98b11e414d146d596aebd0bb..e0fec4b925807236600a7e9d2fe40e85
        if (bottom - top <= BOTTOM_EPSILON_PX) {
          const snapshot = { atBottom: true } as const;
          latestSnapshotRef.current = { conversationId, snapshot };
+diff --git a/web/src/lib/readerPlace.test.ts b/web/src/lib/readerPlace.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..08d9ebfb66be38804a0fb5554153fc4e8efa038b
+--- /dev/null
++++ b/web/src/lib/readerPlace.test.ts
+@@ -0,0 +1,17 @@
++import { describe, expect, it } from "vitest";
++import { isReaderAwayFromEnd, noteReaderAwayFromEnd } from "./readerPlace";
++
++describe("reader place", () => {
++  it("remembers as many conversations as the transcript keeps views for", () => {
++    for (let index = 0; index < 25; index++) noteReaderAwayFromEnd(`conv_${index}`, true);
++    expect(isReaderAwayFromEnd("conv_0")).toBe(false);
++    expect(isReaderAwayFromEnd("conv_1")).toBe(true);
++    expect(isReaderAwayFromEnd("conv_24")).toBe(true);
++    // Noting a conversation again makes it the most recent.
++    noteReaderAwayFromEnd("conv_1", true);
++    noteReaderAwayFromEnd("conv_25", true);
++    expect(isReaderAwayFromEnd("conv_1")).toBe(true);
++    expect(isReaderAwayFromEnd("conv_2")).toBe(false);
++    for (let index = 0; index < 26; index++) noteReaderAwayFromEnd(`conv_${index}`, false);
++  });
++});
 diff --git a/web/src/lib/readerPlace.ts b/web/src/lib/readerPlace.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..57a73a18b5330c63cabeebca2b1de2039cae9c82
+index 0000000000000000000000000000000000000000..32f502acaeda99ffad134906e6661a3b7b7642e8
 --- /dev/null
 +++ b/web/src/lib/readerPlace.ts
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,23 @@
 +/**
 + * Conversations whose reader is away from the end of the transcript, reading
 + * older history, as the transcript last saved it (also while the conversation
 + * is in the background). Reconnect recovery reads it to keep that history.
++ * Bounded like the transcript's saved views: the oldest noted drop out.
 + */
++const MAX_REMEMBERED = 24;
 +const awayFromEnd = new Set<string>();
 +
 +export function noteReaderAwayFromEnd(conversationId: string, away: boolean): void {
-+  if (away) awayFromEnd.add(conversationId);
-+  else awayFromEnd.delete(conversationId);
++  awayFromEnd.delete(conversationId);
++  if (!away) return;
++  awayFromEnd.add(conversationId);
++  while (awayFromEnd.size > MAX_REMEMBERED) {
++    const oldest = awayFromEnd.values().next().value;
++    if (oldest === undefined) break;
++    awayFromEnd.delete(oldest);
++  }
 +}
 +
 +export function isReaderAwayFromEnd(conversationId: string): boolean {
 +  return awayFromEnd.has(conversationId);
 +}
 diff --git a/web/src/store/chatStore.test.ts b/web/src/store/chatStore.test.ts
-index 7ee9a20464b627310674ff34992b16bd7789321c..948211aacc2a37c4fa4c56b7fa97ebfe2d8994ac 100644
+index 7ee9a20464b627310674ff34992b16bd7789321c..e9c046ff6b03ca5d732932375024b791348d3220 100644
 --- a/web/src/store/chatStore.test.ts
 +++ b/web/src/store/chatStore.test.ts
 @@ -5,6 +5,7 @@ import { journalEntry, journalPage } from "@/test/journalFixtures";
@@ -80,7 +113,7 @@ index 7ee9a20464b627310674ff34992b16bd7789321c..948211aacc2a37c4fa4c56b7fa97ebfe
  import { RATE_LIMITED_WAIT_MAX_MS } from "@/lib/rateLimitedRetry";
  
  import { withUncommittedUserBubbles } from "@/components/chat/chatBubbleParts";
-@@ -11012,6 +11013,46 @@ describe("chatStore — startStreamPump reconnect loop", () => {
+@@ -11012,6 +11013,94 @@ describe("chatStore — startStreamPump reconnect loop", () => {
      await loop;
    });
  
@@ -124,11 +157,59 @@ index 7ee9a20464b627310674ff34992b16bd7789321c..948211aacc2a37c4fa4c56b7fa97ebfe
 +    await loop;
 +  });
 +
++  it("keeps loaded history when the reader leaves the end while a reconnect backfills", async () => {
++    const id = "conv_hold_late";
++    const preGap = Array.from({ length: 150 }, (_, i) => gapUser("lpre", i));
++    seedSession(id, preGap);
++    noteReaderAwayFromEnd(id, false);
++    const sinks = routeStreamOpens();
++    const controller = new AbortController();
++    useChatStore.setState({
++      conversationId: id,
++      abortController: controller,
++      blocks: itemsToBlocks(preGap),
++      loadedItemIds: preGap.map((item) => item.id),
++      hasMoreHistory: false,
++      oldestItemId: preGap[0]!.id,
++    });
++    const loop = startStreamPump(id, controller, setState, getState);
++    await drainAsync();
++    expect(sinks).toHaveLength(1);
++
++    // The reader scrolls up into loaded history once the first backfill page is in.
++    const route = fetchMock.getMockImplementation()!;
++    let itemPages = 0;
++    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
++      const url = typeof input === "string" ? input : input.toString();
++      if (url.startsWith(`/v1/sessions/${id}/items?`) && ++itemPages === 2) {
++        noteReaderAwayFromEnd(id, true);
++      }
++      return route(input, init);
++    });
++    const gap = Array.from({ length: 300 }, (_, i) => gapUser("lgap", i));
++    seedSessionItems(id, [...preGap, ...gap]);
++    sinks[0]!.error();
++    await drainAsync(10);
++    expect(sinks).toHaveLength(2);
++
++    const state = useChatStore.getState();
++    expect(state.blocks.map((b) => b.ctx.itemId)).toEqual([...preGap, ...gap].map((i) => i.id));
++    expect(state.oldestItemId).toBe(preGap[0]!.id);
++
++    noteReaderAwayFromEnd(id, false);
++    fetchMock.mockImplementation(route);
++    const last = sinks[1]!;
++    last.push("data: [DONE]\n\n");
++    last.close();
++    await drainAsync(2);
++    await loop;
++  });
++
    it("re-hydrate restores itemless blocks at their transcript time", async () => {
      const preGap = Array.from({ length: 30 }, (_, i) => gapUser("kpre", i));
      const windowItems = preGap.slice(-SESSION_HISTORY_PAGE_SIZE);
 diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
-index bcfabd7f27b6689f201d6e0aadcd7ad62b572508..789e0324db87d9afa031dc3d4c0c87b959249bcd 100644
+index bcfabd7f27b6689f201d6e0aadcd7ad62b572508..cb02942c00b1aaee2a74ab3a3dcd6b6c81fca18c 100644
 --- a/web/src/store/chatStore.ts
 +++ b/web/src/store/chatStore.ts
 @@ -43,6 +43,7 @@
@@ -154,22 +235,23 @@ index bcfabd7f27b6689f201d6e0aadcd7ad62b572508..789e0324db87d9afa031dc3d4c0c87b9
  /**
   * Launch stages are not replayed, so a launch last seen in flight takes a snapshot's
   * stage; one that settled unseen starts the runner grace a live `ready` would.
-@@ -7912,15 +7921,24 @@ async function reconcileOnReconnect(
+@@ -7912,15 +7921,25 @@ async function reconcileOnReconnect(
    let items = page.items;
    let hasMore = page.hasMore;
    let covered = !hasMore || items.some((it) => preGapIds.has(it.id));
 -  // Each page starts before the cursor returned by the prior page.
 +  // Each page starts before the cursor returned by the prior page. While the
-+  // reader is reading older history, a gap longer than the small pages
-+  // continues in older-history pages so the re-hydrate doesn't drop it.
-+  const keepsHistory = preGapIds.size > 0 && isReaderAwayFromEnd(id);
++  // reader is reading older history (asked per page: they may scroll up
++  // meanwhile), a gap longer than the small pages continues in older-history
++  // pages so the re-hydrate doesn't drop it.
++  const keepsHistory = () => preGapIds.size > 0 && isReaderAwayFromEnd(id);
    /* oxlint-disable no-await-in-loop */
 -  for (let fetched = 1; !covered && fetched < RECONNECT_BACKFILL_MAX_PAGES; fetched += 1) {
 +  for (let fetched = 1; !covered; fetched += 1) {
      const cursor = items[0]?.id;
      if (!cursor) break;
 +    const extended = fetched >= RECONNECT_BACKFILL_MAX_PAGES;
-+    if (extended && (!keepsHistory || items.length >= RECONNECT_BACKFILL_MAX_ITEMS)) break;
++    if (extended && (!keepsHistory() || items.length >= RECONNECT_BACKFILL_MAX_ITEMS)) break;
      let older: SessionItemsPage;
      try {
        older = await withReadTimeout((signal) =>
