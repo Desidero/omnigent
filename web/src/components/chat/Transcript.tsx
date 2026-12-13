@@ -41,6 +41,11 @@ import {
 } from "@/lib/renderItems";
 import { launchNoteBubble, sendableQueuedHead, useChatStore } from "@/store/chatStore";
 import { hasCommittedUserMessage, shownLaunchNote, useLaunchNoteFor } from "@/store/launchNotes";
+import {
+  type InnerAnchor,
+  captureInnerAnchor,
+  changedAboveReader,
+} from "@/components/chat/transcriptInRowAnchor";
 import { TRANSCRIPT_SCROLLBAR_DRAG_EVENT, TranscriptScrollbar } from "@/pages/TranscriptScrollbar";
 import { TurnRail, type Turn } from "@/pages/TurnRail";
 import { FloatingBannerStack, StreamBudgetBanner } from "@/components/StreamBudgetBanner";
@@ -933,6 +938,21 @@ function readerInCopy(
   const bubble = row ? bubbles[row.index] : undefined;
   return bubble?.kind === "user" && bubble.undelivered === true;
 }
+/** A row after `item` sits wholly inside the view at `offset`. */
+function laterRowFitsView(
+  item: VirtualItem,
+  offset: number,
+  instance: Virtualizer<HTMLElement, Element>,
+): boolean {
+  const viewportEnd = offset + (instance.scrollRect?.height ?? 0);
+  const measurements = instance.measurementsCache;
+  for (let index = item.index + 1; index < measurements.length; index++) {
+    const next = measurements[index];
+    if (!next || next.start >= viewportEnd) return false;
+    if (next.end <= viewportEnd) return true;
+  }
+  return false;
+}
 function bubbleIndexForItem(bubbles: readonly Bubble[], itemId: string): number {
   const index = bubbles.findIndex(
     (bubble) =>
@@ -1195,11 +1215,19 @@ export function VirtualBubbleList({
   // Which re-measures move the scroll position (the reader's view stays put):
   // rows above the reader's, never the row they read or rows below it.
   const adjustForReader = useCallback(
-    (item: VirtualItem, _delta: number, instance: Virtualizer<HTMLElement, Element>): boolean => {
+    (item: VirtualItem, delta: number, instance: Virtualizer<HTMLElement, Element>): boolean => {
       const offset = instance.scrollOffset ?? 0;
       const key = String(item.key);
       const remounted = measuringRemountRef.current;
       measuringRemountRef.current = false;
+      // What the reader reads is captured again once this batch of measurements is applied.
+      if (!captureQueuedRef.current) {
+        captureQueuedRef.current = true;
+        queueMicrotask(() => {
+          captureQueuedRef.current = false;
+          captureInRowAnchorRef.current(false);
+        });
+      }
       // 1. First measure: the estimate above the fold is corrected.
       if (!instance.itemSizeCache.has(item.key)) return item.start < offset;
       // 2. A remounted row answers from a stale cached size.
@@ -1212,19 +1240,46 @@ export function VirtualBubbleList({
         return true;
       if (item.start >= offset) return false;
       // 5. Spans the fold, with a later row fully in view: hold that row.
-      if (item.start < offset) {
-        const viewportEnd = offset + (instance.scrollRect?.height ?? 0);
-        const measurements = instance.measurementsCache;
-        for (let index = item.index + 1; index < measurements.length; index++) {
-          const next = measurements[index];
-          if (!next || next.start >= viewportEnd) break;
-          if (next.end <= viewportEnd) return true;
-        }
-      }
-      return false;
+      if (laterRowFitsView(item, offset, instance)) return true;
+      // 6. Spans the fold and fills the view: held when the change is above the
+      // reading point inside it.
+      const anchor = inRowAnchorRef.current;
+      return anchor !== null && anchor.key === key && changedAboveReader(anchor, delta);
     },
     [],
   );
+
+  // What the reader of a row filling the view is reading (rule 6), captured on
+  // scroll events and after each batch of measurements.
+  const inRowAnchorRef = useRef<InnerAnchor | null>(null);
+  const captureQueuedRef = useRef(false);
+  const captureInRowAnchorRef = useRef<(afterScroll: boolean) => void>(() => {});
+  captureInRowAnchorRef.current = (afterScroll) => {
+    const current = inRowAnchorRef.current;
+    const instance = virtualizerRef.current;
+    // A scroll event between a row's growth and its measure keeps the anchor,
+    // so the predicate still sees what moved.
+    if (afterScroll && current?.row.isConnected) {
+      const measured = instance.itemSizeCache.get(current.key);
+      const height = current.row.getBoundingClientRect().height;
+      if (measured !== undefined && Math.abs(height - measured) > 0.5) return;
+    }
+    inRowAnchorRef.current = null;
+    const wrapper = wrapperRef.current;
+    const offset = instance.scrollOffset;
+    if (!scrollEl || !wrapper || disableVirtualization || offset === null) return;
+    const item = instance.getVirtualItemForOffset(offset);
+    if (!item || item.start >= offset - 0.5 || laterRowFitsView(item, offset, instance)) return;
+    const key = String(item.key);
+    const row = wrapper.querySelector(`[data-bubble-key="${CSS.escape(key)}"]`);
+    if (row) inRowAnchorRef.current = captureInnerAnchor(key, row, scrollEl);
+  };
+  useEffect(() => {
+    if (!scrollEl || disableVirtualization) return;
+    const onScroll = () => captureInRowAnchorRef.current(true);
+    scrollEl.addEventListener("scroll", onScroll, { passive: true });
+    return () => scrollEl.removeEventListener("scroll", onScroll);
+  }, [scrollEl, disableVirtualization]);
 
   const virtualizer = useVirtualizer({
     enabled: !disableVirtualization,
