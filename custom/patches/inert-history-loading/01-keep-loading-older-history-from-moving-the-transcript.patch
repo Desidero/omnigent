@@ -14,8 +14,8 @@ list's new offset, a third move on a phone if the correction lands after
 the touch ends. A page served from memory still flashed the row for a
 frame. The slot now stays above the list for as long as older history
 remains, at a constant height, so starting or finishing a page moves
-nothing; the spinner in it shows only once a page has been loading for
-300 ms, and the status text is announced to screen readers at once.
+nothing; the spinner in it shows (and spins) only once a page has been
+loading for 300 ms, and the status text is announced to screen readers at once.
 
 The Jump-to-top pill read the direction of scroll from scrollTop deltas.
 The transcript moves scrollTop itself to keep the reader's place while
@@ -33,8 +33,8 @@ Signed-off-by: Desidero <desidero@gmail.com>
 ---
  web/src/components/chat/Transcript.tsx      |   7 +-
  web/src/components/chat/chatBubbleParts.tsx | 116 ++++++++++++---
- web/src/pages/ChatPage.historyLoad.test.tsx | 153 +++++++++++++++++++-
- 3 files changed, 251 insertions(+), 25 deletions(-)
+ web/src/pages/ChatPage.historyLoad.test.tsx | 157 +++++++++++++++++++-
+ 3 files changed, 255 insertions(+), 25 deletions(-)
 
 diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
 index fb9a9e309a4c725152cbd8b1823cbc25098092d1..d8a437b5338c5cff9141d9f61761aa9d812a89de 100644
@@ -55,7 +55,7 @@ index fb9a9e309a4c725152cbd8b1823cbc25098092d1..d8a437b5338c5cff9141d9f61761aa9d
                      bubbles={display.streamBubbles}
                      scrollEl={scroller?.el ?? null}
 diff --git a/web/src/components/chat/chatBubbleParts.tsx b/web/src/components/chat/chatBubbleParts.tsx
-index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..fa7145733cc8b7b464e3daddfb8073ad2af24cae 100644
+index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..ab12652a728b28472d3c8a816b2f783304b3ee28 100644
 --- a/web/src/components/chat/chatBubbleParts.tsx
 +++ b/web/src/components/chat/chatBubbleParts.tsx
 @@ -2189,14 +2189,36 @@ export const KeepBottomOnResize = memo(function KeepBottomOnResize() {
@@ -91,7 +91,7 @@ index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..fa7145733cc8b7b464e3daddfb8073ad
 -      <Loader2Icon className="size-4 animate-spin" aria-hidden />
 -      Loading earlier messages…
 +      <span className={cn("flex items-center gap-2", !revealed && "invisible")} aria-hidden>
-+        <Loader2Icon className="size-4 animate-spin" />
++        <Loader2Icon className={cn("size-4", revealed && "animate-spin")} />
 +        Loading earlier messages…
 +      </span>
 +      {loading && <span className="sr-only">Loading earlier messages…</span>}
@@ -213,7 +213,7 @@ index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..fa7145733cc8b7b464e3daddfb8073ad
    }, [scrollEl]);
  
 diff --git a/web/src/pages/ChatPage.historyLoad.test.tsx b/web/src/pages/ChatPage.historyLoad.test.tsx
-index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..d7616ae98757fd12091189281dd6fec7a5656f29 100644
+index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..0784d100fb4d595c01a442b43dddd6c60e9b1d05 100644
 --- a/web/src/pages/ChatPage.historyLoad.test.tsx
 +++ b/web/src/pages/ChatPage.historyLoad.test.tsx
 @@ -1,11 +1,13 @@
@@ -231,7 +231,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..d7616ae98757fd12091189281dd6fec7
    JumpToTopButton,
    KeepBottomOnResize,
    LatestTurnSpacer,
-@@ -1799,6 +1801,48 @@ describe("LatestTurnSpacer", () => {
+@@ -1799,6 +1801,52 @@ describe("LatestTurnSpacer", () => {
    });
  });
  
@@ -268,19 +268,23 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..d7616ae98757fd12091189281dd6fec7
 +    expect(spinner()).toHaveClass("invisible");
 +
 +    // A slow page shows the spinner in the same slot.
++    // The hidden icon does not animate.
++    expect(slot.querySelector(".animate-spin")).toBeNull();
 +    view.rerender(<HistoryLoadingIndicator loading />);
++    expect(slot.querySelector(".animate-spin")).toBeNull();
 +    act(() => {
 +      vi.advanceTimersByTime(HISTORY_LOADING_REVEAL_MS);
 +    });
 +    expect(screen.getByTestId("history-loading-slot")).toBe(slot);
 +    expect(spinner()).not.toHaveClass("invisible");
++    expect(slot.querySelector(".animate-spin")).not.toBeNull();
 +  });
 +});
 +
  describe("JumpToTopButton", () => {
    afterEach(() => {
      cleanup();
-@@ -1888,7 +1932,7 @@ describe("JumpToTopButton", () => {
+@@ -1888,7 +1936,7 @@ describe("JumpToTopButton", () => {
      expect(pill().className).toContain("pointer-events-none");
    });
  
@@ -289,7 +293,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..d7616ae98757fd12091189281dd6fec7
      vi.useFakeTimers();
      const { container, scroll, scroller } = makeScroller({
        scrollTop: 500,
-@@ -1901,8 +1945,9 @@ describe("JumpToTopButton", () => {
+@@ -1901,8 +1949,9 @@ describe("JumpToTopButton", () => {
      // Mount reads the initial position; no scroll yet, so the pill stays hidden.
      expect(pill().className).toContain("pointer-events-none");
  
@@ -300,7 +304,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..d7616ae98757fd12091189281dd6fec7
        metrics.scrollTop = 300;
        fireEvent.scroll(scroll);
      });
-@@ -1925,14 +1970,114 @@ describe("JumpToTopButton", () => {
+@@ -1925,14 +1974,114 @@ describe("JumpToTopButton", () => {
  
      render(<JumpToTopButton containerEl={container} scroller={scroller} hasMoreHistory={true} />);
  
