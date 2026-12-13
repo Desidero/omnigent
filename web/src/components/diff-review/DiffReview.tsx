@@ -1684,7 +1684,7 @@ export function DiffReview<A = undefined>({
   // The chat's overlay scrollbar stands in for the native one, so no gutter is reserved.
   const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null);
   const overlayScroller = useMemo(
-    () => (scrollElement ? { el: scrollElement, stopScroll: () => undefined } : null),
+    () => (scrollElement ? { el: scrollElement } : null),
     [scrollElement],
   );
   useEffect(() => () => clearTimeout(scrollbarHideTimer.current), []);

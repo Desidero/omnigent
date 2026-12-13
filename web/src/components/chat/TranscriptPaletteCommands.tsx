@@ -11,7 +11,6 @@ import {
   SplitIcon,
 } from "lucide-react";
 import { useMemo, useRef } from "react";
-import { useStickToBottomContext } from "use-stick-to-bottom";
 
 import { showToast } from "@/components/ui/toast";
 import type { UserMessageNav } from "@/hooks/useUserMessageNav";
@@ -27,6 +26,7 @@ import { useForkDialog } from "@/shell/ForkDialogContext";
 import { AVAILABLE, type PaletteCommand, unavailableBecause } from "@/store/paletteCommands";
 
 import { collectBubbleMarkdown, userBubbleCopyText } from "./chatBubbleParts";
+import { useFollowSnapshot, useTranscriptScroll } from "./transcriptFollow";
 import {
   type LatestMessageCommandId,
   latestMessageCommands,
@@ -71,7 +71,8 @@ function ConversationCommands({
   messageNav,
 }: TranscriptPaletteCommandsProps) {
   const fork = useForkDialog();
-  const { isAtBottom, scrollToBottom } = useStickToBottomContext();
+  const follow = useTranscriptScroll()?.follow ?? null;
+  const { showJumpToLatest } = useFollowSnapshot(follow);
   const latest = latestMessages(bubbles);
   const commands = latestMessageCommands({
     latest,
@@ -149,13 +150,13 @@ function ConversationCommands({
         label: SCROLL_TO_NEWEST_LABEL,
         icon: ArrowDownIcon,
         keywords: ["bottom", "end", "latest", "jump"],
-        availability: isAtBottom ? unavailableBecause(AT_NEWEST_MESSAGE) : AVAILABLE,
+        availability: showJumpToLatest ? AVAILABLE : unavailableBecause(AT_NEWEST_MESSAGE),
         // As the transcript's arrow button scrolls.
-        run: () => void scrollToBottom("instant"),
+        run: () => follow?.jumpToLatest(),
       },
     ],
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the signature covers `commands`.
-    [conversationId, signature, isAtBottom, scrollToBottom, hasMessageNav],
+    [conversationId, signature, showJumpToLatest, follow, hasMessageNav],
   );
   useQuickPickPaletteCommands(
     `conversation:${conversationId}`,
