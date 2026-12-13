@@ -1,7 +1,7 @@
 # transcript-hold-position
 
 Needs: none
-Covers: a901d4f4e88f652a
+Covers: b319d38114d814e4
 
 Scrolled up in a transcript, you keep your place while rows above you change
 height: a reply still streaming, a tool group settling, an image loading,
@@ -24,7 +24,7 @@ an iPhone, waits until the touch has ended.
 - The hold is the only in-list correction: react-virtual's own per-row scroll adjustment stays off for the whole life of the list, so no height change is counted twice; content above the list (loading slot, header) moves the scroll offset through the same path, so it also waits for a touch to settle.
 - A row that a history page renamed is held by its bottom edge for that page only; a row re-keyed with the same content moves nothing.
 - Undelivered copies are not held while any other row is mounted (they can stay at the top across a page); when they were the only rows, they are held only across a page that lands above them, as upstream does.
-- Inside a row taller than the view (no row fits it), what is at the viewport's top stays put when something above it in the same row (an image, a diagram, a fold) changes height; within a block of text the anchor is the text the reader is in, measured whole, so an inline image above the reading point counts and one below does not.
+- Inside a row taller than the view (no row fits it), what is at the viewport's top stays put when something above it in the same row (an image, a diagram, a fold) changes height; within a block of text the anchor is the text the reader is in, measured whole, so an inline image above the reading point counts and one below does not; a decoration that spans content (a fold's guide line) is never the anchor.
 - Nothing is held in a switched-to conversation's first commit (the viewport handoff places it) or while the mount-time restore pins, except a history page landing during the restore, which is held in its commit as upstream holds it; the restore then pins to where that hold put the reader, and finds its saved row by raw offset and the key it renders under, even after a page renamed it.
 - The bottom restore of an opened conversation ends at the reader's first wheel, touch, pointer or key, as the mid-history restore does; both also end at a drag of the transcript's scrollbar thumb.
 - Unchanged from upstream: follow-tail at the bottom, the lock release and synchronous row measurement when a history page is prepended, and native-find mode.
@@ -40,3 +40,4 @@ an iPhone, waits until the touch has ended.
 - `web/src/components/chat/Transcript.virtualList.test.tsx` ("holds the row under the reader while rows above it change height", "holds the reader's row when it has left the rendered window", "lands a hold write the browser clamped once the list has grown", "adds a second hold to one the browser clamped before the list grew")
 - `web/src/components/chat/Transcript.windowing.test.tsx` ("holding the reader's place with the real virtualizer")
 - `web/src/components/chat/Transcript.scrollRestore.test.ts` ("transcript read-position hold", "inner anchor inside a row taller than the view")
+- `web/src/components/blocks/BlockRenderer.test.tsx` ("anchors a reader inside an open fold to the work they read, not the fold's guide line")
