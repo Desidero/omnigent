@@ -120,7 +120,15 @@ const ROW = 200;
 vi.mock("@tanstack/react-virtual", async (importOriginal) => ({
   measureElement: (await importOriginal<typeof ReactVirtualModule>()).measureElement,
   useVirtualizer: vi.fn(
-    ({ count, getItemKey }: { count: number; getItemKey?: (i: number) => unknown }) => {
+    ({
+      count,
+      getItemKey,
+      getScrollElement,
+    }: {
+      count: number;
+      getItemKey?: (i: number) => unknown;
+      getScrollElement?: () => Element | null;
+    }) => {
       const items = Array.from({ length: count }, (_, index) => ({
         index,
         key: getItemKey ? getItemKey(index) : index,
@@ -135,6 +143,16 @@ vi.mock("@tanstack/react-virtual", async (importOriginal) => ({
         measure: () => {},
         measureElement: () => {},
         scrollToIndex: () => {},
+        scrollToEnd: (options?: { onSettled?: (reached: boolean) => void }) => {
+          const el = getScrollElement?.();
+          if (el) el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+          // Like the library, the command settles after its write is read back.
+          const onSettled = options?.onSettled;
+          if (onSettled) queueMicrotask(() => onSettled(true));
+        },
+        cancelScroll: () => {},
+        options: {},
+        setOptions: () => {},
         getVirtualItemForOffset: (offset: number) =>
           items[Math.max(0, Math.min(Math.floor(offset / ROW), count - 1))],
         getOffsetForIndex: (index: number) => [index * ROW, "start"] as const,

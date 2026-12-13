@@ -128,7 +128,7 @@ import {
   ConversationScopeContext,
   useScopedConversationId,
 } from "@/components/chat/conversationScope";
-import { useStickToBottomContext } from "use-stick-to-bottom";
+import { type ConversationScroller, useTranscriptScroll } from "@/components/chat/transcriptFollow";
 import { isSessionScopedDecision, showsRoutingDecisionChip } from "@/lib/routingDecision";
 import { useWorkingLabelTick } from "@/hooks/useWorkingLabelTick";
 import { useForkDialog } from "@/shell/ForkDialogContext";
@@ -2038,107 +2038,6 @@ function AssistantBubble({
 // Scroll helpers — rendered inside <Conversation> / as its siblings.
 // ---------------------------------------------------------------------------
 
-/**
- * Forces the conversation back to the bottom when this client submits a new
- * message.
- */
-export function ScrollToBottomOnSend({ nonce }: { nonce: number }) {
-  const { scrollToBottom } = useStickToBottomContext();
-
-  useLayoutEffect(() => {
-    if (nonce === 0) return;
-    scrollToBottom("instant");
-    requestAnimationFrame(() => scrollToBottom("instant"));
-  }, [nonce, scrollToBottom]);
-
-  return null;
-}
-
-const POINTER_STATE_EVENTS = ["pointerdown", "pointerup", "pointercancel"] as const;
-
-/** Keep bottom-locked readers pinned when the viewport or the transcript changes height. */
-export const KeepBottomOnResize = memo(function KeepBottomOnResize() {
-  const ctx = useStickToBottomContext() as ReturnType<typeof useStickToBottomContext> & {
-    scrollRef?: React.RefObject<HTMLElement>;
-  };
-  const scrollRef = ctx.scrollRef;
-  const contentRef = ctx.contentRef;
-  const state = ctx.state;
-  const scrollToBottom = ctx.scrollToBottom;
-
-  useEffect(() => {
-    const el = scrollRef?.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    let clientHeight = el.clientHeight;
-    let scrollHeight = el.scrollHeight;
-    // At the end of the last observed layout or the current one: a pin's own scroll
-    // event can arrive after the next line grew the transcript, and a shrink's
-    // clamp before its resize callback.
-    const isAtEnd = () => {
-      const end = Math.min(scrollHeight - clientHeight, el.scrollHeight - el.clientHeight);
-      return end - el.scrollTop <= 1;
-    };
-    let wasBottomLocked = state.isAtBottom && !state.escapedFromLock && isAtEnd();
-    let pointerDown = false;
-    let frame: number | null = null;
-    const onScroll = () => {
-      wasBottomLocked = isAtEnd();
-    };
-    const onPointer = (event: Event) => {
-      pointerDown = event.type === "pointerdown";
-    };
-    // Like the library, hold still while the reader drags a selection in the transcript.
-    const isSelecting = () => {
-      const selection = document.getSelection();
-      if (!pointerDown || !selection || selection.isCollapsed) return false;
-      const common = selection.getRangeAt(0).commonAncestorContainer;
-      return common.contains(el) || el.contains(common);
-    };
-    const observer = new ResizeObserver(() => {
-      const viewportResized = el.clientHeight !== clientHeight;
-      const contentGrew = el.scrollHeight > scrollHeight;
-      clientHeight = el.clientHeight;
-      scrollHeight = el.scrollHeight;
-      // Rechecked by the follow-up frame: the reader may scroll away or start selecting first.
-      const shouldPin = () =>
-        wasBottomLocked &&
-        !isSelecting() &&
-        (viewportResized || (contentGrew && state.isAtBottom && !state.escapedFromLock));
-      if (!shouldPin()) return;
-      // Gecko delivers this callback before the frame paints, but the
-      // library's scrollToBottom always lands a frame later (it defers
-      // through a rAF promise), so the resize paints with the transcript
-      // off its end before the follow-up pin snaps it back — a visible
-      // bounce on every wrapped composer or streamed line. Pin synchronously here
-      // first; the async pins below stay as a safety net for engines that
-      // deliver the callback after paint. Target the library's park
-      // position (one pixel short) so the settle is identical whether our
-      // write or the library's lands last.
-      el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 1);
-      scrollToBottom("instant");
-      if (frame !== null) cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => {
-        frame = null;
-        if (!shouldPin()) return;
-        el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 1);
-        scrollToBottom("instant");
-      });
-    });
-    el.addEventListener("scroll", onScroll, { passive: true });
-    for (const type of POINTER_STATE_EVENTS) document.addEventListener(type, onPointer, true);
-    observer.observe(el);
-    if (contentRef.current) observer.observe(contentRef.current);
-    return () => {
-      el.removeEventListener("scroll", onScroll);
-      for (const type of POINTER_STATE_EVENTS) document.removeEventListener(type, onPointer, true);
-      observer.disconnect();
-      if (frame !== null) cancelAnimationFrame(frame);
-    };
-  }, [scrollRef, contentRef, scrollToBottom, state]);
-
-  return null;
-});
-
 export function HistoryLoadingIndicator() {
   return (
     <div
@@ -2216,11 +2115,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
    */
   rowCount: number;
 }) {
-  // useStickToBottomContext exposes scrollRef in the runtime context even though
-  // the public TS types only declare isAtBottom and scrollToBottom. Cast to it.
-  const ctx = useStickToBottomContext() as ReturnType<typeof useStickToBottomContext> & {
-    scrollRef: React.RefObject<HTMLElement>;
-  };
+  const contextScrollEl = useTranscriptScroll()?.el ?? null;
   const historyGeneration = useChatStore((s) => s.historyGeneration);
   const loadingMoreHistory = useChatStore((s) => s.loadingMoreHistory);
   // A successful page updates this cursor in the same store transaction that
@@ -2233,7 +2128,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
   // The reader's unserved request for older history. Armed only by input —
   // wheel, touch, keyboard, or a scrollbar drag — and consumed by the fetch it
   // triggers. Movement alone is not intent: the
-  // virtualizer, the bottom lock, and native anchoring all move scrollTop
+  // virtualizer, the follow pin, and native anchoring all move scrollTop
   // upward while a page settles, and reading those as gestures paged the whole
   // transcript in with the reader's hands off the trackpad.
   const scrolledUpRef = useRef(false);
@@ -2266,7 +2161,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
   // by this component. Writing scrollTop here instead used to interrupt the
   // reader's gesture.
   useLayoutEffect(() => {
-    const el = scrollElement ?? ctx.scrollRef?.current;
+    const el = scrollElement ?? contextScrollEl;
     if (!el) return;
     const noteUpwardGesture = (seekPages: number, viaTouch = false) => {
       touchArmedRef.current = viaTouch;
@@ -2283,7 +2178,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
       scrolledUpRef.current = false;
       seekBaseRowsRef.current = null;
     };
-    // Scroll movement alone is never intent: the virtualizer, the bottom lock,
+    // Scroll movement alone is never intent: the virtualizer, the follow pin,
     // and the transcript's own hold all move scrollTop while a page settles. It
     // only re-evaluates an already armed request against the threshold.
     const handleScroll = () => {
@@ -2393,12 +2288,12 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
       doc.removeEventListener("focusin", handleFocusIn);
       doc.removeEventListener("keydown", handleKeyDown);
     };
-  }, [ctx.scrollRef, scrollElement]);
+  }, [contextScrollEl, scrollElement]);
 
   // The single paging effect. Re-evaluated on reader input, scroll movement, and
   // a changed oldest item (a settled prepend, even a height-neutral one).
   useLayoutEffect(() => {
-    const el = scrollElement ?? ctx.scrollRef?.current;
+    const el = scrollElement ?? contextScrollEl;
     if (!el) return;
 
     const generationChanged = generationRef.current !== historyGeneration;
@@ -2470,7 +2365,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
     seekPagesLeftRef.current -= 1;
     void state.loadMoreHistory();
   }, [
-    ctx.scrollRef,
+    contextScrollEl,
     historyGeneration,
     loadingMoreHistory,
     oldestItemId,
@@ -2533,9 +2428,7 @@ export function LatestTurnSpacer({
   measureRef?: React.RefObject<(() => void) | null>;
   remeasureNonce?: number;
 } = {}) {
-  const ctx = useStickToBottomContext() as ReturnType<typeof useStickToBottomContext> & {
-    scrollRef: React.RefObject<HTMLElement>;
-  };
+  const contextScrollEl = useTranscriptScroll()?.el ?? null;
   const storeBlockCount = useChatStore((s) => s.blocks.length);
   const blockCount = blockCountProp ?? storeBlockCount;
   const spacerRef = useRef<HTMLDivElement>(null);
@@ -2611,7 +2504,7 @@ export function LatestTurnSpacer({
   }
 
   const measure = useCallback(() => {
-    const scrollEl = scrollElement ?? ctx.scrollRef?.current;
+    const scrollEl = scrollElement ?? contextScrollEl;
     const spacerEl = spacerRef.current;
     if (!scrollEl || !spacerEl) return;
     if (initialAnchorRef.current === undefined) {
@@ -2730,7 +2623,7 @@ export function LatestTurnSpacer({
     );
     const current = Number.parseFloat(spacerEl.style.height) || 0;
     if (Math.abs(current - next) >= 1) spacerEl.style.height = `${next}px`;
-  }, [ctx.scrollRef, hasCommittedAnchorProp, scrollElement, topGapPx]);
+  }, [contextScrollEl, hasCommittedAnchorProp, scrollElement, topGapPx]);
 
   // A block-count change shifts content; force past the same-node skip. The
   // range nonce (scroll) does NOT force — the guard skips it when the anchor
@@ -2760,7 +2653,7 @@ export function LatestTurnSpacer({
   }, [measure, measureRef]);
 
   useLayoutEffect(() => {
-    const scrollEl = scrollElement ?? ctx.scrollRef?.current;
+    const scrollEl = scrollElement ?? contextScrollEl;
     const contentEl = spacerRef.current?.parentElement;
     if (!scrollEl || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => {
@@ -2770,7 +2663,7 @@ export function LatestTurnSpacer({
     observer.observe(scrollEl); // viewport (clientHeight) changes
     if (contentEl) observer.observe(contentEl); // streaming / reflow growth
     return () => observer.disconnect();
-  }, [ctx.scrollRef, measure, scrollElement]);
+  }, [contextScrollEl, measure, scrollElement]);
 
   // Cancel any pending capture-retry frame when the surface unmounts.
   useEffect(() => () => cancelAnimationFrame(captureFrameRef.current), []);
@@ -2779,48 +2672,12 @@ export function LatestTurnSpacer({
 }
 
 /**
- * The conversation's scroll container plus the minimal StickToBottom controls
- * the JumpToTopButton needs to override the library's bottom-lock.
- */
-export interface ConversationScroller {
-  el: HTMLElement;
-  state: { isAtBottom: boolean; escapedFromLock: boolean };
-  stopScroll: () => void;
-}
-
-/**
- * Lifts the StickToBottom scroll container (and lock controls) out of the
- * context so a sibling rendered *outside* `<Conversation>` can still read and
- * drive it. Renders nothing.
- */
-export function ConversationScrollRefBridge({
-  onScroller,
-}: {
-  onScroller: (s: ConversationScroller | null) => void;
-}) {
-  const ctx = useStickToBottomContext() as ReturnType<typeof useStickToBottomContext> & {
-    scrollRef: React.RefObject<HTMLElement>;
-    state: ConversationScroller["state"];
-    stopScroll: () => void;
-  };
-  // Before paint: the virtualized transcript renders no rows until it has the
-  // scroll element, so handing it over later paints a newly opened session blank.
-  // Render this after StickToBottom.Content so its scrollRef is attached by now.
-  useLayoutEffect(() => {
-    const el = ctx.scrollRef?.current ?? null;
-    onScroller(el ? { el, state: ctx.state, stopScroll: ctx.stopScroll } : null);
-    return () => onScroller(null);
-  }, [ctx.scrollRef, ctx.state, ctx.stopScroll, onScroller]);
-  return null;
-}
-
-/**
  * Hover-revealed "Jump to top" pill. Hovering near the top edge surfaces a pill
  * at the fade border; clicking it pages in every older history block and then
  * scrolls to the very first message.
  *
  * @param containerEl - The conversation wrapper; hover/anchor reference.
- * @param scroller - Scroll container + lock controls (ConversationScrollRefBridge).
+ * @param scroller - Scroll container and its follow controller.
  * @param hasMoreHistory - Whether older messages exist before the loaded window.
  */
 export const JumpToTopButton = memo(function JumpToTopButton({
@@ -2898,34 +2755,35 @@ export const JumpToTopButton = memo(function JumpToTopButton({
 
   const jumpToTop = useCallback(async () => {
     if (!scroller) return;
-    const { el, state, stopScroll } = scroller;
+    const { el, follow } = scroller;
     const nextFrame = () =>
       new Promise<void>((resolve) => {
         requestAnimationFrame(() => resolve());
       });
     setJumping(true);
+    const conversationId = useChatStore.getState().conversationId;
+    // A send, Jump to latest or another conversation since supersedes this jump for good.
+    let stopped = false;
+    const unsubscribe = follow.subscribe(() => {
+      if (follow.following) stopped = true;
+    });
+    const superseded = () =>
+      (stopped ||= useChatStore.getState().conversationId !== conversationId);
     try {
-      // Release StickToBottom's bottom-lock so prepend-driven scrolls bail
-      // instead of yanking the view back to the bottom.
-      stopScroll();
-      state.isAtBottom = false;
-      state.escapedFromLock = true;
+      // Stop following so growth from the prepends doesn't pull the view back to the end.
+      follow.detach();
 
       // Page in every older block before scrolling. loadMoreHistory serializes
       // via its own guard; the rAF wait yields a frame for the prepend to
       // commit. The iteration cap is a backstop against a server that never
       // reports done.
       /* oxlint-disable no-await-in-loop */
-      for (let i = 0; i < 1000 && useChatStore.getState().hasMoreHistory; i++) {
+      for (let i = 0; i < 1000 && useChatStore.getState().hasMoreHistory && !superseded(); i++) {
         await useChatStore.getState().loadMoreHistory();
-        // Keep the lock released — a prepend that briefly lands us near the
-        // bottom can otherwise re-arm it via the library's scroll handler.
-        state.isAtBottom = false;
-        state.escapedFromLock = true;
         await nextFrame();
       }
       // Pin to the very top, re-asserting across frames until it holds.
-      for (let i = 0, stable = 0; i < 60 && stable < 2; i++) {
+      for (let i = 0, stable = 0; i < 60 && stable < 2 && !superseded(); i++) {
         if (el.scrollTop === 0) stable += 1;
         else {
           el.scrollTop = 0;
@@ -2935,6 +2793,7 @@ export const JumpToTopButton = memo(function JumpToTopButton({
       }
       /* oxlint-enable no-await-in-loop */
     } finally {
+      unsubscribe();
       setJumping(false);
     }
   }, [scroller]);

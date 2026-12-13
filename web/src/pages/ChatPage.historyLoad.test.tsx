@@ -4,25 +4,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UserMessageBlock } from "@/lib/blocks";
 import { TRANSCRIPT_SCROLLBAR_DRAG_EVENT } from "@/pages/TranscriptScrollbar";
 import { useChatStore } from "@/store/chatStore";
-import {
-  HistoryAutoLoader,
-  JumpToTopButton,
-  KeepBottomOnResize,
-  LatestTurnSpacer,
-} from "./ChatPage";
+import { TranscriptFollow } from "@/components/chat/transcriptFollow";
+import type * as TranscriptFollowModule from "@/components/chat/transcriptFollow";
+import { HistoryAutoLoader, JumpToTopButton, LatestTurnSpacer } from "./ChatPage";
 
-const stickContext = vi.hoisted(() => ({
-  scrollRef: { current: null as HTMLElement | null },
-  contentRef: { current: null as HTMLElement | null },
-  isAtBottom: false,
-  scrollToBottom: vi.fn(),
-  state: { isAtBottom: false, escapedFromLock: true },
-  stopScroll: undefined as (() => void) | undefined,
-}));
+// The transcript's scroll element, as the conversation provides it.
+const transcriptScroll = vi.hoisted(() => ({ el: null as HTMLElement | null }));
 
-vi.mock("use-stick-to-bottom", () => ({
-  useStickToBottomContext: () => stickContext,
-}));
+vi.mock("@/components/chat/transcriptFollow", async (importOriginal) => {
+  const original = await importOriginal<typeof TranscriptFollowModule>();
+  return {
+    ...original,
+    useTranscriptScroll: () => (transcriptScroll.el ? { el: transcriptScroll.el } : null),
+  };
+});
 
 const originalLoadMoreHistory = useChatStore.getState().loadMoreHistory;
 
@@ -44,7 +39,7 @@ function userBlock(id: string, text = id): UserMessageBlock {
 /**
  * Installs mutable layout metrics on a jsdom element.
  *
- * @param el - Scroll container element used by the mocked StickToBottom context.
+ * @param el - Scroll container element the mocked transcript scroll context provides.
  * @param metrics - Mutable scroll state that the test can inspect and update.
  *     `clientHeight` defaults to 0 (jsdom default) so the viewport-fill guard
  *     stays dormant unless a test opts in.
@@ -70,313 +65,6 @@ function setScrollMetrics(
   });
 }
 
-describe("KeepBottomOnResize", () => {
-  let resize: (() => void) | null;
-  let disconnectSpy = vi.fn<() => void>();
-  let nextFrameId: number;
-  let frames: Map<number, FrameRequestCallback>;
-  let observed: Element[];
-
-  beforeEach(() => {
-    resize = null;
-    disconnectSpy.mockClear();
-    nextFrameId = 1;
-    frames = new Map();
-    observed = [];
-    stickContext.scrollRef.current = null;
-    stickContext.contentRef.current = null;
-    stickContext.isAtBottom = false;
-    stickContext.state.isAtBottom = false;
-    stickContext.state.escapedFromLock = true;
-    stickContext.scrollToBottom.mockReset();
-
-    class StubResizeObserver {
-      constructor(callback: ResizeObserverCallback) {
-        resize = () => callback([], this as unknown as ResizeObserver);
-      }
-      observe(target: Element) {
-        observed.push(target);
-      }
-      disconnect() {
-        disconnectSpy();
-      }
-    }
-    vi.stubGlobal("ResizeObserver", StubResizeObserver);
-    vi.stubGlobal(
-      "requestAnimationFrame",
-      vi.fn((callback: FrameRequestCallback) => {
-        const id = nextFrameId++;
-        frames.set(id, callback);
-        return id;
-      }),
-    );
-    vi.stubGlobal(
-      "cancelAnimationFrame",
-      vi.fn((id: number) => {
-        frames.delete(id);
-      }),
-    );
-  });
-
-  afterEach(() => {
-    cleanup();
-    vi.unstubAllGlobals();
-    stickContext.scrollRef.current = null;
-    stickContext.contentRef.current = null;
-    stickContext.isAtBottom = false;
-    stickContext.state.isAtBottom = false;
-    stickContext.state.escapedFromLock = true;
-  });
-
-  function flushFrames() {
-    act(() => {
-      const callbacks = [...frames.values()];
-      frames.clear();
-      for (const callback of callbacks) callback(performance.now());
-    });
-  }
-
-  function makeScrollRoot(scrollTop = 1300) {
-    const metrics = { scrollTop, scrollHeight: 2000, clientHeight: 700 };
-    const scrollRoot = document.createElement("div");
-    setScrollMetrics(scrollRoot, metrics);
-    stickContext.scrollRef.current = scrollRoot;
-    return { metrics, scrollRoot };
-  }
-
-  it("keeps a bottom-locked transcript pinned after its viewport shrinks", () => {
-    const { metrics } = makeScrollRoot();
-    stickContext.isAtBottom = true;
-    stickContext.state.isAtBottom = true;
-    stickContext.state.escapedFromLock = false;
-    render(<KeepBottomOnResize />);
-
-    metrics.clientHeight = 650;
-    act(() => resize?.());
-
-    expect(stickContext.scrollToBottom).toHaveBeenCalledOnce();
-    expect(stickContext.scrollToBottom).toHaveBeenCalledWith("instant");
-    expect(frames.size).toBe(1);
-
-    flushFrames();
-    expect(stickContext.scrollToBottom).toHaveBeenCalledTimes(2);
-  });
-
-  it("leaves an escaped reader anchored by the browser", () => {
-    const { metrics } = makeScrollRoot(800);
-    render(<KeepBottomOnResize />);
-
-    metrics.clientHeight = 650;
-    act(() => resize?.());
-
-    expect(stickContext.scrollToBottom).not.toHaveBeenCalled();
-    expect(frames.size).toBe(0);
-    expect(metrics.scrollTop).toBe(800);
-  });
-
-  it("ignores the public near-bottom alias when the live lock is escaped", () => {
-    const { metrics } = makeScrollRoot(1250);
-    stickContext.isAtBottom = true;
-    stickContext.state.isAtBottom = false;
-    stickContext.state.escapedFromLock = true;
-    render(<KeepBottomOnResize />);
-
-    metrics.clientHeight = 650;
-    act(() => resize?.());
-
-    expect(stickContext.scrollToBottom).not.toHaveBeenCalled();
-    expect(frames.size).toBe(0);
-    expect(metrics.scrollTop).toBe(1250);
-  });
-
-  it("keeps a user escape after a same-resize library reclassification", () => {
-    const { metrics, scrollRoot } = makeScrollRoot();
-    stickContext.isAtBottom = true;
-    stickContext.state.isAtBottom = true;
-    stickContext.state.escapedFromLock = false;
-    render(<KeepBottomOnResize />);
-
-    metrics.scrollTop = 1250;
-    stickContext.state.isAtBottom = false;
-    stickContext.state.escapedFromLock = true;
-    fireEvent.scroll(scrollRoot);
-
-    stickContext.state.isAtBottom = true;
-    stickContext.state.escapedFromLock = false;
-    metrics.clientHeight = 650;
-    act(() => resize?.());
-
-    expect(stickContext.scrollToBottom).not.toHaveBeenCalled();
-    expect(frames.size).toBe(0);
-    expect(metrics.scrollTop).toBe(1250);
-  });
-
-  it("pins a following reader in the frame the transcript grows", () => {
-    const { metrics, scrollRoot } = makeScrollRoot();
-    const content = document.createElement("div");
-    stickContext.contentRef.current = content;
-    stickContext.state.isAtBottom = true;
-    stickContext.state.escapedFromLock = false;
-    render(<KeepBottomOnResize />);
-    expect(observed).toEqual([scrollRoot, content]);
-
-    metrics.scrollHeight = 2021;
-    act(() => resize?.());
-
-    expect(metrics.scrollTop).toBe(1320);
-    expect(stickContext.scrollToBottom).toHaveBeenCalledWith("instant");
-
-    // The pin's own scroll event arrives after the next line already grew the transcript.
-    metrics.scrollHeight = 2042;
-    fireEvent.scroll(scrollRoot);
-    act(() => resize?.());
-    expect(metrics.scrollTop).toBe(1341);
-
-    // A scroll up before the follow-up frame runs is kept.
-    metrics.scrollTop = 1100;
-    fireEvent.scroll(scrollRoot);
-    flushFrames();
-    expect(metrics.scrollTop).toBe(1100);
-  });
-
-  it("keeps following after a shrink clamps the reader before its resize callback", () => {
-    const { metrics, scrollRoot } = makeScrollRoot();
-    stickContext.state.isAtBottom = true;
-    stickContext.state.escapedFromLock = false;
-    render(<KeepBottomOnResize />);
-
-    metrics.scrollHeight = 1950;
-    metrics.scrollTop = 1250;
-    fireEvent.scroll(scrollRoot);
-    act(() => resize?.());
-    metrics.scrollHeight = 1971;
-    act(() => resize?.());
-
-    expect(metrics.scrollTop).toBe(1270);
-  });
-
-  it.each([
-    { change: "the transcript grows", scrollHeight: 2021, clientHeight: 700, scrollTop: 1100 },
-    // Both layouts end at 1300, so the reader is 50px above either end.
-    {
-      change: "the transcript grows as the viewport expands",
-      scrollHeight: 2100,
-      clientHeight: 800,
-      scrollTop: 1250,
-    },
-  ])(
-    "leaves the reader alone once they scroll up, before the library notices, as $change",
-    ({ scrollHeight, clientHeight, scrollTop }) => {
-      const { metrics, scrollRoot } = makeScrollRoot();
-      stickContext.state.isAtBottom = true;
-      stickContext.state.escapedFromLock = false;
-      render(<KeepBottomOnResize />);
-
-      metrics.scrollHeight = scrollHeight;
-      metrics.clientHeight = clientHeight;
-      metrics.scrollTop = scrollTop;
-      fireEvent.scroll(scrollRoot);
-      act(() => resize?.());
-
-      expect(stickContext.scrollToBottom).not.toHaveBeenCalled();
-      expect(metrics.scrollTop).toBe(scrollTop);
-    },
-  );
-
-  it("leaves transcript growth alone once the library releases a reader at the end", () => {
-    const { metrics } = makeScrollRoot();
-    stickContext.state.isAtBottom = true;
-    stickContext.state.escapedFromLock = false;
-    render(<KeepBottomOnResize />);
-
-    metrics.scrollHeight = 2021;
-    act(() => resize?.());
-    expect(metrics.scrollTop).toBe(1320);
-
-    // A wheel up releases the lock before any scroll event moves the reader:
-    // neither the pending follow-up frame nor the next line moves the view.
-    stickContext.state.isAtBottom = false;
-    stickContext.state.escapedFromLock = true;
-    metrics.scrollHeight = 2042;
-    flushFrames();
-    act(() => resize?.());
-
-    expect(stickContext.scrollToBottom).toHaveBeenCalledOnce();
-    expect(frames.size).toBe(0);
-    expect(metrics.scrollTop).toBe(1320);
-  });
-
-  it("holds still while the reader drags a selection in the transcript", () => {
-    const { metrics, scrollRoot } = makeScrollRoot();
-    scrollRoot.textContent = "streamed reply";
-    document.body.append(scrollRoot);
-    document.getSelection()!.selectAllChildren(scrollRoot);
-    stickContext.state.isAtBottom = true;
-    stickContext.state.escapedFromLock = false;
-    try {
-      render(<KeepBottomOnResize />);
-
-      fireEvent.pointerDown(scrollRoot);
-      metrics.scrollHeight = 2021;
-      act(() => resize?.());
-      metrics.clientHeight = 650;
-      act(() => resize?.());
-      expect(stickContext.scrollToBottom).not.toHaveBeenCalled();
-      expect(metrics.scrollTop).toBe(1300);
-
-      // A finished selection stays in place but no longer holds the view.
-      fireEvent.pointerUp(scrollRoot);
-      metrics.scrollHeight = 2042;
-      act(() => resize?.());
-      expect(metrics.scrollTop).toBe(1391);
-
-      // A drag that starts before the follow-up frame runs holds that frame too.
-      fireEvent.pointerDown(scrollRoot);
-      metrics.scrollHeight = 2063;
-      flushFrames();
-      expect(metrics.scrollTop).toBe(1391);
-    } finally {
-      document.getSelection()!.removeAllRanges();
-      scrollRoot.remove();
-    }
-  });
-
-  it("disconnects the observer, removes its listeners and cancels a queued follow-up frame", () => {
-    const { metrics } = makeScrollRoot();
-    stickContext.isAtBottom = true;
-    stickContext.state.isAtBottom = true;
-    stickContext.state.escapedFromLock = false;
-    const addListener = vi.spyOn(document, "addEventListener");
-    const removeListener = vi.spyOn(document, "removeEventListener");
-    try {
-      const { unmount } = render(<KeepBottomOnResize />);
-
-      metrics.clientHeight = 650;
-      act(() => resize?.());
-      expect(frames.size).toBe(1);
-
-      unmount();
-
-      expect(disconnectSpy).toHaveBeenCalledOnce();
-      expect(cancelAnimationFrame).toHaveBeenCalled();
-      expect(frames.size).toBe(0);
-      const pointerListeners = addListener.mock.calls.filter(([type]) =>
-        type.startsWith("pointer"),
-      );
-      expect(pointerListeners.map(([type]) => type)).toEqual([
-        "pointerdown",
-        "pointerup",
-        "pointercancel",
-      ]);
-      for (const [type, listener, options] of pointerListeners)
-        expect(removeListener).toHaveBeenCalledWith(type, listener, options);
-    } finally {
-      addListener.mockRestore();
-      removeListener.mockRestore();
-    }
-  });
-});
-
 /**
  * A finger drag up on *el*: arms paging, lifts, and lets the pane settle.
  *
@@ -397,7 +85,7 @@ describe("HistoryAutoLoader", () => {
   beforeEach(() => {
     // A touch-armed page schedules a settle timer before it fetches.
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    stickContext.scrollRef.current = null;
+    transcriptScroll.el = null;
     useChatStore.setState({
       blocks: [userBlock("user_1"), userBlock("user_2")],
       conversationId: "session-1",
@@ -433,7 +121,7 @@ describe("HistoryAutoLoader", () => {
     const scrollRoot = document.createElement("div");
     const metrics = { scrollTop: 500, scrollHeight: 100 };
     setScrollMetrics(scrollRoot, metrics);
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     render(<HistoryAutoLoader rowCount={1} />);
     // Wheel up near the top to trigger an older-history fetch.
@@ -460,7 +148,7 @@ describe("HistoryAutoLoader", () => {
     const scrollRoot = document.createElement("div");
     const metrics = { scrollTop: 500, scrollHeight: 1000 };
     setScrollMetrics(scrollRoot, metrics);
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     render(<HistoryAutoLoader rowCount={1} />);
     fireEvent.wheel(scrollRoot, { deltaY: -120 });
@@ -486,7 +174,7 @@ describe("HistoryAutoLoader", () => {
     const scrollRoot = document.createElement("div");
     const metrics = { scrollTop: 500, scrollHeight: 1000 };
     setScrollMetrics(scrollRoot, metrics);
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
     const loadMoreHistory = vi.fn(async () => {
       // The loading skeleton prepends 100px before the request settles.
       metrics.scrollHeight = 1100;
@@ -522,7 +210,7 @@ describe("HistoryAutoLoader", () => {
     const scrollRoot = document.createElement("div");
     const metrics = { scrollTop: 500, scrollHeight: 100 };
     setScrollMetrics(scrollRoot, metrics);
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     render(<HistoryAutoLoader rowCount={1} />);
     fireEvent.wheel(scrollRoot, { deltaY: -120 });
@@ -541,7 +229,7 @@ describe("HistoryAutoLoader", () => {
     const scrollRoot = document.createElement("div");
     const metrics = { scrollTop: 9000, scrollHeight: 20000, clientHeight: 2000 };
     setScrollMetrics(scrollRoot, metrics);
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     render(<HistoryAutoLoader rowCount={1} />);
     // 2.5 viewports = 5000px. Still outside it on a tall pane.
@@ -563,7 +251,7 @@ describe("HistoryAutoLoader", () => {
     const scrollRoot = document.createElement("div");
     const metrics = { scrollTop: 600, scrollHeight: 1000 };
     setScrollMetrics(scrollRoot, metrics);
-    stickContext.scrollRef.current = null;
+    transcriptScroll.el = null;
 
     function DeferredScroller() {
       const [scrollElement, setScrollElement] = useState<HTMLElement | null>(null);
@@ -592,7 +280,7 @@ describe("HistoryAutoLoader", () => {
     });
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 600, scrollHeight: 1000, clientHeight: 500 });
-    stickContext.scrollRef.current = null;
+    transcriptScroll.el = null;
 
     function DeferredScroller() {
       const [scrollElement, setScrollElement] = useState<HTMLElement | null>(null);
@@ -617,7 +305,7 @@ describe("HistoryAutoLoader", () => {
     const scrollRoot = document.createElement("div");
     const metrics = { scrollTop: 500, scrollHeight: 1000 };
     setScrollMetrics(scrollRoot, metrics);
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     render(<HistoryAutoLoader rowCount={1} />);
     fireEvent.wheel(scrollRoot, { deltaY: -120 });
@@ -656,7 +344,7 @@ describe("HistoryAutoLoader", () => {
     // Parked well clear of the top threshold: nothing the reader did asks
     // for older history.
     setScrollMetrics(scrollRoot, { scrollTop: 2000, scrollHeight: 4000, clientHeight: 500 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     render(<HistoryAutoLoader rowCount={1} />);
 
@@ -679,10 +367,10 @@ describe("HistoryAutoLoader", () => {
     // must not fetch — the scroll below is the open's own scroll-to-bottom.
     const metrics = { scrollTop: 0, scrollHeight: 900, clientHeight: 800 };
     setScrollMetrics(scrollRoot, metrics);
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     render(<HistoryAutoLoader rowCount={1} />);
-    metrics.scrollTop = 100; // downward: stick-to-bottom settling the view
+    metrics.scrollTop = 100; // downward: a follow pin settling the view
     fireEvent.scroll(scrollRoot);
 
     expect(loadMoreHistory).not.toHaveBeenCalled();
@@ -708,7 +396,7 @@ describe("HistoryAutoLoader", () => {
     // movement-only rule would strand older history behind a gesture the pane
     // is physically unable to report.
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 400, clientHeight: 900 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     render(<HistoryAutoLoader rowCount={1} />);
     expect(loadMoreHistory).not.toHaveBeenCalled();
@@ -719,7 +407,7 @@ describe("HistoryAutoLoader", () => {
   });
 
   it("ignores an upward scroll the reader did not make", () => {
-    // A row above the viewport re-measuring, or the bottom lock letting go,
+    // A row above the viewport re-measuring, or a follow pin,
     // moves scrollTop upward with nobody touching the trackpad. Reading that
     // as a scroll-up fetched a page whose settle moved it again — page after
     // page until history ran out.
@@ -728,7 +416,7 @@ describe("HistoryAutoLoader", () => {
     const scrollRoot = document.createElement("div");
     const metrics = { scrollTop: 800, scrollHeight: 3000, clientHeight: 700 };
     setScrollMetrics(scrollRoot, metrics);
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     render(<HistoryAutoLoader rowCount={1} />);
     for (const top of [600, 400, 200]) {
@@ -753,7 +441,7 @@ describe("HistoryAutoLoader", () => {
     const scrollRoot = document.createElement("div");
     const metrics = { scrollTop: 800, scrollHeight: 3000, clientHeight: 700 };
     setScrollMetrics(scrollRoot, metrics);
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
     const drag = (direction: "up" | "down") =>
       scrollRoot.dispatchEvent(
         new CustomEvent(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, { detail: { direction } }),
@@ -787,7 +475,7 @@ describe("HistoryAutoLoader", () => {
     const scrollRoot = document.createElement("div");
     document.body.appendChild(scrollRoot);
     setScrollMetrics(scrollRoot, { scrollTop: 800, scrollHeight: 3000, clientHeight: 700 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     render(<HistoryAutoLoader rowCount={1} />);
     // Nothing points the keyboard at the transcript yet: arrowing through a
@@ -843,7 +531,7 @@ describe("HistoryAutoLoader", () => {
     useChatStore.setState({ hasMoreHistory: true, oldestItemId: "item_50", loadMoreHistory });
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 400, clientHeight: 800 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     render(<HistoryAutoLoader rowCount={1} />);
     fireEvent.wheel(scrollRoot, { deltaY: -120 });
@@ -865,7 +553,7 @@ describe("HistoryAutoLoader", () => {
     useChatStore.setState({ hasMoreHistory: true, oldestItemId: "item_999", loadMoreHistory });
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 400, clientHeight: 800 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
     const dragUp = () =>
       scrollRoot.dispatchEvent(
         new CustomEvent(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, { detail: { direction: "up" } }),
@@ -904,7 +592,7 @@ describe("HistoryAutoLoader", () => {
     useChatStore.setState({ hasMoreHistory: true, oldestItemId: "item_999", loadMoreHistory });
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 400, clientHeight: 800 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     render(<HistoryAutoLoader rowCount={1} />);
     let now = 1000;
@@ -951,7 +639,7 @@ describe("HistoryAutoLoader", () => {
     useChatStore.setState({ hasMoreHistory: true, oldestItemId: "item_999", loadMoreHistory });
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 400, clientHeight: 800 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     const { rerender } = render(<HistoryAutoLoader rowCount={1} />);
     let now = 1000;
@@ -985,7 +673,7 @@ describe("HistoryAutoLoader", () => {
     useChatStore.setState({ hasMoreHistory: true, oldestItemId: "item_50", loadMoreHistory });
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 400, clientHeight: 800 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     render(<HistoryAutoLoader rowCount={1} />);
     fireEvent.touchStart(scrollRoot, { touches: [{ clientY: 300 }] });
@@ -1009,7 +697,7 @@ describe("HistoryAutoLoader", () => {
     useChatStore.setState({ hasMoreHistory: true, oldestItemId: "item_999", loadMoreHistory });
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 400, clientHeight: 800 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     render(<HistoryAutoLoader rowCount={1} />);
     let now = 1000;
@@ -1047,7 +735,7 @@ describe("HistoryAutoLoader", () => {
     });
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 400, clientHeight: 900 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     render(<HistoryAutoLoader rowCount={1} />);
     fireEvent.wheel(scrollRoot, { deltaY: 120 });
@@ -1067,7 +755,7 @@ describe("HistoryAutoLoader", () => {
     });
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 2000, scrollHeight: 4000, clientHeight: 500 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     render(<HistoryAutoLoader rowCount={1} />);
 
@@ -1091,7 +779,7 @@ describe("HistoryAutoLoader", () => {
     });
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 100, clientHeight: 500 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     render(<HistoryAutoLoader rowCount={1} />);
 
@@ -1103,7 +791,7 @@ describe("HistoryAutoLoader", () => {
     useChatStore.setState({ loadMoreHistory });
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 100, clientHeight: 500 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     render(<HistoryAutoLoader rowCount={1} />);
 
@@ -1118,7 +806,7 @@ describe("HistoryAutoLoader", () => {
     const scrollRoot = document.createElement("div");
     // Folded tool-heavy transcript: one short screen, no scroll range.
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 400, clientHeight: 800 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     const { rerender } = render(<HistoryAutoLoader rowCount={1} />);
     fireEvent.wheel(scrollRoot, { deltaY: -120 });
@@ -1160,7 +848,7 @@ describe("HistoryAutoLoader", () => {
     useChatStore.setState({ hasMoreHistory: true, oldestItemId: "item_50", loadMoreHistory });
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 400, clientHeight: 800 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     render(<HistoryAutoLoader rowCount={1} />);
     // The pane is moving under the finger (a scroll just landed): armed, held.
@@ -1197,7 +885,7 @@ describe("HistoryAutoLoader", () => {
     useChatStore.setState({ hasMoreHistory: true, oldestItemId: "item_50", loadMoreHistory });
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 400, clientHeight: 800 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     render(<HistoryAutoLoader rowCount={1} />);
     fireEvent.touchStart(scrollRoot, { touches: [{ clientY: 300 }] });
@@ -1217,7 +905,7 @@ describe("HistoryAutoLoader", () => {
     useChatStore.setState({ hasMoreHistory: true, oldestItemId: "item_50", loadMoreHistory });
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 400, clientHeight: 800 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     render(<HistoryAutoLoader rowCount={1} />);
     fireEvent.wheel(scrollRoot, { deltaY: -120 });
@@ -1231,7 +919,7 @@ describe("HistoryAutoLoader", () => {
     useChatStore.setState({ hasMoreHistory: true, oldestItemId: "item_50", loadMoreHistory });
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 400, clientHeight: 800 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     const { rerender } = render(<HistoryAutoLoader rowCount={1} />);
     fingerDragUpAndSettle(scrollRoot);
@@ -1267,7 +955,7 @@ describe("HistoryAutoLoader", () => {
     useChatStore.setState({ hasMoreHistory: true, oldestItemId: "item_999", loadMoreHistory });
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 400, clientHeight: 800 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     render(<HistoryAutoLoader rowCount={1} />);
     fireEvent.pointerDown(scrollRoot, { pointerType: "touch" });
@@ -1294,7 +982,7 @@ describe("HistoryAutoLoader", () => {
     useChatStore.setState({ hasMoreHistory: true, oldestItemId: "item_50", loadMoreHistory });
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 400, clientHeight: 800 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     const { rerender } = render(<HistoryAutoLoader rowCount={1} />);
     fireEvent.wheel(scrollRoot, { deltaY: -120 });
@@ -1326,7 +1014,7 @@ describe("HistoryAutoLoader", () => {
 
 describe("LatestTurnSpacer", () => {
   beforeEach(() => {
-    stickContext.scrollRef.current = null;
+    transcriptScroll.el = null;
     useChatStore.setState({ blocks: [], historyGeneration: 0 });
   });
 
@@ -1384,7 +1072,7 @@ describe("LatestTurnSpacer", () => {
       scrollHeight: 0,
       clientHeight: opts.clientHeight,
     });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     if (opts.anchor === "user") {
       const anchor = document.createElement("div");
@@ -1429,7 +1117,7 @@ describe("LatestTurnSpacer", () => {
 
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 0, clientHeight: 600 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     const anchor = document.createElement("div");
     anchor.dataset.role = "user";
@@ -1536,7 +1224,7 @@ describe("LatestTurnSpacer", () => {
 
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 0, clientHeight: 600 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     const initial = document.createElement("div");
     initial.dataset.role = "user";
@@ -1581,7 +1269,7 @@ describe("LatestTurnSpacer", () => {
 
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 0, clientHeight: 500 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     const { container } = render(<LatestTurnSpacer />);
     const spacer = container.querySelector<HTMLElement>("div[aria-hidden]")!;
@@ -1619,7 +1307,7 @@ describe("LatestTurnSpacer", () => {
 
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 0, clientHeight: 600 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     const makeAnchor = (top: number) => {
       const el = document.createElement("div");
@@ -1670,7 +1358,7 @@ describe("LatestTurnSpacer", () => {
 
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 0, clientHeight: 600 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
 
     const makeAssistant = (stableId: string, top: number) => {
       const bubble = document.createElement("div");
@@ -1725,7 +1413,7 @@ describe("LatestTurnSpacer", () => {
 
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 0, clientHeight: 600 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
     // Committed anchor exists in the store, but its row hasn't mounted yet.
     useChatStore.setState({ blocks: [userBlock("initial-user")] });
 
@@ -1777,7 +1465,7 @@ describe("LatestTurnSpacer", () => {
 
     const scrollRoot = document.createElement("div");
     setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 0, clientHeight: 600 });
-    stickContext.scrollRef.current = scrollRoot;
+    transcriptScroll.el = scrollRoot;
     // A committed block that is NOT a user message and never renders an anchor.
     useChatStore.setState({
       blocks: [{ type: "reasoning", ctx: { itemId: "r1" }, text: "…" }] as never,
@@ -1819,8 +1507,8 @@ describe("JumpToTopButton", () => {
   };
 
   /**
-   * A wrapper (hover/anchor) + inner scroll container, plus a stub of the
-   * StickToBottom lock controls — mirrors the real ConversationScroller.
+   * A wrapper (hover/anchor) + inner scroll container and its follow
+   * controller — mirrors the real ConversationScroller.
    */
   function makeScroller(metrics: {
     scrollTop: number;
@@ -1831,9 +1519,7 @@ describe("JumpToTopButton", () => {
     const scroll = document.createElement("div");
     container.append(scroll);
     setScrollMetrics(scroll, metrics);
-    const state = { isAtBottom: true, escapedFromLock: false };
-    const stopScroll = vi.fn();
-    return { container, scroll, scroller: { el: scroll, state, stopScroll } };
+    return { container, scroll, scroller: { el: scroll, follow: new TranscriptFollow() } };
   }
 
   it("hides the action on mobile", () => {
@@ -1953,7 +1639,7 @@ describe("JumpToTopButton", () => {
     expect(pill().className).toContain("pointer-events-none");
   });
 
-  it("releases the bottom-lock, pages in all history, then scrolls to the top", async () => {
+  it("stops following, pages in all history, then scrolls to the top", async () => {
     const { container, scroller, scroll } = makeScroller({
       scrollTop: 500,
       scrollHeight: 1000,
@@ -1964,9 +1650,8 @@ describe("JumpToTopButton", () => {
     let calls = 0;
     const loadMoreHistory = vi.fn(async () => {
       calls += 1;
-      // Simulate the library trying to re-stick to the bottom on each prepend;
-      // jumpToTop must keep clearing the lock for the final scroll to hold.
-      scroller.state.isAtBottom = true;
+      // Paging must happen with following already off, or the growth is pinned.
+      expect(scroller.follow.following).toBe(false);
       if (calls >= 2) useChatStore.setState({ hasMoreHistory: false });
     });
     useChatStore.setState({ hasMoreHistory: true, loadMoreHistory });
@@ -1976,8 +1661,7 @@ describe("JumpToTopButton", () => {
 
     await waitFor(() => expect(useChatStore.getState().hasMoreHistory).toBe(false));
     await waitFor(() => expect(metrics.scrollTop).toBe(0));
-    expect(scroller.stopScroll).toHaveBeenCalled();
-    expect(scroller.state.isAtBottom).toBe(false);
+    expect(scroller.follow.following).toBe(false);
     expect(loadMoreHistory).toHaveBeenCalledTimes(2);
   });
 });
