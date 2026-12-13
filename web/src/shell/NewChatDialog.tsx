@@ -4,7 +4,7 @@ import {
   removeNestedSessionDraft,
 } from "@/lib/nestedSessionDrafts";
 import { PROMPT_APPEND_PARAM, SPACE_START_PARAM } from "@/spaces/host/spacePages";
-import { landingDrafts } from "./landingDrafts";
+import { landingDrafts, liveLandingDrafts } from "./landingDrafts";
 import { useSiblingSessionDestinations } from "@/hooks/useSharing";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
 import { useStableCallback } from "@/hooks/useStableCallback";
@@ -3353,6 +3353,12 @@ function NewChatLandingContent({
       }
     };
   }, [draftState, siblingSourceId]);
+
+  useEffect(() => {
+    const read = () => draftRef.current;
+    liveLandingDrafts.add(read);
+    return () => void liveLandingDrafts.delete(read);
+  }, []);
 
   const { recent, addRecent } = useRecentWorkspaces(selectedHostId);
   const { addRecentHarness } = useRecentHarnesses();

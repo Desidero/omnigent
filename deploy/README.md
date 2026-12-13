@@ -224,6 +224,53 @@ to browsers (e.g. `docker compose up` with no proxy, reached over
 plain HTTP). That's fine for a single window; put a proxy in front once
 you or your team routinely open several.
 
+## Keeping open pages working across upgrades
+
+A browser tab keeps running the web UI it loaded. After an upgrade, the
+content-hashed files under `/assets/` that its not-yet-opened panels need are
+gone from the new build, so opening one fails and the page reloads. An asset
+archive keeps earlier builds' files so those tabs keep working until they
+reload onto the new build by themselves (see
+[A server upgrade under an open page](../docs/network-resilience.md#a-server-upgrade-under-an-open-page)).
+
+Point the server at a directory that survives upgrades, with the environment
+variable or the server config file:
+
+```bash
+OMNIGENT_WEB_UI_ASSET_ARCHIVE=/data/web-ui-assets
+```
+
+```yaml
+# config.yaml
+web_ui_asset_archive: /data/web-ui-assets
+web_ui_asset_archive_keep_builds: 3   # always keep the 3 most recent builds
+web_ui_asset_archive_keep_days: 7     # and any build replaced less than 7 days ago
+```
+
+- At startup the server copies the current build's `assets/` files into
+  `<archive>/assets/` and records the build in `<archive>/builds/`. A request
+  for an `/assets/` file the current build lacks is answered from the archive
+  with the same caching. The page shell (`index.html`) always comes from the
+  current build.
+- Old builds are pruned at startup: a build is kept while it is one of the
+  `keep_builds` newest (by first start) or was replaced less than `keep_days`
+  ago, and a file is deleted only when no kept build lists it. Unchanged files are shared
+  between builds, so each build adds only what changed (a full build is about
+  30 MB).
+- The first upgrade after turning it on doesn't help: the previous build was
+  never archived.
+- Several replicas or containers need a shared archive directory to serve
+  each other's builds, which also covers a rolling upgrade where a new page
+  reaches an old replica. Servers starting together take turns through a
+  lock file in the directory. Without a shared directory, each replica serves only the builds it
+  ran itself, and a container whose directory isn't on a persistent volume
+  gains nothing.
+- Use a directory of its own. If it can't be updated (read-only, full, or
+  locked by another server for two minutes), the server logs a warning and
+  serves what it already holds; if it can't be created, the server serves
+  only the current build, as without an archive. Unset (the default),
+  nothing is written.
+
 ## Turning on space sharing
 
 Spaces (the `spaces` feature) can be shared when the server's permission

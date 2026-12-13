@@ -250,6 +250,25 @@ describe("resolveServerInfo sandbox_providers", () => {
   });
 });
 
+describe("web build id", () => {
+  it("reads the served build and drops a malformed one", async () => {
+    expect((await probe({ web_build_id: "3f9a0c2b7d1e4a56" })).web_build_id).toBe(
+      "3f9a0c2b7d1e4a56",
+    );
+    vi.resetModules();
+    expect((await probe({ web_build_id: 7 })).web_build_id).toBeNull();
+  });
+
+  it("re-reads on refresh while the cached copy is fresh", async () => {
+    fetchMock.mockResolvedValueOnce(mockJsonResponse({ web_build_id: "old" }));
+    fetchMock.mockResolvedValueOnce(mockJsonResponse({ web_build_id: "new" }));
+    const { refreshServerInfo, resolveServerInfo } = await import("./capabilities");
+    expect((await resolveServerInfo()).web_build_id).toBe("old");
+    expect((await resolveServerInfo(true)).web_build_id).toBe("old");
+    expect((await refreshServerInfo()).web_build_id).toBe("new");
+  });
+});
+
 describe("resolveServerInfo release features", () => {
   it("keeps boolean feature values and drops malformed entries", async () => {
     const parsed = await probe({

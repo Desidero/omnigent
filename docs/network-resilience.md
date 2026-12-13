@@ -173,6 +173,38 @@ plus the blackhole and flap idle rows at 120 s.
   the user. A model outage at that moment would likely do the same. This is
   not yet a scenario row.
 
+## A server upgrade under an open page
+
+A page keeps running the web bundle it loaded. Its lazy-loaded code is
+content-hashed files under `/assets/`, and an upgraded server no longer ships
+the old ones, so opening a panel the page hadn't loaded yet fails and the page
+reloads to recover (at most once a minute, then a **Refresh page** card).
+
+- **Keep old assets.** With an asset archive configured, the server keeps
+  earlier builds' `/assets/` files and serves the ones the current build
+  lacks, so a stale page keeps loading its own code. It is off by default; see
+  [Keeping open pages working across upgrades](../deploy/README.md#keeping-open-pages-working-across-upgrades).
+- **Move to the new build quietly.** The shell names its build in `<meta
+  name="omnigent-web-build">` and `GET /v1/info` reports the served one as
+  `web_build_id`. The page compares them when the live-updates socket
+  reconnects (after a short random delay) and when the tab is shown. On a
+  change it shows a **Reload** notice and reloads the same URL the next time
+  the tab is hidden, unless that would lose something: a new-session or
+  side-chat draft (kept only in memory), an attachment, a queued message or
+  one still being sent, unsaved file edits, text typed into a field that the
+  reloaded page doesn't restore, or input in an embedded frame. A
+  session's composer draft is kept in `sessionStorage` and comes back.
+  **Reload** asks first when something would be lost. The automatic reload
+  waits for the server to answer with the new build, and each tab reloads by
+  itself at most once per build (recorded in `sessionStorage`), so replicas
+  serving different builds during a rolling upgrade can't make it loop; after
+  that it only shows the notice.
+
+The archive alone would leave a page running old code against a newer API for
+as long as the tab stays open; the reload keeps that window short. Embedded
+deployments and the dev server serve a shell with no build id, so they never
+reload.
+
 ## Running and reading results
 
 Set `OMNIGENT_RESILIENCE_VIDEO=both` to record the user's view of every run,

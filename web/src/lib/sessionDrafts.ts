@@ -15,6 +15,8 @@ type StoredDraft =
   string | (ComposerDraft & { mentions?: TaggedMentions; reviewComments?: Comment[] });
 
 const SESSION_DRAFTS_KEY = "omnigent.sessionDrafts";
+// Whether the latest write to storage failed, leaving drafts only in memory.
+let lastSaveFailed = false;
 const listeners = new Set<() => void>();
 const retiredDraftIds = new Set<string>();
 // How many times this tab has written each id's draft, emptied ones included.
@@ -86,8 +88,10 @@ function saveDraftsToStorage(): void {
     } else {
       window.sessionStorage.setItem(SESSION_DRAFTS_KEY, JSON.stringify(entries));
     }
+    lastSaveFailed = false;
   } catch {
     // Storage full or unavailable — drafts still work in-memory.
+    lastSaveFailed = true;
   }
 }
 
@@ -105,6 +109,24 @@ export function subscribeSessionDrafts(listener: () => void): () => void {
 
 function notifyListeners(): void {
   for (const listener of listeners) listener();
+}
+
+/** Whether a draft holds what a reload would drop: attachments, or anything storage refused. */
+export function hasUnsavedSessionDrafts(): boolean {
+  if (lastSaveFailed) return true;
+  for (const draft of sessionDrafts.values()) if (draft.files.length > 0) return true;
+  return false;
+}
+
+// Editors lay out line breaks their own way; any run of spacing counts as one space.
+const normalSpacing = (text: string) => text.replace(/\s+/g, " ").trim();
+
+/** Whether *text* is a draft saved in this tab's storage, so a reload brings it back. */
+export function isSavedSessionDraftText(text: string): boolean {
+  const wanted = normalSpacing(text);
+  for (const draft of loadDraftsFromStorage().values())
+    if (normalSpacing(draft.text) === wanted) return true;
+  return false;
 }
 
 export function getSessionDraft(conversationId: string): SessionDraft | undefined {

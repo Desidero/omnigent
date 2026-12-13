@@ -36,7 +36,12 @@ import {
 import { migrateLegacyProjectFolderPagination } from "./lib/projectFolderPaginationPreferences";
 import { applyThemePalette, readThemePalette } from "./lib/themePalette";
 import { applyCustomTheme, readCustomTheme } from "./lib/customTheme";
-import { initChatStore } from "./store/chatStore";
+import { hasSendInFlight, initChatStore, useChatStore } from "./store/chatStore";
+import { conversationRegistry } from "./store/conversationRegistry";
+import { landingDraftsHoldInput } from "./shell/landingDrafts";
+import { sessionUpdatesSocket } from "./lib/sessionUpdatesSocket";
+import { startVersionReload } from "./lib/versionReload";
+import { hasUnsavedSessionDrafts } from "./lib/sessionDrafts";
 import { followThemePaletteChanges } from "./store/themePalette";
 import "katex/dist/katex.min.css";
 import "streamdown/styles.css";
@@ -131,6 +136,28 @@ followThemePaletteChanges();
 // safety timeout (1.5s) so users on a flaky network still get
 // something on screen.
 const bootServerInfo = createBootServerInfo(resolveServerInfo());
+
+// After an upgrade, reload onto the new build while the tab is hidden and nothing is unsaved.
+startVersionReload({
+  hasUnsavedInput: () => {
+    const chat = useChatStore.getState();
+    const conversations = [chat, ...conversationRegistry.all().map((entry) => entry.getState())];
+    return (
+      hasUnsavedSessionDrafts() ||
+      landingDraftsHoldInput() ||
+      chat.queuedMessages.length > 0 ||
+      hasSendInFlight() ||
+      // Sent but not yet taken by the session, or an upload that failed before sending.
+      conversations.some((s) => s.pendingUserMessages.length > 0 || s.failedUploads.length > 0) ||
+      Object.values(chat.sideChatComposers).some(
+        (draft) => draft.text.trim() || draft.files.length || draft.quotes?.length,
+      ) ||
+      Object.values(chat.sideChatDrafts).some((text) => text.trim())
+    );
+  },
+  subscribeConnection: (listener) =>
+    sessionUpdatesSocket.subscribeStatus(() => listener(sessionUpdatesSocket.isConnected())),
+});
 
 // Same 1.5s safety net for the identity probe: a hung /v1/me must not
 // deadlock first paint. On timeout we render anyway and the app degrades

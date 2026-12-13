@@ -2111,7 +2111,12 @@ function enterSendChain(conversationId: string | null): {
   const priorSend = chain.tail;
   let releaseSend: () => void = () => {};
   const slot = new Promise<void>((resolve) => {
-    releaseSend = resolve;
+    const inFlight = Symbol("send");
+    sendsInFlight.add(inFlight);
+    releaseSend = () => {
+      sendsInFlight.delete(inFlight);
+      resolve();
+    };
   });
   // Everything entering after us waits on our slot, so the chain stays a strict
   // FIFO of submission order.
@@ -2191,6 +2196,14 @@ const workspaceInvalidationTimers = new Map<string, ReturnType<typeof setTimeout
 // every re-queue. Cooldown paces retries to roughly the sidebar poll cadence.
 const BACKGROUND_FLUSH_COOLDOWN_MS = 5_000;
 const backgroundFlushInFlight = new Set<string>();
+
+// Sends between entering their chain and settling: uploading, posting, or waiting their turn.
+const sendsInFlight = new Set<symbol>();
+
+/** Whether a message is being uploaded or posted, or waits behind one that is. */
+export function hasSendInFlight(): boolean {
+  return sendsInFlight.size > 0 || backgroundFlushInFlight.size > 0;
+}
 const backgroundFlushCooldownUntil = new Map<string, number>();
 
 // Remembers each File's successful upload so a retry reuses the server-assigned
@@ -2463,6 +2476,7 @@ export function initChatStore(client: QueryClient): void {
   // the next one (production calls this once at boot; tests call it per case).
   // The send latch is per-conversation state now, cleared with the registry above.
   sendChains.clear();
+  sendsInFlight.clear();
   startupReads.clear();
   queryClient = client;
   unsubscribeSettingsMutations = client.getMutationCache().subscribe((event) => {

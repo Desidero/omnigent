@@ -228,6 +228,8 @@ export interface ServerInfo {
    * live server always reports it.
    */
   server_version: string | null;
+  /** The web UI build the server serves, e.g. ``"3f9a0c2b7d1e4a56"``; ``null`` when unknown. */
+  web_build_id?: string | null;
   /**
    * True when the server has a routing client configured — a server ``llm:``
    * block, or a ``routing.provider=external`` block.
@@ -646,6 +648,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   public_sharing_enabled: true,
   public_sharing_max_level: "read",
   server_version: null,
+  web_build_id: null,
   smart_routing_enabled: false,
   smart_routing_sources: { external: false, oss: false },
   features: {},
@@ -859,6 +862,11 @@ function parseProviderAutomationNotices(value: unknown): Record<string, string> 
 export async function resolveServerInfo(refreshIfStale = false): Promise<ServerInfo> {
   if (cachedServerInfo !== null && (!refreshIfStale || Date.now() - serverInfoUpdatedAt < 300_000))
     return cachedServerInfo;
+  return refreshServerInfo();
+}
+
+/** Re-read ``/v1/info`` whatever the cached copy's age, sharing a read already in flight. */
+export function refreshServerInfo(): Promise<ServerInfo> {
   if (pendingServerInfo !== null) return pendingServerInfo;
   pendingServerInfo = readServerInfo(0).then((info) => {
     pendingServerInfo = null;
@@ -918,6 +926,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         public_sharing_enabled: data.public_sharing_enabled !== false,
         public_sharing_max_level: data.public_sharing_max_level === "edit" ? "edit" : "read",
         server_version: typeof data.server_version === "string" ? data.server_version : null,
+        web_build_id: typeof data.web_build_id === "string" ? data.web_build_id : null,
         smart_routing_enabled: smartRoutingEnabled,
         smart_routing_sources: parseSmartRoutingSources(
           data.smart_routing_sources,

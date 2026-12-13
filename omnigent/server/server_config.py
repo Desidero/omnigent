@@ -248,12 +248,17 @@ def _config_positive_int(key: str, default: int) -> int:
     :param default: Value used when the key is absent or invalid.
     :returns: The configured positive int, or *default*.
     """
-    raw = load_server_config().get(key)
+    return _positive_int_setting(load_server_config(), key, default)
+
+
+def _positive_int_setting(config: Mapping[str, Any], key: str, default: int) -> int:
+    """Read a positive-int setting from *config*, as :func:`_config_positive_int` does."""
+    raw = config.get(key)
     if raw is None:
         return default
     try:
         value = int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         logger.warning("server config %s=%r is not an int — using default %d", key, raw, default)
         return default
     if value <= 0:
@@ -284,6 +289,41 @@ def copy_total_bytes_limit() -> int:
     from omnigent.runtime.content_resolver import MAX_COPY_TOTAL_BYTES
 
     return _config_positive_int("copy_max_total_bytes", MAX_COPY_TOTAL_BYTES)
+
+
+def web_ui_asset_archive_dir(config: Mapping[str, Any]) -> Path | None:
+    """Directory that keeps earlier web UI builds' assets, or ``None`` when off.
+
+    ``OMNIGENT_WEB_UI_ASSET_ARCHIVE`` wins over the config key
+    ``web_ui_asset_archive``; both unset (the default) turns the archive off.
+
+    :param config: The resolved server config.
+    """
+    raw = os.environ.get("OMNIGENT_WEB_UI_ASSET_ARCHIVE", "").strip()
+    if not raw:
+        raw = str(config.get("web_ui_asset_archive") or "").strip()
+    if not raw:
+        return None
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError:  # an unknown ~user
+        logger.warning("web_ui_asset_archive %r can't be expanded; the archive is off", raw)
+        return None
+
+
+def web_ui_asset_archive_retention(config: Mapping[str, Any]) -> tuple[int, int]:
+    """How many recent builds the asset archive always keeps, and for how many days
+    it keeps a build after a newer one replaced it.
+
+    Config keys ``web_ui_asset_archive_keep_builds`` (default 3) and
+    ``web_ui_asset_archive_keep_days`` (default 7).
+
+    :param config: The resolved server config.
+    """
+    return (
+        _positive_int_setting(config, "web_ui_asset_archive_keep_builds", 3),
+        _positive_int_setting(config, "web_ui_asset_archive_keep_days", 7),
+    )
 
 
 def image_compression_concurrency() -> int:

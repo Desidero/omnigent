@@ -282,4 +282,27 @@ describe("session drafts", () => {
     expect(result.current).toBe("");
     expect(renders).toBe(before);
   });
+
+  it("tells whether a reload would drop a draft", async () => {
+    const { hasUnsavedSessionDrafts, isSavedSessionDraftText, setSessionDraft } =
+      await import("./sessionDrafts");
+    setSessionDraft("a", { text: " half a\nthought ", files: [] });
+    expect(hasUnsavedSessionDrafts()).toBe(false);
+    // Editors lay out line breaks their own way; a run of spacing is one space.
+    expect(isSavedSessionDraftText("half a thought")).toBe(true);
+    expect(isSavedSessionDraftText("something else")).toBe(false);
+
+    setSessionDraft("b", { text: "", files: [new File(["x"], "x.txt")] });
+    expect(hasUnsavedSessionDrafts()).toBe(true);
+  });
+
+  it("counts a draft storage refused as unsaved", async () => {
+    const { hasUnsavedSessionDrafts, setSessionDraft } = await import("./sessionDrafts");
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("Storage full");
+    });
+    setSessionDraft("a", { text: "kept in memory", files: [] });
+    vi.restoreAllMocks();
+    expect(hasUnsavedSessionDrafts()).toBe(true);
+  });
 });

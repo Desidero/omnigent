@@ -227,6 +227,11 @@ from omnigent.server.server_config import (
     PickerCuration,
 )
 from omnigent.server.session_instructions import register_session_instructions_provider
+from omnigent.server.web_ui_archive import (
+    SAFE_ASSET_NAME,
+    archive_web_ui_assets,
+    web_build_id,
+)
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.spaces.access import PermissionStoreSpaceAccess, SpaceAccess
 from omnigent.spaces.accounts import DeletedAccountSpaces
@@ -358,6 +363,8 @@ class ServerInfoResponse(BaseModel):
         "current_host", "current_host_or_new_sandbox", "any_host"
     ] = "any_host"
     server_version: str
+    # The served web UI build (see web_ui_archive.web_build_id); null without a bundle.
+    web_build_id: str | None = None
     smart_routing_enabled: bool
     smart_routing_sources: SmartRoutingSourcesInfo
     features: dict[str, bool]
@@ -791,7 +798,7 @@ def _normalize_base_path(value: str | None) -> str:
     return trimmed
 
 
-def _rewrite_web_ui_index(html: str, base_path: str) -> str:
+def _rewrite_web_ui_index(html: str, base_path: str, build_id: str | None = None) -> str:
     """Rebase the built ``index.html`` for the configured deployment base path.
 
     The standalone build emits relative asset references (``./assets/...``,
@@ -805,8 +812,12 @@ def _rewrite_web_ui_index(html: str, base_path: str) -> str:
     ``window.__OMNIGENT_BASE_PATH__`` ahead of the entry module so the SPA can
     prefix its own API/WebSocket/navigation URLs (see ``basePath.ts``).
 
+    A *build_id* is published as ``<meta name="omnigent-web-build">`` so an open
+    page can tell when the server moved to another build.
+
     :param html: Raw built ``index.html`` contents.
     :param base_path: Normalized base path (``""`` or ``"/proxy/6767"``).
+    :param build_id: The build's hex id from ``web_build_id``, or ``None``.
     :returns: Rewritten HTML.
     """
     rewritten = html.replace('="./', f'="{base_path}/')
@@ -823,6 +834,9 @@ def _rewrite_web_ui_index(html: str, base_path: str) -> str:
         literal = json.dumps(base_path).replace("</", "<\\/")
         injection = f"<script>window.__OMNIGENT_BASE_PATH__ = {literal};</script>"
         rewritten = rewritten.replace("<head>", f"<head>{injection}", 1)
+    if build_id:
+        meta = f'<meta name="omnigent-web-build" content="{build_id}">'
+        rewritten = rewritten.replace("<head>", f"<head>{meta}", 1)
     return rewritten
 
 
@@ -2687,7 +2701,13 @@ def create_app(
         load_server_config,
         read_only_code_hosts,
         session_title_instructions,
+        web_ui_asset_archive_dir,
+        web_ui_asset_archive_retention,
     )
+
+    web_ui_dist = _WEB_UI_DIST
+    web_ui_present = web_ui_dist.is_dir() and (web_ui_dist / "index.html").is_file()
+    web_ui_build_id = web_build_id(web_ui_dist) if web_ui_present else None
 
     resolved_server_config = load_server_config() if server_config is None else server_config
     branding_snapshot = load_branding_snapshot(resolved_server_config)
@@ -4968,6 +4988,7 @@ def create_app(
                 "public_sharing_max_level": app.state.public_sharing_max_level().value,
                 "sibling_session_destinations": app.state.sibling_session_destinations().value,
                 "server_version": _server_version(),
+                "web_build_id": web_ui_build_id,
                 "smart_routing_enabled": smart_routing_enabled,
                 "smart_routing_sources": smart_routing_sources,
                 "features": frontend_features,
@@ -7068,13 +7089,28 @@ def create_app(
     for router, prefix, tags in all_extra_routers:
         app.include_router(router, prefix=prefix, tags=[*tags])
 
-    web_ui_dist = _WEB_UI_DIST
-    web_ui_present = web_ui_dist.is_dir() and (web_ui_dist / "index.html").is_file()
     if web_ui_present:
+        archive_dir = web_ui_asset_archive_dir(resolved_server_config)
+        archived_assets = None
+        if archive_dir is not None and web_ui_build_id is not None:
+            keep_builds, keep_days = web_ui_asset_archive_retention(resolved_server_config)
+            archived_assets = archive_web_ui_assets(
+                web_ui_dist,
+                archive_dir,
+                build_id=web_ui_build_id,
+                keep_builds=keep_builds,
+                keep_days=keep_days,
+            )
         app.mount(
             "/",
             _RangeAwareGZipMiddleware(
-                _SPAStaticFiles(directory=web_ui_dist, html=True, base_path=resolved_base_path),
+                _SPAStaticFiles(
+                    directory=web_ui_dist,
+                    html=True,
+                    base_path=resolved_base_path,
+                    build_id=web_ui_build_id,
+                    archived_assets=archived_assets,
+                ),
                 minimum_size=_WEB_UI_GZIP_MINIMUM_SIZE,
             ),
             name="web-ui",
@@ -7169,15 +7205,30 @@ class _SPAStaticFiles(StaticFiles):
     The HTML shell is rebased for the deployment ``base_path`` once at
     startup (see :func:`_rewrite_web_ui_index`) and served from memory with
     a content ``etag`` so ``If-None-Match`` revalidation still yields ``304``.
+
+    With *archived_assets* (see :mod:`omnigent.server.web_ui_archive`), an
+    ``assets/`` file missing from this build is served from earlier builds.
     """
 
-    def __init__(self, *args: Any, base_path: str = "", **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *args: Any,
+        base_path: str = "",
+        build_id: str | None = None,
+        archived_assets: Path | None = None,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(*args, **kwargs)
         self._index_html: bytes | None = None
         self._index_etag: str | None = None
+        self._archived_assets = (
+            StaticFiles(directory=archived_assets) if archived_assets is not None else None
+        )
         index_file = Path(self.directory) / "index.html"  # type: ignore[arg-type]
         if index_file.is_file():
-            html = _rewrite_web_ui_index(index_file.read_text(encoding="utf-8"), base_path)
+            html = _rewrite_web_ui_index(
+                index_file.read_text(encoding="utf-8"), base_path, build_id
+            )
             self._index_html = html.encode("utf-8")
             self._index_etag = f'"{hashlib.sha256(self._index_html).hexdigest()}"'
 
@@ -7216,6 +7267,11 @@ class _SPAStaticFiles(StaticFiles):
         try:
             response = await super().get_response(path, scope)
         except StarletteHTTPException as exc:
+            url_path = path.replace(os.sep, "/")
+            is_asset = url_path.startswith("assets/")
+            archived = await self._archived_asset(path, scope) if exc.status_code == 404 else None
+            if archived is not None:
+                return _apply_web_ui_cache_headers(archived, url_path)
             # StaticFiles only serves GET/HEAD, so it answers every other
             # method with 405, which reads as "this endpoint exists, wrong
             # method" and sends a client pointed at the wrong base URL
@@ -7223,8 +7279,10 @@ class _SPAStaticFiles(StaticFiles):
             # exists, and a non-GET is never an SPA navigation, so answer
             # 404 whatever the path looks like.
             if exc.status_code == 405 or (
-                exc.status_code == 404 and _is_web_ui_api_fallback_path(path)
+                exc.status_code == 404 and (is_asset or _is_web_ui_api_fallback_path(path))
             ):
+                # A cached miss would hide an asset another server or the archive can serve.
+                no_store = {"Cache-Control": "no-store"} if is_asset else None
                 return JSONResponse(
                     status_code=404,
                     content={
@@ -7233,6 +7291,7 @@ class _SPAStaticFiles(StaticFiles):
                             "message": "Not found",
                         }
                     },
+                    headers=no_store,
                 )
             if exc.status_code == 404 and "." not in path.rsplit("/", 1)[-1]:
                 served_path = "index.html"
@@ -7244,6 +7303,23 @@ class _SPAStaticFiles(StaticFiles):
             else:
                 raise
         return _apply_web_ui_cache_headers(response, served_path)
+
+    async def _archived_asset(self, path: str, scope: Scope) -> Response | None:
+        """An earlier build's ``assets/<name>`` from the archive, or ``None``."""
+        # Starlette joins the path with the platform's separator.
+        relative = path.replace(os.sep, "/")
+        name = relative.removeprefix("assets/")
+        if (
+            self._archived_assets is None
+            or name == relative
+            or not SAFE_ASSET_NAME.match(name)
+            or name.casefold().endswith(".html")
+        ):
+            return None
+        try:
+            return await self._archived_assets.get_response(name, scope)
+        except StarletteHTTPException:
+            return None
 
 
 def _is_web_ui_api_fallback_path(path: str) -> bool:

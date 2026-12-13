@@ -161,6 +161,119 @@ async def test_web_ui_static_files_send_cache_control_headers(
     assert asset_not_modified.headers["cache-control"] == app_module._WEB_UI_ASSET_CACHE_CONTROL
 
 
+async def test_web_ui_serves_earlier_builds_assets_from_the_archive(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    With an asset archive, a tab still on an earlier build loads that build's
+    chunks after an upgrade, while the shell always comes from the current build.
+
+    :param runtime_init: Fixture that initializes the runtime with a mock LLM.
+    :param db_uri: Test database URI.
+    :param tmp_path: Pytest temporary directory fixture.
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :returns: None.
+    """
+    archive = tmp_path / "archive"
+    monkeypatch.setenv("OMNIGENT_WEB_UI_ASSET_ARCHIVE", str(archive))
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+
+    def start(build: str, assets: dict[str, str]) -> FastAPI:
+        dist = tmp_path / build
+        (dist / "assets").mkdir(parents=True)
+        (dist / "index.html").write_text(f"<!doctype html><head></head><p>{build}</p>")
+        for name, body in assets.items():
+            (dist / "assets" / name).write_text(body)
+        monkeypatch.setattr(app_module, "_WEB_UI_DIST", dist)
+        return app_module.create_app(
+            agent_store=SqlAlchemyAgentStore(db_uri),
+            file_store=SqlAlchemyFileStore(db_uri),
+            conversation_store=SqlAlchemyConversationStore(db_uri),
+            artifact_store=artifact_store,
+            agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        )
+
+    start("old", {"panel-OLD1.js": "old panel", "index-OLD1.js": "old entry"})
+    app = start("new", {"panel-NEW2.js": "new panel"})
+    secret = tmp_path / "secret.js"
+    secret.write_text("outside the archive")
+    (archive / "assets" / "link-X1.js").symlink_to(secret)
+    (archive / "assets" / "index.html").write_text("an old shell")
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        info = (await client.get("/v1/info")).json()
+        shell = await client.get("/c/session_123")
+        old_panel = await client.get("/assets/panel-OLD1.js")
+        new_panel = await client.get("/assets/panel-NEW2.js")
+        missing = await client.get("/assets/panel-GONE.js")
+        linked = await client.get("/assets/link-X1.js")
+        manifest = await client.get(f"/assets/..%2Fbuilds%2F{info['web_build_id']}.json")
+        backslash = await client.get("/assets/..%5Csecret.js")
+        old_shell = await client.get("/assets/index.html")
+
+    assert info["web_build_id"]
+    assert shell.status_code == 200
+    assert "<p>new</p>" in shell.text
+    assert f'<meta name="omnigent-web-build" content="{info["web_build_id"]}">' in shell.text
+    assert old_panel.status_code == 200
+    assert old_panel.text == "old panel"
+    assert old_panel.headers["content-type"].startswith("text/javascript")
+    assert old_panel.headers["cache-control"] == app_module._WEB_UI_ASSET_CACHE_CONTROL
+    assert new_panel.text == "new panel"
+    assert missing.status_code == 404
+    assert missing.headers["cache-control"] == "no-store"
+    assert linked.status_code == 404
+    assert manifest.status_code == 404
+    assert backslash.status_code == 404
+    assert old_shell.status_code == 404
+
+
+async def test_web_ui_without_an_archive_serves_only_the_current_build(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    With no archive configured nothing is written, and an asset the current
+    build lacks is a 404 as before.
+
+    :param runtime_init: Fixture that initializes the runtime with a mock LLM.
+    :param db_uri: Test database URI.
+    :param tmp_path: Pytest temporary directory fixture.
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :returns: None.
+    """
+    monkeypatch.delenv("OMNIGENT_WEB_UI_ASSET_ARCHIVE", raising=False)
+    monkeypatch.setenv("OMNIGENT_CONFIG", str(tmp_path / "no-config.yaml"))
+    dist = tmp_path / "web-ui"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<!doctype html><head></head>")
+    (dist / "assets" / "index-A1.js").write_text("entry")
+    monkeypatch.setattr(app_module, "_WEB_UI_DIST", dist)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    app = app_module.create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        missing = await client.get("/assets/panel-GONE.js")
+        entry = await client.get("/assets/index-A1.js")
+
+    assert missing.status_code == 404
+    assert missing.headers["cache-control"] == "no-store"
+    assert entry.text == "entry"
+    assert not any(tmp_path.rglob("builds"))
+
+
 async def test_host_routes_not_mounted_without_host_store(
     db_uri: str,
     tmp_path: Path,
