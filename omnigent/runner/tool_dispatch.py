@@ -78,10 +78,12 @@ from omnigent.models.model_override import (
 )
 from omnigent.native.native_coding_agents import public_agent_name
 from omnigent.policies.builtins.safety import scheduled_task_review_error
+from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
     execute_journal_tool,
+    server_session_triggers_enabled,
     server_workflows_enabled,
 )
 from omnigent.runner.session_requests import remember_session_host
@@ -507,6 +509,7 @@ _SCHEDULED_TASK_TOOLS = frozenset(
         "sys_scheduled_task_update",
         "sys_scheduled_task_delete",
         "sys_reminder_set",
+        "sys_trigger_subscription_update",
     }
 )
 
@@ -630,6 +633,42 @@ def strip_browser_tool_schemas(schemas: list[_JsonObject]) -> list[_JsonObject]:
     :returns: The same list minus any ``browser_*`` entries.
     """
     return _strip_tool_schemas(schemas, _BROWSER_TOOLS)
+
+
+async def shape_turn_browser_tools(
+    schemas: list[_JsonObject],
+    msg_body: _JsonObject,
+    *,
+    server_client: httpx.AsyncClient | None,
+    agent_spec: object,
+) -> list[_JsonObject]:
+    """
+    Fit a request-driven turn's spec tools to the browser that will perform them.
+
+    Without a renderer subscribed to the session stream the browser tools are
+    dropped; native harnesses ignore this per-turn list and keep their relay
+    surface. An absent hint from an older server keeps them. When the session's
+    host Chrome performs them, no renderer is needed and the schemas show what
+    that Chrome performs. Request-supplied tools are the caller's and untouched.
+
+    :param schemas: The turn's spec tool schemas.
+    :param msg_body: The runner message for the turn.
+    :param server_client: The runner's server client.
+    :param agent_spec: The session's agent spec.
+    :returns: The schemas the model may see this turn.
+    """
+    from omnigent.runner.chrome_browser_agent import HOST_CHROME_BROWSER_TOOLS
+    from omnigent.runner.chrome_browser_agent_routing import host_chrome_browser_enabled
+    from omnigent.tools.browser_agent_tools import filter_turn_browser_tools
+
+    host_chrome = await host_chrome_browser_enabled(server_client, agent_spec)
+    if msg_body.get("browser_renderer_available") is False and not host_chrome:
+        schemas = strip_browser_tool_schemas(schemas)
+    return filter_turn_browser_tools(
+        schemas,
+        msg_body,
+        host_chrome_tools=HOST_CHROME_BROWSER_TOOLS if host_chrome else None,
+    )
 
 
 def filter_workflow_tool_schemas(
@@ -5357,12 +5396,18 @@ async def _execute_browser_tool(
     *,
     server_client: httpx.AsyncClient | None,
     conversation_id: str | None,
+    agent_spec: object = None,
+    harness: str | None = None,
 ) -> str:
     """
     Runner-local handler for the ``browser_*`` embedded-browser tools.
 
-    Does the blocking round-trip that drives the Omnigent desktop app's
-    embedded browser: POST ``/v1/sessions/{conversation_id}/browser/
+    When ``host_chrome_browser_enabled`` says the session's host Chrome drives the
+    agent's browser tools, the action runs there
+    (``omnigent/runner/chrome_browser_agent.py``).
+
+    Otherwise it does the blocking round-trip that drives the Omnigent desktop
+    app's embedded browser: POST ``/v1/sessions/{conversation_id}/browser/
     action_request`` with ``{action, args}`` (where ``action`` is the
     tool name minus the ``browser_`` prefix) and return the server's JSON
     response as the tool output, preserving screenshots as native images.
@@ -5384,12 +5429,41 @@ async def _execute_browser_tool(
         ``{"url": "https://example.com"}``.
     :param server_client: HTTP client pointed at the Omnigent server.
     :param conversation_id: Current session id, e.g. ``"conv_abc123"``.
+    :param agent_spec: The session's agent spec, whose sandbox can rule host Chrome out.
+    :param harness: The harness the session runs; one that can't follow a routing change
+        stays on the desktop app's browser.
     :returns: The server action-result JSON string, or a timeout/error JSON.
     """
     if server_client is None:
         return json.dumps({"error": f"{tool_name} requires server access"})
     if conversation_id is None:
         return json.dumps({"error": f"{tool_name} requires a session id"})
+    from omnigent.runner.chrome_browser_agent import (
+        HOST_CHROME_BROWSER_TOOLS,
+        run_host_chrome_browser_action,
+    )
+    from omnigent.runner.chrome_browser_agent_routing import (
+        host_chrome_browser_enabled,
+        session_browser_mode,
+        watch_the_flag,
+    )
+    from omnigent.runner.chrome_browser_agent_watch import watch_generation
+
+    # Taken before the awaits below: an off answer arriving during them refuses the call.
+    admitted = watch_generation()
+
+    # A host-owned Chrome is preferred: the user watches it from any client, with the
+    # host's sign-ins. Tools it doesn't perform keep the desktop fallback.
+    if tool_name in HOST_CHROME_BROWSER_TOOLS and await host_chrome_browser_enabled(
+        server_client, agent_spec, harness=harness
+    ):
+        # The desktop app's switch, as the session recorded it, still limits the tools.
+        mode = await session_browser_mode(server_client, conversation_id)
+        output = await run_host_chrome_browser_action(
+            tool_name, args, session_id=conversation_id, mode=mode, admitted=admitted
+        )
+        watch_the_flag(server_client)
+        return _browser_screenshot_output(output) if tool_name == "browser_screenshot" else output
 
     # Strip the ``browser_`` prefix so the wire ``action`` matches the
     # frozen contract (navigate / snapshot / click / type / screenshot).
@@ -5572,6 +5646,7 @@ _SCHEDULED_TASK_CREATE_FIELDS = (
     "name",
     "prompt",
     "rrule",
+    "trigger_config",
     "agent_id",
     "timezone",
     "model_override",
@@ -5595,6 +5670,7 @@ _SCHEDULED_TASK_UPDATE_FIELDS = (
     "name",
     "prompt",
     "rrule",
+    "trigger_config",
     "agent_id",
     "timezone",
     "model_override",
@@ -5613,6 +5689,19 @@ _SCHEDULED_TASK_UPDATE_FIELDS = (
     "project_id",
     "workflow_id",
     "workflow_details",
+)
+# Fields sys_trigger_subscription_update forwards to trigger-subscription PATCH.
+_TRIGGER_SUBSCRIPTION_UPDATE_FIELDS = (
+    "events",
+    "agent_ids",
+    "project_ids",
+    "session_ids",
+    "created_by_session_id",
+    "labels",
+    "title_contains",
+    "muted_session_ids",
+    "mute_session_ids",
+    "unmute_session_ids",
 )
 _SCHEDULED_TASK_UUID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 # IDs a deployment allocates in another form, limited to characters safe in one path segment.
@@ -5647,6 +5736,11 @@ _SCHEDULED_TASK_GATED_FIELDS = (
         "scheduled_task_retries",
         "does not support max_retries; omit it: a new task then runs without automatic "
         "retries, and an update keeps the number the task has",
+    ),
+    (
+        ("trigger_config",),
+        "scheduled_task_session_triggers",
+        "does not support event triggers (trigger_config); use a schedule (rrule) instead",
     ),
 )
 
@@ -6089,6 +6183,48 @@ async def _execute_scheduled_task_tool(
                 json=payload,
                 timeout=30.0,
                 headers={**(mutation_headers or {}), "x-omnigent-automation-source": "agent"},
+            )
+        elif tool_name == "sys_trigger_subscription_update":
+            if conversation_id is None:
+                return json.dumps(
+                    {
+                        "error": f"{tool_name} requires a live session context so the server "
+                        "can bind the update to the trigger continuing this session"
+                    }
+                )
+            payload = {k: args[k] for k in _TRIGGER_SUBSCRIPTION_UPDATE_FIELDS if k in args}
+            if not payload:
+                return json.dumps(
+                    {
+                        "error": f"{tool_name}: provide at least one filter or mute field "
+                        "(e.g. mute_session_ids, unmute_session_ids, events, project_ids)"
+                    }
+                )
+            trigger_info = await get_server_info()
+            if (
+                trigger_info.status_code >= 400
+                or trigger_info.json().get("scheduled_task_session_triggers") is not True
+            ):
+                return json.dumps(
+                    {
+                        "error": f"{tool_name}: this server does not enable omnigent event "
+                        "triggers (scheduled_task_session_triggers)"
+                    }
+                )
+            task_id = args.get("scheduled_task_id")
+            task_url = _scheduled_task_url(task_id)
+            if task_url is None:
+                return json.dumps(
+                    {
+                        "error": f"{tool_name} requires a scheduled_task_id "
+                        "from sys_scheduled_task_list"
+                    }
+                )
+            resp = await server_client.patch(
+                f"{task_url}/trigger-subscription",
+                json=payload,
+                headers=mutation_headers,
+                timeout=30.0,
             )
         elif tool_name in ("sys_scheduled_task_update", "sys_scheduled_task_delete"):
             task_id = args.get("scheduled_task_id")
@@ -9002,6 +9138,7 @@ async def execute_tool(
                 agent_spec=agent_spec,
                 runner_workspace=runner_workspace,
                 workflows_enabled=await server_workflows_enabled(server_client),
+                session_triggers_enabled=await server_session_triggers_enabled(server_client),
             )
         elif tool_name in _COMMENT_TOOLS:
             output = await _execute_comment_tool(
@@ -9071,6 +9208,12 @@ async def execute_tool(
                 args,
                 server_client=server_client,
                 conversation_id=conversation_id,
+                agent_spec=agent_spec,
+                harness=(
+                    _effective_harness_name(agent_spec, effective_harness)
+                    if agent_spec is not None
+                    else effective_harness
+                ),
             )
         elif _is_spec_local_python_tool(tool_name, agent_spec):
             output = await _execute_local_python_tool(
@@ -10808,8 +10951,17 @@ async def _drain_inbox(
             retry_payloads.append(payload)
         else:
             await _cleanup_drained_subagent_work(evaluation.payload, server_client=server_client)
+    from omnigent.runner import subagent_work as _subagent_work
+
     for payload in retry_payloads:
-        inbox.put_nowait(payload)
+        bounded_put(
+            inbox,
+            payload,
+            cap=INBOX_CAP,
+            what="sub-agent inbox",
+            session_id=conversation_id,
+            on_evict=_subagent_work.release_evicted_subagent_completion,
+        )
     return "\n\n".join(items) if items else "Inbox is empty — no completed tasks."
 
 
@@ -10945,9 +11097,16 @@ def _spawn_async_tool(
     handle_id = f"handle_{uuid.uuid4().hex[:12]}"
     cancel_event = asyncio.Event()
 
+    from omnigent.runner import subagent_work as _subagent_work
+
     def _report(status: str, output: str) -> None:
-        session_inbox.put_nowait(
-            {"handle_id": handle_id, "tool_name": target_tool, "status": status, "output": output}
+        bounded_put(
+            session_inbox,
+            {"handle_id": handle_id, "tool_name": target_tool, "status": status, "output": output},
+            cap=INBOX_CAP,
+            what="sub-agent inbox",
+            session_id=conversation_id,
+            on_evict=_subagent_work.release_evicted_subagent_completion,
         )
         if status == "cancelled" or wake_on_async_result is None or conversation_id is None:
             return
@@ -11457,6 +11616,7 @@ def _execute_skill_tool(
     agent_spec: AgentSpec | None,
     runner_workspace: Path | None,
     workflows_enabled: bool = False,
+    session_triggers_enabled: bool = False,
 ) -> str:
     """
     Runner-local handler for ``load_skill`` and ``read_skill_file``.
@@ -11494,7 +11654,11 @@ def _execute_skill_tool(
         agent_root=runner_workspace,
         skills_filter=skills_filter,
         fallback_skills=(
-            framework_skills(agent_spec, workflows_enabled=workflows_enabled)
+            framework_skills(
+                agent_spec,
+                workflows_enabled=workflows_enabled,
+                session_triggers_enabled=session_triggers_enabled,
+            )
             if isinstance(agent_spec, AgentSpec)
             else []
         ),
