@@ -625,6 +625,8 @@ def _load_user_mcp_servers(real_home: Path) -> dict[str, object]:
 
 def seed_isolated_agy_home(
     bridge_dir: Path,
+    *,
+    launch_workspace: Path | str | None = None,
 ) -> dict[str, str]:
     """Seed the per-session isolated agy Gemini dir and return env overrides.
 
@@ -641,8 +643,13 @@ def seed_isolated_agy_home(
     the user's real ``~/.gemini`` (the footgun this whole design avoids).
 
     :param bridge_dir: Native Antigravity bridge directory.
+    :param launch_workspace: Folder agy launches in. It is added to the isolated
+        ``trustedWorkspaces`` only when the host config sets
+        ``runner.antigravity_trust_launch_workspace: true``; otherwise agy asks.
     :returns: Env overrides to layer onto the agy launch environment. Currently
         empty because ``HOME`` must stay real for platform auth.
+    :raises RuntimeError: If ``runner.antigravity_trust_launch_workspace`` is
+        set to something other than a boolean.
     """
     real_home = Path.home()
     iso_gemini = agy_gemini_dir(bridge_dir)
@@ -674,7 +681,63 @@ def seed_isolated_agy_home(
     _seed_isolated_agy_skills(real_home, iso_gemini)
     _seed_isolated_agy_hooks(real_home, iso_gemini)
 
+    if launch_workspace is not None and agy_launch_workspace_trust_enabled():
+        _seed_isolated_agy_workspace_trust(bridge_dir, Path(launch_workspace))
+
     return {}
+
+
+_AGY_TRUST_LAUNCH_WORKSPACE_KEY = "antigravity_trust_launch_workspace"
+
+
+def agy_launch_workspace_trust_enabled() -> bool:
+    """Whether the host config pre-trusts the folder each agy session launches in.
+
+    Reads ``runner.antigravity_trust_launch_workspace`` from the host's
+    ``config.yaml``. Off by default, so agy asks for each new folder. A host whose
+    sessions start in fresh folders (worktrees, managed sandboxes) can turn it on;
+    the grant lands only in the session's isolated settings.
+
+    :returns: ``True`` when the key is ``true``.
+    :raises RuntimeError: If the key is set to something other than a boolean.
+    """
+    from omnigent.onboarding.provider_config import load_config
+
+    runner_config = load_config().get("runner")
+    if not isinstance(runner_config, dict):
+        return False
+    value = runner_config.get(_AGY_TRUST_LAUNCH_WORKSPACE_KEY)
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise RuntimeError(f"runner.{_AGY_TRUST_LAUNCH_WORKSPACE_KEY} must be true or false")
+    return value
+
+
+def _seed_isolated_agy_workspace_trust(bridge_dir: Path, workspace: Path) -> None:
+    """Add *workspace* to the isolated agy ``trustedWorkspaces`` settings.
+
+    :param bridge_dir: The session-owned bridge directory.
+    :param workspace: The folder the session launches in.
+    """
+    loaded = _load_isolated_agy_settings(bridge_dir, "trusted workspaces")
+    if loaded is None:
+        return
+    settings_path, data = loaded
+    existing = data.get("trustedWorkspaces")
+    if existing is not None and not isinstance(existing, list):
+        _logger.warning(
+            "agy settings.json trustedWorkspaces at %s is not a list; leaving untouched",
+            settings_path,
+        )
+        return
+    trusted = list(existing or [])
+    workspace_key = str(workspace.resolve())
+    if workspace_key in trusted:
+        return
+    trusted.append(workspace_key)
+    data["trustedWorkspaces"] = trusted
+    _write_isolated_agy_settings(settings_path, data, "trust the launch folder")
 
 
 def _seed_isolated_agy_settings(real_home: Path, iso_gemini: Path) -> None:
@@ -706,43 +769,10 @@ def _seed_isolated_agy_mcp_permissions(bridge_dir: Path) -> None:
 
     :param bridge_dir: The session-owned bridge directory.
     """
-    iso_gemini = agy_gemini_dir(bridge_dir)
-    settings_path = iso_gemini / "antigravity-cli" / "settings.json"
-    try:
-        contained = iso_gemini.resolve().is_relative_to(bridge_dir.resolve()) and (
-            settings_path.parent.resolve().is_relative_to(iso_gemini.resolve())
-        )
-    except (OSError, RuntimeError):
-        contained = False
-    if not contained:
-        _logger.warning("Skipping agy relay permissions outside the isolated session")
+    loaded = _load_isolated_agy_settings(bridge_dir, "permissions")
+    if loaded is None:
         return
-    data: dict[str, object] = {}
-    if settings_path.is_file():
-        try:
-            raw = settings_path.read_text(encoding="utf-8")
-        except (OSError, ValueError):
-            _logger.warning(
-                "Could not read agy settings.json at %s; leaving permissions untouched",
-                settings_path,
-            )
-            return
-        if raw.strip():
-            try:
-                loaded = json.loads(raw)
-            except ValueError:
-                _logger.warning(
-                    "Could not parse agy settings.json at %s; leaving permissions untouched",
-                    settings_path,
-                )
-                return
-            if not isinstance(loaded, dict):
-                _logger.warning(
-                    "agy settings.json at %s is not a JSON object; leaving permissions untouched",
-                    settings_path,
-                )
-                return
-            data = loaded
+    settings_path, data = loaded
 
     raw_perms = data.get("permissions")
     if raw_perms is None:
@@ -774,6 +804,75 @@ def _seed_isolated_agy_mcp_permissions(bridge_dir: Path) -> None:
     perms["allow"] = allow
     data["permissions"] = perms
 
+    _write_isolated_agy_settings(settings_path, data, "allow Omnigent MCP tools")
+
+
+_AGY_ONBOARDING_COMPLETION_FLAGS = (
+    "consumerOnboardingComplete",
+    "enterpriseOnboardingComplete",
+    "onboardingComplete",
+)
+
+
+def _load_isolated_agy_settings(
+    bridge_dir: Path, subject: str
+) -> tuple[Path, dict[str, object]] | None:
+    """Read the isolated ``settings.json`` for a merge, refusing unsafe targets.
+
+    :param bridge_dir: The session-owned bridge directory.
+    :param subject: What the caller merges, for log messages, e.g. ``"permissions"``.
+    :returns: The settings path and its object (empty when absent or blank), or
+        ``None`` when the path escapes the session or the file is unreadable,
+        malformed or not an object, so the caller leaves it untouched.
+    """
+    iso_gemini = agy_gemini_dir(bridge_dir)
+    settings_path = iso_gemini / "antigravity-cli" / "settings.json"
+    try:
+        contained = iso_gemini.resolve().is_relative_to(bridge_dir.resolve()) and (
+            settings_path.parent.resolve().is_relative_to(iso_gemini.resolve())
+        )
+    except (OSError, RuntimeError):
+        contained = False
+    if not contained:
+        _logger.warning("Skipping agy %s outside the isolated session", subject)
+        return None
+    if not settings_path.is_file():
+        return settings_path, {}
+    try:
+        raw = settings_path.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        _logger.warning(
+            "Could not read agy settings.json at %s; leaving %s untouched", settings_path, subject
+        )
+        return None
+    if not raw.strip():
+        return settings_path, {}
+    try:
+        loaded = json.loads(raw)
+    except ValueError:
+        _logger.warning(
+            "Could not parse agy settings.json at %s; leaving %s untouched", settings_path, subject
+        )
+        return None
+    if not isinstance(loaded, dict):
+        _logger.warning(
+            "agy settings.json at %s is not a JSON object; leaving %s untouched",
+            settings_path,
+            subject,
+        )
+        return None
+    return settings_path, loaded
+
+
+def _write_isolated_agy_settings(
+    settings_path: Path, data: dict[str, object], action: str
+) -> None:
+    """Atomically write the isolated ``settings.json`` with owner-only permissions.
+
+    :param settings_path: The isolated settings file.
+    :param data: The full settings object to write.
+    :param action: What the write does, for the failure log, e.g. ``"allow Omnigent MCP tools"``.
+    """
     try:
         settings_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(prefix="settings.json.", dir=str(settings_path.parent))
@@ -791,36 +890,21 @@ def _seed_isolated_agy_mcp_permissions(bridge_dir: Path) -> None:
                     os.unlink(tmp_name)
     except OSError:
         _logger.warning(
-            "Could not write agy settings.json at %s to allow Omnigent MCP tools",
-            settings_path,
-            exc_info=True,
+            "Could not write agy settings.json at %s to %s", settings_path, action, exc_info=True
         )
-
-
-_AGY_ONBOARDING_COMPLETION_FLAGS = (
-    "consumerOnboardingComplete",
-    "enterpriseOnboardingComplete",
-    "onboardingComplete",
-)
 
 
 def _seed_isolated_agy_onboarding_marker(real_home: Path, iso_gemini: Path) -> None:
     """Seed the onboarding-complete marker so the first-run wizard never blocks.
 
-    The user's real marker is preferred when it records a completed onboarding
-    flow: it carries auth-flow state the synthetic default lacks
-    (``enterpriseOnboardingComplete``, ``previousAuthMethod``), without which an
-    enterprise/GCP login re-enters the first-run wizard and blocks TUI
-    injection. The marker is intentionally re-written on every seed (unlike the
-    guarded settings copy): it is a regenerable, non-secret wizard gate that agy
-    does not meaningfully edit per-session, so the freshest real-home state wins.
-
-    Otherwise every completion flag is set over the real marker's other keys.
-    agy writes an all-false marker whenever it runs authenticated before the
-    wizard is finished (for example ``agy models`` with an API key), and
-    copying that verbatim would show the wizard on every session. Marking BOTH
-    flows complete is required: ``enterpriseOnboardingComplete: false``
-    verifiably re-triggers the wizard for enterprise/GCP accounts.
+    The user's real marker is the base: it carries auth-flow state such as
+    ``previousAuthMethod``. It is copied byte for byte when every completion flag
+    is already ``true``; otherwise every flag is set over its other keys. agy
+    writes partly or wholly unfinished markers (for example ``agy models`` with an
+    API key before the wizard, or a consumer-only login), and
+    ``enterpriseOnboardingComplete: false`` re-triggers the wizard for
+    enterprise, GCP and gateway logins. The marker is re-written on every seed
+    (unlike the guarded settings copy), so the freshest real-home state wins.
 
     :param real_home: The user's real home directory.
     :param iso_gemini: The bridge-owned ``--gemini_dir`` being seeded.
@@ -833,7 +917,7 @@ def _seed_isolated_agy_onboarding_marker(real_home: Path, iso_gemini: Path) -> N
     except (OSError, ValueError, RecursionError):
         raw, loaded = b"", None
     existing = loaded if isinstance(loaded, dict) else {}
-    if not any(existing.get(flag) is True for flag in _AGY_ONBOARDING_COMPLETION_FLAGS):
+    if not all(existing.get(flag) is True for flag in _AGY_ONBOARDING_COMPLETION_FLAGS):
         completed = {**existing, **dict.fromkeys(_AGY_ONBOARDING_COMPLETION_FLAGS, True)}
         raw = (json.dumps(completed, sort_keys=True) + "\n").encode()
     with contextlib.suppress(OSError):
