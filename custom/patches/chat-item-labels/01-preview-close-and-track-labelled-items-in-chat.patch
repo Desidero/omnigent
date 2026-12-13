@@ -62,13 +62,13 @@ Signed-off-by: Desidero <desidero@gmail.com>
  web/src/components/blocks/ChatMarkdown.tsx    | 229 ++++++++--
  .../components/chat/OpenItemsPanel.test.tsx   | 128 ++++++
  web/src/components/chat/OpenItemsPanel.tsx    | 182 ++++++++
- web/src/components/chat/Transcript.tsx        | 323 +++++++-------
+ web/src/components/chat/Transcript.tsx        | 315 +++++++-------
  web/src/components/chat/chatBubbleParts.tsx   |  69 ++-
  web/src/hooks/useHoverPopover.test.tsx        | 130 ++++++
  web/src/hooks/useHoverPopover.ts              |  95 +++++
  web/src/lib/itemLabels.test.ts                | 276 ++++++++++++
  web/src/lib/itemLabels.ts                     | 399 ++++++++++++++++++
- 23 files changed, 2132 insertions(+), 258 deletions(-)
+ 23 files changed, 2128 insertions(+), 254 deletions(-)
  create mode 100644 docs/chat-item-labels.md
  create mode 100644 tests/e2e_ui/chat/test_item_label_chips.py
  create mode 100644 web/src/components/blocks/ChatMarkdown.itemLabels.test.tsx
@@ -1706,10 +1706,10 @@ index 0000000000000000000000000000000000000000..77a05f5690427b3656f637ae80a03073
 +  );
 +}
 diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
-index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..35b3ecd0462e88ac600129a938b26d1d4ef1d7e7 100644
+index 57f86f690b0fdacfd5ef1b49452b27fccac8af4c..50f3954f4166cd0ea9ea6ccb394cf2401a28dfd2 100644
 --- a/web/src/components/chat/Transcript.tsx
 +++ b/web/src/components/chat/Transcript.tsx
-@@ -42,12 +42,14 @@ import { FactorySessionIdentity } from "@/projectHome/FactorySessionIdentity";
+@@ -41,12 +41,14 @@ import { FactorySessionIdentity } from "@/projectHome/FactorySessionIdentity";
  import { useSearchParams } from "@/lib/routing";
  import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
  import { onFindOpened } from "@/lib/nativeBridge";
@@ -1724,15 +1724,15 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..35b3ecd0462e88ac600129a938b26d1d
  import {
    RunnerStartingIndicator,
    McpStartupIndicator,
-@@ -58,6 +60,7 @@ import {
-   type ConversationScroller,
+@@ -55,6 +57,7 @@ import {
+ import { CHAT_COLUMN_WIDTH } from "@/pages/chatLayout";
+ import {
    BubbleView,
-   ConversationScrollRefBridge,
 +  buildBubbleItemLabelIndex,
    HistoryAutoLoader,
    HistoryLoadingIndicator,
    JumpToTopButton,
-@@ -484,176 +487,192 @@ function TranscriptImpl({
+@@ -477,172 +480,188 @@ function TranscriptImpl({
  
    const showWorkingIndicator =
      !sandboxFailed && shouldShowWorkingIndicator(display.showsWorking, display.bubbles);
@@ -1791,6 +1791,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..35b3ecd0462e88ac600129a938b26d1d
 -        className="session-chat-transcript @container/chat relative flex min-h-0 flex-1 overflow-hidden"
 -      >
 -        <Conversation
+-          onScroller={setScroller}
 -          className={cn(
 -            !isMobileViewport &&
 -              (hasPinnedBanner ? "chat-scroll-composer-fade" : "chat-scroll-fade"),
@@ -1803,6 +1804,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..35b3ecd0462e88ac600129a938b26d1d
 -          <ConversationContent
 -            scrollClassName="transcript-hide-native-scrollbar"
 +          <Conversation
++            onScroller={setScroller}
              className={cn(
 -              "chat-conversation-content mx-auto w-full gap-4 px-4 pb-6 md:px-[clamp(0px,calc((var(--chat-column-width)+3.5rem-100cqi)*0.5),1.75rem)]",
 -              hasPinnedBanner ? "pt-4" : "pt-20",
@@ -1814,9 +1816,6 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..35b3ecd0462e88ac600129a938b26d1d
 +              "flex-1",
              )}
            >
--            {/* Scroll helpers — must live inside StickToBottom to access context. */}
--            <ScrollToBottomOnSend nonce={sendScrollNonce} />
--            <KeepBottomOnResize />
 -            <HistoryAutoLoader
 -              scrollElement={scroller?.el ?? null}
 -              rowCount={display.streamBubbles.length}
@@ -1837,9 +1836,6 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..35b3ecd0462e88ac600129a938b26d1d
 +                CHAT_COLUMN_WIDTH,
 +              )}
 +            >
-+              {/* Scroll helpers — must live inside StickToBottom to access context. */}
-+              <ScrollToBottomOnSend nonce={sendScrollNonce} />
-+              <KeepBottomOnResize />
 +              <HistoryAutoLoader
 +                scrollElement={scroller?.el ?? null}
 +                rowCount={display.streamBubbles.length}
@@ -1984,8 +1980,6 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..35b3ecd0462e88ac600129a938b26d1d
 +                remeasureNonce={spacerMeasureNonce}
 +              />
 +            </ConversationContent>
-+            {/* After the content, so the scroll element's ref is attached when its layout effect runs. */}
-+            <ConversationScrollRefBridge onScroller={setScroller} />
 +            <TranscriptPaletteCommands
                conversationId={display.conversationId}
 -              blockCount={display.blockCount}
@@ -1999,8 +1993,6 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..35b3ecd0462e88ac600129a938b26d1d
 +              messageNav={nav}
              />
 -          </ConversationContent>
--          {/* After the content, so the scroll element's ref is attached when its layout effect runs. */}
--          <ConversationScrollRefBridge onScroller={setScroller} />
 -          <TranscriptPaletteCommands
 -            conversationId={display.conversationId}
 -            bubbles={display.streamBubbles}
@@ -2078,7 +2070,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..35b3ecd0462e88ac600129a938b26d1d
    );
  }
 diff --git a/web/src/components/chat/chatBubbleParts.tsx b/web/src/components/chat/chatBubbleParts.tsx
-index 41669c81c652911cff57e3e35b299b62f2e95e95..fa3cc58d49d22fadb51b5ff1aa457e66d51d0226 100644
+index 04695e674556f83cb2be40f896bc88f3b0c6ad5f..8a0f7a6654ec4c2a754debf1fcfbff0601717b9f 100644
 --- a/web/src/components/chat/chatBubbleParts.tsx
 +++ b/web/src/components/chat/chatBubbleParts.tsx
 @@ -139,6 +139,15 @@ import { FailedAttachment, PendingAttachment } from "./PendingAttachment";

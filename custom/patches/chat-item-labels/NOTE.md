@@ -1,7 +1,7 @@
 # chat-item-labels
 
-Needs: codex-native-mode-instructions, session-labels-ui
-Covers: 7250941402da7ad4
+Needs: codex-native-mode-instructions, session-labels-ui, transcript-follow
+Covers: 92acbfcb78fe1421
 
 Bracketed labels such as `[Q2]` in chat become chips that preview the item
 they refer to; `~~[Q2]~~` closes it, and an Open items bar lists what is still

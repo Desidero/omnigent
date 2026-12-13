@@ -32,15 +32,15 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
  web/src/components/chat/Transcript.tsx      |   7 +-
- web/src/components/chat/chatBubbleParts.tsx | 116 ++++++++++++---
- web/src/pages/ChatPage.historyLoad.test.tsx | 157 +++++++++++++++++++-
- 3 files changed, 255 insertions(+), 25 deletions(-)
+ web/src/components/chat/chatBubbleParts.tsx | 116 +++++++++++---
+ web/src/pages/ChatPage.historyLoad.test.tsx | 163 +++++++++++++++++++-
+ 3 files changed, 260 insertions(+), 26 deletions(-)
 
 diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
-index fb9a9e309a4c725152cbd8b1823cbc25098092d1..d8a437b5338c5cff9141d9f61761aa9d812a89de 100644
+index d556a90a8bd9ac4a826ad4cc7a06f75b48735fa9..0ee56161546a0693680474da590684bfb4a4d25c 100644
 --- a/web/src/components/chat/Transcript.tsx
 +++ b/web/src/components/chat/Transcript.tsx
-@@ -577,8 +577,11 @@ function TranscriptImpl({
+@@ -568,8 +568,11 @@ function TranscriptImpl({
                  )
                ) : (
                  <>
@@ -55,12 +55,12 @@ index fb9a9e309a4c725152cbd8b1823cbc25098092d1..d8a437b5338c5cff9141d9f61761aa9d
                      bubbles={display.streamBubbles}
                      scrollEl={scroller?.el ?? null}
 diff --git a/web/src/components/chat/chatBubbleParts.tsx b/web/src/components/chat/chatBubbleParts.tsx
-index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..ab12652a728b28472d3c8a816b2f783304b3ee28 100644
+index 8a0f7a6654ec4c2a754debf1fcfbff0601717b9f..b36613024fe8bb77fa2f0164a5334aa4dced753f 100644
 --- a/web/src/components/chat/chatBubbleParts.tsx
 +++ b/web/src/components/chat/chatBubbleParts.tsx
-@@ -2189,14 +2189,36 @@ export const KeepBottomOnResize = memo(function KeepBottomOnResize() {
-   return null;
- });
+@@ -2088,14 +2088,36 @@ function AssistantBubble({
+ // Scroll helpers — rendered inside <Conversation> / as its siblings.
+ // ---------------------------------------------------------------------------
  
 -export function HistoryLoadingIndicator() {
 +/** How long a page has to be loading before the spinner shows: a page from memory never flashes it. */
@@ -98,7 +98,7 @@ index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..ab12652a728b28472d3c8a816b2f7833
      </div>
    );
  }
-@@ -2894,6 +2916,9 @@ export const JumpToTopButton = memo(function JumpToTopButton({
+@@ -2751,6 +2773,9 @@ export const JumpToTopButton = memo(function JumpToTopButton({
    // Pixels below the conversation's top edge that count as "hovering the top".
    const HOVER_BAND_PX = 140;
  
@@ -108,7 +108,7 @@ index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..ab12652a728b28472d3c8a816b2f7833
    // Hover detection on the wrapper so the pill (a wrapper child) stays in-band.
    useEffect(() => {
      if (!containerEl) return;
-@@ -2911,34 +2936,87 @@ export const JumpToTopButton = memo(function JumpToTopButton({
+@@ -2768,34 +2793,87 @@ export const JumpToTopButton = memo(function JumpToTopButton({
    }, [containerEl]);
  
    // Track whether the loaded window is scrolled to its very top, and reveal the
@@ -213,25 +213,31 @@ index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..ab12652a728b28472d3c8a816b2f7833
    }, [scrollEl]);
  
 diff --git a/web/src/pages/ChatPage.historyLoad.test.tsx b/web/src/pages/ChatPage.historyLoad.test.tsx
-index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..0784d100fb4d595c01a442b43dddd6c60e9b1d05 100644
+index f0a00183b5c32eaf9f08d24c547b556742a078cd..687925f1cbf4d872454784fc32fe034aee74394e 100644
 --- a/web/src/pages/ChatPage.historyLoad.test.tsx
 +++ b/web/src/pages/ChatPage.historyLoad.test.tsx
-@@ -1,11 +1,13 @@
+@@ -1,4 +1,4 @@
 -import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 +import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
  import { Profiler, useEffect, useState } from "react";
  import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  import type { UserMessageBlock } from "@/lib/blocks";
- import { TRANSCRIPT_SCROLLBAR_DRAG_EVENT } from "@/pages/TranscriptScrollbar";
+@@ -6,7 +6,13 @@ import { TRANSCRIPT_SCROLLBAR_DRAG_EVENT } from "@/pages/TranscriptScrollbar";
  import { useChatStore } from "@/store/chatStore";
+ import { TranscriptFollow } from "@/components/chat/transcriptFollow";
+ import type * as TranscriptFollowModule from "@/components/chat/transcriptFollow";
+-import { HistoryAutoLoader, JumpToTopButton, LatestTurnSpacer } from "./ChatPage";
 +import { HISTORY_LOADING_REVEAL_MS } from "@/components/chat/chatBubbleParts";
- import {
-   HistoryAutoLoader,
++import {
++  HistoryAutoLoader,
 +  HistoryLoadingIndicator,
-   JumpToTopButton,
-   KeepBottomOnResize,
-   LatestTurnSpacer,
-@@ -1799,6 +1801,52 @@ describe("LatestTurnSpacer", () => {
++  JumpToTopButton,
++  LatestTurnSpacer,
++} from "./ChatPage";
+ 
+ // The transcript's scroll element, as the conversation provides it.
+ const transcriptScroll = vi.hoisted(() => ({ el: null as HTMLElement | null }));
+@@ -1487,6 +1493,52 @@ describe("LatestTurnSpacer", () => {
    });
  });
  
@@ -284,7 +290,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..0784d100fb4d595c01a442b43dddd6c6
  describe("JumpToTopButton", () => {
    afterEach(() => {
      cleanup();
-@@ -1888,7 +1936,7 @@ describe("JumpToTopButton", () => {
+@@ -1574,7 +1626,7 @@ describe("JumpToTopButton", () => {
      expect(pill().className).toContain("pointer-events-none");
    });
  
@@ -293,7 +299,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..0784d100fb4d595c01a442b43dddd6c6
      vi.useFakeTimers();
      const { container, scroll, scroller } = makeScroller({
        scrollTop: 500,
-@@ -1901,8 +1949,9 @@ describe("JumpToTopButton", () => {
+@@ -1587,8 +1639,9 @@ describe("JumpToTopButton", () => {
      // Mount reads the initial position; no scroll yet, so the pill stays hidden.
      expect(pill().className).toContain("pointer-events-none");
  
@@ -304,7 +310,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..0784d100fb4d595c01a442b43dddd6c6
        metrics.scrollTop = 300;
        fireEvent.scroll(scroll);
      });
-@@ -1925,14 +1974,114 @@ describe("JumpToTopButton", () => {
+@@ -1611,14 +1664,114 @@ describe("JumpToTopButton", () => {
  
      render(<JumpToTopButton containerEl={container} scroller={scroller} hasMoreHistory={true} />);
  

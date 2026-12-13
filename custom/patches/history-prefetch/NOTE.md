@@ -1,7 +1,7 @@
 # history-prefetch
 
-Needs: none
-Covers: f7a8175a372b438c
+Needs: transcript-follow
+Covers: 65d66e86a0cda2c0
 
 History is read 300 items at a time, and older pages are fetched well
 before a scroll-up reaches the top, so paging back through a long
