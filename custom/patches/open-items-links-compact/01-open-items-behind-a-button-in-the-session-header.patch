@@ -16,6 +16,11 @@ same chips, titles, latest-reply grouping, Closed fold, dismiss and restore,
 and each item's preview with "Show in conversation", which closes the panel
 so the message it jumps to is not covered.
 
+On the iOS shell the page stays full height under the keyboard, so a sheet
+docked to the bottom edge would sit under it, with whatever is being typed
+in the sheet out of sight. While the keyboard is up the sheet stands on it,
+and the field being typed in is scrolled back into view as the sheet moves.
+
 The transcript still derives the items, so it owns the button and portals
 it into a slot the header provides (one line in ChatHeader). OpenItemsPanel
 gains a "section" layout for use inside another panel instead of being
@@ -33,20 +38,23 @@ Local only: this extends the chat-item-labels series (the open-items
 tracker), which is not upstream, and is not proposed upstream yet.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- docs/chat-item-labels.md                      |  19 ++-
+ docs/chat-item-labels.md                      |  19 +-
  tests/e2e_ui/chat/test_item_label_chips.py    |  16 +-
- web/src/components/chat/OpenItemsPanel.tsx    |  49 +++++-
- .../chat/SessionItemsButton.test.tsx          | 148 ++++++++++++++++++
- .../components/chat/SessionItemsButton.tsx    |  98 ++++++++++++
- web/src/components/chat/Transcript.tsx        |  26 ++-
- web/src/shell/ChatHeader.test.tsx             |  18 +++
+ web/src/components/chat/OpenItemsPanel.tsx    |  49 +++-
+ .../chat/SessionItemsButton.test.tsx          | 256 ++++++++++++++++++
+ .../components/chat/SessionItemsButton.tsx    | 101 +++++++
+ web/src/components/chat/Transcript.tsx        |  26 +-
+ web/src/hooks/useSheetAboveKeyboard.ts        |  40 +++
+ web/src/shell/ChatHeader.test.tsx             |  18 ++
  web/src/shell/ChatHeader.tsx                  |   3 +
- web/src/shell/SessionItemsHeaderSlot.tsx      |  41 +++++
- 9 files changed, 392 insertions(+), 26 deletions(-)
+ web/src/shell/SessionItemsHeaderSlot.tsx      |  41 +++
+ 10 files changed, 543 insertions(+), 26 deletions(-)
  create mode 100644 web/src/components/chat/SessionItemsButton.test.tsx
  create mode 100644 web/src/components/chat/SessionItemsButton.tsx
+ create mode 100644 web/src/hooks/useSheetAboveKeyboard.ts
  create mode 100644 web/src/shell/SessionItemsHeaderSlot.tsx
 
 diff --git a/docs/chat-item-labels.md b/docs/chat-item-labels.md
@@ -232,12 +240,12 @@ index fa90a49ca033aae6929add93951b05182b4f203b..7e52db24a01257c0a08a589b42e38a7f
            )}
 diff --git a/web/src/components/chat/SessionItemsButton.test.tsx b/web/src/components/chat/SessionItemsButton.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..9510ba7aed2ac5c0c6cd36a969b1b3bbf125af52
+index 0000000000000000000000000000000000000000..5722a34c438807a5f580f37b07ce0c5f470414de
 --- /dev/null
 +++ b/web/src/components/chat/SessionItemsButton.test.tsx
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,256 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
++import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 +import { MemoryRouter } from "react-router-dom";
 +import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 +
@@ -383,13 +391,121 @@ index 0000000000000000000000000000000000000000..9510ba7aed2ac5c0c6cd36a969b1b3bb
 +    expect(within(panel).getByRole("heading", { name: "Open items" })).toBeTruthy();
 +    expect((within(panel).getByTestId("open-items") as HTMLDetailsElement).open).toBe(true);
 +  });
++
++  describe("on the iOS shell, with its keyboard", () => {
++    // The shell reports the keyboard natively; WebKit's own viewport stays full height.
++    let nativeViewport: { width: number; height: number };
++    let keyboardListeners: Set<() => void>;
++    let sheetResized: Set<ResizeObserverCallback>;
++    const raiseKeyboard = (visibleHeight: number) =>
++      act(() => {
++        nativeViewport.height = visibleHeight;
++        for (const listener of [...keyboardListeners]) listener();
++      });
++    const resizeSheet = () =>
++      act(() => {
++        for (const callback of [...sheetResized]) callback([], {} as ResizeObserver);
++      });
++
++    beforeEach(() => {
++      viewport.mobile = true;
++      vi.stubGlobal("innerHeight", 844);
++      vi.stubGlobal("visualViewport", Object.assign(new EventTarget(), { offsetTop: 0, height: 844 }));
++      nativeViewport = { width: window.innerWidth, height: 844 };
++      keyboardListeners = new Set();
++      vi.stubGlobal("omnigentNative", {
++        kind: "ios",
++        getKeyboardViewport: () => nativeViewport,
++        onKeyboardViewportChanged: (listener: () => void) => {
++          keyboardListeners.add(listener);
++          return () => keyboardListeners.delete(listener);
++        },
++      });
++      sheetResized = new Set();
++      vi.stubGlobal(
++        "ResizeObserver",
++        class {
++          private readonly callback: ResizeObserverCallback;
++          constructor(callback: ResizeObserverCallback) {
++            this.callback = callback;
++          }
++          observe() {
++            sheetResized.add(this.callback);
++          }
++          disconnect() {
++            sheetResized.delete(this.callback);
++          }
++        },
++      );
++    });
++
++    afterEach(() => {
++      vi.unstubAllGlobals();
++    });
++
++    it("stands the sheet on the keyboard and keeps the focused control in view", () => {
++      renderButton([ITEMS, "Looking."]);
++      const panel = openPanel();
++      expect(panel.style.bottom).toBe("");
++      const field = within(panel).getAllByRole("button", { name: /^Show item Q2/ })[0];
++      act(() => field.focus());
++      const reveal = vi.fn();
++      field.scrollIntoView = reveal;
++
++      // 336px of the full-height page are under the keyboard.
++      raiseKeyboard(508);
++      expect(panel.style.bottom).toBe("336px");
++      expect(panel.style.paddingBottom).toBe("1rem");
++      expect(reveal).toHaveBeenCalledWith({ block: "nearest" });
++
++      // The height cap shrinks a frame later: the field is brought back again.
++      reveal.mockClear();
++      resizeSheet();
++      expect(reveal).toHaveBeenCalledWith({ block: "nearest" });
++
++      raiseKeyboard(844);
++      expect(panel.style.bottom).toBe("");
++      expect(panel.style.paddingBottom).toBe("");
++      reveal.mockClear();
++      resizeSheet();
++      expect(reveal).not.toHaveBeenCalled();
++    });
++
++    it("leaves focus in an item's card, opened from the sheet, to the card", () => {
++      renderButton([ITEMS, "Still need [Q2]."]);
++      const panel = openPanel();
++      fireEvent.click(within(panel).getAllByRole("button", { name: /^Show item Q2/ })[0]);
++      const inCard = screen.getByRole("button", { name: "Show in conversation" });
++      expect(panel.contains(inCard)).toBe(false);
++      act(() => inCard.focus());
++      const reveal = vi.fn();
++      inCard.scrollIntoView = reveal;
++
++      raiseKeyboard(508);
++      expect(panel.style.bottom).toBe("336px");
++      resizeSheet();
++      expect(reveal).not.toHaveBeenCalled();
++    });
++
++    it("closes when a field behind it takes focus, so it never stands over the composer", () => {
++      renderButton([ITEMS, "Looking."]);
++      openPanel();
++      const composer = document.createElement("textarea");
++      document.body.appendChild(composer);
++
++      act(() => composer.focus());
++      raiseKeyboard(508);
++      expect(screen.queryByTestId("session-items-panel")).toBeNull();
++      composer.remove();
++    });
++  });
 +});
 diff --git a/web/src/components/chat/SessionItemsButton.tsx b/web/src/components/chat/SessionItemsButton.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..45822f6495cc05bb6751427707ea9d239b73f6c2
+index 0000000000000000000000000000000000000000..b9ef62dacce577374cf82388dafba69ea9603cf5
 --- /dev/null
 +++ b/web/src/components/chat/SessionItemsButton.tsx
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,101 @@
 +import { useContext, useEffect, useState } from "react";
 +import { createPortal } from "react-dom";
 +import { BookmarkIcon } from "lucide-react";
@@ -397,6 +513,7 @@ index 0000000000000000000000000000000000000000..45822f6495cc05bb6751427707ea9d23
 +import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 +import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 +import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
++import { useSheetAboveKeyboard } from "@/hooks/useSheetAboveKeyboard";
 +import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 +import { ItemLabelIndexContext } from "@/lib/itemLabels";
 +import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
@@ -416,6 +533,7 @@ index 0000000000000000000000000000000000000000..45822f6495cc05bb6751427707ea9d23
 +  const isMobile = useIsMobileViewport();
 +  const openCount = useOpenItemCount();
 +  const [open, setOpen] = useState(false);
++  const aboveKeyboard = useSheetAboveKeyboard(isMobile && open);
 +  // "Show in conversation" in an item's preview jumps to a message: get out of its way.
 +  const [searchParams] = useSearchParams();
 +  const jumpTarget = searchParams.get(MESSAGE_QUERY_PARAM);
@@ -459,7 +577,8 @@ index 0000000000000000000000000000000000000000..45822f6495cc05bb6751427707ea9d23
 +          data-testid="session-items-panel"
 +          aria-describedby={undefined}
 +          className="top-auto bottom-0 max-h-[80dvh] max-w-full translate-y-0 gap-2 overflow-y-auto rounded-b-none px-2 pt-4 pb-[calc(1rem+var(--omnigent-safe-bottom,0px))] sm:max-w-full"
-+          style={{ top: "auto" }}
++          style={{ top: "auto", ...aboveKeyboard.style }}
++          onFocus={aboveKeyboard.onFocus}
 +        >
 +          <DialogTitle className="px-3">{PANEL_NAME}</DialogTitle>
 +          <OpenItemsPanel layout="section" />
@@ -546,6 +665,52 @@ index fb9a9e309a4c725152cbd8b1823cbc25098092d1..e1dba61bc86f02b49394599772634dc2
          {/* Wrapper div gives us a ref to scope the SelectionPopup to the
        conversation area without requiring Conversation to forward refs. */}
          <div
+diff --git a/web/src/hooks/useSheetAboveKeyboard.ts b/web/src/hooks/useSheetAboveKeyboard.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..bcc12d4c3ff290d2e10bdffe00f2be2b4b432d78
+--- /dev/null
++++ b/web/src/hooks/useSheetAboveKeyboard.ts
+@@ -0,0 +1,40 @@
++import { useLayoutEffect, useRef, useState, type CSSProperties, type FocusEvent } from "react";
++import { useIOSNativeKeyboardInset } from "@/hooks/useIOSNativeKeyboardInset";
++
++/**
++ * The iOS shell keeps the page full height under its keyboard, so a sheet
++ * docked to the bottom edge ends up under it. While `active`, props for the
++ * sheet that stand it on the keyboard and keep the field being typed in it in
++ * view as the sheet moves and its height cap shrinks.
++ */
++export function useSheetAboveKeyboard(active: boolean): {
++  style: CSSProperties | undefined;
++  onFocus: (event: FocusEvent<HTMLElement>) => void;
++} {
++  const keyboardInset = useIOSNativeKeyboardInset(active);
++  const [sheet, setSheet] = useState<HTMLElement | null>(null);
++  const focused = useRef<HTMLElement | null>(null);
++  useLayoutEffect(() => {
++    if (keyboardInset === 0 || sheet === null) return;
++    const reveal = () => {
++      const field = focused.current;
++      if (field !== null && field === document.activeElement) {
++        field.scrollIntoView?.({ block: "nearest" });
++      }
++    };
++    reveal();
++    // The shell publishes the sheet's height cap a frame after the inset: follow the sheet's resizes.
++    if (typeof ResizeObserver === "undefined") return;
++    const observer = new ResizeObserver(reveal);
++    observer.observe(sheet);
++    return () => observer.disconnect();
++  }, [keyboardInset, sheet]);
++  return {
++    style: keyboardInset > 0 ? { bottom: keyboardInset, paddingBottom: "1rem" } : undefined,
++    onFocus: (event) => {
++      setSheet(event.currentTarget);
++      // Focus in a popover opened from the sheet bubbles here too; only the sheet's own counts.
++      focused.current = event.currentTarget.contains(event.target) ? event.target : null;
++    },
++  };
++}
 diff --git a/web/src/shell/ChatHeader.test.tsx b/web/src/shell/ChatHeader.test.tsx
 index 9716bf5f927dd6ab9f08d0de4a73d7bf3858ec4c..857bc56514dd8997aa44f0da0d522904d48be19c 100644
 --- a/web/src/shell/ChatHeader.test.tsx
