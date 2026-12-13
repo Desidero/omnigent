@@ -52,6 +52,12 @@ function contentTopOf(list: HTMLElement, scroller: HTMLElement): number {
 
 beforeAll(() => {
   // jsdom does no layout: give the scroller a viewport and every row a height.
+  // The virtualizer sizes its viewport by clientHeight and measures rows by offsetHeight.
+  stub("clientHeight", {
+    get(this: HTMLElement) {
+      return isScroller(this) ? VIEWPORT_HEIGHT : 0;
+    },
+  });
   stub("offsetHeight", {
     get(this: HTMLElement) {
       return heightOf(this);
