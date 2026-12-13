@@ -2,8 +2,6 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, renderHook, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
-import { StickToBottom } from "use-stick-to-bottom";
-import type * as StickToBottomModule from "use-stick-to-bottom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -12,6 +10,7 @@ import type { Bubble } from "@/lib/renderItems";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import { ForkDialogContextProvider } from "@/shell/ForkDialogContext";
 import {
+  AVAILABLE,
   type PaletteCommand,
   unavailableBecause,
   usePaletteCommandsStore,
@@ -24,6 +23,7 @@ import { useChatStore } from "@/store/chatStore";
 
 import { useStopResponsePaletteCommand } from "./stopResponse";
 import { ApprovalAnswerableContext } from "@/components/blocks/ApprovalCard";
+import { TranscriptFollow, TranscriptScrollContext } from "./transcriptFollow";
 import { Transcript } from "./Transcript";
 import { NO_PROMPT_YET } from "./latestMessageCommands";
 import { AT_NEWEST_MESSAGE, TranscriptPaletteCommands } from "./TranscriptPaletteCommands";
@@ -39,17 +39,8 @@ const clipboard = vi.hoisted(() => ({
 }));
 vi.mock("@/lib/clipboard", () => ({ copyText: clipboard.text }));
 vi.mock("@/lib/copyMarkdown", () => ({ copyMarkdown: clipboard.markdown }));
-// Set to stand in for the transcript's scroll state; unset, the real one is used.
-const scroll = vi.hoisted(() => ({
-  state: null as { isAtBottom: boolean; scrollToBottom: (behavior: string) => void } | null,
-}));
-vi.mock("use-stick-to-bottom", async (importOriginal) => {
-  const original = await importOriginal<typeof StickToBottomModule>();
-  return {
-    ...original,
-    useStickToBottomContext: () => scroll.state ?? original.useStickToBottomContext(),
-  };
-});
+// The transcript's follow controller, with no scroll element.
+let transcriptScroll = { el: null, follow: new TranscriptFollow() };
 
 const BUBBLES: Bubble[] = [
   { kind: "user", itemId: "u1", content: [{ type: "input_text", text: "Fix the parser" }] },
@@ -69,7 +60,9 @@ function withFlag(on: boolean, openForkDialog = vi.fn()) {
     return (
       <CapabilitiesProvider info={info}>
         <ForkDialogContextProvider value={{ canFork: true, openForkDialog }}>
-          <StickToBottom>{children}</StickToBottom>
+          <TranscriptScrollContext.Provider value={transcriptScroll}>
+            {children}
+          </TranscriptScrollContext.Provider>
         </ForkDialogContextProvider>
       </CapabilitiesProvider>
     );
@@ -89,7 +82,7 @@ const command = (label: string) => {
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
-  scroll.state = null;
+  transcriptScroll = { el: null, follow: new TranscriptFollow() };
   vi.clearAllMocks();
   useChatStore.setState({ blocks: [], loadedItemIds: [], failedInputs: [], conversationId: null });
   writePeerSessionMessageDisplay("collapse");
@@ -161,19 +154,14 @@ describe("TranscriptPaletteCommands", () => {
   });
 
   it("scrolls to the newest message as the transcript's arrow does, greyed once there", () => {
-    const scrollToBottom = vi.fn();
-    scroll.state = { isAtBottom: false, scrollToBottom };
-    const { rerender } = render(
-      <TranscriptPaletteCommands conversationId="c1" bubbles={BUBBLES} />,
-      {
-        wrapper: withFlag(true),
-      },
-    );
+    const { follow } = transcriptScroll;
+    follow.detach();
+    render(<TranscriptPaletteCommands conversationId="c1" bubbles={BUBBLES} />, {
+      wrapper: withFlag(true),
+    });
+    expect(command("Scroll to newest message").availability).toEqual(AVAILABLE);
     act(() => command("Scroll to newest message").run());
-    expect(scrollToBottom).toHaveBeenCalledWith("instant");
-
-    scroll.state = { isAtBottom: true, scrollToBottom };
-    rerender(<TranscriptPaletteCommands conversationId="c1" bubbles={BUBBLES} />);
+    expect(follow.following).toBe(true);
     expect(command("Scroll to newest message").availability).toEqual({
       available: false,
       reason: AT_NEWEST_MESSAGE,
@@ -263,7 +251,6 @@ describe("TranscriptPaletteCommands in the transcript", () => {
               containerEl={null}
               scroller={null}
               setScroller={vi.fn()}
-              sendScrollNonce={0}
               hasMoreHistory={false}
               loadingMoreHistory={false}
               isMobileViewport={false}
@@ -306,7 +293,6 @@ describe("TranscriptPaletteCommands in the transcript", () => {
               containerEl={null}
               scroller={null}
               setScroller={vi.fn()}
-              sendScrollNonce={0}
               hasMoreHistory={false}
               loadingMoreHistory={false}
               isMobileViewport={false}
@@ -373,7 +359,6 @@ function renderTranscript(quickPick: boolean, readOnly = false, answerable = tru
               containerEl={null}
               scroller={null}
               setScroller={vi.fn()}
-              sendScrollNonce={0}
               hasMoreHistory={false}
               loadingMoreHistory={false}
               isMobileViewport={false}
