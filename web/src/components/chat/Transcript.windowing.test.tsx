@@ -1,12 +1,12 @@
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
-import { StrictMode } from "react";
-import type * as StickToBottomModule from "use-stick-to-bottom";
+import { type ReactNode, StrictMode, useMemo } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import type * as ChatBubblePartsModule from "./chatBubbleParts";
 import type * as ReactVirtualModule from "@tanstack/react-virtual";
 import type { Bubble } from "@/lib/renderItems";
 import { useChatStore } from "@/store/chatStore";
 import { type TranscriptGeometry, VirtualBubbleList } from "./Transcript";
+import { TranscriptFollow, TranscriptScrollContext } from "./transcriptFollow";
 
 const virtualizerState = vi.hoisted(() => ({
   current: null as ReturnType<typeof ReactVirtualModule.useVirtualizer> | null,
@@ -27,15 +27,9 @@ vi.mock("./chatBubbleParts", async (importOriginal) => ({
   BubbleView: () => <div />,
 }));
 
-const lock = {
-  state: { isAtBottom: true, escapedFromLock: false, scrollTop: 0 },
-  stopScroll: vi.fn(),
-  scrollToBottom: vi.fn(),
-};
-vi.mock("use-stick-to-bottom", async (importOriginal) => ({
-  ...(await importOriginal<typeof StickToBottomModule>()),
-  useStickToBottomContext: () => lock,
-}));
+// The transcript's follow controller, attached to the test's scroller.
+let follow = new TranscriptFollow();
+let detachFollow: (() => void) | null = null;
 
 const viewport = 500;
 const rowHeight = 140;
@@ -77,17 +71,11 @@ function makeScroller() {
       },
     },
   });
-  Object.defineProperty(lock.state, "scrollTop", {
-    configurable: true,
-    get: () => scrollEl.scrollTop,
-    set: (value: number) => {
-      scrollEl.scrollTop = value;
-    },
-  });
   scrollEl.getBoundingClientRect = () => ({ top: 0, height: viewport, width: 800 }) as DOMRect;
   scrollEl.scrollTo = (options) => {
     if (typeof options === "object" && options.top !== undefined) scrollEl.scrollTop = options.top;
   };
+  detachFollow = follow.attach(scrollEl, scrollEl);
   return scrollEl;
 }
 
@@ -103,6 +91,13 @@ function stubRowRects() {
   });
 }
 
+function ScrollProvider({ el, children }: { el: HTMLElement | null; children: ReactNode }) {
+  const scroll = useMemo(() => ({ el, follow }), [el]);
+  return (
+    <TranscriptScrollContext.Provider value={scroll}>{children}</TranscriptScrollContext.Provider>
+  );
+}
+
 function transcript(
   scrollEl: HTMLElement | null,
   conversationId: string,
@@ -111,19 +106,21 @@ function transcript(
   onGeometryChange: (geometry: TranscriptGeometry) => void = vi.fn(),
 ) {
   return (
-    <VirtualBubbleList
-      bubbles={items}
-      scrollEl={scrollEl}
-      lastAssistantIndex={-1}
-      showsWorking={false}
-      sessionIdle
-      conversationId={conversationId}
-      hasTasks={false}
-      loadingMoreHistory={false}
-      disableVirtualization={false}
-      messageId={messageId}
-      onGeometryChange={onGeometryChange}
-    />
+    <ScrollProvider el={scrollEl}>
+      <VirtualBubbleList
+        bubbles={items}
+        scrollEl={scrollEl}
+        lastAssistantIndex={-1}
+        showsWorking={false}
+        sessionIdle
+        conversationId={conversationId}
+        hasTasks={false}
+        loadingMoreHistory={false}
+        disableVirtualization={false}
+        messageId={messageId}
+        onGeometryChange={onGeometryChange}
+      />
+    </ScrollProvider>
   );
 }
 
@@ -148,6 +145,17 @@ function recordMounts(scrollEl: HTMLElement) {
   };
 }
 
+/**
+ * The sizes a browser's ResizeObserver reports for the rows mounted during a
+ * reader's scroll: the library measures those only from its observer.
+ */
+function deliverRowSizes() {
+  const virtualizer = virtualizerState.current!;
+  act(() => {
+    for (const item of virtualizer.getVirtualItems()) virtualizer.resizeItem(item.index, rowHeight);
+  });
+}
+
 function topVisibleRow(scrollEl: HTMLElement) {
   const rows = [...scrollEl.querySelectorAll<HTMLElement>("[data-bubble-key]")];
   const paddingTop = parseFloat(rows[0]!.parentElement!.style.paddingTop);
@@ -166,7 +174,9 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
   useChatStore.setState({ conversationId: null });
-  lock.state = { isAtBottom: true, escapedFromLock: false, scrollTop: 0 };
+  detachFollow?.();
+  detachFollow = null;
+  follow = new TranscriptFollow();
 });
 
 it("mounts the incoming bottom first, and returns to a saved middle anchor", async () => {
@@ -182,11 +192,14 @@ it("mounts the incoming bottom first, and returns to a saved middle anchor", asy
   act(() => vi.advanceTimersByTime(50));
   await act(async () => {});
   act(() => {
+    // The reader scrolls up.
+    fireEvent.wheel(scrollEl, { deltaY: -100 });
     scrollEl.scrollTop = 50 * (280 + gap);
     fireEvent.scroll(scrollEl);
   });
   await act(async () => {});
   act(() => fireEvent.scroll(scrollEl));
+  deliverRowSizes();
   const anchor = topVisibleRow(scrollEl);
   act(() => useChatStore.setState({ conversationId: "switch-b" }));
   let mounts = recordMounts(scrollEl);
@@ -200,8 +213,7 @@ it("mounts the incoming bottom first, and returns to a saved middle anchor", asy
     bKeys.every((key) => key.startsWith("user:switch-b-") && Number(key.split("-").at(-1)) > 85),
   ).toBe(true);
   expect(scrollEl.scrollHeight - viewport - scrollEl.scrollTop).toBeLessThanOrEqual(2);
-  expect(lock.state.isAtBottom).toBe(true);
-  expect(lock.state.escapedFromLock).toBe(false);
+  expect(follow.following).toBe(true);
 
   act(() => useChatStore.setState({ conversationId: "switch-a" }));
   mounts = recordMounts(scrollEl);
@@ -243,6 +255,70 @@ it("mounts the incoming bottom first, and returns to a saved middle anchor", asy
   expect(topVisibleRow(scrollEl)).toEqual(beforePrepend);
 });
 
+it("ends a mid-history restore when the reader jumps to the latest", async () => {
+  vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
+  stubRowRects();
+  const scrollEl = makeScroller();
+  const a = bubbles("jump-a");
+  const b = bubbles("jump-b");
+  useChatStore.setState({ conversationId: "jump-a" });
+  const view = render(transcript(scrollEl, "jump-a", a), { container: scrollEl });
+  await act(async () => {});
+  act(() => vi.advanceTimersByTime(50));
+  await act(async () => {});
+  act(() => {
+    fireEvent.wheel(scrollEl, { deltaY: -100 });
+    scrollEl.scrollTop = 50 * (rowHeight + gap);
+    fireEvent.scroll(scrollEl);
+  });
+  await act(async () => {});
+  act(() => fireEvent.scroll(scrollEl));
+  act(() => useChatStore.setState({ conversationId: "jump-b" }));
+  view.rerender(transcript(scrollEl, "jump-b", b));
+  await act(async () => {});
+  act(() => vi.advanceTimersByTime(50));
+  await act(async () => {});
+  // Back in A, its saved middle is restored frame by frame; the reader jumps to the end.
+  act(() => useChatStore.setState({ conversationId: "jump-a" }));
+  view.rerender(transcript(scrollEl, "jump-a", a));
+  await act(async () => {});
+  expect(follow.following).toBe(false);
+  act(() => follow.jumpToLatest());
+  act(() => vi.advanceTimersByTime(100));
+  await act(async () => {});
+  expect(follow.following).toBe(true);
+  expect(scrollEl.scrollHeight - viewport - scrollEl.scrollTop).toBeLessThanOrEqual(1);
+});
+
+it.each([
+  ["stops following", false],
+  ["keeps following once the reader has jumped back to the end", true],
+])("a history page the reader went up for %s", async (_name, cameBack) => {
+  vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
+  stubRowRects();
+  const scrollEl = makeScroller();
+  const items = bubbles("late-page");
+  useChatStore.setState({ conversationId: "late-page" });
+  const view = render(transcript(scrollEl, "late-page", items), { container: scrollEl });
+  await act(async () => {});
+  act(() => vi.advanceTimersByTime(50));
+  await act(async () => {});
+  act(() => {
+    fireEvent.wheel(scrollEl, { deltaY: -100 });
+    scrollEl.scrollTop -= 300;
+    fireEvent.scroll(scrollEl);
+  });
+  await act(async () => {});
+  if (cameBack) act(() => follow.jumpToLatest());
+  view.rerender(transcript(scrollEl, "late-page", [...bubbles("older").slice(0, 3), ...items]));
+  await act(async () => {});
+  act(() => vi.advanceTimersByTime(50));
+  await act(async () => {});
+  expect(follow.following).toBe(cameBack);
+  if (cameBack)
+    expect(scrollEl.scrollHeight - viewport - scrollEl.scrollTop).toBeLessThanOrEqual(1);
+});
+
 it("mounts the bottom when a scroll element attaches after an empty initial render", () => {
   stubRowRects();
   const scrollEl = makeScroller();
@@ -276,11 +352,14 @@ it("waits for rows before restoring an initially empty conversation", async () =
   expect(scrollEl.scrollHeight - viewport - scrollEl.scrollTop).toBeLessThanOrEqual(2);
 
   act(() => {
+    // The reader scrolls up.
+    fireEvent.wheel(scrollEl, { deltaY: -100 });
     scrollEl.scrollTop = 50 * (280 + gap);
     fireEvent.scroll(scrollEl);
   });
   await act(async () => {});
   act(() => fireEvent.scroll(scrollEl));
+  deliverRowSizes();
   const anchor = topVisibleRow(scrollEl);
   act(() => useChatStore.setState({ conversationId: "hydrating-away" }));
   view.rerender(transcript(scrollEl, "hydrating-away", bubbles("hydrating-away")));
@@ -296,15 +375,14 @@ it("waits for rows before restoring an initially empty conversation", async () =
   expect(topVisibleRow(scrollEl)).toEqual(anchor);
 });
 
-it("keeps bottom lock while a deep-link target is not loaded", async () => {
+it("follows the end while a deep-link target is not loaded", async () => {
   stubRowRects();
   const scrollEl = makeScroller();
   useChatStore.setState({ conversationId: "missing-link-a" });
   const view = render(transcript(scrollEl, "missing-link-a", bubbles("missing-link-a")), {
     container: scrollEl,
   });
-  lock.state.isAtBottom = false;
-  lock.state.escapedFromLock = true;
+  act(() => follow.detach());
   act(() => useChatStore.setState({ conversationId: "missing-link-b" }));
   const mounts = recordMounts(scrollEl);
   view.rerender(transcript(scrollEl, "missing-link-b", bubbles("missing-link-b"), "not-loaded"));
@@ -312,8 +390,7 @@ it("keeps bottom lock while a deep-link target is not loaded", async () => {
   const keys = mounts();
   expect(keys.length).toBeGreaterThan(0);
   expect(keys.every((key) => Number(key.split("-").at(-1)) > 85)).toBe(true);
-  expect(lock.state.isAtBottom).toBe(true);
-  expect(lock.state.escapedFromLock).toBe(false);
+  expect(follow.following).toBe(true);
   expect(scrollEl.scrollHeight - viewport - scrollEl.scrollTop).toBeLessThanOrEqual(2);
 });
 
@@ -356,31 +433,20 @@ it("does not replay an outgoing message jump in the incoming conversation", asyn
   expect(scrollEl.scrollHeight - viewport - scrollEl.scrollTop).toBeLessThanOrEqual(2);
 });
 
-it("tells the bottom lock about virtualizer measurement corrections", async () => {
+it("applies a virtualizer measurement correction as one exact write", async () => {
   vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
   stubRowRects();
   const scrollEl = makeScroller();
-  const rawScroll = vi.spyOn(scrollEl, "scrollTo");
-  const writes: number[] = [];
-  Object.defineProperty(lock.state, "scrollTop", {
-    configurable: true,
-    get: () => scrollEl.scrollTop,
-    set: (value: number) => {
-      writes.push(value);
-      scrollEl.scrollTop = value;
-    },
-  });
-  useChatStore.setState({ conversationId: "measurement-lock" });
-  render(transcript(scrollEl, "measurement-lock", bubbles("measurement-lock")), {
+  useChatStore.setState({ conversationId: "measurement" });
+  render(transcript(scrollEl, "measurement", bubbles("measurement")), {
     container: scrollEl,
   });
   await act(async () => {});
   act(() => vi.advanceTimersByTime(50));
   await act(async () => {});
   act(() => {
+    fireEvent.wheel(scrollEl, { deltaY: -100 });
     scrollEl.scrollTop -= 100;
-    fireEvent.scroll(scrollEl);
-    scrollEl.scrollTop += 100;
     fireEvent.scroll(scrollEl);
   });
   await act(async () => {});
@@ -388,99 +454,17 @@ it("tells the bottom lock about virtualizer measurement corrections", async () =
   const virtualizer = virtualizerState.current!;
   virtualizer.scrollOffset = scrollEl.scrollTop;
   virtualizer.scrollDirection = "forward";
-  rawScroll.mockClear();
-  writes.length = 0;
+  const write = vi.spyOn(scrollEl, "scrollTo");
   const before = scrollEl.scrollTop;
   await act(async () => {
     virtualizer.resizeItem(Number(row.dataset.index), 100);
   });
-  expect(rawScroll).not.toHaveBeenCalled();
   // A 140px row remeasured at 100px shifts everything below it by 40px; the
-  // lock's write must be exactly that correction, not a nudge of any other size.
-  expect(writes).toEqual([before - 40]);
-});
-
-it("repins a transient clamp from a code block replacement only while following", async () => {
-  vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
-  stubRowRects();
-  const scrollEl = makeScroller();
-  useChatStore.setState({ conversationId: "code-replacement" });
-  render(transcript(scrollEl, "code-replacement", bubbles("code-replacement")), {
-    container: scrollEl,
-  });
-  await act(async () => {});
-  act(() => vi.advanceTimersByTime(50));
-  await act(async () => {});
-
-  const block = document.createElement("div");
-  block.dataset.streamdown = "code-block";
-  const placeholder = document.createElement("div");
-  block.append(placeholder);
-  await act(async () => {
-    scrollEl
-      .querySelectorAll("[data-bubble-key]")
-      .item(scrollEl.querySelectorAll("[data-bubble-key]").length - 1)
-      .append(block);
-  });
-  act(() => {
-    scrollEl.scrollTop = scrollEl.scrollHeight - viewport - 1;
-    fireEvent.scroll(scrollEl);
-  });
-  await act(async () => {});
-  const bottom = scrollEl.scrollHeight - viewport - 1;
-  act(() => {
-    scrollEl.scrollTop = bottom;
-    fireEvent.scroll(scrollEl);
-  });
-  expect(scrollEl.scrollTop).toBe(bottom);
-
-  await act(async () => {
-    placeholder.remove();
-    // Simulate the browser clamping during a transient shrink before the replacement mounts.
-    scrollEl.scrollTop = bottom - 3;
-    block.append(document.createElement("div"));
-  });
-  expect(scrollEl.scrollTop).toBe(bottom);
-
-  act(() => {
-    scrollEl.scrollTop = bottom - 100;
-    fireEvent.scroll(scrollEl);
-  });
-  await act(async () => {
-    block.replaceChildren(document.createElement("div"));
-  });
-  expect(scrollEl.scrollTop).toBe(bottom - 100);
-
-  act(() => {
-    scrollEl.scrollTop = bottom;
-    fireEvent.scroll(scrollEl);
-  });
-  lock.state.isAtBottom = false;
-  lock.state.escapedFromLock = true;
-  await act(async () => {
-    block.replaceChildren(document.createElement("div"));
-    scrollEl.scrollTop = bottom - 100;
-  });
-  expect(scrollEl.scrollTop).toBe(bottom - 100);
-
-  // A replacement that changes the final bottom must not repin: the reader
-  // keeps the clamped position instead of one measured against the old height.
-  act(() => {
-    lock.state.isAtBottom = true;
-    lock.state.escapedFromLock = false;
-    scrollEl.scrollTop = bottom;
-    fireEvent.scroll(scrollEl);
-  });
-  await act(async () => {
-    block.firstChild!.remove();
-    // Simulate the browser clamping during a transient shrink before the replacement mounts.
-    scrollEl.scrollTop = bottom - 3;
-    // Grow the sizer so the replacement's final bottom differs from the saved one.
-    const wrapper = scrollEl.firstElementChild as HTMLElement;
-    wrapper.style.paddingBottom = `${parseFloat(wrapper.style.paddingBottom) + 120}px`;
-    block.append(document.createElement("div"));
-  });
-  expect(scrollEl.scrollTop).toBe(bottom - 3);
+  // correction is exactly that, not a nudge of any other size.
+  expect(write.mock.calls.map(([options]) => (options as ScrollToOptions).top)).toEqual([
+    before - 40,
+  ]);
+  expect(scrollEl.scrollTop).toBe(before - 40);
 });
 
 it("mounts a loaded deep-link target on the first switch commit", async () => {
@@ -500,6 +484,6 @@ it("mounts a loaded deep-link target on the first switch commit", async () => {
   const keys = mounts();
   expect(keys).toContain("user:link-b-50");
   expect(keys.every((key) => Math.abs(Number(key.split("-").at(-1)) - 50) < 15)).toBe(true);
-  expect(lock.state.escapedFromLock).toBe(true);
+  expect(follow.following).toBe(false);
   expect(scrollEl.scrollTop).toBeGreaterThan(10_000);
 });
