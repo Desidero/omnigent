@@ -1,0 +1,418 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Sat, 12 Dec 2026 21:53:01 +0000
+Subject: [PATCH] fix(web): keep loading older history from moving the
+ transcript
+
+Scrolled up through a long transcript, the reader sees the conversation
+jump and the Jump-to-top pill blink each time an older page loads.
+
+The "Loading earlier messages" row was inserted above the list while a
+page was in flight and removed when it landed, so every page moved all
+the rows below it twice; the transcript then corrects scrollTop for the
+list's new offset, a third move on a phone if the correction lands after
+the touch ends. A page served from memory still flashed the row for a
+frame. The slot now stays above the list for as long as older history
+remains, at a constant height, so starting or finishing a page moves
+nothing; the spinner in it shows only once a page has been loading for
+300 ms, and the status text is announced to screen readers at once.
+
+The Jump-to-top pill read the direction of scroll from scrollTop deltas.
+The transcript moves scrollTop itself to keep the reader's place while
+rows above load or re-measure, so those writes read as scrolling down and
+hid the pill mid-scroll, or as scrolling up and showed it. It now follows
+the reader's input: wheel direction, a finger moving on the pane, the
+scrollbar-drag direction and the scrolling keys. Reaching the bottom
+still hides it.
+
+Not upstream yet: proposed from fix/inert-history-loading; drop this copy once it merges.
+
+Docs: none (fix: older history loads without moving the transcript; no setting)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ web/src/components/chat/Transcript.tsx      |   7 +-
+ web/src/components/chat/chatBubbleParts.tsx | 116 ++++++++++++---
+ web/src/pages/ChatPage.historyLoad.test.tsx | 153 +++++++++++++++++++-
+ 3 files changed, 251 insertions(+), 25 deletions(-)
+
+diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
+index fb9a9e309a4c725152cbd8b1823cbc25098092d1..d8a437b5338c5cff9141d9f61761aa9d812a89de 100644
+--- a/web/src/components/chat/Transcript.tsx
++++ b/web/src/components/chat/Transcript.tsx
+@@ -577,8 +577,11 @@ function TranscriptImpl({
+                 )
+               ) : (
+                 <>
+-                  {/* Older pages prepend here while their request is in flight. */}
+-                  {display.loadingMoreHistory && <HistoryLoadingIndicator />}
++                  {/* Older pages prepend here. The slot stays while older history
++                  remains, so loading a page never moves the rows below it. */}
++                  {(display.hasMoreHistory || display.loadingMoreHistory) && (
++                    <HistoryLoadingIndicator loading={display.loadingMoreHistory} />
++                  )}
+                   <VirtualBubbleList
+                     bubbles={display.streamBubbles}
+                     scrollEl={scroller?.el ?? null}
+diff --git a/web/src/components/chat/chatBubbleParts.tsx b/web/src/components/chat/chatBubbleParts.tsx
+index fa3cc58d49d22fadb51b5ff1aa457e66d51d0226..fa7145733cc8b7b464e3daddfb8073ad2af24cae 100644
+--- a/web/src/components/chat/chatBubbleParts.tsx
++++ b/web/src/components/chat/chatBubbleParts.tsx
+@@ -2189,14 +2189,36 @@ export const KeepBottomOnResize = memo(function KeepBottomOnResize() {
+   return null;
+ });
+ 
+-export function HistoryLoadingIndicator() {
++/** How long a page has to be loading before the spinner shows: a page from memory never flashes it. */
++export const HISTORY_LOADING_REVEAL_MS = 300;
++
++/**
++ * The slot above the transcript where older pages arrive. It keeps its height
++ * whether or not a page is loading, so a page starting or finishing never moves
++ * the rows below it; the spinner shows only once a page has been loading for a
++ * moment, while screen readers hear the status at once.
++ */
++export function HistoryLoadingIndicator({ loading }: { loading: boolean }) {
++  const [revealed, setRevealed] = useState(false);
++  useEffect(() => {
++    if (!loading) {
++      setRevealed(false);
++      return;
++    }
++    const timer = setTimeout(() => setRevealed(true), HISTORY_LOADING_REVEAL_MS);
++    return () => clearTimeout(timer);
++  }, [loading]);
+   return (
+     <div
+       role="status"
++      data-testid="history-loading-slot"
+       className="flex items-center justify-center gap-2 py-2 text-muted-foreground text-ui"
+     >
+-      <Loader2Icon className="size-4 animate-spin" aria-hidden />
+-      Loading earlier messages…
++      <span className={cn("flex items-center gap-2", !revealed && "invisible")} aria-hidden>
++        <Loader2Icon className="size-4 animate-spin" />
++        Loading earlier messages…
++      </span>
++      {loading && <span className="sr-only">Loading earlier messages…</span>}
+     </div>
+   );
+ }
+@@ -2894,6 +2916,9 @@ export const JumpToTopButton = memo(function JumpToTopButton({
+   // Pixels below the conversation's top edge that count as "hovering the top".
+   const HOVER_BAND_PX = 140;
+ 
++  // How long upward input counts toward the scroll that follows it.
++  const UP_INTENT_MS = 300;
++
+   // Hover detection on the wrapper so the pill (a wrapper child) stays in-band.
+   useEffect(() => {
+     if (!containerEl) return;
+@@ -2911,34 +2936,87 @@ export const JumpToTopButton = memo(function JumpToTopButton({
+   }, [containerEl]);
+ 
+   // Track whether the loaded window is scrolled to its very top, and reveal the
+-  // pill whenever the user scrolls up (auto-hiding after they pause).
++  // pill while the reader scrolls up (auto-hiding after they pause). Only the
++  // reader's own input sets the direction: the transcript moves scrollTop
++  // itself to keep their place while rows above load or re-measure, and
++  // reading those writes as scrolling down blinked the pill off and on.
+   const scrollEl = scroller?.el ?? null;
+   useEffect(() => {
+     if (!scrollEl) return;
+-    let lastTop = scrollEl.scrollTop;
+     let hideTimer: ReturnType<typeof setTimeout> | undefined;
++    const atBottom = () => scrollEl.scrollTop >= scrollEl.scrollHeight - scrollEl.clientHeight - 1;
++    // Upward input reveals the pill once the transcript actually scrolls: the
++    // input comes first, and input inside a nested scroller never moves it.
++    let upIntentAt = -Infinity;
++    const hide = () => {
++      upIntentAt = -Infinity;
++      clearTimeout(hideTimer);
++      setScrolledUp(false);
++    };
++    // Not when already at the top: (re)arm the idle timer that fades the pill
++    // out once scrolling settles.
++    const revealUp = () => {
++      if (scrollEl.scrollTop <= 1) return;
++      setScrolledUp(true);
++      clearTimeout(hideTimer);
++      hideTimer = setTimeout(() => setScrolledUp(false), SCROLL_REVEAL_MS);
++    };
++    const noteUpIntent = () => {
++      upIntentAt = performance.now();
++    };
+     const onScroll = () => {
+-      const top = scrollEl.scrollTop;
+-      const next = top <= 1;
+-      const atBottom = top >= scrollEl.scrollHeight - scrollEl.clientHeight - 1;
++      const next = scrollEl.scrollTop <= 1;
+       setAtTop((prev) => (prev === next ? prev : next));
+-      // Upward scroll (and not already pinned to the top): show the pill and
+-      // (re)arm the idle timer that fades it out once scrolling settles.
+-      if (top < lastTop - 1 && top > 1 && !atBottom) {
+-        setScrolledUp(true);
+-        clearTimeout(hideTimer);
+-        hideTimer = setTimeout(() => setScrolledUp(false), SCROLL_REVEAL_MS);
+-      } else if (top > lastTop + 1 || atBottom) {
+-        clearTimeout(hideTimer);
+-        setScrolledUp(false);
+-      }
+-      lastTop = top;
++      if (atBottom()) hide();
++      else if (performance.now() - upIntentAt < UP_INTENT_MS) revealUp();
++    };
++    const onWheel = (event: WheelEvent) => {
++      if (event.deltaY < 0) noteUpIntent();
++      else if (event.deltaY > 0) hide();
++    };
++    const onScrollbarDrag = (event: Event) => {
++      const { direction } = (event as CustomEvent<TranscriptScrollbarDragDetail>).detail;
++      if (direction === "down") hide();
++      else revealUp();
++    };
++    let touchY: number | null = null;
++    const onTouchStart = (event: TouchEvent) => {
++      touchY = event.touches[0]?.clientY ?? null;
++    };
++    // A finger moving down the pane scrolls it up.
++    const onTouchMove = (event: TouchEvent) => {
++      const y = event.touches[0]?.clientY;
++      if (y === undefined || touchY === null) return;
++      if (y > touchY + 1) noteUpIntent();
++      else if (y < touchY - 1) hide();
++      touchY = y;
++    };
++    const doc = scrollEl.ownerDocument;
++    const onKeyDown = (event: KeyboardEvent) => {
++      if (event.defaultPrevented || isEditableTarget(event.target)) return;
++      if (event.metaKey || event.ctrlKey || event.altKey) return;
++      if (event.shiftKey && event.key !== " ") return;
++      const target = event.target;
++      if (!(target instanceof Node) || (target !== doc.body && !scrollEl.contains(target))) return;
++      const key = event.key === " " ? (event.shiftKey ? "PageUp" : "PageDown") : event.key;
++      if (HISTORY_SCROLL_KEYS.has(key)) noteUpIntent();
++      else if (HISTORY_LEAVE_KEYS.has(key)) hide();
+     };
+     onScroll();
+     scrollEl.addEventListener("scroll", onScroll, { passive: true });
++    scrollEl.addEventListener("wheel", onWheel, { passive: true });
++    scrollEl.addEventListener("touchstart", onTouchStart, { passive: true });
++    scrollEl.addEventListener("touchmove", onTouchMove, { passive: true });
++    scrollEl.addEventListener(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, onScrollbarDrag);
++    doc.addEventListener("keydown", onKeyDown);
+     return () => {
+       clearTimeout(hideTimer);
+       scrollEl.removeEventListener("scroll", onScroll);
++      scrollEl.removeEventListener("wheel", onWheel);
++      scrollEl.removeEventListener("touchstart", onTouchStart);
++      scrollEl.removeEventListener("touchmove", onTouchMove);
++      scrollEl.removeEventListener(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, onScrollbarDrag);
++      doc.removeEventListener("keydown", onKeyDown);
+     };
+   }, [scrollEl]);
+ 
+diff --git a/web/src/pages/ChatPage.historyLoad.test.tsx b/web/src/pages/ChatPage.historyLoad.test.tsx
+index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..d7616ae98757fd12091189281dd6fec7a5656f29 100644
+--- a/web/src/pages/ChatPage.historyLoad.test.tsx
++++ b/web/src/pages/ChatPage.historyLoad.test.tsx
+@@ -1,11 +1,13 @@
+-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
++import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+ import { Profiler, useEffect, useState } from "react";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import type { UserMessageBlock } from "@/lib/blocks";
+ import { TRANSCRIPT_SCROLLBAR_DRAG_EVENT } from "@/pages/TranscriptScrollbar";
+ import { useChatStore } from "@/store/chatStore";
++import { HISTORY_LOADING_REVEAL_MS } from "@/components/chat/chatBubbleParts";
+ import {
+   HistoryAutoLoader,
++  HistoryLoadingIndicator,
+   JumpToTopButton,
+   KeepBottomOnResize,
+   LatestTurnSpacer,
+@@ -1799,6 +1801,48 @@ describe("LatestTurnSpacer", () => {
+   });
+ });
+ 
++describe("HistoryLoadingIndicator", () => {
++  afterEach(() => {
++    cleanup();
++    vi.useRealTimers();
++  });
++
++  it("keeps its slot while a page loads, and shows the spinner only for a slow page", () => {
++    vi.useFakeTimers();
++    const view = render(<HistoryLoadingIndicator loading={false} />);
++    const slot = screen.getByTestId("history-loading-slot");
++    const spinner = () => slot.firstElementChild!;
++    // What screen readers hear: the spinner itself is aria-hidden.
++    const announced = () => slot.querySelector(".sr-only")?.textContent ?? null;
++    expect(spinner()).toHaveClass("invisible");
++    expect(spinner()).toHaveAttribute("aria-hidden", "true");
++    expect(announced()).toBeNull();
++
++    // A page from memory starts and lands within the reveal delay: nothing flashes,
++    // the slot (and so every row below it) stays where it was.
++    view.rerender(<HistoryLoadingIndicator loading />);
++    expect(screen.getByTestId("history-loading-slot")).toBe(slot);
++    expect(spinner()).toHaveClass("invisible");
++    expect(announced()).toBe("Loading earlier messages…");
++    act(() => {
++      vi.advanceTimersByTime(HISTORY_LOADING_REVEAL_MS - 50);
++    });
++    view.rerender(<HistoryLoadingIndicator loading={false} />);
++    act(() => {
++      vi.advanceTimersByTime(1_000);
++    });
++    expect(spinner()).toHaveClass("invisible");
++
++    // A slow page shows the spinner in the same slot.
++    view.rerender(<HistoryLoadingIndicator loading />);
++    act(() => {
++      vi.advanceTimersByTime(HISTORY_LOADING_REVEAL_MS);
++    });
++    expect(screen.getByTestId("history-loading-slot")).toBe(slot);
++    expect(spinner()).not.toHaveClass("invisible");
++  });
++});
++
+ describe("JumpToTopButton", () => {
+   afterEach(() => {
+     cleanup();
+@@ -1888,7 +1932,7 @@ describe("JumpToTopButton", () => {
+     expect(pill().className).toContain("pointer-events-none");
+   });
+ 
+-  it("reveals when the user scrolls up, then auto-hides after the linger timeout", () => {
++  it("reveals when the reader scrolls up, then auto-hides after the linger timeout", () => {
+     vi.useFakeTimers();
+     const { container, scroll, scroller } = makeScroller({
+       scrollTop: 500,
+@@ -1901,8 +1945,9 @@ describe("JumpToTopButton", () => {
+     // Mount reads the initial position; no scroll yet, so the pill stays hidden.
+     expect(pill().className).toContain("pointer-events-none");
+ 
+-    // Scroll up (scrollTop decreases): the pill reveals without any hover.
++    // The reader scrolls up: the pill reveals without any hover.
+     act(() => {
++      fireEvent.wheel(scroll, { deltaY: -120 });
+       metrics.scrollTop = 300;
+       fireEvent.scroll(scroll);
+     });
+@@ -1925,14 +1970,114 @@ describe("JumpToTopButton", () => {
+ 
+     render(<JumpToTopButton containerEl={container} scroller={scroller} hasMoreHistory={true} />);
+ 
+-    // Scrolling down (scrollTop increases) must not surface the pill.
++    // Scrolling down must not surface the pill.
+     act(() => {
++      fireEvent.wheel(scroll, { deltaY: 120 });
+       metrics.scrollTop = 600;
+       fireEvent.scroll(scroll);
+     });
+     expect(pill().className).toContain("pointer-events-none");
+   });
+ 
++  it("ignores the transcript's own scroll writes while the reader scrolls up", () => {
++    vi.useFakeTimers();
++    const metrics = { scrollTop: 500, scrollHeight: 4000, clientHeight: 400 };
++    const { container, scroll, scroller } = makeScroller(metrics);
++    render(<JumpToTopButton containerEl={container} scroller={scroller} hasMoreHistory={true} />);
++    act(() => {
++      fireEvent.wheel(scroll, { deltaY: -120 });
++      metrics.scrollTop = 400;
++      fireEvent.scroll(scroll);
++    });
++    expect(pill().className).toContain("pointer-events-auto");
++
++    // A row above re-measures and the transcript holds the reader's place by
++    // moving scrollTop down: the reader is still scrolling up, so the pill stays.
++    act(() => {
++      metrics.scrollTop = 1_400;
++      fireEvent.scroll(scroll);
++    });
++    expect(pill().className).toContain("pointer-events-auto");
++    act(() => {
++      vi.advanceTimersByTime(2000);
++    });
++    expect(pill().className).not.toContain("pointer-events-auto");
++
++    // Nor does a hold that moves scrollTop up bring it back without the reader.
++    act(() => {
++      metrics.scrollTop = 900;
++      fireEvent.scroll(scroll);
++    });
++    expect(pill().className).not.toContain("pointer-events-auto");
++  });
++
++  it("reveals for the first wheel notch up from the bottom", () => {
++    const metrics = { scrollTop: 3_600, scrollHeight: 4000, clientHeight: 400 };
++    const { container, scroll, scroller } = makeScroller(metrics);
++    render(<JumpToTopButton containerEl={container} scroller={scroller} hasMoreHistory={true} />);
++    // The wheel event comes before the scroll it causes.
++    act(() => {
++      fireEvent.wheel(scroll, { deltaY: -120 });
++      metrics.scrollTop = 3_480;
++      fireEvent.scroll(scroll);
++    });
++    expect(pill().className).toContain("pointer-events-auto");
++  });
++
++  it("does not reveal when the reader turns back down right after an upward notch", () => {
++    const metrics = { scrollTop: 2_000, scrollHeight: 4000, clientHeight: 400 };
++    const { container, scroll, scroller } = makeScroller(metrics);
++    render(<JumpToTopButton containerEl={container} scroller={scroller} hasMoreHistory={true} />);
++    act(() => {
++      fireEvent.wheel(scroll, { deltaY: -120 });
++      fireEvent.wheel(scroll, { deltaY: 120 });
++      metrics.scrollTop = 2_120;
++      fireEvent.scroll(scroll);
++    });
++    expect(pill().className).not.toContain("pointer-events-auto");
++  });
++
++  it("does not reveal for a wheel inside a nested scroller", () => {
++    const metrics = { scrollTop: 3_600, scrollHeight: 4000, clientHeight: 400 };
++    const { container, scroll, scroller } = makeScroller(metrics);
++    const nested = document.createElement("pre");
++    scroll.append(nested);
++    render(<JumpToTopButton containerEl={container} scroller={scroller} hasMoreHistory={true} />);
++    // The nested output scrolls; the transcript does not.
++    act(() => {
++      fireEvent.wheel(nested, { deltaY: -120 });
++    });
++    expect(pill().className).not.toContain("pointer-events-auto");
++  });
++
++  it("follows the reader's keys and scrollbar drags", () => {
++    const metrics = { scrollTop: 500, scrollHeight: 4000, clientHeight: 400 };
++    const { container, scroll, scroller } = makeScroller(metrics);
++    render(<JumpToTopButton containerEl={container} scroller={scroller} hasMoreHistory={true} />);
++    act(() => {
++      fireEvent.keyDown(document.body, { key: "PageUp" });
++      metrics.scrollTop = 200;
++      fireEvent.scroll(scroll);
++    });
++    expect(pill().className).toContain("pointer-events-auto");
++    act(() => {
++      fireEvent.keyDown(document.body, { key: "End" });
++    });
++    expect(pill().className).not.toContain("pointer-events-auto");
++    act(() => {
++      scroll.dispatchEvent(
++        new CustomEvent(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, { detail: { direction: "up" } }),
++      );
++    });
++    expect(pill().className).toContain("pointer-events-auto");
++    act(() => {
++      scroll.dispatchEvent(
++        new CustomEvent(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, { detail: { direction: "down" } }),
++      );
++    });
++    expect(pill().className).not.toContain("pointer-events-auto");
++  });
++
+   it("does not mistake bottom re-anchoring for an upward scroll", () => {
+     const metrics = {
+       scrollTop: 600,
