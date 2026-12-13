@@ -5,6 +5,7 @@ import type { UserMessageBlock } from "@/lib/blocks";
 import {
   HISTORY_OPEN_PREFETCH_DELAY_MS,
   SEEK_ITEMS_PER_GESTURE,
+  setTranscriptScrollDeviation,
 } from "@/components/chat/chatBubbleParts";
 import { OLDER_HISTORY_PAGE_ITEMS } from "@/lib/sessionsApi";
 import { TRANSCRIPT_SCROLLBAR_DRAG_EVENT } from "@/pages/TranscriptScrollbar";
@@ -1240,6 +1241,40 @@ describe("HistoryAutoLoader", () => {
       vi.advanceTimersByTime(2 * HISTORY_OPEN_PREFETCH_DELAY_MS);
     });
     expect(prefetchMoreHistory).not.toHaveBeenCalled();
+  });
+
+  it("measures the distance to the top past the transcript's touch-time margin", () => {
+    const loadMoreHistory = vi.fn(async () => {
+      useChatStore.setState({ loadingMoreHistory: true });
+    });
+    const prefetchMoreHistory = vi.fn();
+    useChatStore.setState({
+      hasMoreHistory: true,
+      oldestItemId: "item_50",
+      loadMoreHistory,
+      prefetchMoreHistory,
+    });
+    const el = document.createElement("div");
+    const metrics = { scrollTop: 100, scrollHeight: 8000, clientHeight: 800 };
+    setScrollMetrics(el, metrics);
+    stickContext.scrollRef.current = el;
+    // Rows above grew under a touch: the list sits 3,000px above where scrollTop says.
+    setTranscriptScrollDeviation(el, 3_000);
+    render(<HistoryAutoLoader rowCount={1} />);
+    fireEvent.wheel(el, { deltaY: -120 });
+    // 3,100px from the top: inside the prefetch distance (4,000), short of landing (2,000).
+    expect(prefetchMoreHistory).toHaveBeenCalled();
+    expect(loadMoreHistory).not.toHaveBeenCalled();
+
+    // The margin folded into scrollTop: the same place, measured the same way.
+    setTranscriptScrollDeviation(el, 0);
+    metrics.scrollTop = 3_100;
+    fireEvent.wheel(el, { deltaY: -120 });
+    fireEvent.scroll(el);
+    expect(loadMoreHistory).not.toHaveBeenCalled();
+    metrics.scrollTop = 1_500;
+    fireEvent.scroll(el);
+    expect(loadMoreHistory).toHaveBeenCalledTimes(1);
   });
 
   it("ignores a wheel-down, which is not a request for older history", () => {
