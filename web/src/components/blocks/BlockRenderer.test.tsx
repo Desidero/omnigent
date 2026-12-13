@@ -17,6 +17,7 @@ import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import { TranscriptFollow, TranscriptScrollContext } from "@/components/chat/transcriptFollow";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
+import { innerAnchorAt } from "@/components/chat/transcriptInRowAnchor";
 import { BlockRenderer, mayDefineReferenceLink, rendersOnlyWorkedFold } from "./BlockRenderer";
 import { FilePathAwareMessageResponse, linkDestinationParser } from "./ChatMarkdown";
 
@@ -919,6 +920,32 @@ describe("BlockRenderer dispatch", () => {
       fireEvent.click(trigger);
       expect(trigger).toHaveAttribute("aria-expanded", "false");
       expect(screen.queryByTestId("turn-worked-fold-pin-line")).toBeNull();
+    });
+
+    it("anchors a reader inside an open fold to the work they read, not the fold's guide line", () => {
+      const items: RenderItem[] = [
+        tool(1, "Read"),
+        tool(2, "Bash"),
+        { kind: "text", itemId: "m1", text: "Done.", final: true },
+      ];
+      const { container } = render(<BlockRenderer items={items} sessionStatus="idle" />);
+      fireEvent.click(screen.getByRole("button", { name: "Worked" }));
+      const pinLine = screen.getByTestId("turn-worked-fold-pin-line");
+      const work = [...pinLine.parentElement!.children].filter((child) => child !== pinLine);
+      expect(work.length).toBeGreaterThan(0);
+      // A fold taller than the view: the guide spans it, the reader is in its last part.
+      const layout = (element: Element, top: number, height: number) => {
+        element.getBoundingClientRect = () =>
+          ({ top, bottom: top + height, height, left: 0, right: 1, width: 1 }) as DOMRect;
+      };
+      for (let node: Element | null = pinLine.parentElement; node; node = node.parentElement) {
+        layout(node, -1_000, 3_000);
+        if (node === container) break;
+      }
+      layout(pinLine, -992, 2_992);
+      const reading = work[work.length - 1]!;
+      layout(reading, -100, 2_000);
+      expect(innerAnchorAt(container, 50)).toBe(reading);
     });
 
     it("preserves an expanded Worked section when its duration updates", () => {
