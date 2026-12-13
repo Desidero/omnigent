@@ -201,7 +201,6 @@ function renderChat(
                 containerEl={null}
                 scroller={null}
                 setScroller={() => {}}
-                sendScrollNonce={0}
                 hasMoreHistory={false}
                 loadingMoreHistory={false}
                 isMobileViewport={false}
