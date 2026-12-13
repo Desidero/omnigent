@@ -80,14 +80,14 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- .../chat/Transcript.scrollRestore.test.ts     | 129 +++
+ .../chat/Transcript.scrollRestore.test.ts     | 170 ++++
  web/src/components/chat/Transcript.tsx        | 738 +++++++++++++++---
  .../chat/Transcript.virtualList.test.tsx      | 193 +++++
  .../chat/Transcript.windowing.test.tsx        | 474 ++++++++++-
- 4 files changed, 1423 insertions(+), 111 deletions(-)
+ 4 files changed, 1464 insertions(+), 111 deletions(-)
 
 diff --git a/web/src/components/chat/Transcript.scrollRestore.test.ts b/web/src/components/chat/Transcript.scrollRestore.test.ts
-index ef2fac216c935c317423e6dc2317084457b16239..f7c48e3447e7b2b1ce40f766fdee3bbc5473cecd 100644
+index ef2fac216c935c317423e6dc2317084457b16239..b6f40107221bb957f115daab9770bd3ffc4ba7ca 100644
 --- a/web/src/components/chat/Transcript.scrollRestore.test.ts
 +++ b/web/src/components/chat/Transcript.scrollRestore.test.ts
 @@ -2,7 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -103,7 +103,7 @@ index ef2fac216c935c317423e6dc2317084457b16239..f7c48e3447e7b2b1ce40f766fdee3bbc
    resolveTranscriptViewOffset,
  } from "./Transcript";
  
-@@ -112,3 +117,127 @@ describe("pinUntilSettled", () => {
+@@ -112,3 +117,168 @@ describe("pinUntilSettled", () => {
      expect(onFinish).toHaveBeenCalledTimes(1);
    });
  });
@@ -209,13 +209,40 @@ index ef2fac216c935c317423e6dc2317084457b16239..f7c48e3447e7b2b1ce40f766fdee3bbc
 +});
 +
 +describe("inner anchor inside a row taller than the view", () => {
++  const textRects = new Map<Node, { top: number; height: number }>();
++  const rect = (top: number, height: number) =>
++    ({ top, bottom: top + height, height, left: 0, right: 0, width: 0 }) as DOMRect;
++  beforeEach(() => {
++    // jsdom has no layout: a range over a text node reports the box the test gave it.
++    vi.spyOn(document, "createRange").mockImplementation(() => {
++      let selected: Node | null = null;
++      return {
++        selectNodeContents: (node: Node) => {
++          selected = node;
++        },
++        getBoundingClientRect: () => {
++          const box = selected ? textRects.get(selected) : undefined;
++          return box ? rect(box.top, box.height) : rect(0, 0);
++        },
++      } as unknown as Range;
++    });
++  });
++  afterEach(() => {
++    textRects.clear();
++    vi.restoreAllMocks();
++  });
++
 +  /** An element laid out at [top, top + height) in viewport coordinates. */
-+  function box(tag: string, top: number, height: number, ...children: (Node | string)[]) {
++  function box(tag: string, top: number, height: number, ...children: Node[]) {
 +    const element = document.createElement(tag);
 +    for (const child of children) element.append(child);
-+    element.getBoundingClientRect = () =>
-+      ({ top, bottom: top + height, height, left: 0, right: 0, width: 0 }) as DOMRect;
++    element.getBoundingClientRect = () => rect(top, height);
 +    return element;
++  }
++  function text(value: string, top: number, height: number) {
++    const node = document.createTextNode(value);
++    textRects.set(node, { top, height });
++    return node;
 +  }
 +
 +  it("descends through blocks to the one at the top of the view", () => {
@@ -224,15 +251,29 @@ index ef2fac216c935c317423e6dc2317084457b16239..f7c48e3447e7b2b1ce40f766fdee3bbc
 +    expect(innerAnchorAt(row, 50)).toBe(second);
 +  });
 +
-+  it("stops at a block of text instead of an inline element below the reading point", () => {
-+    const image = box("img", 600, 200);
-+    const paragraph = box("p", -500, 1_400, "Long text the reader is in the middle of ", image);
++  it("anchors the text the reader is in, not an inline element below the reading point", () => {
++    const reading = text("Long text the reader is in the middle of ", -500, 1_100);
++    const paragraph = box("p", -500, 1_400, reading, box("img", 600, 200));
 +    const row = box("div", -1_000, 3_000, box("p", -1_000, 480), paragraph);
-+    expect(innerAnchorAt(row, 50)).toBe(paragraph);
++    expect(innerAnchorAt(row, 50)).toBe(reading);
++  });
++
++  it("anchors the text after an inline element above the reading point", () => {
++    const reading = text("Several screens of text after the image", -300, 2_000);
++    const paragraph = box(
++      "p",
++      -900,
++      2_600,
++      text("Intro ", -900, 20),
++      box("img", -880, 580),
++      reading,
++    );
++    const row = box("div", -1_000, 3_000, paragraph);
++    expect(innerAnchorAt(row, 50)).toBe(reading);
 +  });
 +});
 diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
-index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..dc7284b69e2c2a0d788c5c1a2c614220cf12ce51 100644
+index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1bf02bf997 100644
 --- a/web/src/components/chat/Transcript.tsx
 +++ b/web/src/components/chat/Transcript.tsx
 @@ -5,11 +5,17 @@ import {
@@ -380,28 +421,28 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..dc7284b69e2c2a0d788c5c1a2c614220
 +  return undefined;
 +}
 +
-+/** Content inside a row: the element and its offset from the row's top. */
++/** Content inside a row: the element or text and its offset from the row's top. */
 +interface InnerAnchor {
 +  key: string;
 +  row: Element;
-+  node: Element;
++  node: Element | Text;
 +  offset: number;
 +}
 +
 +/**
-+ * The deepest element of `row` at the viewport's top (`viewTop`, client
-+ * coordinates), else the first starting below it, never inside an element
-+ * with text of its own: what the reader of a row taller than the view is
-+ * reading. Null when the row has no such child.
++ * The deepest element or text of `row` at the viewport's top (`viewTop`,
++ * client coordinates), else the first starting below it: what the reader of a
++ * row taller than the view is reading. Text is measured whole, so an inline
++ * element above the reading point moves it and one below does not. Null when
++ * the row has no such child.
 + */
-+export function innerAnchorAt(row: Element, viewTop: number): Element | null {
-+  let node: Element = row;
-+  for (let depth = 0; depth < 24; depth++) {
-+    // Text flows around inline children, which may sit below the reading point.
-+    if (hasOwnText(node)) break;
-+    let next: Element | null = null;
-+    for (const child of node.children) {
-+      const rect = child.getBoundingClientRect();
++export function innerAnchorAt(row: Element, viewTop: number): Element | Text | null {
++  let node: Element | Text = row;
++  for (let depth = 0; depth < 24 && node instanceof Element; depth++) {
++    let next: Element | Text | null = null;
++    for (const child of node.childNodes) {
++      if (!(child instanceof Element) && !(child instanceof Text && child.data.trim())) continue;
++      const rect = boxOf(child);
 +      if (rect.height > 0 && rect.bottom > viewTop) {
 +        next = child;
 +        break;
@@ -409,22 +450,22 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..dc7284b69e2c2a0d788c5c1a2c614220
 +    }
 +    if (next === null) break;
 +    node = next;
-+    if (next.getBoundingClientRect().top >= viewTop) break;
++    if (boxOf(next).top >= viewTop) break;
 +  }
 +  return node === row ? null : node;
 +}
 +
-+function hasOwnText(element: Element): boolean {
-+  for (const child of element.childNodes) {
-+    if (child.nodeType === Node.TEXT_NODE && child.textContent?.trim()) return true;
-+  }
-+  return false;
++function boxOf(node: Element | Text): DOMRect {
++  if (node instanceof Element) return node.getBoundingClientRect();
++  const range = document.createRange();
++  range.selectNodeContents(node);
++  return range.getBoundingClientRect();
 +}
 +
 +/** How far an inner anchor moved inside its row since it was picked, or 0 if it is gone. */
 +function innerAnchorShift(anchor: InnerAnchor): number {
 +  if (!anchor.row.isConnected || !anchor.row.contains(anchor.node)) return 0;
-+  const offset = anchor.node.getBoundingClientRect().top - anchor.row.getBoundingClientRect().top;
++  const offset = boxOf(anchor.node).top - anchor.row.getBoundingClientRect().top;
 +  return offset - anchor.offset;
 +}
 +
@@ -820,7 +861,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..dc7284b69e2c2a0d788c5c1a2c614220
 +    if (!row) return;
 +    const node = innerAnchorAt(row, el.getBoundingClientRect().top);
 +    if (!node) return;
-+    const offset = node.getBoundingClientRect().top - row.getBoundingClientRect().top;
++    const offset = boxOf(node).top - row.getBoundingClientRect().top;
 +    innerAnchorRef.current = { key: anchor.key, row, node, offset };
 +  };
 +  pickInnerAnchorRef.current = pickInnerAnchor;

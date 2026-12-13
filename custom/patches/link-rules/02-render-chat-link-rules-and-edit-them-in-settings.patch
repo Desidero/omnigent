@@ -61,15 +61,15 @@ Signed-off-by: Desidero <desidero@gmail.com>
  tests/runner/test_github_resource.py          |  42 +-
  tests/runner/test_gitlab_provider.py          |   2 +
  tests/runner/test_pr_resource_azure_devops.py |  10 +-
- .../blocks/ChatMarkdown.linkRules.test.tsx    | 393 +++++++
- web/src/components/blocks/ChatMarkdown.tsx    |  87 +-
+ .../blocks/ChatMarkdown.linkRules.test.tsx    | 404 +++++++
+ web/src/components/blocks/ChatMarkdown.tsx    |  90 +-
  .../components/chat/LinkRulesScope.test.ts    |  69 ++
  web/src/components/chat/LinkRulesScope.tsx    |  88 ++
  web/src/components/chat/Transcript.tsx        |   3 +-
  web/src/hooks/useLinkRules.ts                 |  14 +
  web/src/hooks/usePullRequests.ts              |   2 +
  web/src/lib/linkRules.test.ts                 | 489 +++++++++
- web/src/lib/linkRules.ts                      | 984 ++++++++++++++++++
+ web/src/lib/linkRules.ts                      | 993 ++++++++++++++++++
  web/src/lib/linkRulesApi.ts                   |  86 ++
  web/src/pages/SettingsPage.test.tsx           |   4 +
  web/src/pages/SettingsPage.tsx                |   2 +
@@ -78,7 +78,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  .../pages/settings/search/catalog/general.ts  |  52 +
  .../search/settingsPageAudit.test.tsx         |  52 +-
  .../search/settingsUnownedBaseline.ts         |   8 +
- 26 files changed, 3131 insertions(+), 23 deletions(-)
+ 26 files changed, 3154 insertions(+), 23 deletions(-)
  create mode 100644 web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
  create mode 100644 web/src/components/chat/LinkRulesScope.test.ts
  create mode 100644 web/src/components/chat/LinkRulesScope.tsx
@@ -457,10 +457,10 @@ index cfa3ecb3e0f76c280a633efffef4aa4b783aaf2b..8e442d6205425f672d42855a282f2f66
  
 diff --git a/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx b/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..a525b20b5a94847c869426f6e33b44a4a12c8eff
+index 0000000000000000000000000000000000000000..286382fe1ce5b056afd358a74aea1da53c192fa9
 --- /dev/null
 +++ b/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
-@@ -0,0 +1,393 @@
+@@ -0,0 +1,404 @@
 +// Link rules in chat markdown: references in plain text become links after
 +// item labels and file links have taken theirs, and text in links, code and
 +// code blocks is never rewritten.
@@ -796,11 +796,13 @@ index 0000000000000000000000000000000000000000..a525b20b5a94847c869426f6e33b44a4
 +  function renderInSession(markdown: string, rules: LinkRule[]) {
 +    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 +    client.setQueryData(["github-info", "current"], INFO);
-+    render(
++    const tree = (withRules: LinkRule[]) => (
 +      <FileViewerContext.Provider value={FILE_VIEWER}>
-+        {markdownTree(markdown, compileLinkRules(rules, ON_GITHUB), client, false, true)}
-+      </FileViewerContext.Provider>,
++        {markdownTree(markdown, compileLinkRules(withRules, ON_GITHUB), client, false, true)}
++      </FileViewerContext.Provider>
 +    );
++    const view = render(tree(rules));
++    return { rerender: (withRules: LinkRule[]) => view.rerender(tree(withRules)) };
 +  }
 +  /** Each link's text and where it goes; pull request links wrap their text in a label. */
 +  const links = () =>
@@ -844,6 +846,15 @@ index 0000000000000000000000000000000000000000..a525b20b5a94847c869426f6e33b44a4
 +    expect(links()).toEqual({ "#4242": "https://tickets.example.com/4242" });
 +  });
 +
++  it("hands a qualified reference to rules that arrive after the message rendered", async () => {
++    const view = renderInSession("Landed after other/project#56.", []);
++    await screen.findByRole("link", { name: /other\/project#56/ });
++    view.rerender([JIRA]);
++    await waitFor(() =>
++      expect(screen.queryByRole("link", { name: /other\/project#56/ })).toBe(null),
++    );
++  });
++
 +  it("leaves a qualified reference to the rules, which link it or not", async () => {
 +    renderInSession("Landed in #4242, after other/project#56 and BST-1.", [JIRA]);
 +    await screen.findByRole("link", { name: /BST-1/ });
@@ -855,7 +866,7 @@ index 0000000000000000000000000000000000000000..a525b20b5a94847c869426f6e33b44a4
 +  });
 +});
 diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
-index ef0aecf8d9215ff6853df6c79058b454c4721d51..d7ce47cfaeac5a58e608a63143fc9811351cd743 100644
+index ef0aecf8d9215ff6853df6c79058b454c4721d51..168e0d7c19c2c703a82e1e5462206a46cc7f537f 100644
 --- a/web/src/components/blocks/ChatMarkdown.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.tsx
 @@ -75,6 +75,14 @@ import {
@@ -987,17 +998,20 @@ index ef0aecf8d9215ff6853df6c79058b454c4721d51..d7ce47cfaeac5a58e608a63143fc9811
    );
    const finalRehypePlugins = useMemo(
      () => [
-@@ -1729,6 +1796,9 @@ export function FilePathAwareMessageResponse({
+@@ -1729,6 +1796,12 @@ export function FilePathAwareMessageResponse({
      () => isString && isPathologicalText(throttledText),
      [isString, throttledText],
    );
-+  const linkRulesKey = useLinkRulesKey(isString ? normalizedText : null, linkMatchers, (markdown) =>
-+    linkDestinationParser.parse(markdown),
++  // Pathological text renders as plain text, so it is never parsed for its links.
++  const linkRulesKey = useLinkRulesKey(
++    isString && !pathological ? normalizedText : null,
++    linkMatchers,
++    (markdown) => linkDestinationParser.parse(markdown),
 +  );
    if (pathological) {
      return <PlainTextFallback text={children as string} className={props.className} />;
    }
-@@ -1736,9 +1806,10 @@ export function FilePathAwareMessageResponse({
+@@ -1736,9 +1809,10 @@ export function FilePathAwareMessageResponse({
    return (
      <MessageVideoRowContext.Provider value={videoRow}>
        <MessageResponse
@@ -1731,10 +1745,10 @@ index 0000000000000000000000000000000000000000..0102e0dcc3efd32c0e4513147ce4a8aa
 +});
 diff --git a/web/src/lib/linkRules.ts b/web/src/lib/linkRules.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..4f75eb298a6d383c3fbedc3100566faa39892aa4
+index 0000000000000000000000000000000000000000..078068706303413820d0e27968d9bc3c339fb735
 --- /dev/null
 +++ b/web/src/lib/linkRules.ts
-@@ -0,0 +1,984 @@
+@@ -0,0 +1,993 @@
 +// Chat link rules: short references such as `BST-2135`, `PR #123` or
 +// `session:<id>` that chat messages render as links. The server validates a
 +// rule when it is saved (omnigent/link_rules.py); this module checks it again
@@ -2483,6 +2497,9 @@ index 0000000000000000000000000000000000000000..4f75eb298a6d383c3fbedc3100566faa
 +  return matchers;
 +}
 +
++/** Text that may hold a built-in pull request reference (`#12`, `PR 12`, `owner/repo#12`). */
++const PULL_REQUEST_REFERENCE_HINT = /#\d|\bPR\s*\d/i;
++
 +/** The text the rules read in a parsed message: runs of text outside links, code and raw HTML. */
 +function linkableRuns(node: MdastNode, runs: string[] = []): string[] {
 +  if (!node.children || SKIPPED_PARENTS.has(node.type)) return runs;
@@ -2513,7 +2530,9 @@ index 0000000000000000000000000000000000000000..4f75eb298a6d383c3fbedc3100566faa
 +
 +/**
 + * A key for a message's link rules that changes only when new matchers change
-+ * what its parsed text links (always, for non-text children: `markdown` null).
++ * what its parsed text links, or turn on or off around a pull request
++ * reference (always, for non-text children or text too large to parse:
++ * `markdown` null).
 + * Streamdown's memo ignores plugin changes, so the message must remount then,
 + * and only then: a remount rebuilds code blocks, diagrams and images, which
 + * can resize. Render stays pure; the key is committed with the render.
@@ -2528,8 +2547,12 @@ index 0000000000000000000000000000000000000000..4f75eb298a6d383c3fbedc3100566faa
 +  let generation = current.generation;
 +  if (current.matchers !== matchers) {
 +    const runs = markdown === null ? null : linkableRuns(parse(markdown) as MdastNode);
++    // Turning rules on or off also changes the built-in pull request links they take over.
++    const toggled = current.matchers.length > 0 !== matchers.length > 0;
 +    const changed =
-+      runs === null || linkSignature(runs, current.matchers) !== linkSignature(runs, matchers);
++      runs === null ||
++      (toggled && runs.some((run) => PULL_REQUEST_REFERENCE_HINT.test(run))) ||
++      linkSignature(runs, current.matchers) !== linkSignature(runs, matchers);
 +    if (changed) generation += 1;
 +  }
 +  useLayoutEffect(() => {

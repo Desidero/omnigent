@@ -1,7 +1,7 @@
 # bottom-lock-escape
 
 Needs: none
-Covers: 7340e96afa0a79ff
+Covers: 5450313cb19b6058
 
 Scrolled up while a reply streams, you stay where you are: content shrinking
 near the end (a tool group folding) or scrolling back down part of the way no
@@ -16,8 +16,8 @@ wheel already did.
 ## Must hold
 
 - Once the reader has scrolled away from the end, nothing re-locks the transcript to the bottom short of the physical end: not content shrinking within 70px of it, not a partial scroll back down; what the reader sees stays put.
-- An upward touch drag on the transcript escapes the lock even while a resize is pending; a drag inside a nested scroller that can still scroll up does not count.
-- Scrolling back to the end by hand, also while a resize is pending, or Jump to latest, follows the end again.
+- An upward touch drag on the transcript escapes the lock even while a resize is pending (a drag inside a nested scroller that can still scroll up does not count), and so does any upward scroll of the reader's then, such as a scrollbar drag; the library's own scrolls and a clamp to the end do not.
+- Scrolling back to the end by hand, also while a resize is pending, or Jump to latest, follows the end again; following clears both lock flags at once.
 
 ## Key code
 
@@ -25,4 +25,4 @@ wheel already did.
 
 ## Tests
 
-- `web/src/components/ai-elements/conversation.test.tsx` ("keeps a reader who scrolled away from following when content shrinks within reach of the end", "keeps a reader who scrolled back down part of the way from following", "lets an upward touch scroll escape the lock while a resize is pending", "follows again when the reader reaches the end while a resize is pending", "follows again after Jump to latest")
+- `web/src/components/ai-elements/conversation.test.tsx` ("keeps a reader who scrolled away from following when content shrinks within reach of the end", "keeps a reader who scrolled back down part of the way from following", "lets an upward touch scroll escape the lock while a resize is pending", "lets an upward scrollbar drag escape the lock while a resize is pending", "follows again when the reader reaches the end while a resize is pending", "follows again after Jump to latest")

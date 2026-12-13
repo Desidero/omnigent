@@ -12,7 +12,9 @@ somewhere else, or at the top of the new window.
 
 While the transcript last saved its reader away from the end, keep
 paging back in older-history pages, up to about a thousand items, so the
-gap closes and the loaded history stays. A reader at the end, a
+gap closes and the loaded history stays. The reader's place is asked
+again for every page and once the fresh window has loaded, so a reader
+who scrolls up during the reconnect keeps their history too. A reader at the end, a
 conversation with nothing loaded, or a longer gap re-hydrates as before.
 
 Not upstream yet: proposed from fix/reconnect-keeps-history; drop this copy once it merges.
@@ -20,17 +22,17 @@ Not upstream yet: proposed from fix/reconnect-keeps-history; drop this copy once
 Docs: none (fix: a reconnect no longer drops the history the reader is reading; no setting)
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- web/src/components/chat/Transcript.tsx |  2 +
- web/src/lib/readerPlace.test.ts        | 17 +++++
- web/src/lib/readerPlace.ts             | 23 +++++++
- web/src/store/chatStore.test.ts        | 89 ++++++++++++++++++++++++++
- web/src/store/chatStore.ts             | 25 +++++++-
- 5 files changed, 153 insertions(+), 3 deletions(-)
+ web/src/components/chat/Transcript.tsx |   2 +
+ web/src/lib/readerPlace.test.ts        |  20 ++++
+ web/src/lib/readerPlace.ts             |  23 +++++
+ web/src/store/chatStore.test.ts        | 136 +++++++++++++++++++++++++
+ web/src/store/chatStore.ts             |  92 ++++++++++++-----
+ 5 files changed, 246 insertions(+), 27 deletions(-)
  create mode 100644 web/src/lib/readerPlace.test.ts
  create mode 100644 web/src/lib/readerPlace.ts
 
 diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
-index dc7284b69e2c2a0d788c5c1a2c614220cf12ce51..a32b325cbf74c1841fa09b9a1a34f7818a8c3375 100644
+index 175e9ed6dc04694fbc6181faec41ed1bf02bf997..ed98fbf9cb0dcc644fb420e2710977db2159b9f0 100644
 --- a/web/src/components/chat/Transcript.tsx
 +++ b/web/src/components/chat/Transcript.tsx
 @@ -29,6 +29,7 @@ import { TaskMarkersProvider } from "@/components/blocks/TaskActivityMessage";
@@ -51,10 +53,10 @@ index dc7284b69e2c2a0d788c5c1a2c614220cf12ce51..a32b325cbf74c1841fa09b9a1a34f781
          latestSnapshotRef.current = { conversationId, snapshot };
 diff --git a/web/src/lib/readerPlace.test.ts b/web/src/lib/readerPlace.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..08d9ebfb66be38804a0fb5554153fc4e8efa038b
+index 0000000000000000000000000000000000000000..1dc664c301bb7265709df59a54d11565c0795f48
 --- /dev/null
 +++ b/web/src/lib/readerPlace.test.ts
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,20 @@
 +import { describe, expect, it } from "vitest";
 +import { isReaderAwayFromEnd, noteReaderAwayFromEnd } from "./readerPlace";
 +
@@ -69,40 +71,43 @@ index 0000000000000000000000000000000000000000..08d9ebfb66be38804a0fb5554153fc4e
 +    noteReaderAwayFromEnd("conv_25", true);
 +    expect(isReaderAwayFromEnd("conv_1")).toBe(true);
 +    expect(isReaderAwayFromEnd("conv_2")).toBe(false);
++    // Conversations saved at the end count too: they push older places out as views do.
++    for (let index = 100; index < 124; index++) noteReaderAwayFromEnd(`conv_${index}`, false);
++    expect(isReaderAwayFromEnd("conv_1")).toBe(false);
 +    for (let index = 0; index < 26; index++) noteReaderAwayFromEnd(`conv_${index}`, false);
 +  });
 +});
 diff --git a/web/src/lib/readerPlace.ts b/web/src/lib/readerPlace.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..32f502acaeda99ffad134906e6661a3b7b7642e8
+index 0000000000000000000000000000000000000000..385330a1ba299775d2104a6388f015cb53e94753
 --- /dev/null
 +++ b/web/src/lib/readerPlace.ts
 @@ -0,0 +1,23 @@
 +/**
-+ * Conversations whose reader is away from the end of the transcript, reading
-+ * older history, as the transcript last saved it (also while the conversation
-+ * is in the background). Reconnect recovery reads it to keep that history.
-+ * Bounded like the transcript's saved views: the oldest noted drop out.
++ * Whether each conversation's reader is away from the end of the transcript,
++ * reading older history, as the transcript last saved it (also while the
++ * conversation is in the background). Reconnect recovery reads it to keep that
++ * history. Kept for the conversations most recently saved, as many as the
++ * transcript keeps saved views for, so a place is forgotten with its view.
 + */
 +const MAX_REMEMBERED = 24;
-+const awayFromEnd = new Set<string>();
++const awayFromEnd = new Map<string, boolean>();
 +
 +export function noteReaderAwayFromEnd(conversationId: string, away: boolean): void {
 +  awayFromEnd.delete(conversationId);
-+  if (!away) return;
-+  awayFromEnd.add(conversationId);
++  awayFromEnd.set(conversationId, away);
 +  while (awayFromEnd.size > MAX_REMEMBERED) {
-+    const oldest = awayFromEnd.values().next().value;
++    const oldest = awayFromEnd.keys().next().value;
 +    if (oldest === undefined) break;
 +    awayFromEnd.delete(oldest);
 +  }
 +}
 +
 +export function isReaderAwayFromEnd(conversationId: string): boolean {
-+  return awayFromEnd.has(conversationId);
++  return awayFromEnd.get(conversationId) === true;
 +}
 diff --git a/web/src/store/chatStore.test.ts b/web/src/store/chatStore.test.ts
-index 7ee9a20464b627310674ff34992b16bd7789321c..e9c046ff6b03ca5d732932375024b791348d3220 100644
+index 7ee9a20464b627310674ff34992b16bd7789321c..e6fc12ed2fde02796b67e7b1df80261320785bd7 100644
 --- a/web/src/store/chatStore.test.ts
 +++ b/web/src/store/chatStore.test.ts
 @@ -5,6 +5,7 @@ import { journalEntry, journalPage } from "@/test/journalFixtures";
@@ -113,7 +118,7 @@ index 7ee9a20464b627310674ff34992b16bd7789321c..e9c046ff6b03ca5d732932375024b791
  import { RATE_LIMITED_WAIT_MAX_MS } from "@/lib/rateLimitedRetry";
  
  import { withUncommittedUserBubbles } from "@/components/chat/chatBubbleParts";
-@@ -11012,6 +11013,94 @@ describe("chatStore — startStreamPump reconnect loop", () => {
+@@ -11012,6 +11013,141 @@ describe("chatStore — startStreamPump reconnect loop", () => {
      await loop;
    });
  
@@ -205,11 +210,58 @@ index 7ee9a20464b627310674ff34992b16bd7789321c..e9c046ff6b03ca5d732932375024b791
 +    await loop;
 +  });
 +
++  it("keeps loaded history when the reader leaves the end while the fresh window loads", async () => {
++    const id = "conv_hold_window";
++    const preGap = Array.from({ length: 150 }, (_, i) => gapUser("wpre", i));
++    seedSession(id, preGap);
++    noteReaderAwayFromEnd(id, false);
++    const sinks = routeStreamOpens();
++    const controller = new AbortController();
++    useChatStore.setState({
++      conversationId: id,
++      abortController: controller,
++      blocks: itemsToBlocks(preGap),
++      loadedItemIds: preGap.map((item) => item.id),
++      hasMoreHistory: false,
++      oldestItemId: preGap[0]!.id,
++    });
++    const loop = startStreamPump(id, controller, setState, getState);
++    await drainAsync();
++    expect(sinks).toHaveLength(1);
++
++    // The small pages run out with the reader at the end; while the fresh
++    // window (the newest-items request, no cursor) loads, the reader scrolls up.
++    const route = fetchMock.getMockImplementation()!;
++    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
++      const url = typeof input === "string" ? input : input.toString();
++      const fresh = /[?&]limit=100(&|$)/.test(url) && !url.includes("after=");
++      if (url.startsWith(`/v1/sessions/${id}/items?`) && fresh) noteReaderAwayFromEnd(id, true);
++      return route(input, init);
++    });
++    const gap = Array.from({ length: 300 }, (_, i) => gapUser("wgap", i));
++    seedSessionItems(id, [...preGap, ...gap]);
++    sinks[0]!.error();
++    await drainAsync(12);
++    expect(sinks).toHaveLength(2);
++
++    const state = useChatStore.getState();
++    expect(state.blocks.map((b) => b.ctx.itemId)).toEqual([...preGap, ...gap].map((i) => i.id));
++    expect(state.oldestItemId).toBe(preGap[0]!.id);
++
++    noteReaderAwayFromEnd(id, false);
++    fetchMock.mockImplementation(route);
++    const last = sinks[1]!;
++    last.push("data: [DONE]\n\n");
++    last.close();
++    await drainAsync(2);
++    await loop;
++  });
++
    it("re-hydrate restores itemless blocks at their transcript time", async () => {
      const preGap = Array.from({ length: 30 }, (_, i) => gapUser("kpre", i));
      const windowItems = preGap.slice(-SESSION_HISTORY_PAGE_SIZE);
 diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
-index bcfabd7f27b6689f201d6e0aadcd7ad62b572508..cb02942c00b1aaee2a74ab3a3dcd6b6c81fca18c 100644
+index bcfabd7f27b6689f201d6e0aadcd7ad62b572508..91f2b69956624ff37989324f608ddcc964b0f69a 100644
 --- a/web/src/store/chatStore.ts
 +++ b/web/src/store/chatStore.ts
 @@ -43,6 +43,7 @@
@@ -235,7 +287,26 @@ index bcfabd7f27b6689f201d6e0aadcd7ad62b572508..cb02942c00b1aaee2a74ab3a3dcd6b6c
  /**
   * Launch stages are not replayed, so a launch last seen in flight takes a snapshot's
   * stage; one that settled unseen starts the runner grace a live `ready` would.
-@@ -7912,15 +7921,25 @@ async function reconcileOnReconnect(
+@@ -7698,7 +7707,8 @@ async function rehydrateWindowOnReconnect(
+   get: Getter,
+   ignoredNativeMessageIds: Set<string>,
+   statusPatchFor: (s: ChatState) => Partial<ChatState>,
+-): Promise<ReconnectBackfill> {
++  pageInstead: () => boolean = () => false,
++): Promise<ReconnectBackfill | "paging"> {
+   // Pinned at entry (still the caller's generation — its guards just passed).
+   const generation = get().historyGeneration;
+   let fresh: SessionItemsPage;
+@@ -7710,6 +7720,8 @@ async function rehydrateWindowOnReconnect(
+     return "failed";
+   }
+   if (isConversationDisposed(id) || get().historyGeneration !== generation) return "skipped";
++  // The reader scrolled up into loaded history meanwhile: page back to it instead.
++  if (pageInstead()) return "paging";
+   const snapshotNativeMessageIds = nativeCompletedMessageIds(fresh.items);
+   snapshotNativeMessageIds.forEach((messageId) => ignoredNativeMessageIds.add(messageId));
+   const freshBlocks = itemsToBlocks(fresh.items);
+@@ -7912,34 +7924,54 @@ async function reconcileOnReconnect(
    let items = page.items;
    let hasMore = page.hasMore;
    let covered = !hasMore || items.some((it) => preGapIds.has(it.id));
@@ -245,22 +316,89 @@ index bcfabd7f27b6689f201d6e0aadcd7ad62b572508..cb02942c00b1aaee2a74ab3a3dcd6b6c
 +  // meanwhile), a gap longer than the small pages continues in older-history
 +  // pages so the re-hydrate doesn't drop it.
 +  const keepsHistory = () => preGapIds.size > 0 && isReaderAwayFromEnd(id);
++  // False once paging can't make progress (stale cursor, empty page).
++  let canPage = true;
++  let fetched = 1;
    /* oxlint-disable no-await-in-loop */
 -  for (let fetched = 1; !covered && fetched < RECONNECT_BACKFILL_MAX_PAGES; fetched += 1) {
-+  for (let fetched = 1; !covered; fetched += 1) {
-     const cursor = items[0]?.id;
-     if (!cursor) break;
-+    const extended = fetched >= RECONNECT_BACKFILL_MAX_PAGES;
-+    if (extended && (!keepsHistory() || items.length >= RECONNECT_BACKFILL_MAX_ITEMS)) break;
-     let older: SessionItemsPage;
-     try {
-       older = await withReadTimeout((signal) =>
+-    const cursor = items[0]?.id;
+-    if (!cursor) break;
+-    let older: SessionItemsPage;
+-    try {
+-      older = await withReadTimeout((signal) =>
 -        fetchHistoryPage(id, { olderThan: cursor, signal }),
-+        fetchHistoryPage(id, {
-+          olderThan: cursor,
-+          signal,
-+          ...(extended ? { limit: OLDER_HISTORY_PAGE_ITEMS } : {}),
-+        }),
-       );
-     } catch (error) {
-       // A cursor whose item was deleted can never be paged past. Stop the
+-      );
+-    } catch (error) {
+-      // A cursor whose item was deleted can never be paged past. Stop the
+-      // backfill with the gap still uncovered so the full rehydrate below
+-      // runs, instead of leaving items no path can fetch.
+-      if (isStaleCursorError(error)) break;
+-      return "failed";
++  for (;;) {
++    for (; !covered; fetched += 1) {
++      const cursor = items[0]?.id;
++      if (!cursor) {
++        canPage = false;
++        break;
++      }
++      const extended = fetched >= RECONNECT_BACKFILL_MAX_PAGES;
++      if (extended && (!keepsHistory() || items.length >= RECONNECT_BACKFILL_MAX_ITEMS)) break;
++      let older: SessionItemsPage;
++      try {
++        older = await withReadTimeout((signal) =>
++          fetchHistoryPage(id, {
++            olderThan: cursor,
++            signal,
++            ...(extended ? { limit: OLDER_HISTORY_PAGE_ITEMS } : {}),
++          }),
++        );
++      } catch (error) {
++        // A cursor whose item was deleted can never be paged past. Stop the
++        // backfill with the gap still uncovered so the full rehydrate below
++        // runs, instead of leaving items no path can fetch.
++        if (isStaleCursorError(error)) {
++          canPage = false;
++          break;
++        }
++        return "failed";
++      }
++      if (stale()) return "skipped";
++      items = [...older.items, ...items];
++      hasMore = older.hasMore;
++      covered = !hasMore || older.items.some((it) => preGapIds.has(it.id));
++      if (older.items.length === 0) {
++        canPage = false; // no progress; avoid refetching the same cursor
++        break;
++      }
+     }
+-    if (stale()) return "skipped";
+-    items = [...older.items, ...items];
+-    hasMore = older.hasMore;
+-    covered = !hasMore || older.items.some((it) => preGapIds.has(it.id));
+-    if (older.items.length === 0) break; // no progress; avoid refetching the same cursor
+-  }
+-  /* oxlint-enable no-await-in-loop */
+-  const snapshotNativeMessageIds = nativeCompletedMessageIds(items);
+-  snapshotNativeMessageIds.forEach((messageId) => ignoredNativeMessageIds.add(messageId));
+-  if (!covered) {
+-    return rehydrateWindowOnReconnect(
++    if (covered) break;
++    const rehydrated = await rehydrateWindowOnReconnect(
+       id,
+       session,
+       preGapIds,
+@@ -7948,8 +7980,14 @@ async function reconcileOnReconnect(
+       get,
+       ignoredNativeMessageIds,
+       statusPatchFor,
++      () => canPage && keepsHistory() && items.length < RECONNECT_BACKFILL_MAX_ITEMS,
+     );
++    if (rehydrated !== "paging") return rehydrated;
++    fetched = Math.max(fetched, RECONNECT_BACKFILL_MAX_PAGES);
+   }
++  /* oxlint-enable no-await-in-loop */
++  const snapshotNativeMessageIds = nativeCompletedMessageIds(items);
++  snapshotNativeMessageIds.forEach((messageId) => ignoredNativeMessageIds.add(messageId));
+ 
+   const snapshotBlocks = itemsToBlocks(items);
+   const snapshotPending = pendingElicitationBlocksFromSnapshot(session);

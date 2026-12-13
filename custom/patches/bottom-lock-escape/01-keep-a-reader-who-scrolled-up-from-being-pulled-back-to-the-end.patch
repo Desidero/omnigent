@@ -16,26 +16,28 @@ scrolls back to the end then is not followed.
 Guard the library's lock state: once the reader has escaped, nothing
 un-escapes them short of the physical end. An upward touch drag on the
 transcript (not inside a nested scroller that can still scroll up)
-escapes the lock as an upward wheel does, and reaching the end while a
-resize is pending follows again. Returning to the end by hand, or Jump
-to latest, re-locks as before.
+escapes the lock as an upward wheel does; while a resize is pending, the
+guard reads scroll events itself, so scrolling up (a scrollbar drag)
+escapes and reaching the end follows again. Following again (Jump to
+latest, a send) clears both lock flags at once, so the synchronous growth
+pin sees it before the next frame.
 
 Not upstream yet: proposed from fix/bottom-lock-escape; drop this copy once it merges.
 
 Docs: none (fix: a reader scrolled up in a streaming transcript stays put; no setting)
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../ai-elements/conversation.test.tsx         | 222 ++++++++++++++++++
- .../components/ai-elements/conversation.tsx   | 143 +++++++++++
- 2 files changed, 365 insertions(+)
+ .../ai-elements/conversation.test.tsx         | 248 ++++++++++++++++++
+ .../components/ai-elements/conversation.tsx   | 169 ++++++++++++
+ 2 files changed, 417 insertions(+)
  create mode 100644 web/src/components/ai-elements/conversation.test.tsx
 
 diff --git a/web/src/components/ai-elements/conversation.test.tsx b/web/src/components/ai-elements/conversation.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..dcad5fe98876dda5e6120b9a9dbe1cb7d11c00f8
+index 0000000000000000000000000000000000000000..476da4a888332e60d50633baf7b7e2777d78569a
 --- /dev/null
 +++ b/web/src/components/ai-elements/conversation.test.tsx
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,248 @@
 +import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 +import { afterEach, beforeEach, expect, it, vi } from "vitest";
 +import { useStickToBottomContext } from "use-stick-to-bottom";
@@ -85,8 +87,11 @@ index 0000000000000000000000000000000000000000..dcad5fe98876dda5e6120b9a9dbe1cb7
 +});
 +
 +let jumpToLatest: (() => void) | null = null;
++let lockState: { escapedFromLock: boolean; isAtBottom: boolean } | null = null;
 +function JumpHandle() {
-+  const { scrollToBottom } = useStickToBottomContext();
++  const context = useStickToBottomContext();
++  const { scrollToBottom } = context;
++  lockState = (context as unknown as { state: typeof lockState }).state;
 +  // As the Jump to latest button does.
 +  jumpToLatest = () => void scrollToBottom("instant");
 +  return <div />;
@@ -196,6 +201,27 @@ index 0000000000000000000000000000000000000000..dcad5fe98876dda5e6120b9a9dbe1cb7
 +  expect(Math.abs(viewportYOf(scrollEl, point) - viewport / 2)).toBeLessThanOrEqual(1);
 +});
 +
++it("lets an upward scrollbar drag escape the lock while a resize is pending", async () => {
++  const { scrollEl, resize, frames } = mountConversation();
++  act(() => resize(3_000));
++  await frames();
++  // The browser's scroll event for the library's own scroll to the end.
++  act(() => {
++    fireEvent.scroll(scrollEl);
++  });
++  await frames();
++  // The reply grows; before its scroll-to-bottom frame, the reader drags the thumb up.
++  act(() => {
++    resize(3_100);
++    scrollEl.scrollTop -= 300;
++    fireEvent.scroll(scrollEl);
++  });
++  const point = scrollEl.scrollTop + viewport / 2;
++  act(() => resize(3_300));
++  await frames(500);
++  expect(Math.abs(viewportYOf(scrollEl, point) - viewport / 2)).toBeLessThanOrEqual(1);
++});
++
 +it("follows again when the reader reaches the end while a resize is pending", async () => {
 +  const { scrollEl, resize, frames } = mountConversation();
 +  act(() => resize(3_000));
@@ -229,6 +255,8 @@ index 0000000000000000000000000000000000000000..dcad5fe98876dda5e6120b9a9dbe1cb7
 +  });
 +  await frames();
 +  act(() => jumpToLatest?.());
++  // Following at once: the synchronous growth pin reads these before the next frame.
++  expect(lockState).toMatchObject({ escapedFromLock: false, isAtBottom: true });
 +  await frames(500);
 +  expect(scrollEl.scrollTop).toBeGreaterThanOrEqual(contentHeight - viewport - 1);
 +  act(() => resize(3_400));
@@ -259,10 +287,10 @@ index 0000000000000000000000000000000000000000..dcad5fe98876dda5e6120b9a9dbe1cb7
 +  expect(scrollEl.scrollTop).toBeGreaterThanOrEqual(contentHeight - viewport - 1);
 +});
 diff --git a/web/src/components/ai-elements/conversation.tsx b/web/src/components/ai-elements/conversation.tsx
-index d924d7547588d2cdfe4dd261e8a91bcf211fac11..bdebf634c4e4585a0dac3cf0b77f40027c67cf0e 100644
+index d924d7547588d2cdfe4dd261e8a91bcf211fac11..dfdc77eda0078b3b0bcf5c07042f3adc3d6ed1cc 100644
 --- a/web/src/components/ai-elements/conversation.tsx
 +++ b/web/src/components/ai-elements/conversation.tsx
-@@ -34,6 +34,140 @@ export function releaseConversationScrollLock(): void {
+@@ -34,6 +34,166 @@ export function releaseConversationScrollLock(): void {
    activeScrollLock.state.escapedFromLock = true;
  }
  
@@ -270,6 +298,7 @@ index d924d7547588d2cdfe4dd261e8a91bcf211fac11..bdebf634c4e4585a0dac3cf0b77f4002
 +interface StickToBottomInternals {
 +  isAtBottom: boolean;
 +  escapedFromLock: boolean;
++  ignoreScrollToTop?: number;
 +  resizeDifference?: number;
 +  animation?: { ignoreEscapes?: boolean };
 +}
@@ -347,7 +376,11 @@ index d924d7547588d2cdfe4dd261e8a91bcf211fac11..bdebf634c4e4585a0dac3cf0b77f4002
 +      relockRefused = false;
 +      if (value && refused) return;
 +      atBottom = value;
-+      if (value) readerAway = false;
++      // Following again (a jump, a send): the growth pin reads both flags at once.
++      if (value) {
++        readerAway = false;
++        escaped = false;
++      }
 +    },
 +  });
 +
@@ -366,15 +399,35 @@ index d924d7547588d2cdfe4dd261e8a91bcf211fac11..bdebf634c4e4585a0dac3cf0b77f4002
 +    if (nestedScrollerCanScrollUp(event.target, scrollEl)) return;
 +    if (!escaped || atBottom) stopScroll();
 +  };
-+  // The library skips scroll events while a resize is pending: a reader who
-+  // scrolls down to the end then would stay unlocked, so follow from here.
++  // Where the library last scrolled itself: its own scroll events are not the reader's.
++  let ownWrite = state.ignoreScrollToTop;
++  let ignoreScrollToTop = state.ignoreScrollToTop;
++  Object.defineProperty(state, "ignoreScrollToTop", {
++    configurable: true,
++    enumerable: true,
++    get: () => ignoreScrollToTop,
++    set: (value: number | undefined) => {
++      ignoreScrollToTop = value;
++      if (value !== undefined) ownWrite = value;
++    },
++  });
++  // The library skips scroll events while a resize is pending: the reader's
++  // scroll up then would not escape, nor a scroll down to the end follow.
 +  let lastTop = scrollEl?.scrollTop ?? 0;
 +  const onScroll = () => {
 +    if (!scrollEl) return;
 +    const top = scrollEl.scrollTop;
-+    const movedDown = top > lastTop;
++    const moved = top - lastTop;
 +    lastTop = top;
-+    if (!movedDown || !readerAway || !state.resizeDifference || !atPhysicalEnd()) return;
++    if (!state.resizeDifference || moved === 0 || top === ownWrite) return;
++    if (moved < 0) {
++      // A clamp after a shrink lands at the end; anything short of it is the reader.
++      if (!atPhysicalEnd() && !state.animation?.ignoreEscapes && (!escaped || atBottom)) {
++        stopScroll();
++      }
++      return;
++    }
++    if (!readerAway || !atPhysicalEnd()) return;
 +    escaped = false;
 +    readerAway = false;
 +    follow();
@@ -389,6 +442,7 @@ index d924d7547588d2cdfe4dd261e8a91bcf211fac11..bdebf634c4e4585a0dac3cf0b77f4002
 +    for (const [key, value] of [
 +      ["escapedFromLock", escaped],
 +      ["isAtBottom", atBottom],
++      ["ignoreScrollToTop", ignoreScrollToTop],
 +    ] as const) {
 +      Object.defineProperty(state, key, {
 +        configurable: true,
@@ -403,7 +457,7 @@ index d924d7547588d2cdfe4dd261e8a91bcf211fac11..bdebf634c4e4585a0dac3cf0b77f4002
  /**
   * Exposes the bottom-lock controls to deep descendants without the
   * library's throwing hook: a component that repositions the scroll (the
-@@ -50,6 +184,15 @@ const ScrollLockBridge = ({ children }: { children: ReactNode }) => {
+@@ -50,6 +210,15 @@ const ScrollLockBridge = ({ children }: { children: ReactNode }) => {
      () => ({ stopScroll: ctx.stopScroll, state: ctx.state }),
      [ctx.stopScroll, ctx.state],
    );
