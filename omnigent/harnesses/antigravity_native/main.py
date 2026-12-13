@@ -1191,6 +1191,7 @@ async def _launch_and_record(
         **await asyncio.to_thread(
             seed_isolated_agy_home,
             bridge_dir,
+            launch_workspace=Path.cwd().resolve(),
         ),
     }
     await _write_cli_startup_instructions(client, session_id, bridge_dir)
