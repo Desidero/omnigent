@@ -13,10 +13,10 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 
-/** The scroll container plus the bottom-lock release, as lifted by ChatPage. */
+/** The scroll container plus its follow controller, as lifted by ChatPage. */
 interface Scroller {
   el: HTMLElement;
-  stopScroll: () => void;
+  follow: { cancelScroll: () => void; thumbDrag: (direction: "up" | "down") => void };
 }
 
 /** Smallest thumb: enough to grab, however long the document. */
@@ -169,9 +169,8 @@ export const TranscriptScrollbar = memo(function TranscriptScrollbar({
       if (!el || !scroller || event.button !== 0) return;
       event.preventDefault();
       event.currentTarget.setPointerCapture(event.pointerId);
-      // StickToBottom re-pins to the bottom on content resize unless the lock
-      // is released, which would fight a drag away from the newest turn.
-      scroller.stopScroll();
+      // A scroll still on its way to the end would fight the drag.
+      scroller.follow.cancelScroll();
       dragRef.current = { lastY: event.clientY, overshootPx: 0, thumbOffsetPx: thumbOffsetOf(el) };
       setDragging(true);
     },
@@ -191,6 +190,9 @@ export const TranscriptScrollbar = memo(function TranscriptScrollbar({
       const { overshootPx, scrollPx } = splitThumbMove(owed, moved);
       const scrollPerPx = max / travel;
       const before = el.scrollTop;
+      // The thumb writes scrollTop itself, so it tells the follow controller
+      // which way first; a move the overshoot absorbs moves nothing.
+      if (scrollPx !== 0) scroller?.follow.thumbDrag(scrollPx < 0 ? "up" : "down");
       el.scrollTop = before + scrollPx * scrollPerPx;
       // Travel the transcript refused at its top or bottom stays owed to the
       // pointer; sub-pixel rounding elsewhere is not overshoot.
@@ -206,7 +208,7 @@ export const TranscriptScrollbar = memo(function TranscriptScrollbar({
         );
       }
     },
-    [el, geometryOf, thumbOffsetOf],
+    [el, scroller, geometryOf, thumbOffsetOf],
   );
 
   const endDrag = useCallback((event: React.PointerEvent<HTMLDivElement>) => {

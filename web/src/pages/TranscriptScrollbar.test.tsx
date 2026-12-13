@@ -23,7 +23,7 @@ function makeScroller({ clientHeight = 800, scrollHeight = 3000 } = {}) {
       metrics.scrollTop = Math.min(Math.max(0, value), metrics.scrollHeight - clientHeight);
     },
   });
-  return { el, metrics, stopScroll: vi.fn() };
+  return { el, metrics, follow: { cancelScroll: vi.fn(), thumbDrag: vi.fn() } };
 }
 
 /** Render a scrollbar and grab its thumb at `clientY`, recording drag directions. */
@@ -125,14 +125,15 @@ describe("TranscriptScrollbar thumb", () => {
     scroller.el.addEventListener(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, (event) => {
       directions.push((event as CustomEvent<{ direction: string }>).detail.direction);
     });
-    // A right-click keeps its context menu and leaves the bottom lock alone.
+    // A right-click keeps its context menu and leaves a scroll in flight alone.
     fireEvent.pointerDown(thumb, { pointerId: 1, pointerType: "mouse", button: 2, clientY: 100 });
-    expect(scroller.stopScroll).not.toHaveBeenCalled();
+    expect(scroller.follow.cancelScroll).not.toHaveBeenCalled();
 
     fireEvent.pointerDown(thumb, { pointerId: 1, pointerType: "touch", clientY: 100 });
-    expect(scroller.stopScroll).toHaveBeenCalled();
+    expect(scroller.follow.cancelScroll).toHaveBeenCalled();
     fireEvent.pointerMove(thumb, { pointerId: 1, pointerType: "touch", clientY: 200 });
-    // The transcript's history loader hears which way the reader is dragging.
+    // The follow controller and the history loader hear which way the reader is dragging.
+    expect(scroller.follow.thumbDrag).toHaveBeenCalledWith("down");
     expect(directions).toEqual(["down"]);
 
     // track = 800 - 64 - 12 = 724; thumb = round(724 * 800 / 3000) = 193;
@@ -185,6 +186,8 @@ describe("TranscriptScrollbar thumb", () => {
     moveTo(500);
     expect(scroller.el.scrollTop).toBeCloseTo(2200 - 20 * SCROLL_PER_PX, 5);
     expect(directions).toEqual(["down", "up", "up"]);
+    // The follow controller hears only moves of the pane: the overshoot repaid moved nothing.
+    expect(scroller.follow.thumbDrag.mock.calls).toEqual([["down"], ["up"]]);
   });
 
   it("keeps the pointer's overshoot measured from the thumb when a history page lands", () => {
