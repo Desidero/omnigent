@@ -1,7 +1,7 @@
 # inert-history-loading
 
 Needs: chat-item-labels
-Covers: bb9f807737a39840
+Covers: c9ee7bfc82534dac
 
 Loading an older page of history no longer moves the transcript: the row
 where pages arrive keeps its place and height for as long as there is older

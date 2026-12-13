@@ -182,7 +182,7 @@ index d41f94eee422298e58520ed8bdb15e007c96e38f..2e2fd7e3c2fdd2ae65aa4b01e14abef9
      finally:
          context.close()
 diff --git a/web/src/components/chat/chatBubbleParts.tsx b/web/src/components/chat/chatBubbleParts.tsx
-index 73ffcee3c51ae824ab9de9209ebf09167042da48..529fded6105eaac5776cf940adf6a2e83b69922a 100644
+index 5c4e3a9f2b0e29a32a3c8d3a967fa59998cd76e9..0d49d4c59c02289bb5c1e6e46a53d85c20527089 100644
 --- a/web/src/components/chat/chatBubbleParts.tsx
 +++ b/web/src/components/chat/chatBubbleParts.tsx
 @@ -110,7 +110,12 @@ import { forkFromResponseAvailability, userMessageLinkId } from "./messageAction
@@ -199,7 +199,7 @@ index 73ffcee3c51ae824ab9de9209ebf09167042da48..529fded6105eaac5776cf940adf6a2e8
  import {
    isRateLimitedBubbleId,
    isRateLimitHeld,
-@@ -2164,6 +2169,26 @@ function historyLoadThreshold(el: HTMLElement): number {
+@@ -2063,6 +2068,26 @@ function historyLoadThreshold(el: HTMLElement): number {
    return Math.max(HISTORY_LOAD_TOP_MIN_PX, el.clientHeight * HISTORY_LOAD_TOP_VIEWPORTS);
  }
  
@@ -226,7 +226,7 @@ index 73ffcee3c51ae824ab9de9209ebf09167042da48..529fded6105eaac5776cf940adf6a2e8
  /** Finger travel before a touch drag counts as "show me what's above". */
  const TOUCH_DRAG_SLOP_PX = 8;
  
-@@ -2174,12 +2199,13 @@ const TOUCH_DRAG_SLOP_PX = 8;
+@@ -2073,12 +2098,13 @@ const TOUCH_DRAG_SLOP_PX = 8;
  const WHEEL_GESTURE_QUIET_MS = 300;
  
  /**
@@ -245,9 +245,9 @@ index 73ffcee3c51ae824ab9de9209ebf09167042da48..529fded6105eaac5776cf940adf6a2e8
  
  /**
   * Quiet time after the last scroll event before a touch-armed page may land.
-@@ -2222,11 +2248,13 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
-     scrollRef: React.RefObject<HTMLElement>;
-   };
+@@ -2117,11 +2143,13 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+ }) {
+   const contextScrollEl = useTranscriptScroll()?.el ?? null;
    const historyGeneration = useChatStore((s) => s.historyGeneration);
 +  // Each conversation keeps its own generation, so a switch can leave it unchanged.
 +  const conversationId = useChatStore((s) => s.conversationId);
@@ -260,7 +260,7 @@ index 73ffcee3c51ae824ab9de9209ebf09167042da48..529fded6105eaac5776cf940adf6a2e8
    const [scrollRevision, setScrollRevision] = useState(0);
    const handledScrollRevisionRef = useRef(scrollRevision);
    const oldestItemIdRef = useRef(oldestItemId);
-@@ -2261,6 +2289,35 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2156,6 +2184,35 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
    // later one — chained or from a further tick of the same gesture — spends
    // the budget, even after a page that added a row ended the seek.
    const gestureFetchedRef = useRef(false);
@@ -282,7 +282,7 @@ index 73ffcee3c51ae824ab9de9209ebf09167042da48..529fded6105eaac5776cf940adf6a2e8
 +  // moment after it opens, so the first fling up finds it in memory. It only
 +  // fetches; nothing lands without the reader asking.
 +  useEffect(() => {
-+    const el = scrollElement ?? ctx.scrollRef?.current;
++    const el = scrollElement ?? contextScrollEl;
 +    if (!el) return;
 +    const timer = setTimeout(() => {
 +      const state = useChatStore.getState();
@@ -292,13 +292,13 @@ index 73ffcee3c51ae824ab9de9209ebf09167042da48..529fded6105eaac5776cf940adf6a2e8
 +      state.prefetchMoreHistory(undefined, { pages: 1 });
 +    }, HISTORY_OPEN_PREFETCH_DELAY_MS);
 +    return () => clearTimeout(timer);
-+  }, [ctx.scrollRef, scrollElement, conversationId, historyGeneration]);
++  }, [contextScrollEl, scrollElement, conversationId, historyGeneration]);
  
    // Position across a prepend is held by the transcript (VirtualBubbleList), not
    // by this component. Writing scrollTop here instead used to interrupt the
-@@ -2268,11 +2325,51 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2163,11 +2220,51 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
    useLayoutEffect(() => {
-     const el = scrollElement ?? ctx.scrollRef?.current;
+     const el = scrollElement ?? contextScrollEl;
      if (!el) return;
 +    // A fetched page lands only once a touch scroll has settled: no finger on
 +    // the pane, no momentum (no scroll event for the settle window), no rubber
@@ -348,7 +348,7 @@ index 73ffcee3c51ae824ab9de9209ebf09167042da48..529fded6105eaac5776cf940adf6a2e8
        seekPagesLeftRef.current = seekPages;
        gestureFetchedRef.current = false;
        setScrollRevision((revision) => revision + 1);
-@@ -2281,7 +2378,9 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2176,7 +2273,9 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
      // lands, but nothing chains after it.
      const noteDownwardGesture = () => {
        scrolledUpRef.current = false;
@@ -356,9 +356,9 @@ index 73ffcee3c51ae824ab9de9209ebf09167042da48..529fded6105eaac5776cf940adf6a2e8
        seekBaseRowsRef.current = null;
 +      runwayTopUpRef.current = false;
      };
-     // Scroll movement alone is never intent: the virtualizer, the bottom lock,
+     // Scroll movement alone is never intent: the virtualizer, the follow pin,
      // and the transcript's own hold all move scrollTop while a page settles. It
-@@ -2289,6 +2388,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2184,6 +2283,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
      const handleScroll = () => {
        lastScrollAtRef.current = performance.now();
        setScrollRevision((revision) => revision + 1);
@@ -366,7 +366,7 @@ index 73ffcee3c51ae824ab9de9209ebf09167042da48..529fded6105eaac5776cf940adf6a2e8
      };
      // One upward tick of a wheel, a scrollbar drag, or a repeating key. The
      // first after a quiet gap is a fresh gesture; later ticks keep the request
-@@ -2303,6 +2403,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2198,6 +2298,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
          return;
        }
        scrolledUpRef.current = true;
@@ -374,7 +374,7 @@ index 73ffcee3c51ae824ab9de9209ebf09167042da48..529fded6105eaac5776cf940adf6a2e8
        setScrollRevision((revision) => revision + 1);
      };
      // The transcript draws its own scrollbar; a thumb drag reports its direction
-@@ -2316,15 +2417,40 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2211,15 +2312,40 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
        if (event.deltaY > 0) noteDownwardGesture();
        else if (event.deltaY < 0) noteUpwardTick();
      };
@@ -419,7 +419,7 @@ index 73ffcee3c51ae824ab9de9209ebf09167042da48..529fded6105eaac5776cf940adf6a2e8
      };
      const handleTouchMove = (event: TouchEvent) => {
        const start = touchStartYRef.current;
-@@ -2372,10 +2498,11 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2267,10 +2393,11 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
      const doc = el.ownerDocument;
      el.addEventListener("scroll", handleScroll, { passive: true });
      el.addEventListener("wheel", handleWheel, { passive: true });
@@ -433,7 +433,7 @@ index 73ffcee3c51ae824ab9de9209ebf09167042da48..529fded6105eaac5776cf940adf6a2e8
      el.addEventListener(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, handleScrollbarDrag);
      doc.addEventListener("pointerdown", handlePointerDown, { passive: true });
      doc.addEventListener("focusin", handleFocusIn);
-@@ -2383,11 +2510,21 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2278,11 +2405,21 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
      return () => {
        el.removeEventListener("scroll", handleScroll);
        el.removeEventListener("wheel", handleWheel);
@@ -457,8 +457,8 @@ index 73ffcee3c51ae824ab9de9209ebf09167042da48..529fded6105eaac5776cf940adf6a2e8
        el.removeEventListener(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, handleScrollbarDrag);
        doc.removeEventListener("pointerdown", handlePointerDown);
        doc.removeEventListener("focusin", handleFocusIn);
-@@ -2401,7 +2538,9 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
-     const el = scrollElement ?? ctx.scrollRef?.current;
+@@ -2296,7 +2433,9 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+     const el = scrollElement ?? contextScrollEl;
      if (!el) return;
  
 -    const generationChanged = generationRef.current !== historyGeneration;
@@ -468,7 +468,7 @@ index 73ffcee3c51ae824ab9de9209ebf09167042da48..529fded6105eaac5776cf940adf6a2e8
      const itemsChanged = !generationChanged && oldestItemIdRef.current !== oldestItemId;
      const scrollPositionChanged =
        !generationChanged && handledScrollRevisionRef.current !== scrollRevision;
-@@ -2409,25 +2548,60 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2304,25 +2443,60 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
      handledScrollRevisionRef.current = scrollRevision;
  
      if (generationChanged) {
@@ -536,7 +536,7 @@ index 73ffcee3c51ae824ab9de9209ebf09167042da48..529fded6105eaac5776cf940adf6a2e8
      // A finger-armed request waits while the pane is still moving, so the page
      // cannot land mid-fling. A pane that has been still for the settle window
      // fetches at once — a slow drag that stopped at the top has no momentum to
-@@ -2457,7 +2631,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2352,7 +2526,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
        }
        gestureFetchedRef.current = true;
        seekBaseRowsRef.current ??= rowCount;
@@ -545,7 +545,7 @@ index 73ffcee3c51ae824ab9de9209ebf09167042da48..529fded6105eaac5776cf940adf6a2e8
        return;
      }
      // No open request: a settled page chains only while the gesture is still
-@@ -2465,12 +2639,14 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2360,12 +2534,14 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
      if (!itemsChanged || seekBaseRowsRef.current === null) return;
      if (rowCount > seekBaseRowsRef.current || seekPagesLeftRef.current <= 0) {
        seekBaseRowsRef.current = null;
@@ -556,7 +556,7 @@ index 73ffcee3c51ae824ab9de9209ebf09167042da48..529fded6105eaac5776cf940adf6a2e8
 -    void state.loadMoreHistory();
 +    void state.loadMoreHistory(undefined, { beforeLanding: whenPaneSettledRef.current });
    }, [
-     ctx.scrollRef,
+     contextScrollEl,
 +    conversationId,
      historyGeneration,
      loadingMoreHistory,
@@ -597,7 +597,7 @@ index c44ab71dbe34d8df919660259d06614606303d66..cfc2a8a6f2da4e4d0f33a17947ddce17
  /**
   * Flatten a `GET /v1/sessions/{id}` item into the flat
 diff --git a/web/src/pages/ChatPage.historyLoad.test.tsx b/web/src/pages/ChatPage.historyLoad.test.tsx
-index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1a27b1a4f3f997aa7145e7be7af1608186ece2ad 100644
+index f0a00183b5c32eaf9f08d24c547b556742a078cd..b540f73efad0b51d5e5c28e0d11401c108dbdbac 100644
 --- a/web/src/pages/ChatPage.historyLoad.test.tsx
 +++ b/web/src/pages/ChatPage.historyLoad.test.tsx
 @@ -1,7 +1,12 @@
@@ -613,9 +613,9 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1a27b1a4f3f997aa7145e7be7af16081
 +import { OLDER_HISTORY_PAGE_ITEMS } from "@/lib/sessionsApi";
  import { TRANSCRIPT_SCROLLBAR_DRAG_EVENT } from "@/pages/TranscriptScrollbar";
  import { useChatStore } from "@/store/chatStore";
- import {
-@@ -25,6 +30,8 @@ vi.mock("use-stick-to-bottom", () => ({
- }));
+ import { TranscriptFollow } from "@/components/chat/transcriptFollow";
+@@ -20,6 +25,8 @@ vi.mock("@/components/chat/transcriptFollow", async (importOriginal) => {
+ });
  
  const originalLoadMoreHistory = useChatStore.getState().loadMoreHistory;
 +const originalPrefetchMoreHistory = useChatStore.getState().prefetchMoreHistory;
@@ -623,7 +623,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1a27b1a4f3f997aa7145e7be7af16081
  
  function userBlock(id: string, text = id): UserMessageBlock {
    return {
-@@ -405,12 +412,19 @@ describe("HistoryAutoLoader", () => {
+@@ -93,12 +100,19 @@ describe("HistoryAutoLoader", () => {
        loadingMoreHistory: false,
        oldestItemId: "item_2",
        historyGeneration: 0,
@@ -644,7 +644,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1a27b1a4f3f997aa7145e7be7af16081
      vi.unstubAllGlobals();
      vi.useRealTimers();
    });
-@@ -897,6 +911,35 @@ describe("HistoryAutoLoader", () => {
+@@ -585,6 +599,35 @@ describe("HistoryAutoLoader", () => {
      expect(loadMoreHistory.mock.calls.length).toBeLessThanOrEqual(31);
    });
  
@@ -656,7 +656,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1a27b1a4f3f997aa7145e7be7af16081
 +    const scrollRoot = document.createElement("div");
 +    const metrics = { scrollTop: 500, scrollHeight: 1000 };
 +    setScrollMetrics(scrollRoot, metrics);
-+    stickContext.scrollRef.current = scrollRoot;
++    transcriptScroll.el = scrollRoot;
 +
 +    render(<HistoryAutoLoader rowCount={1} />);
 +    fireEvent.wheel(scrollRoot, { deltaY: -120 });
@@ -680,7 +680,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1a27b1a4f3f997aa7145e7be7af16081
    it("opens a new window with a fresh gesture budget", () => {
      const loadMoreHistory = vi.fn(async () => {
        useChatStore.setState({ loadingMoreHistory: true });
-@@ -1027,14 +1070,174 @@ describe("HistoryAutoLoader", () => {
+@@ -715,14 +758,174 @@ describe("HistoryAutoLoader", () => {
        stalled = loadMoreHistory.mock.calls.length === before;
      }
      expect(stalled).toBe(true);
@@ -715,7 +715,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1a27b1a4f3f997aa7145e7be7af16081
 +    });
 +    const scrollRoot = document.createElement("div");
 +    setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 400, clientHeight: 800 });
-+    stickContext.scrollRef.current = scrollRoot;
++    transcriptScroll.el = scrollRoot;
 +
 +    render(<HistoryAutoLoader rowCount={1} />);
 +    // The open alone asks for nothing.
@@ -751,7 +751,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1a27b1a4f3f997aa7145e7be7af16081
 +    const scrollRoot = document.createElement("div");
 +    const metrics = { scrollTop: 300, scrollHeight: 4000, clientHeight: 800 };
 +    setScrollMetrics(scrollRoot, metrics);
-+    stickContext.scrollRef.current = scrollRoot;
++    transcriptScroll.el = scrollRoot;
 +
 +    render(<HistoryAutoLoader rowCount={1} />);
 +    // The pane moving near the top on its own is not a request.
@@ -778,7 +778,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1a27b1a4f3f997aa7145e7be7af16081
 +    const scrollRoot = document.createElement("div");
 +    const metrics = { scrollTop: 9000, scrollHeight: 20000, clientHeight: 1000 };
 +    setScrollMetrics(scrollRoot, metrics);
-+    stickContext.scrollRef.current = scrollRoot;
++    transcriptScroll.el = scrollRoot;
 +
 +    render(<HistoryAutoLoader rowCount={1} />);
 +    fireEvent.wheel(scrollRoot, { deltaY: -120 });
@@ -806,7 +806,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1a27b1a4f3f997aa7145e7be7af16081
 +    const scrollRoot = document.createElement("div");
 +    // The reader opens at the end, under three viewports of history.
 +    setScrollMetrics(scrollRoot, { scrollTop: 2400, scrollHeight: 3200, clientHeight: 800 });
-+    stickContext.scrollRef.current = scrollRoot;
++    transcriptScroll.el = scrollRoot;
 +
 +    render(<HistoryAutoLoader rowCount={1} />);
 +    act(() => {
@@ -831,7 +831,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1a27b1a4f3f997aa7145e7be7af16081
 +    useChatStore.setState({ hasMoreHistory: true, prefetchMoreHistory });
 +    const scrollRoot = document.createElement("div");
 +    setScrollMetrics(scrollRoot, { scrollTop: 9000, scrollHeight: 9800, clientHeight: 800 });
-+    stickContext.scrollRef.current = scrollRoot;
++    transcriptScroll.el = scrollRoot;
 +
 +    render(<HistoryAutoLoader rowCount={1} />);
 +    act(() => {
@@ -845,7 +845,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1a27b1a4f3f997aa7145e7be7af16081
 +    useChatStore.setState({ hasMoreHistory: true, prefetchMoreHistory });
 +    const scrollRoot = document.createElement("div");
 +    setScrollMetrics(scrollRoot, { scrollTop: 400, scrollHeight: 1200, clientHeight: 800 });
-+    stickContext.scrollRef.current = scrollRoot;
++    transcriptScroll.el = scrollRoot;
 +
 +    render(<HistoryAutoLoader rowCount={1} />);
 +    act(() => {
@@ -858,7 +858,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1a27b1a4f3f997aa7145e7be7af16081
    });
  
    it("ignores a wheel-down, which is not a request for older history", () => {
-@@ -1125,8 +1328,11 @@ describe("HistoryAutoLoader", () => {
+@@ -813,8 +1016,11 @@ describe("HistoryAutoLoader", () => {
      expect(loadMoreHistory).toHaveBeenCalledTimes(1);
  
      // Page after page folds into the turn already on screen and shows the
@@ -872,7 +872,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1a27b1a4f3f997aa7145e7be7af16081
        const before = loadMoreHistory.mock.calls.length;
        act(() => {
          useChatStore.setState({ loadingMoreHistory: false, oldestItemId: cursor });
-@@ -1141,7 +1347,7 @@ describe("HistoryAutoLoader", () => {
+@@ -829,7 +1035,7 @@ describe("HistoryAutoLoader", () => {
      // standalone, the store notification renders on its own, so the row first.
      rerender(<HistoryAutoLoader rowCount={2} />);
      act(() => {
@@ -881,7 +881,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1a27b1a4f3f997aa7145e7be7af16081
      });
      expect(loadMoreHistory).toHaveBeenCalledTimes(before);
    });
-@@ -1224,6 +1430,214 @@ describe("HistoryAutoLoader", () => {
+@@ -912,6 +1118,214 @@ describe("HistoryAutoLoader", () => {
      expect(loadMoreHistory).toHaveBeenCalledTimes(1);
    });
  
@@ -929,7 +929,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1a27b1a4f3f997aa7145e7be7af16081
 +    onTestFinished(() => el.remove());
 +    const metrics = { scrollTop: 100, scrollHeight: 4000, clientHeight: 800 };
 +    setScrollMetrics(el, metrics);
-+    stickContext.scrollRef.current = el;
++    transcriptScroll.el = el;
 +    render(<HistoryAutoLoader rowCount={1} />);
 +    const pass = async (ms: number) => {
 +      clock.now += ms;
@@ -1085,7 +1085,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1a27b1a4f3f997aa7145e7be7af16081
 +    });
 +    const el = document.createElement("div");
 +    setScrollMetrics(el, { scrollTop: 100, scrollHeight: 4000, clientHeight: 800 });
-+    stickContext.scrollRef.current = el;
++    transcriptScroll.el = el;
 +    render(<HistoryAutoLoader rowCount={1} />);
 +    fireEvent.wheel(el, { deltaY: -120 });
 +    fireEvent.scroll(el);
@@ -1096,7 +1096,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1a27b1a4f3f997aa7145e7be7af16081
    it("seeks from a touch drag and stops at the first new row", () => {
      const loadMoreHistory = vi.fn(async () => {
        useChatStore.setState({ loadingMoreHistory: true });
-@@ -1257,6 +1671,112 @@ describe("HistoryAutoLoader", () => {
+@@ -945,6 +1359,112 @@ describe("HistoryAutoLoader", () => {
      expect(loadMoreHistory).toHaveBeenCalledTimes(2);
    });
  
@@ -1116,7 +1116,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1a27b1a4f3f997aa7145e7be7af16081
 +    const scrollRoot = document.createElement("div");
 +    const metrics = { scrollTop: 0, scrollHeight: 4000, clientHeight: 800 };
 +    setScrollMetrics(scrollRoot, metrics);
-+    stickContext.scrollRef.current = scrollRoot;
++    transcriptScroll.el = scrollRoot;
 +
 +    const { rerender } = render(<HistoryAutoLoader rowCount={1} />);
 +    fingerDragUpAndSettle(scrollRoot);
@@ -1152,7 +1152,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1a27b1a4f3f997aa7145e7be7af16081
 +    });
 +    const scrollRoot = document.createElement("div");
 +    setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 4000, clientHeight: 800 });
-+    stickContext.scrollRef.current = scrollRoot;
++    transcriptScroll.el = scrollRoot;
 +
 +    const { rerender } = render(<HistoryAutoLoader rowCount={1} />);
 +    fingerDragUpAndSettle(scrollRoot);
@@ -1184,7 +1184,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1a27b1a4f3f997aa7145e7be7af16081
 +    });
 +    const scrollRoot = document.createElement("div");
 +    setScrollMetrics(scrollRoot, { scrollTop: 0, scrollHeight: 4000, clientHeight: 800 });
-+    stickContext.scrollRef.current = scrollRoot;
++    transcriptScroll.el = scrollRoot;
 +
 +    const { rerender } = render(<HistoryAutoLoader rowCount={1} />);
 +    fingerDragUpAndSettle(scrollRoot);
@@ -1209,7 +1209,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1a27b1a4f3f997aa7145e7be7af16081
    it("gives a touch drag the same page budget as a flick when nothing new appears", () => {
      // A phone reader on a giant folded turn: the drag keeps paging until
      // something new shows, bounded like a wheel flick — not two pages that all
-@@ -1283,8 +1803,8 @@ describe("HistoryAutoLoader", () => {
+@@ -971,8 +1491,8 @@ describe("HistoryAutoLoader", () => {
        stalled = loadMoreHistory.mock.calls.length === before;
      }
      expect(stalled).toBe(true);
