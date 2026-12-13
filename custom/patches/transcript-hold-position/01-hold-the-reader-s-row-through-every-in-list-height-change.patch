@@ -67,7 +67,9 @@ restore no longer drops the restore to the old absolute offset; after
 such a page the restore pins to where the hold put the reader. The
 restore of a conversation's bottom ends at the reader's first wheel, touch,
 pointer or key, like the mid-history restore, so its next frame cannot undo
-the reader's first gesture.
+the reader's first gesture. Both restores also end at a drag of the
+transcript's scrollbar thumb, which sits outside the scroller and reaches
+it only as its drag event.
 
 Follow-tail at the bottom, the prepend lock release and synchronous page
 measurement, and the native-find mode are unchanged.
@@ -80,17 +82,19 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- .../chat/Transcript.scrollRestore.test.ts     | 170 ++++
- web/src/components/chat/Transcript.tsx        | 738 +++++++++++++++---
+ .../chat/Transcript.scrollRestore.test.ts     | 184 +++++
+ web/src/components/chat/Transcript.tsx        | 749 +++++++++++++++---
  .../chat/Transcript.virtualList.test.tsx      | 193 +++++
  .../chat/Transcript.windowing.test.tsx        | 474 ++++++++++-
- 4 files changed, 1464 insertions(+), 111 deletions(-)
+ 4 files changed, 1487 insertions(+), 113 deletions(-)
 
 diff --git a/web/src/components/chat/Transcript.scrollRestore.test.ts b/web/src/components/chat/Transcript.scrollRestore.test.ts
-index ef2fac216c935c317423e6dc2317084457b16239..b6f40107221bb957f115daab9770bd3ffc4ba7ca 100644
+index ef2fac216c935c317423e6dc2317084457b16239..7628fa9061fa48d23998ce2b0e9ef4f5bded8cbc 100644
 --- a/web/src/components/chat/Transcript.scrollRestore.test.ts
 +++ b/web/src/components/chat/Transcript.scrollRestore.test.ts
-@@ -2,7 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+@@ -1,8 +1,14 @@
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { TRANSCRIPT_SCROLLBAR_DRAG_EVENT } from "@/pages/TranscriptScrollbar";
  import { SCROLL_RESTORE_BUDGET_MS } from "@/shell/useScrollRestore";
  import {
    captureTranscriptViewSnapshot,
@@ -103,7 +107,27 @@ index ef2fac216c935c317423e6dc2317084457b16239..b6f40107221bb957f115daab9770bd3f
    resolveTranscriptViewOffset,
  } from "./Transcript";
  
-@@ -112,3 +117,168 @@ describe("pinUntilSettled", () => {
+@@ -97,6 +103,19 @@ describe("pinUntilSettled", () => {
+     expect(onFinish).toHaveBeenCalledTimes(1);
+   });
+ 
++  it("stops when the reader drags the transcript's scrollbar", () => {
++    const scrollEl = document.createElement("div");
++    const pin = vi.fn();
++    const onFinish = vi.fn();
++    pinUntilSettled(scrollEl, pin, () => true, onFinish);
++
++    // The thumb sits outside the scroller: only its drag event reaches it.
++    scrollEl.dispatchEvent(new CustomEvent(TRANSCRIPT_SCROLLBAR_DRAG_EVENT));
++    expect(onFinish).toHaveBeenCalledTimes(1);
++    vi.advanceTimersByTime(100);
++    expect(pin).toHaveBeenCalledTimes(1);
++  });
++
+   it("stops pinning without finishing once its owner is no longer current", () => {
+     const scrollEl = document.createElement("div");
+     const pin = vi.fn();
+@@ -112,3 +131,168 @@ describe("pinUntilSettled", () => {
      expect(onFinish).toHaveBeenCalledTimes(1);
    });
  });
@@ -273,7 +297,7 @@ index ef2fac216c935c317423e6dc2317084457b16239..b6f40107221bb957f115daab9770bd3f
 +  });
 +});
 diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
-index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1bf02bf997 100644
+index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9d24f2f43ee493e6bd7af5e64364ba9781c52cb9 100644
 --- a/web/src/components/chat/Transcript.tsx
 +++ b/web/src/components/chat/Transcript.tsx
 @@ -5,11 +5,17 @@ import {
@@ -295,6 +319,15 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1b
  import { useStickToBottomContext } from "use-stick-to-bottom";
  import {
    Conversation,
+@@ -34,7 +40,7 @@ import {
+   liveCandidateAssistantIndex,
+ } from "@/lib/renderItems";
+ import { sendableQueuedHead, useChatStore } from "@/store/chatStore";
+-import { TranscriptScrollbar } from "@/pages/TranscriptScrollbar";
++import { TRANSCRIPT_SCROLLBAR_DRAG_EVENT, TranscriptScrollbar } from "@/pages/TranscriptScrollbar";
+ import { TurnRail, type Turn } from "@/pages/TurnRail";
+ import { FloatingBannerStack, StreamBudgetBanner } from "@/components/StreamBudgetBanner";
+ import { useSessionTasks } from "@/hooks/useSessionTasks";
 @@ -817,6 +823,8 @@ export type TranscriptViewSnapshot =
    | {
        atBottom: false;
@@ -472,20 +505,29 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1b
  const MAX_CACHED_VIEWS = 24;
  const transcriptViewCache = new Map<string, TranscriptViewSnapshot>();
  function rememberTranscriptView(convId: string, snap: TranscriptViewSnapshot): void {
-@@ -864,6 +1012,12 @@ function rememberTranscriptView(convId: string, snap: TranscriptViewSnapshot): v
+@@ -864,7 +1012,20 @@ function rememberTranscriptView(convId: string, snap: TranscriptViewSnapshot): v
  const BOTTOM_EPSILON_PX = 8;
  /** Space between virtualized rows, shared by the virtualizer's offsets and the list's layout. */
  const ROW_GAP_PX = 16;
+-const RESTORE_CANCEL_EVENTS = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
 +/**
 + * Quiet time after a touch lifts before its momentum counts as over. Until
 + * then the hold leaves scrollTop alone. Shorter than the history loader's
 + * settle window, so a touch-held page lands after the hold has settled.
 + */
 +const TOUCH_MOMENTUM_SETTLE_MS = 100;
- const RESTORE_CANCEL_EVENTS = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
++// The scrollbar thumb sits outside the scroller: its drag reaches it only as an event.
++const RESTORE_CANCEL_EVENTS = [
++  "wheel",
++  "touchstart",
++  "pointerdown",
++  "keydown",
++  TRANSCRIPT_SCROLLBAR_DRAG_EVENT,
++] as const;
  function bubbleIndexForItem(bubbles: readonly Bubble[], itemId: string): number {
    const index = bubbles.findIndex(
-@@ -969,6 +1123,8 @@ export function VirtualBubbleList({
+     (bubble) =>
+@@ -969,6 +1130,8 @@ export function VirtualBubbleList({
    );
    const actionsPersist = sessionIdle && !followUpQueued;
    const restoringRef = useRef<string | null>(null);
@@ -494,7 +536,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1b
    const latestSnapshotRef = useRef<{
      conversationId: string;
      snapshot: TranscriptViewSnapshot;
-@@ -988,6 +1144,12 @@ export function VirtualBubbleList({
+@@ -988,6 +1151,12 @@ export function VirtualBubbleList({
    );
  
    const wrapperRef = useRef<HTMLDivElement>(null);
@@ -507,7 +549,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1b
    useLayoutEffect(() => {
      const wrapper = wrapperRef.current;
      if (!wrapper || !scrollEl || disableVirtualization) return;
-@@ -1038,16 +1200,18 @@ export function VirtualBubbleList({
+@@ -1038,16 +1207,18 @@ export function VirtualBubbleList({
      const wrapper = wrapperRef.current;
      if (!wrapper || !scrollEl) return;
      const measure = (observed: boolean) => {
@@ -530,7 +572,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1b
        // change, so their writes add rather than double-count.
        // Native scroll anchoring would also answer the virtualizer's own row
        // corrections, so it is off for this scroller (data-virtualized-transcript).
-@@ -1069,9 +1233,9 @@ export function VirtualBubbleList({
+@@ -1069,9 +1240,9 @@ export function VirtualBubbleList({
            previous.scrollable &&
            scrollable &&
            Math.abs(offset - previous.offset) >= 1 &&
@@ -542,7 +584,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1b
          }
        } else if (listOffsetRef.current?.el !== scrollEl) {
          listOffsetRef.current = { el: scrollEl, offset, scrollable };
-@@ -1104,9 +1268,9 @@ export function VirtualBubbleList({
+@@ -1104,9 +1275,9 @@ export function VirtualBubbleList({
    }, [scrollEl, bubbles.length, hasTasks, disableVirtualization]);
  
    // Marks the scroller as virtualized so the stylesheet turns native scroll
@@ -555,7 +597,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1b
    useLayoutEffect(() => {
      if (!scrollEl || disableVirtualization) return;
      scrollEl.setAttribute("data-virtualized-transcript", "");
-@@ -1114,11 +1278,8 @@ export function VirtualBubbleList({
+@@ -1114,11 +1285,8 @@ export function VirtualBubbleList({
    }, [scrollEl, disableVirtualization]);
  
    // True from the render that lands a history prepend until its layout effect
@@ -569,7 +611,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1b
    const prependCommitRef = useRef(false);
    // Row keys under which bubbles render; see the rename handling below the virtualizer.
    const rowKeyAliasRef = useRef(new Map<string, string>());
-@@ -1128,17 +1289,48 @@ export function VirtualBubbleList({
+@@ -1128,17 +1296,48 @@ export function VirtualBubbleList({
    const renderedFirstKeyRef = useRef<string | undefined>(undefined);
    const prevFirstKeyRef = useRef<string | undefined>(undefined);
    const previousLoadingMoreHistoryRef = useRef(false);
@@ -625,7 +667,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1b
    if (baselineConversationRef.current !== conversationId) {
      baselineConversationRef.current = conversationId;
      needsViewportHandoffRef.current = true;
-@@ -1148,9 +1340,11 @@ export function VirtualBubbleList({
+@@ -1148,9 +1347,11 @@ export function VirtualBubbleList({
      renderedBubblesRef.current = [];
      renderedFirstKeyRef.current = undefined;
      rowSnapshotRef.current = [];
@@ -637,7 +679,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1b
    }
    useLayoutEffect(() => {
      previousLoadingMoreHistoryRef.current = loadingMoreHistory;
-@@ -1184,8 +1378,6 @@ export function VirtualBubbleList({
+@@ -1184,8 +1385,6 @@ export function VirtualBubbleList({
      firstBubbleKey !== undefined &&
      firstBubbleKey !== previousRenderedKey
    ) {
@@ -646,7 +688,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1b
      prependCommitRef.current = true;
      const aliases = rowKeyAliasRef.current;
      const renamed = renamedRowKeysRef.current;
-@@ -1259,12 +1451,18 @@ export function VirtualBubbleList({
+@@ -1259,12 +1458,18 @@ export function VirtualBubbleList({
      gap: ROW_GAP_PX,
      overscan: 6,
      scrollMargin,
@@ -667,7 +709,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1b
        }
      },
      // Unrounded, unlike the library default: in-flow rows sit at their exact
-@@ -1278,7 +1476,14 @@ export function VirtualBubbleList({
+@@ -1278,7 +1483,14 @@ export function VirtualBubbleList({
          ? measureElement(element, entry, instance)
          : element.getBoundingClientRect().height;
      },
@@ -682,7 +724,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1b
  
    let handoffOffset: number | null = null;
    let handoffHasTarget = false;
-@@ -1316,17 +1521,20 @@ export function VirtualBubbleList({
+@@ -1316,17 +1528,20 @@ export function VirtualBubbleList({
      }
      virtualizer.scrollOffset = handoffOffset;
    }
@@ -708,7 +750,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1b
      if (handoffHasTarget) {
        const c = ctxRef.current;
        c.stopScroll();
-@@ -1354,7 +1562,7 @@ export function VirtualBubbleList({
+@@ -1354,7 +1569,7 @@ export function VirtualBubbleList({
          // The cached offset lags scroll writes until the next scroll event, and the
          // correction below writes an absolute position built from it.
          const scroller = virtualizer.scrollElement;
@@ -717,7 +759,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1b
          virtualizer.resizeItem(Number(node.dataset.index), node.getBoundingClientRect().height);
        });
      },
-@@ -1367,10 +1575,347 @@ export function VirtualBubbleList({
+@@ -1367,10 +1582,347 @@ export function VirtualBubbleList({
    bubblesRef.current = bubbles;
    const virtualizerRef = useRef(virtualizer);
    virtualizerRef.current = virtualizer;
@@ -1068,7 +1110,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1b
    }, []);
  
    // Persist the item crossing the viewport top, not only a raw scrollTop.
-@@ -1391,13 +1936,8 @@ export function VirtualBubbleList({
+@@ -1391,13 +1943,8 @@ export function VirtualBubbleList({
          rememberTranscriptView(conversationId, snapshot);
          return;
        }
@@ -1084,7 +1126,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1b
        latestSnapshotRef.current = { conversationId, snapshot };
        rememberTranscriptView(conversationId, snapshot);
      };
-@@ -1428,10 +1968,16 @@ export function VirtualBubbleList({
+@@ -1428,10 +1975,16 @@ export function VirtualBubbleList({
        if (done) return;
        done = true;
        if (restoringRef.current === conversationId) restoringRef.current = null;
@@ -1101,7 +1143,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1b
        const pinBottom = () => {
          c.state.isAtBottom = true;
          c.state.escapedFromLock = false;
-@@ -1445,6 +1991,7 @@ export function VirtualBubbleList({
+@@ -1445,6 +1998,7 @@ export function VirtualBubbleList({
          if (!done && restoringRef.current === conversationId) pinBottom();
        });
        frame = requestAnimationFrame(() => {
@@ -1109,7 +1151,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1b
          pinBottom();
          frame = requestAnimationFrame(finish);
        });
-@@ -1452,10 +1999,14 @@ export function VirtualBubbleList({
+@@ -1452,10 +2006,14 @@ export function VirtualBubbleList({
      }
  
      c.stopScroll();
@@ -1125,7 +1167,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1b
        },
        () => restoringRef.current === conversationId,
        finish,
-@@ -1466,6 +2017,8 @@ export function VirtualBubbleList({
+@@ -1466,6 +2024,8 @@ export function VirtualBubbleList({
      // A task marker can appear twice, so its newest occurrence wins.
      const index = bubbleIndexForItem(bubblesRef.current, itemId);
      if (index < 0) return false;
@@ -1134,7 +1176,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1b
      const c = ctxRef.current;
      c.stopScroll();
      c.state.isAtBottom = false;
-@@ -1495,34 +2048,37 @@ export function VirtualBubbleList({
+@@ -1495,34 +2055,37 @@ export function VirtualBubbleList({
      // eslint-disable-next-line react-hooks/exhaustive-deps
    }, [bubbles, scrollEl, range, totalSize, virtualizer]);
  
@@ -1195,7 +1237,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..175e9ed6dc04694fbc6181faec41ed1b
      const wrapper = wrapperRef.current;
      if (wrapper && prependCommitRef.current) {
        for (const node of wrapper.querySelectorAll<HTMLElement>("[data-index]")) {
-@@ -1535,50 +2091,14 @@ export function VirtualBubbleList({
+@@ -1535,50 +2098,14 @@ export function VirtualBubbleList({
        if (conversationId && restoringRef.current === conversationId)
          measureListOffsetRef.current?.(true);
      }

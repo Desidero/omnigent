@@ -1,7 +1,7 @@
 # transcript-hold-position
 
 Needs: none
-Covers: 341ae8f68b329f6d
+Covers: a901d4f4e88f652a
 
 Scrolled up in a transcript, you keep your place while rows above you change
 height: a reply still streaming, a tool group settling, an image loading,
@@ -26,7 +26,7 @@ an iPhone, waits until the touch has ended.
 - Undelivered copies are not held while any other row is mounted (they can stay at the top across a page); when they were the only rows, they are held only across a page that lands above them, as upstream does.
 - Inside a row taller than the view (no row fits it), what is at the viewport's top stays put when something above it in the same row (an image, a diagram, a fold) changes height; within a block of text the anchor is the text the reader is in, measured whole, so an inline image above the reading point counts and one below does not.
 - Nothing is held in a switched-to conversation's first commit (the viewport handoff places it) or while the mount-time restore pins, except a history page landing during the restore, which is held in its commit as upstream holds it; the restore then pins to where that hold put the reader, and finds its saved row by raw offset and the key it renders under, even after a page renamed it.
-- The bottom restore of an opened conversation ends at the reader's first wheel, touch, pointer or key, as the mid-history restore does.
+- The bottom restore of an opened conversation ends at the reader's first wheel, touch, pointer or key, as the mid-history restore does; both also end at a drag of the transcript's scrollbar thumb.
 - Unchanged from upstream: follow-tail at the bottom, the lock release and synchronous row measurement when a history page is prepended, and native-find mode.
 
 ## Key code

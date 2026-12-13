@@ -61,8 +61,8 @@ Signed-off-by: Desidero <desidero@gmail.com>
  tests/runner/test_github_resource.py          |   42 +-
  tests/runner/test_gitlab_provider.py          |    2 +
  tests/runner/test_pr_resource_azure_devops.py |   10 +-
- .../blocks/ChatMarkdown.linkRules.test.tsx    |  413 +++++++
- web/src/components/blocks/ChatMarkdown.tsx    |  102 +-
+ .../blocks/ChatMarkdown.linkRules.test.tsx    |  425 +++++++
+ web/src/components/blocks/ChatMarkdown.tsx    |  108 +-
  .../components/chat/LinkRulesScope.test.ts    |   69 ++
  web/src/components/chat/LinkRulesScope.tsx    |   88 ++
  web/src/components/chat/Transcript.tsx        |    3 +-
@@ -78,7 +78,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  .../pages/settings/search/catalog/general.ts  |   52 +
  .../search/settingsPageAudit.test.tsx         |   52 +-
  .../search/settingsUnownedBaseline.ts         |    8 +
- 26 files changed, 3184 insertions(+), 23 deletions(-)
+ 26 files changed, 3199 insertions(+), 26 deletions(-)
  create mode 100644 web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
  create mode 100644 web/src/components/chat/LinkRulesScope.test.ts
  create mode 100644 web/src/components/chat/LinkRulesScope.tsx
@@ -457,10 +457,10 @@ index cfa3ecb3e0f76c280a633efffef4aa4b783aaf2b..8e442d6205425f672d42855a282f2f66
  
 diff --git a/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx b/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..9a1f4c0dab8b53cfe69bdbd2c564ce24243b25cc
+index 0000000000000000000000000000000000000000..b3c62a4e6e690aa334a61820c51e8077a4bf2444
 --- /dev/null
 +++ b/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
-@@ -0,0 +1,413 @@
+@@ -0,0 +1,425 @@
 +// Link rules in chat markdown: references in plain text become links after
 +// item labels and file links have taken theirs, and text in links, code and
 +// code blocks is never rewritten.
@@ -733,6 +733,18 @@ index 0000000000000000000000000000000000000000..9a1f4c0dab8b53cfe69bdbd2c564ce24
 +    expect(screen.getByText(/Use color/)).toBe(paragraph);
 +  });
 +
++  it("keeps a message mounted when new rules match only an item label it already shows", async () => {
++    const client = new QueryClient();
++    const message = "See [Q3] for the open question.";
++    const questions: LinkRule = { ...JIRA, pattern: "Q{num}", url: "https://q.example.com/{num}" };
++    const view = render(markdownTree(message, [], client, false, true));
++    const paragraph = await screen.findByText(/for the open question/);
++    view.rerender(
++      markdownTree(message, compileLinkRules([questions], GITHUB), client, false, true),
++    );
++    expect(screen.getByText(/for the open question/)).toBe(paragraph);
++  });
++
 +  it("follows new rules for a reference written with a Markdown escape", async () => {
 +    const client = new QueryClient();
 +    const escaped = "See BST\\-7 today.";
@@ -875,9 +887,18 @@ index 0000000000000000000000000000000000000000..9a1f4c0dab8b53cfe69bdbd2c564ce24
 +  });
 +});
 diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
-index ef0aecf8d9215ff6853df6c79058b454c4721d51..5c7f7db686f6452a0bda0abcb89419af740a6f57 100644
+index ef0aecf8d9215ff6853df6c79058b454c4721d51..b34dcb631fcef21d699bd583175cfa5771ced50b 100644
 --- a/web/src/components/blocks/ChatMarkdown.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.tsx
+@@ -29,7 +29,7 @@ import { defaultRemarkPlugins } from "streamdown";
+ import remarkBreaks from "remark-breaks";
+ import remarkGfm from "remark-gfm";
+ import remarkParse from "remark-parse";
+-import { unified } from "unified";
++import { type PluggableList, type Processor, unified } from "unified";
+ import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
+ import { MessageResponse, useIsStreamingText } from "@/components/ai-elements/message";
+ import {
 @@ -75,6 +75,14 @@ import {
  } from "@/lib/itemLabels";
  import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
@@ -893,21 +914,22 @@ index ef0aecf8d9215ff6853df6c79058b454c4721d51..5c7f7db686f6452a0bda0abcb89419af
  import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
  import { cn } from "@/lib/utils";
  import {
-@@ -1129,7 +1137,53 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
+@@ -1129,7 +1137,54 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
    );
  }
  
 -/** Routes item-label links to {@link ItemLabelChip} and every other link to {@link WorkspaceFileLink}. */
-+const pullRequestRefParser = unified().use(remarkParse).use(remarkGfm).use(remarkPullRequestRefs);
-+
 +/**
-+ * A message as the link rules read it, with pull request references parked as
-+ * the renderer parks them. Null for text that renders as plain text instead.
++ * Reads a message as the link rules do: through the remark plugins that run
++ * before them. Null for text that renders as plain text instead.
 + */
-+function parseForLinkRules(markdown: string, linkPullRequestRefs: boolean): unknown {
-+  if (isPathologicalText(markdown)) return null;
-+  if (!linkPullRequestRefs) return linkDestinationParser.parse(markdown);
-+  return pullRequestRefParser.runSync(pullRequestRefParser.parse(markdown), markdown);
++function linkRulesReader(pluginsBeforeRules: PluggableList): (markdown: string) => unknown {
++  let processor: Processor | undefined;
++  return (markdown) => {
++    if (isPathologicalText(markdown)) return null;
++    processor ??= unified().use(remarkParse).use(pluginsBeforeRules) as unknown as Processor;
++    return processor.runSync(processor.parse(markdown), markdown);
++  };
 +}
 +
 +// A reference the built-in pull request links parked, as the link rules see it.
@@ -948,7 +970,7 @@ index ef0aecf8d9215ff6853df6c79058b454c4721d51..5c7f7db686f6452a0bda0abcb89419af
  function ChatMarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
    if (props.href?.startsWith(ITEM_LABEL_HREF_PREFIX)) {
      return (
-@@ -1138,6 +1192,9 @@ function ChatMarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a"
+@@ -1138,6 +1193,9 @@ function ChatMarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a"
        </ItemLabelChip>
      );
    }
@@ -958,7 +980,7 @@ index ef0aecf8d9215ff6853df6c79058b454c4721d51..5c7f7db686f6452a0bda0abcb89419af
    return <MarkdownLink {...props} />;
  }
  
-@@ -1612,7 +1669,11 @@ function remarkHtmlAsText() {
+@@ -1612,7 +1670,11 @@ function remarkHtmlAsText() {
   * `<pre>` wrapper and Shiki highlighting. Overriding `code` here would replace
   * block rendering too, stripping `<pre>` and collapsing whitespace.
   *
@@ -971,15 +993,17 @@ index ef0aecf8d9215ff6853df6c79058b454c4721d51..5c7f7db686f6452a0bda0abcb89419af
   *
   * When `breaks` is set, single newlines render as `<br>` (remark-breaks)
   * instead of collapsing to spaces per CommonMark. Used for user bubbles
-@@ -1663,13 +1724,14 @@ export function FilePathAwareMessageResponse({
+@@ -1663,13 +1725,14 @@ export function FilePathAwareMessageResponse({
    }, [leadingCommand, componentOverrides]);
    const [videoRow, setVideoRow] = useState<HTMLElement | null>(null);
    const personMentionMarker = useMemo(() => `${PERSON_MENTION_TITLE_PREFIX}${randomUUID()}:`, []);
 +  const linkMatchers = useContext(LinkRuleMatchersContext);
  
    // Extend (don't replace) Streamdown's defaults so remark-gfm survives.
-   const remarkPlugins = useMemo(
-     () => [
+-  const remarkPlugins = useMemo(
+-    () => [
++  const pluginsBeforeRules = useMemo(
++    (): PluggableList => [
        ...Object.values(defaultRemarkPlugins),
 -      // Before the leading command split: PR and label splitting rebuild text nodes,
 -      // which would drop its `kbd` tag, and their new nodes have no source position.
@@ -988,10 +1012,17 @@ index ef0aecf8d9215ff6853df6c79058b454c4721d51..5c7f7db686f6452a0bda0abcb89419af
        ...(linkPullRequestRefs ? [remarkPullRequestRefs] : []),
        ...(mentionForms.length > 0
          ? [
-@@ -1682,12 +1744,29 @@ export function FilePathAwareMessageResponse({
+@@ -1682,12 +1745,28 @@ export function FilePathAwareMessageResponse({
          : []),
        ...(literalHtml ? [remarkHtmlAsText] : []),
        remarkItemLabels,
++    ],
++    [literalHtml, linkPullRequestRefs, mentionForms, personMentionMarker],
++  );
++  const readForLinkRules = useMemo(() => linkRulesReader(pluginsBeforeRules), [pluginsBeforeRules]);
++  const remarkPlugins = useMemo(
++    () => [
++      ...pluginsBeforeRules,
 +      ...(linkMatchers.length > 0
 +        ? [
 +            [remarkLinkRules, linkMatchers, parkedPullRequestRef] as [
@@ -1007,15 +1038,7 @@ index ef0aecf8d9215ff6853df6c79058b454c4721d51..5c7f7db686f6452a0bda0abcb89419af
        ...(breaks ? [remarkBreaks] : []),
      ],
 -    [breaks, literalHtml, linkPullRequestRefs, mentionForms, personMentionMarker, leadingCommand],
-+    [
-+      breaks,
-+      literalHtml,
-+      linkPullRequestRefs,
-+      mentionForms,
-+      personMentionMarker,
-+      linkMatchers,
-+      leadingCommand,
-+    ],
++    [breaks, pluginsBeforeRules, linkMatchers, leadingCommand],
    );
    const finalRehypePlugins = useMemo(
      () => [
@@ -1026,7 +1049,7 @@ index ef0aecf8d9215ff6853df6c79058b454c4721d51..5c7f7db686f6452a0bda0abcb89419af
 +  const linkRulesKey = useLinkRulesKey(
 +    isString ? normalizedText : null,
 +    linkMatchers,
-+    (markdown) => parseForLinkRules(markdown, linkPullRequestRefs),
++    readForLinkRules,
 +    parkedPullRequestRef,
 +  );
    if (pathological) {

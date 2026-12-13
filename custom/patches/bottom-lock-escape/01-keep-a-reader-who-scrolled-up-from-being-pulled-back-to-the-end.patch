@@ -22,8 +22,10 @@ escapes and reaching the end follows again. It counts a move from the
 last position, delivered or written by a script (the library, the
 transcript's pins), so a pin whose scroll event has not arrived yet does
 not hide the reader's drag, and a script's own write is never the
-reader's. Following again (Jump to
-latest, a send) clears both lock flags at once, so the synchronous growth
+reader's. It decides when the library does, a millisecond on, so a
+scroll whose resize is delivered just after it is still taken. A drag
+of the app's scrollbar thumb, which writes scrollTop itself, follows
+again when it reaches the end. Following again (Jump to latest, a send) clears both lock flags at once, so the synchronous growth
 pin sees it before the next frame.
 
 Not upstream yet: proposed from fix/bottom-lock-escape; drop this copy once it merges.
@@ -31,20 +33,21 @@ Not upstream yet: proposed from fix/bottom-lock-escape; drop this copy once it m
 Docs: none (fix: a reader scrolled up in a streaming transcript stays put; no setting)
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../ai-elements/conversation.test.tsx         | 301 ++++++++++++++++++
- .../components/ai-elements/conversation.tsx   | 193 +++++++++++
- 2 files changed, 494 insertions(+)
+ .../ai-elements/conversation.test.tsx         | 352 ++++++++++++++++++
+ .../components/ai-elements/conversation.tsx   | 212 +++++++++++
+ 2 files changed, 564 insertions(+)
  create mode 100644 web/src/components/ai-elements/conversation.test.tsx
 
 diff --git a/web/src/components/ai-elements/conversation.test.tsx b/web/src/components/ai-elements/conversation.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..086d1ac79f5df621950c232c7cf5ee5207c1a707
+index 0000000000000000000000000000000000000000..143cf7cad7f82afbf1af14d9cdb2aae54b4ee75e
 --- /dev/null
 +++ b/web/src/components/ai-elements/conversation.test.tsx
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,352 @@
 +import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 +import { afterEach, beforeEach, expect, it, vi } from "vitest";
 +import { useStickToBottomContext } from "use-stick-to-bottom";
++import { TRANSCRIPT_SCROLLBAR_DRAG_EVENT } from "@/pages/TranscriptScrollbar";
 +import { Conversation, ConversationContent } from "./conversation";
 +
 +// The real use-stick-to-bottom, with the layout jsdom lacks: a 500px viewport
@@ -204,6 +207,10 @@ index 0000000000000000000000000000000000000000..086d1ac79f5df621950c232c7cf5ee52
 +  act(() => {
 +    fireEvent.touchStart(scrollEl, { touches: [{ clientY: 200 }] });
 +    fireEvent.touchMove(scrollEl, { touches: [{ clientY: 500 }] });
++  });
++  // The touch escapes before its scroll event arrives.
++  expect(lockState).toMatchObject({ escapedFromLock: true, isAtBottom: false });
++  act(() => {
 +    readerScrollsTo(scrollEl.scrollTop - 300);
 +    fireEvent.scroll(scrollEl);
 +  });
@@ -279,6 +286,52 @@ index 0000000000000000000000000000000000000000..086d1ac79f5df621950c232c7cf5ee52
 +  expect(Math.abs(viewportYOf(scrollEl, point) - viewport / 2)).toBeLessThanOrEqual(1);
 +});
 +
++it("lets a scroll up escape when the resize is delivered just after it", async () => {
++  const { scrollEl, resize, frames } = mountConversation();
++  act(() => resize(3_000));
++  await frames();
++  act(() => {
++    fireEvent.scroll(scrollEl);
++  });
++  await frames();
++  // Page Up lands, then the reply's resize arrives before either scroll handler runs.
++  act(() => {
++    readerScrollsTo(scrollEl.scrollTop - 300);
++    fireEvent.scroll(scrollEl);
++    resize(3_100);
++  });
++  const point = scrollEl.scrollTop + viewport / 2;
++  await frames(500);
++  act(() => resize(3_300));
++  await frames(500);
++  expect(Math.abs(viewportYOf(scrollEl, point) - viewport / 2)).toBeLessThanOrEqual(1);
++});
++
++it("follows again when the reader drags the scrollbar thumb to the end while a resize is pending", async () => {
++  const { scrollEl, resize, frames } = mountConversation();
++  act(() => resize(3_000));
++  await frames();
++  act(() => {
++    fireEvent.wheel(scrollEl, { deltaY: -60 });
++    readerScrollsTo(contentHeight - viewport - 300);
++    fireEvent.scroll(scrollEl);
++  });
++  await frames();
++  // The app's thumb writes scrollTop itself, then reports the drag.
++  act(() => {
++    resize(3_100);
++    scrollEl.scrollTop = contentHeight - viewport;
++    scrollEl.dispatchEvent(
++      new CustomEvent(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, { detail: { direction: "down" } }),
++    );
++    fireEvent.scroll(scrollEl);
++  });
++  await frames();
++  act(() => resize(3_400));
++  await frames(500);
++  expect(scrollEl.scrollTop).toBeGreaterThanOrEqual(contentHeight - viewport - 1);
++});
++
 +it("follows again when the reader reaches the end while a resize is pending", async () => {
 +  const { scrollEl, resize, frames } = mountConversation();
 +  act(() => resize(3_000));
@@ -344,10 +397,21 @@ index 0000000000000000000000000000000000000000..086d1ac79f5df621950c232c7cf5ee52
 +  expect(scrollEl.scrollTop).toBeGreaterThanOrEqual(contentHeight - viewport - 1);
 +});
 diff --git a/web/src/components/ai-elements/conversation.tsx b/web/src/components/ai-elements/conversation.tsx
-index d924d7547588d2cdfe4dd261e8a91bcf211fac11..75d0c48265a925f56911b0a70baf3e814c08951a 100644
+index d924d7547588d2cdfe4dd261e8a91bcf211fac11..acb6d22c997647ef13f16354fee6e7bc3bb08243 100644
 --- a/web/src/components/ai-elements/conversation.tsx
 +++ b/web/src/components/ai-elements/conversation.tsx
-@@ -34,6 +34,190 @@ export function releaseConversationScrollLock(): void {
+@@ -2,6 +2,10 @@
+ 
+ import { Button } from "@/components/ui/button";
+ import { cn } from "@/lib/utils";
++import {
++  TRANSCRIPT_SCROLLBAR_DRAG_EVENT,
++  type TranscriptScrollbarDragDetail,
++} from "@/pages/TranscriptScrollbar";
+ import type { UIMessage } from "ai";
+ import { ArrowDownIcon, DownloadIcon } from "lucide-react";
+ import type { ComponentProps, ReactNode } from "react";
+@@ -34,6 +38,205 @@ export function releaseConversationScrollLock(): void {
    activeScrollLock.state.escapedFromLock = true;
  }
  
@@ -495,31 +559,46 @@ index d924d7547588d2cdfe4dd261e8a91bcf211fac11..75d0c48265a925f56911b0a70baf3e81
 +        lastTop = top;
 +      })
 +    : () => {};
-+  const onScroll = () => {
-+    if (!scrollEl) return;
-+    const top = scrollEl.scrollTop;
-+    const moved = top - lastTop;
-+    lastTop = top;
-+    if (!state.resizeDifference || moved === 0 || top === ownWrite) return;
-+    if (moved < 0) {
-+      // A clamp after a shrink lands at the end; anything short of it is the reader.
-+      if (!atPhysicalEnd() && !state.animation?.ignoreEscapes && (!escaped || atBottom)) {
-+        stopScroll();
-+      }
-+      return;
-+    }
++  const followAtEnd = () => {
 +    if (!readerAway || !atPhysicalEnd()) return;
 +    escaped = false;
 +    readerAway = false;
 +    follow();
 +  };
++  const onScroll = () => {
++    if (!scrollEl) return;
++    const top = scrollEl.scrollTop;
++    const moved = top - lastTop;
++    lastTop = top;
++    if (moved === 0 || top === ownWrite) return;
++    // Decided when the library decides (1ms on), so a resize delivered just after the
++    // scroll is seen by both: the library then skips the event and this takes it.
++    setTimeout(() => {
++      if (!state.resizeDifference) return;
++      if (moved > 0) {
++        followAtEnd();
++        return;
++      }
++      // A clamp after a shrink lands at the end; anything short of it is the reader.
++      if (!atPhysicalEnd() && !state.animation?.ignoreEscapes && (!escaped || atBottom)) {
++        stopScroll();
++      }
++    }, 1);
++  };
++  // The app's scrollbar thumb writes scrollTop itself, so its moves look like a script's.
++  const onScrollbarDrag = (event: Event) => {
++    const { direction } = (event as CustomEvent<TranscriptScrollbarDragDetail>).detail ?? {};
++    if (direction === "down") followAtEnd();
++  };
 +  scrollEl?.addEventListener("touchstart", onTouchStart, { passive: true });
 +  scrollEl?.addEventListener("touchmove", onTouchMove, { passive: true });
 +  scrollEl?.addEventListener("scroll", onScroll, { passive: true });
++  scrollEl?.addEventListener(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, onScrollbarDrag);
 +  return () => {
 +    scrollEl?.removeEventListener("touchstart", onTouchStart);
 +    scrollEl?.removeEventListener("touchmove", onTouchMove);
 +    scrollEl?.removeEventListener("scroll", onScroll);
++    scrollEl?.removeEventListener(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, onScrollbarDrag);
 +    unwatch();
 +    for (const [key, value] of [
 +      ["escapedFromLock", escaped],
@@ -538,7 +617,7 @@ index d924d7547588d2cdfe4dd261e8a91bcf211fac11..75d0c48265a925f56911b0a70baf3e81
  /**
   * Exposes the bottom-lock controls to deep descendants without the
   * library's throwing hook: a component that repositions the scroll (the
-@@ -50,6 +234,15 @@ const ScrollLockBridge = ({ children }: { children: ReactNode }) => {
+@@ -50,6 +253,15 @@ const ScrollLockBridge = ({ children }: { children: ReactNode }) => {
      () => ({ stopScroll: ctx.stopScroll, state: ctx.state }),
      [ctx.stopScroll, ctx.state],
    );
