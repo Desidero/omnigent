@@ -1,0 +1,2110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Sun, 13 Dec 2026 21:30:55 +0000
+Subject: [PATCH] fix(web): keep open tabs working across a server upgrade
+
+A tab left open across an upgrade keeps running the bundle it loaded. When
+it later opens a lazily loaded panel, it asks for a content-hashed chunk
+the new build no longer ships, the import fails, and the chunk-error
+boundary reloads the page at the moment the user clicked, dropping
+whatever wasn't saved.
+
+Keep the old files instead. With an asset archive directory configured
+(OMNIGENT_WEB_UI_ASSET_ARCHIVE or web_ui_asset_archive in the server
+config; off by default), each start copies the current build's assets/
+files into it and records the build. An /assets/ file the current build
+lacks is served from there with the same caching; the shell never is.
+Builds are pruned at startup: one stays while it is among the newest
+(web_ui_asset_archive_keep_builds, 3) or was replaced less than
+web_ui_asset_archive_keep_days (7) ago, and a file goes only when no kept
+build lists it. A lock file serializes servers that share the directory,
+and writes are atomic. An archive that can't be updated logs a warning and
+is served as it stands; one that can't be created leaves the server
+serving only its current build. /assets/ misses are now sent with
+no-store.
+
+Then move the tab onto the new build while the user is away. The shell
+names its build in a meta tag and /v1/info reports the served one as
+web_build_id. On a live-updates reconnect, or when the tab is shown, the
+page compares them; on a change it offers a Reload notice and reloads
+the next time the tab is hidden, if the server answers with the new build
+and nothing would be lost: no new-session or side-chat draft, attachment,
+queued or in-flight message, unsaved file edit, or text typed into a field
+the reloaded page doesn't restore. Each tab reloads by itself at most once
+per build, recorded in sessionStorage, so replicas on mixed builds can't
+make it loop.
+
+Not upstream yet: proposed from fix/web-reload-on-version-change; drop this copy once it merges.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ deploy/README.md                     |  47 ++++
+ deploy/docker/.env.example           |   4 +
+ deploy/docker/README.md              |   1 +
+ deploy/docker/config.yaml.example    |   7 +
+ deploy/docker/docker-compose.yaml    |   3 +
+ docs/network-resilience.md           |  32 +++
+ omnigent/server/app.py               |  90 +++++-
+ omnigent/server/server_config.py     |  44 ++-
+ omnigent/server/web_ui_archive.py    | 221 +++++++++++++++
+ tests/server/integration/test_app.py | 113 ++++++++
+ tests/server/test_web_ui_archive.py  | 256 +++++++++++++++++
+ web/src/lib/capabilities.test.ts     |  19 ++
+ web/src/lib/capabilities.ts          |   9 +
+ web/src/lib/sessionDrafts.test.ts    |  23 ++
+ web/src/lib/sessionDrafts.ts         |  22 ++
+ web/src/lib/versionReload.test.ts    | 403 +++++++++++++++++++++++++++
+ web/src/lib/versionReload.ts         | 259 +++++++++++++++++
+ web/src/main.tsx                     |  29 +-
+ web/src/shell/NewChatDialog.tsx      |   8 +-
+ web/src/shell/landingDrafts.test.ts  |  25 ++
+ web/src/shell/landingDrafts.ts       |  14 +-
+ web/src/store/chatStore.ts           |  16 +-
+ 22 files changed, 1632 insertions(+), 13 deletions(-)
+ create mode 100644 omnigent/server/web_ui_archive.py
+ create mode 100644 tests/server/test_web_ui_archive.py
+ create mode 100644 web/src/lib/versionReload.test.ts
+ create mode 100644 web/src/lib/versionReload.ts
+ create mode 100644 web/src/shell/landingDrafts.test.ts
+
+diff --git a/deploy/README.md b/deploy/README.md
+index c8b2f1b151284751de7a49c2af6cd0dbbfcfaf39..37a326c164c579440d41991cba33034572203208 100644
+--- a/deploy/README.md
++++ b/deploy/README.md
+@@ -224,6 +224,53 @@ to browsers (e.g. `docker compose up` with no proxy, reached over
+ plain HTTP). That's fine for a single window; put a proxy in front once
+ you or your team routinely open several.
+ 
++## Keeping open pages working across upgrades
++
++A browser tab keeps running the web UI it loaded. After an upgrade, the
++content-hashed files under `/assets/` that its not-yet-opened panels need are
++gone from the new build, so opening one fails and the page reloads. An asset
++archive keeps earlier builds' files so those tabs keep working until they
++reload onto the new build by themselves (see
++[A server upgrade under an open page](../docs/network-resilience.md#a-server-upgrade-under-an-open-page)).
++
++Point the server at a directory that survives upgrades, with the environment
++variable or the server config file:
++
++```bash
++OMNIGENT_WEB_UI_ASSET_ARCHIVE=/data/web-ui-assets
++```
++
++```yaml
++# config.yaml
++web_ui_asset_archive: /data/web-ui-assets
++web_ui_asset_archive_keep_builds: 3   # always keep the 3 most recent builds
++web_ui_asset_archive_keep_days: 7     # and any build replaced less than 7 days ago
++```
++
++- At startup the server copies the current build's `assets/` files into
++  `<archive>/assets/` and records the build in `<archive>/builds/`. A request
++  for an `/assets/` file the current build lacks is answered from the archive
++  with the same caching. The page shell (`index.html`) always comes from the
++  current build.
++- Old builds are pruned at startup: a build is kept while it is one of the
++  `keep_builds` newest (by first start) or was replaced less than `keep_days`
++  ago, and a file is deleted only when no kept build lists it. Unchanged files are shared
++  between builds, so each build adds only what changed (a full build is about
++  30 MB).
++- The first upgrade after turning it on doesn't help: the previous build was
++  never archived.
++- Several replicas or containers need a shared archive directory to serve
++  each other's builds, which also covers a rolling upgrade where a new page
++  reaches an old replica. Servers starting together take turns through a
++  lock file in the directory. Without a shared directory, each replica serves only the builds it
++  ran itself, and a container whose directory isn't on a persistent volume
++  gains nothing.
++- Use a directory of its own. If it can't be updated (read-only, full, or
++  locked by another server for two minutes), the server logs a warning and
++  serves what it already holds; if it can't be created, the server serves
++  only the current build, as without an archive. Unset (the default),
++  nothing is written.
++
+ ## Turning on space sharing
+ 
+ Spaces (the `spaces` feature) can be shared when the server's permission
+diff --git a/deploy/docker/.env.example b/deploy/docker/.env.example
+index 90f1a8d312dc042604e2165f81a5808a5ec24818..be592dcc38d1892a8d89127213596cfb34a9d249 100644
+--- a/deploy/docker/.env.example
++++ b/deploy/docker/.env.example
+@@ -47,6 +47,10 @@ POSTGRES_PASSWORD=change-me-please
+ # still enforce against the recorded cost.
+ # OMNIGENT_HIDE_COST=1
+ 
++# Keep earlier web UI builds' assets on the data volume so a tab left open
++# across an upgrade keeps loading its code. See README "Environment variables".
++# OMNIGENT_WEB_UI_ASSET_ARCHIVE=/data/web-ui-assets
++
+ # ── Image ────────────────────────────────────────────────
+ # The compose stack pulls a pre-built image from GHCR (built by CI on
+ # every main-branch merge). Default: ghcr.io/omnigent-ai/omnigent-server.
+diff --git a/deploy/docker/README.md b/deploy/docker/README.md
+index 38955b5a7472e21932ef11db42da742f735a7180..e2a3cf0505b78f4a51546a70daa41988eba2c111 100644
+--- a/deploy/docker/README.md
++++ b/deploy/docker/README.md
+@@ -468,6 +468,7 @@ trusts whatever value reaches it.
+ | `OMNIGENT_BUILTIN_AGENT_DIRS` | unset | Colon-separated paths (in-container) to extra always-available built-in agents, seeded once at startup. See [Extra built-in agents](#extra-built-in-agents). |
+ | `OMNIGENT_SEEDED_AGENTS` | unset (keep all) | Comma-separated allowlist of packaged built-in agent names to keep. Empty value keeps none. Never filters `OMNIGENT_BUILTIN_AGENT_DIRS` agents. See [Trimming the packaged built-in agents](#trimming-the-packaged-built-in-agents). |
+ | `OMNIGENT_HIDE_COST` | unset (show cost) | `1` reports sessions as unpriced in the session view (agent-info popover, per-model breakdown): token counts stay, USD cost is hidden. For deployments where neither the model catalog nor the harness cost is authoritative. Cost-budget policies still enforce against the recorded cost, and the `omnigent usage` / `/v1/usage` spend report is unchanged. |
++| `OMNIGENT_WEB_UI_ASSET_ARCHIVE` | unset (off) | Directory that keeps earlier web UI builds' `/assets/` files, so a tab left open across an upgrade keeps loading its code. Use a path on the data volume, e.g. `/data/web-ui-assets`. See [Keeping open pages working across upgrades](../README.md#keeping-open-pages-working-across-upgrades). |
+ | `PYPI_INDEX_URL` | `https://pypi.org/simple` | Build-time PyPI index — override only behind a corporate proxy. |
+ 
+ `DATABASE_URL` and `ARTIFACT_DIR` are computed by compose and
+diff --git a/deploy/docker/config.yaml.example b/deploy/docker/config.yaml.example
+index 507165638af50d09eb1974f155b4d912c63f201e..4902d3f59e3e736e271fe86a9ea7a9a702fc52c9 100644
+--- a/deploy/docker/config.yaml.example
++++ b/deploy/docker/config.yaml.example
+@@ -48,6 +48,13 @@ allowed_domains:
+ # copy_max_files: 20
+ # copy_max_total_bytes: 268435456
+ 
++# Keep earlier web UI builds' /assets/ files so a tab left open across an
++# upgrade keeps loading its code. Off unless set (OMNIGENT_WEB_UI_ASSET_ARCHIVE
++# also sets it). See deploy/README.md#keeping-open-pages-working-across-upgrades.
++# web_ui_asset_archive: /data/web-ui-assets
++# web_ui_asset_archive_keep_builds: 3
++# web_ui_asset_archive_keep_days: 7
++
+ # Branding / white-labeling. Customize the app name, landing heading, and
+ # logos shown in the web UI. Logo files must live under branding-assets/ beside
+ # this config file; served pre-auth so the login screen is branded too. Any unset
+diff --git a/deploy/docker/docker-compose.yaml b/deploy/docker/docker-compose.yaml
+index da85fca9c02489c46d8b4ca22a53fe5194069c19..1c2a2b57609ca80fd5a60feac9f98d1063a5d835 100644
+--- a/deploy/docker/docker-compose.yaml
++++ b/deploy/docker/docker-compose.yaml
+@@ -71,6 +71,9 @@ services:
+       OMNIGENT_SEEDED_AGENTS:
+       # "1" hides USD cost in the session view; token counts stay. See README.
+       OMNIGENT_HIDE_COST: "${OMNIGENT_HIDE_COST:-}"
++      # Keep earlier web UI builds' assets so open tabs survive an upgrade,
++      # e.g. /data/web-ui-assets on the persistent volume. Empty = off. See README.
++      OMNIGENT_WEB_UI_ASSET_ARCHIVE: "${OMNIGENT_WEB_UI_ASSET_ARCHIVE:-}"
+       # Anchor the server's data dir on the persistent volume so
+       # file-backed operator config survives container restarts:
+       # the admin roster (/data/admins) and allowed-domains file
+diff --git a/docs/network-resilience.md b/docs/network-resilience.md
+index aafaf0abb892d5eca2e8289075c1b4d972f44637..2301302d05b2f776e1abe3be1158fea85d5c96c2 100644
+--- a/docs/network-resilience.md
++++ b/docs/network-resilience.md
+@@ -173,6 +173,38 @@ plus the blackhole and flap idle rows at 120 s.
+   the user. A model outage at that moment would likely do the same. This is
+   not yet a scenario row.
+ 
++## A server upgrade under an open page
++
++A page keeps running the web bundle it loaded. Its lazy-loaded code is
++content-hashed files under `/assets/`, and an upgraded server no longer ships
++the old ones, so opening a panel the page hadn't loaded yet fails and the page
++reloads to recover (at most once a minute, then a **Refresh page** card).
++
++- **Keep old assets.** With an asset archive configured, the server keeps
++  earlier builds' `/assets/` files and serves the ones the current build
++  lacks, so a stale page keeps loading its own code. It is off by default; see
++  [Keeping open pages working across upgrades](../deploy/README.md#keeping-open-pages-working-across-upgrades).
++- **Move to the new build quietly.** The shell names its build in `<meta
++  name="omnigent-web-build">` and `GET /v1/info` reports the served one as
++  `web_build_id`. The page compares them when the live-updates socket
++  reconnects (after a short random delay) and when the tab is shown. On a
++  change it shows a **Reload** notice and reloads the same URL the next time
++  the tab is hidden, unless that would lose something: a new-session or
++  side-chat draft (kept only in memory), an attachment, a queued message or
++  one still being sent, unsaved file edits, text typed into a field that the
++  reloaded page doesn't restore, or input in an embedded frame. A
++  session's composer draft is kept in `sessionStorage` and comes back.
++  **Reload** asks first when something would be lost. The automatic reload
++  waits for the server to answer with the new build, and each tab reloads by
++  itself at most once per build (recorded in `sessionStorage`), so replicas
++  serving different builds during a rolling upgrade can't make it loop; after
++  that it only shows the notice.
++
++The archive alone would leave a page running old code against a newer API for
++as long as the tab stays open; the reload keeps that window short. Embedded
++deployments and the dev server serve a shell with no build id, so they never
++reload.
++
+ ## Running and reading results
+ 
+ Set `OMNIGENT_RESILIENCE_VIDEO=both` to record the user's view of every run,
+diff --git a/omnigent/server/app.py b/omnigent/server/app.py
+index c50292b91f19b4aa9cb8c707293712c7dd638807..ff02b7d27bb8dbde9a3768f8b3f635249d3cb9c2 100644
+--- a/omnigent/server/app.py
++++ b/omnigent/server/app.py
+@@ -227,6 +227,11 @@ from omnigent.server.server_config import (
+     PickerCuration,
+ )
+ from omnigent.server.session_instructions import register_session_instructions_provider
++from omnigent.server.web_ui_archive import (
++    SAFE_ASSET_NAME,
++    archive_web_ui_assets,
++    web_build_id,
++)
+ from omnigent.server.ws_origin import WebSocketOriginMiddleware
+ from omnigent.spaces.access import PermissionStoreSpaceAccess, SpaceAccess
+ from omnigent.spaces.accounts import DeletedAccountSpaces
+@@ -358,6 +363,8 @@ class ServerInfoResponse(BaseModel):
+         "current_host", "current_host_or_new_sandbox", "any_host"
+     ] = "any_host"
+     server_version: str
++    # The served web UI build (see web_ui_archive.web_build_id); null without a bundle.
++    web_build_id: str | None = None
+     smart_routing_enabled: bool
+     smart_routing_sources: SmartRoutingSourcesInfo
+     features: dict[str, bool]
+@@ -791,7 +798,7 @@ def _normalize_base_path(value: str | None) -> str:
+     return trimmed
+ 
+ 
+-def _rewrite_web_ui_index(html: str, base_path: str) -> str:
++def _rewrite_web_ui_index(html: str, base_path: str, build_id: str | None = None) -> str:
+     """Rebase the built ``index.html`` for the configured deployment base path.
+ 
+     The standalone build emits relative asset references (``./assets/...``,
+@@ -805,8 +812,12 @@ def _rewrite_web_ui_index(html: str, base_path: str) -> str:
+     ``window.__OMNIGENT_BASE_PATH__`` ahead of the entry module so the SPA can
+     prefix its own API/WebSocket/navigation URLs (see ``basePath.ts``).
+ 
++    A *build_id* is published as ``<meta name="omnigent-web-build">`` so an open
++    page can tell when the server moved to another build.
++
+     :param html: Raw built ``index.html`` contents.
+     :param base_path: Normalized base path (``""`` or ``"/proxy/6767"``).
++    :param build_id: The build's hex id from ``web_build_id``, or ``None``.
+     :returns: Rewritten HTML.
+     """
+     rewritten = html.replace('="./', f'="{base_path}/')
+@@ -823,6 +834,9 @@ def _rewrite_web_ui_index(html: str, base_path: str) -> str:
+         literal = json.dumps(base_path).replace("</", "<\\/")
+         injection = f"<script>window.__OMNIGENT_BASE_PATH__ = {literal};</script>"
+         rewritten = rewritten.replace("<head>", f"<head>{injection}", 1)
++    if build_id:
++        meta = f'<meta name="omnigent-web-build" content="{build_id}">'
++        rewritten = rewritten.replace("<head>", f"<head>{meta}", 1)
+     return rewritten
+ 
+ 
+@@ -2687,8 +2701,14 @@ def create_app(
+         load_server_config,
+         read_only_code_hosts,
+         session_title_instructions,
++        web_ui_asset_archive_dir,
++        web_ui_asset_archive_retention,
+     )
+ 
++    web_ui_dist = _WEB_UI_DIST
++    web_ui_present = web_ui_dist.is_dir() and (web_ui_dist / "index.html").is_file()
++    web_ui_build_id = web_build_id(web_ui_dist) if web_ui_present else None
++
+     resolved_server_config = load_server_config() if server_config is None else server_config
+     branding_snapshot = load_branding_snapshot(resolved_server_config)
+     picker_curation = load_picker_curation(resolved_server_config)
+@@ -4968,6 +4988,7 @@ def create_app(
+                 "public_sharing_max_level": app.state.public_sharing_max_level().value,
+                 "sibling_session_destinations": app.state.sibling_session_destinations().value,
+                 "server_version": _server_version(),
++                "web_build_id": web_ui_build_id,
+                 "smart_routing_enabled": smart_routing_enabled,
+                 "smart_routing_sources": smart_routing_sources,
+                 "features": frontend_features,
+@@ -7068,13 +7089,28 @@ def create_app(
+     for router, prefix, tags in all_extra_routers:
+         app.include_router(router, prefix=prefix, tags=[*tags])
+ 
+-    web_ui_dist = _WEB_UI_DIST
+-    web_ui_present = web_ui_dist.is_dir() and (web_ui_dist / "index.html").is_file()
+     if web_ui_present:
++        archive_dir = web_ui_asset_archive_dir(resolved_server_config)
++        archived_assets = None
++        if archive_dir is not None and web_ui_build_id is not None:
++            keep_builds, keep_days = web_ui_asset_archive_retention(resolved_server_config)
++            archived_assets = archive_web_ui_assets(
++                web_ui_dist,
++                archive_dir,
++                build_id=web_ui_build_id,
++                keep_builds=keep_builds,
++                keep_days=keep_days,
++            )
+         app.mount(
+             "/",
+             _RangeAwareGZipMiddleware(
+-                _SPAStaticFiles(directory=web_ui_dist, html=True, base_path=resolved_base_path),
++                _SPAStaticFiles(
++                    directory=web_ui_dist,
++                    html=True,
++                    base_path=resolved_base_path,
++                    build_id=web_ui_build_id,
++                    archived_assets=archived_assets,
++                ),
+                 minimum_size=_WEB_UI_GZIP_MINIMUM_SIZE,
+             ),
+             name="web-ui",
+@@ -7169,15 +7205,30 @@ class _SPAStaticFiles(StaticFiles):
+     The HTML shell is rebased for the deployment ``base_path`` once at
+     startup (see :func:`_rewrite_web_ui_index`) and served from memory with
+     a content ``etag`` so ``If-None-Match`` revalidation still yields ``304``.
++
++    With *archived_assets* (see :mod:`omnigent.server.web_ui_archive`), an
++    ``assets/`` file missing from this build is served from earlier builds.
+     """
+ 
+-    def __init__(self, *args: Any, base_path: str = "", **kwargs: Any) -> None:
++    def __init__(
++        self,
++        *args: Any,
++        base_path: str = "",
++        build_id: str | None = None,
++        archived_assets: Path | None = None,
++        **kwargs: Any,
++    ) -> None:
+         super().__init__(*args, **kwargs)
+         self._index_html: bytes | None = None
+         self._index_etag: str | None = None
++        self._archived_assets = (
++            StaticFiles(directory=archived_assets) if archived_assets is not None else None
++        )
+         index_file = Path(self.directory) / "index.html"  # type: ignore[arg-type]
+         if index_file.is_file():
+-            html = _rewrite_web_ui_index(index_file.read_text(encoding="utf-8"), base_path)
++            html = _rewrite_web_ui_index(
++                index_file.read_text(encoding="utf-8"), base_path, build_id
++            )
+             self._index_html = html.encode("utf-8")
+             self._index_etag = f'"{hashlib.sha256(self._index_html).hexdigest()}"'
+ 
+@@ -7216,6 +7267,11 @@ class _SPAStaticFiles(StaticFiles):
+         try:
+             response = await super().get_response(path, scope)
+         except StarletteHTTPException as exc:
++            url_path = path.replace(os.sep, "/")
++            is_asset = url_path.startswith("assets/")
++            archived = await self._archived_asset(path, scope) if exc.status_code == 404 else None
++            if archived is not None:
++                return _apply_web_ui_cache_headers(archived, url_path)
+             # StaticFiles only serves GET/HEAD, so it answers every other
+             # method with 405, which reads as "this endpoint exists, wrong
+             # method" and sends a client pointed at the wrong base URL
+@@ -7223,8 +7279,10 @@ class _SPAStaticFiles(StaticFiles):
+             # exists, and a non-GET is never an SPA navigation, so answer
+             # 404 whatever the path looks like.
+             if exc.status_code == 405 or (
+-                exc.status_code == 404 and _is_web_ui_api_fallback_path(path)
++                exc.status_code == 404 and (is_asset or _is_web_ui_api_fallback_path(path))
+             ):
++                # A cached miss would hide an asset another server or the archive can serve.
++                no_store = {"Cache-Control": "no-store"} if is_asset else None
+                 return JSONResponse(
+                     status_code=404,
+                     content={
+@@ -7233,6 +7291,7 @@ class _SPAStaticFiles(StaticFiles):
+                             "message": "Not found",
+                         }
+                     },
++                    headers=no_store,
+                 )
+             if exc.status_code == 404 and "." not in path.rsplit("/", 1)[-1]:
+                 served_path = "index.html"
+@@ -7245,6 +7304,23 @@ class _SPAStaticFiles(StaticFiles):
+                 raise
+         return _apply_web_ui_cache_headers(response, served_path)
+ 
++    async def _archived_asset(self, path: str, scope: Scope) -> Response | None:
++        """An earlier build's ``assets/<name>`` from the archive, or ``None``."""
++        # Starlette joins the path with the platform's separator.
++        relative = path.replace(os.sep, "/")
++        name = relative.removeprefix("assets/")
++        if (
++            self._archived_assets is None
++            or name == relative
++            or not SAFE_ASSET_NAME.match(name)
++            or name.casefold().endswith(".html")
++        ):
++            return None
++        try:
++            return await self._archived_assets.get_response(name, scope)
++        except StarletteHTTPException:
++            return None
++
+ 
+ def _is_web_ui_api_fallback_path(path: str) -> bool:
+     """
+diff --git a/omnigent/server/server_config.py b/omnigent/server/server_config.py
+index 9dc7d89dddfbbfca5652227fb2b9de969054a801..4ab215313519288a14c585a17ea60053f75c3b32 100644
+--- a/omnigent/server/server_config.py
++++ b/omnigent/server/server_config.py
+@@ -248,12 +248,17 @@ def _config_positive_int(key: str, default: int) -> int:
+     :param default: Value used when the key is absent or invalid.
+     :returns: The configured positive int, or *default*.
+     """
+-    raw = load_server_config().get(key)
++    return _positive_int_setting(load_server_config(), key, default)
++
++
++def _positive_int_setting(config: Mapping[str, Any], key: str, default: int) -> int:
++    """Read a positive-int setting from *config*, as :func:`_config_positive_int` does."""
++    raw = config.get(key)
+     if raw is None:
+         return default
+     try:
+         value = int(raw)
+-    except (TypeError, ValueError):
++    except (TypeError, ValueError, OverflowError):
+         logger.warning("server config %s=%r is not an int — using default %d", key, raw, default)
+         return default
+     if value <= 0:
+@@ -286,6 +291,41 @@ def copy_total_bytes_limit() -> int:
+     return _config_positive_int("copy_max_total_bytes", MAX_COPY_TOTAL_BYTES)
+ 
+ 
++def web_ui_asset_archive_dir(config: Mapping[str, Any]) -> Path | None:
++    """Directory that keeps earlier web UI builds' assets, or ``None`` when off.
++
++    ``OMNIGENT_WEB_UI_ASSET_ARCHIVE`` wins over the config key
++    ``web_ui_asset_archive``; both unset (the default) turns the archive off.
++
++    :param config: The resolved server config.
++    """
++    raw = os.environ.get("OMNIGENT_WEB_UI_ASSET_ARCHIVE", "").strip()
++    if not raw:
++        raw = str(config.get("web_ui_asset_archive") or "").strip()
++    if not raw:
++        return None
++    try:
++        return Path(raw).expanduser()
++    except RuntimeError:  # an unknown ~user
++        logger.warning("web_ui_asset_archive %r can't be expanded; the archive is off", raw)
++        return None
++
++
++def web_ui_asset_archive_retention(config: Mapping[str, Any]) -> tuple[int, int]:
++    """How many recent builds the asset archive always keeps, and for how many days
++    it keeps a build after a newer one replaced it.
++
++    Config keys ``web_ui_asset_archive_keep_builds`` (default 3) and
++    ``web_ui_asset_archive_keep_days`` (default 7).
++
++    :param config: The resolved server config.
++    """
++    return (
++        _positive_int_setting(config, "web_ui_asset_archive_keep_builds", 3),
++        _positive_int_setting(config, "web_ui_asset_archive_keep_days", 7),
++    )
++
++
+ def image_compression_concurrency() -> int:
+     """Max concurrent image uploads that materialize + decode in memory.
+ 
+diff --git a/omnigent/server/web_ui_archive.py b/omnigent/server/web_ui_archive.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b58063f39da5e3d3f830890a56ce837525347071
+--- /dev/null
++++ b/omnigent/server/web_ui_archive.py
+@@ -0,0 +1,221 @@
++"""Keep earlier web UI builds' hashed assets, so tabs opened before an upgrade still load.
++
++A page keeps running the bundle it loaded. Its lazy chunks are content-hashed
++files under ``assets/``, and a new build no longer ships the old ones. With an
++archive directory configured, each server start copies the current build's
++assets into ``<archive>/assets/`` and records the build in
++``<archive>/builds/<build id>.json``; the static mount serves an asset missing
++from the current build from there. Hashed names make the copy idempotent, so
++several servers can share one archive; a lock file serializes their updates.
++
++Layout::
++
++    <archive>/assets/<hashed file>      # flat, regular files only
++    <archive>/builds/<build id>.json    # {"started_at": <first start, epoch s>, "assets": [...]}
++    <archive>/.lock
++"""
++
++from __future__ import annotations
++
++import hashlib
++import json
++import logging
++import math
++import os
++import re
++import shutil
++import tempfile
++import time
++from pathlib import Path
++
++from filelock import FileLock, Timeout
++
++logger = logging.getLogger(__name__)
++
++ASSETS_DIRNAME = "assets"
++BUILDS_DIRNAME = "builds"
++#: One path segment of an emitted asset name, e.g. ``index-AbCd1234.js``; no dot segments.
++SAFE_ASSET_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*\Z")
++#: A temporary file :func:`_write_atomic` left behind, e.g. after a crash.
++_TEMP_NAME = re.compile(r"\.[A-Za-z0-9_][A-Za-z0-9._-]*\.tmp\Z")
++#: How long a start waits for another server's archive update.
++LOCK_TIMEOUT_SECONDS = 120
++
++
++def _asset_names(assets_dir: Path) -> list[str]:
++    """Names of the files directly under *assets_dir* that may be archived and served."""
++    return sorted(
++        entry.name
++        for entry in os.scandir(assets_dir)
++        if SAFE_ASSET_NAME.match(entry.name) and entry.is_file()
++    )
++
++
++def _is_plain_dir(path: Path) -> bool:
++    """Whether *path* is a directory itself, not a link or junction to one."""
++    try:
++        return path.is_dir() and not path.is_symlink() and not path.is_junction()
++    except OSError:
++        return False
++
++
++def web_build_id(dist: Path) -> str | None:
++    """Identify a web UI build by its shell and asset names.
++
++    :param dist: Built web UI directory holding ``index.html`` and ``assets/``.
++    :returns: A short hex id, e.g. ``"3f9a0c2b7d1e4a56"``, or ``None`` when the
++        build can't be read.
++    """
++    try:
++        digest = hashlib.sha256((dist / "index.html").read_bytes())
++        assets_dir = dist / ASSETS_DIRNAME
++        names = _asset_names(assets_dir) if assets_dir.is_dir() else []
++    except OSError:
++        return None
++    for name in names:
++        digest.update(b"\0" + name.encode())
++    return digest.hexdigest()[:16]
++
++
++def _write_atomic(target: Path, content: bytes | Path) -> None:
++    """Write *content* (bytes, or a file to copy) to *target* through a renamed temporary file."""
++    fd, temp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
++    try:
++        with os.fdopen(fd, "wb") as handle:
++            if isinstance(content, Path):
++                with content.open("rb") as source:
++                    shutil.copyfileobj(source, handle)
++            else:
++                handle.write(content)
++        os.chmod(temp_name, 0o644)  # mkstemp makes it owner-only
++        os.replace(temp_name, target)
++    except BaseException:
++        Path(temp_name).unlink(missing_ok=True)
++        raise
++
++
++def _read_build(manifest: Path) -> tuple[float, set[str]] | None:
++    """A build manifest's start time and asset names, or ``None`` if it is malformed.
++
++    :raises OSError: The manifest can't be read now; it may be fine later.
++    """
++    raw = manifest.read_bytes()
++    try:
++        data = json.loads(raw.decode("utf-8"))
++        started_at = float(data["started_at"])
++        assets = {name for name in data["assets"] if isinstance(name, str)}
++    except (ValueError, KeyError, TypeError, OverflowError):
++        return None
++    return (started_at, assets) if math.isfinite(started_at) else None
++
++
++def _prune(archive: Path, current: str, keep_builds: int, keep_days: int, now: float) -> int:
++    """Drop builds past retention, and the assets they listed that no kept build lists.
++
++    A build is kept while it is the current one, one of the *keep_builds* newest,
++    or replaced by a newer build (its first start) less than *keep_days* ago.
++    Files no manifest ever listed are left alone.
++
++    :returns: How many builds the archive keeps.
++    """
++    builds_dir = archive / BUILDS_DIRNAME
++    builds: list[tuple[float, str, set[str]]] = []
++    for manifest in builds_dir.glob("*.json"):
++        build = _read_build(manifest)
++        if build is None:
++            logger.info("dropping malformed web UI build manifest %s", manifest)
++            manifest.unlink(missing_ok=True)
++            continue
++        builds.append((build[0], manifest.stem, build[1]))
++    builds.sort(key=lambda build: build[0], reverse=True)
++
++    kept_assets: set[str] = set()
++    dropped: list[tuple[str, set[str]]] = []
++    replaced_at: float | None = None
++    for index, (started_at, build_id, assets) in enumerate(builds):
++        recent = replaced_at is None or now - replaced_at < keep_days * 86_400
++        if build_id == current or index < keep_builds or recent:
++            kept_assets |= assets
++        else:
++            dropped.append((build_id, assets))
++        replaced_at = started_at
++
++    assets_dir = archive / ASSETS_DIRNAME
++    # On a case-insensitive filesystem, names differing only in case are one file.
++    kept_folded = {name.casefold() for name in kept_assets}
++    for build_id, assets in dropped:
++        for name in assets - kept_assets:
++            if SAFE_ASSET_NAME.match(name) and name.casefold() not in kept_folded:
++                (assets_dir / name).unlink(missing_ok=True)
++        (builds_dir / f"{build_id}.json").unlink(missing_ok=True)
++    # A write interrupted by a crash leaves its temporary file.
++    for directory in (assets_dir, builds_dir):
++        for entry in os.scandir(directory):
++            if _TEMP_NAME.match(entry.name) and entry.is_file(follow_symlinks=False):
++                Path(entry.path).unlink(missing_ok=True)
++    return len(builds) - len(dropped)
++
++
++def archive_web_ui_assets(
++    dist: Path,
++    archive: Path,
++    *,
++    build_id: str,
++    keep_builds: int,
++    keep_days: int,
++    now: float | None = None,
++) -> Path | None:
++    """Add the current build's assets to *archive* and prune builds past retention.
++
++    Any failure (an unwritable or missing directory, a full disk) logs a warning
++    and leaves the server serving only the current build, as without an archive.
++
++    :param dist: Built web UI directory, e.g. the packaged ``static/web-ui``.
++    :param archive: Archive root, e.g. ``Path("/data/web-ui-assets")``.
++    :param build_id: The current build's :func:`web_build_id`.
++    :param keep_builds: Most recently started builds always kept, e.g. ``3``.
++    :param keep_days: Days a build is kept after a newer one replaced it, e.g. ``7``.
++    :param now: Current epoch seconds; defaults to :func:`time.time`.
++    :returns: The archive's ``assets`` directory to serve from, or ``None``.
++    """
++    now = time.time() if now is None else now
++    assets_dir = archive / ASSETS_DIRNAME
++    builds_dir = archive / BUILDS_DIRNAME
++    try:
++        source_dir = dist / ASSETS_DIRNAME
++        names = _asset_names(source_dir) if source_dir.is_dir() else []
++        archive.mkdir(parents=True, exist_ok=True)
++        with FileLock(archive / ".lock", timeout=LOCK_TIMEOUT_SECONDS):
++            for directory in (assets_dir, builds_dir):
++                directory.mkdir(exist_ok=True)
++                if not _is_plain_dir(directory):
++                    raise OSError(f"{directory} is not a plain directory")
++            for name in names:
++                target = assets_dir / name
++                # Same hashed name, same bytes: an archived regular file needs no copy.
++                if target.is_symlink() or not target.is_file():
++                    _write_atomic(target, source_dir / name)
++            manifest_path = builds_dir / f"{build_id}.json"
++            known = _read_build(manifest_path) if manifest_path.exists() else None
++            manifest = {"started_at": now if known is None else known[0], "assets": names}
++            _write_atomic(manifest_path, json.dumps(manifest).encode())
++            try:
++                kept = _prune(archive, build_id, keep_builds, keep_days, now)
++            except OSError as exc:
++                # Every build is still there to serve; the next start prunes again.
++                logger.warning("could not prune web UI asset archive %s: %s", archive, exc)
++                kept = -1
++    except (OSError, Timeout) as exc:
++        if _is_plain_dir(assets_dir):
++            # A read-only mount, a full disk or a busy lock: still serve what it holds.
++            logger.warning("could not update web UI asset archive %s: %s", archive, exc)
++            return assets_dir
++        logger.warning(
++            "web UI asset archive %s is unusable (%s); serving the current build only",
++            archive,
++            exc,
++        )
++        return None
++    if kept >= 0:
++        logger.info("web UI asset archive %s: build %s, %d builds kept", archive, build_id, kept)
++    return assets_dir
+diff --git a/tests/server/integration/test_app.py b/tests/server/integration/test_app.py
+index 794cbf266ce101b69ddeed29d13e090986edcdf9..252e5220a5dd660359b003c41a2196d3e10843ab 100644
+--- a/tests/server/integration/test_app.py
++++ b/tests/server/integration/test_app.py
+@@ -161,6 +161,119 @@ async def test_web_ui_static_files_send_cache_control_headers(
+     assert asset_not_modified.headers["cache-control"] == app_module._WEB_UI_ASSET_CACHE_CONTROL
+ 
+ 
++async def test_web_ui_serves_earlier_builds_assets_from_the_archive(
++    runtime_init: None,
++    db_uri: str,
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    """
++    With an asset archive, a tab still on an earlier build loads that build's
++    chunks after an upgrade, while the shell always comes from the current build.
++
++    :param runtime_init: Fixture that initializes the runtime with a mock LLM.
++    :param db_uri: Test database URI.
++    :param tmp_path: Pytest temporary directory fixture.
++    :param monkeypatch: Pytest monkeypatch fixture.
++    :returns: None.
++    """
++    archive = tmp_path / "archive"
++    monkeypatch.setenv("OMNIGENT_WEB_UI_ASSET_ARCHIVE", str(archive))
++    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
++
++    def start(build: str, assets: dict[str, str]) -> FastAPI:
++        dist = tmp_path / build
++        (dist / "assets").mkdir(parents=True)
++        (dist / "index.html").write_text(f"<!doctype html><head></head><p>{build}</p>")
++        for name, body in assets.items():
++            (dist / "assets" / name).write_text(body)
++        monkeypatch.setattr(app_module, "_WEB_UI_DIST", dist)
++        return app_module.create_app(
++            agent_store=SqlAlchemyAgentStore(db_uri),
++            file_store=SqlAlchemyFileStore(db_uri),
++            conversation_store=SqlAlchemyConversationStore(db_uri),
++            artifact_store=artifact_store,
++            agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
++        )
++
++    start("old", {"panel-OLD1.js": "old panel", "index-OLD1.js": "old entry"})
++    app = start("new", {"panel-NEW2.js": "new panel"})
++    secret = tmp_path / "secret.js"
++    secret.write_text("outside the archive")
++    (archive / "assets" / "link-X1.js").symlink_to(secret)
++    (archive / "assets" / "index.html").write_text("an old shell")
++
++    transport = httpx.ASGITransport(app=app)
++    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
++        info = (await client.get("/v1/info")).json()
++        shell = await client.get("/c/session_123")
++        old_panel = await client.get("/assets/panel-OLD1.js")
++        new_panel = await client.get("/assets/panel-NEW2.js")
++        missing = await client.get("/assets/panel-GONE.js")
++        linked = await client.get("/assets/link-X1.js")
++        manifest = await client.get(f"/assets/..%2Fbuilds%2F{info['web_build_id']}.json")
++        backslash = await client.get("/assets/..%5Csecret.js")
++        old_shell = await client.get("/assets/index.html")
++
++    assert info["web_build_id"]
++    assert shell.status_code == 200
++    assert "<p>new</p>" in shell.text
++    assert f'<meta name="omnigent-web-build" content="{info["web_build_id"]}">' in shell.text
++    assert old_panel.status_code == 200
++    assert old_panel.text == "old panel"
++    assert old_panel.headers["content-type"].startswith("text/javascript")
++    assert old_panel.headers["cache-control"] == app_module._WEB_UI_ASSET_CACHE_CONTROL
++    assert new_panel.text == "new panel"
++    assert missing.status_code == 404
++    assert missing.headers["cache-control"] == "no-store"
++    assert linked.status_code == 404
++    assert manifest.status_code == 404
++    assert backslash.status_code == 404
++    assert old_shell.status_code == 404
++
++
++async def test_web_ui_without_an_archive_serves_only_the_current_build(
++    runtime_init: None,
++    db_uri: str,
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    """
++    With no archive configured nothing is written, and an asset the current
++    build lacks is a 404 as before.
++
++    :param runtime_init: Fixture that initializes the runtime with a mock LLM.
++    :param db_uri: Test database URI.
++    :param tmp_path: Pytest temporary directory fixture.
++    :param monkeypatch: Pytest monkeypatch fixture.
++    :returns: None.
++    """
++    monkeypatch.delenv("OMNIGENT_WEB_UI_ASSET_ARCHIVE", raising=False)
++    monkeypatch.setenv("OMNIGENT_CONFIG", str(tmp_path / "no-config.yaml"))
++    dist = tmp_path / "web-ui"
++    (dist / "assets").mkdir(parents=True)
++    (dist / "index.html").write_text("<!doctype html><head></head>")
++    (dist / "assets" / "index-A1.js").write_text("entry")
++    monkeypatch.setattr(app_module, "_WEB_UI_DIST", dist)
++    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
++    app = app_module.create_app(
++        agent_store=SqlAlchemyAgentStore(db_uri),
++        file_store=SqlAlchemyFileStore(db_uri),
++        conversation_store=SqlAlchemyConversationStore(db_uri),
++        artifact_store=artifact_store,
++        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
++    )
++    transport = httpx.ASGITransport(app=app)
++    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
++        missing = await client.get("/assets/panel-GONE.js")
++        entry = await client.get("/assets/index-A1.js")
++
++    assert missing.status_code == 404
++    assert missing.headers["cache-control"] == "no-store"
++    assert entry.text == "entry"
++    assert not any(tmp_path.rglob("builds"))
++
++
+ async def test_host_routes_not_mounted_without_host_store(
+     db_uri: str,
+     tmp_path: Path,
+diff --git a/tests/server/test_web_ui_archive.py b/tests/server/test_web_ui_archive.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b7e4bce5de6241ef68a038dcac0105e65e62dca
+--- /dev/null
++++ b/tests/server/test_web_ui_archive.py
+@@ -0,0 +1,256 @@
++"""Unit tests for the web UI asset archive (``omnigent.server.web_ui_archive``)."""
++
++from __future__ import annotations
++
++import json
++import os
++from concurrent.futures import ThreadPoolExecutor
++from pathlib import Path
++
++import pytest
++
++from omnigent.server import web_ui_archive
++from omnigent.server.web_ui_archive import archive_web_ui_assets, web_build_id
++
++DAY = 86_400.0
++
++
++def _build(root: Path, name: str, assets: dict[str, str]) -> Path:
++    """Write a fake built web UI with *assets* under ``assets/``."""
++    dist = root / name
++    (dist / "assets").mkdir(parents=True)
++    (dist / "index.html").write_text(f"<!doctype html><title>{name}</title>")
++    for asset, body in assets.items():
++        (dist / "assets" / asset).write_text(body)
++    return dist
++
++
++def _archive(dist: Path, archive: Path, now: float, keep_builds: int = 3, keep_days: int = 7):
++    build_id = web_build_id(dist)
++    assert build_id is not None
++    return build_id, archive_web_ui_assets(
++        dist, archive, build_id=build_id, keep_builds=keep_builds, keep_days=keep_days, now=now
++    )
++
++
++def test_build_id_follows_shell_and_asset_names(tmp_path: Path) -> None:
++    first = _build(tmp_path, "a", {"index-A1.js": "a"})
++    same = _build(tmp_path, "b", {"index-A1.js": "a"})
++    (same / "index.html").write_text((first / "index.html").read_text())
++    renamed = _build(tmp_path, "c", {"index-B2.js": "a"})
++    (renamed / "index.html").write_text((first / "index.html").read_text())
++
++    assert web_build_id(first) == web_build_id(same)
++    assert web_build_id(first) != web_build_id(renamed)
++    assert web_build_id(tmp_path / "missing") is None
++
++
++def test_copies_assets_and_records_the_build(tmp_path: Path) -> None:
++    dist = _build(tmp_path, "dist", {"index-A1.js": "entry", "panel-P1.js": "panel"})
++    (dist / "assets" / "nested").mkdir()
++    archive = tmp_path / "archive"
++
++    build_id, served = _archive(dist, archive, now=1_000.0)
++
++    assert served == archive / "assets"
++    assert sorted(p.name for p in served.iterdir()) == ["index-A1.js", "panel-P1.js"]
++    assert (served / "panel-P1.js").read_text() == "panel"
++    if os.name == "posix":
++        assert oct((served / "panel-P1.js").stat().st_mode & 0o777) == oct(0o644)
++    manifest = json.loads((archive / "builds" / f"{build_id}.json").read_text())
++    assert manifest == {"started_at": 1_000.0, "assets": ["index-A1.js", "panel-P1.js"]}
++    # Starting the same build again keeps its first start.
++    assert _archive(dist, archive, now=2_000.0)[1] == served
++    assert sorted(p.name for p in (archive / "builds").iterdir()) == [f"{build_id}.json"]
++    restarted = json.loads((archive / "builds" / f"{build_id}.json").read_text())
++    assert restarted["started_at"] == 1_000.0
++
++
++@pytest.mark.skipif(os.name != "posix", reason="needs symlinks")
++def test_replaces_a_symlink_with_the_real_file(tmp_path: Path) -> None:
++    dist = _build(tmp_path, "dist", {"index-A1.js": "entry"})
++    archive = tmp_path / "archive"
++    (archive / "assets").mkdir(parents=True)
++    secret = tmp_path / "secret.txt"
++    secret.write_text("secret")
++    (archive / "assets" / "index-A1.js").symlink_to(secret)
++
++    _archive(dist, archive, now=1_000.0)
++
++    copied = archive / "assets" / "index-A1.js"
++    assert not copied.is_symlink()
++    assert copied.read_text() == "entry"
++    assert secret.read_text() == "secret"
++
++
++def test_prunes_by_build_count_and_age_but_keeps_shared_assets(tmp_path: Path) -> None:
++    archive = tmp_path / "archive"
++    starts = [0.0, 1 * DAY, 2 * DAY, 20 * DAY]
++    ids = []
++    for index, start in enumerate(starts):
++        dist = _build(tmp_path, f"b{index}", {"shared-S.js": "s", f"only-{index}.js": str(index)})
++        ids.append(_archive(dist, archive, now=start, keep_builds=2, keep_days=7)[0])
++
++    # b3 is current and b2 the next newest; b1 was replaced (by b2) 18 days ago, b0 longer.
++    kept = sorted(p.stem for p in (archive / "builds").iterdir())
++    assert kept == sorted(ids[2:])
++    names = sorted(p.name for p in (archive / "assets").iterdir())
++    assert names == ["only-2.js", "only-3.js", "shared-S.js"]
++
++
++def test_keeps_a_build_replaced_within_keep_days(tmp_path: Path) -> None:
++    archive = tmp_path / "archive"
++    ids = []
++    for index, start in enumerate([0.0, 1 * DAY, 11 * DAY, 12 * DAY]):
++        dist = _build(tmp_path, f"b{index}", {f"only-{index}.js": str(index)})
++        ids.append(_archive(dist, archive, now=start, keep_builds=1, keep_days=7)[0])
++
++    # Count alone keeps only b3; b2 and b1 were replaced less than 7 days ago, b0 11 days ago.
++    assert sorted(p.stem for p in (archive / "builds").iterdir()) == sorted(ids[1:])
++
++
++def test_prune_removes_only_files_the_archive_writes(tmp_path: Path) -> None:
++    archive = tmp_path / "archive"
++    _archive(_build(tmp_path, "old", {"old-O.js": "o"}), archive, now=0.0)
++    _archive(_build(tmp_path, "mid", {"mid-M.js": "m"}), archive, now=DAY)
++    assets = archive / "assets"
++    (assets / ".old-O.js.abc123.tmp").write_text("left by a crash")
++    (assets / "~notes").write_text("not ours")
++    (assets / "README").write_text("not ours either")
++    (assets / "nested").mkdir()
++
++    _archive(_build(tmp_path, "new", {"_virtual-N.js": "n"}), archive, now=30 * DAY, keep_builds=1)
++
++    names = sorted(p.name for p in assets.iterdir())
++    assert names == ["README", "_virtual-N.js", "mid-M.js", "nested", "~notes"]
++
++
++@pytest.mark.skipif(os.name != "posix", reason="needs symlinks")
++def test_refuses_a_symlinked_assets_directory(tmp_path: Path) -> None:
++    elsewhere = tmp_path / "elsewhere"
++    elsewhere.mkdir()
++    (elsewhere / "keep-K.js").write_text("unrelated")
++    archive = tmp_path / "archive"
++    archive.mkdir()
++    (archive / "assets").symlink_to(elsewhere, target_is_directory=True)
++
++    _, served = _archive(_build(tmp_path, "dist", {"index-A1.js": "a"}), archive, now=0.0)
++
++    assert served is None
++    assert sorted(p.name for p in elsewhere.iterdir()) == ["keep-K.js"]
++
++
++def test_servers_starting_together_keep_each_others_builds(tmp_path: Path) -> None:
++    archive = tmp_path / "archive"
++    dists = [_build(tmp_path, f"b{i}", {f"only-{i}.js": str(i)}) for i in range(4)]
++    with ThreadPoolExecutor(max_workers=4) as pool:
++        results = list(pool.map(lambda dist: _archive(dist, archive, now=0.0), dists))
++
++    assert all(served == archive / "assets" for _, served in results)
++    assert len(list((archive / "builds").iterdir())) == 4
++    assert sorted(p.name for p in (archive / "assets").iterdir()) == [
++        f"only-{i}.js" for i in range(4)
++    ]
++
++
++def test_a_failed_prune_still_serves_the_archive(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
++) -> None:
++    def refuse(*_args: object) -> int:
++        raise PermissionError("owned by another user")
++
++    monkeypatch.setattr(web_ui_archive, "_prune", refuse)
++
++    _, served = _archive(_build(tmp_path, "dist", {"a-1.js": "a"}), tmp_path / "a", now=0.0)
++
++    assert served == tmp_path / "a" / "assets"
++    assert (served / "a-1.js").read_text() == "a"
++    assert "could not prune" in caplog.text
++
++
++@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs POSIX permissions")
++def test_a_manifest_that_cant_be_read_now_keeps_its_files(tmp_path: Path) -> None:
++    archive = tmp_path / "archive"
++    old_id, _ = _archive(_build(tmp_path, "old", {"old-O.js": "o"}), archive, now=0.0)
++    _archive(_build(tmp_path, "mid", {"mid-M.js": "m"}), archive, now=DAY)
++    manifest = archive / "builds" / f"{old_id}.json"
++    manifest.chmod(0o000)
++    try:
++        _, served = _archive(
++            _build(tmp_path, "new", {"new-N.js": "n"}), archive, now=30 * DAY, keep_builds=1
++        )
++    finally:
++        manifest.chmod(0o644)
++
++    assert served == archive / "assets"
++    assert (served / "old-O.js").exists()
++    assert manifest.exists()
++
++
++@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs POSIX permissions")
++def test_a_read_only_archive_still_serves_what_it_holds(tmp_path: Path) -> None:
++    archive = tmp_path / "archive"
++    _archive(_build(tmp_path, "old", {"old-O.js": "o"}), archive, now=0.0)
++    for directory in (archive, archive / "assets", archive / "builds"):
++        directory.chmod(0o500)
++    try:
++        _, served = _archive(_build(tmp_path, "new", {"new-N.js": "n"}), archive, now=DAY)
++    finally:
++        for directory in (archive, archive / "assets", archive / "builds"):
++            directory.chmod(0o700)
++
++    assert served == archive / "assets"
++    assert (served / "old-O.js").read_text() == "o"
++
++
++def test_a_build_with_a_non_finite_start_or_bad_bytes_is_dropped(tmp_path: Path) -> None:
++    archive = tmp_path / "archive"
++    (archive / "builds").mkdir(parents=True)
++    (archive / "builds" / "forever.json").write_text('{"started_at": Infinity, "assets": []}')
++    (archive / "builds" / "garbled.json").write_bytes(b"\xff\xfe{")
++
++    build_id, _ = _archive(_build(tmp_path, "dist", {"a-1.js": "a"}), archive, now=0.0)
++
++    assert [p.stem for p in (archive / "builds").iterdir()] == [build_id]
++
++
++def test_prune_keeps_a_file_whose_name_a_kept_build_lists_in_another_case(
++    tmp_path: Path,
++) -> None:
++    archive = tmp_path / "archive"
++    old_id, _ = _archive(_build(tmp_path, "old", {"Panel-A.js": "p"}), archive, now=0.0)
++    new_dist = _build(tmp_path, "new", {"panel-A.js": "p"})
++    _archive(new_dist, archive, now=DAY, keep_builds=1)
++    _, served = _archive(new_dist, archive, now=30 * DAY, keep_builds=1)
++
++    assert served is not None
++    assert not (archive / "builds" / f"{old_id}.json").exists()
++    assert (served / "panel-A.js").exists()
++    assert (served / "Panel-A.js").exists()
++
++
++def test_malformed_manifest_is_dropped(tmp_path: Path) -> None:
++    archive = tmp_path / "archive"
++    (archive / "builds").mkdir(parents=True)
++    (archive / "builds" / "broken.json").write_text("{not json")
++
++    build_id, _ = _archive(_build(tmp_path, "dist", {"a-1.js": "a"}), archive, now=0.0)
++
++    assert [p.stem for p in (archive / "builds").iterdir()] == [build_id]
++
++
++@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs POSIX permissions")
++def test_unwritable_archive_turns_itself_off(
++    tmp_path: Path, caplog: pytest.LogCaptureFixture
++) -> None:
++    dist = _build(tmp_path, "dist", {"index-A1.js": "entry"})
++    locked = tmp_path / "locked"
++    locked.mkdir()
++    locked.chmod(0o500)
++    try:
++        _, served = _archive(dist, locked / "archive", now=0.0)
++    finally:
++        locked.chmod(0o700)
++
++    assert served is None
++    assert "serving the current build only" in caplog.text
+diff --git a/web/src/lib/capabilities.test.ts b/web/src/lib/capabilities.test.ts
+index a57e634a8c92ce85fdb0acfc93c50782b70f4382..2b5631b12b39f0940a9eae216026fdf78a1793b9 100644
+--- a/web/src/lib/capabilities.test.ts
++++ b/web/src/lib/capabilities.test.ts
+@@ -250,6 +250,25 @@ describe("resolveServerInfo sandbox_providers", () => {
+   });
+ });
+ 
++describe("web build id", () => {
++  it("reads the served build and drops a malformed one", async () => {
++    expect((await probe({ web_build_id: "3f9a0c2b7d1e4a56" })).web_build_id).toBe(
++      "3f9a0c2b7d1e4a56",
++    );
++    vi.resetModules();
++    expect((await probe({ web_build_id: 7 })).web_build_id).toBeNull();
++  });
++
++  it("re-reads on refresh while the cached copy is fresh", async () => {
++    fetchMock.mockResolvedValueOnce(mockJsonResponse({ web_build_id: "old" }));
++    fetchMock.mockResolvedValueOnce(mockJsonResponse({ web_build_id: "new" }));
++    const { refreshServerInfo, resolveServerInfo } = await import("./capabilities");
++    expect((await resolveServerInfo()).web_build_id).toBe("old");
++    expect((await resolveServerInfo(true)).web_build_id).toBe("old");
++    expect((await refreshServerInfo()).web_build_id).toBe("new");
++  });
++});
++
+ describe("resolveServerInfo release features", () => {
+   it("keeps boolean feature values and drops malformed entries", async () => {
+     const parsed = await probe({
+diff --git a/web/src/lib/capabilities.ts b/web/src/lib/capabilities.ts
+index a238cb5755b4f7f58dd397194367e864eefce7ed..84254c606e7abc1493cb61b2465a561af564fc87 100644
+--- a/web/src/lib/capabilities.ts
++++ b/web/src/lib/capabilities.ts
+@@ -228,6 +228,8 @@ export interface ServerInfo {
+    * live server always reports it.
+    */
+   server_version: string | null;
++  /** The web UI build the server serves, e.g. ``"3f9a0c2b7d1e4a56"``; ``null`` when unknown. */
++  web_build_id?: string | null;
+   /**
+    * True when the server has a routing client configured — a server ``llm:``
+    * block, or a ``routing.provider=external`` block.
+@@ -646,6 +648,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
+   public_sharing_enabled: true,
+   public_sharing_max_level: "read",
+   server_version: null,
++  web_build_id: null,
+   smart_routing_enabled: false,
+   smart_routing_sources: { external: false, oss: false },
+   features: {},
+@@ -859,6 +862,11 @@ function parseProviderAutomationNotices(value: unknown): Record<string, string>
+ export async function resolveServerInfo(refreshIfStale = false): Promise<ServerInfo> {
+   if (cachedServerInfo !== null && (!refreshIfStale || Date.now() - serverInfoUpdatedAt < 300_000))
+     return cachedServerInfo;
++  return refreshServerInfo();
++}
++
++/** Re-read ``/v1/info`` whatever the cached copy's age, sharing a read already in flight. */
++export function refreshServerInfo(): Promise<ServerInfo> {
+   if (pendingServerInfo !== null) return pendingServerInfo;
+   pendingServerInfo = readServerInfo(0).then((info) => {
+     pendingServerInfo = null;
+@@ -918,6 +926,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
+         public_sharing_enabled: data.public_sharing_enabled !== false,
+         public_sharing_max_level: data.public_sharing_max_level === "edit" ? "edit" : "read",
+         server_version: typeof data.server_version === "string" ? data.server_version : null,
++        web_build_id: typeof data.web_build_id === "string" ? data.web_build_id : null,
+         smart_routing_enabled: smartRoutingEnabled,
+         smart_routing_sources: parseSmartRoutingSources(
+           data.smart_routing_sources,
+diff --git a/web/src/lib/sessionDrafts.test.ts b/web/src/lib/sessionDrafts.test.ts
+index b4e88ad17fd324b3def5b77658c00f36c75e09a9..376c27e11e9dedd2ddc82b3c8ca366033fb1f874 100644
+--- a/web/src/lib/sessionDrafts.test.ts
++++ b/web/src/lib/sessionDrafts.test.ts
+@@ -282,4 +282,27 @@ describe("session drafts", () => {
+     expect(result.current).toBe("");
+     expect(renders).toBe(before);
+   });
++
++  it("tells whether a reload would drop a draft", async () => {
++    const { hasUnsavedSessionDrafts, isSavedSessionDraftText, setSessionDraft } =
++      await import("./sessionDrafts");
++    setSessionDraft("a", { text: " half a\nthought ", files: [] });
++    expect(hasUnsavedSessionDrafts()).toBe(false);
++    // Editors lay out line breaks their own way; a run of spacing is one space.
++    expect(isSavedSessionDraftText("half a thought")).toBe(true);
++    expect(isSavedSessionDraftText("something else")).toBe(false);
++
++    setSessionDraft("b", { text: "", files: [new File(["x"], "x.txt")] });
++    expect(hasUnsavedSessionDrafts()).toBe(true);
++  });
++
++  it("counts a draft storage refused as unsaved", async () => {
++    const { hasUnsavedSessionDrafts, setSessionDraft } = await import("./sessionDrafts");
++    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
++      throw new Error("Storage full");
++    });
++    setSessionDraft("a", { text: "kept in memory", files: [] });
++    vi.restoreAllMocks();
++    expect(hasUnsavedSessionDrafts()).toBe(true);
++  });
+ });
+diff --git a/web/src/lib/sessionDrafts.ts b/web/src/lib/sessionDrafts.ts
+index 9b11a20c0e4222b6e310f2c23b7142c5b5a27550..525270c2ce0e7a02102f6802d366194a50a0810a 100644
+--- a/web/src/lib/sessionDrafts.ts
++++ b/web/src/lib/sessionDrafts.ts
+@@ -15,6 +15,8 @@ type StoredDraft =
+   string | (ComposerDraft & { mentions?: TaggedMentions; reviewComments?: Comment[] });
+ 
+ const SESSION_DRAFTS_KEY = "omnigent.sessionDrafts";
++// Whether the latest write to storage failed, leaving drafts only in memory.
++let lastSaveFailed = false;
+ const listeners = new Set<() => void>();
+ const retiredDraftIds = new Set<string>();
+ // How many times this tab has written each id's draft, emptied ones included.
+@@ -86,8 +88,10 @@ function saveDraftsToStorage(): void {
+     } else {
+       window.sessionStorage.setItem(SESSION_DRAFTS_KEY, JSON.stringify(entries));
+     }
++    lastSaveFailed = false;
+   } catch {
+     // Storage full or unavailable — drafts still work in-memory.
++    lastSaveFailed = true;
+   }
+ }
+ 
+@@ -107,6 +111,24 @@ function notifyListeners(): void {
+   for (const listener of listeners) listener();
+ }
+ 
++/** Whether a draft holds what a reload would drop: attachments, or anything storage refused. */
++export function hasUnsavedSessionDrafts(): boolean {
++  if (lastSaveFailed) return true;
++  for (const draft of sessionDrafts.values()) if (draft.files.length > 0) return true;
++  return false;
++}
++
++// Editors lay out line breaks their own way; any run of spacing counts as one space.
++const normalSpacing = (text: string) => text.replace(/\s+/g, " ").trim();
++
++/** Whether *text* is a draft saved in this tab's storage, so a reload brings it back. */
++export function isSavedSessionDraftText(text: string): boolean {
++  const wanted = normalSpacing(text);
++  for (const draft of loadDraftsFromStorage().values())
++    if (normalSpacing(draft.text) === wanted) return true;
++  return false;
++}
++
+ export function getSessionDraft(conversationId: string): SessionDraft | undefined {
+   return sessionDrafts.get(conversationId);
+ }
+diff --git a/web/src/lib/versionReload.test.ts b/web/src/lib/versionReload.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c53f8334c6f240b9e0940841ea551d655894410
+--- /dev/null
++++ b/web/src/lib/versionReload.test.ts
+@@ -0,0 +1,403 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import type { ServerInfo } from "./capabilities";
++
++const server = vi.hoisted(() => ({
++  build: "old" as string | null,
++  up: true,
++  cached: null as { web_build_id: string | null } | null,
++  listeners: new Set<(info: ServerInfo) => void>(),
++  reads: 0,
++  shareNext: false,
++  inFlight: null as Promise<unknown> | null,
++}));
++
++vi.mock("./capabilities", () => ({
++  getCachedServerInfo: () => server.cached,
++  subscribeServerInfo: (listener: (info: ServerInfo) => void) => {
++    server.listeners.add(listener);
++    return () => server.listeners.delete(listener);
++  },
++  refreshServerInfo: async () => {
++    if (server.inFlight) return server.inFlight;
++    server.reads += 1;
++    // Failed reads keep the old copy and notify no one, like the real cache.
++    if (!server.up) return server.cached;
++    server.cached = { web_build_id: server.build };
++    // Listeners run before the shared read settles, as in capabilities.ts.
++    const settled = Promise.resolve(server.cached);
++    if (server.shareNext) server.inFlight = settled;
++    for (const listener of server.listeners) listener(server.cached as ServerInfo);
++    server.inFlight = null;
++    server.shareNext = false;
++    return settled;
++  },
++}));
++
++const toasts = vi.hoisted(() => ({ show: vi.fn(), dismiss: vi.fn() }));
++vi.mock("sonner", () => ({ toast: Object.assign(toasts.show, { dismiss: toasts.dismiss }) }));
++
++import { registerPendingWork, resetPendingWork } from "./pendingWork";
++import {
++  RECONNECT_JITTER_MS,
++  VERSION_CHECK_GAP_MS,
++  checkServerVersion,
++  startVersionReload,
++} from "./versionReload";
++
++const TARGETS_KEY = "omnigent:version-reload-targets";
++const reload = vi.fn();
++const page = { unsavedInput: false };
++let connection: ((connected: boolean) => void) | null = null;
++let stop: () => void = () => {};
++
++function start(loadedBuild: string | null = "old") {
++  document.head.querySelector('meta[name="omnigent-web-build"]')?.remove();
++  if (loadedBuild !== null) {
++    const meta = document.createElement("meta");
++    meta.name = "omnigent-web-build";
++    meta.content = loadedBuild;
++    document.head.append(meta);
++  }
++  stop = startVersionReload({
++    hasUnsavedInput: () => page.unsavedInput,
++    subscribeConnection: (listener) => {
++      connection = listener;
++      return () => {
++        connection = null;
++      };
++    },
++  });
++}
++
++function setVisibility(state: DocumentVisibilityState) {
++  Object.defineProperty(document, "visibilityState", { configurable: true, value: state });
++  document.dispatchEvent(new Event("visibilitychange"));
++}
++
++/** The server moves to a new build and this tab hears about it. */
++async function upgradeServer(build = "new") {
++  server.build = build;
++  checkServerVersion(true);
++  await vi.advanceTimersByTimeAsync(0);
++}
++
++/** The user switches away; any confirm read settles. */
++async function hideTab() {
++  setVisibility("hidden");
++  await vi.advanceTimersByTimeAsync(0);
++}
++
++function typeInto(field: HTMLElement, text: string) {
++  if (field instanceof HTMLTextAreaElement || field instanceof HTMLInputElement) field.value = text;
++  else field.textContent = text;
++  field.dispatchEvent(new Event("input", { bubbles: true }));
++}
++
++beforeEach(() => {
++  vi.useFakeTimers();
++  vi.setSystemTime(1_000_000);
++  server.build = "old";
++  server.up = true;
++  server.cached = { web_build_id: "old" };
++  server.listeners.clear();
++  server.reads = 0;
++  server.shareNext = false;
++  server.inFlight = null;
++  page.unsavedInput = false;
++  resetPendingWork();
++  reload.mockReset();
++  toasts.show.mockReset();
++  toasts.dismiss.mockReset();
++  vi.stubGlobal("location", { reload });
++  Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
++  sessionStorage.clear();
++});
++
++afterEach(() => {
++  stop();
++  document.body.replaceChildren();
++  vi.unstubAllGlobals();
++  vi.useRealTimers();
++  vi.restoreAllMocks();
++});
++
++describe("version reload", () => {
++  it("waits for the tab to be hidden, offering a Reload button meanwhile", async () => {
++    start();
++    await upgradeServer();
++
++    expect(reload).not.toHaveBeenCalled();
++    expect(toasts.show).toHaveBeenCalledTimes(1);
++    expect(toasts.show.mock.calls[0][1].action.label).toBe("Reload");
++
++    await hideTab();
++    expect(reload).toHaveBeenCalledTimes(1);
++    expect(JSON.parse(sessionStorage.getItem(TARGETS_KEY) ?? "[]")).toEqual(["new"]);
++  });
++
++  it("reloads from the button on request, asking first if input would be lost", async () => {
++    start();
++    await upgradeServer();
++    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
++    page.unsavedInput = true;
++
++    toasts.show.mock.calls[0][1].action.onClick();
++    expect(confirm).toHaveBeenCalledTimes(1);
++    expect(reload).not.toHaveBeenCalled();
++
++    page.unsavedInput = false;
++    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
++      throw new Error("quota");
++    });
++    toasts.show.mock.calls[0][1].action.onClick();
++    expect(confirm).toHaveBeenCalledTimes(1);
++    expect(reload).toHaveBeenCalledTimes(1);
++  });
++
++  it("reloads at once when the change is seen while hidden", async () => {
++    start();
++    setVisibility("hidden");
++    await upgradeServer();
++
++    expect(reload).toHaveBeenCalledTimes(1);
++    expect(toasts.show).not.toHaveBeenCalled();
++  });
++
++  it("takes the answer that revealed the change as confirmation", async () => {
++    start();
++    setVisibility("hidden");
++    // Like the real cache, a refresh while that read is in flight shares it.
++    server.shareNext = true;
++    await upgradeServer();
++
++    expect(reload).toHaveBeenCalledTimes(1);
++  });
++
++  it("does nothing while the build is unchanged or the shell names none", async () => {
++    start();
++    await upgradeServer("old");
++    await hideTab();
++    expect(reload).not.toHaveBeenCalled();
++    stop();
++
++    start(null);
++    await upgradeServer("new");
++    await hideTab();
++    expect(reload).not.toHaveBeenCalled();
++    expect(toasts.show).not.toHaveBeenCalled();
++  });
++
++  it("holds while something unsaved would be lost, then reloads on a later hide", async () => {
++    start();
++    await upgradeServer();
++    page.unsavedInput = true;
++
++    await hideTab();
++    expect(reload).not.toHaveBeenCalled();
++
++    setVisibility("visible");
++    page.unsavedInput = false;
++    await hideTab();
++    expect(reload).toHaveBeenCalledTimes(1);
++  });
++
++  it("holds for text typed into a field, but not for a saved composer draft", async () => {
++    start();
++    await upgradeServer();
++    const composer = document.createElement("div");
++    composer.dataset.composerEngine = "codemirror";
++    const editor = document.createElement("div");
++    editor.setAttribute("contenteditable", "true");
++    composer.append(editor);
++    const rename = document.createElement("input");
++    document.body.append(composer, rename);
++
++    typeInto(rename, "new title");
++    await hideTab();
++    expect(reload).not.toHaveBeenCalled();
++
++    // A new session's composer: its text is in no saved draft.
++    rename.remove();
++    typeInto(editor, "half a\nthought");
++    setVisibility("visible");
++    await hideTab();
++    expect(reload).not.toHaveBeenCalled();
++
++    sessionStorage.setItem("omnigent.sessionDrafts", JSON.stringify({ s1: "half a thought" }));
++    setVisibility("visible");
++    await hideTab();
++    expect(reload).toHaveBeenCalledTimes(1);
++  });
++
++  it("reads a multi-line CodeMirror draft line by line", async () => {
++    start();
++    await upgradeServer();
++    const composer = document.createElement("div");
++    composer.dataset.composerEngine = "codemirror";
++    const editor = document.createElement("div");
++    editor.setAttribute("contenteditable", "true");
++    for (const text of ["first line", "second line"]) {
++      const line = document.createElement("div");
++      line.className = "cm-line";
++      line.textContent = text;
++      editor.append(line);
++    }
++    composer.append(editor);
++    document.body.append(composer);
++    editor.dispatchEvent(new Event("input", { bubbles: true }));
++    sessionStorage.setItem(
++      "omnigent.sessionDrafts",
++      JSON.stringify({ s1: "first line\nsecond line" }),
++    );
++
++    await hideTab();
++    expect(reload).toHaveBeenCalledTimes(1);
++    composer.remove();
++  });
++
++  it("holds for registered pending work", async () => {
++    start();
++    await upgradeServer();
++    const release = registerPendingWork({ kind: "file", name: "notes.md" });
++
++    await hideTab();
++    expect(reload).not.toHaveBeenCalled();
++
++    release();
++    setVisibility("visible");
++    await hideTab();
++    expect(reload).toHaveBeenCalledTimes(1);
++  });
++
++  it("ignores a checkbox and an emptied field", async () => {
++    start();
++    await upgradeServer();
++    const checkbox = document.createElement("input");
++    checkbox.type = "checkbox";
++    const search = document.createElement("textarea");
++    document.body.append(checkbox, search);
++    typeInto(checkbox, "on");
++    typeInto(search, "");
++
++    await hideTab();
++    expect(reload).toHaveBeenCalledTimes(1);
++  });
++
++  it("reloads only onto a server that answers now", async () => {
++    start();
++    await upgradeServer();
++    // The cache still says "new", but the server is down.
++    server.up = false;
++
++    await hideTab();
++    expect(reload).not.toHaveBeenCalled();
++
++    server.up = true;
++    setVisibility("visible");
++    await hideTab();
++    expect(reload).toHaveBeenCalledTimes(1);
++  });
++
++  it("shows the notice on return when unsaved input held a hidden reload", async () => {
++    start();
++    setVisibility("hidden");
++    page.unsavedInput = true;
++    await upgradeServer();
++    expect(toasts.show).not.toHaveBeenCalled();
++
++    setVisibility("visible");
++    expect(toasts.show).toHaveBeenCalledTimes(1);
++  });
++
++  it("reloads at most once per build, so replicas on mixed builds can't loop", async () => {
++    sessionStorage.setItem(TARGETS_KEY, JSON.stringify(["new"]));
++    start();
++    await upgradeServer();
++    await hideTab();
++
++    expect(reload).not.toHaveBeenCalled();
++    // A reload that landed on a stale replica's shell still offers the button.
++    expect(toasts.show).toHaveBeenCalledWith(
++      "A new version is available",
++      expect.objectContaining({ description: "Reload to use it." }),
++    );
++  });
++
++  it("holds while focus is inside a frame, and after the user has used one", async () => {
++    const frame = document.createElement("iframe");
++    document.body.append(frame);
++    frame.focus();
++    start();
++    await upgradeServer();
++    await hideTab();
++    expect(reload).not.toHaveBeenCalled();
++
++    window.dispatchEvent(new Event("blur"));
++    await vi.advanceTimersByTimeAsync(0);
++    frame.blur();
++    setVisibility("visible");
++    await hideTab();
++    expect(reload).not.toHaveBeenCalled();
++    frame.remove();
++
++    // Back on the page, the notice no longer promises an automatic reload.
++    server.build = "newer";
++    setVisibility("visible");
++    checkServerVersion(true);
++    await vi.advanceTimersByTimeAsync(0);
++    expect(toasts.show).toHaveBeenLastCalledWith(
++      "A new version is available",
++      expect.objectContaining({ description: "Reload to use it." }),
++    );
++  });
++
++  it("never reloads when sessionStorage can't record the reload", async () => {
++    start();
++    await upgradeServer();
++    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
++      throw new Error("quota");
++    });
++
++    await hideTab();
++    expect(reload).not.toHaveBeenCalled();
++  });
++
++  it("offers only the button when sessionStorage can't be read", async () => {
++    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
++      throw new Error("blocked");
++    });
++    start();
++    await upgradeServer();
++    expect(toasts.show).toHaveBeenCalledTimes(1);
++
++    await hideTab();
++    expect(reload).not.toHaveBeenCalled();
++  });
++
++  it("checks after a reconnect and when the tab is shown, at most every gap", async () => {
++    start();
++    connection?.(true);
++    connection?.(false);
++    connection?.(true);
++    await vi.advanceTimersByTimeAsync(RECONNECT_JITTER_MS);
++    expect(server.reads).toBe(1);
++
++    setVisibility("visible");
++    await vi.advanceTimersByTimeAsync(0);
++    expect(server.reads).toBe(1);
++    vi.advanceTimersByTime(VERSION_CHECK_GAP_MS);
++    setVisibility("visible");
++    await vi.advanceTimersByTimeAsync(0);
++    expect(server.reads).toBe(2);
++  });
++
++  it("drops the notice when the server goes back to the loaded build", async () => {
++    start();
++    await upgradeServer();
++    await upgradeServer("old");
++
++    expect(toasts.dismiss).toHaveBeenCalled();
++    await hideTab();
++    expect(reload).not.toHaveBeenCalled();
++  });
++});
+diff --git a/web/src/lib/versionReload.ts b/web/src/lib/versionReload.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..fad70e49569da20f1305a55d7ed034ad2fa20e7b
+--- /dev/null
++++ b/web/src/lib/versionReload.ts
+@@ -0,0 +1,259 @@
++import { toast } from "sonner";
++import { getCachedServerInfo, refreshServerInfo, subscribeServerInfo } from "./capabilities";
++import { pendingWorkItems } from "./pendingWork";
++import { isSavedSessionDraftText } from "./sessionDrafts";
++
++/**
++ * Move an open page onto a new web build while the user is away from it.
++ *
++ * The shell names the build it came from (`<meta name="omnigent-web-build">`) and
++ * `/v1/info` names the one the server serves now. When they differ, the page offers a
++ * Reload button and reloads by itself the next time the tab is hidden with nothing unsaved.
++ */
++
++const RELOAD_TARGETS_KEY = "omnigent:version-reload-targets";
++const NOTICE_ID = "omnigent-version-reload";
++/** Visibility checks closer together than this are skipped. */
++export const VERSION_CHECK_GAP_MS = 30_000;
++/** Reconnect checks spread over this window, so tabs reconnecting together don't ask at once. */
++export const RECONNECT_JITTER_MS = 3_000;
++/** How long the read confirming the new build may take before the reload is skipped. */
++export const VERSION_READ_TIMEOUT_MS = 5_000;
++
++const TEXT_INPUT_TYPES = new Set(["text", "search", "email", "url", "tel", "password", "number"]);
++
++export interface VersionReloadOptions {
++  /** Whether a reload would drop input kept only in memory: drafts, attachments, sends. */
++  hasUnsavedInput: () => boolean;
++  /** Reports the live-updates connection; a reconnect triggers a check. */
++  subscribeConnection?: (listener: (connected: boolean) => void) => () => void;
++}
++
++let options: VersionReloadOptions | null = null;
++let loadedBuild: string | null = null;
++let pendingBuild: string | null = null;
++let noticeShownFor: string | null = null;
++let answers = 0;
++let reloading = false;
++let lastCheckAt = Number.NEGATIVE_INFINITY;
++let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
++let typedFields = new Set<Element>();
++// Input inside an embedded frame is invisible from here, so using one holds the automatic reload.
++let usedFrame = false;
++
++/** Builds this tab already reloaded for, or `null` when the record can't be read. */
++function reloadTargets(): string[] | null {
++  try {
++    const stored: unknown = JSON.parse(sessionStorage.getItem(RELOAD_TARGETS_KEY) ?? "[]");
++    return Array.isArray(stored) ? stored.filter((v) => typeof v === "string") : [];
++  } catch {
++    return null;
++  }
++}
++
++/** Record *target* so this tab never reloads for it again; false if that can't be recorded. */
++function recordTarget(target: string): boolean {
++  const targets = reloadTargets();
++  if (targets === null || targets.includes(target)) return false;
++  try {
++    sessionStorage.setItem(RELOAD_TARGETS_KEY, JSON.stringify([...targets, target]));
++    return true;
++  } catch {
++    return false;
++  }
++}
++
++function noteTyping(event: Event): void {
++  if (event.target instanceof Element) typedFields.add(event.target);
++}
++
++function noteFrameFocus(): void {
++  // Focus moving into a frame blurs this window; the frame is the active element by then.
++  setTimeout(() => {
++    if (document.activeElement instanceof HTMLIFrameElement) usedFrame = true;
++  }, 0);
++}
++
++function typedText(field: Element): string {
++  if (field instanceof HTMLTextAreaElement) return field.value;
++  if (field instanceof HTMLInputElement) return TEXT_INPUT_TYPES.has(field.type) ? field.value : "";
++  if (!field.closest('[contenteditable]:not([contenteditable="false"])')) return "";
++  // CodeMirror keeps one element per line and draws its placeholder inside the editor.
++  const lines = field.querySelectorAll(".cm-line");
++  const parts = lines.length > 0 ? Array.from(lines) : [field];
++  return parts
++    .map((part) => {
++      const placeholder = part.querySelector(".cm-placeholder")?.textContent ?? "";
++      return (part.textContent ?? "").replace(placeholder, "");
++    })
++    .join("\n");
++}
++
++/** Whether a field the user typed into still holds text the reloaded page wouldn't restore. */
++function hasTypedText(): boolean {
++  for (const field of typedFields) {
++    if (!field.isConnected) {
++      typedFields.delete(field);
++      continue;
++    }
++    const text = typedText(field);
++    if (!text.trim()) continue;
++    // A session composer's text is saved as a draft that the reloaded page restores.
++    if (field.closest("[data-composer-engine]") && isSavedSessionDraftText(text)) continue;
++    return true;
++  }
++  return false;
++}
++
++/** Whether reloading now would lose something the user entered. */
++export function hasUnsavedWork(): boolean {
++  if (!options) return false;
++  return (
++    options.hasUnsavedInput() ||
++    pendingWorkItems().length > 0 ||
++    hasTypedText() ||
++    usedFrame ||
++    document.activeElement instanceof HTMLIFrameElement
++  );
++}
++
++/** Reload while hidden; `answered` says the server named the new build just now. */
++async function reloadWhileHidden(answered = false): Promise<void> {
++  if (reloading || pendingBuild === null || !navigator.onLine || hasUnsavedWork()) return;
++  if (!canReloadAutomatically(pendingBuild)) return;
++  // Reload only onto a server that answers with the new build now, so the page lands on it.
++  if (!answered) {
++    const answersBefore = answers;
++    let timer: ReturnType<typeof setTimeout> | undefined;
++    const timeout = new Promise<void>((resolve) => {
++      timer = setTimeout(resolve, VERSION_READ_TIMEOUT_MS);
++    });
++    await Promise.race([refreshServerInfo().catch(() => undefined), timeout]);
++    clearTimeout(timer);
++    if (answers === answersBefore) return;
++  }
++  const target = pendingBuild;
++  if (target === null || reloading) return;
++  if (document.visibilityState !== "hidden" || hasUnsavedWork()) return;
++  if (!recordTarget(target)) return;
++  reloading = true;
++  location.reload();
++}
++
++function reloadOnRequest(): void {
++  if (hasUnsavedWork() && !window.confirm("Reload now? Unsaved input on this page will be lost."))
++    return;
++  // A click can't loop, so it reloads even when the record can't be written.
++  if (pendingBuild !== null) recordTarget(pendingBuild);
++  reloading = true;
++  location.reload();
++}
++
++/** Whether this tab may still reload onto *build* by itself. */
++function canReloadAutomatically(build: string): boolean {
++  return !usedFrame && !(reloadTargets()?.includes(build) ?? true);
++}
++
++function showNotice(): void {
++  if (pendingBuild === null || noticeShownFor === pendingBuild) return;
++  noticeShownFor = pendingBuild;
++  toast("A new version is available", {
++    id: NOTICE_ID,
++    description: canReloadAutomatically(pendingBuild)
++      ? "It loads the next time you leave this tab with nothing unsaved."
++      : "Reload to use it.",
++    duration: Infinity,
++    closeButton: true,
++    action: { label: "Reload", onClick: reloadOnRequest },
++  });
++}
++
++/** Take the server's build; `answered` when it comes from a read that just succeeded. */
++function noteBuild(build: string | null | undefined, answered: boolean): void {
++  if (!options || !build) return;
++  answers += 1;
++  // A build this tab already reloaded for still gets the notice, just no automatic reload.
++  if (build === loadedBuild) {
++    pendingBuild = null;
++    noticeShownFor = null;
++    toast.dismiss(NOTICE_ID);
++    return;
++  }
++  if (build === pendingBuild) return;
++  pendingBuild = build;
++  if (document.visibilityState === "hidden") void reloadWhileHidden(answered);
++  else showNotice();
++}
++
++/** Ask the server which build it serves; `force` skips the gap between visibility checks. */
++export function checkServerVersion(force = false): void {
++  if (!options) return;
++  const now = Date.now();
++  if (!force && now - lastCheckAt < VERSION_CHECK_GAP_MS) return;
++  lastCheckAt = now;
++  void refreshServerInfo().catch(() => undefined);
++}
++
++function onVisibilityChange(): void {
++  if (document.visibilityState === "hidden") {
++    void reloadWhileHidden();
++    return;
++  }
++  // A change seen while hidden, but held by unsaved input, still gets its notice.
++  showNotice();
++  checkServerVersion();
++}
++
++/**
++ * Watch for a new web build and reload onto it while the tab is hidden. A page whose shell
++ * names no build (an embedding, the dev server) never reloads.
++ *
++ * @returns Stops watching.
++ */
++export function startVersionReload(watchOptions: VersionReloadOptions): () => void {
++  loadedBuild =
++    document.querySelector<HTMLMetaElement>('meta[name="omnigent-web-build"]')?.content || null;
++  if (loadedBuild === null) return () => {};
++  options = watchOptions;
++  noteBuild(getCachedServerInfo()?.web_build_id, false);
++  const unsubscribeInfo = subscribeServerInfo((info) => noteBuild(info.web_build_id, true));
++  let wasConnected = false;
++  let disconnected = false;
++  const unsubscribeConnection = watchOptions.subscribeConnection?.((connected) => {
++    if (!connected) {
++      disconnected = wasConnected;
++      return;
++    }
++    wasConnected = true;
++    // An upgrade restarts the server, so a reconnect is when a new build shows up.
++    if (disconnected && reconnectTimer === null) {
++      reconnectTimer = setTimeout(() => {
++        reconnectTimer = null;
++        checkServerVersion(true);
++      }, Math.random() * RECONNECT_JITTER_MS);
++    }
++    disconnected = false;
++  });
++  document.addEventListener("input", noteTyping, true);
++  window.addEventListener("blur", noteFrameFocus);
++  document.addEventListener("visibilitychange", onVisibilityChange);
++  return () => {
++    unsubscribeInfo();
++    unsubscribeConnection?.();
++    document.removeEventListener("input", noteTyping, true);
++    window.removeEventListener("blur", noteFrameFocus);
++    document.removeEventListener("visibilitychange", onVisibilityChange);
++    if (reconnectTimer !== null) clearTimeout(reconnectTimer);
++    toast.dismiss(NOTICE_ID);
++    reconnectTimer = null;
++    options = null;
++    loadedBuild = null;
++    pendingBuild = null;
++    noticeShownFor = null;
++    answers = 0;
++    reloading = false;
++    lastCheckAt = Number.NEGATIVE_INFINITY;
++    typedFields = new Set();
++    usedFrame = false;
++  };
++}
+diff --git a/web/src/main.tsx b/web/src/main.tsx
+index 79808cf4fef5af58d88f5438b13ba41d245048ea..ac094ec64d5516bf1f9bdafeb41a2ade7fc6635f 100644
+--- a/web/src/main.tsx
++++ b/web/src/main.tsx
+@@ -36,7 +36,12 @@ import {
+ import { migrateLegacyProjectFolderPagination } from "./lib/projectFolderPaginationPreferences";
+ import { applyThemePalette, readThemePalette } from "./lib/themePalette";
+ import { applyCustomTheme, readCustomTheme } from "./lib/customTheme";
+-import { initChatStore } from "./store/chatStore";
++import { hasSendInFlight, initChatStore, useChatStore } from "./store/chatStore";
++import { conversationRegistry } from "./store/conversationRegistry";
++import { landingDraftsHoldInput } from "./shell/landingDrafts";
++import { sessionUpdatesSocket } from "./lib/sessionUpdatesSocket";
++import { startVersionReload } from "./lib/versionReload";
++import { hasUnsavedSessionDrafts } from "./lib/sessionDrafts";
+ import { followThemePaletteChanges } from "./store/themePalette";
+ import "katex/dist/katex.min.css";
+ import "streamdown/styles.css";
+@@ -132,6 +137,28 @@ followThemePaletteChanges();
+ // something on screen.
+ const bootServerInfo = createBootServerInfo(resolveServerInfo());
+ 
++// After an upgrade, reload onto the new build while the tab is hidden and nothing is unsaved.
++startVersionReload({
++  hasUnsavedInput: () => {
++    const chat = useChatStore.getState();
++    const conversations = [chat, ...conversationRegistry.all().map((entry) => entry.getState())];
++    return (
++      hasUnsavedSessionDrafts() ||
++      landingDraftsHoldInput() ||
++      chat.queuedMessages.length > 0 ||
++      hasSendInFlight() ||
++      // Sent but not yet taken by the session, or an upload that failed before sending.
++      conversations.some((s) => s.pendingUserMessages.length > 0 || s.failedUploads.length > 0) ||
++      Object.values(chat.sideChatComposers).some(
++        (draft) => draft.text.trim() || draft.files.length || draft.quotes?.length,
++      ) ||
++      Object.values(chat.sideChatDrafts).some((text) => text.trim())
++    );
++  },
++  subscribeConnection: (listener) =>
++    sessionUpdatesSocket.subscribeStatus(() => listener(sessionUpdatesSocket.isConnected())),
++});
++
+ // Same 1.5s safety net for the identity probe: a hung /v1/me must not
+ // deadlock first paint. On timeout we render anyway and the app degrades
+ // exactly as it did before this gate existed.
+diff --git a/web/src/shell/NewChatDialog.tsx b/web/src/shell/NewChatDialog.tsx
+index a6a7d2b345036c499c53787dff3d6a57c88158fb..4a3a446f2badbd04e8dc358dc6a388d048f2db96 100644
+--- a/web/src/shell/NewChatDialog.tsx
++++ b/web/src/shell/NewChatDialog.tsx
+@@ -4,7 +4,7 @@ import {
+   removeNestedSessionDraft,
+ } from "@/lib/nestedSessionDrafts";
+ import { PROMPT_APPEND_PARAM, SPACE_START_PARAM } from "@/spaces/host/spacePages";
+-import { landingDrafts } from "./landingDrafts";
++import { landingDrafts, liveLandingDrafts } from "./landingDrafts";
+ import { useSiblingSessionDestinations } from "@/hooks/useSharing";
+ import { useLoadedConversations } from "@/hooks/useSidebarData";
+ import { useStableCallback } from "@/hooks/useStableCallback";
+@@ -3354,6 +3354,12 @@ function NewChatLandingContent({
+     };
+   }, [draftState, siblingSourceId]);
+ 
++  useEffect(() => {
++    const read = () => draftRef.current;
++    liveLandingDrafts.add(read);
++    return () => void liveLandingDrafts.delete(read);
++  }, []);
++
+   const { recent, addRecent } = useRecentWorkspaces(selectedHostId);
+   const { addRecentHarness } = useRecentHarnesses();
+ 
+diff --git a/web/src/shell/landingDrafts.test.ts b/web/src/shell/landingDrafts.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c824e282114580846b50d1b65eb36a2de7ff34b3
+--- /dev/null
++++ b/web/src/shell/landingDrafts.test.ts
+@@ -0,0 +1,25 @@
++import { afterEach, describe, expect, it } from "vitest";
++import type { LandingDraft } from "./NewChatDialog";
++import { landingDrafts, landingDraftsHoldInput, liveLandingDrafts } from "./landingDrafts";
++
++const draft = (message: string, files: File[] = []) => ({ message, files }) as LandingDraft;
++
++afterEach(() => {
++  landingDrafts.clear();
++  liveLandingDrafts.clear();
++});
++
++describe("landingDraftsHoldInput", () => {
++  it("counts parked and on-screen drafts with text or files", () => {
++    expect(landingDraftsHoldInput()).toBe(false);
++    landingDrafts.set(null, { draft: draft("  "), revision: 1 });
++    expect(landingDraftsHoldInput()).toBe(false);
++
++    landingDrafts.set("source", { draft: draft("", [new File(["x"], "x.txt")]), revision: 1 });
++    expect(landingDraftsHoldInput()).toBe(true);
++
++    landingDrafts.clear();
++    liveLandingDrafts.add(() => draft("typed"));
++    expect(landingDraftsHoldInput()).toBe(true);
++  });
++});
+diff --git a/web/src/shell/landingDrafts.ts b/web/src/shell/landingDrafts.ts
+index c150ec0bfda1f1db84a0712cae11ab9aee167703..a571292d2c38b0bfab12b2694359e05e9f7897d0 100644
+--- a/web/src/shell/landingDrafts.ts
++++ b/web/src/shell/landingDrafts.ts
+@@ -1,4 +1,4 @@
+-import type { LandingDraftState } from "./NewChatDialog";
++import type { LandingDraft, LandingDraftState } from "./NewChatDialog";
+ 
+ /**
+  * New session's parked drafts, one slot per source session (`null` for New session without
+@@ -6,6 +6,18 @@ import type { LandingDraftState } from "./NewChatDialog";
+  */
+ export const landingDrafts = new Map<string | null, LandingDraftState>();
+ 
++/** Readers of the New session drafts on screen, which are parked only when they unmount. */
++export const liveLandingDrafts = new Set<() => LandingDraft>();
++
++/** Whether a New session draft, parked or on screen, holds text or files a reload would drop. */
++export function landingDraftsHoldInput(): boolean {
++  const drafts = [
++    ...[...landingDrafts.values()].map((state) => state.draft),
++    ...[...liveLandingDrafts].map((read) => read()),
++  ];
++  return drafts.some((draft) => !!draft && (draft.message.trim() !== "" || draft.files.length > 0));
++}
++
+ /**
+  * Whether New session's draft (the one without a source session) holds text a link from the
+  * `spaceId` space put there, edited or not. A later request from that space can add to it
+diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
+index b1fb3e38a13d15fa452b5b1151173b88062b4c20..4e09a2bf17fd6033256e98bcadee9caf7690653c 100644
+--- a/web/src/store/chatStore.ts
++++ b/web/src/store/chatStore.ts
+@@ -2111,7 +2111,12 @@ function enterSendChain(conversationId: string | null): {
+   const priorSend = chain.tail;
+   let releaseSend: () => void = () => {};
+   const slot = new Promise<void>((resolve) => {
+-    releaseSend = resolve;
++    const inFlight = Symbol("send");
++    sendsInFlight.add(inFlight);
++    releaseSend = () => {
++      sendsInFlight.delete(inFlight);
++      resolve();
++    };
+   });
+   // Everything entering after us waits on our slot, so the chain stays a strict
+   // FIFO of submission order.
+@@ -2191,6 +2196,14 @@ const workspaceInvalidationTimers = new Map<string, ReturnType<typeof setTimeout
+ // every re-queue. Cooldown paces retries to roughly the sidebar poll cadence.
+ const BACKGROUND_FLUSH_COOLDOWN_MS = 5_000;
+ const backgroundFlushInFlight = new Set<string>();
++
++// Sends between entering their chain and settling: uploading, posting, or waiting their turn.
++const sendsInFlight = new Set<symbol>();
++
++/** Whether a message is being uploaded or posted, or waits behind one that is. */
++export function hasSendInFlight(): boolean {
++  return sendsInFlight.size > 0 || backgroundFlushInFlight.size > 0;
++}
+ const backgroundFlushCooldownUntil = new Map<string, number>();
+ 
+ // Remembers each File's successful upload so a retry reuses the server-assigned
+@@ -2463,6 +2476,7 @@ export function initChatStore(client: QueryClient): void {
+   // the next one (production calls this once at boot; tests call it per case).
+   // The send latch is per-conversation state now, cleared with the registry above.
+   sendChains.clear();
++  sendsInFlight.clear();
+   startupReads.clear();
+   queryClient = client;
+   unsubscribeSettingsMutations = client.getMutationCache().subscribe((event) => {

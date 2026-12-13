@@ -649,6 +649,7 @@ request carries it, and the series holds a copy until it merges).
 | `sidebar-updated-filter` | A sidebar filter for sessions updated in the last 24 hours, 3, 7 or 30 days, with a chip while it is on. | proposed |
 | `sidebar-sticky-toolbar` | The sidebar's filter, Select sessions and bulk-action bar stay in view while the session list scrolls. | proposed |
 | `relay-drain-before-wait` | On macOS a terminal's program-status relay exits with its terminal instead of staying behind with its child: it drains the PTY during the grace period, closes it after the SIGKILL and before waiting, and waits at most 2 s. | proposed (issue [#14232](https://github.com/omnigent-ai/omnigent/issues/14232); the bounded wait follows [#14233](https://github.com/omnigent-ai/omnigent/pull/14233), not ours, open) |
+| `web-reload-on-version-change` | With an asset archive directory set, the server keeps earlier web builds' hashed assets so a tab left open across an upgrade still loads its panels; the page reloads onto the new build only while the tab is hidden and nothing is unsaved, at most once per build. | proposed |
 
 ### Parked series
 
