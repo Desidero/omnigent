@@ -1,7 +1,7 @@
 # open-items-links-compact
 
 Needs: chat-item-labels
-Covers: 70812aa5005fce0d
+Covers: 95ec4dc2c6fb081a
 
 The Open items bar of `chat-item-labels` becomes a compact button in the
 session header, beside Agent info, with the number of open items as a badge;
@@ -22,7 +22,7 @@ meant to be tried and revised.
 
 - In a session with the header, the open items open from one header button whose badge counts the items that are open: not closed, not dismissed, not a link label. The pinned bar is not shown there. A transcript shown without the session header keeps the bar.
 - The panel holds the same tracker as the bar (`OpenItemsPanel` in its `section` layout, not a copy): chips, titles, latest-reply grouping, Closed fold, dismiss and restore, each item's preview. It starts expanded, and "Show in conversation" closes the panel.
-- On a phone the panel is a sheet at the bottom of the screen and is not modal, so an item's preview can hand focus to the page behind it (which closes the sheet).
+- On a phone the panel is a sheet at the bottom of the screen and is not modal, so an item's preview can hand focus to the page behind it (which closes the sheet). While the iOS shell's keyboard is up the sheet stands on the keyboard rather than under it, and a field focused in the sheet is kept in view as the sheet moves and its height cap shrinks.
 - Links lists pinned links first, in the order pinned, then collected pages, newest mention first, one row per page, titled by the newest link text given, else by the words around a bare URL (a heading or bold title on its line or just above, or the last few words of the sentence before it), else by a short name; a row never shows the whole URL as its title, and nothing is fetched to name a link. Only agent messages are collected from; fenced code is skipped; each link opens the way a link in chat does.
 - Which links are collected is the list `SESSION_LINK_MATCHERS`; adding a kind is adding a matcher.
 - A link label is `L` and one to three digits. It is an ordinary item label (same parsing, numbering, chip and preview) that pins the first link in its own block, from the agent or the user, even while the transcript uses no other label. `~~[L1]~~` removes the pin and the collected row for the same page; a later plain `[L1]` restores it.
@@ -33,6 +33,7 @@ meant to be tried and revised.
 ## Key code
 
 - `web/src/components/chat/SessionItemsButton.tsx`: `SessionItemsButton`
+- `web/src/hooks/useSheetAboveKeyboard.ts`: `useSheetAboveKeyboard`
 - `web/src/shell/SessionItemsHeaderSlot.tsx`: `SessionItemsHeaderSlot`, `useSessionItemsHeaderHost`
 - `web/src/shell/ChatHeader.tsx`: `SessionItemsHeaderSlot`
 - `web/src/components/chat/OpenItemsPanel.tsx`: `trackedItems`, `useOpenItemCount`
