@@ -1,7 +1,7 @@
 # link-rules
 
 Needs: chat-item-labels
-Covers: 66f8eb8a8a1f9a97
+Covers: 1d02b7bab4c859a8
 
 Short references in chat messages (`BST-2135`, `PR #123`, `!123`,
 `owner/repo#123`, `session:<id>`) render as links, from rules each user sets in
@@ -33,7 +33,7 @@ already links; while any rule is on, the rules take the place of the built-in
 - Rules are one per-user shared preference (`link_rules`): the defaults apply until a list is saved, `GET /v1/link-rules` always answers, and on a server without shared preferences the defaults are read-only (`PUT` is 409). A stale `expected_version` is refused with 409 and stores no conflict, so a save from Settings or `sys_link_rules` never overwrites a newer list; `null` restores the defaults.
 - The server validates every rule on both write paths (`PUT /v1/link-rules` and the shared-preference operation) and answers 422 with the rule and field at fault: a raw regex stays in the subset Python and every supported browser parse alike, a `url` template has a fixed http(s) scheme and host before any placeholder, a `git` host is a bare host name. The web client runs the same checks again when it compiles a rule.
 - A stored rule of the old `github` kind reads as the GitHub `git` rule and is stored in the new form on the next write; input refuses it (`PUT /v1/link-rules` answers 422, `sys_link_rules` an error).
-- In the chat, rules link agent and user messages after item labels and file links, never inside links, inline code, code blocks or raw HTML, with every capture percent-encoded. `issue #123`, `PR #123` and the provider's `!123` link only through the `git` rule of the session's repository host; `owner/repo#123` links to GitHub in every session while the GitHub rule is on.
+- In the chat, rules link agent and user messages after item labels and file links, never inside links, inline code, code blocks, math or raw HTML, with every capture percent-encoded. A message re-renders when new rules or a new repository change what its text (outside code, math and links, escapes resolved, read through the same remark plugins that run before the rules) links, or rules turn on or off around a qualified pull request reference the built-in links parked, and only then (text too large to render as Markdown is never parsed for it), so a recompiled rule list does not remount every message in view; matchers compiled from different rules never share a cached markdown processor. `issue #123`, `PR #123` and the provider's `!123` link only through the `git` rule of the session's repository host; `owner/repo#123` links to GitHub in every session while the GitHub rule is on.
 - No `git` rule links a bare `#123`, on any provider, and none guesses a repository for it: with rules on or off it follows upstream's built-in links, to the one pull request the session links with that number, else text. The same holds for upstream's `PR 1234` form, written without `#`. A `url` rule that matches a bare `#123` still links it, and a qualified reference no rule links stays text while any rule is on.
 - Every `sys_link_rules` `add`, `update` and `remove` waits for the user's approval even when no other policy applies (`__ask_on_link_rule_change`); `list` is not gated, and `tool_groups.link_rules: false` removes the tool; the built-in proactive agent's bundle denies it with a `no_link_rules` policy instead, since released runners reject the group's name. The ask also applies in sessions that get upstream's scheduled-task check instead of its review.
 - Agents are told each enabled rule's syntax in one framework instruction, with the `issue #123` / `PR #123` sentence only when the workspace is a git checkout and no instruction when every rule is off. SDK harnesses get it per turn; native Claude and Codex get it at launch only.
@@ -43,7 +43,7 @@ already links; while any rule is on, the rules take the place of the built-in
 
 - `omnigent/link_rules.py`: `validate_link_rules`, `compile_pattern`, `check_url_template`, `DEFAULT_LINK_RULES`, `session_git_rule`, `git_reference_instruction`
 - `omnigent/server/routes/preferences.py`: `create_link_rules_router`, `LINK_RULES_PREFERENCE_KEY`
-- `web/src/lib/linkRules.ts`: `compileLinkRules`, `remarkLinkRules`, `findLinks`, `sessionGitRule`
+- `web/src/lib/linkRules.ts`: `compileLinkRules`, `remarkLinkRules`, `findLinks`, `linkSignature`, `sessionGitRule`
 - `omnigent/runner/tool_dispatch.py`: `_execute_link_rules_tool`, `_changed_link_rules` (the approval policy, ask_on_link_rule_change, is in the built-in safety policies)
 - `omnigent/runtime/prompt.py`: `link_rule_instructions`, `build_native_startup_instructions`, `is_git_checkout`
 - `omnigent/runner/pr_resource.py`: `workspace_git`, `WorkspaceGitCache`
