@@ -45,14 +45,20 @@ later holds add to it. When content above shrinks under a reader near the
 end, the browser clamps scrollTop to the new bottom before the hold runs;
 the hold gives that clamp back.
 
-While a touch scroll is moving (finger down, or momentum until 150 ms without
-a scroll event) a hold never writes scrollTop, which on iOS stops a fling dead
-or snaps a rubber band: it shifts the list with a negative top margin instead,
-which the virtualizer's offset accounts for, and folds the margin into
-scrollTop in one write once the pane has settled within its bounds (at
-once when the finger had stopped). Rows above shrinking mid-fling leave a
-positive margin, blank space above the first row, so near the top the
-margin is folded before the reader can scroll into it.
+While a touch scroll is moving (finger down, or momentum until 100 ms and a
+frame without a scroll event after the lift, since a fling's first scroll
+event can come after it) a hold never writes scrollTop, which on iOS stops a
+fling dead or snaps a rubber band: it shifts the list with a top margin
+instead, which the virtualizer's offset accounts for, and folds the margin
+into scrollTop in one write once the pane has settled within its bounds. A
+touch ends when its last finger lifts, also when a re-render removed the
+node it started on (whose touchend no longer reaches the document), and at
+the latest when a new lone finger lands. Within a viewport of the top the
+margin is folded before the reader reaches it: rows above that shrank leave
+blank space above the first row, rows above that grew hide that much of the
+list above the top. A margin that shrinks the list is not the reader
+reaching the end, so StickToBottom's lock, which re-engages on a shrink
+within 70 px of the end, stays released for a reader who had left it.
 
 Follow-tail at the bottom, the prepend lock release and synchronous page
 measurement, the mount-time restore and the native-find mode are unchanged.
@@ -66,10 +72,12 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
  .../chat/Transcript.scrollRestore.test.ts     | 104 +++
- web/src/components/chat/Transcript.tsx        | 593 +++++++++++++++---
- .../chat/Transcript.virtualList.test.tsx      | 193 ++++++
- .../chat/Transcript.windowing.test.tsx        | 327 +++++++++-
- 4 files changed, 1118 insertions(+), 99 deletions(-)
+ .../chat/Transcript.stickToBottom.test.tsx    | 396 +++++++++++
+ web/src/components/chat/Transcript.tsx        | 669 +++++++++++++++---
+ .../chat/Transcript.virtualList.test.tsx      | 193 +++++
+ .../chat/Transcript.windowing.test.tsx        | 454 +++++++++++-
+ 5 files changed, 1717 insertions(+), 99 deletions(-)
+ create mode 100644 web/src/components/chat/Transcript.stickToBottom.test.tsx
 
 diff --git a/web/src/components/chat/Transcript.scrollRestore.test.ts b/web/src/components/chat/Transcript.scrollRestore.test.ts
 index ef2fac216c935c317423e6dc2317084457b16239..3c0a600ab9abac8ad5954e020c0d2bbf0772ca3d 100644
@@ -191,8 +199,410 @@ index ef2fac216c935c317423e6dc2317084457b16239..3c0a600ab9abac8ad5954e020c0d2bbf
 +    ).toBe(100);
 +  });
 +});
+diff --git a/web/src/components/chat/Transcript.stickToBottom.test.tsx b/web/src/components/chat/Transcript.stickToBottom.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..4cce3411d592a268dec74241d9d9ad0012b31ded
+--- /dev/null
++++ b/web/src/components/chat/Transcript.stickToBottom.test.tsx
+@@ -0,0 +1,396 @@
++import { act, cleanup, fireEvent, render } from "@testing-library/react";
++import { useEffect, useState } from "react";
++import { StickToBottom, useStickToBottomContext } from "use-stick-to-bottom";
++import { afterEach, expect, it, vi } from "vitest";
++import type * as ChatBubblePartsModule from "./chatBubbleParts";
++import type * as ReactVirtualModule from "@tanstack/react-virtual";
++import type { Bubble } from "@/lib/renderItems";
++import { useChatStore } from "@/store/chatStore";
++import { VirtualBubbleList } from "./Transcript";
++
++// The transcript inside the real StickToBottom, whose bottom lock reacts to the
++// content element's ResizeObserver: the layout below is the browser's, and the
++// observers report in creation order, as the browser does.
++
++const virtualizerState = vi.hoisted(() => ({
++  current: null as ReturnType<typeof ReactVirtualModule.useVirtualizer> | null,
++}));
++vi.mock("@tanstack/react-virtual", async (importOriginal) => {
++  const original = await importOriginal<typeof ReactVirtualModule>();
++  return {
++    ...original,
++    useVirtualizer: (...args: Parameters<typeof original.useVirtualizer>) => {
++      const instance = original.useVirtualizer(...args);
++      virtualizerState.current = instance;
++      return instance;
++    },
++  };
++});
++vi.mock("./chatBubbleParts", async (importOriginal) => ({
++  ...(await importOriginal<typeof ChatBubblePartsModule>()),
++  BubbleView: () => <div />,
++}));
++
++const viewport = 500;
++const gap = 16;
++const rowHeight = 300;
++const heights = new Map<string, number>();
++const heightOf = (key: string) => heights.get(key) ?? rowHeight;
++
++interface Observed {
++  callback: ResizeObserverCallback;
++  targets: Map<Element, number>;
++}
++const observers: Observed[] = [];
++class LayoutResizeObserver {
++  private readonly observed: Observed;
++  constructor(callback: ResizeObserverCallback) {
++    this.observed = { callback, targets: new Map() };
++    observers.push(this.observed);
++  }
++  observe(target: Element) {
++    this.observed.targets.set(target, -1);
++  }
++  unobserve(target: Element) {
++    this.observed.targets.delete(target);
++  }
++  disconnect() {
++    this.observed.targets.clear();
++  }
++}
++
++type Lock = ReturnType<typeof useStickToBottomContext>;
++let lock: Lock | null = null;
++
++function layout(scrollEl: HTMLElement) {
++  let top = 0;
++  // What the library's wheel handler looks for; jsdom computes no overflow of its own.
++  scrollEl.style.overflow = "auto";
++  const content = () => scrollEl.firstElementChild as HTMLElement;
++  const wrapper = () => content().firstElementChild as HTMLElement | null;
++  const margin = () => parseFloat(wrapper()?.style.marginTop || "0");
++  const rows = () => [...scrollEl.querySelectorAll<HTMLElement>("[data-bubble-key]")];
++  const contentHeight = () => {
++    const list = wrapper();
++    if (!list) return 0;
++    const mounted = rows();
++    return (
++      margin() +
++      parseFloat(list.style.paddingTop || "0") +
++      parseFloat(list.style.paddingBottom || "0") +
++      mounted.reduce((sum, row) => sum + heightOf(row.dataset.bubbleKey!), 0) +
++      Math.max(0, mounted.length - 1) * gap
++    );
++  };
++  Object.defineProperties(scrollEl, {
++    clientHeight: { value: viewport },
++    offsetHeight: { value: viewport },
++    offsetWidth: { value: 800 },
++    scrollHeight: { get: () => Math.max(viewport, contentHeight()) },
++    scrollTop: {
++      get: () => (top = Math.max(0, Math.min(top, scrollEl.scrollHeight - viewport))),
++      set: (value: number) => {
++        top = Math.max(0, Math.min(value, scrollEl.scrollHeight - viewport));
++      },
++    },
++  });
++  scrollEl.getBoundingClientRect = () => ({ top: 0, height: viewport, width: 800 }) as DOMRect;
++  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
++    this: HTMLElement,
++  ) {
++    if (this.dataset.bubbleKey) return { height: heightOf(this.dataset.bubbleKey) } as DOMRect;
++    if (this === wrapper()) return { top: margin() - top } as DOMRect;
++    if (this === content()) return { top: -top, height: contentHeight() } as DOMRect;
++    return { top: 0, height: 0, width: 0 } as DOMRect;
++  });
++  /** One ResizeObserver pass: sizes are read first, then each observer hears of its changes. */
++  const deliverResizes = () => {
++    const sizeOf = (target: Element) =>
++      target === scrollEl ? viewport : target === content() ? contentHeight() : undefined;
++    const batches = observers.map((observed) => {
++      const entries: ResizeObserverEntry[] = [];
++      for (const [target, reported] of observed.targets) {
++        const size = sizeOf(target);
++        if (size === undefined || size === reported) continue;
++        observed.targets.set(target, size);
++        entries.push({
++          target,
++          contentRect: { height: size, width: 800 } as DOMRectReadOnly,
++          borderBoxSize: [{ blockSize: size, inlineSize: 800 }],
++          contentBoxSize: [{ blockSize: size, inlineSize: 800 }],
++          devicePixelContentBoxSize: [],
++        });
++      }
++      return { observed, entries };
++    });
++    for (const { observed, entries } of batches) {
++      if (entries.length > 0) observed.callback(entries, {} as ResizeObserver);
++    }
++  };
++  /** Each mounted row's top in the scroll content, as the browser lays it out. */
++  const rowTops = () => {
++    let y = margin() + parseFloat(wrapper()!.style.paddingTop || "0");
++    return new Map(
++      rows().map((row) => {
++        const rowTop = y;
++        y += heightOf(row.dataset.bubbleKey!) + gap;
++        return [row.dataset.bubbleKey!, rowTop] as const;
++      }),
++    );
++  };
++  const contentAt = (viewportY: number) => {
++    const y = top + viewportY;
++    for (const [key, rowTop] of rowTops()) {
++      if (y >= rowTop && y < rowTop + heightOf(key)) return { key, into: y - rowTop };
++    }
++    throw new Error(`no row under viewport y ${viewportY}`);
++  };
++  const viewportYOf = (point: { key: string; into: number }) => {
++    const rowTop = rowTops().get(point.key);
++    if (rowTop === undefined) throw new Error(`${point.key} is not mounted`);
++    return rowTop + point.into - top;
++  };
++  return { deliverResizes, rowTops, contentAt, viewportYOf };
++}
++
++let installed: ReturnType<typeof layout> | null = null;
++
++function List({ items, conversationId }: { items: Bubble[]; conversationId: string }) {
++  const context = useStickToBottomContext() as Lock & { scrollRef: { current: HTMLElement } };
++  lock = context;
++  const [scrollEl, setScrollEl] = useState<HTMLElement | null>(null);
++  // After the commit: StickToBottom attaches its scroll element after its children's layout effects.
++  useEffect(() => {
++    const el = context.scrollRef.current;
++    installed = layout(el);
++    setScrollEl(el);
++  }, [context.scrollRef]);
++  return (
++    <VirtualBubbleList
++      bubbles={items}
++      scrollEl={scrollEl}
++      lastAssistantIndex={-1}
++      showsWorking={false}
++      sessionIdle
++      conversationId={conversationId}
++      hasTasks={false}
++      loadingMoreHistory={false}
++      disableVirtualization={false}
++      onGeometryChange={vi.fn()}
++    />
++  );
++}
++
++const conversation = (turns: number): Bubble[] =>
++  Array.from({ length: turns }, (_, turn): Bubble => ({
++    kind: "user",
++    itemId: `lock-${turn}`,
++    content: [{ type: "input_text", text: `message ${turn}` }],
++  }));
++
++afterEach(() => {
++  cleanup();
++  vi.restoreAllMocks();
++  vi.unstubAllGlobals();
++  vi.useRealTimers();
++  observers.length = 0;
++  heights.clear();
++  lock = null;
++  installed = null;
++  useChatStore.setState({ conversationId: null });
++});
++
++/** Frames of 16ms, each followed by a ResizeObserver pass, as the browser runs them. */
++async function frames(ms: number) {
++  for (let elapsed = 0; elapsed < ms; elapsed += 16) {
++    // eslint-disable-next-line no-await-in-loop -- each frame follows the last.
++    await act(async () => {
++      vi.advanceTimersByTime(16);
++    });
++    act(() => installed!.deliverResizes());
++  }
++}
++
++let opened = 0;
++
++/** A transcript in the real StickToBottom, its reader escaped 50px short of the end. */
++async function escapedNearTheEnd() {
++  vi.useFakeTimers({
++    toFake: [
++      "requestAnimationFrame",
++      "cancelAnimationFrame",
++      "performance",
++      "setTimeout",
++      "clearTimeout",
++      "Date",
++    ],
++  });
++  vi.stubGlobal("ResizeObserver", LayoutResizeObserver);
++  // Its own conversation: the transcript remembers where each one was left.
++  const conversationId = `lock-${++opened}`;
++  useChatStore.setState({ conversationId });
++  const items = conversation(40);
++  render(
++    <StickToBottom initial="instant" resize="instant">
++      <StickToBottom.Content>
++        <List items={items} conversationId={conversationId} />
++      </StickToBottom.Content>
++    </StickToBottom>,
++  );
++  await frames(100);
++  const scrollEl = (lock as unknown as { scrollRef: { current: HTMLElement } }).scrollRef.current;
++  const bottom = () => scrollEl.scrollHeight - viewport;
++  expect(scrollEl.scrollTop).toBeGreaterThanOrEqual(bottom() - 2);
++
++  // The reader scrolls up to 50px short of the end: escaped, but within the lock's 70px.
++  act(() => {
++    fireEvent.wheel(scrollEl, { deltaY: -100 });
++    scrollEl.scrollTop = bottom() - 50;
++    fireEvent.scroll(scrollEl);
++  });
++  await frames(100);
++  expect(lock!.state.escapedFromLock).toBe(true);
++  expect(lock!.state.isAtBottom).toBe(false);
++  const point = installed!.contentAt(viewport / 2);
++  const margin = () =>
++    (scrollEl.firstElementChild!.firstElementChild as HTMLElement).style.marginTop;
++  /** Rows wholly above the viewport, nearest first. */
++  const rowsAbove = () =>
++    [...installed!.rowTops()]
++      .filter(([key, rowTop]) => rowTop + heightOf(key) < scrollEl.scrollTop)
++      .map(([key]) => key)
++      .reverse();
++  /** A row's new height, as its own observer reports it to the virtualizer. */
++  const measure = async (key: string, height: number) => {
++    heights.set(key, height);
++    const row = scrollEl.querySelector<HTMLElement>(`[data-bubble-key="${key}"]`)!;
++    await act(async () => {
++      virtualizerState.current!.resizeItem(Number(row.dataset.index), height);
++    });
++  };
++  /** The reply streams on; the reader must stay where they were. */
++  const streamOn = async () => {
++    const last = items.at(-1)!;
++    await measure(`user:${(last as { itemId: string }).itemId}`, rowHeight + 200);
++    await frames(200);
++  };
++  const touchStart = () =>
++    act(() => {
++      fireEvent.touchStart(scrollEl, { touches: [{ clientY: 300 }] });
++    });
++  return { scrollEl, point, margin, rowsAbove, measure, streamOn, touchStart };
++}
++
++it("keeps an escaped reader near the end out of the bottom lock while a touch hold shifts the list", async () => {
++  const reader = await escapedNearTheEnd();
++  // Finger down; a row above re-measures taller. The browser reports the growth first,
++  // then the row's own observer lets the hold shift the list with a margin.
++  reader.touchStart();
++  const [above] = reader.rowsAbove();
++  heights.set(above!, rowHeight + 300);
++  act(() => installed!.deliverResizes());
++  await reader.measure(above!, rowHeight + 300);
++  expect(reader.margin()).toBe("-300px");
++  await frames(50);
++  expect(lock!.state.escapedFromLock).toBe(true);
++  expect(lock!.state.isAtBottom).toBe(false);
++
++  await reader.streamOn();
++  expect(Math.abs(installed!.viewportYOf(reader.point) - viewport / 2)).toBeLessThanOrEqual(1);
++});
++
++it("keeps the reader escaped when rows above grow on consecutive frames under a touch", async () => {
++  const reader = await escapedNearTheEnd();
++  // The rows' own observer, created before any margin: in the next pass it reports the
++  // second row taller to the virtualizer after the library has seen the layout change.
++  let armed = false;
++  let measured = false;
++  const [first, second] = reader.rowsAbove();
++  const rowObserver = new ResizeObserver(() => {
++    if (!armed || measured) return;
++    measured = true;
++    const row = reader.scrollEl.querySelector<HTMLElement>(`[data-bubble-key="${second}"]`)!;
++    virtualizerState.current!.resizeItem(Number(row.dataset.index), rowHeight + 20);
++  });
++  rowObserver.observe(reader.scrollEl.firstElementChild!);
++  act(() => installed!.deliverResizes());
++  reader.touchStart();
++  heights.set(first!, rowHeight + 300);
++  act(() => installed!.deliverResizes());
++  await reader.measure(first!, rowHeight + 300);
++  // The next frame lays the second row out taller.
++  heights.set(second!, rowHeight + 20);
++  armed = true;
++  await frames(50);
++  expect(measured).toBe(true);
++  expect(reader.margin()).toBe("-320px");
++  expect(lock!.state.escapedFromLock).toBe(true);
++  expect(lock!.state.isAtBottom).toBe(false);
++
++  await reader.streamOn();
++  expect(Math.abs(installed!.viewportYOf(reader.point) - viewport / 2)).toBeLessThanOrEqual(1);
++});
++
++it("keeps the reader escaped when a margin from rows that shrank is folded", async () => {
++  const reader = await escapedNearTheEnd();
++  reader.touchStart();
++  // A row above shrinks under the finger; its margin makes up the difference.
++  const [above] = reader.rowsAbove();
++  await reader.measure(above!, rowHeight - 40);
++  expect(reader.margin()).toBe("40px");
++  await frames(50);
++  // The finger lifts and the pane settles: folding the margin shrinks the list.
++  act(() => {
++    fireEvent.touchEnd(reader.scrollEl, { touches: [] });
++  });
++  await frames(300);
++  expect(reader.margin()).toBe("");
++  expect(lock!.state.escapedFromLock).toBe(true);
++  expect(lock!.state.isAtBottom).toBe(false);
++
++  await reader.streamOn();
++  expect(Math.abs(installed!.viewportYOf(reader.point) - viewport / 2)).toBeLessThanOrEqual(1);
++});
++
++it("lets a jump to the bottom through while a touch margin is held", async () => {
++  const reader = await escapedNearTheEnd();
++  reader.touchStart();
++  // Growth and its margin reach the library together: the list's height does not change.
++  const [above] = reader.rowsAbove();
++  await reader.measure(above!, rowHeight + 300);
++  expect(reader.margin()).toBe("-300px");
++  // The reader asks for the bottom before the next observer pass.
++  act(() => {
++    void lock!.scrollToBottom("instant");
++  });
++  await frames(100);
++  expect(lock!.state.isAtBottom).toBe(true);
++  expect(reader.scrollEl.scrollTop).toBeGreaterThanOrEqual(
++    reader.scrollEl.scrollHeight - viewport - 2,
++  );
++});
++
++it("lets a jump to the bottom through when the library then hears of a touch margin", async () => {
++  const reader = await escapedNearTheEnd();
++  reader.touchStart();
++  // The growth reaches the library first; its margin is still to come when the reader
++  // taps the jump-to-bottom button, outside the transcript.
++  const [above] = reader.rowsAbove();
++  heights.set(above!, rowHeight + 300);
++  act(() => installed!.deliverResizes());
++  await reader.measure(above!, rowHeight + 300);
++  expect(reader.margin()).toBe("-300px");
++  const button = document.createElement("button");
++  document.body.append(button);
++  act(() => {
++    fireEvent.click(button);
++    void lock!.scrollToBottom("instant");
++  });
++  await frames(100);
++  button.remove();
++  expect(lock!.state.isAtBottom).toBe(true);
++  await reader.streamOn();
++  expect(reader.scrollEl.scrollTop).toBeGreaterThanOrEqual(
++    reader.scrollEl.scrollHeight - viewport - 2,
++  );
++});
 diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
-index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db59752c431977 100644
+index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..0e11655842daec5f2ab0e95853c12fd543c98123 100644
 --- a/web/src/components/chat/Transcript.tsx
 +++ b/web/src/components/chat/Transcript.tsx
 @@ -5,11 +5,17 @@ import {
@@ -308,20 +718,27 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
  const MAX_CACHED_VIEWS = 24;
  const transcriptViewCache = new Map<string, TranscriptViewSnapshot>();
  function rememberTranscriptView(convId: string, snap: TranscriptViewSnapshot): void {
-@@ -864,6 +957,12 @@ function rememberTranscriptView(convId: string, snap: TranscriptViewSnapshot): v
+@@ -864,7 +957,19 @@ function rememberTranscriptView(convId: string, snap: TranscriptViewSnapshot): v
  const BOTTOM_EPSILON_PX = 8;
  /** Space between virtualized rows, shared by the virtualizer's offsets and the list's layout. */
  const ROW_GAP_PX = 16;
 +/**
-+ * Quiet time after a touch lifts before its momentum counts as over. Until
-+ * then the hold leaves scrollTop alone. Shorter than the history loader's
-+ * settle window, so a touch-held page lands after the hold has settled.
++ * Quiet time after a touch lifts, and after its last scroll event, before its
++ * momentum counts as over; until then the hold leaves scrollTop alone. The
++ * history loader settles on its own clock, so a page can land first: it then
++ * goes into the hold's margin and is folded with it.
 + */
 +const TOUCH_MOMENTUM_SETTLE_MS = 100;
  const RESTORE_CANCEL_EVENTS = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
++/** Stop the hold's bottom-lock guards: navigation and a conversation switch place the reader. */
++function dropLockGuards(guards: Set<ResizeObserver>): void {
++  for (const guard of guards) guard.disconnect();
++  guards.clear();
++}
  function bubbleIndexForItem(bubbles: readonly Bubble[], itemId: string): number {
    const index = bubbles.findIndex(
-@@ -988,6 +1087,12 @@ export function VirtualBubbleList({
+     (bubble) =>
+@@ -988,6 +1093,12 @@ export function VirtualBubbleList({
    );
  
    const wrapperRef = useRef<HTMLDivElement>(null);
@@ -334,7 +751,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
    useLayoutEffect(() => {
      const wrapper = wrapperRef.current;
      if (!wrapper || !scrollEl || disableVirtualization) return;
-@@ -1038,16 +1143,18 @@ export function VirtualBubbleList({
+@@ -1038,16 +1149,18 @@ export function VirtualBubbleList({
      const wrapper = wrapperRef.current;
      if (!wrapper || !scrollEl) return;
      const measure = (observed: boolean) => {
@@ -357,7 +774,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
        // change, so their writes add rather than double-count.
        // Native scroll anchoring would also answer the virtualizer's own row
        // corrections, so it is off for this scroller (data-virtualized-transcript).
-@@ -1069,9 +1176,9 @@ export function VirtualBubbleList({
+@@ -1069,9 +1182,9 @@ export function VirtualBubbleList({
            previous.scrollable &&
            scrollable &&
            Math.abs(offset - previous.offset) >= 1 &&
@@ -369,7 +786,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
          }
        } else if (listOffsetRef.current?.el !== scrollEl) {
          listOffsetRef.current = { el: scrollEl, offset, scrollable };
-@@ -1104,9 +1211,9 @@ export function VirtualBubbleList({
+@@ -1104,9 +1217,9 @@ export function VirtualBubbleList({
    }, [scrollEl, bubbles.length, hasTasks, disableVirtualization]);
  
    // Marks the scroller as virtualized so the stylesheet turns native scroll
@@ -382,7 +799,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
    useLayoutEffect(() => {
      if (!scrollEl || disableVirtualization) return;
      scrollEl.setAttribute("data-virtualized-transcript", "");
-@@ -1114,11 +1221,8 @@ export function VirtualBubbleList({
+@@ -1114,11 +1227,8 @@ export function VirtualBubbleList({
    }, [scrollEl, disableVirtualization]);
  
    // True from the render that lands a history prepend until its layout effect
@@ -396,7 +813,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
    const prependCommitRef = useRef(false);
    // Row keys under which bubbles render; see the rename handling below the virtualizer.
    const rowKeyAliasRef = useRef(new Map<string, string>());
-@@ -1128,17 +1232,44 @@ export function VirtualBubbleList({
+@@ -1128,17 +1238,48 @@ export function VirtualBubbleList({
    const renderedFirstKeyRef = useRef<string | undefined>(undefined);
    const prevFirstKeyRef = useRef<string | undefined>(undefined);
    const previousLoadingMoreHistoryRef = useRef(false);
@@ -418,9 +835,13 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
 +  const touchScrollRef = useRef({
 +    touching: false,
 +    momentum: false,
-+    lastScrollAt: 0,
 +    timer: null as ReturnType<typeof setTimeout> | null,
++    frame: null as number | null,
++    // Take the end listeners off the nodes the touch's fingers started on.
++    releaseTargets: [] as (() => void)[],
 +  });
++  // Watch for StickToBottom re-engaging its lock over margins the hold changed (see keepLockEscaped).
++  const lockGuardsRef = useRef(new Set<ResizeObserver>());
 +  // Where a hold write meant to go after the browser clamped it to a bottom the
 +  // list had not grown to yet; retried until the reader scrolls themselves.
 +  const pendingClampRef = useRef<{ target: number; maxAtWrite: number } | null>(null);
@@ -448,7 +869,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
    if (baselineConversationRef.current !== conversationId) {
      baselineConversationRef.current = conversationId;
      needsViewportHandoffRef.current = true;
-@@ -1148,9 +1279,11 @@ export function VirtualBubbleList({
+@@ -1148,9 +1289,11 @@ export function VirtualBubbleList({
      renderedBubblesRef.current = [];
      renderedFirstKeyRef.current = undefined;
      rowSnapshotRef.current = [];
@@ -460,7 +881,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
    }
    useLayoutEffect(() => {
      previousLoadingMoreHistoryRef.current = loadingMoreHistory;
-@@ -1184,8 +1317,6 @@ export function VirtualBubbleList({
+@@ -1184,8 +1327,6 @@ export function VirtualBubbleList({
      firstBubbleKey !== undefined &&
      firstBubbleKey !== previousRenderedKey
    ) {
@@ -469,7 +890,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
      prependCommitRef.current = true;
      const aliases = rowKeyAliasRef.current;
      const renamed = renamedRowKeysRef.current;
-@@ -1259,12 +1390,18 @@ export function VirtualBubbleList({
+@@ -1259,12 +1400,18 @@ export function VirtualBubbleList({
      gap: ROW_GAP_PX,
      overscan: 6,
      scrollMargin,
@@ -490,7 +911,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
        }
      },
      // Unrounded, unlike the library default: in-flow rows sit at their exact
-@@ -1278,7 +1415,14 @@ export function VirtualBubbleList({
+@@ -1278,7 +1425,14 @@ export function VirtualBubbleList({
          ? measureElement(element, entry, instance)
          : element.getBoundingClientRect().height;
      },
@@ -505,7 +926,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
  
    let handoffOffset: number | null = null;
    let handoffHasTarget = false;
-@@ -1316,17 +1460,20 @@ export function VirtualBubbleList({
+@@ -1316,17 +1470,21 @@ export function VirtualBubbleList({
      }
      virtualizer.scrollOffset = handoffOffset;
    }
@@ -518,6 +939,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
    useLayoutEffect(() => {
      if (handoffOffset === null || !scrollEl) return;
      needsViewportHandoffRef.current = false;
++    dropLockGuards(lockGuardsRef.current);
 +    handoffPendingRef.current = false;
 +    // A touch-time margin belonged to the outgoing conversation's rows.
 +    if (deviationRef.current !== 0) {
@@ -531,7 +953,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
      if (handoffHasTarget) {
        const c = ctxRef.current;
        c.stopScroll();
-@@ -1354,7 +1501,7 @@ export function VirtualBubbleList({
+@@ -1354,7 +1512,7 @@ export function VirtualBubbleList({
          // The cached offset lags scroll writes until the next scroll event, and the
          // correction below writes an absolute position built from it.
          const scroller = virtualizer.scrollElement;
@@ -540,7 +962,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
          virtualizer.resizeItem(Number(node.dataset.index), node.getBoundingClientRect().height);
        });
      },
-@@ -1367,6 +1514,285 @@ export function VirtualBubbleList({
+@@ -1367,6 +1525,349 @@ export function VirtualBubbleList({
    bubblesRef.current = bubbles;
    const virtualizerRef = useRef(virtualizer);
    virtualizerRef.current = virtualizer;
@@ -667,6 +1089,25 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
 +    const wrapper = wrapperRef.current;
 +    if (wrapper) wrapper.style.marginTop = next === 0 ? "" : `${-next}px`;
 +  };
++  // StickToBottom reads content shrinking within 70px of the end as reaching the
++  // bottom and re-engages its lock; a margin shrinking the list is not the reader's
++  // doing, so an escaped reader (a pending guard means one) stays escaped.
++  const keepLockEscaped = () => {
++    const content = ctxRef.current.contentRef?.current;
++    const guards = lockGuardsRef.current;
++    if (!content || (!ctxRef.current.state.escapedFromLock && guards.size === 0)) return;
++    if (typeof ResizeObserver === "undefined") return;
++    // Created after the library's own observer, so it hears of the same resize after it.
++    const observer = new ResizeObserver(() => {
++      observer.disconnect();
++      guards.delete(observer);
++      // Only the library's answer to a shrink, not a jump to the bottom the reader asked for.
++      const { state } = ctxRef.current;
++      if (!state.escapedFromLock && state.resizeDifference < 0) ctxRef.current.stopScroll();
++    });
++    guards.add(observer);
++    observer.observe(content);
++  };
 +  // A touch scroll in progress, its momentum or rubber band included: writing
 +  // scrollTop now would stop the fling or snap the bounce.
 +  const scrollWriteDeferred = () => {
@@ -681,6 +1122,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
 +    const el = scrollElRef.current;
 +    if (!el || Math.abs(delta) < 0.5) return;
 +    if (scrollWriteDeferred()) {
++      if (delta > 0) keepLockEscaped();
 +      applyDeviation(deviationRef.current + delta);
 +      syncVirtualizerOffset();
 +      foldBeforeBlankShows();
@@ -696,15 +1138,19 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
 +    if (!el || deviation === 0) return;
 +    // Read first: dropping a positive margin shrinks the list and can clamp scrollTop.
 +    const top = pendingClampRef.current?.target ?? el.scrollTop;
++    // Dropping a margin from rows that shrank shrinks the list.
++    if (deviation < 0) keepLockEscaped();
 +    applyDeviation(0);
 +    writeScrollTop(el, top + deviation);
 +  };
 +  foldDeviationRef.current = foldDeviation;
-+  // Rows above shrinking mid-fling leave a positive margin, blank space above the
-+  // first row; fold before the reader can scroll into it, even at a fling's cost.
++  // Fold near the top before the reader reaches the margin, even at a fling's cost: rows
++  // above shrinking leave blank space above the first row; rows above growing hide that
++  // much of the list above scrollTop 0 (a false top) and pull it over the loading slot.
 +  const foldBeforeBlankShows = () => {
 +    const el = scrollElRef.current;
-+    if (el && deviationRef.current < 0 && el.scrollTop < el.clientHeight - deviationRef.current) {
++    const deviation = deviationRef.current;
++    if (el && deviation !== 0 && el.scrollTop < el.clientHeight - Math.min(0, deviation)) {
 +      foldDeviation();
 +    }
 +  };
@@ -754,6 +1200,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
 +  useLayoutEffect(() => {
 +    if (!scrollEl || disableVirtualization) return;
 +    const touch = touchScrollRef.current;
++    const lockGuards = lockGuardsRef.current;
 +    const inBounds = () =>
 +      scrollEl.scrollTop >= -1 &&
 +      scrollEl.scrollTop <= scrollEl.scrollHeight - scrollEl.clientHeight + 1;
@@ -763,34 +1210,58 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
 +      foldDeviation();
 +      retryClampedWrite();
 +    };
-+    const settleLater = () => {
++    const cancelSettle = () => {
 +      if (touch.timer !== null) clearTimeout(touch.timer);
++      touch.timer = null;
++      if (touch.frame !== null) cancelAnimationFrame(touch.frame);
++      touch.frame = null;
++    };
++    const settleLater = () => {
++      cancelSettle();
 +      touch.timer = setTimeout(() => {
 +        touch.timer = null;
 +        // A bounce still under way keeps the hold off scrollTop; its scroll events re-arm this.
 +        if (!inBounds()) return;
-+        touch.momentum = false;
-+        settle();
++        // A scroll event queued behind a long task runs before the next frame and re-arms this.
++        touch.frame = requestAnimationFrame(() => {
++          touch.frame = null;
++          touch.momentum = false;
++          settle();
++        });
 +      }, TOUCH_MOMENTUM_SETTLE_MS);
 +    };
-+    const onTouchStart = () => {
++    // The last finger has lifted. A fling's first scroll event can come after the lift,
++    // so momentum is assumed until the pane has been quiet for the settle window.
++    const endTouch = () => {
++      for (const release of touch.releaseTargets) release();
++      touch.releaseTargets = [];
++      if (!touch.touching) return;
++      touch.touching = false;
++      touch.momentum = true;
++      settleLater();
++    };
++    const onTouchEnd = (event: TouchEvent) => {
++      if (event.touches.length === 0) endTouch();
++    };
++    const onTouchStart = (event: TouchEvent) => {
 +      touch.touching = true;
 +      touch.momentum = false;
-+      if (touch.timer !== null) clearTimeout(touch.timer);
-+      touch.timer = null;
++      cancelSettle();
++      // A node removed mid-touch (a streaming row re-rendered) still gets its touchend,
++      // but the document no longer does: listen on each finger's node until the last lifts.
++      const target = event.target;
++      target?.addEventListener("touchend", onTouchEnd as EventListener, { passive: true });
++      target?.addEventListener("touchcancel", onTouchEnd as EventListener, { passive: true });
++      touch.releaseTargets.push(() => {
++        target?.removeEventListener("touchend", onTouchEnd as EventListener);
++        target?.removeEventListener("touchcancel", onTouchEnd as EventListener);
++      });
 +    };
-+    // On the document: the last finger to lift may have started outside the pane.
-+    const onTouchEnd = (event: TouchEvent) => {
-+      if (!touch.touching || event.touches.length > 0) return;
-+      touch.touching = false;
-+      // A finger that had stopped leaves no momentum: settle now.
-+      touch.momentum =
-+        !inBounds() || performance.now() - touch.lastScrollAt < TOUCH_MOMENTUM_SETTLE_MS;
-+      if (touch.momentum) settleLater();
-+      else settle();
++    // A lone finger landing anywhere means every earlier one has lifted, ends lost or not.
++    const onAnyTouchStart = (event: TouchEvent) => {
++      if (event.touches.length === 1) endTouch();
 +    };
 +    const onScroll = () => {
-+      touch.lastScrollAt = performance.now();
 +      // A scroll moves no row: the next hold compares against where the reader is now.
 +      snapshotTopRef.current = viewportTop(scrollEl);
 +      const held = heldScrollTopRef.current;
@@ -802,22 +1273,37 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
 +      else if (!touch.touching) settle();
 +      foldBeforeBlankShows();
 +    };
++    // A jump to the bottom (its button, a send) starts with input outside the pane:
++    // the reader asked for the lock, so pending guards must not take it back.
++    const onInputOutside = (event: Event) => {
++      if (!(event.target instanceof Node && scrollEl.contains(event.target))) {
++        dropLockGuards(lockGuards);
++      }
++    };
 +    const doc = scrollEl.ownerDocument;
++    doc.addEventListener("click", onInputOutside, { capture: true });
++    doc.addEventListener("keydown", onInputOutside, { capture: true });
++    doc.addEventListener("touchstart", onAnyTouchStart, { capture: true, passive: true });
 +    scrollEl.addEventListener("touchstart", onTouchStart, { passive: true });
 +    doc.addEventListener("touchend", onTouchEnd, { capture: true, passive: true });
 +    doc.addEventListener("touchcancel", onTouchEnd, { capture: true, passive: true });
 +    scrollEl.addEventListener("scroll", onScroll, { passive: true });
 +    return () => {
++      doc.removeEventListener("click", onInputOutside, { capture: true });
++      doc.removeEventListener("keydown", onInputOutside, { capture: true });
++      doc.removeEventListener("touchstart", onAnyTouchStart, { capture: true });
 +      scrollEl.removeEventListener("touchstart", onTouchStart);
 +      doc.removeEventListener("touchend", onTouchEnd, { capture: true });
 +      doc.removeEventListener("touchcancel", onTouchEnd, { capture: true });
 +      scrollEl.removeEventListener("scroll", onScroll);
-+      if (touch.timer !== null) clearTimeout(touch.timer);
-+      touch.timer = null;
++      cancelSettle();
++      for (const release of touch.releaseTargets) release();
++      touch.releaseTargets = [];
 +      touch.touching = false;
 +      touch.momentum = false;
 +      // Leaving virtualization (native find) or the scroller: keep the content where it is.
 +      foldDeviation();
++      dropLockGuards(lockGuards);
 +    };
 +    // Reads only refs.
 +    // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -826,7 +1312,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
    // Where a row's top sits, by key, as the virtualizer currently measures it.
    const anchorStart = useCallback((key: string): number | undefined => {
      const index = bubblesRef.current.findIndex((bubble) => bubbleKey(bubble) === key);
-@@ -1391,11 +1817,13 @@ export function VirtualBubbleList({
+@@ -1391,11 +1892,13 @@ export function VirtualBubbleList({
          rememberTranscriptView(conversationId, snapshot);
          return;
        }
@@ -842,7 +1328,15 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
          anchor: anchor && bubble ? { key: bubbleKey(bubble), start: anchor.start } : undefined,
        });
        latestSnapshotRef.current = { conversationId, snapshot };
-@@ -1466,6 +1894,8 @@ export function VirtualBubbleList({
+@@ -1422,6 +1925,7 @@ export function VirtualBubbleList({
+     const c = ctxRef.current;
+     const saved = transcriptViewCache.get(conversationId);
+     restoringRef.current = conversationId;
++    dropLockGuards(lockGuardsRef.current);
+     let frame = 0;
+     let done = false;
+     const finish = () => {
+@@ -1466,6 +1970,8 @@ export function VirtualBubbleList({
      // A task marker can appear twice, so its newest occurrence wins.
      const index = bubbleIndexForItem(bubblesRef.current, itemId);
      if (index < 0) return false;
@@ -851,7 +1345,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
      const c = ctxRef.current;
      c.stopScroll();
      c.state.isAtBottom = false;
-@@ -1495,34 +1925,37 @@ export function VirtualBubbleList({
+@@ -1495,34 +2001,37 @@ export function VirtualBubbleList({
      // eslint-disable-next-line react-hooks/exhaustive-deps
    }, [bubbles, scrollEl, range, totalSize, virtualizer]);
  
@@ -912,7 +1406,7 @@ index 5f785520028bb5cd3dcc8dcb4a4333e0e20b7b55..9ee7968634184a47fda5ffe1c2db5975
      const wrapper = wrapperRef.current;
      if (wrapper && prependCommitRef.current) {
        for (const node of wrapper.querySelectorAll<HTMLElement>("[data-index]")) {
-@@ -1535,50 +1968,14 @@ export function VirtualBubbleList({
+@@ -1535,50 +2044,14 @@ export function VirtualBubbleList({
        if (conversationId && restoringRef.current === conversationId)
          measureListOffsetRef.current?.(true);
      }
@@ -1170,7 +1664,7 @@ index 0bd2397e1f38d8dac6307b0d8822a0f4fb79fadb..512623c7547b3719e6d5e44c917f3085
 +  }
 +});
 diff --git a/web/src/components/chat/Transcript.windowing.test.tsx b/web/src/components/chat/Transcript.windowing.test.tsx
-index 02ffd38fd0d82a04377ae4f7de8be501e0b9e2ba..969365f0e604f5df67e7c02bf2b92474dd9fc85a 100644
+index 02ffd38fd0d82a04377ae4f7de8be501e0b9e2ba..3d50fe3d7aaf5a10da8817b97a1b590ba4c89157 100644
 --- a/web/src/components/chat/Transcript.windowing.test.tsx
 +++ b/web/src/components/chat/Transcript.windowing.test.tsx
 @@ -1,7 +1,7 @@
@@ -1182,7 +1676,7 @@ index 02ffd38fd0d82a04377ae4f7de8be501e0b9e2ba..969365f0e604f5df67e7c02bf2b92474
  import type * as ChatBubblePartsModule from "./chatBubbleParts";
  import type * as ReactVirtualModule from "@tanstack/react-virtual";
  import type { Bubble } from "@/lib/renderItems";
-@@ -503,3 +503,328 @@ it("mounts a loaded deep-link target on the first switch commit", async () => {
+@@ -503,3 +503,455 @@ it("mounts a loaded deep-link target on the first switch commit", async () => {
    expect(lock.state.escapedFromLock).toBe(true);
    expect(scrollEl.scrollTop).toBeGreaterThan(10_000);
  });
@@ -1470,6 +1964,133 @@ index 02ffd38fd0d82a04377ae4f7de8be501e0b9e2ba..969365f0e604f5df67e7c02bf2b92474
 +    });
 +    await act(async () => {});
 +  }
++
++  /** A touch down on the pane, and a row wholly above the viewport growing by `growth`. */
++  async function growAboveDuringTouch(
++    reader: Awaited<ReturnType<typeof openScrolledTo>>,
++    growth: number,
++    touchTarget: Element = reader.scrollEl,
++  ) {
++    const above = [...reader.rowTops()].findLast(
++      ([key, rowTop]) => rowTop + heightOf(key) < reader.scrollEl.scrollTop,
++    )!;
++    const virtualizer = virtualizerState.current!;
++    const row = reader.scrollEl.querySelector<HTMLElement>(`[data-bubble-key="${above[0]}"]`)!;
++    act(() => {
++      fireEvent.touchStart(touchTarget, { touches: [{ clientY: 300 }] });
++    });
++    heights.set(above[0], heightOf(above[0]) + growth);
++    await act(async () => {
++      virtualizer.resizeItem(Number(row.dataset.index), heightOf(above[0]));
++    });
++    await act(async () => {});
++  }
++  const listMargin = (reader: Awaited<ReturnType<typeof openScrolledTo>>) =>
++    (reader.scrollEl.firstElementChild as HTMLElement).style.marginTop;
++
++  it("ends a touch whose target left the page before the finger lifted", async () => {
++    const reader = await openScrolledTo(conversation("detached", 40), 9_000);
++    const point = reader.contentAt(viewport / 2);
++    // The finger rests on a node that a streaming update then replaces.
++    const target = document.createElement("span");
++    reader.scrollEl.querySelector("[data-bubble-key]")!.append(target);
++    await growAboveDuringTouch(reader, 500, target);
++    expect(listMargin(reader)).toBe("-500px");
++    target.remove();
++    // A detached node's touchend never reaches the document.
++    act(() => {
++      fireEvent.touchEnd(target, { touches: [] });
++    });
++    act(() => vi.advanceTimersByTime(300));
++    await settle();
++    expect(listMargin(reader)).toBe("");
++    expect(Math.abs(reader.viewportYOf(point) - viewport / 2)).toBeLessThanOrEqual(1);
++  });
++
++  it("ends a two-finger touch whose first finger lifts last from a node the page removed", async () => {
++    const reader = await openScrolledTo(conversation("two-finger", 40), 9_000);
++    const point = reader.contentAt(viewport / 2);
++    const target = document.createElement("span");
++    reader.scrollEl.querySelector("[data-bubble-key]")!.append(target);
++    await growAboveDuringTouch(reader, 500, target);
++    // A second finger lands, the first one's node is replaced, the second lifts first.
++    act(() => {
++      fireEvent.touchStart(reader.scrollEl, { touches: [{ clientY: 300 }, { clientY: 350 }] });
++    });
++    target.remove();
++    act(() => {
++      fireEvent.touchEnd(reader.scrollEl, { touches: [{ clientY: 300 }] });
++      fireEvent.touchEnd(target, { touches: [] });
++    });
++    act(() => vi.advanceTimersByTime(300));
++    await settle();
++    expect(listMargin(reader)).toBe("");
++    expect(Math.abs(reader.viewportYOf(point) - viewport / 2)).toBeLessThanOrEqual(1);
++  });
++
++  it("waits for a fling whose first scroll event comes after the finger lifts", async () => {
++    const reader = await openScrolledTo(conversation("late", 40), 9_000);
++    const point = reader.contentAt(viewport / 2);
++    await growAboveDuringTouch(reader, 500);
++    // The finger rested before lifting, and the fling's first scroll is late (rows mounting).
++    act(() => vi.advanceTimersByTime(500));
++    reader.writes.length = 0;
++    act(() => {
++      fireEvent.touchEnd(reader.scrollEl, { touches: [] });
++    });
++    act(() => vi.advanceTimersByTime(30));
++    act(() => fireEvent.scroll(reader.scrollEl));
++    act(() => vi.advanceTimersByTime(60));
++    expect(reader.writes).toEqual([]);
++    act(() => vi.advanceTimersByTime(200));
++    expect(reader.writes).toHaveLength(1);
++    expect(listMargin(reader)).toBe("");
++    expect(Math.abs(reader.viewportYOf(point) - viewport / 2)).toBeLessThanOrEqual(1);
++  });
++
++  it("keeps the margin when a scroll event queued behind a long task follows the settle timer", async () => {
++    const reader = await openScrolledTo(conversation("long-task", 40), 9_000);
++    await growAboveDuringTouch(reader, 500);
++    reader.writes.length = 0;
++    act(() => {
++      fireEvent.scroll(reader.scrollEl);
++      fireEvent.touchEnd(reader.scrollEl, { touches: [] });
++    });
++    // The settle timer runs out, but the fling's next scroll event is already queued.
++    act(() => vi.advanceTimersByTime(100));
++    act(() => fireEvent.scroll(reader.scrollEl));
++    act(() => vi.advanceTimersByTime(20));
++    expect(reader.writes).toEqual([]);
++    expect(listMargin(reader)).toBe("-500px");
++    act(() => vi.advanceTimersByTime(200));
++    expect(reader.writes).toHaveLength(1);
++    expect(listMargin(reader)).toBe("");
++  });
++
++  it("folds a margin that hides rows above the top before the reader can reach it", async () => {
++    const items = conversation("false-top", 40);
++    for (const item of items) heights.set(bubbleKeyOf(item), 300);
++    const reader = await openScrolledTo(items, 1_000);
++    await growAboveDuringTouch(reader, 400);
++    // More than a viewport from the top, the margin holds the fling.
++    expect(listMargin(reader)).toBe("-400px");
++    // The fling carries the pane within a viewport of the top.
++    reader.scrollEl.scrollTop = 450;
++    const point = reader.contentAt(viewport / 2);
++    act(() => fireEvent.scroll(reader.scrollEl));
++    expect(listMargin(reader)).toBe("");
++    expect(Math.abs(reader.viewportYOf(point) - viewport / 2)).toBeLessThanOrEqual(1);
++  });
++
++  it("folds a margin from rows growing above a reader already near the top", async () => {
++    const items = conversation("near-top", 40);
++    for (const item of items) heights.set(bubbleKeyOf(item), 300);
++    const reader = await openScrolledTo(items, 400);
++    const point = reader.contentAt(viewport / 2);
++    await growAboveDuringTouch(reader, 400);
++    expect(listMargin(reader)).toBe("");
++    expect(Math.abs(reader.viewportYOf(point) - viewport / 2)).toBeLessThanOrEqual(1);
++  });
 +
 +  it("folds a touch margin before the blank it leaves above the first row can show", async () => {
 +    const items = conversation("blank", 40);
