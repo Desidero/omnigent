@@ -23,7 +23,9 @@ that opens with less than that above the reader fetches its next page a
 second after opening, so the first fling up does not wait either.
 `loadMoreHistory` lands a fetched page from memory. Each cursor goes on the
 wire once, a failed fetch is forgotten so the reader's own request retries
-it, and fetched pages are dropped with their window or conversation. A
+it, and fetched pages are dropped with their window or conversation. The
+reader's request may have joined a prefetch, so when its page fails it
+fetches once more on its own before scroll-up stops for the window. A
 downward gesture or the pane's own movement never prefetches, and nothing
 lands without the reader asking.
 
@@ -31,7 +33,9 @@ A fetched page is separate from a landed one. On touch, landing a page
 writes the scroll offset to hold the reader's place, and on iOS that stops
 a fling or snaps an overscroll bounce, so the loader holds a fetched page
 until no finger is on the pane, no scroll event has come for the settle
-window and the pane is within its bounds; wheel, key and scrollbar pages
+window and the pane is within its bounds; a touch also ends when it lifts
+from a node a re-render removed (its touchend no longer reaches the
+document), or at the latest when a new lone finger lands; wheel, key and scrollbar pages
 land at once. Because a fling only gains runway at rest, a touch seek whose
 page has landed also lands the next page if it is already in memory and
 less than the prefetch distance sits above the reader. Before landing, the
@@ -51,13 +55,13 @@ Signed-off-by: Desidero <desidero@gmail.com>
 ---
  .../chat/test_transcript_scroll_stability.py  |  21 +-
  .../test_touch_drag_bounded_history_paging.py |  32 +-
- web/src/components/chat/chatBubbleParts.tsx   | 197 ++++++-
+ web/src/components/chat/chatBubbleParts.tsx   | 227 +++++++-
  web/src/lib/sessionsApi.ts                    |  18 +-
- web/src/pages/ChatPage.historyLoad.test.tsx   | 494 +++++++++++++++++-
- web/src/store/chatStore.navigation.test.ts    | 316 +++++++++++
+ web/src/pages/ChatPage.historyLoad.test.tsx   | 524 +++++++++++++++++-
+ web/src/store/chatStore.navigation.test.ts    | 374 +++++++++++++
  web/src/store/chatStore.test.ts               |  16 +-
- web/src/store/chatStore.ts                    | 192 ++++++-
- 8 files changed, 1211 insertions(+), 75 deletions(-)
+ web/src/store/chatStore.ts                    | 202 ++++++-
+ 8 files changed, 1336 insertions(+), 78 deletions(-)
 
 diff --git a/tests/e2e_ui/chat/test_transcript_scroll_stability.py b/tests/e2e_ui/chat/test_transcript_scroll_stability.py
 index 602ae9817be1f1f174d55996e783c77e9a262f59..4f7972bbd3a135b3cbb9335145d1d5e49a44ad63 100644
@@ -178,7 +182,7 @@ index d41f94eee422298e58520ed8bdb15e007c96e38f..2e2fd7e3c2fdd2ae65aa4b01e14abef9
      finally:
          context.close()
 diff --git a/web/src/components/chat/chatBubbleParts.tsx b/web/src/components/chat/chatBubbleParts.tsx
-index 41669c81c652911cff57e3e35b299b62f2e95e95..c8b49b7ba5da14afb6395321b7f579acf42b4a54 100644
+index 41669c81c652911cff57e3e35b299b62f2e95e95..c09041e38367e9f589221e1879337234777f3c4c 100644
 --- a/web/src/components/chat/chatBubbleParts.tsx
 +++ b/web/src/components/chat/chatBubbleParts.tsx
 @@ -110,7 +110,12 @@ import { forkFromResponseAvailability, userMessageLinkId } from "./messageAction
@@ -370,30 +374,57 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..c8b49b7ba5da14afb6395321b7f579ac
        setScrollRevision((revision) => revision + 1);
      };
      // The transcript draws its own scrollbar; a thumb drag reports its direction
-@@ -2314,14 +2415,20 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2313,15 +2414,41 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+       if (event.deltaY > 0) noteDownwardGesture();
        else if (event.deltaY < 0) noteUpwardTick();
      };
++    // Lift: re-evaluate at once, so a drag that stopped still fetches without
++    // waiting for another scroll event.
++    const endTouch = () => {
++      releaseTouchTarget?.();
++      releaseTouchTarget = null;
++      if (!touchingRef.current) return;
++      touchingRef.current = false;
++      setScrollRevision((revision) => revision + 1);
++      releaseLandings();
++    };
++    // On the document: the last finger to lift may have started outside the pane.
++    const handleTouchEnd = (event: TouchEvent) => {
++      if (event.touches.length === 0) endTouch();
++    };
++    // A node removed mid-touch (a streaming row re-rendered) still gets its touchend,
++    // but the document no longer does.
++    let releaseTouchTarget: (() => void) | null = null;
      const handleTouchStart = (event: TouchEvent) => {
 +      touchingRef.current = true;
 +      touchScrollRef.current = true;
        touchStartYRef.current = event.touches[0]?.clientY ?? null;
        touchLastYRef.current = touchStartYRef.current;
        touchGestureSpentRef.current = false;
++      releaseTouchTarget?.();
++      const target = event.target;
++      target?.addEventListener("touchend", handleTouchEnd as EventListener, { passive: true });
++      target?.addEventListener("touchcancel", handleTouchEnd as EventListener, { passive: true });
++      releaseTouchTarget = () => {
++        target?.removeEventListener("touchend", handleTouchEnd as EventListener);
++        target?.removeEventListener("touchcancel", handleTouchEnd as EventListener);
++      };
      };
-     // Lift: re-evaluate at once, so a drag that stopped still fetches without
-     // waiting for another scroll event.
+-    // Lift: re-evaluate at once, so a drag that stopped still fetches without
+-    // waiting for another scroll event.
 -    const handleTouchEnd = () => {
-+    // On the document: the last finger to lift may have started outside the pane.
-+    const handleTouchEnd = (event: TouchEvent) => {
-+      if (!touchingRef.current || event.touches.length > 0) return;
-+      touchingRef.current = false;
-       setScrollRevision((revision) => revision + 1);
-+      releaseLandings();
+-      setScrollRevision((revision) => revision + 1);
++    // A lone finger landing anywhere means every earlier one has lifted, ends lost or not.
++    const handleAnyTouchStart = (event: TouchEvent) => {
++      if (event.touches.length === 1) endTouch();
      };
      const handleTouchMove = (event: TouchEvent) => {
        const start = touchStartYRef.current;
-@@ -2371,8 +2478,8 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2369,10 +2496,11 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+     const doc = el.ownerDocument;
+     el.addEventListener("scroll", handleScroll, { passive: true });
      el.addEventListener("wheel", handleWheel, { passive: true });
++    doc.addEventListener("touchstart", handleAnyTouchStart, { capture: true, passive: true });
      el.addEventListener("touchstart", handleTouchStart, { passive: true });
      el.addEventListener("touchmove", handleTouchMove, { passive: true });
 -    el.addEventListener("touchend", handleTouchEnd, { passive: true });
@@ -403,12 +434,17 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..c8b49b7ba5da14afb6395321b7f579ac
      el.addEventListener(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, handleScrollbarDrag);
      doc.addEventListener("pointerdown", handlePointerDown, { passive: true });
      doc.addEventListener("focusin", handleFocusIn);
-@@ -2382,9 +2489,16 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2380,11 +2508,21 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+     return () => {
+       el.removeEventListener("scroll", handleScroll);
        el.removeEventListener("wheel", handleWheel);
++      doc.removeEventListener("touchstart", handleAnyTouchStart, { capture: true });
        el.removeEventListener("touchstart", handleTouchStart);
        el.removeEventListener("touchmove", handleTouchMove);
 -      el.removeEventListener("touchend", handleTouchEnd);
 -      el.removeEventListener("touchcancel", handleTouchEnd);
++      releaseTouchTarget?.();
++      releaseTouchTarget = null;
 +      doc.removeEventListener("touchend", handleTouchEnd, { capture: true });
 +      doc.removeEventListener("touchcancel", handleTouchEnd, { capture: true });
        if (settleTimerRef.current !== null) clearTimeout(settleTimerRef.current);
@@ -422,7 +458,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..c8b49b7ba5da14afb6395321b7f579ac
        el.removeEventListener(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, handleScrollbarDrag);
        doc.removeEventListener("pointerdown", handlePointerDown);
        doc.removeEventListener("focusin", handleFocusIn);
-@@ -2398,7 +2512,9 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2398,7 +2536,9 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
      const el = scrollElement ?? ctx.scrollRef?.current;
      if (!el) return;
  
@@ -433,7 +469,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..c8b49b7ba5da14afb6395321b7f579ac
      const itemsChanged = !generationChanged && oldestItemIdRef.current !== oldestItemId;
      const scrollPositionChanged =
        !generationChanged && handledScrollRevisionRef.current !== scrollRevision;
-@@ -2406,25 +2522,60 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2406,25 +2546,60 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
      handledScrollRevisionRef.current = scrollRevision;
  
      if (generationChanged) {
@@ -501,7 +537,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..c8b49b7ba5da14afb6395321b7f579ac
      // A finger-armed request waits while the pane is still moving, so the page
      // cannot land mid-fling. A pane that has been still for the settle window
      // fetches at once — a slow drag that stopped at the top has no momentum to
-@@ -2454,7 +2605,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2454,7 +2629,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
        }
        gestureFetchedRef.current = true;
        seekBaseRowsRef.current ??= rowCount;
@@ -510,7 +546,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..c8b49b7ba5da14afb6395321b7f579ac
        return;
      }
      // No open request: a settled page chains only while the gesture is still
-@@ -2462,12 +2613,14 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2462,12 +2637,14 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
      if (!itemsChanged || seekBaseRowsRef.current === null) return;
      if (rowCount > seekBaseRowsRef.current || seekPagesLeftRef.current <= 0) {
        seekBaseRowsRef.current = null;
@@ -562,7 +598,7 @@ index 538d81d024eda8b820110bd916c58653ec92c400..5b0a53680aa175e78d188ab18556b629
  /**
   * Flatten a `GET /v1/sessions/{id}` item into the flat
 diff --git a/web/src/pages/ChatPage.historyLoad.test.tsx b/web/src/pages/ChatPage.historyLoad.test.tsx
-index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..7781b1c2ef2214844ad7cc74b898395da91d9bec 100644
+index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..4f48eae7f7d34157fce9fa6e380834b70d19b481 100644
 --- a/web/src/pages/ChatPage.historyLoad.test.tsx
 +++ b/web/src/pages/ChatPage.historyLoad.test.tsx
 @@ -1,7 +1,12 @@
@@ -846,7 +882,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..7781b1c2ef2214844ad7cc74b898395d
      });
      expect(loadMoreHistory).toHaveBeenCalledTimes(before);
    });
-@@ -1224,6 +1430,168 @@ describe("HistoryAutoLoader", () => {
+@@ -1224,6 +1430,198 @@ describe("HistoryAutoLoader", () => {
      expect(loadMoreHistory).toHaveBeenCalledTimes(1);
    });
  
@@ -995,6 +1031,36 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..7781b1c2ef2214844ad7cc74b898395d
 +    expect(load.landed).toHaveBeenCalledTimes(1);
 +  });
 +
++  it("lands a held page when the finger lifts from a node the page removed", async () => {
++    const load = heldPageLoad();
++    const pane = touchPane(load);
++    await pane.pass(200);
++    // The finger rests on a node that a streaming update then replaces.
++    const target = document.createElement("span");
++    pane.el.append(target);
++    fireEvent.touchStart(target, { touches: [{ clientY: 300 }] });
++    await load.arrive();
++    target.remove();
++    // A detached node's touchend never reaches the document.
++    fireEvent.touchEnd(target, { touches: [] });
++    await act(async () => {});
++    expect(load.landed).toHaveBeenCalledTimes(1);
++  });
++
++  it("lands a held page once a new touch starts, when the last one's end was lost", async () => {
++    const load = heldPageLoad();
++    const pane = touchPane(load);
++    await pane.pass(200);
++    fireEvent.touchStart(pane.el, { touches: [{ clientY: 300 }] });
++    await load.arrive();
++    await pane.pass(500);
++    expect(load.landed).not.toHaveBeenCalled();
++    // No touchend ever came; a lone finger landing elsewhere means the earlier one lifted.
++    fireEvent.touchStart(document.body, { touches: [{ clientY: 50 }] });
++    await act(async () => {});
++    expect(load.landed).toHaveBeenCalledTimes(1);
++  });
++
 +  it("lands a wheel-armed page as soon as it arrives", async () => {
 +    const load = heldPageLoad();
 +    useChatStore.setState({
@@ -1015,7 +1081,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..7781b1c2ef2214844ad7cc74b898395d
    it("seeks from a touch drag and stops at the first new row", () => {
      const loadMoreHistory = vi.fn(async () => {
        useChatStore.setState({ loadingMoreHistory: true });
-@@ -1257,6 +1625,112 @@ describe("HistoryAutoLoader", () => {
+@@ -1257,6 +1655,112 @@ describe("HistoryAutoLoader", () => {
      expect(loadMoreHistory).toHaveBeenCalledTimes(2);
    });
  
@@ -1128,7 +1194,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..7781b1c2ef2214844ad7cc74b898395d
    it("gives a touch drag the same page budget as a flick when nothing new appears", () => {
      // A phone reader on a giant folded turn: the drag keeps paging until
      // something new shows, bounded like a wheel flick — not two pages that all
-@@ -1283,8 +1757,8 @@ describe("HistoryAutoLoader", () => {
+@@ -1283,8 +1787,8 @@ describe("HistoryAutoLoader", () => {
        stalled = loadMoreHistory.mock.calls.length === before;
      }
      expect(stalled).toBe(true);
@@ -1140,10 +1206,10 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..7781b1c2ef2214844ad7cc74b898395d
  
    it("resumes seeking on the reader's next gesture", () => {
 diff --git a/web/src/store/chatStore.navigation.test.ts b/web/src/store/chatStore.navigation.test.ts
-index 8484dfbb268bdd7a4206a86011aea75529aa9404..00f3a1fcada10479b41d2e101f80e7d82e5a3187 100644
+index 8484dfbb268bdd7a4206a86011aea75529aa9404..72705f0bcd27144915c2d09284b0c7e6c4bb2670 100644
 --- a/web/src/store/chatStore.navigation.test.ts
 +++ b/web/src/store/chatStore.navigation.test.ts
-@@ -1852,6 +1852,322 @@ describe("chatStore — switchTo", () => {
+@@ -1852,6 +1852,380 @@ describe("chatStore — switchTo", () => {
      ]);
    });
  
@@ -1368,6 +1434,64 @@ index 8484dfbb268bdd7a4206a86011aea75529aa9404..00f3a1fcada10479b41d2e101f80e7d8
 +    expect(useChatStore.getState().hasMoreHistory).toBe(false);
 +  });
 +
++  it("lands an older page on its own retry when the prefetch it joined fails", async () => {
++    const total = INITIAL_WINDOW_ITEMS + OLDER_HISTORY_PAGE_ITEMS;
++    const items = Array.from({ length: total }, (_, idx) =>
++      userMessage(`pfj_${idx.toString().padStart(4, "0")}`, `pfj ${idx}`),
++    );
++    seedSession("conv_pfj", items);
++    await useChatStore.getState().switchTo("conv_pfj");
++    const olderPageRequests = () =>
++      fetchMock.mock.calls.filter(([u]) =>
++        /\/v1\/sessions\/conv_pfj\/items\?.*after=/.test(String(u)),
++      );
++    let failPrefetch: (() => void) | null = null;
++    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
++      const url = typeof input === "string" ? input : input.toString();
++      if (/\/v1\/sessions\/conv_pfj\/items\?.*after=/.test(url) && failPrefetch === null) {
++        return new Promise<Response>((_resolve, reject) => {
++          failPrefetch = () => reject(new TypeError("network down"));
++        });
++      }
++      return defaultFetchHandler(input, init);
++    });
++
++    useChatStore.getState().prefetchMoreHistory();
++    await vi.waitFor(() => expect(failPrefetch).not.toBeNull());
++    // The reader's request joins the prefetch in flight, which then drops.
++    const page = useChatStore.getState().loadMoreHistory();
++    failPrefetch!();
++    await page;
++    expect(olderPageRequests()).toHaveLength(2);
++    expect(useChatStore.getState().blocks).toHaveLength(total);
++    expect(useChatStore.getState().loadingMoreHistory).toBe(false);
++  });
++
++  it("stops scroll-up for the window only once its own retry of a page fails too", async () => {
++    const total = INITIAL_WINDOW_ITEMS + OLDER_HISTORY_PAGE_ITEMS;
++    const items = Array.from({ length: total }, (_, idx) =>
++      userMessage(`pfg_${idx.toString().padStart(4, "0")}`, `pfg ${idx}`),
++    );
++    seedSession("conv_pfg", items);
++    await useChatStore.getState().switchTo("conv_pfg");
++    const olderPageRequests = () =>
++      fetchMock.mock.calls.filter(([u]) =>
++        /\/v1\/sessions\/conv_pfg\/items\?.*after=/.test(String(u)),
++      );
++    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
++      const url = typeof input === "string" ? input : input.toString();
++      if (/\/v1\/sessions\/conv_pfg\/items\?.*after=/.test(url)) {
++        return Promise.reject(new TypeError("network down"));
++      }
++      return defaultFetchHandler(input, init);
++    });
++
++    await useChatStore.getState().loadMoreHistory();
++    expect(olderPageRequests()).toHaveLength(2);
++    expect(useChatStore.getState().hasMoreHistory).toBe(false);
++    expect(useChatStore.getState().loadingMoreHistory).toBe(false);
++  });
++
 +  it("does not prefetch while a page is in flight or once history is exhausted", async () => {
 +    const total = INITIAL_WINDOW_ITEMS + OLDER_HISTORY_PAGE_ITEMS;
 +    const items = Array.from({ length: total }, (_, idx) =>
@@ -1529,7 +1653,7 @@ index 7ee9a20464b627310674ff34992b16bd7789321c..277e9d1b50c0ba9434d556c5ee054a89
      // that it now ends at the newest item, not at the pre-gap tail.
      const staleIds = getStale().blocks.map((b) => b.ctx.itemId);
 diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
-index bf514fbbe911858e5c657c47121fd540d57e9351..a0b226a5cd0584db6a51af5250527f26032bb1ca 100644
+index bf514fbbe911858e5c657c47121fd540d57e9351..72c9c44d55a9a29b8369dc28e9482269e7c85c7b 100644
 --- a/web/src/store/chatStore.ts
 +++ b/web/src/store/chatStore.ts
 @@ -1617,8 +1617,23 @@ export interface ChatActions {
@@ -1702,18 +1826,28 @@ index bf514fbbe911858e5c657c47121fd540d57e9351..a0b226a5cd0584db6a51af5250527f26
      const conversationId = sessionId ?? get().conversationId;
      const conversation = sessionId ? conversationRegistry.peek(sessionId)?.getState() : get();
      if (!conversation) return;
-@@ -4996,12 +5140,22 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+@@ -4996,12 +5140,32 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
        isConversationDisposed(conversationId) ||
        (setterForState(conversationId)?.historyGeneration ?? historyGeneration) !==
          historyGeneration;
 +    // Shared with a prefetch walk, which can fetch the page above this one meanwhile.
-+    const olderPage = olderHistoryPage(conversationId, oldestItemId, historyGeneration);
++    let olderPage = olderHistoryPage(conversationId, oldestItemId, historyGeneration);
      try {
 -      const { items, hasMore } = await fetchSessionItemsPage(conversationId, {
 -        olderThan: oldestItemId,
 -        limit: OLDER_HISTORY_PAGE_ITEMS,
 -      });
-+      const { items, hasMore } = await olderPage.page;
++      let page: SessionItemsPage;
++      try {
++        page = await olderPage.page;
++      } catch {
++        if (stale()) return;
++        // One retry of its own (the failed fetch is forgotten): the request may
++        // have joined a prefetch, and one dropped request should not end scroll-up.
++        olderPage = olderHistoryPage(conversationId, oldestItemId, historyGeneration);
++        page = await olderPage.page;
++      }
++      const { items, hasMore } = page;
        if (stale()) return;
 +      if (options?.beforeLanding) {
 +        await options.beforeLanding();
@@ -1729,7 +1863,7 @@ index bf514fbbe911858e5c657c47121fd540d57e9351..a0b226a5cd0584db6a51af5250527f26
        const newBlocks = itemsToBlocks(items);
        pageSet((state) => {
          // Rebind hydration resets the cursor to the fresh window's top while
-@@ -5034,6 +5188,32 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+@@ -5034,6 +5198,32 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
        pageSet({ loadingMoreHistory: false, hasMoreHistory: false });
      }
    },
