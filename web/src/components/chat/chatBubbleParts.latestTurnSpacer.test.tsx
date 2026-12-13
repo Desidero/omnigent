@@ -1,13 +1,7 @@
 import { cleanup, render } from "@testing-library/react";
-import type * as StickToBottomModule from "use-stick-to-bottom";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Bubble } from "@/lib/renderItems";
 import { LatestTurnSpacer } from "./chatBubbleParts";
-
-vi.mock("use-stick-to-bottom", async (importOriginal) => ({
-  ...(await importOriginal<typeof StickToBottomModule>()),
-  useStickToBottomContext: () => ({ scrollRef: { current: null } }),
-}));
 
 afterEach(() => {
   cleanup();

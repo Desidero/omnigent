@@ -13,7 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RenderItem, ToolState } from "@/lib/renderItems";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
-import { ConversationScrollLockContext } from "@/components/ai-elements/conversation";
+import { TranscriptFollow, TranscriptScrollContext } from "@/components/chat/transcriptFollow";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
 import { BlockRenderer, mayDefineReferenceLink, rendersOnlyWorkedFold } from "./BlockRenderer";
@@ -21,12 +21,10 @@ import { FilePathAwareMessageResponse, linkDestinationParser } from "./ChatMarkd
 
 afterEach(cleanup);
 
-// Stick-to-bottom lock fixture for the fold's expand snap. Module scope so
-// the provider value is a constant (jsx-no-constructed-context-values);
-// reset inside the test that uses it.
-const lockState = { isAtBottom: true, escapedFromLock: false };
-const lockStopScroll = vi.fn();
-const lockValue = { stopScroll: lockStopScroll, state: lockState };
+// Follow controller fixture for the fold's expand snap. Module scope so the
+// provider value is a constant (jsx-no-constructed-context-values).
+const transcriptFollow = new TranscriptFollow();
+const transcriptScroll = { el: null, follow: transcriptFollow };
 
 const FILE_VIEWER_NOOP = {
   openFile: () => {},
@@ -1248,7 +1246,7 @@ describe("BlockRenderer dispatch", () => {
 
       it("snaps the row into view on a user expand", () => {
         // Growing the trace never keeps the row put on its own: the
-        // stick-to-bottom scroller re-pins the bottom on the last turn,
+        // following transcript re-pins the bottom on the last turn,
         // and native scroll anchoring pins the answer elsewhere. Every
         // user expand snaps the row to the top so the trace reads from
         // its beginning.
@@ -1263,25 +1261,21 @@ describe("BlockRenderer dispatch", () => {
         expect(scrollSpy).toHaveBeenCalledWith({ block: "start" });
       });
 
-      it("releases the stick-to-bottom lock before snapping", () => {
-        // Viewing the last turn the view is pinned; without the release
-        // the library's resize-driven scrollToBottom overrides the snap
-        // (isAtBottom is still true from the pre-click view) and the
-        // click appears to do nothing.
-        lockState.isAtBottom = true;
-        lockState.escapedFromLock = false;
-        lockStopScroll.mockReset();
+      it("stops following the end before snapping", () => {
+        // Viewing the last turn the view follows the end; still following,
+        // the expand's growth is pinned over the snap and the click appears
+        // to do nothing.
+        transcriptFollow.jumpToLatest();
         render(
-          <ConversationScrollLockContext.Provider value={lockValue}>
+          <TranscriptScrollContext.Provider value={transcriptScroll}>
             <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
               <BlockRenderer items={settledItems()} sessionStatus="idle" />
             </FileViewerContext.Provider>
-          </ConversationScrollLockContext.Provider>,
+          </TranscriptScrollContext.Provider>,
         );
+        expect(transcriptFollow.following).toBe(true);
         fireEvent.click(screen.getByText("Worked"));
-        expect(lockStopScroll).toHaveBeenCalledTimes(1);
-        expect(lockState.isAtBottom).toBe(false);
-        expect(lockState.escapedFromLock).toBe(true);
+        expect(transcriptFollow.following).toBe(false);
         expect(scrollSpy).toHaveBeenCalledWith({ block: "start" });
       });
 
