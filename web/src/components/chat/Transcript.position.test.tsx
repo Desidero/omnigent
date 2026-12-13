@@ -4,7 +4,7 @@
 
 import { cleanup } from "@testing-library/react";
 import type * as ReactVirtualModule from "@tanstack/react-virtual";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { bubbleKey } from "./chatBubbleParts";
 import type { Bubble } from "@/lib/renderItems";
 import type * as ChatBubblePartsModule from "./chatBubbleParts";
@@ -21,7 +21,20 @@ vi.mock("@tanstack/react-virtual", async (importOriginal) => {
 });
 vi.mock("./chatBubbleParts", async (importOriginal) => {
   const original = await importOriginal<typeof ChatBubblePartsModule>();
-  return { ...original, BubbleView: () => <div /> };
+  // An assistant row lays out from its items, each a block the harness sizes.
+  return {
+    ...original,
+    BubbleView: ({ bubble }: { bubble: Bubble }) =>
+      bubble.kind === "assistant" ? (
+        <div>
+          {bubble.items.map((item) => (
+            <div key={item.itemId} data-testid={`item:${item.itemId}`} />
+          ))}
+        </div>
+      ) : (
+        <div />
+      ),
+  };
 });
 
 vi.setConfig({ testTimeout: 30_000 });
@@ -433,4 +446,73 @@ it.each([
   for (const [key, height] of Object.entries(changes)) m.sizes.set(key, height);
   await m.settle();
   expect(Math.abs(m.h.viewportTop("user:row-9") - before)).toBeLessThanOrEqual(1);
+});
+
+describe("inside a row taller than the view", () => {
+  const tall: AssistantBubble = {
+    ...assistant("tall"),
+    items: ["a", "b", "c"].map((itemId) => ({ kind: "text", itemId, text: itemId, final: true })),
+  };
+  /** A reader 200px into item b of a tall reply (items 800px each) between short rows. */
+  async function readingInside() {
+    const before = many("row", 6);
+    const after = many("after", 2);
+    const m = await mount(
+      { bubbles: [...before, tall, ...after] },
+      {
+        header: 40,
+        ...heightsOf(before, 280),
+        ...heightsOf(after, 280),
+        "item:a": 800,
+        "item:b": 800,
+        "item:c": 800,
+      },
+    );
+    await readerAt(m, 40 + 6 * 296 + 800 + 200);
+    const top = () => m.h.viewportTop("item:b");
+    return { m, top, start: top() };
+  }
+
+  it("holds the reading point when something above it in the row grows", async () => {
+    const { m, top, start } = await readingInside();
+    m.sizes.set("item:a", 1_100);
+    await m.settle();
+    expect(Math.abs(top() - start)).toBeLessThanOrEqual(1);
+  });
+
+  it("leaves the view alone when the row grows below the reading point (streaming)", async () => {
+    const { m, top, start } = await readingInside();
+    m.h.clearWrites();
+    m.sizes.set("item:c", 1_100);
+    await m.settle();
+    expect(m.h.writes()).toEqual([]);
+    expect(top()).toBe(start);
+  });
+
+  it("holds a change above the reading point that a scroll event reports before its measure", async () => {
+    const { m, top, start } = await readingInside();
+    m.sizes.set("item:a", 1_100);
+    // The reader's wheel lands in the same frame, ahead of the row's measure.
+    m.h.wheel(10);
+    await m.settle();
+    expect(Math.abs(top() - (start - 10))).toBeLessThanOrEqual(1);
+  });
+
+  it("limit: changes above and below in one frame are held by the larger part", async () => {
+    const { m, top, start } = await readingInside();
+    m.sizes.set("item:a", 1_100);
+    m.sizes.set("item:c", 900);
+    await m.settle();
+    // The row grew 400px, all of it held; the 100px below is the error.
+    expect(Math.abs(top() - start)).toBeLessThanOrEqual(100);
+  });
+
+  it("limit: a zero-net change inside the row moves the reader by the change above", async () => {
+    const { m, top, start } = await readingInside();
+    m.sizes.set("item:a", 1_000);
+    m.sizes.set("item:c", 600);
+    await m.settle();
+    // The row's height is unchanged, so nothing is measured and nothing is held.
+    expect(top()).toBe(start + 200);
+  });
 });
