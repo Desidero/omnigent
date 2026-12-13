@@ -1,12 +1,12 @@
 # reconnect-keeps-history
 
 Needs: lean-history-items, transcript-hold-position
-Covers: 59517f16a640b0ab
+Covers: 47b194b9ea724ed8
 
 Scrolled up in a conversation when the connection drops, you keep the
 history you were reading: after a long gap the client reads back far enough
-to reach what it had, instead of replacing everything with the newest 100
-items.
+to reach what it had, instead of replacing everything with the newest
+window of items.
 
 - **Turn on:** on by default.
 - **Docs:** none (fix).
@@ -14,7 +14,7 @@ items.
 
 ## Must hold
 
-- While the transcript last saved its reader away from the end (checked again for every page and once the fresh window has loaded, so a reader who scrolls up meanwhile counts), a reconnect whose gap outruns the four small backfill pages keeps reading back in older-history pages until it reaches the loaded items, up to about 1,000 items; the loaded history and its cursor stay as they were.
+- While the transcript last saved its reader away from the end (checked again for every page and once the fresh window has loaded, so a reader who scrolls up meanwhile counts), a reconnect whose gap outruns the four small backfill pages keeps reading back in older-history pages until it reaches the loaded items, stopping once it has read 1,000 items (the page that crosses that finishes); the loaded history and its cursor stay as they were.
 - A reader at the end, a conversation with nothing loaded, or a gap past that bound re-hydrates the newest window as before. The record covers the 24 conversations most recently saved, as the transcript's saved views do.
 
 ## Key code

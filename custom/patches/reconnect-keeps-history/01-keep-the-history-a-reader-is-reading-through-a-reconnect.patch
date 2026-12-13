@@ -25,9 +25,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  web/src/components/chat/Transcript.tsx |   2 +
  web/src/lib/readerPlace.test.ts        |  20 ++++
  web/src/lib/readerPlace.ts             |  23 +++++
- web/src/store/chatStore.test.ts        | 136 +++++++++++++++++++++++++
+ web/src/store/chatStore.test.ts        | 138 +++++++++++++++++++++++++
  web/src/store/chatStore.ts             |  94 ++++++++++++-----
- 5 files changed, 248 insertions(+), 27 deletions(-)
+ 5 files changed, 250 insertions(+), 27 deletions(-)
  create mode 100644 web/src/lib/readerPlace.test.ts
  create mode 100644 web/src/lib/readerPlace.ts
 
@@ -107,7 +107,7 @@ index 0000000000000000000000000000000000000000..385330a1ba299775d2104a6388f015cb
 +  return awayFromEnd.get(conversationId) === true;
 +}
 diff --git a/web/src/store/chatStore.test.ts b/web/src/store/chatStore.test.ts
-index 7ee9a20464b627310674ff34992b16bd7789321c..e6fc12ed2fde02796b67e7b1df80261320785bd7 100644
+index 277e9d1b50c0ba9434d556c5ee054a891f606b7c..376b9c3597e05490d8165bac3a46b1f786a30217 100644
 --- a/web/src/store/chatStore.test.ts
 +++ b/web/src/store/chatStore.test.ts
 @@ -5,6 +5,7 @@ import { journalEntry, journalPage } from "@/test/journalFixtures";
@@ -118,7 +118,7 @@ index 7ee9a20464b627310674ff34992b16bd7789321c..e6fc12ed2fde02796b67e7b1df802613
  import { RATE_LIMITED_WAIT_MAX_MS } from "@/lib/rateLimitedRetry";
  
  import { withUncommittedUserBubbles } from "@/components/chat/chatBubbleParts";
-@@ -11012,6 +11013,141 @@ describe("chatStore — startStreamPump reconnect loop", () => {
+@@ -11012,6 +11013,143 @@ describe("chatStore — startStreamPump reconnect loop", () => {
      await loop;
    });
  
@@ -234,7 +234,9 @@ index 7ee9a20464b627310674ff34992b16bd7789321c..e6fc12ed2fde02796b67e7b1df802613
 +    const route = fetchMock.getMockImplementation()!;
 +    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
 +      const url = typeof input === "string" ? input : input.toString();
-+      const fresh = /[?&]limit=100(&|$)/.test(url) && !url.includes("after=");
++      const fresh =
++        new URL(url, "http://test.local").searchParams.get("limit") ===
++          String(INITIAL_WINDOW_ITEMS) && !url.includes("after=");
 +      if (url.startsWith(`/v1/sessions/${id}/items?`) && fresh) noteReaderAwayFromEnd(id, true);
 +      return route(input, init);
 +    });
@@ -261,7 +263,7 @@ index 7ee9a20464b627310674ff34992b16bd7789321c..e6fc12ed2fde02796b67e7b1df802613
      const preGap = Array.from({ length: 30 }, (_, i) => gapUser("kpre", i));
      const windowItems = preGap.slice(-SESSION_HISTORY_PAGE_SIZE);
 diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
-index bcfabd7f27b6689f201d6e0aadcd7ad62b572508..87ea250a096b90c928fcd9098ef3e84986a4d80a 100644
+index ec5716db77ba62bf1d8a9567e1e2e1c89be76fd7..df26336888bc3b5fdfb652c254dfab5ddae3ed13 100644
 --- a/web/src/store/chatStore.ts
 +++ b/web/src/store/chatStore.ts
 @@ -43,6 +43,7 @@
@@ -272,7 +274,7 @@ index bcfabd7f27b6689f201d6e0aadcd7ad62b572508..87ea250a096b90c928fcd9098ef3e849
  import { getCachedServerInfo, reducedUiPollingEnabled } from "@/lib/capabilities";
  import type { InfiniteData, QueryClient } from "@tanstack/react-query";
  import { create } from "zustand";
-@@ -7130,6 +7131,14 @@ function dropEphemeralInFlightBlocks(
+@@ -7247,6 +7248,14 @@ function dropEphemeralInFlightBlocks(
   */
  const RECONNECT_BACKFILL_MAX_PAGES = 4;
  
@@ -287,7 +289,7 @@ index bcfabd7f27b6689f201d6e0aadcd7ad62b572508..87ea250a096b90c928fcd9098ef3e849
  /**
   * Launch stages are not replayed, so a launch last seen in flight takes a snapshot's
   * stage; one that settled unseen starts the runner grace a live `ready` would.
-@@ -7698,7 +7707,8 @@ async function rehydrateWindowOnReconnect(
+@@ -7815,7 +7824,8 @@ async function rehydrateWindowOnReconnect(
    get: Getter,
    ignoredNativeMessageIds: Set<string>,
    statusPatchFor: (s: ChatState) => Partial<ChatState>,
@@ -297,7 +299,7 @@ index bcfabd7f27b6689f201d6e0aadcd7ad62b572508..87ea250a096b90c928fcd9098ef3e849
    // Pinned at entry (still the caller's generation — its guards just passed).
    const generation = get().historyGeneration;
    let fresh: SessionItemsPage;
-@@ -7710,6 +7720,8 @@ async function rehydrateWindowOnReconnect(
+@@ -7827,6 +7837,8 @@ async function rehydrateWindowOnReconnect(
      return "failed";
    }
    if (isConversationDisposed(id) || get().historyGeneration !== generation) return "skipped";
@@ -306,7 +308,7 @@ index bcfabd7f27b6689f201d6e0aadcd7ad62b572508..87ea250a096b90c928fcd9098ef3e849
    const snapshotNativeMessageIds = nativeCompletedMessageIds(fresh.items);
    snapshotNativeMessageIds.forEach((messageId) => ignoredNativeMessageIds.add(messageId));
    const freshBlocks = itemsToBlocks(fresh.items);
-@@ -7912,34 +7924,56 @@ async function reconcileOnReconnect(
+@@ -8029,34 +8041,56 @@ async function reconcileOnReconnect(
    let items = page.items;
    let hasMore = page.hasMore;
    let covered = !hasMore || items.some((it) => preGapIds.has(it.id));
@@ -389,7 +391,7 @@ index bcfabd7f27b6689f201d6e0aadcd7ad62b572508..87ea250a096b90c928fcd9098ef3e849
        id,
        session,
        preGapIds,
-@@ -7948,8 +7982,14 @@ async function reconcileOnReconnect(
+@@ -8065,8 +8099,14 @@ async function reconcileOnReconnect(
        get,
        ignoredNativeMessageIds,
        statusPatchFor,
