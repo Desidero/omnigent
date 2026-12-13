@@ -4,11 +4,11 @@ Date: Tue, 8 Dec 2026 23:32:54 +0000
 Subject: [PATCH] fix(timers): follow the private-session rule for another
  session's timers
 
-Session timers and loops are scheduled tasks that send into a session,
-so they follow the same private-session rule as orchestration: an
-agent may set or cancel its own session's timers whatever that
-session's sharing, but reaching another session's timers or loop needs
-a calling session that is not shared with edit access.
+Session timers and loops are scheduled tasks that run as their owner
+and send into a session, so they follow the automations' rule: an agent
+may set or cancel its own session's timers whatever that session's
+sharing, but reaching another session's timers or loop needs a calling
+session that is not shared with edit access.
 
 - require_agent_session_target lets a verified source session act on
   itself and otherwise requires it to be private. A runner that names
@@ -36,23 +36,23 @@ Signed-off-by: Desidero <desidero@gmail.com>
  6 files changed, 140 insertions(+), 5 deletions(-)
 
 diff --git a/docs/AUTOMATIONS.md b/docs/AUTOMATIONS.md
-index 47d35c60c3ec2d3e092e950c1a48265f0d0cf91a..86a1bb4fce096212db58d01c12fd3c3eb18e3422 100644
+index c7a58845d0b151ba599bfbe45af4d4c468971fa9..1f0ab2d66c05f16192294786627a301e3874f1d6 100644
 --- a/docs/AUTOMATIONS.md
 +++ b/docs/AUTOMATIONS.md
 @@ -177,7 +177,7 @@ prompt, host and permission settings in that request. This also applies when
  the call inherits defaults. Direct changes you make in the UI or REST API keep
  their existing authorization rules.
  
--**Sessions shared with edit access.** Automations follow the same private-session rule as orchestration: a session shared with edit access can't change its owner's automations. That covers a session shared directly, through its parent session, through the session a side chat was opened from, or through its project. From such a session `sys_scheduled_task_create`, `sys_scheduled_task_update` and `sys_scheduled_task_delete` fail with the server's 403 (`Agent automation changes require an owned source session that is not shared with edit access`), and so do a clone or a Run now (`POST /v1/scheduled-tasks/{id}/clone`, `POST /v1/scheduled-tasks/{id}/run`) sent for an agent. Read-only sharing does not count: an automation's own run session, which is shared read-only with the people the automation is shared with, can still manage automations. `sys_scheduled_task_list` is not affected, and neither is `sys_timer_set`, which is saved through the session's own timer route. `sys_reminder_set` uses the create route, so it is refused from a session shared with edit access even though a reminder only messages its own session; set the reminder from a session that is not shared that way, or use a timer. A runner that sends its tunnel token without naming the calling session, as runners from before this check do when deleting, is checked against every open session it serves: the call is refused when any of them is shared with edit access, when the runner serves no open session, and on a server with a runner tunnel token allow-list, where a token does not name its runner. One such session therefore blocks token-only calls from every session on that runner. Changes you make in the web UI or directly through the REST API carry neither the session nor the runner token and keep their existing rules. The proactive agent's own routes (`PUT /v1/proactive-agent/settings/me`, `PUT /v1/proactive-agent/settings/workspace`, `PUT /v1/proactive-agent/prompt` and `POST /v1/proactive-agent/runs`) refuse every request a runner sends for an agent, from private sessions too. There is no setting for any of this.
-+**Sessions shared with edit access.** Automations follow the same private-session rule as orchestration: a session shared with edit access can't change its owner's automations. That covers a session shared directly, through its parent session, through the session a side chat was opened from, or through its project. From such a session `sys_scheduled_task_create`, `sys_scheduled_task_update` and `sys_scheduled_task_delete` fail with the server's 403 (`Agent automation changes require an owned source session that is not shared with edit access`), and so do a clone or a Run now (`POST /v1/scheduled-tasks/{id}/clone`, `POST /v1/scheduled-tasks/{id}/run`) sent for an agent. Read-only sharing does not count: an automation's own run session, which is shared read-only with the people the automation is shared with, can still manage automations. `sys_scheduled_task_list` is not affected, and neither are `sys_timer_set` and `sys_timer_cancel` on the calling session's own timers. Timers follow the same rule across sessions: an agent's request to set or cancel a timer or loop of another session (`POST /v1/sessions/{id}/timers`, `DELETE /v1/sessions/{id}/timers` and `DELETE /v1/sessions/{id}/timers/{timer_id}`) needs a calling session that is not shared with edit access. The runner names the calling session on its timer requests; a runner that names none is checked as below, except that the target session's own sharing does not count. `sys_reminder_set` uses the create route, so it is refused from a session shared with edit access even though a reminder only messages its own session; set the reminder from a session that is not shared that way, or use a timer. A runner that sends its tunnel token without naming the calling session, as runners from before this check do when deleting, is checked against every open session it serves: the call is refused when any of them is shared with edit access, when the runner serves no open session, and on a server with a runner tunnel token allow-list, where a token does not name its runner. One such session therefore blocks token-only calls from every session on that runner. Changes you make in the web UI or directly through the REST API carry neither the session nor the runner token and keep their existing rules. The proactive agent's own routes (`PUT /v1/proactive-agent/settings/me`, `PUT /v1/proactive-agent/settings/workspace`, `PUT /v1/proactive-agent/prompt` and `POST /v1/proactive-agent/runs`) refuse every request a runner sends for an agent, from private sessions too. There is no setting for any of this.
+-**Sessions shared with edit access.** Automations run as their owner, so they follow the same rule as the owner's memory, spaces and workflows: a session shared with edit access can't change its owner's automations. That covers a session shared directly, through its parent session, through the session a side chat was opened from, or through its project. From such a session `sys_scheduled_task_create`, `sys_scheduled_task_update` and `sys_scheduled_task_delete` fail with the server's 403 (`Agent automation changes require an owned source session that is not shared with edit access`), and so do a clone or a Run now (`POST /v1/scheduled-tasks/{id}/clone`, `POST /v1/scheduled-tasks/{id}/run`) sent for an agent. Event triggers follow it too: an agent can't create an event-triggered automation or switch a task to events (`trigger_config`) from such a session, nor edit the subscription of the trigger that continues its own session with `sys_trigger_subscription_update` (`PATCH /v1/scheduled-tasks/{id}/trigger-subscription`, refused with `Trigger subscription updates require an owned source session that is not shared with edit access`). Read-only sharing does not count: an automation's own run session, which is shared read-only with the people the automation is shared with, can still manage automations. `sys_scheduled_task_list` is not affected, and neither is `sys_timer_set`, which is saved through the session's own timer route. `sys_reminder_set` uses the create route, so it is refused from a session shared with edit access even though a reminder only messages its own session; set the reminder from a session that is not shared that way, or use a timer. A runner that sends its tunnel token without naming the calling session, as runners from before this check do when deleting, is checked against every open session it serves: the call is refused when any of them is shared with edit access, when the runner serves no open session, and on a server with a runner tunnel token allow-list, where a token does not name its runner. One such session therefore blocks token-only calls from every session on that runner. Changes you make in the web UI or directly through the REST API carry neither the session nor the runner token and keep their existing rules. The proactive agent's own routes (`PUT /v1/proactive-agent/settings/me`, `PUT /v1/proactive-agent/settings/workspace`, `PUT /v1/proactive-agent/prompt` and `POST /v1/proactive-agent/runs`) refuse every request a runner sends for an agent, from private sessions too. There is no setting for any of this.
++**Sessions shared with edit access.** Automations run as their owner, so they follow the same rule as the owner's memory, spaces and workflows: a session shared with edit access can't change its owner's automations. That covers a session shared directly, through its parent session, through the session a side chat was opened from, or through its project. From such a session `sys_scheduled_task_create`, `sys_scheduled_task_update` and `sys_scheduled_task_delete` fail with the server's 403 (`Agent automation changes require an owned source session that is not shared with edit access`), and so do a clone or a Run now (`POST /v1/scheduled-tasks/{id}/clone`, `POST /v1/scheduled-tasks/{id}/run`) sent for an agent. Event triggers follow it too: an agent can't create an event-triggered automation or switch a task to events (`trigger_config`) from such a session, nor edit the subscription of the trigger that continues its own session with `sys_trigger_subscription_update` (`PATCH /v1/scheduled-tasks/{id}/trigger-subscription`, refused with `Trigger subscription updates require an owned source session that is not shared with edit access`). Read-only sharing does not count: an automation's own run session, which is shared read-only with the people the automation is shared with, can still manage automations. `sys_scheduled_task_list` is not affected, and neither are `sys_timer_set` and `sys_timer_cancel` on the calling session's own timers. Timers follow the same rule across sessions: an agent's request to set or cancel a timer or loop of another session (`POST /v1/sessions/{id}/timers`, `DELETE /v1/sessions/{id}/timers` and `DELETE /v1/sessions/{id}/timers/{timer_id}`) needs a calling session that is not shared with edit access. The runner names the calling session on its timer requests; a runner that names none is checked as below, except that the target session's own sharing does not count. `sys_reminder_set` uses the create route, so it is refused from a session shared with edit access even though a reminder only messages its own session; set the reminder from a session that is not shared that way, or use a timer. A runner that sends its tunnel token without naming the calling session, as runners from before this check do when deleting, is checked against every open session it serves: the call is refused when any of them is shared with edit access, when the runner serves no open session, and on a server with a runner tunnel token allow-list, where a token does not name its runner. One such session therefore blocks token-only calls from every session on that runner. Changes you make in the web UI or directly through the REST API carry neither the session nor the runner token and keep their existing rules. The proactive agent's own routes (`PUT /v1/proactive-agent/settings/me`, `PUT /v1/proactive-agent/settings/workspace`, `PUT /v1/proactive-agent/prompt` and `POST /v1/proactive-agent/runs`) refuse every request a runner sends for an agent, from private sessions too. There is no setting for any of this.
  
  **New automation** starts with **Trigger type: Schedule**. Choose **Jira**, **Slack**, **GitHub**, **Linear**, **PagerDuty**, or **Google Calendar** in the same form to set up matching-item triggers (each option shows the service's logo); gallery templates preselect their integration. Choosing a type for the first time carries over your instructions. Switching back restores that type's draft until the dialog closes, including schedule settings and custom prompt edits. Integration choices require the same server capabilities as the template gallery. Existing automations keep their current editor.
  
 diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
-index 2aa06c88ff4b54f7179bc35e0f0c949dfa549b6c..eb40884663c6d5ad2a0c00fa560e4aaf673ea63b 100644
+index 8613bf644c70977e28776cf8299ebc2dae43c969..767f49c41f2a9d29a9b9eed73d2c4a8d026f5f9c 100644
 --- a/omnigent/runner/tool_dispatch.py
 +++ b/omnigent/runner/tool_dispatch.py
-@@ -5114,6 +5114,7 @@ async def _save_server_timer(
+@@ -5153,6 +5153,7 @@ async def _save_server_timer(
          resp = await server_client.post(
              f"{_session_url(conversation_id)}/timers",
              json={"seconds": seconds, "repeat": repeat, "note": note},
@@ -60,7 +60,7 @@ index 2aa06c88ff4b54f7179bc35e0f0c949dfa549b6c..eb40884663c6d5ad2a0c00fa560e4aaf
              timeout=30.0,
          )
          if resp.status_code < 400:
-@@ -5257,7 +5258,9 @@ async def _execute_timer_cancel(
+@@ -5296,7 +5297,9 @@ async def _execute_timer_cancel(
          return json.dumps({"timer_id": timer_id, "status": "not_found"})
      try:
          resp = await server_client.delete(
@@ -72,10 +72,10 @@ index 2aa06c88ff4b54f7179bc35e0f0c949dfa549b6c..eb40884663c6d5ad2a0c00fa560e4aaf
      except httpx.HTTPError as exc:
          return json.dumps({"error": f"sys_timer_cancel failed: {exc}"})
 diff --git a/omnigent/server/routes/_agent_origin.py b/omnigent/server/routes/_agent_origin.py
-index 0218a22e8e15c2ea828c855423ad174671432032..67d4a6f5de06d2fbee016a119d70b5d73cdba7f5 100644
+index 642100dc33f329be5b3585614b715c00d70d99ec..1e85c68523ed096c1988ccdf989f34ab611c23ba 100644
 --- a/omnigent/server/routes/_agent_origin.py
 +++ b/omnigent/server/routes/_agent_origin.py
-@@ -318,13 +318,16 @@ def _require_private_runner(
+@@ -320,13 +320,16 @@ def _require_private_runner(
      auth_provider: AuthProvider | None,
      conversation_store: ConversationStore,
      permission_store: PermissionStore | None,
@@ -93,7 +93,7 @@ index 0218a22e8e15c2ea828c855423ad174671432032..67d4a6f5de06d2fbee016a119d70b5d7
      """
      refusal = OmnigentError(
          f"{action} from a runner require that none of its sessions is shared with edit access",
-@@ -351,6 +354,8 @@ def _require_private_runner(
+@@ -353,6 +356,8 @@ def _require_private_runner(
      if not served:
          raise refusal
      for session in served:
@@ -102,7 +102,7 @@ index 0218a22e8e15c2ea828c855423ad174671432032..67d4a6f5de06d2fbee016a119d70b5d7
          try:
              _require_private_source(
                  session.id, action, owner, conversation_store, permission_store
-@@ -415,3 +420,49 @@ def require_agent_origin(
+@@ -417,3 +422,49 @@ def require_agent_origin(
      if private and not auth_off:
          _require_private_source(verified_id, action, owner, conversation_store, permission_store)
      return verified_id
@@ -153,10 +153,10 @@ index 0218a22e8e15c2ea828c855423ad174671432032..67d4a6f5de06d2fbee016a119d70b5d7
 +        exempt=normalize_uuid(target_id),
 +    )
 diff --git a/omnigent/server/routes/scheduled_tasks.py b/omnigent/server/routes/scheduled_tasks.py
-index fc2d999dcde826ff8b92a9fae996b2c6b9ae40f7..6cc3d6b17c35124c9e419d92e470f7622a11fa46 100644
+index 207b9b51fdb00df6ef6b3ab9382545e39d372949..ee5b9ce46d626efb60243a4b6ff244afad23cf78 100644
 --- a/omnigent/server/routes/scheduled_tasks.py
 +++ b/omnigent/server/routes/scheduled_tasks.py
-@@ -61,7 +61,10 @@ from omnigent.server.proactive_agent import (
+@@ -62,7 +62,10 @@ from omnigent.server.proactive_agent import (
      is_proactive_task,
      reject_proactive_agent_id,
  )
@@ -168,7 +168,7 @@ index fc2d999dcde826ff8b92a9fae996b2c6b9ae40f7..6cc3d6b17c35124c9e419d92e470f762
  from omnigent.server.routes._auth_helpers import require_access_and_level, require_user
  from omnigent.server.routes._host_launch import resolve_host_owner
  from omnigent.server.routes._session_create_validation import (
-@@ -3042,6 +3045,18 @@ def create_scheduled_tasks_router(
+@@ -3434,6 +3437,18 @@ def create_scheduled_tasks_router(
              raise OmnigentError("Session not found", code=ErrorCode.NOT_FOUND)
          return (None if user_id == RESERVED_USER_LOCAL else user_id), conv
  
@@ -187,7 +187,7 @@ index fc2d999dcde826ff8b92a9fae996b2c6b9ae40f7..6cc3d6b17c35124c9e419d92e470f762
      # A session remembers its running /loop in a label holding its timer's id,
      # changed by compare-and-swap, so clients arming or stopping at once, on any
      # replica, agree on which loop runs without listing timers.
-@@ -3172,6 +3187,7 @@ def create_scheduled_tasks_router(
+@@ -3566,6 +3581,7 @@ def create_scheduled_tasks_router(
              return JSONResponse(
                  {"durable": False, "reason": "a sub-agent's or side chat's timers aren't saved"}
              )
@@ -195,7 +195,7 @@ index fc2d999dcde826ff8b92a9fae996b2c6b9ae40f7..6cc3d6b17c35124c9e419d92e470f762
          agent_id = conv.agent_id
          interval = max(1, math.ceil(seconds))
          fire_at = math.ceil(time.time() + seconds)
-@@ -3304,7 +3320,8 @@ def create_scheduled_tasks_router(
+@@ -3698,7 +3714,8 @@ def create_scheduled_tasks_router(
          """
          if origin != "loop":
              raise OmnigentError("origin must be 'loop'", code=ErrorCode.INVALID_INPUT)
@@ -205,7 +205,7 @@ index fc2d999dcde826ff8b92a9fae996b2c6b9ae40f7..6cc3d6b17c35124c9e419d92e470f762
          label = LOOP_TIMER_LABEL_KEY
          # Clear the label only while it still names the loop read, then cancel that loop;
          # an arm that moved the label meanwhile keeps its loop and the stop looks again.
-@@ -3357,6 +3374,7 @@ def create_scheduled_tasks_router(
+@@ -3751,6 +3768,7 @@ def create_scheduled_tasks_router(
          if origin not in (None, "loop"):
              raise OmnigentError("origin must be 'loop'", code=ErrorCode.INVALID_INPUT)
          user_id, conv = await _timer_session(request, session_id)
@@ -256,10 +256,10 @@ index a22b102b679f70ed19f8f8c42314940724116eb0..b1a8850d07e458826d8ac116d0224f54
  
  @pytest.mark.asyncio
 diff --git a/tests/server/integration/test_scheduled_tasks_routes.py b/tests/server/integration/test_scheduled_tasks_routes.py
-index f1f616ff19f93b02157b18266bc7258e3942b53b..2176524792cb94553cb96f7400092eecfe89e051 100644
+index 6ba64643ad58939998b4af27d4e16205f0e2ee45..d6985b3702dd819c667597e6da0f92c7533064e2 100644
 --- a/tests/server/integration/test_scheduled_tasks_routes.py
 +++ b/tests/server/integration/test_scheduled_tasks_routes.py
-@@ -7609,6 +7609,63 @@ async def test_runners_naming_no_session_change_automations_only_when_theirs_are
+@@ -8089,6 +8089,63 @@ async def test_runners_naming_no_session_change_automations_only_when_theirs_are
      assert states == ([] if allowed else ["active"])
  
  

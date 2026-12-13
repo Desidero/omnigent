@@ -4,19 +4,22 @@ Date: Tue, 8 Dec 2026 23:21:01 +0000
 Subject: [PATCH] fix(automations): follow the private-session rule for agent
  automation changes
 
-Automations follow the same private-session rule as orchestration: a
+Automations run as their owner, so an agent changing them meets the
+same rule as one reaching the owner's memory, spaces and workflows: a
 session shared with edit access can't change its owner's automations.
-Orchestration already keeps such a session from messaging, launching or
-organizing the owner's other sessions (require_owned_session with
-private=True), and workflows, projects and memory follow the same rule;
-the automation routes only checked that the calling session is owned.
+Those routes check the calling session with require_owned_session and
+owner_private=True; the automation routes only checked that the calling
+session is owned.
 
-- require_agent_origin takes private=True and passes it on to
-  require_owned_session; Inbox posts keep the default.
+- require_agent_origin takes private=True and checks the source with
+  require_owned_session(private=True, owner_private=True); Inbox posts
+  keep the default.
 - The scheduled-task routes call it through one helper on create (which
-  clone shares), update, run-now and delete. Requests that carry neither
-  the source-session header nor a runner token, such as the web UI's,
-  keep their existing rules.
+  clone shares), update, run-now and delete, so event-triggered
+  automations are covered too. The trigger-subscription route, where
+  the session a trigger continues narrows or mutes it, checks it as
+  well. Requests that carry neither the source-session header nor a
+  runner token, such as the web UI's, keep their existing rules.
 - The runner's sys_scheduled_task_delete, and the clean-up delete of a
   reminder the server scheduled for another time, send the
   source-session header, as create and update do.
@@ -38,36 +41,38 @@ Signed-off-by: Desidero <desidero@gmail.com>
 ---
  docs/AUTOMATIONS.md                           |   2 +
  omnigent/runner/tool_dispatch.py              |  14 +-
- omnigent/server/routes/_agent_origin.py       |  87 +++++++
+ omnigent/server/routes/_agent_origin.py       |  89 +++++++
  .../server/routes/proactive_agent_admin.py    |  13 +-
  .../server/routes/proactive_agent_settings.py |  21 +-
- omnigent/server/routes/scheduled_tasks.py     |  39 +--
+ omnigent/server/routes/scheduled_tasks.py     |  44 ++--
  .../test_scheduled_task_tool_dispatch.py      |  18 +-
+ .../test_scheduled_task_session_triggers.py   |  68 ++++-
  .../test_scheduled_tasks_routes.py            | 242 +++++++++++++++++-
+ tests/server/routes/test_agent_origin.py      |  78 +++++-
  .../test_proactive_agent_settings_routes.py   |  16 ++
  tests/server/test_factory_access.py           |  60 +++++
  tests/server/test_proactive_agent_admin.py    |  15 ++
  tests/server/test_project_access_provider.py  |   3 +
- 12 files changed, 499 insertions(+), 31 deletions(-)
+ 14 files changed, 650 insertions(+), 33 deletions(-)
 
 diff --git a/docs/AUTOMATIONS.md b/docs/AUTOMATIONS.md
-index ac5433f817c6d5fe13f88e43a97aa95aa34063a6..47d35c60c3ec2d3e092e950c1a48265f0d0cf91a 100644
+index c399d429b62d320972ada15fec227dceb98284df..c7a58845d0b151ba599bfbe45af4d4c468971fa9 100644
 --- a/docs/AUTOMATIONS.md
 +++ b/docs/AUTOMATIONS.md
 @@ -177,6 +177,8 @@ prompt, host and permission settings in that request. This also applies when
  the call inherits defaults. Direct changes you make in the UI or REST API keep
  their existing authorization rules.
  
-+**Sessions shared with edit access.** Automations follow the same private-session rule as orchestration: a session shared with edit access can't change its owner's automations. That covers a session shared directly, through its parent session, through the session a side chat was opened from, or through its project. From such a session `sys_scheduled_task_create`, `sys_scheduled_task_update` and `sys_scheduled_task_delete` fail with the server's 403 (`Agent automation changes require an owned source session that is not shared with edit access`), and so do a clone or a Run now (`POST /v1/scheduled-tasks/{id}/clone`, `POST /v1/scheduled-tasks/{id}/run`) sent for an agent. Read-only sharing does not count: an automation's own run session, which is shared read-only with the people the automation is shared with, can still manage automations. `sys_scheduled_task_list` is not affected, and neither is `sys_timer_set`, which is saved through the session's own timer route. `sys_reminder_set` uses the create route, so it is refused from a session shared with edit access even though a reminder only messages its own session; set the reminder from a session that is not shared that way, or use a timer. A runner that sends its tunnel token without naming the calling session, as runners from before this check do when deleting, is checked against every open session it serves: the call is refused when any of them is shared with edit access, when the runner serves no open session, and on a server with a runner tunnel token allow-list, where a token does not name its runner. One such session therefore blocks token-only calls from every session on that runner. Changes you make in the web UI or directly through the REST API carry neither the session nor the runner token and keep their existing rules. The proactive agent's own routes (`PUT /v1/proactive-agent/settings/me`, `PUT /v1/proactive-agent/settings/workspace`, `PUT /v1/proactive-agent/prompt` and `POST /v1/proactive-agent/runs`) refuse every request a runner sends for an agent, from private sessions too. There is no setting for any of this.
++**Sessions shared with edit access.** Automations run as their owner, so they follow the same rule as the owner's memory, spaces and workflows: a session shared with edit access can't change its owner's automations. That covers a session shared directly, through its parent session, through the session a side chat was opened from, or through its project. From such a session `sys_scheduled_task_create`, `sys_scheduled_task_update` and `sys_scheduled_task_delete` fail with the server's 403 (`Agent automation changes require an owned source session that is not shared with edit access`), and so do a clone or a Run now (`POST /v1/scheduled-tasks/{id}/clone`, `POST /v1/scheduled-tasks/{id}/run`) sent for an agent. Event triggers follow it too: an agent can't create an event-triggered automation or switch a task to events (`trigger_config`) from such a session, nor edit the subscription of the trigger that continues its own session with `sys_trigger_subscription_update` (`PATCH /v1/scheduled-tasks/{id}/trigger-subscription`, refused with `Trigger subscription updates require an owned source session that is not shared with edit access`). Read-only sharing does not count: an automation's own run session, which is shared read-only with the people the automation is shared with, can still manage automations. `sys_scheduled_task_list` is not affected, and neither is `sys_timer_set`, which is saved through the session's own timer route. `sys_reminder_set` uses the create route, so it is refused from a session shared with edit access even though a reminder only messages its own session; set the reminder from a session that is not shared that way, or use a timer. A runner that sends its tunnel token without naming the calling session, as runners from before this check do when deleting, is checked against every open session it serves: the call is refused when any of them is shared with edit access, when the runner serves no open session, and on a server with a runner tunnel token allow-list, where a token does not name its runner. One such session therefore blocks token-only calls from every session on that runner. Changes you make in the web UI or directly through the REST API carry neither the session nor the runner token and keep their existing rules. The proactive agent's own routes (`PUT /v1/proactive-agent/settings/me`, `PUT /v1/proactive-agent/settings/workspace`, `PUT /v1/proactive-agent/prompt` and `POST /v1/proactive-agent/runs`) refuse every request a runner sends for an agent, from private sessions too. There is no setting for any of this.
 +
  **New automation** starts with **Trigger type: Schedule**. Choose **Jira**, **Slack**, **GitHub**, **Linear**, **PagerDuty**, or **Google Calendar** in the same form to set up matching-item triggers (each option shows the service's logo); gallery templates preselect their integration. Choosing a type for the first time carries over your instructions. Switching back restores that type's draft until the dialog closes, including schedule settings and custom prompt edits. Integration choices require the same server capabilities as the template gallery. Existing automations keep their current editor.
  
  New automations default to the **Omnigent Automation** project, which is created or reused when you save. That includes an automation created from a session's **Create automation** menu item, and one an agent creates with `sys_scheduled_task_create` without naming a project (see **Agent tools** above). Choose another project or remove the selection to opt out. Run sessions and their workers inherit the project, keeping automated work together in the sidebar. Existing automations keep their selected project.
 diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
-index 757b9d3a7fc99a340b07c9683a0e161ebe0ca87a..2aa06c88ff4b54f7179bc35e0f0c949dfa549b6c 100644
+index cc968ad8a9af8ebb447c925015043cef791bae74..8613bf644c70977e28776cf8299ebc2dae43c969 100644
 --- a/omnigent/runner/tool_dispatch.py
 +++ b/omnigent/runner/tool_dispatch.py
-@@ -5782,7 +5782,11 @@ _REMINDER_SESSION_PARAMS = {
+@@ -5876,7 +5876,11 @@ _REMINDER_SESSION_PARAMS = {
  
  
  async def _reminder_schedule_mismatch(
@@ -80,7 +85,7 @@ index 757b9d3a7fc99a340b07c9683a0e161ebe0ca87a..2aa06c88ff4b54f7179bc35e0f0c949d
  ) -> str | None:
      """
      An error for a reminder the server scheduled at another time, or ``None``.
-@@ -5807,7 +5811,7 @@ async def _reminder_schedule_mismatch(
+@@ -5901,7 +5905,7 @@ async def _reminder_schedule_mismatch(
      if task_url is None:
          return json.dumps({"error": f"{problem}; it returned no task id to delete"})
      try:
@@ -89,7 +94,7 @@ index 757b9d3a7fc99a340b07c9683a0e161ebe0ca87a..2aa06c88ff4b54f7179bc35e0f0c949d
          removed = deleted.status_code < 400
      except Exception:  # noqa: BLE001
          removed = False
-@@ -5930,7 +5934,9 @@ async def _execute_reminder_set(
+@@ -6024,7 +6028,9 @@ async def _execute_reminder_set(
      except ValueError:
          # Accepted, but the body can't be read: the reminder likely exists.
          return _reminder_may_exist(tool_name, "the server's reply to the create was unreadable")
@@ -100,7 +105,7 @@ index 757b9d3a7fc99a340b07c9683a0e161ebe0ca87a..2aa06c88ff4b54f7179bc35e0f0c949d
      if mismatch is not None:
          return mismatch
      return json.dumps(
-@@ -6103,7 +6109,7 @@ async def _execute_scheduled_task_tool(
+@@ -6239,7 +6245,7 @@ async def _execute_scheduled_task_tool(
                      }
                  )
              if tool_name == "sys_scheduled_task_delete":
@@ -110,7 +115,7 @@ index 757b9d3a7fc99a340b07c9683a0e161ebe0ca87a..2aa06c88ff4b54f7179bc35e0f0c949d
                  payload = {k: args[k] for k in _SCHEDULED_TASK_UPDATE_FIELDS if k in args}
                  refusal = await _scheduled_task_session_fields_refusal(
 diff --git a/omnigent/server/routes/_agent_origin.py b/omnigent/server/routes/_agent_origin.py
-index 22c21b6a0b832fd06b37a722b453a9dbc5e7e111..0218a22e8e15c2ea828c855423ad174671432032 100644
+index 22c21b6a0b832fd06b37a722b453a9dbc5e7e111..642100dc33f329be5b3585614b715c00d70d99ec 100644
 --- a/omnigent/server/routes/_agent_origin.py
 +++ b/omnigent/server/routes/_agent_origin.py
 @@ -26,6 +26,7 @@ from omnigent.server.routes.runner_tunnel import _expected_runner_id_from_header
@@ -121,7 +126,7 @@ index 22c21b6a0b832fd06b37a722b453a9dbc5e7e111..0218a22e8e15c2ea828c855423ad1746
  from omnigent.util.uuid import normalize_uuid
  
  # A request that carries only a runner token is checked against at most this many of the
-@@ -283,6 +284,81 @@ def runner_hosts_session(
+@@ -283,6 +284,83 @@ def runner_hosts_session(
      return True
  
  
@@ -136,13 +141,15 @@ index 22c21b6a0b832fd06b37a722b453a9dbc5e7e111..0218a22e8e15c2ea828c855423ad1746
 +    try:
 +        if permission_store is None:
 +            raise OmnigentError("no permission store", code=ErrorCode.FORBIDDEN)
-+        # A stopped ancestor leaves its open descendants on the runner.
++        # A stopped ancestor leaves its open descendants on the runner. Only
++        # ``owner_private`` refuses a session shared with edit access.
 +        require_owned_session(
 +            session_id,
 +            owner,
 +            conversation_store,
 +            permission_store,
 +            private=True,
++            owner_private=True,
 +            allow_inactive=True,
 +        )
 +    except OmnigentError as exc:
@@ -203,7 +210,7 @@ index 22c21b6a0b832fd06b37a722b453a9dbc5e7e111..0218a22e8e15c2ea828c855423ad1746
  def require_agent_origin(
      request: Request,
      *,
-@@ -293,6 +369,7 @@ def require_agent_origin(
+@@ -293,6 +371,7 @@ def require_agent_origin(
      permission_store: PermissionStore | None,
      required: bool = False,
      extra_label_keys: tuple[str, ...] = (),
@@ -211,7 +218,7 @@ index 22c21b6a0b832fd06b37a722b453a9dbc5e7e111..0218a22e8e15c2ea828c855423ad1746
  ) -> str | None:
      """Bind a runner-marked request to the owner's source session and runner.
  
-@@ -305,6 +382,10 @@ def require_agent_origin(
+@@ -305,6 +384,10 @@ def require_agent_origin(
      :param required: Reject requests without a verified source session,
          including on servers without auth. Otherwise UI/API callers and older
          runners, which never send the header, skip verification.
@@ -222,7 +229,7 @@ index 22c21b6a0b832fd06b37a722b453a9dbc5e7e111..0218a22e8e15c2ea828c855423ad1746
      :returns: The source session's canonical id, or ``None`` when verification
          was skipped.
      :raises OmnigentError: 403 when verification fails.
-@@ -314,6 +395,10 @@ def require_agent_origin(
+@@ -314,6 +397,10 @@ def require_agent_origin(
          raise OmnigentError(f"{action} require a source session", code=ErrorCode.FORBIDDEN)
      auth_off = auth_provider is None or owner == RESERVED_USER_LOCAL
      if not required and (auth_off or ORCHESTRATION_SOURCE_HEADER not in request.headers):
@@ -233,7 +240,7 @@ index 22c21b6a0b832fd06b37a722b453a9dbc5e7e111..0218a22e8e15c2ea828c855423ad1746
          return None
      origin = resolve_agent_origin(
          request,
-@@ -327,4 +412,6 @@ def require_agent_origin(
+@@ -327,4 +414,6 @@ def require_agent_origin(
      if origin.missing is not None:
          raise OmnigentError(f"{action} require {origin.missing}", code=ErrorCode.FORBIDDEN)
      (verified_id,) = origin.session_ids
@@ -332,21 +339,24 @@ index 4ae2362d5d6578cad56e2a3681b0fa6a93972ca7..0b3dfbea11ff581ef6235a9bb8671c7a
          request: Request, body: ProactiveAgentToggle
      ) -> ProactiveAgentSettings:
 diff --git a/omnigent/server/routes/scheduled_tasks.py b/omnigent/server/routes/scheduled_tasks.py
-index dbcc304771b928925370e63421b9f840a82a0640..fc2d999dcde826ff8b92a9fae996b2c6b9ae40f7 100644
+index f03be87a5be0291a12fb461618aef4465462c95d..207b9b51fdb00df6ef6b3ab9382545e39d372949 100644
 --- a/omnigent/server/routes/scheduled_tasks.py
 +++ b/omnigent/server/routes/scheduled_tasks.py
-@@ -853,6 +853,23 @@ def create_scheduled_tasks_router(
+@@ -1045,6 +1045,26 @@ def create_scheduled_tasks_router(
          user_id = require_user(request, auth_provider)
          return user_id if user_id is not None else RESERVED_USER_LOCAL
  
-+    def _require_private_agent_origin(request: Request, owner: str) -> None:
++    def _require_private_agent_origin(request: Request, owner: str) -> str | None:
 +        """Refuse an agent's change from a session collaborators can add input to.
 +
 +        The automation would run as the owner, so only the owner may steer the
 +        agent that creates, changes, runs or deletes it. Callers that name no
 +        source session, such as the web UI, are left alone.
++
++        :returns: The verified source session's id, or ``None`` when the request
++            names none.
 +        """
-+        require_agent_origin(
++        return require_agent_origin(
 +            request,
 +            action=_AGENT_AUTOMATION_ACTION,
 +            owner=owner,
@@ -359,11 +369,11 @@ index dbcc304771b928925370e63421b9f840a82a0640..fc2d999dcde826ff8b92a9fae996b2c6
      def _scheduler(request: Request) -> Any | None:
          """The live scheduler off app state, or ``None`` if not running."""
          return getattr(request.app.state, "scheduled_task_scheduler", None)
-@@ -1698,15 +1715,7 @@ def create_scheduled_tasks_router(
+@@ -1890,15 +1910,7 @@ def create_scheduled_tasks_router(
      ) -> dict[str, Any]:
          """Create a task from *body*; a clone may copy *cloned_from*'s source copy and pause."""
          owner = _owner(request)
--        await asyncio.to_thread(
+-        agent_source_id = await asyncio.to_thread(
 -            require_agent_origin,
 -            request,
 -            action=_AGENT_AUTOMATION_ACTION,
@@ -372,11 +382,11 @@ index dbcc304771b928925370e63421b9f840a82a0640..fc2d999dcde826ff8b92a9fae996b2c6
 -            conversation_store=conversation_store,
 -            permission_store=permission_store,
 -        )
-+        await asyncio.to_thread(_require_private_agent_origin, request, owner)
++        agent_source_id = await asyncio.to_thread(_require_private_agent_origin, request, owner)
          await require_automation_scope(request, body.session_id, body.project_id, rrule=body.rrule)
          _reject_proactive_agent(body.agent_id)
          workflow: Workflow | None = None
-@@ -2489,6 +2498,7 @@ def create_scheduled_tasks_router(
+@@ -2703,6 +2715,7 @@ def create_scheduled_tasks_router(
          The database scheduler also returns ``run_id`` to identify the queued run.
          """
          owner = _owner(request)
@@ -384,11 +394,11 @@ index dbcc304771b928925370e63421b9f840a82a0640..fc2d999dcde826ff8b92a9fae996b2c6
          owner_id = None if owner == RESERVED_USER_LOCAL else owner
          task = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
          _refuse_timer(task)
-@@ -2538,15 +2548,7 @@ def create_scheduled_tasks_router(
+@@ -2752,15 +2765,7 @@ def create_scheduled_tasks_router(
      ) -> dict[str, Any]:
          """Update mutable fields of a task and re-sync the scheduler."""
          owner = _owner(request)
--        await asyncio.to_thread(
+-        agent_source_id = await asyncio.to_thread(
 -            require_agent_origin,
 -            request,
 -            action=_AGENT_AUTOMATION_ACTION,
@@ -397,11 +407,27 @@ index dbcc304771b928925370e63421b9f840a82a0640..fc2d999dcde826ff8b92a9fae996b2c6
 -            conversation_store=conversation_store,
 -            permission_store=permission_store,
 -        )
-+        await asyncio.to_thread(_require_private_agent_origin, request, owner)
++        agent_source_id = await asyncio.to_thread(_require_private_agent_origin, request, owner)
          owner_id = None if owner == RESERVED_USER_LOCAL else owner
          stored = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
          await require_automation_scope(
-@@ -2940,6 +2942,7 @@ def create_scheduled_tasks_router(
+@@ -3206,6 +3211,7 @@ def create_scheduled_tasks_router(
+         owner_id = None if owner == RESERVED_USER_LOCAL else owner
+         caller_session_id: str | None = None
+         if request_from_agent(request):
++            # The trigger runs its owner's automation, so only the owner may steer it.
+             caller_session_id = await asyncio.to_thread(
+                 require_agent_origin,
+                 request,
+@@ -3215,6 +3221,7 @@ def create_scheduled_tasks_router(
+                 conversation_store=conversation_store,
+                 permission_store=permission_store,
+                 required=True,
++                private=True,
+             )
+         stored = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
+         _refuse_timer(stored)
+@@ -3326,6 +3333,7 @@ def create_scheduled_tasks_router(
          Remove the timer after deletion.
          """
          owner = _owner(request)
@@ -410,10 +436,10 @@ index dbcc304771b928925370e63421b9f840a82a0640..fc2d999dcde826ff8b92a9fae996b2c6
          task = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
          await require_automation_scope(request, task.session_id, task.project_id)
 diff --git a/tests/runner/test_scheduled_task_tool_dispatch.py b/tests/runner/test_scheduled_task_tool_dispatch.py
-index aa9c494e553e27c77bb0fca00600b1ea84db720a..3697b5c2aa502ecd4f54ca7c09b33246c020dc21 100644
+index b40215ec380eb355411080d9a980965b352e7eee..3822996efcbd1a519ce93f98c14d644163cef171 100644
 --- a/tests/runner/test_scheduled_task_tool_dispatch.py
 +++ b/tests/runner/test_scheduled_task_tool_dispatch.py
-@@ -109,8 +109,11 @@ class _RecordingClient:
+@@ -110,8 +110,11 @@ class _RecordingClient:
          self.headers.append(headers)
          return self._response
  
@@ -426,7 +452,7 @@ index aa9c494e553e27c77bb0fca00600b1ea84db720a..3697b5c2aa502ecd4f54ca7c09b33246
          return self._response
  
  
-@@ -1029,8 +1032,10 @@ async def test_delete_by_id(task_id: str, path_id: str) -> None:
+@@ -1030,8 +1033,10 @@ async def test_delete_by_id(task_id: str, path_id: str) -> None:
          "sys_scheduled_task_delete",
          json.dumps({"scheduled_task_id": task_id}),
          server_client=client,
@@ -437,7 +463,7 @@ index aa9c494e553e27c77bb0fca00600b1ea84db720a..3697b5c2aa502ecd4f54ca7c09b33246
  
  
  @pytest.mark.asyncio
-@@ -1203,8 +1208,11 @@ class _ReminderClient(_RecordingClient):
+@@ -1330,8 +1335,11 @@ class _ReminderClient(_RecordingClient):
              return self._info
          return self._session
  
@@ -450,7 +476,7 @@ index aa9c494e553e27c77bb0fca00600b1ea84db720a..3697b5c2aa502ecd4f54ca7c09b33246
          return self.delete_response
  
  
-@@ -1387,6 +1395,8 @@ async def test_reminder_scheduled_for_another_time_is_deleted(next_run_at: str |
+@@ -1514,6 +1522,8 @@ async def test_reminder_scheduled_for_another_time_is_deleted(next_run_at: str |
      assert "it was deleted" in out["error"]
      assert "status" not in out
      assert client.calls[-1] == ("DELETE", f"/v1/scheduled-tasks/{_TASK_ID}", None)
@@ -459,7 +485,7 @@ index aa9c494e553e27c77bb0fca00600b1ea84db720a..3697b5c2aa502ecd4f54ca7c09b33246
  
  
  @pytest.mark.asyncio
-@@ -1402,7 +1412,9 @@ async def test_reminder_reports_a_wrong_schedule_it_could_not_delete(
+@@ -1529,7 +1539,9 @@ async def test_reminder_reports_a_wrong_schedule_it_could_not_delete(
          client.delete_response = _Resp(status_code=503, body={"error": "unavailable"})
      else:
  
@@ -470,8 +496,94 @@ index aa9c494e553e27c77bb0fca00600b1ea84db720a..3697b5c2aa502ecd4f54ca7c09b33246
              client.calls.append(("DELETE", url, None))
              raise httpx.ConnectError("server unreachable")
  
+diff --git a/tests/server/integration/test_scheduled_task_session_triggers.py b/tests/server/integration/test_scheduled_task_session_triggers.py
+index 41a1d79643aa7d8c78f69b277faeef9c2bf11fea..5ddc89e06e83f09fba8ea4c99e1da4d02fbde430 100644
+--- a/tests/server/integration/test_scheduled_task_session_triggers.py
++++ b/tests/server/integration/test_scheduled_task_session_triggers.py
+@@ -11,7 +11,7 @@ import pytest
+ import pytest_asyncio
+ from fastapi import FastAPI
+ 
+-from omnigent.server.auth import LEVEL_OWNER
++from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
+ from omnigent.server.scheduled import session_triggers
+ from omnigent.server.scheduled.session_triggers import EVENT_TRIGGER_RULE
+ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+@@ -409,6 +409,72 @@ async def test_continued_session_can_edit_only_its_own_omnigent_trigger_subscrip
+     assert not_event.status_code == 400, not_event.text
+ 
+ 
++@pytest.mark.parametrize(
++    ("level", "allowed"), [(None, True), (LEVEL_READ, True), (LEVEL_EDIT, False)]
++)
++async def test_an_agent_changes_event_triggers_only_from_a_session_others_cannot_edit(
++    client: httpx.AsyncClient, db_uri: str, level: int | None, allowed: bool
++) -> None:
++    """Event triggers follow the private-session rule for an agent's automation changes.
++
++    The trigger runs its owner's automation, so an agent in a session shared with edit
++    access can't create one, switch a task to events, or edit the subscription of the
++    trigger that continues its own session; read-only sharing does not count.
++    """
++    from omnigent.runner.identity import (
++        ORCHESTRATION_SOURCE_HEADER,
++        RUNNER_TUNNEL_TOKEN_HEADER,
++        token_bound_runner_id,
++    )
++
++    conversations = SqlAlchemyConversationStore(db_uri)
++    permissions = SqlAlchemyPermissionStore(db_uri)
++    body = _trigger_body()
++    source = conversations.create_conversation(
++        agent_id=str(body["agent_id"]), host_id=_HOST, workspace=body.get("workspace")
++    )
++    token = "guarded-runner-token"
++    conversations.set_runner_id(source.id, token_bound_runner_id(token))
++    permissions.grant("alice@example.com", source.id, LEVEL_OWNER)
++    trigger = await client.post(
++        "/v1/scheduled-tasks",
++        json=_trigger_body(session_mode="continue", session_id=source.id),
++        headers=_headers(),
++    )
++    assert trigger.status_code == 200, trigger.text
++    scheduled = await client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
++    assert scheduled.status_code == 200, scheduled.text
++    if level is not None:
++        _make_user(db_uri, "bob@example.com")
++        permissions.grant("bob@example.com", source.id, level)
++    agent = {
++        **_headers(),
++        ORCHESTRATION_SOURCE_HEADER: source.id,
++        RUNNER_TUNNEL_TOKEN_HEADER: token,
++    }
++
++    muted = await client.patch(
++        f"/v1/scheduled-tasks/{trigger.json()['id']}/trigger-subscription",
++        json={"mute_session_ids": ["s_noisy"]},
++        headers=agent,
++    )
++    created = await client.post("/v1/scheduled-tasks", json=_trigger_body(), headers=agent)
++    switched = await client.patch(
++        f"/v1/scheduled-tasks/{scheduled.json()['id']}",
++        json={"trigger_config": _TRIGGER},
++        headers=agent,
++    )
++
++    for response in (muted, created, switched):
++        assert response.status_code == (200 if allowed else 403), response.text
++        if not allowed:
++            assert "not shared with edit access" in response.text
++    kept = await client.get(f"/v1/scheduled-tasks/{trigger.json()['id']}", headers=_headers())
++    assert kept.json()["trigger_config"].get("muted_session_ids") == (
++        ["s_noisy"] if allowed else None
++    )
++
++
+ async def test_a_subscription_update_merges_into_a_concurrent_edit(
+     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+ ) -> None:
 diff --git a/tests/server/integration/test_scheduled_tasks_routes.py b/tests/server/integration/test_scheduled_tasks_routes.py
-index 81381d0cea0f54fda1e9d296de04debc19a50032..f1f616ff19f93b02157b18266bc7258e3942b53b 100644
+index 64d55cd21c3d3662daca0be8b0b82daa6a20ed94..6ba64643ad58939998b4af27d4e16205f0e2ee45 100644
 --- a/tests/server/integration/test_scheduled_tasks_routes.py
 +++ b/tests/server/integration/test_scheduled_tasks_routes.py
 @@ -37,6 +37,7 @@ from omnigent.runner.identity import (
@@ -482,7 +594,7 @@ index 81381d0cea0f54fda1e9d296de04debc19a50032..f1f616ff19f93b02157b18266bc7258e
  from omnigent.runtime.agent_cache import AgentCache
  from omnigent.server.app import create_app
  from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ, SharingMode
-@@ -58,6 +59,9 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
+@@ -59,6 +60,9 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
  from omnigent.stores.conversation_store import (
      LOOP_TIMER_LABEL_KEY,
      LOOP_TIMER_SUPERSEDED_LABEL_KEY,
@@ -492,15 +604,15 @@ index 81381d0cea0f54fda1e9d296de04debc19a50032..f1f616ff19f93b02157b18266bc7258e
  )
  from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
  from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
-@@ -66,6 +70,7 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
+@@ -67,6 +71,7 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
  from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
      SqlAlchemyScheduledTaskStore,
  )
 +from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
+ from tests._helpers.statements import recorded_statements
  from tests.budgets import budget
  from tests.debug_log_helpers import capture_debug_rows
- from tests.server.conftest import ControllableMockClient
-@@ -743,6 +748,7 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
+@@ -749,6 +754,7 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
      mode: str,
      expected_status: int,
  ) -> None:
@@ -508,7 +620,7 @@ index 81381d0cea0f54fda1e9d296de04debc19a50032..f1f616ff19f93b02157b18266bc7258e
      token = "scheduled-approval-token"
      conversations = SqlAlchemyConversationStore(db_uri)
      source = conversations.create_conversation()
-@@ -793,6 +799,12 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
+@@ -799,6 +805,12 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
          assert updated.status_code == expected_status, updated.text
          stored = await auth_client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
          assert stored.json()["state"] == ("paused" if expected_status == 200 else "active")
@@ -520,8 +632,8 @@ index 81381d0cea0f54fda1e9d296de04debc19a50032..f1f616ff19f93b02157b18266bc7258e
 +        assert len(listed.json()["scheduled_tasks"]) == (0 if expected_status == 200 else 1)
  
  
- async def test_automations_gate_is_checked_per_request(
-@@ -1277,14 +1289,26 @@ async def test_database_scheduler_accepts_a_one_time_rule(
+ @pytest.mark.parametrize(
+@@ -1517,14 +1529,26 @@ async def test_database_scheduler_accepts_a_one_time_rule(
  
  
  @pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
@@ -549,7 +661,7 @@ index 81381d0cea0f54fda1e9d296de04debc19a50032..f1f616ff19f93b02157b18266bc7258e
      rule, fire_at = _one_time_rule_in(hours=2)
      when = datetime.fromtimestamp(fire_at, UTC)
      # The request body sys_reminder_set sends: no host or workspace, the session's own
-@@ -1303,7 +1327,7 @@ async def test_the_reminder_tools_request_continues_its_session(
+@@ -1543,7 +1567,7 @@ async def test_the_reminder_tools_request_continues_its_session(
              "kind": "reminder",
              "first_run_at": fire_at,
          },
@@ -558,7 +670,7 @@ index 81381d0cea0f54fda1e9d296de04debc19a50032..f1f616ff19f93b02157b18266bc7258e
      )
      assert resp.status_code == 200, resp.text
      assert resp.json()["kind"] == "reminder"
-@@ -7193,6 +7217,11 @@ async def test_agents_cannot_reach_an_automations_permissions(
+@@ -7445,6 +7469,11 @@ async def test_agents_cannot_reach_an_automations_permissions(
      assert _task_grantees(db_uri, task_id) == ["bob@example.com"]
  
  
@@ -570,7 +682,7 @@ index 81381d0cea0f54fda1e9d296de04debc19a50032..f1f616ff19f93b02157b18266bc7258e
  def _agent_headers(db_uri: str) -> dict[str, str]:
      """Headers of an agent tool call from a session Alice owns, on its bound runner."""
      token = "scheduled-approval-token"
-@@ -7371,6 +7400,215 @@ async def test_manual_agent_runs_preserve_the_authorized_target(
+@@ -7851,6 +7880,215 @@ async def test_manual_agent_runs_preserve_the_authorized_target(
              assert snapshot.session_id == target
  
  
@@ -786,6 +898,106 @@ index 81381d0cea0f54fda1e9d296de04debc19a50032..f1f616ff19f93b02157b18266bc7258e
  @_SHARING
  @pytest.mark.parametrize(
      "field",
+diff --git a/tests/server/routes/test_agent_origin.py b/tests/server/routes/test_agent_origin.py
+index b81af78a4a8d4472fd4b7183b633204b6fefc332..cde45266998d8a69124c34cefa69db10c84498bb 100644
+--- a/tests/server/routes/test_agent_origin.py
++++ b/tests/server/routes/test_agent_origin.py
+@@ -23,7 +23,13 @@ from omnigent.runner.identity import (
+     RUNNER_TUNNEL_TOKEN_HEADER,
+     token_bound_runner_id,
+ )
+-from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL, UnifiedAuthProvider
++from omnigent.server.auth import (
++    LEVEL_EDIT,
++    LEVEL_OWNER,
++    LEVEL_READ,
++    RESERVED_USER_LOCAL,
++    UnifiedAuthProvider,
++)
+ from omnigent.server.routes import _agent_origin
+ from omnigent.server.routes._agent_origin import (
+     AgentOrigin,
+@@ -31,6 +37,7 @@ from omnigent.server.routes._agent_origin import (
+     resolve_agent_origin,
+ )
+ from omnigent.server.session_orchestration import require_owned_session
++from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
+ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+@@ -700,3 +707,72 @@ def test_token_origins_memoize_ancestor_reads(
+     assert selects <= main_selects
+     if ancestry.startswith("shared_"):
+         assert selects < main_selects
++
++
++@pytest.mark.parametrize(
++    ("sharing", "refused"),
++    [
++        ("private", False),
++        ("viewer", False),
++        ("editor", True),
++        ("parent_editor", True),
++        ("side_chat_source_editor", True),
++    ],
++)
++@pytest.mark.parametrize("named", [True, False], ids=["named", "token_only"])
++def test_a_private_origin_refuses_a_source_others_can_edit(
++    db_uri: str, sharing: str, refused: bool, named: bool
++) -> None:
++    """``private=True`` refuses a source session someone else may add input to.
++
++    Shared with edit access directly, through its parent, or through the session a
++    side chat was opened from; read-only sharing does not count. Pinned here, at the
++    helper every agent automation, timer and workflow check goes through, so a
++    change in how ``require_owned_session`` treats editors shows up as a failure.
++    """
++    conversations = SqlAlchemyConversationStore(db_uri)
++    permissions = SqlAlchemyPermissionStore(db_uri)
++    permissions.ensure_user(_BOB, is_admin=False)
++    shared = conversations.create_conversation()
++    permissions.grant(_ALICE, shared.id, LEVEL_OWNER)
++    source = conversations.create_conversation(
++        parent_conversation_id=shared.id if sharing == "parent_editor" else None,
++        runner_id=_RUNNERS["token"],
++    )
++    permissions.grant(_ALICE, source.id, LEVEL_OWNER)
++    if sharing == "side_chat_source_editor":
++        conversations.set_labels(
++            source.id, {SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: shared.id}
++        )
++    if sharing in ("viewer", "editor"):
++        permissions.grant(_BOB, source.id, LEVEL_READ if sharing == "viewer" else LEVEL_EDIT)
++    elif sharing != "private":
++        permissions.grant(_BOB, shared.id, LEVEL_EDIT)
++    headers = {RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
++    if named:
++        headers[ORCHESTRATION_SOURCE_HEADER] = source.id
++
++    def call() -> str | None:
++        return require_agent_origin(
++            _connection(headers),
++            action="Agent automation changes",
++            owner=_ALICE,
++            auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
++            conversation_store=conversations,
++            permission_store=permissions,
++            private=True,
++        )
++
++    if not refused:
++        assert call() == (source.id if named else None)
++        return
++    with pytest.raises(OmnigentError) as refusal:
++        call()
++    assert refusal.value.code == ErrorCode.FORBIDDEN
++    assert refusal.value.message == (
++        "Agent automation changes require an owned source session that is not shared "
++        "with edit access"
++        if named
++        else "Agent automation changes from a runner require that none of its sessions is "
++        "shared with edit access"
++    )
 diff --git a/tests/server/routes/test_proactive_agent_settings_routes.py b/tests/server/routes/test_proactive_agent_settings_routes.py
 index 6258c1c5a6e9585918d6664d02235df3659e1d17..a1be721724c5b20985ebe8f24f0099dd41123441 100644
 --- a/tests/server/routes/test_proactive_agent_settings_routes.py
@@ -821,7 +1033,7 @@ index 6258c1c5a6e9585918d6664d02235df3659e1d17..a1be721724c5b20985ebe8f24f0099dd
      async with _client(db_uri, tmp_path) as client:
          off = await client.put(
 diff --git a/tests/server/test_factory_access.py b/tests/server/test_factory_access.py
-index 6955e0b7fdb35325acbc8d42c3ac253e66f229f7..00ee34acafb2cc072cdf30ad3bb13c5cf50f6723 100644
+index 16e680e256193aa2b69578c2762cf49f5bf5266f..f4dd54856085c210e40f7960288ee3faced6c97f 100644
 --- a/tests/server/test_factory_access.py
 +++ b/tests/server/test_factory_access.py
 @@ -3,8 +3,10 @@
@@ -855,8 +1067,8 @@ index 6955e0b7fdb35325acbc8d42c3ac253e66f229f7..00ee34acafb2cc072cdf30ad3bb13c5c
  from tests.server.test_factory_lifecycle import FACTORY_TABLES
  from tests.server.test_project_access_provider import (
      _PROVIDER_METHODS,
-@@ -404,6 +412,58 @@ async def test_a_session_a_project_shares_for_editing_counts_as_shared_for_agent
-         require_owned_session(session_id, ALICE, conversations, permissions, private=True)
+@@ -410,6 +418,58 @@ async def test_a_session_a_project_shares_for_editing_stays_owned_for_agent_writ
+                 )
  
  
 +@pytest.mark.asyncio
@@ -948,10 +1160,10 @@ index f54c19d15544180222f9c64ed25b34f31751db24..f89b1d21752576a5da9f5ace3c49d5a6
  
  async def test_admin_routes_authenticate_without_a_permission_store(
 diff --git a/tests/server/test_project_access_provider.py b/tests/server/test_project_access_provider.py
-index 4646878d0d109726ead8bbb2222affd64cdcc65d..58bd21a7a74517536017f7b2c8283f8ed1ded577 100644
+index 2adf17b1d15765c3a9e767a1c27f511ce979a769..4a8aaea657698efa15cfc4a5b8b7448a1ebfcfd7 100644
 --- a/tests/server/test_project_access_provider.py
 +++ b/tests/server/test_project_access_provider.py
-@@ -43,6 +43,7 @@ from omnigent.stores.project_store.access import (
+@@ -44,6 +44,7 @@ from omnigent.stores.project_store.access import (
      session_level_via_project,
  )
  from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -959,7 +1171,7 @@ index 4646878d0d109726ead8bbb2222affd64cdcc65d..58bd21a7a74517536017f7b2c8283f8e
  from tests._helpers.statements import recorded_statements
  
  ALICE = "alice@example.com"
-@@ -201,6 +202,7 @@ def _build_app(
+@@ -202,6 +203,7 @@ def _build_app(
      *,
      project_store: SqlAlchemyProjectStore | None = None,
      plane: str | None = None,
@@ -967,7 +1179,7 @@ index 4646878d0d109726ead8bbb2222affd64cdcc65d..58bd21a7a74517536017f7b2c8283f8e
  ) -> FastAPI:
      artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
      return create_app(
-@@ -218,6 +220,7 @@ def _build_app(
+@@ -219,6 +221,7 @@ def _build_app(
              else resolve_feature_flags({"OMNIGENT_FEATURES": features})
          ),
          project_access_provider=provider,

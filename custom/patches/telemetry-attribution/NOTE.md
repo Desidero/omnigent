@@ -1,7 +1,7 @@
 # telemetry-attribution
 
 Needs: none
-Covers: a0d74241563131ff
+Covers: a4b3a0e98881dff8
 
 Exported spans carry the runner (`omnigent.runner.id`), the host
 (`omnigent.host.id`, a resource attribute) and, when you opt in, the acting
@@ -27,7 +27,7 @@ user (`enduser.id`).
 - `omnigent/runtime/telemetry.py`: `should_capture_user`, `set_request_user`, `set_resource_attribute`, `_make_runner_id_processor`, `_make_user_id_processor`
 - `omnigent/debug_logging.py`: `current_runner_id`, `set_process_source`, `_RUNNER_OWNED_SOURCES`
 - `omnigent/host/connect.py`: `_serve_host_until_exit`, `set_resource_attribute`
-- `omnigent/server/app.py`: `set_request_user`
+- `omnigent/server/app.py`: `_HttpMetricsMiddleware`, `set_request_user`
 
 ## Tests
 

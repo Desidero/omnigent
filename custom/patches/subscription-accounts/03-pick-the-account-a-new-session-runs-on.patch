@@ -40,9 +40,9 @@ Docs: none (documented with its series in docs/providers.md)
  web/src/shell/NewChatDialog.test.tsx          |   3 +
  web/src/shell/NewChatDialog.tsx               |  58 +++++++--
  web/src/shell/ProjectSettingsDialog.test.tsx  |  99 ++++++++++++++
- web/src/shell/ProjectSettingsDialog.tsx       |  63 ++++++++-
+ web/src/shell/ProjectSettingsDialog.tsx       |  66 +++++++++-
  web/src/shell/projectPrefill.ts               |   3 +
- 14 files changed, 764 insertions(+), 10 deletions(-)
+ 14 files changed, 766 insertions(+), 11 deletions(-)
  create mode 100644 web/src/components/composer/accountSection.test.tsx
  create mode 100644 web/src/components/composer/accountSection.tsx
  create mode 100644 web/src/hooks/useHostProviders.ts
@@ -965,7 +965,7 @@ index 12bb71591c4c1d1fb534453bc8400a75dd2d897a..671f642162a19701bc5dca5158c4b103
 +  });
  });
 diff --git a/web/src/shell/ProjectSettingsDialog.tsx b/web/src/shell/ProjectSettingsDialog.tsx
-index cbe9a86a17fd2abf02011eb7f3669d7490f3b4e6..2cbe7bae470d3faaeb27f10174c57f455749689a 100644
+index 4e94cc7aac78f64563914673b2b4d8a6ec6eb83e..4f39fd0697bf04de4aa00164242a937c74f4c9fa 100644
 --- a/web/src/shell/ProjectSettingsDialog.tsx
 +++ b/web/src/shell/ProjectSettingsDialog.tsx
 @@ -1,6 +1,7 @@
@@ -978,15 +978,24 @@ index cbe9a86a17fd2abf02011eb7f3669d7490f3b4e6..2cbe7bae470d3faaeb27f10174c57f45
  
  import { ChevronDownIcon } from "lucide-react";
  import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-@@ -27,6 +28,7 @@ import { nativeEffortOptions } from "@/components/HarnessConfigControls";
- import { useProjectConfig, useUpdateProjectConfig } from "@/hooks/useConversations";
+@@ -27,6 +28,7 @@ import { useProjectConfig, useUpdateProjectConfig } from "@/hooks/useConversatio
  import { useAvailableAgents } from "@/hooks/useAvailableAgents";
- import { useHostModelOptions, useHosts } from "@/hooks/useHosts";
+ import { useAgentModelChoices } from "@/hooks/useAgentModelChoices";
+ import { useHosts } from "@/hooks/useHosts";
 +import { useHostProviders } from "@/hooks/useHostProviders";
  import { selectableSessionAgents } from "@/lib/agentGrouping";
  import { isFeatureEnabled, sandboxOptionLabel } from "@/lib/capabilities";
  import { useServerInfo } from "@/lib/CapabilitiesContext";
-@@ -156,6 +158,8 @@ export function ProjectSettingsDialog({
+@@ -38,7 +40,7 @@ import {
+   factoryRuntimeConfigIssue,
+   type FactoryRuntimeConfigIssue,
+ } from "@/lib/factoryRuntimeConfig";
+-import { isNativeCodingAgent } from "@/lib/nativeCodingAgents";
++import { isNativeCodingAgent, nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
+ import type { ProjectConfig } from "@/lib/projectsApi";
+ import {
+   clearProjectLaunchDefaults,
+@@ -150,6 +152,8 @@ export function ProjectSettingsDialog({
    // Default reasoning effort, offered alongside the model for harnesses with an
    // effort ladder; NONE stores no default (unset key).
    const [effort, setEffort] = useState<string>(NONE);
@@ -995,7 +1004,7 @@ index cbe9a86a17fd2abf02011eb7f3669d7490f3b4e6..2cbe7bae470d3faaeb27f10174c57f45
    const [workspaceOpen, setWorkspaceOpen] = useState(false);
    const [factoryStatus, setFactoryStatus] = useState<{
      projectId: string;
-@@ -228,6 +232,7 @@ export function ProjectSettingsDialog({
+@@ -222,6 +226,7 @@ export function ProjectSettingsDialog({
      setModel(c.model ?? NONE);
      // The server stores config untyped, so ignore a malformed effort.
      setEffort(typeof c.effort === "string" && c.effort ? c.effort : NONE);
@@ -1003,7 +1012,7 @@ index cbe9a86a17fd2abf02011eb7f3669d7490f3b4e6..2cbe7bae470d3faaeb27f10174c57f45
      setWorkspaceOpen(false);
      setRuntimeIssue(null);
      setPlacementChanged(false);
-@@ -291,6 +296,9 @@ export function ProjectSettingsDialog({
+@@ -285,6 +290,9 @@ export function ProjectSettingsDialog({
      else if (!agentUnresolved) delete config.model;
      if (supportsEffortDefault && effortValue !== NONE) config.effort = effortValue;
      else if (!agentUnresolved) delete config.effort;
@@ -1013,13 +1022,14 @@ index cbe9a86a17fd2abf02011eb7f3669d7490f3b4e6..2cbe7bae470d3faaeb27f10174c57f45
  
      const runtimeChanged = factoryRuntimeConfigChanged(stored ?? {}, config);
      const workspaceChangedHosts =
-@@ -434,6 +442,23 @@ export function ProjectSettingsDialog({
-       (effortLadderKnown(next) && !effortInLadder(effortLadder(next), effortValue));
-     if (dropEffort) setEffort(NONE);
+@@ -386,6 +394,24 @@ export function ProjectSettingsDialog({
+     // Keep only the shown level, and only if the new model's ladder can run it.
+     if (choices.effortClearsOnModel(pinned(effortValue), pinned(next))) setEffort(NONE);
    };
 +  // Accounts are listed per host and harness; with no host default, list the
 +  // first online host's, like the model catalog above.
-+  const accountHarness = selectedNativeSpec?.harness ?? selectedAgent?.harness ?? null;
++  const accountHarness =
++    nativeCodingAgentForAvailableAgent(selectedAgent)?.harness ?? selectedAgent?.harness ?? null;
 +  const accountHostId = hostId === SANDBOX_HOST_CHOICE ? null : modelCatalogHostId;
 +  const accountHost = onlineHosts.find((h) => h.host_id === accountHostId) ?? null;
 +  const { data: accountOptions = [] } = useHostProviders(accountHostId, accountHarness);
@@ -1037,7 +1047,7 @@ index cbe9a86a17fd2abf02011eb7f3669d7490f3b4e6..2cbe7bae470d3faaeb27f10174c57f45
    // The host the agent picker's readiness badges check against (its config
    // hints show whether a harness is set up there). Null when no concrete host.
    const warningHost = onlineHosts.find((h) => h.host_id === browsableHostId) ?? null;
-@@ -756,6 +781,40 @@ export function ProjectSettingsDialog({
+@@ -708,6 +734,40 @@ export function ProjectSettingsDialog({
                </Select>
              </Field>
            )}

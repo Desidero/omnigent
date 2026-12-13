@@ -69,19 +69,19 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  tests/host/test_connect.py                    |  46 ++++
  tests/host/test_databricks_credential.py      |  28 +++
  tests/host/test_frames.py                     |  21 +-
- .../integration/test_session_host_launch.py   | 110 +++++++-
+ .../integration/test_session_host_launch.py   |  99 ++++++++
  tests/server/scheduled/test_fire.py           |  78 +++++-
  .../test_databricks_sandbox_owner_identity.py |  14 +-
  tests/server/test_managed_host_keepalive.py   | 202 +++++++++++++++
  tests/test_git_credential_github.py           |  50 +++-
  tests/util/test_proxy_bearer.py               |  38 +++
- 27 files changed, 1263 insertions(+), 68 deletions(-)
+ 27 files changed, 1254 insertions(+), 66 deletions(-)
 
 diff --git a/deploy/databricks/README.md b/deploy/databricks/README.md
-index 458620611979898ddb6caf365e5314909a4d4355..c57ed359e0582215ae242f8392a9b5e70e8b5b59 100644
+index af358a4332270b9a73d47e0b1aea22a8121c23d1..4fc69228377347c584f95db3471f2e0001a17439 100644
 --- a/deploy/databricks/README.md
 +++ b/deploy/databricks/README.md
-@@ -359,6 +359,33 @@ the session's next turn, and its host is re-bootstrapped. While a runner is
+@@ -360,6 +360,33 @@ the session's next turn, and its host is re-bootstrapped. While a runner is
  connected, the keepalive runs a command in the Sandbox so it does not idle-stop,
  and refreshes the proxy bearer.
  
@@ -116,7 +116,7 @@ index 458620611979898ddb6caf365e5314909a4d4355..c57ed359e0582215ae242f8392a9b5e7
  owner has disconnected, their Sandbox stays after the session is deleted. With
  the managed-sandbox reaper enabled (`sandbox.reaper.enabled: true`; it is off by
 diff --git a/docs/AUTOMATIONS.md b/docs/AUTOMATIONS.md
-index ac5433f817c6d5fe13f88e43a97aa95aa34063a6..a732debcbdc83e981f2cba4edcfe63719a33d92d 100644
+index c399d429b62d320972ada15fec227dceb98284df..65ff3a723025ecf61ce5b4fb42cada6eafa71689 100644
 --- a/docs/AUTOMATIONS.md
 +++ b/docs/AUTOMATIONS.md
 @@ -232,7 +232,7 @@ Two timing caveats are worth knowing:
@@ -292,7 +292,7 @@ index 48dbee98f4c3b766b1ee107c9d07546577cd7d5e..6dd2491cc00904a0ab8b77650af1b6e3
          return 0  # decline; git tries the next helper / prompts
      username, token = cred
 diff --git a/omnigent/host/connect.py b/omnigent/host/connect.py
-index 76d0b6a3c74f69396e4ecc5924e4c877f66da510..b8e55163fed4c92ff0f4584e5573207248d3305a 100644
+index d5d09289bf5a8e99f5142690748644601bfa14f6..ce48a925cc8bc16d01af575b6617576432421c0d 100644
 --- a/omnigent/host/connect.py
 +++ b/omnigent/host/connect.py
 @@ -146,6 +146,7 @@ from omnigent.host.frames import (
@@ -303,7 +303,7 @@ index 76d0b6a3c74f69396e4ecc5924e4c877f66da510..b8e55163fed4c92ff0f4584e55732072
      HostRecoverSessionsFrame,
      HostRefreshHarnessesFrame,
      HostRefreshHarnessesResultFrame,
-@@ -7190,6 +7191,16 @@ class HostProcess:
+@@ -7196,6 +7197,16 @@ class HostProcess:
              )
          elif isinstance(frame, HostChromeProfileSetupSettingsFrame):
              self._chrome_profile_setup_json = json.dumps(frame.profile_setup)
@@ -457,7 +457,7 @@ index 66363b76e219122e471b075a634e96bfa9acdf60..b8f7347c437f835d033fb32a4ecc8f1a
          return 0
      refreshed_host, bearer = resolved
 diff --git a/omnigent/host/frames.py b/omnigent/host/frames.py
-index 35e0767f4505bd29dc0856728cf15890a93f047e..fe75cc3ebb1f2c689da1cf7b76a732eabd5cd9ef 100644
+index da3d3ee1e46cb6380aa325549c276cad4b4f8aff..dafbd23fe785b81914bade61505ea433d1b60d01 100644
 --- a/omnigent/host/frames.py
 +++ b/omnigent/host/frames.py
 @@ -63,6 +63,11 @@ HARNESS_NOT_CONFIGURED_ERROR_CODE = "harness_not_configured"
@@ -472,7 +472,7 @@ index 35e0767f4505bd29dc0856728cf15890a93f047e..fe75cc3ebb1f2c689da1cf7b76a732ea
  # when the host's launch handler raised before any runner process was spawned
  # (a post-spawn fault is not reported as a failure). Unlike the codes above
  # this is not a categorical refusal: the server cannot describe the cause from
-@@ -126,6 +131,9 @@ CAP_CHROME_COPY_SIGN_INS = "chrome_copy_sign_ins"
+@@ -129,6 +134,9 @@ CAP_CHROME_COPY_SIGN_INS = "chrome_copy_sign_ins"
  # The host turns its host-owned Chrome on or off without a restart and saves it as
  # ``host.chrome_browser`` (``host.chrome_browser_config``):
  CAP_CHROME_BROWSER_CONFIG = "chrome_browser_config"
@@ -482,7 +482,7 @@ index 35e0767f4505bd29dc0856728cf15890a93f047e..fe75cc3ebb1f2c689da1cf7b76a732ea
  
  # Every capability THIS build supports; reported verbatim in the hello frame.
  HOST_CAPABILITIES: list[str] = [
-@@ -155,6 +163,7 @@ HOST_CAPABILITIES: list[str] = [
+@@ -159,6 +167,7 @@ HOST_CAPABILITIES: list[str] = [
      CAP_CHROME_MANUAL_SIGN_IN,
      CAP_CHROME_PROFILE_SETUP_CONFIG,
      CAP_CHROME_BROWSER_CONFIG,
@@ -490,7 +490,7 @@ index 35e0767f4505bd29dc0856728cf15890a93f047e..fe75cc3ebb1f2c689da1cf7b76a732ea
  ]
  # The copy reads Chrome's key from the macOS Keychain, so only Macs offer it.
  if sys.platform == "darwin":
-@@ -252,11 +261,14 @@ def classify_launch_refusal(
+@@ -256,11 +265,14 @@ def classify_launch_refusal(
      :param error: The host's human-readable failure text.
      :param workspace: The server's authorized workspace for the session.
      :returns: :data:`HARNESS_NOT_CONFIGURED_ERROR_CODE`,
@@ -507,7 +507,7 @@ index 35e0767f4505bd29dc0856728cf15890a93f047e..fe75cc3ebb1f2c689da1cf7b76a732ea
      if error_code == WORKSPACE_MISSING_ERROR_CODE:
          return WORKSPACE_MISSING_ERROR_CODE
      # Rolling upgrade: an older host sends this exact categorical reason
-@@ -355,6 +367,7 @@ class HostFrameKind(str, Enum):
+@@ -359,6 +371,7 @@ class HostFrameKind(str, Enum):
      CHROME_COPY_SIGN_INS_RESULT = "host.chrome_copy_sign_ins_result"
      CHROME_BROWSER_CONFIG = "host.chrome_browser_config"
      CHROME_BROWSER_CONFIG_RESULT = "host.chrome_browser_config_result"
@@ -515,7 +515,7 @@ index 35e0767f4505bd29dc0856728cf15890a93f047e..fe75cc3ebb1f2c689da1cf7b76a732ea
  
  
  # ── Frame dataclasses ────────────────────────────────────
-@@ -1786,6 +1799,21 @@ class HostImportLocalDoneFrame:
+@@ -1794,6 +1807,21 @@ class HostImportLocalDoneFrame:
      failures: list[_JsonObject] = field(default_factory=list)
  
  
@@ -537,7 +537,7 @@ index 35e0767f4505bd29dc0856728cf15890a93f047e..fe75cc3ebb1f2c689da1cf7b76a732ea
  @dataclass
  class HostChromeProfileSetupSettingsFrame:
      """Server → host, once on connect: the deployment's Chrome browser profile setup.
-@@ -2100,6 +2128,7 @@ HostFrame = (
+@@ -2108,6 +2136,7 @@ HostFrame = (
      | HostImportLocalSessionChunkFrame
      | HostImportLocalDoneFrame
      | HostChromeProfileSetupSettingsFrame
@@ -545,7 +545,7 @@ index 35e0767f4505bd29dc0856728cf15890a93f047e..fe75cc3ebb1f2c689da1cf7b76a732ea
      | HostChromeProfileSetupFrame
      | HostChromeProfileSetupResultFrame
      | HostChromeProfileSetupCancelFrame
-@@ -2930,6 +2959,8 @@ def encode_host_frame(frame: HostFrame) -> str:
+@@ -2944,6 +2973,8 @@ def encode_host_frame(frame: HostFrame) -> str:
                  "failures": frame.failures,
              }
          )
@@ -554,7 +554,7 @@ index 35e0767f4505bd29dc0856728cf15890a93f047e..fe75cc3ebb1f2c689da1cf7b76a732ea
      if isinstance(frame, HostChromeProfileSetupSettingsFrame):
          return _encode_payload(
              {
-@@ -3588,6 +3619,8 @@ def _decode_known_host_frame(
+@@ -3608,6 +3639,8 @@ def _decode_known_host_frame(
              return _decode_import_local_session_chunk(msg)
          case HostFrameKind.IMPORT_LOCAL_DONE:
              return _decode_import_local_done(msg)
@@ -993,10 +993,10 @@ index acc0400852e8c8b152cc2abf120d91ac35e55ac4..0dab51c3f5eb0b37b40682136c0215a8
 +    )
 +    return ProxyBearerOutcome(ProxyBearerRenewal.DELIVERED)
 diff --git a/omnigent/server/routes/_sessions/helpers.py b/omnigent/server/routes/_sessions/helpers.py
-index 178c09078b409396f9560faebafa71e57a25a307..f881eec26456d3988868242799d97daf9a348cb3 100644
+index fa743ab318e4bb4c59050964d8d216466af8a795..96d3c3e4ba87786c345e5fd8cdc890f9f5971af5 100644
 --- a/omnigent/server/routes/_sessions/helpers.py
 +++ b/omnigent/server/routes/_sessions/helpers.py
-@@ -7222,6 +7222,55 @@ async def _launch_runner_on_host_impl(
+@@ -7351,6 +7351,55 @@ async def _launch_runner_on_host_impl(
          return attempt
  
  
@@ -1052,7 +1052,7 @@ index 178c09078b409396f9560faebafa71e57a25a307..f881eec26456d3988868242799d97daf
  def _move_in_progress_attempt(claim: str) -> _HostLaunchAttempt:
      """
      The refusal for a launch that finds a move's claim on the session.
-@@ -7257,6 +7306,8 @@ async def _launch_runner_on_host_locked(
+@@ -7386,6 +7435,8 @@ async def _launch_runner_on_host_locked(
      if is_move_claim(conv.runner_id) and not replace_move_claim:
          # The session is moving onto a new sandbox; that launch starts its runner.
          return _move_in_progress_attempt(conv.runner_id or "")
@@ -1062,10 +1062,10 @@ index 178c09078b409396f9560faebafa71e57a25a307..f881eec26456d3988868242799d97daf
      if recovery is not None and (
          recovery_allowed is None
 diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
-index 69609b6af6dadee561951bbe10099acc225890b4..594be2436f20ab04f7b916875a75fd696de40f0e 100644
+index 9f15cb4b95595e7eca0b4997ee5e705ca14c0dd6..4ceba774d47a86661aa0182b4f30d442520cf7d0 100644
 --- a/omnigent/server/routes/_sessions/orchestration.py
 +++ b/omnigent/server/routes/_sessions/orchestration.py
-@@ -70,6 +70,9 @@ from omnigent.harnesses.claude_native import PEER_MESSAGE_WAKE_KIND, PEER_MESSAG
+@@ -72,6 +72,9 @@ from omnigent.harnesses.claude_native import PEER_MESSAGE_WAKE_KIND, PEER_MESSAG
  from omnigent.host.frames import (
      HARNESS_NOT_CONFIGURED_ERROR_CODE as _HARNESS_NOT_CONFIGURED_ERROR_CODE,
  )
@@ -1075,7 +1075,7 @@ index 69609b6af6dadee561951bbe10099acc225890b4..594be2436f20ab04f7b916875a75fd69
  from omnigent.host.frames import (
      WORKSPACE_MISSING_ERROR_CODE as _WORKSPACE_MISSING_ERROR_CODE,
  )
-@@ -6087,7 +6090,11 @@ async def _bind_and_launch_managed_runner(
+@@ -6148,7 +6151,11 @@ async def _bind_and_launch_managed_runner(
                      runner_launch_acknowledged = launch_attempt.acknowledged
                      reason = (
                          launch_attempt.error or "harness not configured on the sandbox host"
@@ -1088,7 +1088,7 @@ index 69609b6af6dadee561951bbe10099acc225890b4..594be2436f20ab04f7b916875a75fd69
                          else None
                      )
                      if launch_attempt.error_code == "session_binding_changed":
-@@ -6751,19 +6758,24 @@ async def ensure_runner_connected(
+@@ -6812,19 +6819,24 @@ async def ensure_runner_connected(
              else:
                  _refusal_message = launch_attempt.error or ""
              if _refusal_code is not None and raise_host_refusal:
@@ -1119,7 +1119,7 @@ index 69609b6af6dadee561951bbe10099acc225890b4..594be2436f20ab04f7b916875a75fd69
              if _refusal_code is not None and _refusal_message:
                  _rer = getattr(app_state, "runner_exit_reports", None)
                  if _rer is not None:
-@@ -7504,7 +7516,10 @@ async def _run_managed_wake(
+@@ -7565,7 +7577,10 @@ async def _run_managed_wake(
                  host_registry,
                  host_conn,
              )
@@ -1131,7 +1131,7 @@ index 69609b6af6dadee561951bbe10099acc225890b4..594be2436f20ab04f7b916875a75fd69
                  reason = launch_attempt.error or "harness not configured on the sandbox host"
                  tracker.fail(session_id, reason)
                  _publish_sandbox_status(session_id, "failed", reason)
-@@ -8012,6 +8027,8 @@ def _host_launch_failure_message(host_error: str | None, host_error_code: str) -
+@@ -8077,6 +8092,8 @@ def _host_launch_failure_message(host_error: str | None, host_error_code: str) -
              "the agent's harness is not configured on the selected host — "
              f"run `{cli_invocation()} setup`"
          )
@@ -1140,7 +1140,7 @@ index 69609b6af6dadee561951bbe10099acc225890b4..594be2436f20ab04f7b916875a75fd69
      return "The session workspace no longer exists on the selected host."
  
  
-@@ -8059,6 +8076,7 @@ async def _persist_host_launch_failure_turn(
+@@ -8124,6 +8141,7 @@ async def _persist_host_launch_failure_turn(
      if host_error_code not in {
          _HARNESS_NOT_CONFIGURED_ERROR_CODE,
          _WORKSPACE_MISSING_ERROR_CODE,
@@ -1149,7 +1149,7 @@ index 69609b6af6dadee561951bbe10099acc225890b4..594be2436f20ab04f7b916875a75fd69
          raise ValueError(f"unsafe host launch error code: {host_error_code!r}")
      error = ErrorData(
 diff --git a/omnigent/server/routes/host_tunnel.py b/omnigent/server/routes/host_tunnel.py
-index 54934c6d829ea64e3732fce6a380f635060c3e41..35112e3e7a3638e70033362122f753907479f293 100644
+index 2bb003e13733337f7131b09536d92c3bc6858111..55072f87d985d726b319d19c2ffb64684378d30c 100644
 --- a/omnigent/server/routes/host_tunnel.py
 +++ b/omnigent/server/routes/host_tunnel.py
 @@ -40,6 +40,7 @@ from omnigent.host.frames import (
@@ -1194,8 +1194,8 @@ index 54934c6d829ea64e3732fce6a380f635060c3e41..35112e3e7a3638e70033362122f75390
 +                            cleanup_tasks.append(proxy_bearer_task)
                          for task in cleanup_tasks:
                              task.cancel()
-                         with anyio.move_on_after(
-@@ -1515,6 +1530,45 @@ async def _receive_loop(
+                         try:
+@@ -1518,6 +1533,45 @@ async def _receive_loop(
          )
  
  
@@ -1242,18 +1242,18 @@ index 54934c6d829ea64e3732fce6a380f635060c3e41..35112e3e7a3638e70033362122f75390
      requested: asyncio.Event,
      *,
 diff --git a/omnigent/server/scheduled/fire.py b/omnigent/server/scheduled/fire.py
-index c68a278c9caa35a2548e6be7686d39932873976b..6d587e815d59726b8f68fdc026e090cfa7858acc 100644
+index 349b1e8a900b84fd29e392cf424f36ece069fae1..1ca3dbc3f4da86cab0d19e768c8f5c319ba10107 100644
 --- a/omnigent/server/scheduled/fire.py
 +++ b/omnigent/server/scheduled/fire.py
-@@ -88,6 +88,7 @@ from omnigent.entities.workflow import Workflow
- from omnigent.errors import ErrorCode, OmnigentError
- from omnigent.factory.slack_manager_fire import manager_fire_problem, skip_disabled_manager_fire
+@@ -99,6 +99,7 @@ from omnigent.factory.slack_manager_fire import (
+     skip_disabled_manager_fire,
+ )
  from omnigent.factory.slack_trigger import factory_target, manager_marker_policy
 +from omnigent.host.frames import OWNER_CREDENTIAL_REQUIRED_ERROR_CODE
  from omnigent.mcp_selection import mcp_selection_revision
  from omnigent.native.permission_modes import (
      APPROVAL_SKIPPING_PERMISSION_MODES,
-@@ -3164,10 +3165,45 @@ async def _stop_unused_runner(
+@@ -3238,10 +3239,45 @@ async def _stop_unused_runner(
      await _stop_session_host_runner(session_id, host_id, runner_id, deps.host_registry)
  
  
@@ -1300,7 +1300,7 @@ index c68a278c9caa35a2548e6be7686d39932873976b..6d587e815d59726b8f68fdc026e090cf
      return {"error": "runner launch/dispatch failed", "error_code": "launch_failed"}
  
  
-@@ -3214,7 +3250,14 @@ def _make_connected_host_dispatch(deps: FireDeps) -> LaunchDispatch:
+@@ -3288,7 +3324,14 @@ def _make_connected_host_dispatch(deps: FireDeps) -> LaunchDispatch:
                  target.conn,
              )
              if attempt.error is not None:
@@ -1316,7 +1316,7 @@ index c68a278c9caa35a2548e6be7686d39932873976b..6d587e815d59726b8f68fdc026e090cf
  
              runner_client = await _wait_for_runner_client(
                  conv.id,
-@@ -3231,7 +3274,7 @@ def _make_connected_host_dispatch(deps: FireDeps) -> LaunchDispatch:
+@@ -3305,7 +3348,7 @@ def _make_connected_host_dispatch(deps: FireDeps) -> LaunchDispatch:
                      # got the prompt, rather than leave it redialing through the limit.
                      await _stop_unused_runner(deps, conv.id, host_id, attempt.runner_id)
                      raise
@@ -1325,7 +1325,7 @@ index c68a278c9caa35a2548e6be7686d39932873976b..6d587e815d59726b8f68fdc026e090cf
  
              # Re-read the row: the launch wrote runner_id, and the session-init
              # handshake wants the current agent binding.
-@@ -3320,6 +3363,9 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
+@@ -3394,6 +3437,9 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                  app_state=deps.app_state,
                  conversation_store=deps.conversation_store,
                  runner_router=deps.runner_router,
@@ -1335,7 +1335,7 @@ index c68a278c9caa35a2548e6be7686d39932873976b..6d587e815d59726b8f68fdc026e090cf
                  unattended=True,
              )
              if runner_client is None:
-@@ -3329,7 +3375,7 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
+@@ -3403,7 +3449,7 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                      else None
                  )
                  await _raise_if_runner_alive(deps, host_conn, conv.runner_id)
@@ -1436,7 +1436,7 @@ index 6aaf8f3d79316e6a8a2c7700c00edf277f0453eb..c474c9d00b17f530adb9aecb77652166
 +                os.unlink(temporary)
 +    return True
 diff --git a/tests/host/test_connect.py b/tests/host/test_connect.py
-index 2e831a7680c17852294f9ed68c94476a1cf135c1..b742a1a1fcd49d4b127b08c59d2ebc1e10d5ad10 100644
+index 82eccc24648bb2563387089045d7d63e708e59bd..324e8a0d12867558207c768dc4d744b767bb0da3 100644
 --- a/tests/host/test_connect.py
 +++ b/tests/host/test_connect.py
 @@ -11979,6 +11979,52 @@ async def test_stop_frame_never_overtakes_launch(
@@ -1532,7 +1532,7 @@ index 4162ef7376997bc2d730e5b430e990969e5a4593..87dad2c518d63a34e25a3088b6677ec4
      monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
  ) -> None:
 diff --git a/tests/host/test_frames.py b/tests/host/test_frames.py
-index 17f09549904ca1998c1b40eb5e25fd23860f5b6a..88f22492e3641ed4b1ec17ecab67fb543a6a1b9b 100644
+index d44925bfcc2ad2ef0dd9462b05c69d7556884492..0fe8dbd89dc2c18d7d48dec08680bde4c9d1a0aa 100644
 --- a/tests/host/test_frames.py
 +++ b/tests/host/test_frames.py
 @@ -12,6 +12,7 @@ from omnigent.harness_availability import HarnessAvailability
@@ -1561,7 +1561,7 @@ index 17f09549904ca1998c1b40eb5e25fd23860f5b6a..88f22492e3641ed4b1ec17ecab67fb54
      assert classify_launch_refusal(error_code, error, "/w") == expected
  
  
-@@ -3299,6 +3302,22 @@ def test_disk_status_accepts_maximum_int64_byte_counts() -> None:
+@@ -3323,6 +3326,22 @@ def test_disk_status_accepts_maximum_int64_byte_counts() -> None:
      assert decode_host_frame(encode_host_frame(valid)) == valid
  
  
@@ -1585,37 +1585,26 @@ index 17f09549904ca1998c1b40eb5e25fd23860f5b6a..88f22492e3641ed4b1ec17ecab67fb54
      from omnigent.host.frames import (
          CAP_CHROME_PROFILE_SETUP,
 diff --git a/tests/server/integration/test_session_host_launch.py b/tests/server/integration/test_session_host_launch.py
-index 426ae456b792cc36d6637598f40716aec094e84f..3fcb3342e960dbfef042ce50a5291604da43faff 100644
+index 89664de5169e572dc78a7b2f17951818a5320475..52536f4c3d690da8176af686b26c4fdbe8283730 100644
 --- a/tests/server/integration/test_session_host_launch.py
 +++ b/tests/server/integration/test_session_host_launch.py
-@@ -231,7 +231,11 @@ async def test_host_notifications_survive_recovery_retirement(
- 
- 
- async def _connect_host(
--    app: FastAPI, host_id: str = _HOST_ID, *, name: str = "laptop"
-+    app: FastAPI,
-+    host_id: str = _HOST_ID,
-+    *,
-+    name: str = "laptop",
+@@ -238,6 +238,7 @@ async def _connect_host(
+     *,
+     name: str = "laptop",
+     recover_interrupted_sessions: bool = False,
 +    capabilities: list[str] | None = None,
  ) -> ApplicationCommunicator:
      """Connect a mock host over the WebSocket tunnel and wait for it
      to register in the app's host registry.
-@@ -247,7 +251,12 @@ async def _connect_host(
-     assert accepted["type"] == "websocket.accept"
- 
-     hello = encode_host_frame(
--        HostHelloFrame(version="0.1.0-test", frame_protocol_version=1, name=name)
-+        HostHelloFrame(
-+            version="0.1.0-test",
-+            frame_protocol_version=1,
-+            name=name,
+@@ -258,6 +259,7 @@ async def _connect_host(
+             frame_protocol_version=1,
+             name=name,
+             recover_interrupted_sessions=recover_interrupted_sessions,
 +            capabilities=capabilities or [],
-+        )
+         )
      )
      await comm.send_input({"type": "websocket.receive", "text": hello})
-     registry = app.state.host_registry
-@@ -1163,6 +1172,103 @@ async def test_message_relaunch_deterministic_failure_persists_error_turn(
+@@ -1174,6 +1176,103 @@ async def test_message_relaunch_deterministic_failure_persists_error_turn(
      assert conv.runner_id != initial_runner_id
  
  
@@ -1720,10 +1709,10 @@ index 426ae456b792cc36d6637598f40716aec094e84f..3fcb3342e960dbfef042ce50a5291604
      "workspace,expected_detail",
      [
 diff --git a/tests/server/scheduled/test_fire.py b/tests/server/scheduled/test_fire.py
-index b957e525d06b1439075892c98de5dc2bb00c485c..d12ffb3489e961e90034dbbf98739df54414e7ea 100644
+index ae5f8feb608e954020f05e43e2f64d5f8949ea55..bed5f5ea3d1ce515b9b6fbd95eab72b81e41c509 100644
 --- a/tests/server/scheduled/test_fire.py
 +++ b/tests/server/scheduled/test_fire.py
-@@ -4589,7 +4589,10 @@ async def test_a_new_sessions_runner_that_never_connected_is_rate_limited_while_
+@@ -4590,7 +4590,10 @@ async def test_a_new_sessions_runner_that_never_connected_is_rate_limited_while_
      with pytest.raises(RuntimeError) as failure:
          await dispatcher(_FakeConversation(id="conv_1", agent_id="ag_1"), _task(user_id=None))
  
@@ -1735,7 +1724,7 @@ index b957e525d06b1439075892c98de5dc2bb00c485c..d12ffb3489e961e90034dbbf98739df5
      # Off, nothing asks the host; on, one status query on this failure path.
      assert queried == ["runner_1"] * asked
      # A deferred try launches its own runner, so this run's unused one is stopped.
-@@ -4626,12 +4629,83 @@ async def test_a_continued_sessions_runner_that_never_connected_is_rate_limited_
+@@ -4627,12 +4630,83 @@ async def test_a_continued_sessions_runner_that_never_connected_is_rate_limited_
      with pytest.raises(RuntimeError) as failure:
          await dispatcher(conv_store.existing["conv_prev"], _continuing_task())
  

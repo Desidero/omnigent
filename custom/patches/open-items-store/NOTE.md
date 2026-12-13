@@ -1,7 +1,7 @@
 # open-items-store
 
 Needs: side-schemas, chat-item-labels
-Covers: acf947a07c05fed7
+Covers: d72bb064b9a56bd0
 
 Open items (the questions, risks, findings, follow-ups and pinned links an agent raises) become
 records of their session, in the `open_items` side store, with labels such as `Q7` that the server

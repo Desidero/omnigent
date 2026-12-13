@@ -32,17 +32,17 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
  feature-map/sessions.md                     |  20 ++
- web/src/shell/PrimaryNavLink.tsx            |  55 ++++-
+ web/src/shell/PrimaryNavLink.tsx            |  60 ++++-
  web/src/shell/Sidebar.mobileDrawer.test.tsx | 162 +++++++++++++
  web/src/shell/Sidebar.test.tsx              |  20 ++
  web/src/shell/Sidebar.tsx                   | 253 +++++++-------------
- 5 files changed, 344 insertions(+), 166 deletions(-)
+ 5 files changed, 347 insertions(+), 168 deletions(-)
 
 diff --git a/feature-map/sessions.md b/feature-map/sessions.md
-index 43d81e316453c6bca31c19d671268117ee1aa601..fd51bceea47b38354638185c7b5955e380be035e 100644
+index 8491beadf1adc392f8894d3df2cf86ed6c54bd74..694c349ab979d06eaef29feddfba4823d2ea35fb 100644
 --- a/feature-map/sessions.md
 +++ b/feature-map/sessions.md
-@@ -650,6 +650,11 @@ the header menu), and each place is a separate entry point.
+@@ -671,6 +671,11 @@ the header menu), and each place is a separate entry point.
    side of the divider. Lifting past a third of its width, or after a quick flick,
    closes it; a shorter drag springs back. List scrolling, row taps, long-press
    reordering and horizontal scrollers keep their own touch handling.
@@ -54,7 +54,7 @@ index 43d81e316453c6bca31c19d671268117ee1aa601..fd51bceea47b38354638185c7b5955e3
  - `session-overview`: behind the `session_overview` release flag (off by
    default), the desktop chat header shows the session cost as a `$x.xx` chip
    beside the right-panel toggle, styled as selected while the card shows.
-@@ -1362,6 +1367,17 @@ On a wide phone (an unfolded foldable, or landscape), the sidebar docks beside
+@@ -1401,6 +1406,17 @@ On a wide phone (an unfolded foldable, or landscape), the sidebar docks beside
  the chat; drag its right edge by finger or mouse to resize it. Dragging the edge
  on past the minimum width closes it, and it reopens at its earlier width.
  
@@ -72,7 +72,7 @@ index 43d81e316453c6bca31c19d671268117ee1aa601..fd51bceea47b38354638185c7b5955e3
  **Databricks Sandbox and Arclet sessions:** Fork is enabled in the header,
  sidebar menus, and message actions, and offers the same destinations as any
  other session: connected hosts and each offered sandbox provider. Sessions
-@@ -1608,6 +1624,10 @@ feature overrides cannot enable unavailable ticket routes.
+@@ -1647,6 +1663,10 @@ feature overrides cannot enable unavailable ticket routes.
    docked sidebar under the finger before settling it open or closed, and a close
    swipe may begin within 24px on the content side of its divider. Component
    coverage lives in `web/src/shell/Sidebar.mobileDrawer.test.tsx`.
@@ -84,10 +84,10 @@ index 43d81e316453c6bca31c19d671268117ee1aa601..fd51bceea47b38354638185c7b5955e3
    `tests/e2e_ui/sessions/test_sidebar_bulk_actions.py::test_bulk_archive_moves_session_to_archived`,
    `tests/e2e_ui/sessions/test_archived_project_filter.py::test_archived_project_filter_narrows_and_resets`,
 diff --git a/web/src/shell/PrimaryNavLink.tsx b/web/src/shell/PrimaryNavLink.tsx
-index 9eef01c3d516d52d15ffdabc8845639b26633f66..1d9eea4663e24643017010c1e9271cea5b20f093 100644
+index 6ccb514937550ad88733e08ad146ccf0c508007a..87a7b5f87ee8e94ba9e59b14b65d89e8d726b46c 100644
 --- a/web/src/shell/PrimaryNavLink.tsx
 +++ b/web/src/shell/PrimaryNavLink.tsx
-@@ -3,12 +3,39 @@ import type { LucideIcon } from "lucide-react";
+@@ -3,6 +3,7 @@ import { ChevronRightIcon, type LucideIcon } from "lucide-react";
  import { Button } from "@/components/ui/button";
  import { Link } from "@/lib/routing";
  import { cn } from "@/lib/utils";
@@ -95,8 +95,9 @@ index 9eef01c3d516d52d15ffdabc8845639b26633f66..1d9eea4663e24643017010c1e9271cea
  import { SIDEBAR_ROW } from "./sidebarStyles";
  
  const HOVER_HIGHLIGHT = "hover:bg-muted hover:text-foreground dark:hover:bg-muted/50";
- const ACTIVE_HIGHLIGHT =
-   "bg-[var(--sidebar-active)] text-[var(--sidebar-active-foreground)] hover:bg-[var(--sidebar-active)] hover:text-[var(--sidebar-active-foreground)] dark:hover:bg-[var(--sidebar-active)] dark:hover:text-[var(--sidebar-active-foreground)]";
+@@ -17,6 +18,32 @@ export interface PrimaryNavLinkDisclosure {
+   label: string;
+ }
  
 +/** Full-width sidebar rows, or the icon-over-label cells of the phone drawer's strip. */
 +export type PrimaryNavLayout = "row" | "cell";
@@ -127,10 +128,14 @@ index 9eef01c3d516d52d15ffdabc8845639b26633f66..1d9eea4663e24643017010c1e9271cea
  export interface PrimaryNavLinkProps {
    to: string;
    label: string;
-@@ -18,6 +45,11 @@ export interface PrimaryNavLinkProps {
-   testId?: string;
-   onClick?: (event: MouseEvent<HTMLAnchorElement>) => void;
-   trailing?: ReactNode;
+@@ -29,9 +56,14 @@ export interface PrimaryNavLinkProps {
+   /**
+    * The chevron that folds the rows under the link. Like a project folder's header, the icon
+    * turns into it on desktop hover, it trails the label on touch layouts, and Left and Right
+-   * arrows collapse and expand; a click elsewhere on the link still navigates.
++   * arrows collapse and expand; a click elsewhere on the link still navigates. Rows only.
+    */
+   disclosure?: PrimaryNavLinkDisclosure;
 +  layout?: PrimaryNavLayout;
 +  /** Visible label in a cell; the accessible name stays `label`. */
 +  shortLabel?: string;
@@ -139,10 +144,12 @@ index 9eef01c3d516d52d15ffdabc8845639b26633f66..1d9eea4663e24643017010c1e9271cea
  }
  
  export function PrimaryNavLink({
-@@ -29,16 +61,24 @@ export function PrimaryNavLink({
+@@ -43,8 +75,15 @@ export function PrimaryNavLink({
    testId,
    onClick,
    trailing,
+-  disclosure,
++  disclosure: disclosureProp,
 +  layout = "row",
 +  shortLabel,
 +  className,
@@ -150,8 +157,11 @@ index 9eef01c3d516d52d15ffdabc8845639b26633f66..1d9eea4663e24643017010c1e9271cea
  }: PrimaryNavLinkProps) {
 +  const cell = layout === "cell";
 +  const visibleLabel = cell ? (shortLabel ?? label) : label;
-   return (
-     <Button
++  const disclosure = cell ? undefined : disclosureProp;
+   const iconNode = (
+     <Icon
+       className={cn(
+@@ -78,11 +117,13 @@ export function PrimaryNavLink({
        asChild
        variant="ghost"
        className={cn(
@@ -160,25 +170,26 @@ index 9eef01c3d516d52d15ffdabc8845639b26633f66..1d9eea4663e24643017010c1e9271cea
 +        cell
 +          ? CELL
 +          : [SIDEBAR_ROW, "w-full justify-start border-0 font-normal mobile-touch-target"],
+         disclosure && "group",
          HOVER_HIGHLIGHT,
          active && ACTIVE_HIGHLIGHT,
 +        className,
        )}
        data-testid={testId}
      >
-@@ -47,6 +87,8 @@ export function PrimaryNavLink({
-         onClick={onClick}
+@@ -93,6 +134,8 @@ export function PrimaryNavLink({
          componentId={componentId}
          aria-current={active ? "page" : undefined}
+         aria-expanded={disclosure?.expanded}
 +        aria-label={visibleLabel === label ? undefined : label}
 +        aria-keyshortcuts={ariaKeyShortcuts}
        >
-         <Icon
-           className={cn(
-@@ -54,7 +96,14 @@ export function PrimaryNavLink({
-             active ? "text-[var(--sidebar-active-foreground)]" : "text-muted-foreground",
-           )}
-         />
+         {disclosure ? (
+           <span className="relative flex size-4 shrink-0 items-center justify-center">
+@@ -119,7 +162,14 @@ export function PrimaryNavLink({
+         ) : (
+           iconNode
+         )}
 -        {label}
 +        {cell ? (
 +          // 4px under the Appearance interface size (11px at the phone default).
@@ -188,9 +199,9 @@ index 9eef01c3d516d52d15ffdabc8845639b26633f66..1d9eea4663e24643017010c1e9271cea
 +        ) : (
 +          label
 +        )}
-         {trailing}
-       </Link>
-     </Button>
+         {disclosure && (
+           <span
+             data-section-toggle
 diff --git a/web/src/shell/Sidebar.mobileDrawer.test.tsx b/web/src/shell/Sidebar.mobileDrawer.test.tsx
 index ca81df13be03da95d721e60b5fb07336b6d235f6..c9559269b3d4a5d609f05593388296998e125ff0 100644
 --- a/web/src/shell/Sidebar.mobileDrawer.test.tsx
@@ -369,10 +380,10 @@ index ca81df13be03da95d721e60b5fb07336b6d235f6..c9559269b3d4a5d609f0559338829699
 +  });
 +});
 diff --git a/web/src/shell/Sidebar.test.tsx b/web/src/shell/Sidebar.test.tsx
-index 7d74710beb0a570c581282d2e0aab3a97d1b08ba..230ccabe06df7c7ece234d9f9242ff987776c184 100644
+index 3816663f02922bf7598a09a8537e22819e0cf97c..e6797e03e9d402ff53afaf799e945f5d0cbd194c 100644
 --- a/web/src/shell/Sidebar.test.tsx
 +++ b/web/src/shell/Sidebar.test.tsx
-@@ -1917,6 +1917,26 @@ describe("Sidebar session list", () => {
+@@ -1918,6 +1918,26 @@ describe("Sidebar session list", () => {
      expect(onClose).toHaveBeenCalledOnce();
    });
  
@@ -400,10 +411,10 @@ index 7d74710beb0a570c581282d2e0aab3a97d1b08ba..230ccabe06df7c7ece234d9f9242ff98
      mockConversations(THREE_TYPE_CONVERSATIONS);
      renderSidebar(true, "/", undefined, AUTOMATIONS_INFO);
 diff --git a/web/src/shell/Sidebar.tsx b/web/src/shell/Sidebar.tsx
-index 7f02efb83fd62d4f76e1fa83b313b41d4f83f57a..112c0de1ecacc3bbcd8284c998c6d402f8fa741a 100644
+index 493dc4dbdaafc39eb90db570b68c2fa4fa65299b..6b52f1c071cb95a1802f0180825f76e3e4cfddc3 100644
 --- a/web/src/shell/Sidebar.tsx
 +++ b/web/src/shell/Sidebar.tsx
-@@ -376,7 +376,7 @@ import {
+@@ -379,7 +379,7 @@ import {
    type SidebarViewPreferences,
  } from "@/lib/sidebarViewPreferences";
  import { ExtensionPrimaryNavigation } from "@/extensions/ExtensionPrimaryNavigation";
@@ -412,7 +423,7 @@ index 7f02efb83fd62d4f76e1fa83b313b41d4f83f57a..112c0de1ecacc3bbcd8284c998c6d402
  import { SpaceSidebarNav, useFullScreenSpaceId } from "@/spaces/ui/SpaceSidebarNav";
  import { useExtensions } from "@/extensions/ExtensionProvider";
  import { extensionPathParts, resolveExtensionPageFromPath } from "@/extensions/catalog";
-@@ -1463,6 +1463,8 @@ function SidebarImpl({
+@@ -1469,6 +1469,8 @@ function SidebarImpl({
      },
      [],
    );
@@ -421,7 +432,7 @@ index 7f02efb83fd62d4f76e1fa83b313b41d4f83f57a..112c0de1ecacc3bbcd8284c998c6d402
    const closeSwipeEnabled = open && mobileLayout && dragProgress == null;
    const openSwipeEnabled = !open && !peek && mobileLayout && dragProgress == null;
    useSidebarSwipeToOpen({
-@@ -1851,153 +1853,96 @@ function SidebarImpl({
+@@ -1857,153 +1859,96 @@ function SidebarImpl({
  
              <div
                className={cn(
@@ -653,7 +664,7 @@ index 7f02efb83fd62d4f76e1fa83b313b41d4f83f57a..112c0de1ecacc3bbcd8284c998c6d402
                <SpaceSidebarNav active={isSpacePage} onNavigate={onNavClick} />
                {canvasEnabled && (
                  <PrimaryNavLink
-@@ -2015,33 +1960,15 @@ function SidebarImpl({
+@@ -2021,33 +1966,15 @@ function SidebarImpl({
                  onNavigate={onNavClick}
                />
                {usagePageEnabled && (
