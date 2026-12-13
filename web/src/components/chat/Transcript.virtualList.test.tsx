@@ -7,7 +7,11 @@ import userEvent from "@testing-library/user-event";
 import type { Bubble } from "@/lib/renderItems";
 import { Conversation, ConversationContent } from "@/components/ai-elements/conversation";
 import { useChatStore } from "@/store/chatStore";
-import type * as StickToBottomModule from "use-stick-to-bottom";
+import {
+  type ConversationScroller,
+  type TranscriptFollow,
+  detachActiveTranscript,
+} from "./transcriptFollow";
 import {
   isNativeFindShortcut,
   type TranscriptGeometry,
@@ -15,24 +19,8 @@ import {
   visibleTranscriptBubbles,
 } from "./Transcript";
 
-const scrollContext = vi.hoisted(() => ({
-  current: null as null | {
-    state: { isAtBottom: boolean; escapedFromLock: boolean; scrollTop: number };
-    stopScroll: () => void;
-    scrollToBottom: () => void;
-  },
-}));
-vi.mock("use-stick-to-bottom", async (importOriginal) => {
-  const original = await importOriginal<typeof StickToBottomModule>();
-  return {
-    ...original,
-    useStickToBottomContext: () => scrollContext.current ?? original.useStickToBottomContext(),
-  };
-});
-
 afterEach(() => {
   cleanup();
-  scrollContext.current = null;
 });
 
 const bubble: Extract<Bubble, { kind: "user" }> = {
@@ -106,9 +94,10 @@ function list(
   bubbles: Bubble[] = [bubble],
   conversationId?: string,
   loadingMoreHistory = false,
+  onScroller?: (scroller: ConversationScroller | null) => void,
 ) {
   return (
-    <Conversation>
+    <Conversation onScroller={onScroller}>
       <ConversationContent>
         <VirtualBubbleList
           bubbles={bubbles}
@@ -488,8 +477,8 @@ it("toggles mobile message actions on tap and shows the latest assistant's actio
 
 const undeliveredCopy: Bubble = { ...bubble, itemId: "lost", pending: true, undelivered: true };
 
-/** A scrolled-up pane whose stick-to-bottom lock starts as `lock`, for history-prepend holds. */
-function scrolledPane(lock: { isAtBottom: boolean; escapedFromLock: boolean }) {
+/** A pane, its reader scrolled up or following the end, for history-prepend holds. */
+function scrolledPane({ following }: { following: boolean }) {
   const scrollEl = document.createElement("div");
   Object.defineProperties(scrollEl, {
     scrollTop: { configurable: true, writable: true, value: 100 },
@@ -497,21 +486,27 @@ function scrolledPane(lock: { isAtBottom: boolean; escapedFromLock: boolean }) {
     scrollHeight: { configurable: true, value: 1_000 },
   });
   scrollEl.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
-  const state = { ...lock, scrollTop: 100 };
-  const stopScroll = vi.fn();
-  scrollContext.current = { state, stopScroll, scrollToBottom: vi.fn() };
+  // The conversation's own controller, which the list reads.
+  let follow: TranscriptFollow | null = null;
   const transcript = (bubbles: Bubble[], loadingMoreHistory = false) => (
     <MemoryRouter>
-      {list(false, scrollEl, vi.fn(), false, bubbles, undefined, loadingMoreHistory)}
+      {list(false, scrollEl, vi.fn(), false, bubbles, undefined, loadingMoreHistory, (next) => {
+        if (next) follow = next.follow;
+      })}
     </MemoryRouter>
   );
-  return { state, stopScroll, transcript };
+  const mount = (bubbles: Bubble[]) => {
+    const view = render(transcript(bubbles));
+    if (!following) act(() => follow!.detach());
+    return view;
+  };
+  return { scrollEl, follow: () => follow!, transcript, mount };
 }
 
 it.each([false, true])(
   "holds the visible row when a leading undelivered copy stays first (copy visible: %s)",
   (copyVisible) => {
-    const pane = scrolledPane({ isAtBottom: false, escapedFromLock: true });
+    const pane = scrolledPane({ following: false });
     const passThrough = vi.mocked(useVirtualizer).getMockImplementation()!;
     vi.mocked(useVirtualizer).mockImplementation((options) => {
       const instance = passThrough(options);
@@ -524,13 +519,13 @@ it.each([false, true])(
       } as never;
     });
     try {
-      const view = render(pane.transcript([undeliveredCopy, assistantBubble]));
+      const view = pane.mount([undeliveredCopy, assistantBubble]);
       const row = view.container.querySelector<HTMLElement>('[data-index="1"]')!;
       expect(row).toHaveAttribute("data-bubble-key", "assistant:response-1");
       const renamed: Bubble = { ...assistantBubble, stableId: "assistant-0" };
       view.rerender(pane.transcript([undeliveredCopy, bubble, renamed]));
-      expect(pane.stopScroll).toHaveBeenCalled();
-      expect(pane.state.scrollTop).toBe(300);
+      expect(pane.follow().following).toBe(false);
+      expect(pane.scrollEl.scrollTop).toBe(300);
       expect(view.container.querySelector('[data-index="2"]')).toBe(row);
     } finally {
       vi.mocked(useVirtualizer).mockImplementation(passThrough);
@@ -539,26 +534,26 @@ it.each([false, true])(
 );
 
 it("holds an undelivered-only viewport when older history loads above it", () => {
-  const pane = scrolledPane({ isAtBottom: false, escapedFromLock: true });
-  const view = render(pane.transcript([undeliveredCopy]));
+  const pane = scrolledPane({ following: false });
+  const view = pane.mount([undeliveredCopy]);
   view.rerender(pane.transcript([undeliveredCopy], true));
   view.rerender(pane.transcript([bubble, undeliveredCopy]));
-  expect(pane.stopScroll).toHaveBeenCalled();
-  expect(pane.state.scrollTop).toBe(300);
+  expect(pane.follow().following).toBe(false);
+  expect(pane.scrollEl.scrollTop).toBe(300);
 });
 
 it.each([
   { scenario: "the first snapshot", loadingPage: false },
   { scenario: "a page leaving the copy first", loadingPage: true },
 ])("does not hold an undelivered-only viewport for $scenario", ({ loadingPage }) => {
-  const pane = scrolledPane({ isAtBottom: true, escapedFromLock: false });
-  const view = render(pane.transcript([undeliveredCopy]));
+  const pane = scrolledPane({ following: true });
+  const view = pane.mount([undeliveredCopy]);
   if (loadingPage) view.rerender(pane.transcript([undeliveredCopy], true));
   view.rerender(
     pane.transcript(loadingPage ? [undeliveredCopy, bubble] : [bubble, undeliveredCopy]),
   );
-  expect(pane.stopScroll).not.toHaveBeenCalled();
-  expect(pane.state).toEqual({ isAtBottom: true, escapedFromLock: false, scrollTop: 100 });
+  expect(pane.follow().following).toBe(true);
+  expect(pane.scrollEl.scrollTop).toBe(100);
 });
 
 it("keeps a renamed top bubble's row across a history prepend", () => {
@@ -757,7 +752,9 @@ it("compensates a prepend during a restore without a saved position", () => {
     wrapper.getBoundingClientRect = () => ({ top: contentTop - scrollEl.scrollTop }) as DOMRect;
     act(() => useChatStore.setState({ conversationId: "restore-bottom" }));
     view.rerender(list(false, scrollEl, vi.fn(), false, before, "restore-bottom"));
-    expect(scroller.scrollTop).toBe(4_499);
+    expect(scroller.scrollTop).toBe(4_500);
+    // The reader scrolls up.
+    act(() => detachActiveTranscript());
     scrollEl.scrollTop = 2_000;
     deliver();
 
@@ -865,6 +862,7 @@ it("leaves the above-list shift to the observer during normal paging", () => {
     wrapper.getBoundingClientRect = () => ({ top: contentTop - scrollEl.scrollTop }) as DOMRect;
     frames.run(frames.latest());
     frames.run(frames.latest());
+    act(() => detachActiveTranscript());
     scrollEl.scrollTop = 1_000;
     contentTop = 946;
     view.rerender(

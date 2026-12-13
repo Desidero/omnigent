@@ -9,8 +9,7 @@ import {
   useState,
 } from "react";
 import { createPortal, flushSync } from "react-dom";
-import { elementScroll, measureElement, useVirtualizer } from "@tanstack/react-virtual";
-import { useStickToBottomContext } from "use-stick-to-bottom";
+import { measureElement, useVirtualizer } from "@tanstack/react-virtual";
 import {
   Conversation,
   ConversationContent,
@@ -55,15 +54,11 @@ import {
 } from "@/pages/ChatIndicators";
 import { CHAT_COLUMN_WIDTH } from "@/pages/chatLayout";
 import {
-  type ConversationScroller,
   BubbleView,
-  ConversationScrollRefBridge,
   HistoryAutoLoader,
   HistoryLoadingIndicator,
   JumpToTopButton,
-  KeepBottomOnResize,
   LatestTurnSpacer,
-  ScrollToBottomOnSend,
   WorkingIndicatorRow,
   bubbleKey,
   collectPendingElicitations,
@@ -79,6 +74,11 @@ import {
   withUncommittedUserBubbles,
 } from "@/components/chat/chatBubbleParts";
 import { TranscriptPaletteCommands } from "@/components/chat/TranscriptPaletteCommands";
+import {
+  type ConversationScroller,
+  gateOpen,
+  useTranscriptScroll,
+} from "@/components/chat/transcriptFollow";
 import { usePeerSessionMessageDisplay } from "@/lib/peerSessionMessagePreferences";
 import { SCROLL_RESTORE_BUDGET_MS } from "@/shell/useScrollRestore";
 
@@ -88,11 +88,9 @@ export interface TranscriptProps {
   setConversationEl: (el: HTMLDivElement | null) => void;
   /** Wrapper element the JumpToTopButton attaches its hover listeners to. */
   containerEl: HTMLElement | null;
-  /** StickToBottom scroll container + lock controls, lifted by the bridge. */
+  /** The scroll container and its follow controller, lifted by Conversation. */
   scroller: ConversationScroller | null;
   setScroller: (s: ConversationScroller | null) => void;
-  /** Bumped on each local send so the list scrolls back to the bottom. */
-  sendScrollNonce: number;
   hasMoreHistory: boolean;
   loadingMoreHistory: boolean;
   isMobileViewport: boolean;
@@ -246,7 +244,6 @@ function TranscriptImpl({
   containerEl,
   scroller,
   setScroller,
-  sendScrollNonce,
   hasMoreHistory,
   loadingMoreHistory,
   isMobileViewport,
@@ -510,6 +507,7 @@ function TranscriptImpl({
         className="session-chat-transcript @container/chat relative flex min-h-0 flex-1 overflow-hidden"
       >
         <Conversation
+          onScroller={setScroller}
           className={cn(
             !isMobileViewport &&
               (hasPinnedBanner ? "chat-scroll-composer-fade" : "chat-scroll-fade"),
@@ -526,9 +524,6 @@ function TranscriptImpl({
               CHAT_COLUMN_WIDTH,
             )}
           >
-            {/* Scroll helpers — must live inside StickToBottom to access context. */}
-            <ScrollToBottomOnSend nonce={sendScrollNonce} />
-            <KeepBottomOnResize />
             <HistoryAutoLoader
               scrollElement={scroller?.el ?? null}
               rowCount={display.streamBubbles.length}
@@ -612,8 +607,6 @@ function TranscriptImpl({
               remeasureNonce={spacerMeasureNonce}
             />
           </ConversationContent>
-          {/* After the content, so the scroll element's ref is attached when its layout effect runs. */}
-          <ConversationScrollRefBridge onScroller={setScroller} />
           <TranscriptPaletteCommands
             conversationId={display.conversationId}
             bubbles={display.streamBubbles}
@@ -785,13 +778,13 @@ export function activeTurnIdAtBubbleIndex(bubbles: Bubble[], midIndex: number): 
 }
 
 /**
- * Windows the bubble list off the StickToBottom scroll container so only the
+ * Windows the bubble list off the conversation scroll container so only the
  * on-screen slice mounts — switching into a long conversation no longer pays to
  * mount every bubble's markdown/tool subtree at once.
  *
  * The window is one flex child of the content div, sized to the full measured
  * height (`getTotalSize`), with mounted rows padded to their offsets. Keeping the
- * wrapper at full height preserves `scrollHeight`, so StickToBottom's
+ * wrapper at full height preserves `scrollHeight`, so the follow pin's
  * at-bottom math, the TranscriptScrollbar, and the LatestTurnSpacer all keep
  * measuring the whole transcript even though most rows are unmounted. Rows are
  * keyed by `bubbleKey` so measured heights follow a bubble across a streaming
@@ -864,6 +857,11 @@ function rememberTranscriptView(convId: string, snap: TranscriptViewSnapshot): v
 const BOTTOM_EPSILON_PX = 8;
 /** Space between virtualized rows, shared by the virtualizer's offsets and the list's layout. */
 const ROW_GAP_PX = 16;
+/**
+ * The virtualizer's end distance for the follow gate. Distance is never
+ * negative, so -1 turns its end pins off while the reader is away.
+ */
+const endThreshold = (open: boolean) => (open ? 1 : -1);
 const RESTORE_CANCEL_EVENTS = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
 function bubbleIndexForItem(bubbles: readonly Bubble[], itemId: string): number {
   const index = bubbles.findIndex(
@@ -936,31 +934,10 @@ export function VirtualBubbleList({
   /** Publishes virtualizer-derived geometry up to the rail/spacer. */
   onGeometryChange: (geometry: TranscriptGeometry) => void;
 }) {
-  const ctx = useStickToBottomContext() as ReturnType<typeof useStickToBottomContext> & {
-    stopScroll: () => void;
-    state: { isAtBottom: boolean; escapedFromLock: boolean; scrollTop: number };
-  };
-  const ctxRef = useRef(ctx);
-  ctxRef.current = ctx;
-  // A commit can transiently shorten the transcript and clamp a following reader to that height.
-  // Re-pin only a reader the commit moved up from the end (the library pins 1px short of it);
-  // a user scroll lands in its own task.
-  const followingScrollTopRef = useRef<number | null>(null);
-  followingScrollTopRef.current =
-    scrollEl &&
-    ctx.state.isAtBottom &&
-    !ctx.state.escapedFromLock &&
-    scrollEl.scrollHeight - scrollEl.clientHeight - scrollEl.scrollTop <= 2
-      ? scrollEl.scrollTop
-      : null;
-  useLayoutEffect(() => {
-    const recorded = followingScrollTopRef.current;
-    const { isAtBottom, escapedFromLock } = ctxRef.current.state;
-    if (!scrollEl || recorded === null || !isAtBottom || escapedFromLock) return;
-    if (scrollEl.scrollTop >= recorded) return;
-    const bottom = scrollEl.scrollHeight - scrollEl.clientHeight;
-    if (bottom - scrollEl.scrollTop > 1) ctxRef.current.state.scrollTop = bottom;
-  });
+  // Null outside a conversation (tests, previews): nothing follows the end there.
+  const follow = useTranscriptScroll()?.follow ?? null;
+  const followRef = useRef(follow);
+  followRef.current = follow;
   const storeConvId = useChatStore((s) => s.conversationId);
   // A queued follow-up is sent as soon as the turn ends, so the reply's actions would
   // only show for a frame.
@@ -973,11 +950,6 @@ export function VirtualBubbleList({
     conversationId: string;
     snapshot: TranscriptViewSnapshot;
   } | null>(null);
-  const lastBottomPositionRef = useRef<{
-    conversationId: string;
-    top: number;
-    bottom: number;
-  } | null>(null);
   const lastMessageIndex = useMemo(
     () =>
       bubbles.findLastIndex(
@@ -988,37 +960,6 @@ export function VirtualBubbleList({
   );
 
   const wrapperRef = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    const wrapper = wrapperRef.current;
-    if (!wrapper || !scrollEl || disableVirtualization) return;
-    const observer = new MutationObserver((mutations) => {
-      if (
-        !mutations.some(
-          (mutation) =>
-            mutation.target instanceof HTMLElement &&
-            mutation.target.dataset.streamdown === "code-block" &&
-            mutation.removedNodes.length > 0,
-        )
-      )
-        return;
-      const previous = lastBottomPositionRef.current;
-      const state = ctxRef.current.state;
-      if (
-        !previous ||
-        previous.conversationId !== conversationId ||
-        !state.isAtBottom ||
-        state.escapedFromLock
-      )
-        return;
-      const bottom = scrollEl.scrollHeight - scrollEl.clientHeight;
-      // Code-block replacement can clamp scrollTop even when the final height is unchanged.
-      if (bottom === previous.bottom && scrollEl.scrollTop < previous.top) {
-        state.scrollTop = bottom - 1;
-      }
-    });
-    observer.observe(wrapper, { childList: true, subtree: true });
-    return () => observer.disconnect();
-  }, [conversationId, disableVirtualization, scrollEl]);
   // The list isn't the scroll container's first child — indicators, padding,
   // and the task tracker sit above it — so its top offset feeds the virtualizer
   // as scrollMargin. Without it every row's computed `start` is shifted and the
@@ -1071,7 +1012,7 @@ export function VirtualBubbleList({
           Math.abs(offset - previous.offset) >= 1 &&
           scrollEl.scrollTop > 0
         ) {
-          ctxRef.current.state.scrollTop = scrollEl.scrollTop + (offset - previous.offset);
+          scrollEl.scrollTop += offset - previous.offset;
         }
       } else if (listOffsetRef.current?.el !== scrollEl) {
         listOffsetRef.current = { el: scrollEl, offset, scrollable };
@@ -1259,14 +1200,8 @@ export function VirtualBubbleList({
     gap: ROW_GAP_PX,
     overscan: 6,
     scrollMargin,
-    scrollToFn: (offset, options, instance) => {
-      if (scrollEl && options.adjustments !== undefined && instance.scrollElement === scrollEl) {
-        // Measurement corrections are programmatic, not a reader escaping the lock.
-        ctxRef.current.state.scrollTop = offset + options.adjustments;
-      } else {
-        elementScroll(offset, options, instance);
-      }
-    },
+    // The follow gate, read live: the controller also pushes each change at once.
+    scrollEndThreshold: endThreshold(follow ? gateOpen(follow.getState()) : false),
     // Unrounded, unlike the library default: in-flow rows sit at their exact
     // heights, so rounded sizes would drift each row off its virtual offset.
     measureElement: (element, entry, instance) => {
@@ -1279,6 +1214,18 @@ export function VirtualBubbleList({
         : element.getBoundingClientRect().height;
     },
   });
+
+  // Follow pins go through the virtualizer, so its scroll state stays in step
+  // with them, and its own end pins open and close with the follow gate.
+  useLayoutEffect(() => {
+    if (!follow || !scrollEl || disableVirtualization) return;
+    return follow.registerVirtualizer({
+      scrollToEnd: (onSettled) => virtualizer.scrollToEnd({ onSettled }),
+      cancelScroll: () => virtualizer.cancelScroll(),
+      setGate: (open) =>
+        virtualizer.setOptions({ ...virtualizer.options, scrollEndThreshold: endThreshold(open) }),
+    });
+  }, [follow, scrollEl, disableVirtualization, virtualizer]);
 
   let handoffOffset: number | null = null;
   let handoffHasTarget = false;
@@ -1328,17 +1275,11 @@ export function VirtualBubbleList({
     if (!prependCommitRef.current)
       virtualizer.shouldAdjustScrollPositionOnItemSizeChange = undefined;
     if (handoffHasTarget) {
-      const c = ctxRef.current;
-      c.stopScroll();
-      c.state.isAtBottom = false;
-      c.state.escapedFromLock = true;
+      followRef.current?.detach();
       scrollEl.scrollTop = handoffOffset;
     } else if (messageId) {
-      const c = ctxRef.current;
-      c.state.isAtBottom = true;
-      c.state.escapedFromLock = false;
       scrollEl.scrollTop = handoffOffset;
-      void c.scrollToBottom("instant");
+      followRef.current?.jumpToLatest();
     }
   }, [conversationId, handoffOffset, handoffHasTarget, messageId, scrollEl, virtualizer]);
 
@@ -1383,7 +1324,6 @@ export function VirtualBubbleList({
       if (storeConvId !== conversationId) return;
       const top = scrollEl.scrollTop;
       const bottom = scrollEl.scrollHeight - scrollEl.clientHeight;
-      lastBottomPositionRef.current = bottom - top <= 2 ? { conversationId, top, bottom } : null;
       if (restoringRef.current === conversationId) return;
       if (bottom - top <= BOTTOM_EPSILON_PX) {
         const snapshot = { atBottom: true } as const;
@@ -1413,13 +1353,12 @@ export function VirtualBubbleList({
   }, [conversationId, scrollEl, storeConvId, hasBubbles]);
 
   // Restore only when the coherent deferred snapshot changes conversation.
-  // Bottom mode is written synchronously before StickToBottom takes over.
+  // Bottom mode follows the end at once, again after sibling layout effects and a frame later.
   // Mid-scroll mode resolves the saved bubble through the virtualizer on every
   // frame, so estimate-to-measure corrections preserve its viewport position.
   useLayoutEffect(() => {
     if (!scrollEl || !conversationId || storeConvId !== conversationId || !hasBubbles || messageId)
       return;
-    const c = ctxRef.current;
     const saved = transcriptViewCache.get(conversationId);
     restoringRef.current = conversationId;
     let frame = 0;
@@ -1433,10 +1372,9 @@ export function VirtualBubbleList({
 
     if (!saved || saved.atBottom) {
       const pinBottom = () => {
-        c.state.isAtBottom = true;
-        c.state.escapedFromLock = false;
-        scrollEl.scrollTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight - 1);
-        void c.scrollToBottom("instant");
+        const current = followRef.current;
+        if (current) current.jumpToLatest();
+        else scrollEl.scrollTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
       };
       pinBottom();
       // Runs after sibling layout effects (notably LatestTurnSpacer) but before
@@ -1451,8 +1389,9 @@ export function VirtualBubbleList({
       return finish;
     }
 
-    c.stopScroll();
-    return pinUntilSettled(
+    const current = followRef.current;
+    current?.detach();
+    const stop = pinUntilSettled(
       scrollEl,
       () => {
         scrollEl.scrollTop = resolveTranscriptViewOffset(saved, anchorStart);
@@ -1460,16 +1399,21 @@ export function VirtualBubbleList({
       () => restoringRef.current === conversationId,
       finish,
     );
+    // A send or Jump to latest, from outside the pane, ends the restore too.
+    const unsubscribe = current?.subscribe(() => {
+      if (current.following) stop();
+    });
+    return () => {
+      unsubscribe?.();
+      stop();
+    };
   }, [conversationId, scrollEl, storeConvId, hasBubbles, messageId, anchorStart]);
 
   const scrollToItem = useCallback((itemId: string): boolean => {
     // A task marker can appear twice, so its newest occurrence wins.
     const index = bubbleIndexForItem(bubblesRef.current, itemId);
     if (index < 0) return false;
-    const c = ctxRef.current;
-    c.stopScroll();
-    c.state.isAtBottom = false;
-    c.state.escapedFromLock = true;
+    followRef.current?.detach();
     virtualizerRef.current.scrollToIndex(index, { align: "center" });
     return true;
   }, []);
@@ -1553,15 +1497,6 @@ export function VirtualBubbleList({
     const anchor = unrenamed ?? survivors[0];
     // No survivor means a conversation switch, not a prepend.
     if (!anchor) return;
-    // Older history is the opposite of the bottom: release the lock so
-    // StickToBottom doesn't answer the growth by snapping back down. Every
-    // prepend, even one that renames the only mounted bubble — a transcript too
-    // short to scroll fires no scroll event on wheel-up, so nothing else has
-    // released it by the time the page that makes it scrollable lands.
-    const c = ctxRef.current;
-    c.stopScroll();
-    c.state.isAtBottom = false;
-    c.state.escapedFromLock = true;
     // Offsets are only rebuilt on the next read of the virtual items; read them
     // now so the anchor's offset reflects the sizes measured above. Read the raw
     // measurement — getOffsetForIndex is a scroll target and clamps to the
@@ -1574,9 +1509,7 @@ export function VirtualBubbleList({
     if (delta <= 0) return;
     // A transcript shorter than its viewport has no offset to hold yet.
     if (scrollEl.scrollHeight - scrollEl.clientHeight <= 1) return;
-    // Write the offset through StickToBottom's state so it doesn't read the
-    // write as a reader scroll.
-    c.state.scrollTop = scrollEl.scrollTop + delta;
+    scrollEl.scrollTop += delta;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bubbles, scrollEl, virtualizer]);
 
