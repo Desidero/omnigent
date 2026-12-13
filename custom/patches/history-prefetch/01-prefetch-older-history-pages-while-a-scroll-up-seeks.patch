@@ -55,13 +55,13 @@ Signed-off-by: Desidero <desidero@gmail.com>
 ---
  .../chat/test_transcript_scroll_stability.py  |  21 +-
  .../test_touch_drag_bounded_history_paging.py |  32 +-
- web/src/components/chat/chatBubbleParts.tsx   | 227 +++++++-
+ web/src/components/chat/chatBubbleParts.tsx   | 226 +++++++-
  web/src/lib/sessionsApi.ts                    |  18 +-
- web/src/pages/ChatPage.historyLoad.test.tsx   | 524 +++++++++++++++++-
- web/src/store/chatStore.navigation.test.ts    | 374 +++++++++++++
+ web/src/pages/ChatPage.historyLoad.test.tsx   | 540 +++++++++++++++++-
+ web/src/store/chatStore.navigation.test.ts    | 374 ++++++++++++
  web/src/store/chatStore.test.ts               |  16 +-
  web/src/store/chatStore.ts                    | 202 ++++++-
- 8 files changed, 1336 insertions(+), 78 deletions(-)
+ 8 files changed, 1351 insertions(+), 78 deletions(-)
 
 diff --git a/tests/e2e_ui/chat/test_transcript_scroll_stability.py b/tests/e2e_ui/chat/test_transcript_scroll_stability.py
 index 602ae9817be1f1f174d55996e783c77e9a262f59..4f7972bbd3a135b3cbb9335145d1d5e49a44ad63 100644
@@ -182,7 +182,7 @@ index d41f94eee422298e58520ed8bdb15e007c96e38f..2e2fd7e3c2fdd2ae65aa4b01e14abef9
      finally:
          context.close()
 diff --git a/web/src/components/chat/chatBubbleParts.tsx b/web/src/components/chat/chatBubbleParts.tsx
-index 41669c81c652911cff57e3e35b299b62f2e95e95..c09041e38367e9f589221e1879337234777f3c4c 100644
+index 41669c81c652911cff57e3e35b299b62f2e95e95..1cbfb70ac5f2c9f5a1e329bf8f1ff475d4bcadf4 100644
 --- a/web/src/components/chat/chatBubbleParts.tsx
 +++ b/web/src/components/chat/chatBubbleParts.tsx
 @@ -110,7 +110,12 @@ import { forkFromResponseAvailability, userMessageLinkId } from "./messageAction
@@ -374,15 +374,15 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..c09041e38367e9f589221e1879337234
        setScrollRevision((revision) => revision + 1);
      };
      // The transcript draws its own scrollbar; a thumb drag reports its direction
-@@ -2313,15 +2414,41 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2313,15 +2414,40 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
        if (event.deltaY > 0) noteDownwardGesture();
        else if (event.deltaY < 0) noteUpwardTick();
      };
 +    // Lift: re-evaluate at once, so a drag that stopped still fetches without
 +    // waiting for another scroll event.
 +    const endTouch = () => {
-+      releaseTouchTarget?.();
-+      releaseTouchTarget = null;
++      for (const release of releaseTouchTargets) release();
++      releaseTouchTargets = [];
 +      if (!touchingRef.current) return;
 +      touchingRef.current = false;
 +      setScrollRevision((revision) => revision + 1);
@@ -393,22 +393,21 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..c09041e38367e9f589221e1879337234
 +      if (event.touches.length === 0) endTouch();
 +    };
 +    // A node removed mid-touch (a streaming row re-rendered) still gets its touchend,
-+    // but the document no longer does.
-+    let releaseTouchTarget: (() => void) | null = null;
++    // but the document no longer does: listen on each finger's node until the last lifts.
++    let releaseTouchTargets: (() => void)[] = [];
      const handleTouchStart = (event: TouchEvent) => {
 +      touchingRef.current = true;
 +      touchScrollRef.current = true;
        touchStartYRef.current = event.touches[0]?.clientY ?? null;
        touchLastYRef.current = touchStartYRef.current;
        touchGestureSpentRef.current = false;
-+      releaseTouchTarget?.();
 +      const target = event.target;
 +      target?.addEventListener("touchend", handleTouchEnd as EventListener, { passive: true });
 +      target?.addEventListener("touchcancel", handleTouchEnd as EventListener, { passive: true });
-+      releaseTouchTarget = () => {
++      releaseTouchTargets.push(() => {
 +        target?.removeEventListener("touchend", handleTouchEnd as EventListener);
 +        target?.removeEventListener("touchcancel", handleTouchEnd as EventListener);
-+      };
++      });
      };
 -    // Lift: re-evaluate at once, so a drag that stopped still fetches without
 -    // waiting for another scroll event.
@@ -420,7 +419,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..c09041e38367e9f589221e1879337234
      };
      const handleTouchMove = (event: TouchEvent) => {
        const start = touchStartYRef.current;
-@@ -2369,10 +2496,11 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2369,10 +2495,11 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
      const doc = el.ownerDocument;
      el.addEventListener("scroll", handleScroll, { passive: true });
      el.addEventListener("wheel", handleWheel, { passive: true });
@@ -434,7 +433,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..c09041e38367e9f589221e1879337234
      el.addEventListener(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, handleScrollbarDrag);
      doc.addEventListener("pointerdown", handlePointerDown, { passive: true });
      doc.addEventListener("focusin", handleFocusIn);
-@@ -2380,11 +2508,21 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2380,11 +2507,21 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
      return () => {
        el.removeEventListener("scroll", handleScroll);
        el.removeEventListener("wheel", handleWheel);
@@ -443,8 +442,8 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..c09041e38367e9f589221e1879337234
        el.removeEventListener("touchmove", handleTouchMove);
 -      el.removeEventListener("touchend", handleTouchEnd);
 -      el.removeEventListener("touchcancel", handleTouchEnd);
-+      releaseTouchTarget?.();
-+      releaseTouchTarget = null;
++      for (const release of releaseTouchTargets) release();
++      releaseTouchTargets = [];
 +      doc.removeEventListener("touchend", handleTouchEnd, { capture: true });
 +      doc.removeEventListener("touchcancel", handleTouchEnd, { capture: true });
        if (settleTimerRef.current !== null) clearTimeout(settleTimerRef.current);
@@ -458,7 +457,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..c09041e38367e9f589221e1879337234
        el.removeEventListener(TRANSCRIPT_SCROLLBAR_DRAG_EVENT, handleScrollbarDrag);
        doc.removeEventListener("pointerdown", handlePointerDown);
        doc.removeEventListener("focusin", handleFocusIn);
-@@ -2398,7 +2536,9 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2398,7 +2535,9 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
      const el = scrollElement ?? ctx.scrollRef?.current;
      if (!el) return;
  
@@ -469,7 +468,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..c09041e38367e9f589221e1879337234
      const itemsChanged = !generationChanged && oldestItemIdRef.current !== oldestItemId;
      const scrollPositionChanged =
        !generationChanged && handledScrollRevisionRef.current !== scrollRevision;
-@@ -2406,25 +2546,60 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2406,25 +2545,60 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
      handledScrollRevisionRef.current = scrollRevision;
  
      if (generationChanged) {
@@ -537,7 +536,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..c09041e38367e9f589221e1879337234
      // A finger-armed request waits while the pane is still moving, so the page
      // cannot land mid-fling. A pane that has been still for the settle window
      // fetches at once — a slow drag that stopped at the top has no momentum to
-@@ -2454,7 +2629,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2454,7 +2628,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
        }
        gestureFetchedRef.current = true;
        seekBaseRowsRef.current ??= rowCount;
@@ -546,7 +545,7 @@ index 41669c81c652911cff57e3e35b299b62f2e95e95..c09041e38367e9f589221e1879337234
        return;
      }
      // No open request: a settled page chains only while the gesture is still
-@@ -2462,12 +2637,14 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
+@@ -2462,12 +2636,14 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
      if (!itemsChanged || seekBaseRowsRef.current === null) return;
      if (rowCount > seekBaseRowsRef.current || seekPagesLeftRef.current <= 0) {
        seekBaseRowsRef.current = null;
@@ -598,7 +597,7 @@ index 538d81d024eda8b820110bd916c58653ec92c400..5b0a53680aa175e78d188ab18556b629
  /**
   * Flatten a `GET /v1/sessions/{id}` item into the flat
 diff --git a/web/src/pages/ChatPage.historyLoad.test.tsx b/web/src/pages/ChatPage.historyLoad.test.tsx
-index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..4f48eae7f7d34157fce9fa6e380834b70d19b481 100644
+index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..1a27b1a4f3f997aa7145e7be7af1608186ece2ad 100644
 --- a/web/src/pages/ChatPage.historyLoad.test.tsx
 +++ b/web/src/pages/ChatPage.historyLoad.test.tsx
 @@ -1,7 +1,12 @@
@@ -882,7 +881,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..4f48eae7f7d34157fce9fa6e380834b7
      });
      expect(loadMoreHistory).toHaveBeenCalledTimes(before);
    });
-@@ -1224,6 +1430,198 @@ describe("HistoryAutoLoader", () => {
+@@ -1224,6 +1430,214 @@ describe("HistoryAutoLoader", () => {
      expect(loadMoreHistory).toHaveBeenCalledTimes(1);
    });
  
@@ -1047,6 +1046,22 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..4f48eae7f7d34157fce9fa6e380834b7
 +    expect(load.landed).toHaveBeenCalledTimes(1);
 +  });
 +
++  it("lands a held page when a first finger lifts last from a node the page removed", async () => {
++    const load = heldPageLoad();
++    const pane = touchPane(load);
++    await pane.pass(200);
++    const target = document.createElement("span");
++    pane.el.append(target);
++    fireEvent.touchStart(target, { touches: [{ clientY: 300 }] });
++    fireEvent.touchStart(pane.el, { touches: [{ clientY: 300 }, { clientY: 350 }] });
++    await load.arrive();
++    target.remove();
++    fireEvent.touchEnd(pane.el, { touches: [{ clientY: 300 }] });
++    fireEvent.touchEnd(target, { touches: [] });
++    await act(async () => {});
++    expect(load.landed).toHaveBeenCalledTimes(1);
++  });
++
 +  it("lands a held page once a new touch starts, when the last one's end was lost", async () => {
 +    const load = heldPageLoad();
 +    const pane = touchPane(load);
@@ -1081,7 +1096,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..4f48eae7f7d34157fce9fa6e380834b7
    it("seeks from a touch drag and stops at the first new row", () => {
      const loadMoreHistory = vi.fn(async () => {
        useChatStore.setState({ loadingMoreHistory: true });
-@@ -1257,6 +1655,112 @@ describe("HistoryAutoLoader", () => {
+@@ -1257,6 +1671,112 @@ describe("HistoryAutoLoader", () => {
      expect(loadMoreHistory).toHaveBeenCalledTimes(2);
    });
  
@@ -1194,7 +1209,7 @@ index 80eecd2298753b03bd6a8a2fbbce05a0869dad35..4f48eae7f7d34157fce9fa6e380834b7
    it("gives a touch drag the same page budget as a flick when nothing new appears", () => {
      // A phone reader on a giant folded turn: the drag keeps paging until
      // something new shows, bounded like a wheel flick — not two pages that all
-@@ -1283,8 +1787,8 @@ describe("HistoryAutoLoader", () => {
+@@ -1283,8 +1803,8 @@ describe("HistoryAutoLoader", () => {
        stalled = loadMoreHistory.mock.calls.length === before;
      }
      expect(stalled).toBe(true);
