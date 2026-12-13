@@ -52,33 +52,33 @@ feat/git-ref-notation; drop this copy once they merge.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- docs/chat-link-rules.md                       |  87 ++
- feature-map/preferences.md                    |  22 +-
- omnigent/runner/git_providers/azure_devops.py |   9 +-
- omnigent/runner/git_providers/gitlab.py       |   9 +-
- omnigent/runner/github_resource.py            |   3 +
- tests/runner/test_azure_devops_provider.py    |  20 +-
- tests/runner/test_github_resource.py          |  42 +-
- tests/runner/test_gitlab_provider.py          |   2 +
- tests/runner/test_pr_resource_azure_devops.py |  10 +-
- .../blocks/ChatMarkdown.linkRules.test.tsx    | 353 +++++++
- web/src/components/blocks/ChatMarkdown.tsx    |  84 +-
- .../components/chat/LinkRulesScope.test.ts    |  69 ++
- web/src/components/chat/LinkRulesScope.tsx    |  88 ++
- web/src/components/chat/Transcript.tsx        |   3 +-
- web/src/hooks/useLinkRules.ts                 |  14 +
- web/src/hooks/usePullRequests.ts              |   2 +
- web/src/lib/linkRules.test.ts                 | 489 +++++++++
- web/src/lib/linkRules.ts                      | 934 ++++++++++++++++++
- web/src/lib/linkRulesApi.ts                   |  86 ++
- web/src/pages/SettingsPage.test.tsx           |   4 +
- web/src/pages/SettingsPage.tsx                |   2 +
- .../settings/LinkRulesSettingsGroup.test.tsx  | 180 ++++
- .../pages/settings/LinkRulesSettingsGroup.tsx | 437 ++++++++
- .../pages/settings/search/catalog/general.ts  |  52 +
- .../search/settingsPageAudit.test.tsx         |  52 +-
- .../search/settingsUnownedBaseline.ts         |   8 +
- 26 files changed, 3038 insertions(+), 23 deletions(-)
+ docs/chat-link-rules.md                       |   87 ++
+ feature-map/preferences.md                    |   22 +-
+ omnigent/runner/git_providers/azure_devops.py |    9 +-
+ omnigent/runner/git_providers/gitlab.py       |    9 +-
+ omnigent/runner/github_resource.py            |    3 +
+ tests/runner/test_azure_devops_provider.py    |   20 +-
+ tests/runner/test_github_resource.py          |   42 +-
+ tests/runner/test_gitlab_provider.py          |    2 +
+ tests/runner/test_pr_resource_azure_devops.py |   10 +-
+ .../blocks/ChatMarkdown.linkRules.test.tsx    |  435 +++++++
+ web/src/components/blocks/ChatMarkdown.tsx    |  112 +-
+ .../components/chat/LinkRulesScope.test.ts    |   69 ++
+ web/src/components/chat/LinkRulesScope.tsx    |   88 ++
+ web/src/components/chat/Transcript.tsx        |    3 +-
+ web/src/hooks/useLinkRules.ts                 |   14 +
+ web/src/hooks/usePullRequests.ts              |    2 +
+ web/src/lib/linkRules.test.ts                 |  489 ++++++++
+ web/src/lib/linkRules.ts                      | 1002 +++++++++++++++++
+ web/src/lib/linkRulesApi.ts                   |   86 ++
+ web/src/pages/SettingsPage.test.tsx           |    4 +
+ web/src/pages/SettingsPage.tsx                |    2 +
+ .../settings/LinkRulesSettingsGroup.test.tsx  |  180 +++
+ .../pages/settings/LinkRulesSettingsGroup.tsx |  437 +++++++
+ .../pages/settings/search/catalog/general.ts  |   52 +
+ .../search/settingsPageAudit.test.tsx         |   52 +-
+ .../search/settingsUnownedBaseline.ts         |    8 +
+ 26 files changed, 3213 insertions(+), 26 deletions(-)
  create mode 100644 web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
  create mode 100644 web/src/components/chat/LinkRulesScope.test.ts
  create mode 100644 web/src/components/chat/LinkRulesScope.tsx
@@ -457,16 +457,16 @@ index cfa3ecb3e0f76c280a633efffef4aa4b783aaf2b..8e442d6205425f672d42855a282f2f66
  
 diff --git a/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx b/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..83f2ce345f882a4731228b96ef0b48efcabe927b
+index 0000000000000000000000000000000000000000..edd1f9426dbb7a0fbbb452918464592a43fe2479
 --- /dev/null
 +++ b/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,435 @@
 +// Link rules in chat markdown: references in plain text become links after
 +// item labels and file links have taken theirs, and text in links, code and
 +// code blocks is never rewritten.
 +
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
++import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 +import { MemoryRouter, useLocation } from "react-router-dom";
 +import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 +import type { PullRequestInfo } from "@/hooks/usePullRequests";
@@ -698,6 +698,77 @@ index 0000000000000000000000000000000000000000..83f2ce345f882a4731228b96ef0b48ef
 +    );
 +  });
 +
++  it("keeps a message mounted when new rules leave its links as they were", async () => {
++    const client = new QueryClient();
++    const view = render(markdownTree("Plain words, no references.", [], client));
++    const plain = await screen.findByText(/Plain words/);
++    // Rules arrive: nothing in this message is a reference.
++    view.rerender(
++      markdownTree("Plain words, no references.", compileLinkRules([JIRA], GITHUB), client),
++    );
++    expect(screen.getByText(/Plain words/)).toBe(plain);
++
++    // The same rules compiled again (a repository poll, a settings refetch).
++    view.rerender(markdownTree("See BST-7 today.", compileLinkRules([JIRA], GITHUB), client));
++    const linked = await screen.findByText("BST-7", { selector: "a" });
++    view.rerender(markdownTree("See BST-7 today.", compileLinkRules([JIRA], GITHUB), client));
++    expect(screen.getByText("BST-7", { selector: "a" })).toBe(linked);
++  });
++
++  it("keeps a message mounted when new rules match only its code", async () => {
++    const client = new QueryClient();
++    const view = render(markdownTree("Run `BST-7` first.", [], client));
++    const paragraph = await screen.findByText(/Run/);
++    view.rerender(markdownTree("Run `BST-7` first.", compileLinkRules([JIRA], GITHUB), client));
++    expect(screen.getByText(/Run/)).toBe(paragraph);
++    expect(linkFor("BST-7")).toBe(null);
++  });
++
++  it("keeps a message mounted when new rules match only its math", async () => {
++    const client = new QueryClient();
++    const message = "Solve it first.\n\n$$\nBST-7\n$$";
++    const view = render(markdownTree(message, [], client));
++    const paragraph = await screen.findByText(/Solve it first/);
++    view.rerender(markdownTree(message, compileLinkRules([JIRA], GITHUB), client));
++    expect(screen.getByText(/Solve it first/)).toBe(paragraph);
++    expect(linkFor("BST-7")).toBe(null);
++  });
++
++  it("keeps a message mounted when rules turn on and it holds no pull request reference", async () => {
++    const client = new QueryClient();
++    const message = "Use color #123456 for the header.";
++    const view = render(markdownTree(message, [], client, false, true));
++    const paragraph = await screen.findByText(/Use color/);
++    view.rerender(markdownTree(message, compileLinkRules([JIRA], GITHUB), client, false, true));
++    expect(screen.getByText(/Use color/)).toBe(paragraph);
++  });
++
++  it("keeps a message mounted when new rules match only an item label it already shows", async () => {
++    const client = new QueryClient();
++    const message = "See [Q3] for the open question.";
++    const questions: LinkRule = { ...JIRA, pattern: "Q{num}", url: "https://q.example.com/{num}" };
++    const view = render(markdownTree(message, [], client, false, true));
++    const paragraph = await screen.findByText(/for the open question/);
++    view.rerender(
++      markdownTree(message, compileLinkRules([questions], GITHUB), client, false, true),
++    );
++    expect(screen.getByText(/for the open question/)).toBe(paragraph);
++  });
++
++  it("follows new rules for a reference written with a Markdown escape", async () => {
++    const client = new QueryClient();
++    const escaped = "See BST\\-7 today.";
++    const elsewhere: LinkRule = { ...JIRA, url: "https://tickets.example.com/BST-{num}" };
++    const view = render(markdownTree(escaped, compileLinkRules([JIRA], GITHUB), client));
++    expect((await screen.findByText("BST-7", { selector: "a" })).getAttribute("href")).toBe(
++      "https://jira.example.com/browse/BST-7",
++    );
++    view.rerender(markdownTree(escaped, compileLinkRules([elsewhere], GITHUB), client));
++    await waitFor(() =>
++      expect(linkFor("BST-7")?.getAttribute("href")).toBe("https://tickets.example.com/BST-7"),
++    );
++  });
++
 +  it("opens a session reference in the app at the message", async () => {
 +    renderMarkdown("See session:abc123def/resp_9 for context.", [SESSION_RULE]);
 +    const link = await screen.findByText("session:abc123def/resp_9", { selector: "a" });
@@ -756,11 +827,13 @@ index 0000000000000000000000000000000000000000..83f2ce345f882a4731228b96ef0b48ef
 +  function renderInSession(markdown: string, rules: LinkRule[]) {
 +    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 +    client.setQueryData(["github-info", "current"], INFO);
-+    render(
++    const tree = (withRules: LinkRule[]) => (
 +      <FileViewerContext.Provider value={FILE_VIEWER}>
-+        {markdownTree(markdown, compileLinkRules(rules, ON_GITHUB), client, false, true)}
-+      </FileViewerContext.Provider>,
++        {markdownTree(markdown, compileLinkRules(withRules, ON_GITHUB), client, false, true)}
++      </FileViewerContext.Provider>
 +    );
++    const view = render(tree(rules));
++    return { rerender: (withRules: LinkRule[]) => view.rerender(tree(withRules)) };
 +  }
 +  /** Each link's text and where it goes; pull request links wrap their text in a label. */
 +  const links = () =>
@@ -804,6 +877,15 @@ index 0000000000000000000000000000000000000000..83f2ce345f882a4731228b96ef0b48ef
 +    expect(links()).toEqual({ "#4242": "https://tickets.example.com/4242" });
 +  });
 +
++  it("hands a qualified reference to rules that arrive after the message rendered", async () => {
++    const view = renderInSession("Landed after other/project#56.", []);
++    await screen.findByRole("link", { name: /other\/project#56/ });
++    view.rerender([JIRA]);
++    await waitFor(() =>
++      expect(screen.queryByRole("link", { name: /other\/project#56/ })).toBe(null),
++    );
++  });
++
 +  it("leaves a qualified reference to the rules, which link it or not", async () => {
 +    renderInSession("Landed in #4242, after other/project#56 and BST-1.", [JIRA]);
 +    await screen.findByRole("link", { name: /BST-1/ });
@@ -815,17 +897,29 @@ index 0000000000000000000000000000000000000000..83f2ce345f882a4731228b96ef0b48ef
 +  });
 +});
 diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
-index f731dddb12da22c8d43360927e9dbf86c12e33fb..df0af60371f292dbc5a9441906191ab2a7d22abf 100644
+index f731dddb12da22c8d43360927e9dbf86c12e33fb..f1f7d947f724d06261192b8011c1f79c1a10da08 100644
 --- a/web/src/components/blocks/ChatMarkdown.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.tsx
-@@ -86,6 +86,14 @@ import {
+@@ -31,9 +31,10 @@ import { defaultRemarkPlugins } from "streamdown";
+ import remarkBreaks from "remark-breaks";
+ import remarkGfm from "remark-gfm";
+ import remarkParse from "remark-parse";
+-import { unified } from "unified";
++import { type PluggableList, type Processor, unified } from "unified";
+ import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
+ import { MessageResponse, useIsStreamingText } from "@/components/ai-elements/message";
++import { STREAMDOWN_PLUGINS } from "@/components/ai-elements/streamdown-security";
+ import {
+   parsePullRequestRefHref,
+   pullRequestRefUrl,
+@@ -86,6 +87,14 @@ import {
  } from "@/lib/itemLabels";
  import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
  import { relativeTime } from "@/lib/relativeTime";
 +import {
 +  LinkRuleMatchersContext,
 +  SESSION_REFERENCE_HREF_PREFIX,
-+  linkMatchersKey,
++  useLinkRulesKey,
 +  parseSessionReference,
 +  remarkLinkRules,
 +  type ParkedReference,
@@ -833,11 +927,27 @@ index f731dddb12da22c8d43360927e9dbf86c12e33fb..df0af60371f292dbc5a9441906191ab2
  import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
  import { cn } from "@/lib/utils";
  import {
-@@ -1193,7 +1201,41 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
+@@ -1193,7 +1202,57 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
    );
  }
  
 -/** Routes item-label links to {@link ItemLabelChip} and every other link to {@link WorkspaceFileLink}. */
++/**
++ * Reads a message as the link rules do: through the remark plugins that run
++ * before them. Null for text that renders as plain text instead.
++ */
++function linkRulesReader(pluginsBeforeRules: PluggableList): (markdown: string) => unknown {
++  let processor: Processor | undefined;
++  return (markdown) => {
++    if (isPathologicalText(markdown)) return null;
++    // With the math syntax Streamdown parses: references inside math are not text.
++    processor ??= unified()
++      .use(remarkParse)
++      .use([STREAMDOWN_PLUGINS.math.remarkPlugin, ...pluginsBeforeRules]) as unknown as Processor;
++    return processor.runSync(processor.parse(markdown), markdown);
++  };
++}
++
 +// A reference the built-in pull request links parked, as the link rules see it.
 +const parkedPullRequestRef: ParkedReference = (url) => {
 +  const reference = parsePullRequestRefHref(url);
@@ -876,7 +986,7 @@ index f731dddb12da22c8d43360927e9dbf86c12e33fb..df0af60371f292dbc5a9441906191ab2
  function ChatMarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
    if (props.href?.startsWith(ITEM_LABEL_HREF_PREFIX)) {
      return (
-@@ -1202,6 +1244,9 @@ function ChatMarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a"
+@@ -1202,6 +1261,9 @@ function ChatMarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a"
        </ItemLabelChip>
      );
    }
@@ -886,7 +996,7 @@ index f731dddb12da22c8d43360927e9dbf86c12e33fb..df0af60371f292dbc5a9441906191ab2
    return <MarkdownLink {...props} />;
  }
  
-@@ -1676,7 +1721,11 @@ function remarkHtmlAsText() {
+@@ -1676,7 +1738,11 @@ function remarkHtmlAsText() {
   * `<pre>` wrapper and Shiki highlighting. Overriding `code` here would replace
   * block rendering too, stripping `<pre>` and collapsing whitespace.
   *
@@ -899,15 +1009,17 @@ index f731dddb12da22c8d43360927e9dbf86c12e33fb..df0af60371f292dbc5a9441906191ab2
   *
   * When `breaks` is set, single newlines render as `<br>` (remark-breaks)
   * instead of collapsing to spaces per CommonMark. Used for user bubbles
-@@ -1727,13 +1776,14 @@ export function FilePathAwareMessageResponse({
+@@ -1727,13 +1793,14 @@ export function FilePathAwareMessageResponse({
    }, [leadingCommand, componentOverrides]);
    const [videoRow, setVideoRow] = useState<HTMLElement | null>(null);
    const personMentionMarker = useMemo(() => `${PERSON_MENTION_TITLE_PREFIX}${randomUUID()}:`, []);
 +  const linkMatchers = useContext(LinkRuleMatchersContext);
  
    // Extend (don't replace) Streamdown's defaults so remark-gfm survives.
-   const remarkPlugins = useMemo(
-     () => [
+-  const remarkPlugins = useMemo(
+-    () => [
++  const pluginsBeforeRules = useMemo(
++    (): PluggableList => [
        ...Object.values(defaultRemarkPlugins),
 -      // Before the leading command split: PR and label splitting rebuild text nodes,
 -      // which would drop its `kbd` tag, and their new nodes have no source position.
@@ -916,10 +1028,17 @@ index f731dddb12da22c8d43360927e9dbf86c12e33fb..df0af60371f292dbc5a9441906191ab2
        ...(linkPullRequestRefs ? [remarkPullRequestRefs] : []),
        ...(mentionForms.length > 0
          ? [
-@@ -1746,12 +1796,29 @@ export function FilePathAwareMessageResponse({
+@@ -1746,12 +1813,28 @@ export function FilePathAwareMessageResponse({
          : []),
        ...(literalHtml ? [remarkHtmlAsText] : []),
        remarkItemLabels,
++    ],
++    [literalHtml, linkPullRequestRefs, mentionForms, personMentionMarker],
++  );
++  const readForLinkRules = useMemo(() => linkRulesReader(pluginsBeforeRules), [pluginsBeforeRules]);
++  const remarkPlugins = useMemo(
++    () => [
++      ...pluginsBeforeRules,
 +      ...(linkMatchers.length > 0
 +        ? [
 +            [remarkLinkRules, linkMatchers, parkedPullRequestRef] as [
@@ -935,19 +1054,24 @@ index f731dddb12da22c8d43360927e9dbf86c12e33fb..df0af60371f292dbc5a9441906191ab2
        ...(breaks ? [remarkBreaks] : []),
      ],
 -    [breaks, literalHtml, linkPullRequestRefs, mentionForms, personMentionMarker, leadingCommand],
-+    [
-+      breaks,
-+      literalHtml,
-+      linkPullRequestRefs,
-+      mentionForms,
-+      personMentionMarker,
-+      linkMatchers,
-+      leadingCommand,
-+    ],
++    [breaks, pluginsBeforeRules, linkMatchers, leadingCommand],
    );
    const finalRehypePlugins = useMemo(
      () => [
-@@ -1800,9 +1867,10 @@ export function FilePathAwareMessageResponse({
+@@ -1793,6 +1876,12 @@ export function FilePathAwareMessageResponse({
+     () => isString && isPathologicalText(throttledText),
+     [isString, throttledText],
+   );
++  const linkRulesKey = useLinkRulesKey(
++    isString ? normalizedText : null,
++    linkMatchers,
++    readForLinkRules,
++    parkedPullRequestRef,
++  );
+   if (pathological) {
+     return <PlainTextFallback text={children as string} className={props.className} />;
+   }
+@@ -1800,9 +1889,10 @@ export function FilePathAwareMessageResponse({
    return (
      <MessageVideoRowContext.Provider value={videoRow}>
        <MessageResponse
@@ -957,7 +1081,7 @@ index f731dddb12da22c8d43360927e9dbf86c12e33fb..df0af60371f292dbc5a9441906191ab2
 +        // Streamdown's memo ignores plugin changes: remount when the link rules or the
 +        // session's repository arrive after the message rendered, or a command or a
 +        // mention form is published after the first render.
-+        key={`${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}\n${linkMatchersKey(linkMatchers)}`}
++        key={`${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}\n${linkRulesKey}`}
          {...props}
          components={components}
          remarkPlugins={remarkPlugins}
@@ -1681,10 +1805,10 @@ index 0000000000000000000000000000000000000000..0102e0dcc3efd32c0e4513147ce4a8aa
 +});
 diff --git a/web/src/lib/linkRules.ts b/web/src/lib/linkRules.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..cb56786a728cac0be6a957b8545309cc41363a11
+index 0000000000000000000000000000000000000000..ecb12bd17934339b0c657c51735060cf918edb20
 --- /dev/null
 +++ b/web/src/lib/linkRules.ts
-@@ -0,0 +1,934 @@
+@@ -0,0 +1,1002 @@
 +// Chat link rules: short references such as `BST-2135`, `PR #123` or
 +// `session:<id>` that chat messages render as links. The server validates a
 +// rule when it is saved (omnigent/link_rules.py); this module checks it again
@@ -1700,7 +1824,7 @@ index 0000000000000000000000000000000000000000..cb56786a728cac0be6a957b8545309cc
 +// Compiled regexes avoid lookbehind and named groups, which older Safari can't
 +// parse: a match's leading boundary is consumed as group 1 instead.
 +
-+import { createContext } from "react";
++import { createContext, useLayoutEffect, useRef } from "react";
 +
 +export type LinkRuleKind = "url" | "git" | "session";
 +
@@ -2150,6 +2274,12 @@ index 0000000000000000000000000000000000000000..cb56786a728cac0be6a957b8545309cc
 +  name: string;
 +  regex: RegExp;
 +  href: (match: RegExpExecArray) => string | null;
++  /**
++   * What it was compiled from. Streamdown caches its markdown processor by the
++   * plugin options' JSON, which drops `regex` and `href`: this keeps matchers
++   * of different rules from sharing a processor.
++   */
++  source?: string;
 +}
 +
 +const SESSION_REFERENCE = String.raw`session:([A-Za-z0-9_-]{6,64})(?:/([A-Za-z0-9_-]{1,128}))?`;
@@ -2417,25 +2547,87 @@ index 0000000000000000000000000000000000000000..cb56786a728cac0be6a957b8545309cc
 +      });
 +    }
 +  });
++  const source = JSON.stringify([
++    rules,
++    session && { ...session, pullNumbers: [...session.pullNumbers].sort((a, b) => a - b) },
++  ]);
++  matchers.forEach((matcher, index) => {
++    matcher.source = `${source}#${index}`;
++  });
 +  return matchers;
 +}
 +
-+const matcherKeys = new WeakMap<readonly LinkMatcher[], number>();
-+let nextMatcherKey = 1;
++/**
++ * The text the rules read in a parsed message, as `linkify` reads it: runs of
++ * text and parked references outside links, code and raw HTML. Also whether a
++ * parked reference is qualified: rules turning on hand those to the rules.
++ */
++function linkableRuns(
++  node: MdastNode,
++  parked: ParkedReference,
++  found: { runs: string[]; qualified: boolean } = { runs: [], qualified: false },
++): { runs: string[]; qualified: boolean } {
++  if (!node.children || SKIPPED_PARENTS.has(node.type)) return found;
++  let run = "";
++  for (const child of node.children) {
++    const parkedAs = child.type === "link" ? parked(child.url) : null;
++    if (child.type === "text" || parkedAs !== null) {
++      if (parkedAs === "qualified") found.qualified = true;
++      run += child.type === "text" ? (child.value ?? "") : (child.children?.[0]?.value ?? "");
++      continue;
++    }
++    if (run) found.runs.push(run);
++    run = "";
++    linkableRuns(child, parked, found);
++  }
++  if (run) found.runs.push(run);
++  return found;
++}
++
++/** What the matchers link in those runs, as one string: equal strings render alike. */
++function linkSignature(runs: readonly string[], matchers: readonly LinkMatcher[]): string {
++  return runs
++    .map((run) =>
++      findLinks(run, matchers)
++        .map((span) => `${span.start}:${span.end}:${span.name}:${span.href}`)
++        .join(" "),
++    )
++    .join("\n");
++}
 +
 +/**
-+ * A key that changes whenever the matchers do. Streamdown's memo ignores
-+ * `remarkPlugins`, so a message keyed on it re-parses when its rules or
-+ * repository arrive after it rendered.
++ * A key for a message's link rules that changes only when new matchers change
++ * what its parsed text links, or turn on or off around a qualified pull
++ * request reference the built-in links parked (always, for non-text children
++ * or text too large to parse: `markdown` or the parse null).
++ * Streamdown's memo ignores plugin changes, so the message must remount then,
++ * and only then: a remount rebuilds code blocks, diagrams and images, which
++ * can resize. Render stays pure; the key is committed with the render.
 + */
-+export function linkMatchersKey(matchers: readonly LinkMatcher[]): string {
-+  if (matchers.length === 0) return "";
-+  let key = matcherKeys.get(matchers);
-+  if (key === undefined) {
-+    key = nextMatcherKey++;
-+    matcherKeys.set(matchers, key);
++export function useLinkRulesKey(
++  markdown: string | null,
++  matchers: readonly LinkMatcher[],
++  parse: (markdown: string) => unknown,
++  parked: ParkedReference = () => null,
++): number {
++  const committed = useRef({ matchers, generation: 0 });
++  const { current } = committed;
++  let generation = current.generation;
++  if (current.matchers !== matchers) {
++    const tree = markdown === null ? null : (parse(markdown) as MdastNode | null);
++    const found = tree === null ? null : linkableRuns(tree, parked);
++    // Turning rules on or off also changes the qualified references they take over.
++    const toggled = current.matchers.length > 0 !== matchers.length > 0;
++    const changed =
++      found === null ||
++      (toggled && found.qualified) ||
++      linkSignature(found.runs, current.matchers) !== linkSignature(found.runs, matchers);
++    if (changed) generation += 1;
 +  }
-+  return `link-rules-${key}`;
++  useLayoutEffect(() => {
++    committed.current = { matchers, generation };
++  });
++  return generation;
 +}
 +
 +/** A link found in text: `[start, end)` and where it goes. */
