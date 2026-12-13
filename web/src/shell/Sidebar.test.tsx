@@ -624,7 +624,6 @@ describe("Sidebar session list", () => {
       containerEl: null,
       scroller: null,
       setScroller: vi.fn(),
-      sendScrollNonce: 0,
       hasMoreHistory: false,
       loadingMoreHistory: false,
       isMobileViewport: false,
