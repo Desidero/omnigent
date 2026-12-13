@@ -35,10 +35,21 @@ sys_list_models reports host_providers: each provider's name, kind, label,
 the CLIs it serves, the CLIs that use it by default from this runner, and
 whether it is signed in.
 
-A child in its own runner does not wake its parent when it finishes (the
-inbox is runner-local); the tool result and docs say to check it with
-sys_session_get_info. Its runner acknowledges the completion instead of
-making the forwarder retry for minutes.
+A child in its own runner reports its status edges only to that runner,
+so the parent's runner cannot see its turns start or end. A turn sent to
+it is registered as waiting work (left alone by the launch reaper, which
+would otherwise fail it after 180 s as "no start acknowledgment"), and the
+existing 30 s server-status reconcile delivers its real result or failure
+to the parent's inbox and wakes it. Only a reply or failure newer than the
+send settles it, so a reused child's previous turn is never delivered as the
+new one; a turn seen running that ends without a reply reports no output
+after a second look. A send to such a child first collects a finished turn
+the reconcile has not seen yet (and fails, to be retried, when it cannot
+tell), and a sweep leaves a child alone while its new dispatch is being
+stamped or torn down. A message the child refuses fails the send, since the
+refusal reaches only the child's runner. The child's own runner acknowledges the
+completion it cannot deliver instead of making the forwarder retry for
+minutes.
 
 Smart Routing decides which router may answer from the gateway backing a
 host reports, and a host reports it for its default provider only. A
@@ -73,32 +84,35 @@ Signed-off-by: Desidero <desidero@gmail.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 (cherry picked from commit f72a7ba03eae839f9dff878bfa34669902c32daf)
 ---
- docs/providers.md                             |  36 +++
- feature-map/native-harnesses.md               |   9 +
- omnigent/onboarding/subscription_accounts.py  |  35 +++
+ docs/providers.md                             |  44 ++
+ feature-map/native-harnesses.md               |  11 +
+ omnigent/onboarding/subscription_accounts.py  |  35 ++
  omnigent/runner/app.py                        |   7 +-
- omnigent/runner/child_account.py              | 130 +++++++++
- omnigent/runner/tool_dispatch.py              | 207 +++++++++++++--
- .../server/routes/_sessions/orchestration.py  | 140 +++++++++-
+ omnigent/runner/child_account.py              | 130 ++++++
+ omnigent/runner/subagent_recovery.py          |   2 +
+ omnigent/runner/subagent_work.py              | 209 ++++++++-
+ omnigent/runner/tool_dispatch.py              | 429 +++++++++++++++---
+ .../server/routes/_sessions/orchestration.py  | 140 +++++-
  omnigent/server/schemas.py                    |   3 +-
- omnigent/tools/builtins/list_models.py        |  41 ++-
- omnigent/tools/builtins/spawn.py              |  20 ++
- .../onboarding/test_subscription_accounts.py  |  61 +++++
- .../test_native_subagent_inbox_delivery.py    |  22 ++
- tests/runner/test_runner_dispatch.py          | 224 +++++++++++++++-
- .../integration/test_routing_integration.py   | 246 +++++++++++++++++-
- .../integration/test_session_host_launch.py   |  42 +++
- .../test_native_smart_routing_create.py       |  84 ++++++
- .../test_subagent_status_forward_recovery.py  |  33 +++
- tests/tools/builtins/test_list_models.py      |  42 +++
- 18 files changed, 1341 insertions(+), 41 deletions(-)
+ omnigent/tools/builtins/list_models.py        |  41 +-
+ omnigent/tools/builtins/spawn.py              |  20 +
+ .../onboarding/test_subscription_accounts.py  |  61 +++
+ .../test_native_subagent_inbox_delivery.py    |  22 +
+ tests/runner/test_runner_dispatch.py          | 250 +++++++++-
+ tests/runner/test_subagent_recovery.py        | 352 +++++++++++++-
+ .../integration/test_routing_integration.py   | 246 +++++++++-
+ .../integration/test_session_host_launch.py   |  42 ++
+ .../test_native_smart_routing_create.py       |  84 ++++
+ .../test_subagent_status_forward_recovery.py  |  33 ++
+ tests/tools/builtins/test_list_models.py      |  42 ++
+ 21 files changed, 2112 insertions(+), 91 deletions(-)
  create mode 100644 omnigent/runner/child_account.py
 
 diff --git a/docs/providers.md b/docs/providers.md
-index aab5b61f7e379140766ee392e6d102f962c91914..5629dce3e48029147ab0713debbb4963e28b1838 100644
+index aab5b61f7e379140766ee392e6d102f962c91914..da34cf044e77b16915d5d755055d163b0413d066 100644
 --- a/docs/providers.md
 +++ b/docs/providers.md
-@@ -130,6 +130,42 @@ How the choice applies:
+@@ -130,6 +130,50 @@ How the choice applies:
    choice for it.
  - Only sessions on a connected host can choose. Managed sandboxes use their
    deployment's inference settings.
@@ -135,27 +149,37 @@ index aab5b61f7e379140766ee392e6d102f962c91914..5629dce3e48029147ab0713debbb4963
 +on a connected host. `provider` works only with `agent_id`, not `config_path`.
 +
 +A child on an account other than the one its parent's runner uses gets its own
-+runner on the same host and workspace. It does not wake the parent when it
-+finishes, so the parent checks it with `sys_session_get_info` or
-+`sys_session_get_history`.
++runner on the same host and workspace. Its status reaches only that runner, so
++the parent's runner checks the child on the server every 30 seconds instead:
++the result, or the failure, reaches the parent's inbox and wakes it, and the
++parent is never told the child failed to start while it runs. A turn that ends
++without a reply after it was seen running (for example, an interrupted one) is
++reported as completed with no output, and a child whose runner cannot start
++reports that failure. A message sent while the previous turn's result is still
++uncollected collects it first (the send fails, to be retried, when the server
++cannot be read), and a message the child refuses fails the send. A turn that ends without a reply or a recorded
++failure before a check sees it running, or one whose runner goes away
++mid-turn, stays pending; `sys_session_get_info` shows the child's state.
  
  ## Switching a running session
  
 diff --git a/feature-map/native-harnesses.md b/feature-map/native-harnesses.md
-index a0cf90ea550b79caacb94f8f64ad102823ecccd8..5c8b2681e9c5e6b8253629b7d932ee7d5ff549fa 100644
+index a0cf90ea550b79caacb94f8f64ad102823ecccd8..23e6ee113908266775f4b9725f57d7eacbd668d1 100644
 --- a/feature-map/native-harnesses.md
 +++ b/feature-map/native-harnesses.md
-@@ -225,6 +225,9 @@ implements them separately, so a fix for one harness does not reach the others.
+@@ -225,6 +225,11 @@ implements them separately, so a fix for one harness does not reach the others.
  - `subagent-discovery`: Claude children appear under the agent that spawned
    them, including forked slash commands and delayed spawns; an unresolved
    spawn does not keep an idle runner re-reading unchanged conversations.
 +- `child-account`: with several accounts on the host, `sys_session_create`
 +  `provider` starts a Claude or Codex child on a chosen account; the child runs
-+  in its own runner when its parent's runner uses another account.
++  in its own runner when its parent's runner uses another account. That child's
++  result still reaches the parent's inbox and wakes it, read from the server
++  every 30 seconds, with no false launch failure.
  - `disconnect`: startup waits and active operations settle when their native
    connection ends; reconnect can receive fresh events. Distinguish a native
    CLI disconnect, a runner going offline, and a browser stream reconnect.
-@@ -372,6 +375,12 @@ visible while the runner idles. Also invoke an installed skill configured with
+@@ -372,6 +377,12 @@ visible while the runner idles. Also invoke an installed skill configured with
  `context: fork`, such as `/code-review`, from Chat or the native terminal.
  The skill's agent and any helpers it delegates should appear in the same tree.
  
@@ -365,11 +389,482 @@ index 0000000000000000000000000000000000000000..86467dd72475ebbf165fc3a13611aa6f
 +        f"Provider {provider!r} cannot run {agent} (harness {harness!r}). "
 +        f"Providers for {harness!r} on this host: {valid}.",
 +    )
+diff --git a/omnigent/runner/subagent_recovery.py b/omnigent/runner/subagent_recovery.py
+index ca5c8a89c9ab429b8fd4e93ac71d0578faa62d02..a59c9de7838e5c1ec7176057420a80bb032ff13a 100644
+--- a/omnigent/runner/subagent_recovery.py
++++ b/omnigent/runner/subagent_recovery.py
+@@ -27,6 +27,7 @@ from omnigent.runner.subagent_work import (
+     get_subagent_work,
+     list_subagent_work,
+     register_subagent_work,
++    set_remote_settle_wake,
+ )
+ from omnigent.util.json_types import JsonObject as _JsonObject
+ 
+@@ -244,6 +245,7 @@ def build_subagent_recovery(
+             await _recover_undrained_subagent_results(parent_id)
+ 
+     app.state.reconcile_pending_subagent_results = _reconcile_pending_subagent_results
++    set_remote_settle_wake(_schedule_subagent_wake)
+ 
+     return SubagentRecovery(
+         cancel_subagent_recovery=_cancel_subagent_recovery,
+diff --git a/omnigent/runner/subagent_work.py b/omnigent/runner/subagent_work.py
+index a9a5f3e6fdb73fa8658de0867b8bb24bb9c94f93..938c90b9791b8e659ab26cd2528202cd817ec124 100644
+--- a/omnigent/runner/subagent_work.py
++++ b/omnigent/runner/subagent_work.py
+@@ -9,13 +9,15 @@ child→parent mapping used to mirror child status onto the parent stream.
+ from __future__ import annotations
+ 
+ import asyncio
++import contextlib
+ import dataclasses
++import json
+ import logging
+ import math
+ import os
+ import time
+ import uuid
+-from collections.abc import Awaitable, Callable, Mapping
++from collections.abc import Awaitable, Callable, Iterator, Mapping
+ from typing import TYPE_CHECKING, Any
+ 
+ import httpx
+@@ -89,6 +91,15 @@ _SUBAGENT_DELIVERY_SUPERSEDED_DISPATCH = "superseded_dispatch"
+ # ``sys_read_inbox`` drain writes once it has consumed that turn's result.
+ SUBAGENT_DISPATCH_ID_LABEL_KEY = "omnigent.subagent.dispatch_id"
+ SUBAGENT_DELIVERED_ID_LABEL_KEY = "omnigent.subagent.delivered_id"
++# Written by the server's session-status relay when a child's turn fails.
++_LAST_TASK_ERROR_AT_LABEL_KEY = "omnigent.last_task_error_at"
++_LAST_TASK_ERROR_MESSAGE_LABEL_KEY = "omnigent.last_task_error_message"
++_LAST_TASK_ERROR_IDENTITY_LABEL_KEYS = (
++    _LAST_TASK_ERROR_AT_LABEL_KEY,
++    "omnigent.last_task_error_code",
++    "omnigent.last_task_error_item_id",
++    _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
++)
+ 
+ 
+ # Bounded retry budget for the sub-agent wake POST. The wake is the sole
+@@ -152,6 +163,11 @@ class _SubagentWorkEntry:
+     :param awaiting_child_start_since: Unix timestamp when runner delivery
+         finalization first recorded a validated native receipt, or ``None``
+         when no turn-start report is awaited.
++    :param remote_turn_baseline: For a turn sent to a child on another runner,
++        the child's last reply and failure before the send; ``None`` otherwise.
++    :param remote_turn_started: Whether the server has shown that turn running.
++    :param remote_turn_quiet: Whether a sweep already saw that started turn
++        ended with no newer reply; the next such sweep reports no output.
+     """
+ 
+     parent_session_id: str
+@@ -173,6 +189,27 @@ class _SubagentWorkEntry:
+     child_start_response_id: str | None = None
+     awaiting_child_start_since: float | None = None
+     native_acceptance: NativeTurnAcceptance | None = None
++    remote_turn_baseline: RemoteTurnBaseline | None = None
++    remote_turn_started: bool = False
++    remote_turn_quiet: bool = False
++
++
++@dataclasses.dataclass(frozen=True)
++class RemoteTurnBaseline:
++    """
++    What a child on another runner showed before a turn was sent to it.
++
++    Its runner reports the new turn's start only to itself, so the server's
++    view still shows the previous turn's end until the new one runs: only a
++    newer reply or failure belongs to the new turn.
++
++    :param reply_id: Id of the child's newest assistant message, e.g.
++        ``"msg_abc123"``, or ``None`` when it has none.
++    :param failure: The child's recorded failure, or ``None`` when it has none.
++    """
++
++    reply_id: str | None
++    failure: str | None
+ 
+ 
+ @dataclasses.dataclass(frozen=True)
+@@ -226,6 +263,11 @@ _children_accepted_turns: dict[str, _AcceptedChildTurn] = {}
+ # Pending request evidence survives settlement until delivery finalization or deletion.
+ _pending_child_acceptances: dict[str, set[_ChildAcceptanceRequest]] = {}
+ _drained_delivered_subagent_children: set[str] = set()
++# Children whose dispatch label is being stamped before their work is registered;
++# recovery leaves them alone so it never settles the new dispatch with an old turn.
++_children_being_dispatched: set[str] = set()
++# The runner app's parent-wake seam, for a remote turn settled during a send.
++_remote_settle_wake: list[Callable[[_SubagentWorkEntry], None]] = []
+ # Optimistic (grace-timer) cancellations, delivered then drained, kept so a
+ # surviving child's confirmed completion can still correct the parent under the
+ # same dispatch. Confirmed aborts are not kept; a new send or teardown clears it.
+@@ -835,27 +877,160 @@ async def _fetch_latest_assistant_text(
+         when the transcript holds no assistant message.
+     :raises _SubagentRecoveryReadError: When a page read fails.
+     """
++    reply = await _fetch_latest_assistant_reply(server_client, session_id)
++    return None if reply is None else reply[1]
++
++
++async def _fetch_latest_assistant_reply(
++    server_client: httpx.AsyncClient, session_id: str
++) -> tuple[str | None, str] | None:
++    """
++    Return the id and text of a session's newest assistant message.
++
++    :param server_client: HTTP client connected to the Omnigent server.
++    :param session_id: Session to read, e.g. ``"conv_child456"``.
++    :returns: ``(item_id, text)`` as :func:`_fetch_latest_assistant_text`
++        reads the text, or ``None`` when the transcript holds no assistant
++        message.
++    :raises _SubagentRecoveryReadError: When a page read fails.
++    """
+     params: dict[str, str] = {"limit": "100", "order": "desc"}
+     while True:
+         page = await _get_recovery_page(server_client, f"/v1/sessions/{session_id}/items", params)
+         for item in page.get("data", []):
+             if item.get("type") != "message" or item.get("role") != "assistant":
+                 continue
+-            return "\n".join(
++            item_id = item.get("id")
++            text = "\n".join(
+                 block["text"]
+                 for block in item.get("content", [])
+                 if block.get("type") in {"output_text", "text"} and block.get("text")
+             )
++            return (item_id if isinstance(item_id, str) else None), text
+         if not page.get("has_more") or not page.get("last_id"):
+             return None
+         params["after"] = page["last_id"]
+ 
+ 
++def _recorded_failure(labels: object) -> str | None:
++    """
++    Identify the failure a child's labels record, for comparison.
++
++    Read from labels in both the session snapshot and the child summary, so a
++    baseline and a later sweep compare the same thing.
++
++    :param labels: The child's labels, e.g. ``{"omnigent.last_task_error_at": "1765"}``.
++    :returns: The failure's time, code, item and message, or ``None`` without
++        a failure.
++    """
++    if not isinstance(labels, dict) or not labels.get(_LAST_TASK_ERROR_MESSAGE_LABEL_KEY):
++        return None
++    return json.dumps([labels.get(key) for key in _LAST_TASK_ERROR_IDENTITY_LABEL_KEYS])
++
++
++async def read_remote_turn_baseline(
++    server_client: httpx.AsyncClient, child: Mapping[str, object]
++) -> RemoteTurnBaseline:
++    """
++    Record what a child on another runner shows before a turn is sent to it.
++
++    :param server_client: HTTP client connected to the Omnigent server.
++    :param child: The child's session snapshot, e.g. ``{"id": "conv_child456",
++        "labels": {...}, "last_task_error": None}``.
++    :returns: The child's newest reply and recorded failure.
++    :raises _SubagentRecoveryReadError: When a transcript read returns a non-200.
++    :raises httpx.HTTPError: When a transcript read fails in transport.
++    """
++    reply = await _fetch_latest_assistant_reply(server_client, str(child.get("id")))
++    return RemoteTurnBaseline(
++        reply_id=reply[0] if reply is not None else None,
++        failure=_recorded_failure(child.get("labels")),
++    )
++
++
++def track_remote_subagent_turn(
++    entry: _SubagentWorkEntry, baseline: RemoteTurnBaseline | None
++) -> None:
++    """
++    Settle a dispatch to a child on another runner from the server's view of it.
++
++    That child's status edges reach only its own runner, so no start or
++    terminal edge arrives here. The launch reaper leaves a ``waiting`` entry
++    alone, and the periodic reconcile delivers its result from the server.
++
++    :param entry: The dispatch just registered for the child.
++    :param baseline: What the child showed before the send, or ``None`` when
++        its turn is already running.
++    """
++    entry.status = "waiting"
++    entry.child_start_reported = True
++    entry.remote_turn_baseline = baseline
++
++
++@contextlib.contextmanager
++def dispatching_to_child(child_session_id: str) -> Iterator[None]:
++    """
++    Keep recovery off a child while its new dispatch is stamped and registered.
++
++    The stamped label is visible to a concurrent sweep before the work entry
++    exists, and the child still shows its previous turn's end then.
++
++    :param child_session_id: Child session id, e.g. ``"conv_child456"``.
++    """
++    _children_being_dispatched.add(child_session_id)
++    try:
++        yield
++    finally:
++        _children_being_dispatched.discard(child_session_id)
++
++
++def set_remote_settle_wake(schedule_wake: Callable[[_SubagentWorkEntry], None]) -> None:
++    """
++    Register the runner app's parent-wake seam for :func:`settle_remote_subagent_turn`.
++
++    :param schedule_wake: Posts the parent's wake notice for a delivered result.
++    """
++    _remote_settle_wake[:] = [schedule_wake]
++
++
++async def settle_remote_subagent_turn(
++    server_client: httpx.AsyncClient, entry: _SubagentWorkEntry
++) -> bool:
++    """
++    Deliver a remote child's finished turn now, before another send reuses its entry.
++
++    A send to a child whose turn ended since the last sweep would otherwise be
++    steered into that finished turn and share its dispatch, losing one result.
++
++    :param server_client: HTTP client connected to the Omnigent server.
++    :param entry: The child's ``waiting`` remote dispatch.
++    :returns: ``False`` when the server could not be read, so whether the turn
++        ended is unknown.
++    """
++    wake = _remote_settle_wake[0] if _remote_settle_wake else None
++    try:
++        await _recover_subagent_results_from_server(
++            server_client=server_client,
++            parent_id=entry.parent_session_id,
++            schedule_wake=wake or (lambda _entry: None),
++            only_child=entry.child_session_id,
++        )
++    except (httpx.HTTPError, _SubagentRecoveryReadError, ValueError):
++        _logger.warning(
++            "Could not settle remote sub-agent turn for child=%s",
++            entry.child_session_id,
++            exc_info=True,
++        )
++        return False
++    return True
++
++
+ async def _recover_subagent_results_from_server(
+     *,
+     server_client: httpx.AsyncClient,
+     parent_id: str,
+     schedule_wake: Callable[[_SubagentWorkEntry], None],
++    only_child: str | None = None,
+ ) -> None:
+     """
+     Re-queue terminal child results whose delivery receipt is missing.
+@@ -870,6 +1045,7 @@ async def _recover_subagent_results_from_server(
+     :param parent_id: Parent session whose inbox was recreated, e.g.
+         ``"conv_parent123"``.
+     :param schedule_wake: Callback that posts the parent wake notice.
++    :param only_child: Settle only this child, e.g. ``"conv_child456"``.
+     :raises _SubagentRecoveryReadError: When a server read returns a
+         non-200; the caller retries on the next drain.
+     """
+@@ -878,6 +1054,10 @@ async def _recover_subagent_results_from_server(
+         status = child.get("current_task_status")
+         if not isinstance(child_id, str) or not isinstance(status, str):
+             continue
++        if child_id in _children_being_dispatched or (
++            only_child is not None and child_id != only_child
++        ):
++            continue
+         error = child.get("last_task_error")
+         interrupted = status == "in_progress" or (
+             status == "failed"
+@@ -897,11 +1077,36 @@ async def _recover_subagent_results_from_server(
+         dispatch_id = undelivered_subagent_dispatch_id(labels)
+         if dispatch_id is None or (existing is not None and existing.work_id != dispatch_id):
+             continue
++        # A turn sent to a child on another runner: its previous turn's end
++        # does not settle it, so wait for the turn to run or to leave a newer result.
++        baseline = existing.remote_turn_baseline if existing is not None else None
++        remote = existing if baseline is not None else None
++        if remote is not None and status == "in_progress":
++            remote.remote_turn_started = True
++            remote.remote_turn_quiet = False
++        elif remote is not None and baseline is not None and status == "failed":
++            if not remote.remote_turn_started and _recorded_failure(labels) == baseline.failure:
++                continue
++            # A runner that never started leaves no turn to resume.
++            interrupted = interrupted and not (
++                not remote.remote_turn_started
++                and isinstance(error, dict)
++                and error.get("code") == "runner_failed_to_start"
++            )
+         output: str | None = None
+         if status == "failed":
+             error = child.get("last_task_error")
+             message = error.get("message") if isinstance(error, dict) else None
+             output = message if isinstance(message, str) else None
++        elif not interrupted and remote is not None and baseline is not None:
++            reply = await _fetch_latest_assistant_reply(server_client, child_id)
++            if reply is not None and reply[0] != baseline.reply_id:
++                output = reply[1]
++            elif not remote.remote_turn_started or not remote.remote_turn_quiet:
++                # A final reply can land just after the idle status; look once more.
++                remote.remote_turn_quiet = remote.remote_turn_started
++                continue
++            # Otherwise the turn ran and ended without a reply, e.g. interrupted.
+         elif not interrupted:
+             output = await _fetch_latest_assistant_text(server_client, child_id)
+         # A forwarded completion or newer dispatch may arrive during the history read.
 diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
-index 757b9d3a7fc99a340b07c9683a0e161ebe0ca87a..9ff9290cfa2763079e410acd35dc9b7bd18a0051 100644
+index 757b9d3a7fc99a340b07c9683a0e161ebe0ca87a..9fc95253a9d8170add2496c0336cf786dbbfb03d 100644
 --- a/omnigent/runner/tool_dispatch.py
 +++ b/omnigent/runner/tool_dispatch.py
-@@ -2693,13 +2693,14 @@ async def _execute_list_models_tool(*, agent_spec: AgentSpec | None) -> str:
+@@ -78,7 +78,7 @@ from omnigent.models.model_override import (
+ )
+ from omnigent.native.native_coding_agents import public_agent_name
+ from omnigent.policies.builtins.safety import scheduled_task_review_error
+-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
++from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_ID_ENV_VAR
+ from omnigent.runner.journal_tools import (
+     JOURNAL_TOOL_NAMES,
+     execute_journal_tool,
+@@ -1886,6 +1886,8 @@ async def _send_to_in_flight_child(
+     child_display_title: str,
+     wrapper_label: str | None,
+     created_by: str | None = None,
++    on_other_runner: bool = False,
++    child_labels: object = None,
+ ) -> str:
+     """Steer a message into a sub-agent whose turn is already in flight.
+ 
+@@ -1936,10 +1938,25 @@ async def _send_to_in_flight_child(
+     :param child_display_title: Display title for the fan-out registration.
+     :param wrapper_label: Optional child ``omnigent.wrapper`` label.
+     :param created_by: Human actor that sent the nudge, if known.
++    :param on_other_runner: Whether the child runs on another runner, so its
++        status edges never reach this one. A fresh entry for it is ``waiting``,
++        settled from the server's view of the child, and needs the dispatch-id
++        stamp to be matched there.
++    :param child_labels: The child's labels from its snapshot, for the
++        baseline of a child on another runner.
+     :returns: A JSON handle on success; a descriptive error string otherwise.
+     """
+     from omnigent.runner import subagent_work as _subagent_work
+ 
++    remote_baseline = None
++    if on_other_runner:
++        # Read before the post, so a reply to this message is never the baseline.
++        try:
++            remote_baseline = await _subagent_work.read_remote_turn_baseline(
++                server_client, {"id": child_session_id, "labels": child_labels or {}}
++            )
++        except Exception as exc:  # noqa: BLE001 - nothing is sent yet.
++            return f"Error: failed to record sub-agent dispatch: {exc}"
+     # Post first — before any register/stamp — so a failure leaves the live
+     # turn's tracking untouched (nothing to roll back, never a teardown).
+     try:
+@@ -1959,6 +1976,11 @@ async def _send_to_in_flight_child(
+             f"Error: failed to steer in-flight sub-agent {agent!r} title {title!r}: "
+             f"{msg_resp.status_code} {msg_resp.text[:200]}"
+         )
++    # Another runner's report of a refused message never reaches this one.
++    refusal = _refused_message_reason(msg_resp) if on_other_runner else None
++    if refusal is not None:
++        return f"Error: sub-agent {agent!r} title {title!r} refused the message: {refusal}"
++    untracked: str | None = None
+     async with _subagent_work.in_flight_send_lock(child_session_id):
+         entry = _subagent_work.get_subagent_work(child_session_id)
+         if entry is not None and entry.status in ("running", "waiting"):
+@@ -1988,8 +2010,13 @@ async def _send_to_in_flight_child(
+                 created_by=created_by,
+                 work_id=work_id,
+             )
+-            fresh.status = "running"
+-            _subagent_work.apply_child_start_evidence(fresh)
++            if on_other_runner:
++                # The server showed this turn running before the post.
++                _subagent_work.track_remote_subagent_turn(fresh, remote_baseline)
++                fresh.remote_turn_started = True
++            else:
++                fresh.status = "running"
++                _subagent_work.apply_child_start_evidence(fresh)
+             # Best-effort dispatch-id stamp for restart recovery only; the
+             # in-memory entry above already makes the completion deliverable, so
+             # a stamp failure degrades recovery but never live delivery.
+@@ -1999,7 +2026,11 @@ async def _send_to_in_flight_child(
+                 _subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY,
+                 work_id,
+             )
+-            if stamp_error is not None:
++            if stamp_error is not None and on_other_runner:
++                # The server's view is the only delivery for this child, and it
++                # matches the turn by that label: without it nothing arrives.
++                untracked = stamp_error
++            elif stamp_error is not None:
+                 _logger.warning(
+                     "steered sub-agent %s: dispatch-id stamp failed (%s); live "
+                     "delivery is unaffected, restart recovery for this turn is degraded",
+@@ -2007,23 +2038,41 @@ async def _send_to_in_flight_child(
+                     stamp_error,
+                 )
+ 
+-    return json.dumps(
+-        {
+-            "task_id": child_session_id,
+-            "handle_id": child_session_id,
+-            "conversation_id": child_session_id,
+-            "kind": "sub_agent",
+-            "agent": agent,
+-            "title": title,
+-            "status": "running",
+-            "message": (
+-                f"Steered the in-flight turn of sub-agent {agent!r} title {title!r}: the "
+-                "message was injected into the running turn, which picks it up as it yields. "
+-                "The turn's single result still arrives via sys_read_inbox — don't resend to "
+-                "await it."
+-            ),
+-        }
+-    )
++    if untracked is not None:
++        # Outside the lock: unregistering also drops the child's send lock.
++        _subagent_work.unregister_child_session(child_session_id)
++        _subagent_work.unregister_subagent_work(child_session_id, work_id=work_id)
++        return json.dumps(
++            {
++                "task_id": child_session_id,
++                "conversation_id": child_session_id,
++                "kind": "sub_agent",
++                "agent": agent,
++                "title": title,
++                "status": "running",
++                "warning": (
++                    f"The message reached sub-agent {agent!r} title {title!r}, but its "
++                    f"result cannot be tracked ({untracked}) and will not reach your "
++                    "inbox; read it with sys_session_get_history."
++                ),
++            }
++        )
++    handle: _JsonObject = {
++        "task_id": child_session_id,
++        "handle_id": child_session_id,
++        "conversation_id": child_session_id,
++        "kind": "sub_agent",
++        "agent": agent,
++        "title": title,
++        "status": "running",
++        "message": (
++            f"Steered the in-flight turn of sub-agent {agent!r} title {title!r}: the "
++            "message was injected into the running turn, which picks it up as it yields. "
++            "The turn's single result still arrives via sys_read_inbox — don't resend to "
++            "await it."
++        ),
++    }
++    return json.dumps(handle)
+ 
+ 
+ def _subagent_model_from_args(args: _JsonObject) -> str | None:
+@@ -2693,13 +2742,14 @@ async def _execute_list_models_tool(*, agent_spec: AgentSpec | None) -> str:
      :param agent_spec: The calling session's agent spec; its
          ``sub_agents`` define the worker rows.
      :returns: JSON mapping of worker name (plus ``"self"``) to its
@@ -387,7 +882,190 @@ index 757b9d3a7fc99a340b07c9683a0e161ebe0ca87a..9ff9290cfa2763079e410acd35dc9b7b
      return json.dumps(catalog)
  
  
-@@ -4006,7 +4007,25 @@ async def _execute_session_create(
+@@ -3415,6 +3465,37 @@ async def _execute_subagent_tool(
+     )
+ 
+ 
++def _refused_message_reason(response: httpx.Response) -> str | None:
++    """
++    Return why the server refused a posted message, or ``None`` when it took it.
++
++    :param response: A 2xx response to a message event, e.g.
++        ``{"queued": True, "item_id": "msg_1", "rejected": True, "reason": "..."}``.
++    :returns: The refusal reason.
++    """
++    try:
++        body = response.json()
++    except ValueError:
++        return None
++    if not isinstance(body, dict) or body.get("rejected") is not True:
++        return None
++    return str(body.get("reason") or "rejected")
++
++
++def _child_on_other_runner(snapshot: _JsonObject) -> bool:
++    """
++    Return whether a child session runs on a runner other than this one.
++
++    Such a child (one started on another account) reports its status edges
++    only to its own runner, so this runner cannot see its turns start or end.
++
++    :param snapshot: The child's session snapshot, e.g. ``{"runner_id": "runner_b"}``.
++    :returns: ``True`` when this runner knows its id and the child's differs.
++    """
++    own_runner_id = os.environ.get(RUNNER_ID_ENV_VAR)
++    return bool(own_runner_id) and snapshot.get("runner_id") != own_runner_id
++
++
+ async def _send_to_existing_session(
+     target_session_id: str,
+     message: str,
+@@ -3496,7 +3577,23 @@ async def _send_to_existing_session(
+         or "agent"
+     )
+     instance_title = parsed.title if parsed.title is not None else (display_title or "")
++    on_other_runner = _child_on_other_runner(snap_data)
++    remote_busy = on_other_runner and snap_data.get("status") in ("running", "waiting")
+     existing_work = _subagent_work.get_subagent_work(target_session_id)
++    if (
++        on_other_runner
++        and not remote_busy
++        and existing_work is not None
++        and existing_work.status == "waiting"
++    ):
++        # Its end never reaches this runner: collect a finished turn first, so
++        # this send starts a new dispatch instead of joining the finished one.
++        if not await _subagent_work.settle_remote_subagent_turn(server_client, existing_work):
++            return (
++                f"Error: could not check whether session {target_session_id!r} finished "
++                "its previous turn; retry the send in a moment"
++            )
++        existing_work = _subagent_work.get_subagent_work(target_session_id)
+     if existing_work is not None and existing_work.status == "launching":
+         # No active turn to inject into yet; a send now could race a parallel
+         # start. Ask the caller to retry once it is running.
+@@ -3510,8 +3607,10 @@ async def _send_to_existing_session(
+     # completion is never orphaned. The fresh continuation below is only for a
+     # genuinely idle child, where the post starts a new turn.
+     _by_id_in_flight = (
+-        existing_work is not None and existing_work.status in ("running", "waiting")
+-    ) or snap_data.get("busy") is True
++        (existing_work is not None and existing_work.status in ("running", "waiting"))
++        or snap_data.get("busy") is True
++        or remote_busy
++    )
+     if _by_id_in_flight:
+         return await _send_to_in_flight_child(
+             target_session_id,
+@@ -3523,29 +3622,46 @@ async def _send_to_existing_session(
+             child_display_title=display_title or "",
+             wrapper_label=_session_wrapper_label(snap_data),
+             created_by=created_by,
++            on_other_runner=on_other_runner,
++            child_labels=snap_data.get("labels"),
+         )
++    remote_baseline = None
++    if on_other_runner:
++        # Read before the send, so the new turn's own reply is never the baseline.
++        try:
++            remote_baseline = await _subagent_work.read_remote_turn_baseline(
++                server_client, snap_data
++            )
++        except Exception as exc:  # noqa: BLE001 - nothing is stamped or sent yet.
++            return f"Error: failed to record sub-agent dispatch: {exc}"
+     work_id = _subagent_work.new_subagent_work_id()
+-    stamp_error = await _patch_subagent_label(
+-        server_client, target_session_id, _subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY, work_id
+-    )
+-    if stamp_error is not None:
+-        return f"Error: failed to record sub-agent dispatch: {stamp_error}"
+-    _subagent_work.register_child_session(
+-        target_session_id,
+-        parent_session_id=conversation_id,
+-        title=display_title or "",
+-        tool=agent_label,
+-        session_name=instance_title,
+-    )
+-    _subagent_work.register_subagent_work(
+-        parent_session_id=conversation_id,
+-        child_session_id=target_session_id,
+-        agent=agent_label,
+-        title=instance_title,
+-        wrapper_label=_session_wrapper_label(snap_data),
+-        created_by=created_by,
+-        work_id=work_id,
+-    )
++    with _subagent_work.dispatching_to_child(target_session_id):
++        stamp_error = await _patch_subagent_label(
++            server_client,
++            target_session_id,
++            _subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY,
++            work_id,
++        )
++        if stamp_error is not None:
++            return f"Error: failed to record sub-agent dispatch: {stamp_error}"
++        _subagent_work.register_child_session(
++            target_session_id,
++            parent_session_id=conversation_id,
++            title=display_title or "",
++            tool=agent_label,
++            session_name=instance_title,
++        )
++        entry = _subagent_work.register_subagent_work(
++            parent_session_id=conversation_id,
++            child_session_id=target_session_id,
++            agent=agent_label,
++            title=instance_title,
++            wrapper_label=_session_wrapper_label(snap_data),
++            created_by=created_by,
++            work_id=work_id,
++        )
++        if on_other_runner:
++            _subagent_work.track_remote_subagent_turn(entry, remote_baseline)
+     _publish_child_launching_update(
+         parent_session_id=conversation_id,
+         child_session_id=target_session_id,
+@@ -3555,6 +3671,17 @@ async def _send_to_existing_session(
+         publish_event=publish_event,
+     )
+ 
++    async def teardown_unsent() -> None:
++        # Until its receipt is written, a sweep would take a remote child's
++        # previous turn for this dispatch.
++        guard = (
++            _subagent_work.dispatching_to_child(target_session_id)
++            if on_other_runner
++            else contextlib.nullcontext()
++        )
++        with guard:
++            await _teardown_failed_child(server_client, target_session_id, created_child=False)
++
+     try:
+         msg_resp = await _post_child_message_event(
+             server_client,
+@@ -3563,13 +3690,19 @@ async def _send_to_existing_session(
+             created_by=created_by,
+         )
+     except httpx.HTTPError as exc:
+-        await _teardown_failed_child(server_client, target_session_id, created_child=False)
++        await teardown_unsent()
+         return f"Error: failed to send message to child: {type(exc).__name__}: {exc}"
+     if msg_resp.status_code >= 400:
+-        await _teardown_failed_child(server_client, target_session_id, created_child=False)
++        await teardown_unsent()
+         return (
+             f"Error: failed to send message to child: {msg_resp.status_code} {msg_resp.text[:200]}"
+         )
++    # A co-located child's runner reports a refused message as a failed turn;
++    # another runner's report never reaches this one.
++    refusal = _refused_message_reason(msg_resp) if on_other_runner else None
++    if refusal is not None:
++        await teardown_unsent()
++        return f"Error: the child refused the message: {refusal}"
+ 
+     return json.dumps(
+         {
+@@ -4006,7 +4139,25 @@ async def _execute_session_create(
          if has_config_path:
              # The bundled create doesn't copy a workflow's plan into the journal.
              return json.dumps({"error": "workflow_id requires agent_id"})
@@ -413,7 +1091,7 @@ index 757b9d3a7fc99a340b07c9683a0e161ebe0ca87a..9ff9290cfa2763079e410acd35dc9b7b
          return await _session_create_from_config_path(
              str(config_path),
              args,
-@@ -4016,6 +4035,15 @@ async def _execute_session_create(
+@@ -4016,6 +4167,15 @@ async def _execute_session_create(
              agent_spec=agent_spec,
              runner_workspace=runner_workspace,
          )
@@ -429,7 +1107,7 @@ index 757b9d3a7fc99a340b07c9683a0e161ebe0ca87a..9ff9290cfa2763079e410acd35dc9b7b
      body = _build_session_create_body(
          str(agent_id),
          conversation_id,
-@@ -4276,6 +4304,126 @@ async def _execute_session_create(
+@@ -4276,6 +4436,124 @@ async def _execute_session_create(
      )
  
  
@@ -496,9 +1174,7 @@ index 757b9d3a7fc99a340b07c9683a0e161ebe0ca87a..9ff9290cfa2763079e410acd35dc9b7b
 +        body.update(host_id=host_id, workspace=workspace, provider_override=provider)
 +    try:
 +        # A child with its own runner waits for the host to launch it.
-+        resp = await server_client.post(
-+            "/v1/sessions", json=body, timeout=_SESSION_CREATE_TIMEOUT
-+        )
++        resp = await server_client.post("/v1/sessions", json=body, timeout=_SESSION_CREATE_TIMEOUT)
 +    except Exception as exc:  # noqa: BLE001
 +        return json.dumps({"error": f"sys_session_create failed: {exc}"})
 +    if resp.status_code == 404:
@@ -546,9 +1222,9 @@ index 757b9d3a7fc99a340b07c9683a0e161ebe0ca87a..9ff9290cfa2763079e410acd35dc9b7b
 +    handle["provider"] = provider
 +    if account.own_runner:
 +        handle["note"] = (
-+            "The child runs in its own runner on this host, so it does not wake you "
-+            "when it finishes: check it with sys_session_get_info or "
-+            "sys_session_get_history."
++            "The child runs in its own runner on this host. Its result reaches your "
++            "inbox and wakes you (the runtime checks the child every 30 seconds); "
++            "sys_session_get_info shows its progress meanwhile."
 +        )
 +    return json.dumps(handle)
 +
@@ -556,7 +1232,7 @@ index 757b9d3a7fc99a340b07c9683a0e161ebe0ca87a..9ff9290cfa2763079e410acd35dc9b7b
  _BUNDLE_WALK_BENEATH_SUPPORTED = (
      all(fn in os.supports_dir_fd for fn in (os.open, os.stat, os.readlink))
      and os.listdir in os.supports_fd
-@@ -7507,30 +7655,49 @@ async def _agent_list_host_readiness(
+@@ -7507,30 +7785,49 @@ async def _agent_list_host_readiness(
      try:
          async with asyncio.timeout(_AGENT_READINESS_TIMEOUT_S):
              host_id = os.environ.get(RUNNER_SLICE_KEY_ENV_VAR)
@@ -950,7 +1626,7 @@ index 70d9853effe87068e922795042364f0c4200b75f..3061be29e76539d1ca1dd949c8e2de4d
 -        return json.dumps(catalog_for_spec(self._spec))
 +        return json.dumps(list_models_payload(self._spec))
 diff --git a/omnigent/tools/builtins/spawn.py b/omnigent/tools/builtins/spawn.py
-index 5885c392c1ba58527284ffd85f97e9c65089513c..e4880028be4712dbbafe3de8ed815f5f037c7cb1 100644
+index 5885c392c1ba58527284ffd85f97e9c65089513c..fbea8738a987d3cb285b2e51d0f630a92b7e4851 100644
 --- a/omnigent/tools/builtins/spawn.py
 +++ b/omnigent/tools/builtins/spawn.py
 @@ -958,6 +958,8 @@ class SysSessionCreateTool(Tool):
@@ -979,9 +1655,9 @@ index 5885c392c1ba58527284ffd85f97e9c65089513c..e4880028be4712dbbafe3de8ed815f5f
 +                                "'host_providers'; the provider must serve "
 +                                "the child agent's CLI. Only valid with "
 +                                "'agent_id'. A child on an account other "
-+                                "than yours runs in its own runner and "
-+                                "does not wake you when it finishes; check "
-+                                "it with sys_session_get_info."
++                                "than yours runs in its own runner; its "
++                                "result reaches your inbox and wakes you "
++                                "(checked every 30 seconds)."
 +                            ),
 +                        },
                      },
@@ -1100,7 +1776,7 @@ index 26e51c99bad311a1aaf22e78b35333106de32798..3d112427932e0082af37391ec34e53d9
  async def test_retained_result_is_delivered_when_parent_inbox_is_created(
      _clean_subagent_registry: None,
 diff --git a/tests/runner/test_runner_dispatch.py b/tests/runner/test_runner_dispatch.py
-index a8f00866d4266f62aaeba8f885d23178e502d28e..6fdb8bbabeba83172429dec8a31812b7f4631cda 100644
+index a8f00866d4266f62aaeba8f885d23178e502d28e..8a0b142a0952b97ff813edd2e922070e26c4f56c 100644
 --- a/tests/runner/test_runner_dispatch.py
 +++ b/tests/runner/test_runner_dispatch.py
 @@ -6454,7 +6454,14 @@ async def test_sys_list_models_dispatches_locally_with_static_provider(
@@ -1129,7 +1805,7 @@ index a8f00866d4266f62aaeba8f885d23178e502d28e..6fdb8bbabeba83172429dec8a31812b7
      handle = json.loads(output)
      assert handle["conversation_id"] == "conv_child", output
      if failure is not None:
-@@ -10472,6 +10482,218 @@ async def test_sys_session_create_config_not_found(tmp_path: Path) -> None:
+@@ -10472,6 +10482,244 @@ async def test_sys_session_create_config_not_found(tmp_path: Path) -> None:
      assert info["config_path"] == "nope.yaml"
  
  
@@ -1162,7 +1838,11 @@ index a8f00866d4266f62aaeba8f885d23178e502d28e..6fdb8bbabeba83172429dec8a31812b7
 +
 +
 +async def _create_child_on_provider(
-+    arguments: dict[str, Any], *, child_harness: str = "claude-native", parent_host: bool = True
++    arguments: dict[str, Any],
++    *,
++    child_harness: str = "claude-native",
++    parent_host: bool = True,
++    child_runner_id: str | None = None,
 +) -> tuple[dict[str, Any], list[tuple[str, str, dict[str, Any] | None]]]:
 +    """Run ``sys_session_create`` against a fake server; return (result, requests)."""
 +    from omnigent.runner import subagent_work
@@ -1193,7 +1873,12 @@ index a8f00866d4266f62aaeba8f885d23178e502d28e..6fdb8bbabeba83172429dec8a31812b7
 +            # The by-id first-message send checks the child is the caller's.
 +            return httpx.Response(
 +                200,
-+                json={"id": "conv_child", "parent_session_id": "conv_caller", "status": "idle"},
++                json={
++                    "id": "conv_child",
++                    "parent_session_id": "conv_caller",
++                    "status": "idle",
++                    "runner_id": child_runner_id,
++                },
 +            )
 +        if request.url.path.startswith("/v1/sessions/conv_child"):
 +            return httpx.Response(204 if request.method == "DELETE" else 200, json={})
@@ -1219,12 +1904,19 @@ index a8f00866d4266f62aaeba8f885d23178e502d28e..6fdb8bbabeba83172429dec8a31812b7
 +    """
 +    A provider other than the runner's account creates the child on the
 +    parent's host and workspace with ``provider_override`` (so the host launches
-+    it a runner on that account), and only then posts the first message.
++    it a runner on that account), and only then posts the first message. The
++    turn is left to the server-status reconcile, since its edges never reach
++    this runner.
 +    """
++    from omnigent.runner import subagent_work
++    from omnigent.runner.identity import RUNNER_ID_ENV_VAR
++
 +    _child_account_host(monkeypatch, tmp_path)
++    monkeypatch.setenv(RUNNER_ID_ENV_VAR, "runner_parent")
 +
 +    result, requests = await _create_child_on_provider(
-+        {"agent_id": "ag_x", "provider": "max2", "message": "start"}
++        {"agent_id": "ag_x", "provider": "max2", "message": "start"},
++        child_runner_id="runner_child",
 +    )
 +
 +    creates = [body for method, path, body in requests if path == "/v1/sessions"]
@@ -1244,7 +1936,10 @@ index a8f00866d4266f62aaeba8f885d23178e502d28e..6fdb8bbabeba83172429dec8a31812b7
 +    )
 +    assert result["conversation_id"] == "conv_child"
 +    assert result["provider"] == "max2"
-+    assert "does not wake you" in result["note"]
++    assert "reaches your inbox and wakes you" in result["note"]
++    work = subagent_work.get_subagent_work("conv_child")
++    assert work is not None and work.status == "waiting"
++    assert work.remote_turn_baseline is not None
 +
 +
 +@pytest.mark.asyncio
@@ -1252,10 +1947,15 @@ index a8f00866d4266f62aaeba8f885d23178e502d28e..6fdb8bbabeba83172429dec8a31812b7
 +    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 +) -> None:
 +    """The account this runner already uses for the family keeps the child on it."""
++    from omnigent.runner import subagent_work
++    from omnigent.runner.identity import RUNNER_ID_ENV_VAR
++
 +    _child_account_host(monkeypatch, tmp_path)
++    monkeypatch.setenv(RUNNER_ID_ENV_VAR, "runner_parent")
 +
 +    result, requests = await _create_child_on_provider(
-+        {"agent_id": "ag_x", "provider": "max1", "message": "start"}
++        {"agent_id": "ag_x", "provider": "max1", "message": "start"},
++        child_runner_id="runner_parent",
 +    )
 +
 +    creates = [body for method, path, body in requests if path == "/v1/sessions"]
@@ -1267,6 +1967,8 @@ index a8f00866d4266f62aaeba8f885d23178e502d28e..6fdb8bbabeba83172429dec8a31812b7
 +    )
 +    assert result["provider"] == "max1"
 +    assert "note" not in result
++    work = subagent_work.get_subagent_work("conv_child")
++    assert work is not None and work.status == "launching"
 +
 +
 +@pytest.mark.asyncio
@@ -1348,6 +2050,388 @@ index a8f00866d4266f62aaeba8f885d23178e502d28e..6fdb8bbabeba83172429dec8a31812b7
  @pytest.mark.asyncio
  async def test_sys_session_get_info_defaults_to_caller_session() -> None:
      """
+diff --git a/tests/runner/test_subagent_recovery.py b/tests/runner/test_subagent_recovery.py
+index bf4be220b89c9276f861b7b10926a13e693f5e48..6e224556613763b3984218024053e1fa93f69ce8 100644
+--- a/tests/runner/test_subagent_recovery.py
++++ b/tests/runner/test_subagent_recovery.py
+@@ -3,16 +3,18 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import json
+ from collections.abc import AsyncIterator, Awaitable, Callable
+ from contextlib import asynccontextmanager
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
+ from typing import Any
+ 
+ import httpx
+ import pytest
+ from fastapi import FastAPI
+ 
+-from omnigent.runner import subagent_recovery, subagent_work
++from omnigent.runner import subagent_recovery, subagent_work, tool_dispatch
++from omnigent.runner.identity import RUNNER_ID_ENV_VAR
+ from omnigent.runner.subagent_recovery import SubagentRecovery, build_subagent_recovery
+ 
+ _PARENT = "parent-session"
+@@ -34,6 +36,9 @@ def _isolated_work_registries(monkeypatch: pytest.MonkeyPatch) -> None:
+         "_in_flight_send_locks",
+         "_drained_delivered_subagent_children",
+         "_subagent_recovery_done",
++        "_child_session_parents",
++        "_children_being_dispatched",
++        "_remote_settle_wake",
+     ):
+         original = getattr(subagent_work, name)
+         isolated = type(original)()
+@@ -526,3 +531,346 @@ async def test_stale_server_dispatch_cannot_finish_a_newer_waiting_turn() -> Non
+         assert entry.status == "waiting"
+         assert entry.work_id == "dispatch-newer"
+         assert entry.output is None
++
++
++_OWN_RUNNER = "runner-parent"
++_CHILD_URL = f"/v1/sessions/{_CHILD}"
++_ERROR_AT = "omnigent.last_task_error_at"
++_ERROR_CODE = "omnigent.last_task_error_code"
++_ERROR_MESSAGE = "omnigent.last_task_error_message"
++_TASK_STATUS = {"running": "in_progress", "waiting": "in_progress", "idle": "completed"}
++
++
++@dataclass
++class _ChildOnServer:
++    """The server's view of one child, as the send and the reconcile read it."""
++
++    runner_id: str = "runner-child"
++    status: str | None = "idle"
++    labels: dict[str, str] = field(default_factory=dict)
++    replies: list[dict[str, Any]] = field(default_factory=list)
++    post_reply: dict[str, Any] = field(default_factory=lambda: {"queued": True})
++    patch_status: int = 200
++    patch_gate: asyncio.Event | None = None
++    patch_started: asyncio.Event = field(default_factory=asyncio.Event)
++    items_status: int = 200
++
++    def fail(self, at: str, message: str, code: str = "harness_error") -> None:
++        """Record a failure the way the server's status relay labels it."""
++        self.status = "failed"
++        self.labels.update({_ERROR_AT: at, _ERROR_CODE: code, _ERROR_MESSAGE: message})
++
++    def _error(self) -> dict[str, str] | None:
++        if not self.labels.get(_ERROR_MESSAGE):
++            return None
++        return {"code": self.labels[_ERROR_CODE], "message": self.labels[_ERROR_MESSAGE]}
++
++    async def handle(self, request: httpx.Request) -> httpx.Response:
++        path = request.url.path
++        error = self._error()
++        if path == _CHILDREN_PATH:
++            task_status = "failed" if error else _TASK_STATUS.get(self.status or "")
++            child = _child(current_task_status=task_status, last_task_error=error)
++            child["labels"] = dict(self.labels)
++            return httpx.Response(200, json=_page(child))
++        if path == _ITEMS_PATH:
++            if self.items_status >= 400:
++                return httpx.Response(self.items_status, json={"error": "unavailable"})
++            return httpx.Response(200, json=_page(*reversed(self.replies)))
++        if path == _CHILD_URL and request.method == "GET":
++            snapshot = {
++                "id": _CHILD,
++                "parent_session_id": _PARENT,
++                "title": "reviewer:review",
++                "runner_id": self.runner_id,
++                "status": self.status,
++                "labels": dict(self.labels),
++                "last_task_error": error,
++            }
++            return httpx.Response(200, json=snapshot)
++        if path == _CHILD_URL and request.method == "PATCH":
++            self.patch_started.set()
++            if self.patch_gate is not None:
++                await self.patch_gate.wait()
++            if self.patch_status >= 400:
++                return httpx.Response(self.patch_status, json={"error": "unavailable"})
++            self.labels.update(json.loads(request.content)["labels"])
++            return httpx.Response(200, json={})
++        assert (request.method, path) == ("POST", f"{_CHILD_URL}/events")
++        return httpx.Response(200, json=self.post_reply)
++
++
++def _reply(item_id: str, text: str) -> dict[str, Any]:
++    return {"id": item_id, **_assistant_message(text)}
++
++
++async def _send(child: _ChildOnServer, message: str = "Review the patch") -> str:
++    async with httpx.AsyncClient(
++        base_url="http://server", transport=httpx.MockTransport(child.handle)
++    ) as server_client:
++        return await tool_dispatch._send_to_existing_session(
++            _CHILD, message, server_client=server_client, conversation_id=_PARENT
++        )
++
++
++def _results(harness: _RecoveryHarness) -> list[tuple[str, str, str]]:
++    return [
++        (message["work_id"], message["status"], message["output"]) for message in harness.drain()
++    ]
++
++
++def _sent_entry() -> subagent_work._SubagentWorkEntry:
++    entry = subagent_work.get_subagent_work(_CHILD)
++    assert entry is not None
++    return entry
++
++
++@pytest.fixture
++def _on_parent_runner(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setenv(RUNNER_ID_ENV_VAR, _OWN_RUNNER)
++    subagent_work._session_inboxes_ref[_PARENT] = asyncio.Queue()
++
++
++@pytest.mark.usefixtures("_on_parent_runner")
++async def test_a_child_on_another_runner_reaches_its_parent_instead_of_being_reaped() -> None:
++    """
++    The child's status edges go to its own runner, so this runner must not
++    judge its start: the dispatch survives the launch budget, and the real
++    completion arrives once from the server's view of the child.
++    """
++    child = _ChildOnServer()
++
++    async with _recovery_harness(child.handle) as harness:
++        handle = json.loads(await _send(child))
++        entry = _sent_entry()
++        assert handle["task_id"] == _CHILD
++
++        # Before the turn starts the server still shows the child idle.
++        await harness.app.state.reconcile_pending_subagent_results()
++        child.status = "running"
++        await harness.app.state.reconcile_pending_subagent_results()
++        budget = subagent_work.resolve_subagent_launch_timeout_s()
++        subagent_work.reap_stalled_subagent_launches(now=entry.created_at + budget + 1)
++        child.status = "idle"
++        child.replies = [_reply("msg_1", "Review done")]
++        await harness.app.state.reconcile_pending_subagent_results()
++
++        assert _results(harness) == [(entry.work_id, "completed", "Review done")]
++        assert harness.wakes == [(_CHILD, entry.work_id)]
++        await harness.app.state.reconcile_pending_subagent_results()
++        assert _results(harness) == []
++        assert harness.wakes == [(_CHILD, entry.work_id)]
++
++
++@pytest.mark.usefixtures("_on_parent_runner")
++@pytest.mark.parametrize("outcome", ["completed", "failed"])
++async def test_a_turn_on_another_runner_is_not_settled_by_the_previous_turn(outcome: str) -> None:
++    """
++    A reused child still shows its previous turn's end until its runner starts
++    the new one; only a reply or failure newer than the dispatch settles it,
++    even when the sweep never saw the turn running.
++    """
++    child = _ChildOnServer(replies=[_reply("msg_old", "Earlier answer")])
++    if outcome == "failed":
++        child.fail("100", "Earlier turn broke")
++
++    async with _recovery_harness(child.handle) as harness:
++        await _send(child)
++        entry = _sent_entry()
++        await harness.app.state.reconcile_pending_subagent_results()
++        assert _results(harness) == []
++        assert entry.status == "waiting"
++
++        if outcome == "failed":
++            child.fail("200", "This turn broke")
++            expected = "This turn broke"
++        else:
++            child.replies.append(_reply("msg_new", "New answer"))
++            expected = "New answer"
++        await harness.app.state.reconcile_pending_subagent_results()
++        await harness.app.state.reconcile_pending_subagent_results()
++
++        assert _results(harness) == [(entry.work_id, outcome, expected)]
++        assert harness.wakes == [(_CHILD, entry.work_id)]
++
++
++@pytest.mark.usefixtures("_on_parent_runner")
++@pytest.mark.parametrize("busy_at_send", [False, True])
++@pytest.mark.parametrize("late_reply", [False, True])
++async def test_an_interrupted_turn_on_another_runner_never_reports_the_previous_reply(
++    busy_at_send: bool, late_reply: bool
++) -> None:
++    """
++    A turn seen running that ends without a reply reports no output, not the
++    old one, after a second look in case its reply lands just after the idle.
++    """
++    child = _ChildOnServer(
++        status="running" if busy_at_send else "idle",
++        replies=[_reply("msg_old", "Earlier answer")],
++    )
++
++    async with _recovery_harness(child.handle) as harness:
++        await _send(child)
++        entry = _sent_entry()
++        child.status = "running"
++        await harness.app.state.reconcile_pending_subagent_results()
++        child.status = "idle"
++        await harness.app.state.reconcile_pending_subagent_results()
++        assert _results(harness) == []
++        if late_reply:
++            child.replies.append(_reply("msg_late", "Late answer"))
++        await harness.app.state.reconcile_pending_subagent_results()
++
++        expected = "Late answer" if late_reply else "[System: sub-agent completed with no output]"
++        assert _results(harness) == [(entry.work_id, "completed", expected)]
++
++
++@pytest.mark.usefixtures("_on_parent_runner")
++async def test_a_send_after_a_remote_turn_finished_keeps_both_results() -> None:
++    """
++    A follow-up sent before the sweep saw the first turn end collects that
++    turn first and starts its own dispatch, so neither result is lost.
++    """
++    child = _ChildOnServer()
++
++    async with _recovery_harness(child.handle) as harness:
++        await _send(child)
++        first = _sent_entry()
++        child.replies.append(_reply("msg_1", "First answer"))
++        await _send(child, "Now the tests")
++        second = _sent_entry()
++
++        assert second is not first
++        assert _results(harness) == [(first.work_id, "completed", "First answer")]
++        child.replies.append(_reply("msg_2", "Second answer"))
++        await harness.app.state.reconcile_pending_subagent_results()
++        assert _results(harness) == [(second.work_id, "completed", "Second answer")]
++        assert harness.wakes == [(_CHILD, first.work_id), (_CHILD, second.work_id)]
++
++
++@pytest.mark.usefixtures("_on_parent_runner")
++async def test_a_sweep_during_the_dispatch_stamp_does_not_settle_the_new_turn() -> None:
++    """Between the label stamp and the work entry, the old turn's end is not this turn's."""
++    child = _ChildOnServer(replies=[_reply("msg_old", "Earlier answer")])
++    child.patch_gate = asyncio.Event()
++
++    async with _recovery_harness(child.handle) as harness:
++        send = asyncio.create_task(_send(child))
++        await asyncio.wait_for(child.patch_started.wait(), timeout=5)
++        child.labels[subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY] = "dispatch-being-stamped"
++        await harness.recovery.recover_undrained_subagent_results(_PARENT)
++        child.patch_gate.set()
++        await asyncio.wait_for(send, timeout=5)
++
++        assert _results(harness) == []
++        assert _sent_entry().status == "waiting"
++
++
++@pytest.mark.usefixtures("_on_parent_runner")
++async def test_a_child_whose_runner_cannot_start_fails_its_parents_dispatch() -> None:
++    """With no runner to resume it, the start failure is the turn's result."""
++    child = _ChildOnServer()
++
++    async with _recovery_harness(child.handle) as harness:
++        await _send(child)
++        entry = _sent_entry()
++        child.fail("300", "Runner exited at launch", code="runner_failed_to_start")
++        await harness.app.state.reconcile_pending_subagent_results()
++
++        assert _results(harness) == [(entry.work_id, "failed", "Runner exited at launch")]
++
++
++@pytest.mark.usefixtures("_on_parent_runner")
++async def test_a_message_another_runners_child_refuses_fails_the_send() -> None:
++    """The refusal reaches only the child's runner, so the send reports it."""
++    child = _ChildOnServer(
++        post_reply={"queued": True, "item_id": "msg_1", "rejected": True, "reason": "pane gone"}
++    )
++
++    async with _recovery_harness(child.handle):
++        result = await _send(child)
++
++    assert result == "Error: the child refused the message: pane gone"
++    assert subagent_work.get_subagent_work(_CHILD) is None
++
++
++@pytest.mark.usefixtures("_on_parent_runner")
++async def test_a_child_on_this_runner_keeps_its_launch_tracking() -> None:
++    """A co-located child still reports its own start, so its launch stays reaped."""
++    child = _ChildOnServer(runner_id=_OWN_RUNNER)
++
++    await _send(child)
++    entry = _sent_entry()
++    assert entry.status == "launching"
++    assert entry.remote_turn_baseline is None
++    budget = subagent_work.resolve_subagent_launch_timeout_s()
++    assert subagent_work.reap_stalled_subagent_launches(now=entry.created_at + budget + 1) == [
++        entry
++    ]
++
++
++@pytest.mark.usefixtures("_on_parent_runner")
++async def test_steering_a_busy_child_on_another_runner_waits_for_its_server_status() -> None:
++    """A steer into an untracked busy child on another runner is settled like a send."""
++    child = _ChildOnServer(status="running")
++
++    async with _recovery_harness(child.handle) as harness:
++        await _send(child, "Also check the tests")
++        entry = _sent_entry()
++        assert entry.status == "waiting"
++        budget = subagent_work.resolve_subagent_launch_timeout_s()
++        assert (
++            subagent_work.reap_stalled_subagent_launches(now=entry.created_at + budget + 1) == []
++        )
++
++        child.status = "idle"
++        child.replies = [_reply("msg_1", "Tests checked")]
++        await harness.app.state.reconcile_pending_subagent_results()
++        assert _results(harness) == [(entry.work_id, "completed", "Tests checked")]
++
++
++@pytest.mark.usefixtures("_on_parent_runner")
++async def test_a_steer_whose_dispatch_cannot_be_stamped_says_it_is_untracked() -> None:
++    """Without the label the server view cannot match the turn, so the send says so."""
++    child = _ChildOnServer(status="running", patch_status=503)
++
++    async with _recovery_harness(child.handle):
++        handle = json.loads(await _send(child, "Also check the tests"))
++
++    assert "cannot be tracked" in handle["warning"]
++    assert subagent_work.get_subagent_work(_CHILD) is None
++
++
++@pytest.mark.usefixtures("_on_parent_runner")
++async def test_a_send_that_cannot_check_the_previous_remote_turn_is_refused() -> None:
++    """When it is unknown whether the last turn ended, a send would risk merging two results."""
++    child = _ChildOnServer()
++
++    async with _recovery_harness(child.handle) as harness:
++        await _send(child)
++        first = _sent_entry()
++        child.replies.append(_reply("msg_1", "First answer"))
++        child.items_status = 503
++        result = await _send(child, "Now the tests")
++
++        assert result.startswith("Error: could not check whether session")
++        assert _sent_entry() is first
++        child.items_status = 200
++        await harness.app.state.reconcile_pending_subagent_results()
++        assert _results(harness) == [(first.work_id, "completed", "First answer")]
++
++
++@pytest.mark.usefixtures("_on_parent_runner")
++async def test_a_steer_another_runners_child_refuses_fails_and_keeps_its_turn() -> None:
++    """A refused steer reports the refusal and leaves the running turn's tracking alone."""
++    child = _ChildOnServer(status="running")
++
++    async with _recovery_harness(child.handle):
++        await _send(child)
++        entry = _sent_entry()
++        child.post_reply = {"queued": True, "rejected": True, "reason": "pane gone"}
++        result = await _send(child, "Also check the tests")
++
++    assert result.endswith("refused the message: pane gone")
++    assert _sent_entry() is entry
++    assert entry.status == "waiting"
 diff --git a/tests/server/integration/test_routing_integration.py b/tests/server/integration/test_routing_integration.py
 index 8600cadcf2f23ae1d6be55ec481ece6ca7e6343f..efa5e5bd06b4e446a4e83e050f4acd2f6c99ac7d 100644
 --- a/tests/server/integration/test_routing_integration.py
