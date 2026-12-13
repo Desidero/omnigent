@@ -26,12 +26,14 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  web/src/components/ai-elements/reasoning.tsx  | 43 +++++++++--
  web/src/components/blocks/BlockRenderer.tsx   | 19 ++++-
  web/src/components/blocks/ReasoningView.tsx   | 11 ++-
- web/src/components/blocks/ToolCard.tsx        | 37 ++++++++--
+ .../blocks/ToolCard.remember.test.tsx         | 41 +++++++++++
+ web/src/components/blocks/ToolCard.tsx        | 37 +++++++---
  web/src/components/chat/Transcript.tsx        | 13 +++-
  .../chat/Transcript.virtualList.test.tsx      | 58 +++++++++++++++
  web/src/components/chat/chatBubbleParts.tsx   | 11 ++-
  web/src/hooks/expansionMemory.tsx             | 73 +++++++++++++++++++
- 9 files changed, 269 insertions(+), 25 deletions(-)
+ 10 files changed, 309 insertions(+), 26 deletions(-)
+ create mode 100644 web/src/components/blocks/ToolCard.remember.test.tsx
  create mode 100644 web/src/hooks/expansionMemory.tsx
 
 diff --git a/web/src/components/ai-elements/reasoning.test.tsx b/web/src/components/ai-elements/reasoning.test.tsx
@@ -278,8 +280,55 @@ index 6d8addd539e02dd565fa813fb68cd8b0c4a7d51e..ef55b925353c31a6ca322f3eeeda84d5
        <ReasoningTrigger getThinkingMessage={getThinkingMessage} />
        <ReasoningContent>{text}</ReasoningContent>
      </Reasoning>
+diff --git a/web/src/components/blocks/ToolCard.remember.test.tsx b/web/src/components/blocks/ToolCard.remember.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..609b744e856297b7584989cdcb2a4785fe4f02db
+--- /dev/null
++++ b/web/src/components/blocks/ToolCard.remember.test.tsx
+@@ -0,0 +1,41 @@
++import { cleanup, fireEvent, render, screen } from "@testing-library/react";
++import { StrictMode } from "react";
++import { afterEach, expect, it } from "vitest";
++import { TooltipProvider } from "@/components/ui/tooltip";
++import { ExpansionMemoryProvider } from "@/hooks/expansionMemory";
++import { ToolCard } from "./ToolCard";
++
++afterEach(cleanup);
++
++function card(mounted: boolean) {
++  return (
++    <StrictMode>
++      <TooltipProvider>
++        <ExpansionMemoryProvider scope="conv">
++          {mounted && (
++            <ToolCard
++              name="Bash"
++              arguments={{ command: "ls" }}
++              output="file.txt"
++              state="output-available"
++              rememberKey="item_1"
++            />
++          )}
++        </ExpansionMemoryProvider>
++      </TooltipProvider>
++    </StrictMode>
++  );
++}
++
++it("brings a remembered open card back without its enter animation, in StrictMode too", () => {
++  const view = render(card(true));
++  const trigger = screen.getAllByRole("button")[0]!;
++  fireEvent.click(trigger);
++  expect(trigger.getAttribute("aria-expanded")).toBe("true");
++  view.rerender(card(false));
++  view.rerender(card(true));
++  const body = document.querySelector<HTMLElement>("[data-slot='collapsible-content']");
++  expect(screen.getAllByRole("button")[0]!.getAttribute("aria-expanded")).toBe("true");
++  expect(body).not.toBe(null);
++  expect(body?.style.animationName).toBe("none");
++});
 diff --git a/web/src/components/blocks/ToolCard.tsx b/web/src/components/blocks/ToolCard.tsx
-index fd4e98cd536e9027753130b32f468a9a3d27c10a..b5bdb60b5ca4d46630fb2c109975150fd72620eb 100644
+index fd4e98cd536e9027753130b32f468a9a3d27c10a..2b368a208aeda55bb3bc2014f9b2b5697072d1e2 100644
 --- a/web/src/components/blocks/ToolCard.tsx
 +++ b/web/src/components/blocks/ToolCard.tsx
 @@ -54,6 +54,7 @@ import {
@@ -290,7 +339,7 @@ index fd4e98cd536e9027753130b32f468a9a3d27c10a..b5bdb60b5ca4d46630fb2c109975150f
  import {
    DIFF_TONE_CLASS,
    CodePanel,
-@@ -116,11 +117,17 @@ export function formatToolDuration(seconds: number): string {
+@@ -116,11 +117,15 @@ export function formatToolDuration(seconds: number): string {
  // Skip Radix's hidden content and style reads until first open; keep it mounted
  // afterward. Radix suppresses the enter animation of a body that mounts open, so
  // the owner's layout effect (after Radix's) clears that suppression before paint.
@@ -300,17 +349,16 @@ index fd4e98cd536e9027753130b32f468a9a3d27c10a..b5bdb60b5ca4d46630fb2c109975150f
 +function useMountOnFirstOpen(initiallyOpen = false) {
 +  const [bodyMounted, setBodyMounted] = useState(initiallyOpen);
    const bodyRef = useRef<HTMLDivElement>(null);
++  // Read, never cleared: a body mounted open stays mounted, so this effect runs
++  // again only under StrictMode's replay, which must keep the suppression too.
 +  const keepSuppressedRef = useRef(initiallyOpen);
    useLayoutEffect(() => {
-     if (!bodyMounted) return;
-+    if (keepSuppressedRef.current) {
-+      keepSuppressedRef.current = false;
-+      return;
-+    }
+-    if (!bodyMounted) return;
++    if (!bodyMounted || keepSuppressedRef.current) return;
      const node = bodyRef.current;
      if (node) {
        node.style.animationName = "";
-@@ -133,6 +140,8 @@ function useMountOnFirstOpen() {
+@@ -133,6 +138,8 @@ function useMountOnFirstOpen() {
  interface ToolCardProps {
    /** Display name for the tool. For native tools, this is the friendly label. */
    name: string;
@@ -319,7 +367,7 @@ index fd4e98cd536e9027753130b32f468a9a3d27c10a..b5bdb60b5ca4d46630fb2c109975150f
    /**
     * Set for native (provider-managed) tools — the underlying type
     * (e.g. "web_search_call"). Used to pick the category icon.
-@@ -168,6 +177,7 @@ export function ToolCard({
+@@ -168,6 +175,7 @@ export function ToolCard({
    duration,
    resultItemId,
    truncatedOutputLength,
@@ -327,7 +375,7 @@ index fd4e98cd536e9027753130b32f468a9a3d27c10a..b5bdb60b5ca4d46630fb2c109975150f
  }: ToolCardProps) {
    const view = toolViewFor(name);
    const call = useMemo<ToolCall>(
-@@ -211,8 +221,10 @@ export function ToolCard({
+@@ -211,8 +219,10 @@ export function ToolCard({
        () => setOutputLoad("failed"),
      );
    }, [conversationId, loadToolOutput, resultItemId]);
@@ -340,7 +388,7 @@ index fd4e98cd536e9027753130b32f468a9a3d27c10a..b5bdb60b5ca4d46630fb2c109975150f
    // Also covers a row that is already open when a reconnect swaps a loaded
    // result back to its preview. The store shares one request per item.
    useEffect(() => {
-@@ -221,10 +233,11 @@ export function ToolCard({
+@@ -221,10 +231,11 @@ export function ToolCard({
  
    return (
      <Collapsible
@@ -353,7 +401,7 @@ index fd4e98cd536e9027753130b32f468a9a3d27c10a..b5bdb60b5ca4d46630fb2c109975150f
        }}
        className="group not-prose w-full"
      >
-@@ -551,7 +564,10 @@ function RawToggleButton({ pressed, onToggle }: { pressed: boolean; onToggle: ()
+@@ -551,7 +562,10 @@ function RawToggleButton({ pressed, onToggle }: { pressed: boolean; onToggle: ()
   */
  export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
    const label = formatToolRunLabel(tools.map(toolRunCall));
@@ -365,7 +413,7 @@ index fd4e98cd536e9027753130b32f468a9a3d27c10a..b5bdb60b5ca4d46630fb2c109975150f
    return (
      // Named `group/tool-summary` so this collapsible only rotates its
      // OWN chevron (line 296 in `ToolTriggerRow` uses an unnamed
-@@ -559,8 +575,11 @@ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
+@@ -559,8 +573,11 @@ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
      // any ancestor `.group[data-state=open]` and incorrectly rotate
      // chevrons of inner tool cards when this outer group is open).
      <Collapsible
@@ -379,7 +427,7 @@ index fd4e98cd536e9027753130b32f468a9a3d27c10a..b5bdb60b5ca4d46630fb2c109975150f
        className="group/tool-summary not-prose w-full"
      >
        <CollapsibleTrigger className="flex cursor-pointer items-center gap-1.5 py-0.5 text-left text-muted-foreground text-ui transition-colors hover:text-foreground mobile-touch-target">
-@@ -577,6 +596,7 @@ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
+@@ -577,6 +594,7 @@ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
                return (
                  <ToolCard
                    key={`tool:${item.execution.callId}`}
@@ -387,7 +435,7 @@ index fd4e98cd536e9027753130b32f468a9a3d27c10a..b5bdb60b5ca4d46630fb2c109975150f
                    name={item.execution.name}
                    arguments={item.execution.arguments}
                    output={item.output}
-@@ -592,6 +612,7 @@ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
+@@ -592,6 +610,7 @@ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
                return (
                  <ToolCard
                    key={`native:${item.itemId ?? item.label}`}

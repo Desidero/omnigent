@@ -52,33 +52,33 @@ feat/git-ref-notation; drop this copy once they merge.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- docs/chat-link-rules.md                       |  87 ++
- feature-map/preferences.md                    |  22 +-
- omnigent/runner/git_providers/azure_devops.py |   9 +-
- omnigent/runner/git_providers/gitlab.py       |   9 +-
- omnigent/runner/github_resource.py            |   3 +
- tests/runner/test_azure_devops_provider.py    |  20 +-
- tests/runner/test_github_resource.py          |  42 +-
- tests/runner/test_gitlab_provider.py          |   2 +
- tests/runner/test_pr_resource_azure_devops.py |  10 +-
- .../blocks/ChatMarkdown.linkRules.test.tsx    | 404 +++++++
- web/src/components/blocks/ChatMarkdown.tsx    |  90 +-
- .../components/chat/LinkRulesScope.test.ts    |  69 ++
- web/src/components/chat/LinkRulesScope.tsx    |  88 ++
- web/src/components/chat/Transcript.tsx        |   3 +-
- web/src/hooks/useLinkRules.ts                 |  14 +
- web/src/hooks/usePullRequests.ts              |   2 +
- web/src/lib/linkRules.test.ts                 | 489 +++++++++
- web/src/lib/linkRules.ts                      | 993 ++++++++++++++++++
- web/src/lib/linkRulesApi.ts                   |  86 ++
- web/src/pages/SettingsPage.test.tsx           |   4 +
- web/src/pages/SettingsPage.tsx                |   2 +
- .../settings/LinkRulesSettingsGroup.test.tsx  | 180 ++++
- .../pages/settings/LinkRulesSettingsGroup.tsx | 437 ++++++++
- .../pages/settings/search/catalog/general.ts  |  52 +
- .../search/settingsPageAudit.test.tsx         |  52 +-
- .../search/settingsUnownedBaseline.ts         |   8 +
- 26 files changed, 3154 insertions(+), 23 deletions(-)
+ docs/chat-link-rules.md                       |   87 ++
+ feature-map/preferences.md                    |   22 +-
+ omnigent/runner/git_providers/azure_devops.py |    9 +-
+ omnigent/runner/git_providers/gitlab.py       |    9 +-
+ omnigent/runner/github_resource.py            |    3 +
+ tests/runner/test_azure_devops_provider.py    |   20 +-
+ tests/runner/test_github_resource.py          |   42 +-
+ tests/runner/test_gitlab_provider.py          |    2 +
+ tests/runner/test_pr_resource_azure_devops.py |   10 +-
+ .../blocks/ChatMarkdown.linkRules.test.tsx    |  413 +++++++
+ web/src/components/blocks/ChatMarkdown.tsx    |  102 +-
+ .../components/chat/LinkRulesScope.test.ts    |   69 ++
+ web/src/components/chat/LinkRulesScope.tsx    |   88 ++
+ web/src/components/chat/Transcript.tsx        |    3 +-
+ web/src/hooks/useLinkRules.ts                 |   14 +
+ web/src/hooks/usePullRequests.ts              |    2 +
+ web/src/lib/linkRules.test.ts                 |  489 ++++++++
+ web/src/lib/linkRules.ts                      | 1002 +++++++++++++++++
+ web/src/lib/linkRulesApi.ts                   |   86 ++
+ web/src/pages/SettingsPage.test.tsx           |    4 +
+ web/src/pages/SettingsPage.tsx                |    2 +
+ .../settings/LinkRulesSettingsGroup.test.tsx  |  180 +++
+ .../pages/settings/LinkRulesSettingsGroup.tsx |  437 +++++++
+ .../pages/settings/search/catalog/general.ts  |   52 +
+ .../search/settingsPageAudit.test.tsx         |   52 +-
+ .../search/settingsUnownedBaseline.ts         |    8 +
+ 26 files changed, 3184 insertions(+), 23 deletions(-)
  create mode 100644 web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
  create mode 100644 web/src/components/chat/LinkRulesScope.test.ts
  create mode 100644 web/src/components/chat/LinkRulesScope.tsx
@@ -457,10 +457,10 @@ index cfa3ecb3e0f76c280a633efffef4aa4b783aaf2b..8e442d6205425f672d42855a282f2f66
  
 diff --git a/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx b/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..286382fe1ce5b056afd358a74aea1da53c192fa9
+index 0000000000000000000000000000000000000000..9a1f4c0dab8b53cfe69bdbd2c564ce24243b25cc
 --- /dev/null
 +++ b/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
-@@ -0,0 +1,404 @@
+@@ -0,0 +1,413 @@
 +// Link rules in chat markdown: references in plain text become links after
 +// item labels and file links have taken theirs, and text in links, code and
 +// code blocks is never rewritten.
@@ -724,6 +724,15 @@ index 0000000000000000000000000000000000000000..286382fe1ce5b056afd358a74aea1da5
 +    expect(linkFor("BST-7")).toBe(null);
 +  });
 +
++  it("keeps a message mounted when rules turn on and it holds no pull request reference", async () => {
++    const client = new QueryClient();
++    const message = "Use color #123456 for the header.";
++    const view = render(markdownTree(message, [], client, false, true));
++    const paragraph = await screen.findByText(/Use color/);
++    view.rerender(markdownTree(message, compileLinkRules([JIRA], GITHUB), client, false, true));
++    expect(screen.getByText(/Use color/)).toBe(paragraph);
++  });
++
 +  it("follows new rules for a reference written with a Markdown escape", async () => {
 +    const client = new QueryClient();
 +    const escaped = "See BST\\-7 today.";
@@ -866,7 +875,7 @@ index 0000000000000000000000000000000000000000..286382fe1ce5b056afd358a74aea1da5
 +  });
 +});
 diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
-index ef0aecf8d9215ff6853df6c79058b454c4721d51..168e0d7c19c2c703a82e1e5462206a46cc7f537f 100644
+index ef0aecf8d9215ff6853df6c79058b454c4721d51..5c7f7db686f6452a0bda0abcb89419af740a6f57 100644
 --- a/web/src/components/blocks/ChatMarkdown.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.tsx
 @@ -75,6 +75,14 @@ import {
@@ -884,11 +893,23 @@ index ef0aecf8d9215ff6853df6c79058b454c4721d51..168e0d7c19c2c703a82e1e5462206a46
  import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
  import { cn } from "@/lib/utils";
  import {
-@@ -1129,7 +1137,41 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
+@@ -1129,7 +1137,53 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
    );
  }
  
 -/** Routes item-label links to {@link ItemLabelChip} and every other link to {@link WorkspaceFileLink}. */
++const pullRequestRefParser = unified().use(remarkParse).use(remarkGfm).use(remarkPullRequestRefs);
++
++/**
++ * A message as the link rules read it, with pull request references parked as
++ * the renderer parks them. Null for text that renders as plain text instead.
++ */
++function parseForLinkRules(markdown: string, linkPullRequestRefs: boolean): unknown {
++  if (isPathologicalText(markdown)) return null;
++  if (!linkPullRequestRefs) return linkDestinationParser.parse(markdown);
++  return pullRequestRefParser.runSync(pullRequestRefParser.parse(markdown), markdown);
++}
++
 +// A reference the built-in pull request links parked, as the link rules see it.
 +const parkedPullRequestRef: ParkedReference = (url) => {
 +  const reference = parsePullRequestRefHref(url);
@@ -927,7 +948,7 @@ index ef0aecf8d9215ff6853df6c79058b454c4721d51..168e0d7c19c2c703a82e1e5462206a46
  function ChatMarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
    if (props.href?.startsWith(ITEM_LABEL_HREF_PREFIX)) {
      return (
-@@ -1138,6 +1180,9 @@ function ChatMarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a"
+@@ -1138,6 +1192,9 @@ function ChatMarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a"
        </ItemLabelChip>
      );
    }
@@ -937,7 +958,7 @@ index ef0aecf8d9215ff6853df6c79058b454c4721d51..168e0d7c19c2c703a82e1e5462206a46
    return <MarkdownLink {...props} />;
  }
  
-@@ -1612,7 +1657,11 @@ function remarkHtmlAsText() {
+@@ -1612,7 +1669,11 @@ function remarkHtmlAsText() {
   * `<pre>` wrapper and Shiki highlighting. Overriding `code` here would replace
   * block rendering too, stripping `<pre>` and collapsing whitespace.
   *
@@ -950,7 +971,7 @@ index ef0aecf8d9215ff6853df6c79058b454c4721d51..168e0d7c19c2c703a82e1e5462206a46
   *
   * When `breaks` is set, single newlines render as `<br>` (remark-breaks)
   * instead of collapsing to spaces per CommonMark. Used for user bubbles
-@@ -1663,13 +1712,14 @@ export function FilePathAwareMessageResponse({
+@@ -1663,13 +1724,14 @@ export function FilePathAwareMessageResponse({
    }, [leadingCommand, componentOverrides]);
    const [videoRow, setVideoRow] = useState<HTMLElement | null>(null);
    const personMentionMarker = useMemo(() => `${PERSON_MENTION_TITLE_PREFIX}${randomUUID()}:`, []);
@@ -967,7 +988,7 @@ index ef0aecf8d9215ff6853df6c79058b454c4721d51..168e0d7c19c2c703a82e1e5462206a46
        ...(linkPullRequestRefs ? [remarkPullRequestRefs] : []),
        ...(mentionForms.length > 0
          ? [
-@@ -1682,12 +1732,29 @@ export function FilePathAwareMessageResponse({
+@@ -1682,12 +1744,29 @@ export function FilePathAwareMessageResponse({
          : []),
        ...(literalHtml ? [remarkHtmlAsText] : []),
        remarkItemLabels,
@@ -998,20 +1019,20 @@ index ef0aecf8d9215ff6853df6c79058b454c4721d51..168e0d7c19c2c703a82e1e5462206a46
    );
    const finalRehypePlugins = useMemo(
      () => [
-@@ -1729,6 +1796,12 @@ export function FilePathAwareMessageResponse({
+@@ -1729,6 +1808,12 @@ export function FilePathAwareMessageResponse({
      () => isString && isPathologicalText(throttledText),
      [isString, throttledText],
    );
-+  // Pathological text renders as plain text, so it is never parsed for its links.
 +  const linkRulesKey = useLinkRulesKey(
-+    isString && !pathological ? normalizedText : null,
++    isString ? normalizedText : null,
 +    linkMatchers,
-+    (markdown) => linkDestinationParser.parse(markdown),
++    (markdown) => parseForLinkRules(markdown, linkPullRequestRefs),
++    parkedPullRequestRef,
 +  );
    if (pathological) {
      return <PlainTextFallback text={children as string} className={props.className} />;
    }
-@@ -1736,9 +1809,10 @@ export function FilePathAwareMessageResponse({
+@@ -1736,9 +1821,10 @@ export function FilePathAwareMessageResponse({
    return (
      <MessageVideoRowContext.Provider value={videoRow}>
        <MessageResponse
@@ -1745,10 +1766,10 @@ index 0000000000000000000000000000000000000000..0102e0dcc3efd32c0e4513147ce4a8aa
 +});
 diff --git a/web/src/lib/linkRules.ts b/web/src/lib/linkRules.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..078068706303413820d0e27968d9bc3c339fb735
+index 0000000000000000000000000000000000000000..ecb12bd17934339b0c657c51735060cf918edb20
 --- /dev/null
 +++ b/web/src/lib/linkRules.ts
-@@ -0,0 +1,993 @@
+@@ -0,0 +1,1002 @@
 +// Chat link rules: short references such as `BST-2135`, `PR #123` or
 +// `session:<id>` that chat messages render as links. The server validates a
 +// rule when it is saved (omnigent/link_rules.py); this module checks it again
@@ -2497,24 +2518,31 @@ index 0000000000000000000000000000000000000000..078068706303413820d0e27968d9bc3c
 +  return matchers;
 +}
 +
-+/** Text that may hold a built-in pull request reference (`#12`, `PR 12`, `owner/repo#12`). */
-+const PULL_REQUEST_REFERENCE_HINT = /#\d|\bPR\s*\d/i;
-+
-+/** The text the rules read in a parsed message: runs of text outside links, code and raw HTML. */
-+function linkableRuns(node: MdastNode, runs: string[] = []): string[] {
-+  if (!node.children || SKIPPED_PARENTS.has(node.type)) return runs;
++/**
++ * The text the rules read in a parsed message, as `linkify` reads it: runs of
++ * text and parked references outside links, code and raw HTML. Also whether a
++ * parked reference is qualified: rules turning on hand those to the rules.
++ */
++function linkableRuns(
++  node: MdastNode,
++  parked: ParkedReference,
++  found: { runs: string[]; qualified: boolean } = { runs: [], qualified: false },
++): { runs: string[]; qualified: boolean } {
++  if (!node.children || SKIPPED_PARENTS.has(node.type)) return found;
 +  let run = "";
 +  for (const child of node.children) {
-+    if (child.type === "text") {
-+      run += child.value ?? "";
++    const parkedAs = child.type === "link" ? parked(child.url) : null;
++    if (child.type === "text" || parkedAs !== null) {
++      if (parkedAs === "qualified") found.qualified = true;
++      run += child.type === "text" ? (child.value ?? "") : (child.children?.[0]?.value ?? "");
 +      continue;
 +    }
-+    if (run) runs.push(run);
++    if (run) found.runs.push(run);
 +    run = "";
-+    linkableRuns(child, runs);
++    linkableRuns(child, parked, found);
 +  }
-+  if (run) runs.push(run);
-+  return runs;
++  if (run) found.runs.push(run);
++  return found;
 +}
 +
 +/** What the matchers link in those runs, as one string: equal strings render alike. */
@@ -2530,9 +2558,9 @@ index 0000000000000000000000000000000000000000..078068706303413820d0e27968d9bc3c
 +
 +/**
 + * A key for a message's link rules that changes only when new matchers change
-+ * what its parsed text links, or turn on or off around a pull request
-+ * reference (always, for non-text children or text too large to parse:
-+ * `markdown` null).
++ * what its parsed text links, or turn on or off around a qualified pull
++ * request reference the built-in links parked (always, for non-text children
++ * or text too large to parse: `markdown` or the parse null).
 + * Streamdown's memo ignores plugin changes, so the message must remount then,
 + * and only then: a remount rebuilds code blocks, diagrams and images, which
 + * can resize. Render stays pure; the key is committed with the render.
@@ -2541,18 +2569,20 @@ index 0000000000000000000000000000000000000000..078068706303413820d0e27968d9bc3c
 +  markdown: string | null,
 +  matchers: readonly LinkMatcher[],
 +  parse: (markdown: string) => unknown,
++  parked: ParkedReference = () => null,
 +): number {
 +  const committed = useRef({ matchers, generation: 0 });
 +  const { current } = committed;
 +  let generation = current.generation;
 +  if (current.matchers !== matchers) {
-+    const runs = markdown === null ? null : linkableRuns(parse(markdown) as MdastNode);
-+    // Turning rules on or off also changes the built-in pull request links they take over.
++    const tree = markdown === null ? null : (parse(markdown) as MdastNode | null);
++    const found = tree === null ? null : linkableRuns(tree, parked);
++    // Turning rules on or off also changes the qualified references they take over.
 +    const toggled = current.matchers.length > 0 !== matchers.length > 0;
 +    const changed =
-+      runs === null ||
-+      (toggled && runs.some((run) => PULL_REQUEST_REFERENCE_HINT.test(run))) ||
-+      linkSignature(runs, current.matchers) !== linkSignature(runs, matchers);
++      found === null ||
++      (toggled && found.qualified) ||
++      linkSignature(found.runs, current.matchers) !== linkSignature(found.runs, matchers);
 +    if (changed) generation += 1;
 +  }
 +  useLayoutEffect(() => {

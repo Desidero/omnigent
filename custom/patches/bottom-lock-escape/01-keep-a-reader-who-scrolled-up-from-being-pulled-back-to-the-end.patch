@@ -18,7 +18,11 @@ un-escapes them short of the physical end. An upward touch drag on the
 transcript (not inside a nested scroller that can still scroll up)
 escapes the lock as an upward wheel does; while a resize is pending, the
 guard reads scroll events itself, so scrolling up (a scrollbar drag)
-escapes and reaching the end follows again. Following again (Jump to
+escapes and reaching the end follows again. It counts a move from the
+last position, delivered or written by a script (the library, the
+transcript's pins), so a pin whose scroll event has not arrived yet does
+not hide the reader's drag, and a script's own write is never the
+reader's. Following again (Jump to
 latest, a send) clears both lock flags at once, so the synchronous growth
 pin sees it before the next frame.
 
@@ -27,17 +31,17 @@ Not upstream yet: proposed from fix/bottom-lock-escape; drop this copy once it m
 Docs: none (fix: a reader scrolled up in a streaming transcript stays put; no setting)
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../ai-elements/conversation.test.tsx         | 248 ++++++++++++++++++
- .../components/ai-elements/conversation.tsx   | 169 ++++++++++++
- 2 files changed, 417 insertions(+)
+ .../ai-elements/conversation.test.tsx         | 301 ++++++++++++++++++
+ .../components/ai-elements/conversation.tsx   | 193 +++++++++++
+ 2 files changed, 494 insertions(+)
  create mode 100644 web/src/components/ai-elements/conversation.test.tsx
 
 diff --git a/web/src/components/ai-elements/conversation.test.tsx b/web/src/components/ai-elements/conversation.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..476da4a888332e60d50633baf7b7e2777d78569a
+index 0000000000000000000000000000000000000000..086d1ac79f5df621950c232c7cf5ee5207c1a707
 --- /dev/null
 +++ b/web/src/components/ai-elements/conversation.test.tsx
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,301 @@
 +import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 +import { afterEach, beforeEach, expect, it, vi } from "vitest";
 +import { useStickToBottomContext } from "use-stick-to-bottom";
@@ -47,7 +51,11 @@ index 0000000000000000000000000000000000000000..476da4a888332e60d50633baf7b7e277
 +// over content of a set height, and ResizeObserver deliveries the test triggers.
 +const viewport = 500;
 +let contentHeight = 3_000;
++let top = 0;
 +const observers: { callback: ResizeObserverCallback; targets: Element[] }[] = [];
++// On the prototype, as the browser has it, so code that wraps the property finds it there.
++const isScroller = (element: Element) => element.parentElement?.getAttribute("role") === "log";
++const clamp = (value: number) => Math.max(0, Math.min(value, contentHeight - viewport));
 +
 +beforeEach(() => {
 +  vi.useFakeTimers({
@@ -61,7 +69,36 @@ index 0000000000000000000000000000000000000000..476da4a888332e60d50633baf7b7e277
 +    ],
 +  });
 +  contentHeight = 3_000;
++  top = 0;
 +  observers.length = 0;
++  const base = (name: string) => Object.getOwnPropertyDescriptor(Element.prototype, name)!;
++  const [scrollTop, scrollHeight, clientHeight] = ["scrollTop", "scrollHeight", "clientHeight"].map(
++    base,
++  );
++  Object.defineProperties(HTMLElement.prototype, {
++    clientHeight: {
++      configurable: true,
++      get(this: HTMLElement) {
++        return isScroller(this) ? viewport : clientHeight!.get!.call(this);
++      },
++    },
++    scrollHeight: {
++      configurable: true,
++      get(this: HTMLElement) {
++        return isScroller(this) ? contentHeight : scrollHeight!.get!.call(this);
++      },
++    },
++    scrollTop: {
++      configurable: true,
++      get(this: HTMLElement) {
++        return isScroller(this) ? (top = clamp(top)) : scrollTop!.get!.call(this);
++      },
++      set(this: HTMLElement, value: number) {
++        if (isScroller(this)) top = clamp(value);
++        else scrollTop!.set!.call(this, value);
++      },
++    },
++  });
 +  vi.stubGlobal(
 +    "ResizeObserver",
 +    class {
@@ -82,6 +119,9 @@ index 0000000000000000000000000000000000000000..476da4a888332e60d50633baf7b7e277
 +
 +afterEach(() => {
 +  cleanup();
++  for (const name of ["clientHeight", "scrollHeight", "scrollTop"]) {
++    delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
++  }
 +  vi.unstubAllGlobals();
 +  vi.useRealTimers();
 +});
@@ -107,17 +147,6 @@ index 0000000000000000000000000000000000000000..476da4a888332e60d50633baf7b7e277
 +  );
 +  const scrollEl = screen.getByRole("log").firstElementChild as HTMLElement;
 +  scrollEl.style.overflow = "auto";
-+  let top = 0;
-+  Object.defineProperties(scrollEl, {
-+    clientHeight: { value: viewport },
-+    scrollHeight: { get: () => contentHeight },
-+    scrollTop: {
-+      get: () => (top = Math.max(0, Math.min(top, contentHeight - viewport))),
-+      set: (value: number) => {
-+        top = Math.max(0, Math.min(value, contentHeight - viewport));
-+      },
-+    },
-+  });
 +  const content = scrollEl.firstElementChild as HTMLElement;
 +  /** The content resizes: deliver it to every observer of the content element, in order. */
 +  const resize = (height: number) => {
@@ -136,6 +165,11 @@ index 0000000000000000000000000000000000000000..476da4a888332e60d50633baf7b7e277
 +  return { scrollEl, resize, frames };
 +}
 +
++/** The reader scrolls the pane (not a script): the position changes without a scrollTop write. */
++const readerScrollsTo = (value: number) => {
++  top = clamp(value);
++};
++
 +/** A fixed point of the content: how far down the viewport it sits. */
 +const viewportYOf = (scrollEl: HTMLElement, contentY: number) => contentY - scrollEl.scrollTop;
 +
@@ -147,7 +181,7 @@ index 0000000000000000000000000000000000000000..476da4a888332e60d50633baf7b7e277
 +  // The reader scrolls up to 60px short of the end, inside the library's 70px reach.
 +  act(() => {
 +    fireEvent.wheel(scrollEl, { deltaY: -60 });
-+    scrollEl.scrollTop = contentHeight - viewport - 60;
++    readerScrollsTo(contentHeight - viewport - 60);
 +    fireEvent.scroll(scrollEl);
 +  });
 +  await frames();
@@ -170,7 +204,7 @@ index 0000000000000000000000000000000000000000..476da4a888332e60d50633baf7b7e277
 +  act(() => {
 +    fireEvent.touchStart(scrollEl, { touches: [{ clientY: 200 }] });
 +    fireEvent.touchMove(scrollEl, { touches: [{ clientY: 500 }] });
-+    scrollEl.scrollTop -= 300;
++    readerScrollsTo(scrollEl.scrollTop - 300);
 +    fireEvent.scroll(scrollEl);
 +  });
 +  const point = scrollEl.scrollTop + viewport / 2;
@@ -185,13 +219,13 @@ index 0000000000000000000000000000000000000000..476da4a888332e60d50633baf7b7e277
 +  await frames();
 +  act(() => {
 +    fireEvent.wheel(scrollEl, { deltaY: -100 });
-+    scrollEl.scrollTop = contentHeight - viewport - 100;
++    readerScrollsTo(contentHeight - viewport - 100);
 +    fireEvent.scroll(scrollEl);
 +  });
 +  await frames();
 +  // Back down 50px: still 50px short of the end, inside the library's 70px reach.
 +  act(() => {
-+    scrollEl.scrollTop += 50;
++    readerScrollsTo(scrollEl.scrollTop + 50);
 +    fireEvent.scroll(scrollEl);
 +  });
 +  await frames();
@@ -213,7 +247,30 @@ index 0000000000000000000000000000000000000000..476da4a888332e60d50633baf7b7e277
 +  // The reply grows; before its scroll-to-bottom frame, the reader drags the thumb up.
 +  act(() => {
 +    resize(3_100);
-+    scrollEl.scrollTop -= 300;
++    readerScrollsTo(scrollEl.scrollTop - 300);
++    fireEvent.scroll(scrollEl);
++  });
++  const point = scrollEl.scrollTop + viewport / 2;
++  act(() => resize(3_300));
++  await frames(500);
++  expect(Math.abs(viewportYOf(scrollEl, point) - viewport / 2)).toBeLessThanOrEqual(1);
++});
++
++it("lets a scrollbar drag escape after a pin whose scroll event has not arrived", async () => {
++  const { scrollEl, resize, frames } = mountConversation();
++  act(() => resize(3_000));
++  await frames();
++  act(() => {
++    fireEvent.scroll(scrollEl);
++  });
++  await frames();
++  // The reply grows and a pin moves the pane to the new end; before that scroll
++  // event arrives, the reader drags the thumb up, but less far than the pin moved.
++  act(() => {
++    resize(3_100);
++    // A pin, as KeepBottomOnResize writes it.
++    scrollEl.scrollTop = contentHeight - viewport - 1;
++    readerScrollsTo(scrollEl.scrollTop - 50);
 +    fireEvent.scroll(scrollEl);
 +  });
 +  const point = scrollEl.scrollTop + viewport / 2;
@@ -228,14 +285,14 @@ index 0000000000000000000000000000000000000000..476da4a888332e60d50633baf7b7e277
 +  await frames();
 +  act(() => {
 +    fireEvent.wheel(scrollEl, { deltaY: -60 });
-+    scrollEl.scrollTop = contentHeight - viewport - 300;
++    readerScrollsTo(contentHeight - viewport - 300);
 +    fireEvent.scroll(scrollEl);
 +  });
 +  await frames();
 +  // The reply grows and, before the library takes scroll events again, the reader reaches the end.
 +  act(() => {
 +    resize(3_100);
-+    scrollEl.scrollTop = contentHeight - viewport;
++    readerScrollsTo(contentHeight - viewport);
 +    fireEvent.scroll(scrollEl);
 +  });
 +  await frames();
@@ -250,7 +307,7 @@ index 0000000000000000000000000000000000000000..476da4a888332e60d50633baf7b7e277
 +  await frames();
 +  act(() => {
 +    fireEvent.wheel(scrollEl, { deltaY: -60 });
-+    scrollEl.scrollTop = contentHeight - viewport - 300;
++    readerScrollsTo(contentHeight - viewport - 300);
 +    fireEvent.scroll(scrollEl);
 +  });
 +  await frames();
@@ -270,13 +327,13 @@ index 0000000000000000000000000000000000000000..476da4a888332e60d50633baf7b7e277
 +  await frames();
 +  act(() => {
 +    fireEvent.wheel(scrollEl, { deltaY: -60 });
-+    scrollEl.scrollTop = contentHeight - viewport - 300;
++    readerScrollsTo(contentHeight - viewport - 300);
 +    fireEvent.scroll(scrollEl);
 +  });
 +  await frames();
 +  // Back down to the physical end: following resumes.
 +  act(() => {
-+    scrollEl.scrollTop = contentHeight - viewport;
++    readerScrollsTo(contentHeight - viewport);
 +    fireEvent.scroll(scrollEl);
 +  });
 +  await frames();
@@ -287,10 +344,10 @@ index 0000000000000000000000000000000000000000..476da4a888332e60d50633baf7b7e277
 +  expect(scrollEl.scrollTop).toBeGreaterThanOrEqual(contentHeight - viewport - 1);
 +});
 diff --git a/web/src/components/ai-elements/conversation.tsx b/web/src/components/ai-elements/conversation.tsx
-index d924d7547588d2cdfe4dd261e8a91bcf211fac11..dfdc77eda0078b3b0bcf5c07042f3adc3d6ed1cc 100644
+index d924d7547588d2cdfe4dd261e8a91bcf211fac11..75d0c48265a925f56911b0a70baf3e814c08951a 100644
 --- a/web/src/components/ai-elements/conversation.tsx
 +++ b/web/src/components/ai-elements/conversation.tsx
-@@ -34,6 +34,166 @@ export function releaseConversationScrollLock(): void {
+@@ -34,6 +34,190 @@ export function releaseConversationScrollLock(): void {
    activeScrollLock.state.escapedFromLock = true;
  }
  
@@ -298,9 +355,36 @@ index d924d7547588d2cdfe4dd261e8a91bcf211fac11..dfdc77eda0078b3b0bcf5c07042f3adc
 +interface StickToBottomInternals {
 +  isAtBottom: boolean;
 +  escapedFromLock: boolean;
-+  ignoreScrollToTop?: number;
 +  resizeDifference?: number;
 +  animation?: { ignoreEscapes?: boolean };
++}
++
++/**
++ * Report every scrollTop write to `element` (the library's, the transcript's
++ * pins and holds) by wrapping the property it inherits. Returns the undo.
++ */
++function watchScrollTopWrites(element: HTMLElement, onWrite: (top: number) => void): () => void {
++  if (Object.getOwnPropertyDescriptor(element, "scrollTop")) return () => {};
++  let descriptor: PropertyDescriptor | undefined;
++  for (let proto = Object.getPrototypeOf(element); proto && !descriptor;) {
++    descriptor = Object.getOwnPropertyDescriptor(proto, "scrollTop");
++    proto = Object.getPrototypeOf(proto);
++  }
++  const { get, set } = descriptor ?? {};
++  if (!get || !set) return () => {};
++  Object.defineProperty(element, "scrollTop", {
++    configurable: true,
++    get() {
++      return get.call(element);
++    },
++    set(value: number) {
++      set.call(element, value);
++      onWrite(get.call(element));
++    },
++  });
++  return () => {
++    delete (element as { scrollTop?: number }).scrollTop;
++  };
 +}
 +
 +/** True when an element between the target and the transcript would take an upward scroll. */
@@ -399,21 +483,18 @@ index d924d7547588d2cdfe4dd261e8a91bcf211fac11..dfdc77eda0078b3b0bcf5c07042f3adc
 +    if (nestedScrollerCanScrollUp(event.target, scrollEl)) return;
 +    if (!escaped || atBottom) stopScroll();
 +  };
-+  // Where the library last scrolled itself: its own scroll events are not the reader's.
-+  let ownWrite = state.ignoreScrollToTop;
-+  let ignoreScrollToTop = state.ignoreScrollToTop;
-+  Object.defineProperty(state, "ignoreScrollToTop", {
-+    configurable: true,
-+    enumerable: true,
-+    get: () => ignoreScrollToTop,
-+    set: (value: number | undefined) => {
-+      ignoreScrollToTop = value;
-+      if (value !== undefined) ownWrite = value;
-+    },
-+  });
 +  // The library skips scroll events while a resize is pending: the reader's
 +  // scroll up then would not escape, nor a scroll down to the end follow.
++  // Moves count from the last position, delivered or written: a pin's own
++  // scroll event may not have arrived when the reader's does.
 +  let lastTop = scrollEl?.scrollTop ?? 0;
++  let ownWrite: number | undefined;
++  const unwatch = scrollEl
++    ? watchScrollTopWrites(scrollEl, (top) => {
++        ownWrite = top;
++        lastTop = top;
++      })
++    : () => {};
 +  const onScroll = () => {
 +    if (!scrollEl) return;
 +    const top = scrollEl.scrollTop;
@@ -439,10 +520,10 @@ index d924d7547588d2cdfe4dd261e8a91bcf211fac11..dfdc77eda0078b3b0bcf5c07042f3adc
 +    scrollEl?.removeEventListener("touchstart", onTouchStart);
 +    scrollEl?.removeEventListener("touchmove", onTouchMove);
 +    scrollEl?.removeEventListener("scroll", onScroll);
++    unwatch();
 +    for (const [key, value] of [
 +      ["escapedFromLock", escaped],
 +      ["isAtBottom", atBottom],
-+      ["ignoreScrollToTop", ignoreScrollToTop],
 +    ] as const) {
 +      Object.defineProperty(state, key, {
 +        configurable: true,
@@ -457,7 +538,7 @@ index d924d7547588d2cdfe4dd261e8a91bcf211fac11..dfdc77eda0078b3b0bcf5c07042f3adc
  /**
   * Exposes the bottom-lock controls to deep descendants without the
   * library's throwing hook: a component that repositions the scroll (the
-@@ -50,6 +210,15 @@ const ScrollLockBridge = ({ children }: { children: ReactNode }) => {
+@@ -50,6 +234,15 @@ const ScrollLockBridge = ({ children }: { children: ReactNode }) => {
      () => ({ stopScroll: ctx.stopScroll, state: ctx.state }),
      [ctx.stopScroll, ctx.state],
    );
