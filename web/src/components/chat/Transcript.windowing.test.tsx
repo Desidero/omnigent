@@ -54,11 +54,13 @@ function makeScroller() {
       get: () => {
         const wrapper = scrollEl.firstElementChild as HTMLElement | null;
         if (!wrapper) return viewport;
+        // The list: an empty header, then the mounted rows at their offset.
+        const rows = wrapper.querySelector<HTMLElement>("[data-bubble-key]")?.parentElement;
         const count = wrapper.querySelectorAll("[data-bubble-key]").length;
         return Math.max(
           viewport,
-          parseFloat(wrapper.style.paddingTop) +
-            parseFloat(wrapper.style.paddingBottom) +
+          parseFloat(rows?.style.marginTop || "0") +
+            parseFloat(wrapper.style.paddingBottom || "0") +
             count * rowHeight +
             Math.max(0, count - 1) * gap,
         );
@@ -158,7 +160,7 @@ function deliverRowSizes() {
 
 function topVisibleRow(scrollEl: HTMLElement) {
   const rows = [...scrollEl.querySelectorAll<HTMLElement>("[data-bubble-key]")];
-  const paddingTop = parseFloat(rows[0]!.parentElement!.style.paddingTop);
+  const paddingTop = parseFloat(rows[0]!.parentElement!.style.marginTop);
   const index = rows.findIndex(
     (_, i) => paddingTop + i * (rowHeight + gap) + rowHeight > scrollEl.scrollTop,
   );
