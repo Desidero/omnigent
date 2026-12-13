@@ -209,13 +209,10 @@ export type { MentionItem, MentionState };
 // back below for ChatPage's own use.
 export {
   BubbleView,
-  ConversationScrollRefBridge,
   HistoryAutoLoader,
   HistoryLoadingIndicator,
   JumpToTopButton,
-  KeepBottomOnResize,
   LatestTurnSpacer,
-  ScrollToBottomOnSend,
   SessionSharedContext,
   WORKING_MESSAGES,
   WorkingIndicator,
@@ -237,9 +234,9 @@ export {
   stripPendingElicitations,
   workingIndicatorLabel,
 } from "@/components/chat/chatBubbleParts";
-export type { ConversationScroller } from "@/components/chat/chatBubbleParts";
+export type { ConversationScroller } from "@/components/chat/transcriptFollow";
+import type { ConversationScroller } from "@/components/chat/transcriptFollow";
 import {
-  type ConversationScroller,
   SessionSharedContext,
   computeIsTurnActive,
   computeIsWorking,
@@ -410,7 +407,6 @@ import {
   isComposerReadOnly,
   useSessionHarnessPickerProps,
 } from "@/components/composer/useSessionHarnessPickerProps";
-import { nextTranscriptBottomPin, type TranscriptBottomPin } from "./transcriptBottomPin";
 import { Transcript } from "@/components/chat/Transcript";
 import { canStopResponse, useStopResponsePaletteCommand } from "@/components/chat/stopResponse";
 import {
@@ -1764,10 +1760,9 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
     if (!isIOSShell()) return;
     return () => setNativeServerSwitcherHidden(true);
   }, []);
-  // The conversation's scroll container + the StickToBottom controls needed to
-  // override its bottom-lock, lifted out of the context by
-  // ConversationScrollRefBridge so the pinned-but-unmasked JumpToTopButton can
-  // read and drive the scroll.
+  // The conversation's scroll container and its follow controller, lifted by
+  // Conversation so the composer, the scrollbar and the JumpToTopButton outside
+  // it can read and drive the scroll.
   const [scroller, setScroller] = useState<ConversationScroller | null>(null);
   // While the iOS edge-swipe is driving the sidebar drawer, make the transcript
   // ignore the finger so it doesn't scroll along with the drag. On iOS the page
@@ -1779,14 +1774,17 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   // scroll offset is pinned so neither a finger-drag nor leftover momentum can
   // move it. Everything is restored when the drag settles (open/close).
   useEffect(() => {
-    const el = scroller?.el;
-    if (!el) return;
+    if (!scroller) return;
+    const { el, follow } = scroller;
     let frozenTop: number | null = null;
+    let releaseFollow: (() => void) | null = null;
     const pin = () => {
       if (frozenTop != null) el.scrollTop = frozenTop;
     };
     const freeze = () => {
       if (frozenTop != null) return;
+      // The pin below is not the reader scrolling; following waits for the thaw.
+      releaseFollow = follow.suspend();
       frozenTop = el.scrollTop;
       el.style.pointerEvents = "none";
       el.style.overflowY = "hidden";
@@ -1798,6 +1796,8 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
       el.style.pointerEvents = "";
       el.style.overflowY = "auto";
       frozenTop = null;
+      releaseFollow?.();
+      releaseFollow = null;
     };
     const unsubscribe = onNativeSidebarDrag((phase) => {
       if (phase === "begin" || phase === "move") freeze();
@@ -1808,13 +1808,13 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
       thaw();
     };
   }, [scroller]);
-  const [sendScrollNonce, setSendScrollNonce] = useState(0);
   const handleSend = useCallback(
     (...args: Parameters<MainAgentSurfaceProps["onSend"]>) => {
-      setSendScrollNonce((n) => n + 1);
+      // Follow before the send renders its message, so the growth it brings is followed.
+      scroller?.follow.onSend();
       onSend(...args);
     },
-    [onSend],
+    [onSend, scroller],
   );
   // Wrap the slash-command sender the same way (scroll to bottom on send).
   // Gated off for native-wrapper sessions (claude-native / codex-native):
@@ -1831,57 +1831,24 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
     () =>
       onSendSlashCommand && !isNativeWrapper
         ? (name: string, args: string) => {
-            setSendScrollNonce((n) => n + 1);
+            scroller?.follow.onSend();
             onSendSlashCommand(name, args);
           }
         : undefined,
-    [onSendSlashCommand, isNativeWrapper],
+    [onSendSlashCommand, isNativeWrapper, scroller],
   );
 
   // Synchronous bottom re-pin for the composer's growth, called in the same
   // task as the height change (before any paint — the only ordering Gecko
-  // doesn't paint past; every async pin leaves one intermediate frame).
-  // Guarded by the live lock state, not the public isAtBottom alias, so a
-  // reader who scrolled up mid-stream is never yanked down. The spacer
-  // re-measures first: its reserved height tracks the viewport, so it must
-  // shrink in this same task — otherwise the pin reads a stale scrollHeight
-  // and the browser paints the spacer's later RO settle as a visible shift.
+  // doesn't paint past; every async pin leaves one intermediate frame). Only a
+  // following reader is pinned. The spacer re-measures first: its reserved
+  // height tracks the viewport, so it must shrink in this same task — otherwise
+  // the pin reads a stale scrollHeight and the browser paints the spacer's
+  // later RO settle as a visible shift.
   const spacerMeasureRef = useRef<(() => void) | null>(null);
-  // Whether the transcript was physically at the bottom as of its last scroll
-  // event. Evaluated lazily-per-event (not at pin time) so the write never
-  // reads the just-shrunk viewport, where any distance readouts are already
-  // off the bottom by the growth amount — an escaped reader must be detected
-  // from their escape scroll, not from the shrink it preceded.
-  const pinnedToBottomRef = useRef(false);
-  useEffect(() => {
-    const scrollEl = scroller?.el;
-    if (!scrollEl) return;
-    // The growth pin's own scroll event can land before the overlay re-measures
-    // and read a viewport shortened by the pending growth; only upward movement escapes.
-    let pin: TranscriptBottomPin = { pinned: false, anchorScrollTop: scrollEl.scrollTop };
-    const update = () => {
-      pin = nextTranscriptBottomPin(pin, scrollEl);
-      pinnedToBottomRef.current = pin.pinned;
-    };
-    update();
-    scrollEl.addEventListener("scroll", update, { passive: true });
-    return () => scrollEl.removeEventListener("scroll", update);
-  }, [scroller]);
-
   const pinScrollOnComposerGrowth = useCallback(() => {
     spacerMeasureRef.current?.();
-    // Read through a local so the linter doesn't flag the DOM write as
-    // a mutation of the outer `scroller` state ref.
-    const scrollEl = scroller?.el;
-    if (!scrollEl) return;
-    // An escaped reader keeps their position. Check the physical position, not
-    // the lock: rows measuring shorter than estimated clamp scrollTop down, which
-    // StickToBottom can misread as an escape while still at the bottom.
-    if (!pinnedToBottomRef.current) return;
-    // Park at the same position stick-to-bottom settles on (one pixel short
-    // of the maximum); writing the exact bottom would leave the settle one
-    // pixel lower than the library's park and trail a 1px snap-back.
-    scrollEl.scrollTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight - 1);
+    scroller?.follow.pinNow();
   }, [scroller]);
 
   // Pre-warm terminal attaches across Chat/Terminal flips and session switches.
@@ -1999,7 +1966,6 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
                 containerEl={containerEl}
                 scroller={scroller}
                 setScroller={setScroller}
-                sendScrollNonce={sendScrollNonce}
                 hasMoreHistory={hasMoreHistory}
                 loadingMoreHistory={loadingMoreHistory}
                 isMobileViewport={isMobileViewport}
@@ -2327,11 +2293,11 @@ interface ComposerProps {
   wrapperLabel?: string | null;
   /**
    * Synchronous pin: called in the same task as the composer's height
-   * change so the transcript stays bottom-locked before the browser
+   * change so a following transcript stays at its end before the browser
    * paints the now-smaller viewport with the scroll offset stale — Gecko
    * visibly paints that intermediate frame, bouncing the last visible
    * message. A same-task write is the only ordering no engine paints past.
-   * The callback itself decides whether the reader is bottom-locked.
+   * The callback itself decides whether the reader is following.
    */
   onViewportShrinkPinScroll?: () => void;
 }

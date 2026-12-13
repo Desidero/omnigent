@@ -4,84 +4,95 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import type { UIMessage } from "ai";
 import { ArrowDownIcon, DownloadIcon } from "lucide-react";
-import type { ComponentProps, ReactNode } from "react";
-import { createContext, useCallback, useLayoutEffect, useMemo } from "react";
-import { StickToBottom, useStickToBottomContext } from "use-stick-to-bottom";
+import type { ComponentProps } from "react";
+import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useState } from "react";
+import {
+  type ConversationScroller,
+  TranscriptFollow,
+  TranscriptScrollContext,
+  setActiveTranscriptFollow,
+  useFollowSnapshot,
+  useTranscriptScroll,
+} from "@/components/chat/transcriptFollow";
 
-export type ConversationProps = ComponentProps<typeof StickToBottom>;
+export type ConversationProps = ComponentProps<"div"> & {
+  /** Receives the scroll element and its follow controller once the element exists. */
+  onScroller?: (scroller: ConversationScroller | null) => void;
+};
 
-/** StickToBottom's bottom-lock controls, for descendants that reposition the scroll. */
-export interface ConversationScrollLock {
-  stopScroll: () => void;
-  state: { isAtBottom: boolean; escapedFromLock: boolean };
-}
-
-export const ConversationScrollLockContext = createContext<ConversationScrollLock | null>(null);
-
-// Module handle so non-React scroll helpers (deep links, activity rail,
-// Cmd+Alt nav) can release the bottom-lock without Conversation context.
-let activeScrollLock: ConversationScrollLock | null = null;
-
-/**
- * Release StickToBottom's bottom-lock so a programmatic scroll is not
- * overridden by the next content-resize ``scrollToBottom``. Same recipe as
- * JumpToTopButton / the "Worked for" fold snap. No-op outside a conversation.
- */
-export function releaseConversationScrollLock(): void {
-  if (!activeScrollLock) return;
-  activeScrollLock.stopScroll();
-  activeScrollLock.state.isAtBottom = false;
-  activeScrollLock.state.escapedFromLock = true;
-}
+/** Where ConversationContent hands its scroll and content elements to Conversation. */
+const ConversationElementsContext = createContext<{
+  setScrollEl: (el: HTMLDivElement | null) => void;
+  setContentEl: (el: HTMLDivElement | null) => void;
+} | null>(null);
 
 /**
- * Exposes the bottom-lock controls to deep descendants without the
- * library's throwing hook: a component that repositions the scroll (the
- * "Worked for" fold's snap-to-top) must release the lock first or the
- * resize-driven scrollToBottom yanks its scroll back to the bottom, and
- * it must no-op when rendered outside a conversation (tests, previews).
- * `stopScroll`/`state` exist at runtime but not in the library's public
- * types — same cast as ChatPage's ConversationScrollRefBridge.
+ * The transcript's frame: a log region that provides the scroll element and
+ * its follow controller (`TranscriptScrollContext`) to everything inside it.
  */
-const ScrollLockBridge = ({ children }: { children: ReactNode }) => {
-  const ctx = useStickToBottomContext() as ReturnType<typeof useStickToBottomContext> &
-    ConversationScrollLock;
-  const value = useMemo(
-    () => ({ stopScroll: ctx.stopScroll, state: ctx.state }),
-    [ctx.stopScroll, ctx.state],
-  );
-  // Layout so the module handle is live before sibling/parent useEffects
-  // (message deep links) try to scroll away from the bottom.
+export const Conversation = ({ className, children, onScroller, ...props }: ConversationProps) => {
+  const [follow] = useState(() => new TranscriptFollow());
+  const [el, setScrollEl] = useState<HTMLDivElement | null>(null);
+  const [content, setContentEl] = useState<HTMLDivElement | null>(null);
   useLayoutEffect(() => {
-    activeScrollLock = value;
-    return () => {
-      if (activeScrollLock === value) activeScrollLock = null;
-    };
-  }, [value]);
+    if (!el || !content) return;
+    return follow.attach(el, content);
+  }, [follow, el, content]);
+  // Layout, so helpers outside React can detach before a sibling's effect scrolls.
+  useLayoutEffect(() => setActiveTranscriptFollow(follow), [follow]);
+  // Before paint: the virtualized transcript renders no rows until it has the scroll element.
+  useLayoutEffect(() => {
+    if (!onScroller) return;
+    onScroller(el ? { el, follow } : null);
+    return () => onScroller(null);
+  }, [el, follow, onScroller]);
+  const scroll = useMemo(() => ({ el, follow }), [el, follow]);
+  const elements = useMemo(() => ({ setScrollEl, setContentEl }), []);
   return (
-    <ConversationScrollLockContext.Provider value={value}>
-      {children}
-    </ConversationScrollLockContext.Provider>
+    <TranscriptScrollContext.Provider value={scroll}>
+      <ConversationElementsContext.Provider value={elements}>
+        <div className={cn("relative flex-1 overflow-y-hidden", className)} role="log" {...props}>
+          {children}
+        </div>
+      </ConversationElementsContext.Provider>
+    </TranscriptScrollContext.Provider>
   );
 };
 
-export const Conversation = ({ className, children, ...props }: ConversationProps) => (
-  <StickToBottom
-    className={cn("relative flex-1 overflow-y-hidden", className)}
-    initial="instant"
-    resize="instant"
-    role="log"
-    {...props}
-  >
-    {typeof children === "function" ? children : <ScrollLockBridge>{children}</ScrollLockBridge>}
-  </StickToBottom>
-);
+export type ConversationContentProps = ComponentProps<"div"> & {
+  /** Class of the scroll element that wraps the content. */
+  scrollClassName?: string;
+};
 
-export type ConversationContentProps = ComponentProps<typeof StickToBottom.Content>;
-
-export const ConversationContent = ({ className, ...props }: ConversationContentProps) => (
-  <StickToBottom.Content className={cn("flex flex-col gap-8 px-6 py-4", className)} {...props} />
-);
+export const ConversationContent = ({
+  className,
+  scrollClassName,
+  ...props
+}: ConversationContentProps) => {
+  const elements = useContext(ConversationElementsContext);
+  const setScrollEl = elements?.setScrollEl;
+  const scrollRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      // An element left at overflow: visible would not scroll.
+      if (node && getComputedStyle(node).overflow === "visible") node.style.overflow = "auto";
+      setScrollEl?.(node);
+    },
+    [setScrollEl],
+  );
+  return (
+    <div
+      ref={scrollRef}
+      className={scrollClassName}
+      style={{ height: "100%", width: "100%", scrollbarGutter: "stable both-edges" }}
+    >
+      <div
+        ref={elements?.setContentEl}
+        className={cn("flex flex-col gap-8 px-6 py-4", className)}
+        {...props}
+      />
+    </div>
+  );
+};
 
 export type ConversationEmptyStateProps = ComponentProps<"div"> & {
   title?: string;
@@ -122,14 +133,11 @@ export const ConversationScrollButton = ({
   className,
   ...props
 }: ConversationScrollButtonProps) => {
-  const { isAtBottom, scrollToBottom } = useStickToBottomContext();
-
-  const handleScrollToBottom = useCallback(() => {
-    scrollToBottom("instant");
-  }, [scrollToBottom]);
+  const follow = useTranscriptScroll()?.follow;
+  const { showJumpToLatest } = useFollowSnapshot(follow);
 
   return (
-    !isAtBottom && (
+    showJumpToLatest && (
       <Button
         className={cn(
           "absolute bottom-4 left-[50%] translate-x-[-50%] rounded-full",
@@ -141,7 +149,7 @@ export const ConversationScrollButton = ({
           "dark:bg-background dark:hover:bg-background dark:hover:brightness-125",
           className,
         )}
-        onClick={handleScrollToBottom}
+        onClick={follow?.jumpToLatest}
         size="icon-sm"
         type="button"
         variant="outline"

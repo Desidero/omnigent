@@ -26,8 +26,9 @@ import { trackPlanStop, usePlanStops } from "@/store/planStops";
 import { ForkDialogContextProvider } from "@/shell/ForkDialogContext";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { NEW_SESSION_HANDOFF_PARAM, peekNewSessionHandoff } from "@/lib/newSessionHandoff";
-import { type ReactNode, useLayoutEffect } from "react";
+import { useLayoutEffect, useState } from "react";
 import { Conversation, ConversationContent } from "@/components/ai-elements/conversation";
+import { type ConversationScroller, TranscriptFollow } from "@/components/chat/transcriptFollow";
 import { factoryKeys } from "@/lib/factoryApi";
 import { resolveIdentity } from "@/lib/identity";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -35,7 +36,6 @@ import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import {
   BubbleView,
   buildUndeliveredBubbles,
-  ConversationScrollRefBridge,
   containsMermaidDiagram,
   placeUndeliveredBubbles,
   reorderCommittedRequestElicitations,
@@ -2099,29 +2099,27 @@ describe("undelivered startup messages", () => {
   });
 });
 
-describe("ConversationScrollRefBridge", () => {
-  it("hands over the scroll element before paint when rendered after the content", () => {
-    const onScroller = vi.fn();
-    let seenBeforePaint: unknown = "not run";
-    // A parent's layout effect runs after its children's and before paint.
-    function BeforePaint({ children }: { children: ReactNode }) {
+describe("Conversation onScroller", () => {
+  it("hands over the scroll element and its controller before paint", () => {
+    const seen: { beforePaint: ConversationScroller | null } = { beforePaint: null };
+    // As ChatPage lifts it: into state, read back by a layout effect (before paint).
+    function Page() {
+      const [scroller, setScroller] = useState<ConversationScroller | null>(null);
       useLayoutEffect(() => {
-        seenBeforePaint = onScroller.mock.lastCall?.[0]?.el;
-      }, []);
-      return <div>{children}</div>;
-    }
-    render(
-      <BeforePaint>
-        <Conversation>
+        seen.beforePaint = scroller;
+      });
+      return (
+        <Conversation onScroller={setScroller}>
           <ConversationContent>
             <p>row</p>
           </ConversationContent>
-          <ConversationScrollRefBridge onScroller={onScroller} />
         </Conversation>
-      </BeforePaint>,
-    );
-    expect(seenBeforePaint).toBeInstanceOf(HTMLElement);
-    expect(seenBeforePaint).toBe(screen.getByText("row").parentElement?.parentElement);
+      );
+    }
+    render(<Page />);
+    const scroller = seen.beforePaint;
+    expect(scroller?.el).toBe(screen.getByText("row").parentElement?.parentElement);
+    expect(scroller?.follow).toBeInstanceOf(TranscriptFollow);
   });
 });
 
