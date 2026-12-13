@@ -1,4 +1,4 @@
-import type * as ConversationModule from "@/components/ai-elements/conversation";
+import type * as TranscriptFollowModule from "@/components/chat/transcriptFollow";
 import { act, fireEvent, renderHook, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -7,12 +7,12 @@ import { TerminalFirstContextProvider } from "@/shell/TerminalFirstContext";
 import { useChatStore } from "@/store/chatStore";
 import { useMessageDeepLink, useMessageDeepLinkChatView } from "./useMessageDeepLink";
 
-const releaseScrollLock = vi.hoisted(() => vi.fn());
-vi.mock("@/components/ai-elements/conversation", async (importOriginal) => {
-  const actual = await importOriginal<typeof ConversationModule>();
+const detachTranscript = vi.hoisted(() => vi.fn());
+vi.mock("@/components/chat/transcriptFollow", async (importOriginal) => {
+  const actual = await importOriginal<typeof TranscriptFollowModule>();
   return {
     ...actual,
-    releaseConversationScrollLock: releaseScrollLock,
+    detachActiveTranscript: detachTranscript,
   };
 });
 
@@ -79,7 +79,7 @@ describe("useMessageDeepLink", () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
-    releaseScrollLock.mockClear();
+    detachTranscript.mockClear();
     scrollSpy = vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(() => {});
     useChatStore.setState({
       flashItemId: null,
@@ -109,7 +109,7 @@ describe("useMessageDeepLink", () => {
     });
 
     expect(scrollSpy).toHaveBeenCalledOnce();
-    expect(releaseScrollLock).toHaveBeenCalledOnce();
+    expect(detachTranscript).toHaveBeenCalledOnce();
     const target = scrollSpy.mock.contexts[0] as Element;
     expect(target.getAttribute("data-message-id")).toBe("msg_1");
     expect(root.contains(target)).toBe(true);
@@ -117,7 +117,7 @@ describe("useMessageDeepLink", () => {
     expect(useChatStore.getState().flashItemId).toBe("msg_1");
   });
 
-  it("releases the stick-to-bottom lock before scrolling a tall transcript", () => {
+  it("stops the transcript following its end before scrolling a tall transcript", () => {
     // Multi-message DOM: target is not the last bubble (the open lands at bottom).
     document.body.innerHTML = `
       <div data-message-id="msg_old">older</div>
@@ -128,7 +128,7 @@ describe("useMessageDeepLink", () => {
       wrapper: wrapperFor("/c/conv_1?message=msg_old"),
     });
 
-    expect(releaseScrollLock).toHaveBeenCalledOnce();
+    expect(detachTranscript).toHaveBeenCalledOnce();
     const target = scrollSpy.mock.contexts[0] as Element;
     expect(target.getAttribute("data-message-id")).toBe("msg_old");
     act(() => vi.advanceTimersByTime(SETTLE_MS));
@@ -157,7 +157,7 @@ describe("useMessageDeepLink", () => {
     // Re-run after history lands.
     rerender();
     expect(scrollSpy).toHaveBeenCalled();
-    expect(releaseScrollLock).toHaveBeenCalled();
+    expect(detachTranscript).toHaveBeenCalled();
     const target = scrollSpy.mock.contexts.at(-1) as Element;
     expect(target.getAttribute("data-message-id")).toBe("old_msg");
   });
@@ -168,7 +168,7 @@ describe("useMessageDeepLink", () => {
       wrapper: wrapperFor("/c/conv_1"),
     });
     expect(scrollSpy).not.toHaveBeenCalled();
-    expect(releaseScrollLock).not.toHaveBeenCalled();
+    expect(detachTranscript).not.toHaveBeenCalled();
   });
 
   it.each(["range change", "mount only", "unmount"])(
