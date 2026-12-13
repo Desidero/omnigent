@@ -653,6 +653,8 @@ def _load_user_mcp_servers(real_home: Path) -> dict[str, object]:
 
 def seed_isolated_agy_home(
     bridge_dir: Path,
+    *,
+    launch_workspace: Path | str | None = None,
 ) -> dict[str, str]:
     """Seed the per-session isolated agy Gemini dir and return env overrides.
 
@@ -671,8 +673,13 @@ def seed_isolated_agy_home(
     the user's real ``~/.gemini`` (the footgun this whole design avoids).
 
     :param bridge_dir: Native Antigravity bridge directory.
+    :param launch_workspace: Folder agy launches in. It is added to the isolated
+        ``trustedWorkspaces`` only when the host config sets
+        ``runner.antigravity_trust_launch_workspace: true``; otherwise agy asks.
     :returns: Env overrides to layer onto the agy launch environment. Currently
         empty because ``HOME`` must stay real for platform auth.
+    :raises RuntimeError: If ``runner.antigravity_trust_launch_workspace`` is
+        set to something other than a boolean.
     """
     real_home = Path.home()
     iso_gemini = agy_gemini_dir(bridge_dir)
@@ -707,7 +714,62 @@ def seed_isolated_agy_home(
     _seed_isolated_agy_rules(real_home, iso_gemini)
     _seed_isolated_agy_hooks(real_home, iso_gemini)
 
+    if launch_workspace is not None and agy_launch_workspace_trust_enabled():
+        _seed_isolated_agy_workspace_trust(bridge_dir, Path(launch_workspace))
+
     return {}
+
+
+_AGY_TRUST_LAUNCH_WORKSPACE_KEY = "antigravity_trust_launch_workspace"
+
+
+def agy_launch_workspace_trust_enabled() -> bool:
+    """Whether the host config pre-trusts the folder each agy session launches in.
+
+    Reads ``runner.antigravity_trust_launch_workspace`` from the host's
+    ``config.yaml``. Off by default, so agy asks for each new folder. A host whose
+    sessions start in fresh folders (worktrees, managed sandboxes) can turn it on;
+    the grant lands only in the session's isolated settings.
+
+    :returns: ``True`` when the key is ``true``.
+    :raises RuntimeError: If the key is set to something other than a boolean.
+    """
+    from omnigent.onboarding.provider_config import load_config
+
+    runner_config = load_config().get("runner")
+    if not isinstance(runner_config, dict):
+        return False
+    value = runner_config.get(_AGY_TRUST_LAUNCH_WORKSPACE_KEY)
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise RuntimeError(f"runner.{_AGY_TRUST_LAUNCH_WORKSPACE_KEY} must be true or false")
+    return value
+
+
+def _seed_isolated_agy_workspace_trust(bridge_dir: Path, workspace: Path) -> None:
+    """Add *workspace* to the isolated agy ``trustedWorkspaces`` settings.
+
+    :param bridge_dir: The session-owned bridge directory.
+    :param workspace: The folder the session launches in.
+    """
+    loaded = _load_isolated_agy_settings(bridge_dir)
+    if loaded is None:
+        return
+    settings_path, data = loaded
+    trusted = _trusted_workspaces_of(data, settings_path)
+    workspace_key = str(workspace.resolve())
+    if trusted is None or workspace_key in trusted:
+        return
+    data[_TRUSTED_WORKSPACES_KEY] = [*trusted, workspace_key]
+    try:
+        _write_private_json(settings_path, data)
+    except OSError:
+        _logger.warning(
+            "Could not write agy settings.json at %s to trust the launch folder",
+            settings_path,
+            exc_info=True,
+        )
 
 
 def _seed_isolated_agy_settings(real_home: Path, iso_gemini: Path) -> None:
@@ -1292,20 +1354,14 @@ _AGY_ONBOARDING_COMPLETION_FLAGS = (
 def _seed_isolated_agy_onboarding_marker(real_home: Path, iso_gemini: Path) -> None:
     """Seed the onboarding-complete marker so the first-run wizard never blocks.
 
-    The user's real marker is preferred when it records a completed onboarding
-    flow: it carries auth-flow state the synthetic default lacks
-    (``enterpriseOnboardingComplete``, ``previousAuthMethod``), without which an
-    enterprise/GCP login re-enters the first-run wizard and blocks TUI
-    injection. The marker is intentionally re-written on every seed (unlike the
-    guarded settings copy): it is a regenerable, non-secret wizard gate that agy
-    does not meaningfully edit per-session, so the freshest real-home state wins.
-
-    Otherwise every completion flag is set over the real marker's other keys.
-    agy writes an all-false marker whenever it runs authenticated before the
-    wizard is finished (for example ``agy models`` with an API key), and
-    copying that verbatim would show the wizard on every session. Marking BOTH
-    flows complete is required: ``enterpriseOnboardingComplete: false``
-    verifiably re-triggers the wizard for enterprise/GCP accounts.
+    The user's real marker is the base: it carries auth-flow state such as
+    ``previousAuthMethod``. It is copied byte for byte when every completion flag
+    is already ``true``; otherwise every flag is set over its other keys. agy
+    writes partly or wholly unfinished markers (for example ``agy models`` with an
+    API key before the wizard, or a consumer-only login), and
+    ``enterpriseOnboardingComplete: false`` re-triggers the wizard for
+    enterprise, GCP and gateway logins. The marker is re-written on every seed
+    (unlike the guarded settings copy), so the freshest real-home state wins.
 
     :param real_home: The user's real home directory.
     :param iso_gemini: The bridge-owned ``--gemini_dir`` being seeded.
@@ -1318,7 +1374,7 @@ def _seed_isolated_agy_onboarding_marker(real_home: Path, iso_gemini: Path) -> N
     except (OSError, ValueError, RecursionError):
         raw, loaded = b"", None
     existing = loaded if isinstance(loaded, dict) else {}
-    if not any(existing.get(flag) is True for flag in _AGY_ONBOARDING_COMPLETION_FLAGS):
+    if not all(existing.get(flag) is True for flag in _AGY_ONBOARDING_COMPLETION_FLAGS):
         completed = {**existing, **dict.fromkeys(_AGY_ONBOARDING_COMPLETION_FLAGS, True)}
         raw = (json.dumps(completed, sort_keys=True) + "\n").encode()
     with contextlib.suppress(OSError):
