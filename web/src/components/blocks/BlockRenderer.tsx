@@ -19,13 +19,13 @@
 //    folds narration too (Codex commentary, else all but the last message).
 
 import type { ReactNode } from "react";
-import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ChevronRightIcon } from "lucide-react";
 import { LIVE_ITEM_PREFIX } from "@/lib/blocks";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { ConversationScrollLockContext } from "@/components/ai-elements/conversation";
+import { useTranscriptScroll } from "@/components/chat/transcriptFollow";
 import { formatDuration } from "@/lib/relativeTime";
 import type { RenderItem } from "@/lib/renderItems";
 import { outboundSessionMessage } from "@/lib/sessionMessageOrigin";
@@ -743,7 +743,7 @@ function TurnWorkedFold({
   // animation is what defeated the snap: it opens at height 0, so at
   // snap time the scroller has no room yet (the snap clamps at the old
   // max-scroll), and the 200ms of growth then plays out against the
-  // stick-to-bottom pin (which rides the bottom on the last turn) or
+  // follow pin (which rides the bottom on the last turn) or
   // native scroll anchoring (which pins the answer below) — either way
   // the row glides off the top and the click appears to do nothing.
   // Instant height means the first layout already has the full trace:
@@ -751,7 +751,7 @@ function TurnWorkedFold({
   const rowRef = useRef<HTMLDivElement | null>(null);
   const [userOpened, setUserOpened] = useState(false);
   const scrollOnOpenRef = useRef(false);
-  const scrollLock = useContext(ConversationScrollLockContext);
+  const follow = useTranscriptScroll()?.follow ?? null;
   const handleOpenChange = (next: boolean) => {
     userChangedOpenRef.current = true;
     scrollOnOpenRef.current = next;
@@ -764,16 +764,11 @@ function TurnWorkedFold({
     scrollOnOpenRef.current = false;
     const row = rowRef.current;
     if (!row) return;
-    // Release StickToBottom's bottom-lock first (same recipe as
-    // JumpToTopButton): viewing the last turn the view is pinned, and
-    // the expand's resize otherwise fires the library's scrollToBottom
-    // (isAtBottom is still true from the pre-click view), overriding
-    // the snap and riding the bottom — the click appears to do nothing.
-    if (scrollLock) {
-      scrollLock.stopScroll();
-      scrollLock.state.isAtBottom = false;
-      scrollLock.state.escapedFromLock = true;
-    }
+    // Stop following first (as JumpToTopButton does): viewing the last
+    // turn the view follows the end, and the expand's growth would
+    // otherwise be pinned, overriding the snap and riding the bottom —
+    // the click appears to do nothing.
+    follow?.detach();
     const scroller = nearestScrollContainer(row);
     // Park native scroll anchoring across the expand commit. The
     // restore deliberately outlives the effect (no cleanup): the timer
@@ -785,7 +780,7 @@ function TurnWorkedFold({
       }, FOLD_EXPAND_ANCHOR_HOLD_MS);
     }
     row.scrollIntoView?.({ block: "start" });
-  }, [open, scrollLock]);
+  }, [open, follow]);
 
   return (
     // Named `group/turn-fold` so only this collapsible's own chevron
