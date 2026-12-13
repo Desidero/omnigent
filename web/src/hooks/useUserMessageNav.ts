@@ -9,7 +9,7 @@
 // would each hold their own anchor and diverge.
 
 import { useCallback, useMemo, useState } from "react";
-import { releaseConversationScrollLock } from "@/components/ai-elements/conversation";
+import { detachActiveTranscript } from "@/components/chat/transcriptFollow";
 import { findMessageElement } from "@/lib/messageDeepLink";
 import { useChatStore } from "@/store/chatStore";
 
@@ -76,11 +76,11 @@ export function scrollToMessage(
   // the message we finally land on.
   cancelPendingFlash?.();
 
-  // Opening a tall transcript starts StickToBottom locked to the bottom.
-  // Without releasing that lock, the next content-resize scrollToBottom
-  // yanks the view back — deep-link / rail jumps look like a no-op on
+  // An opened transcript follows its end. Without detaching, the next growth
+  // pins the view back — deep-link / rail jumps look like a no-op on
   // multi-message sessions (single short transcripts stay in view anyway).
-  releaseConversationScrollLock();
+  // ensureVisible detaches too when it scrolls the virtual list.
+  detachActiveTranscript();
 
   el.scrollIntoView({ block: "center", behavior: "smooth" });
 
