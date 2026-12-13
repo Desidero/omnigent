@@ -3,6 +3,7 @@ import { StrictMode } from "react";
 import type * as StickToBottomModule from "use-stick-to-bottom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type * as ChatBubblePartsModule from "./chatBubbleParts";
+import { readerScrollTop } from "./chatBubbleParts";
 import type * as ReactVirtualModule from "@tanstack/react-virtual";
 import type { Bubble } from "@/lib/renderItems";
 import { useChatStore } from "@/store/chatStore";
@@ -897,12 +898,15 @@ describe("holding the reader's place with the real virtualizer", () => {
     await growAboveDuringTouch(reader, 400);
     // More than a viewport from the top, the margin holds the fling.
     expect(listMargin(reader)).toBe("-400px");
+    // The history loader measures the distance to the top past the margin.
+    expect(readerScrollTop(reader.scrollEl)).toBe(reader.scrollEl.scrollTop + 400);
     // The fling carries the pane within a viewport of the top.
     reader.scrollEl.scrollTop = 450;
     const point = reader.contentAt(viewport / 2);
     act(() => fireEvent.scroll(reader.scrollEl));
     expect(listMargin(reader)).toBe("");
     expect(Math.abs(reader.viewportYOf(point) - viewport / 2)).toBeLessThanOrEqual(1);
+    expect(readerScrollTop(reader.scrollEl)).toBe(reader.scrollEl.scrollTop);
   });
 
   it("folds a margin from rows growing above a reader already near the top", async () => {

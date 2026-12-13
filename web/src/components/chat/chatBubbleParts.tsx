@@ -2269,6 +2269,21 @@ const HISTORY_LOAD_TOP_VIEWPORTS = 2.5;
 /** Floor for very short viewports, where 2.5x would still be a few hundred px. */
 const HISTORY_LOAD_TOP_MIN_PX = 1200;
 
+// How far the transcript's touch-time hold has moved its list up with a margin
+// instead of scrollTop, per scroll element (see VirtualBubbleList).
+const transcriptScrollDeviation = new WeakMap<HTMLElement, number>();
+
+/** Publishes the transcript's touch-time margin for the loader's distance to the top. */
+export function setTranscriptScrollDeviation(el: HTMLElement, deviation: number): void {
+  if (deviation === 0) transcriptScrollDeviation.delete(el);
+  else transcriptScrollDeviation.set(el, deviation);
+}
+
+/** The reader's distance from the top of the loaded history: scrollTop net of that margin. */
+export function readerScrollTop(el: HTMLElement): number {
+  return el.scrollTop + (transcriptScrollDeviation.get(el) ?? 0);
+}
+
 function historyLoadThreshold(el: HTMLElement): number {
   return Math.max(HISTORY_LOAD_TOP_MIN_PX, el.clientHeight * HISTORY_LOAD_TOP_VIEWPORTS);
 }
@@ -2417,7 +2432,7 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
       const state = useChatStore.getState();
       if (state.conversationId !== conversationId) return;
       if (state.historyGeneration !== historyGeneration || !state.hasMoreHistory) return;
-      if (el.scrollTop >= historyPrefetchThreshold(el)) return;
+      if (readerScrollTop(el) >= historyPrefetchThreshold(el)) return;
       state.prefetchMoreHistory(undefined, { pages: 1 });
     }, HISTORY_OPEN_PREFETCH_DELAY_MS);
     return () => clearTimeout(timer);
@@ -2678,7 +2693,9 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
         if (state.loadingMoreHistory || !state.hasMoreHistory || !state.olderHistoryPageReady()) {
           return;
         }
-        if (el.scrollTop >= historyPrefetchThreshold(el) || seekPagesLeftRef.current <= 0) return;
+        if (readerScrollTop(el) >= historyPrefetchThreshold(el) || seekPagesLeftRef.current <= 0) {
+          return;
+        }
         seekPagesLeftRef.current -= 1;
         runwayTopUpRef.current = true;
         void state.loadMoreHistory(undefined, { beforeLanding: whenPaneSettledRef.current });
@@ -2694,17 +2711,17 @@ export const HistoryAutoLoader = memo(function HistoryAutoLoader({
     // A topped-up page landed: only another page in memory may follow it.
     if (itemsChanged && runwayTopUpRef.current) {
       runwayTopUpRef.current = false;
-      if (prefetchArmedRef.current && el.scrollTop < historyPrefetchThreshold(el)) {
+      if (prefetchArmedRef.current && readerScrollTop(el) < historyPrefetchThreshold(el)) {
         state.prefetchMoreHistory();
       }
       if (canTopUp()) topUpTouchRunway();
       return;
     }
-    if (el.scrollTop >= historyPrefetchThreshold(el)) return;
+    if (readerScrollTop(el) >= historyPrefetchThreshold(el)) return;
     // The gesture is still seeking and the pane is nearing the top: get the
     // next pages on the wire now, ahead of the landing decided below.
     if (prefetchArmedRef.current) state.prefetchMoreHistory();
-    if (el.scrollTop >= historyLoadThreshold(el)) return;
+    if (readerScrollTop(el) >= historyLoadThreshold(el)) return;
     if (state.loadingMoreHistory) return;
     // A finger-armed request waits while the pane is still moving, so the page
     // cannot land mid-fling. A pane that has been still for the settle window

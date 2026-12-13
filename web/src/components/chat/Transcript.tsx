@@ -93,6 +93,7 @@ import {
   extractUserText,
   isSystemBubble,
   reorderCommittedRequestElicitations,
+  setTranscriptScrollDeviation,
   shouldShowWorkingIndicator,
   stripGatedSubagentRoutingChips,
   stripPendingElicitations,
@@ -1576,6 +1577,7 @@ export function VirtualBubbleList({
     if (deviationRef.current !== 0) {
       deviationRef.current = 0;
       if (wrapperRef.current) wrapperRef.current.style.marginTop = "";
+      setTranscriptScrollDeviation(scrollEl, 0);
     }
     // A pending index scroll belongs to the outgoing conversation.
     virtualizer.cancelScroll?.();
@@ -1741,6 +1743,8 @@ export function VirtualBubbleList({
     deviationRef.current = next;
     const wrapper = wrapperRef.current;
     if (wrapper) wrapper.style.marginTop = next === 0 ? "" : `${-next}px`;
+    const scroller = scrollElRef.current;
+    if (scroller) setTranscriptScrollDeviation(scroller, next);
   };
   // StickToBottom reads content shrinking within 70px of the end as reaching the
   // bottom and re-engages its lock; a margin shrinking the list is not the reader's
