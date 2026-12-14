@@ -177,7 +177,7 @@ index d49b8ef13c703f7164bd99fdb46b8a5c6fddc67d..b07896befe18a4d542db0c443e2dba25
      const contextValue = useMemo(
        () => ({ duration, isOpen, isStreaming, setIsOpen: handleOpenChange, expandable }),
 diff --git a/web/src/components/blocks/BlockRenderer.tsx b/web/src/components/blocks/BlockRenderer.tsx
-index ce35dd8f12114c114f06379b7adcd8b3b8285c0c..8fb6642698e4dc263dcd8418fdadffd23f65190a 100644
+index b85e2d924ea064ed04901c5f3beee41ac51d89d8..3284f18ea35ef36624604f3cab573aeff373975a 100644
 --- a/web/src/components/blocks/BlockRenderer.tsx
 +++ b/web/src/components/blocks/BlockRenderer.tsx
 @@ -35,6 +35,7 @@ import { cn } from "@/lib/utils";
@@ -242,14 +242,14 @@ index ce35dd8f12114c114f06379b7adcd8b3b8285c0c..8fb6642698e4dc263dcd8418fdadffd2
      // History hydration can identify an interjection after this fold mounted.
      // Honor that late default unless the user has already made their own choice.
 @@ -754,6 +768,7 @@ function TurnWorkedFold({
-   const scrollLock = useContext(ConversationScrollLockContext);
+   const follow = useTranscriptScroll()?.follow ?? null;
    const handleOpenChange = (next: boolean) => {
      userChangedOpenRef.current = true;
 +    expansion.remember(next);
      scrollOnOpenRef.current = next;
      setUserOpened(next);
      setInPlace(false);
-@@ -985,6 +1000,7 @@ function renderItem(
+@@ -980,6 +995,7 @@ function renderItem(
        return (
          <ReasoningView
            key={key}
@@ -257,7 +257,7 @@ index ce35dd8f12114c114f06379b7adcd8b3b8285c0c..8fb6642698e4dc263dcd8418fdadffd2
            text={item.text}
            isStreaming={isReasoningStreaming}
            duration={suppressReasoningDuration ? undefined : item.duration}
-@@ -1018,6 +1034,7 @@ function renderItem(
+@@ -1013,6 +1029,7 @@ function renderItem(
        return (
          <ToolCard
            key={key}
@@ -265,7 +265,7 @@ index ce35dd8f12114c114f06379b7adcd8b3b8285c0c..8fb6642698e4dc263dcd8418fdadffd2
            name={item.execution.name}
            arguments={item.execution.arguments}
            output={item.output}
-@@ -1036,6 +1053,7 @@ function renderItem(
+@@ -1031,6 +1048,7 @@ function renderItem(
        return (
          <ToolCard
            key={key}
@@ -473,26 +473,26 @@ index fd4e98cd536e9027753130b32f468a9a3d27c10a..2b368a208aeda55bb3bc2014f9b2b569
                    nativeToolType={item.toolType}
                    arguments={item.data}
 diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
-index 361475f889dd61bb6c72252478750119c01f5d45..78ca0968c2e167efc54395b76f6efd2006005fe3 100644
+index e3ef9b444e3c5644322e0698559538e71258759f..2b4094c14acf7ee50c9cc8331de3ee4da2ef12bc 100644
 --- a/web/src/components/chat/Transcript.tsx
 +++ b/web/src/components/chat/Transcript.tsx
-@@ -9,6 +9,7 @@ import {
+@@ -8,6 +8,7 @@ import {
    useRef,
    useState,
  } from "react";
 +import type { ComponentProps } from "react";
  import { createPortal, flushSync } from "react-dom";
  import {
-   elementScroll,
-@@ -88,6 +89,7 @@ import {
- import { TranscriptPaletteCommands } from "@/components/chat/TranscriptPaletteCommands";
+   type VirtualItem,
+@@ -91,6 +92,7 @@ import {
+ } from "@/components/chat/transcriptFollow";
  import { usePeerSessionMessageDisplay } from "@/lib/peerSessionMessagePreferences";
  import { SCROLL_RESTORE_BUDGET_MS } from "@/shell/useScrollRestore";
 +import { ExpansionMemoryProvider } from "@/hooks/expansionMemory";
  
  export interface TranscriptProps {
    /** Ref callback for the conversation wrapper element (SelectionPopup scope +
-@@ -1094,7 +1096,16 @@ export function pinUntilSettled(
+@@ -972,7 +974,16 @@ export function pinUntilSettled(
    return finish;
  }
  
@@ -511,12 +511,12 @@ index 361475f889dd61bb6c72252478750119c01f5d45..78ca0968c2e167efc54395b76f6efd20
    scrollEl,
    lastAssistantIndex,
 diff --git a/web/src/components/chat/Transcript.virtualList.test.tsx b/web/src/components/chat/Transcript.virtualList.test.tsx
-index 512623c7547b3719e6d5e44c917f3085db76c837..f7852333a0c51ec7489b002865abf955e642c7c7 100644
+index 27e4b66083b265df0c443dc3159df77d44ef47ee..3fef8e697d66eb85efb39464e850c41f4494b634 100644
 --- a/web/src/components/chat/Transcript.virtualList.test.tsx
 +++ b/web/src/components/chat/Transcript.virtualList.test.tsx
-@@ -1073,3 +1073,67 @@ it("adds a second hold to one the browser clamped before the list grew", () => {
-     held.restore();
-   }
+@@ -493,3 +493,67 @@ it("keeps a renamed top bubble's row across a history prepend", () => {
+   expect(switchedGetItemKey).not.toBe(prependedGetItemKey);
+   expect(switchedGetItemKey(1)).toBe("assistant:assistant-0");
  });
 +
 +it("keeps a row's opened parts open when the row unmounts and comes back", () => {
@@ -583,7 +583,7 @@ index 512623c7547b3719e6d5e44c917f3085db76c837..f7852333a0c51ec7489b002865abf955
 +  expect(opened()).toEqual(expanded);
 +});
 diff --git a/web/src/components/chat/chatBubbleParts.tsx b/web/src/components/chat/chatBubbleParts.tsx
-index 6796f40cb1e49673b6b8a167cd7c9b8648471680..e17931b09b2984c207e7d9f11e441e3ed7497988 100644
+index 0d49d4c59c02289bb5c1e6e46a53d85c20527089..430e2a7638f640c6fd84c91cdd413fef1ec1a7ee 100644
 --- a/web/src/components/chat/chatBubbleParts.tsx
 +++ b/web/src/components/chat/chatBubbleParts.tsx
 @@ -129,6 +129,7 @@ import {
