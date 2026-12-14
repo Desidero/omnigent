@@ -1,7 +1,7 @@
 # mobile-sidebar-nav-strip
 
 Needs: none
-Covers: b62ff317f0e6afda
+Covers: 5576f463382edb65
 
 On phones the drawer's New session, Automations, Workflows and Inbox rows fold
 into one strip of icon-over-label cells, which leaves more room for the session

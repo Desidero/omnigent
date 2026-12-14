@@ -66,20 +66,20 @@ Docs: none (documented with its series in docs/providers.md)
  tests/host/test_frames.py                     |  47 ++++++
  .../onboarding/test_subscription_accounts.py  | 159 +++++++++++++++++-
  .../test_app_claude_native_launch_args.py     |  64 +++++++
- .../integration/test_session_host_launch.py   |  81 ++++++++-
+ .../integration/test_session_host_launch.py   |  70 ++++++++
  tests/server/routes/test_host_providers.py    | 142 ++++++++++++++++
  .../routes/test_session_provider_override.py  |  90 ++++++++++
  tests/server/test_host_registry.py            |  18 ++
- 29 files changed, 1391 insertions(+), 14 deletions(-)
+ 29 files changed, 1382 insertions(+), 12 deletions(-)
  create mode 100644 omnigent/server/routes/host_providers.py
  create mode 100644 tests/server/routes/test_host_providers.py
  create mode 100644 tests/server/routes/test_session_provider_override.py
 
 diff --git a/omnigent/entities/conversation.py b/omnigent/entities/conversation.py
-index 3897a4ace30faacfca6e77f50e3cd34404c9aeea..9828ef7eb7a0b60cf7c8f6972dd58e1b9e1cf13c 100644
+index 48da7ea57c18e22b4e2ab365f4de708c5ae6241f..88c4f05b73038fa590d7091dc1d216609fdae8cf 100644
 --- a/omnigent/entities/conversation.py
 +++ b/omnigent/entities/conversation.py
-@@ -198,6 +198,10 @@ class Conversation:
+@@ -199,6 +199,10 @@ class Conversation:
          Mutable via ``PATCH /v1/sessions/{id}`` at any time; read per
          spawn by the route-subagent relay, so a change takes effect on
          the next spawn.
@@ -90,7 +90,7 @@ index 3897a4ace30faacfca6e77f50e3cd34404c9aeea..9828ef7eb7a0b60cf7c8f6972dd58e1b
      :param harness_override: Per-session harness override for the
          bound agent's brain, e.g. ``"pi"`` or ``"openai-agents"``.
          ``None`` means use the harness declared in the agent spec
-@@ -311,6 +315,7 @@ class Conversation:
+@@ -312,6 +316,7 @@ class Conversation:
      cost_control_mode_override: str | None = None
      subagent_routing_override: str | None = None
      harness_override: str | None = None
@@ -99,10 +99,10 @@ index 3897a4ace30faacfca6e77f50e3cd34404c9aeea..9828ef7eb7a0b60cf7c8f6972dd58e1b
      sub_agent_name: str | None = None
      task_summary: str | None = None
 diff --git a/omnigent/harnesses/claude_native/bridge.py b/omnigent/harnesses/claude_native/bridge.py
-index 82c5c28b00096f7912e3897ee155706041d8673d..549e65778751034dd8c671f21c9fb2594c4bc551 100644
+index eae2847561453734f8a240f03659ba9c29d64047..e7cbc529f65c4940ed4a62038f3b633dd5b6780e 100644
 --- a/omnigent/harnesses/claude_native/bridge.py
 +++ b/omnigent/harnesses/claude_native/bridge.py
-@@ -2060,6 +2060,24 @@ def claude_global_config_path(
+@@ -2075,6 +2075,24 @@ def claude_global_config_path(
      return _claude_joined_path(base, config_dir or home_value, f".claude{suffix}.json")
  
  
@@ -128,10 +128,10 @@ index 82c5c28b00096f7912e3897ee155706041d8673d..549e65778751034dd8c671f21c9fb259
      workspace: Path,
      env: Mapping[str, str] | None = None,
 diff --git a/omnigent/harnesses/codex_native/app_server.py b/omnigent/harnesses/codex_native/app_server.py
-index 69f95f815db56af2be967cca6b4e8f7e3b1c4709..1325c100d08515008facaa81255108e92f10b479 100644
+index b33c9ddfe8b63226eba6b131a6076b3b29661e76..4762fa05b235b3ac176db1d8a3238eaad812b554 100644
 --- a/omnigent/harnesses/codex_native/app_server.py
 +++ b/omnigent/harnesses/codex_native/app_server.py
-@@ -4934,9 +4934,11 @@ def _resolve_subscription_launch(
+@@ -4941,9 +4941,11 @@ def _resolve_subscription_launch(
              profile=None,
              summary=f"Codex CLI login (subscription provider {entry.name!r}; Codex is logged in)",
          )
@@ -147,7 +147,7 @@ index 69f95f815db56af2be967cca6b4e8f7e3b1c4709..1325c100d08515008facaa81255108e9
          None
          if explicit_account
 diff --git a/omnigent/host/connect.py b/omnigent/host/connect.py
-index 412d713fcb27d416efdeabcd23dc742a5b1bc88a..b7e05e0a0bcaddc5aa7e9e4b989605157ed76e4b 100644
+index 83af96b94945d5cc9e5361489cd7e740f08d0cd0..02e61303693e39a0edb6ee6878e11a743273ef27 100644
 --- a/omnigent/host/connect.py
 +++ b/omnigent/host/connect.py
 @@ -61,6 +61,7 @@ from omnigent.errors import (
@@ -216,7 +216,7 @@ index 412d713fcb27d416efdeabcd23dc742a5b1bc88a..b7e05e0a0bcaddc5aa7e9e4b98960515
          # The runner serves one primary session (plus any co-located subagents);
          # pass it so runner-level log records can be attributed to that session.
          if frame.session_id:
-@@ -4927,6 +4953,21 @@ class HostProcess:
+@@ -4930,6 +4956,21 @@ class HostProcess:
              )
          return HostMcpToolsResultFrame(request_id=frame.request_id, status="ok", **result)
  
@@ -238,7 +238,7 @@ index 412d713fcb27d416efdeabcd23dc742a5b1bc88a..b7e05e0a0bcaddc5aa7e9e4b98960515
      def _fetch_skill_bundle(self, frame: HostSkillsFrame) -> httpx.Response:
          """Read the bound session bundle using this host's existing credentials."""
          from urllib.parse import quote
-@@ -7304,6 +7345,9 @@ class HostProcess:
+@@ -7310,6 +7351,9 @@ class HostProcess:
          elif isinstance(frame, HostMcpServersFrame):
              mcp_result = await asyncio.to_thread(self._handle_mcp_servers, frame)
              await self._send_text(ws, self._encode_frame(mcp_result))
@@ -249,10 +249,10 @@ index 412d713fcb27d416efdeabcd23dc742a5b1bc88a..b7e05e0a0bcaddc5aa7e9e4b98960515
              # Every dispatched frame already runs on its own task (see
              # _start_frame_task), so a cold harness probe here cannot stall
 diff --git a/omnigent/host/frames.py b/omnigent/host/frames.py
-index 35e0767f4505bd29dc0856728cf15890a93f047e..7b44d11fce4b9a789a6d0b09bb6454fedacbe69c 100644
+index da3d3ee1e46cb6380aa325549c276cad4b4f8aff..f205e2b67416672a831a9da5c51032fd6d46fbbe 100644
 --- a/omnigent/host/frames.py
 +++ b/omnigent/host/frames.py
-@@ -126,6 +126,8 @@ CAP_CHROME_COPY_SIGN_INS = "chrome_copy_sign_ins"
+@@ -129,6 +129,8 @@ CAP_CHROME_COPY_SIGN_INS = "chrome_copy_sign_ins"
  # The host turns its host-owned Chrome on or off without a restart and saves it as
  # ``host.chrome_browser`` (``host.chrome_browser_config``):
  CAP_CHROME_BROWSER_CONFIG = "chrome_browser_config"
@@ -261,7 +261,7 @@ index 35e0767f4505bd29dc0856728cf15890a93f047e..7b44d11fce4b9a789a6d0b09bb6454fe
  
  # Every capability THIS build supports; reported verbatim in the hello frame.
  HOST_CAPABILITIES: list[str] = [
-@@ -143,6 +145,7 @@ HOST_CAPABILITIES: list[str] = [
+@@ -146,6 +148,7 @@ HOST_CAPABILITIES: list[str] = [
      CAP_TCP_EGRESS,
      CAP_MCP_INVENTORY,
      CAP_HARNESS_STARTUP,
@@ -269,7 +269,7 @@ index 35e0767f4505bd29dc0856728cf15890a93f047e..7b44d11fce4b9a789a6d0b09bb6454fe
      CAP_REFRESH_HARNESSES,
      CAP_WORKTREE_CREATE_BUDGET,
      CAP_HARNESS_ACCOUNTS,
-@@ -334,6 +337,8 @@ class HostFrameKind(str, Enum):
+@@ -338,6 +341,8 @@ class HostFrameKind(str, Enum):
      HARNESS_STARTUP_RESULT = "host.harness_startup_result"
      MCP_SERVERS = "host.mcp_servers"
      MCP_SERVERS_RESULT = "host.mcp_servers_result"
@@ -278,7 +278,7 @@ index 35e0767f4505bd29dc0856728cf15890a93f047e..7b44d11fce4b9a789a6d0b09bb6454fe
      IMPORT_LOCAL = "host.import_local"
      IMPORT_LOCAL_BY_ID = "host.import_local_by_id"
      IMPORT_LOCAL_SESSION = "host.import_local_session"
-@@ -520,6 +525,8 @@ class HostLaunchRunnerFrame:
+@@ -524,6 +529,8 @@ class HostLaunchRunnerFrame:
      :param session_env_handoff_id: Opaque ID of the launching CLI's local
          forwarded-environment handoff, e.g. ``"3qA0x_7Kp2..."``. ``None`` when
          no CLI handed values to this launch, as for a server-driven restart.
@@ -287,7 +287,7 @@ index 35e0767f4505bd29dc0856728cf15890a93f047e..7b44d11fce4b9a789a6d0b09bb6454fe
      """
  
      request_id: str
-@@ -533,6 +540,7 @@ class HostLaunchRunnerFrame:
+@@ -537,6 +544,7 @@ class HostLaunchRunnerFrame:
      mcp_disabled_servers_active_harnesses: list[str] | None = None
      session_env_handoff_id: str | None = None
      recovery: bool = False
@@ -295,7 +295,7 @@ index 35e0767f4505bd29dc0856728cf15890a93f047e..7b44d11fce4b9a789a6d0b09bb6454fe
  
  
  @dataclass
-@@ -1659,6 +1667,29 @@ class HostMcpToolsResultFrame:
+@@ -1667,6 +1675,29 @@ class HostMcpToolsResultFrame:
      error: str | None = None
  
  
@@ -325,7 +325,7 @@ index 35e0767f4505bd29dc0856728cf15890a93f047e..7b44d11fce4b9a789a6d0b09bb6454fe
  @dataclass
  class HostImportedLocalSession:
      """One local transcript the host read, normalized for import.
-@@ -2094,6 +2125,8 @@ HostFrame = (
+@@ -2102,6 +2133,8 @@ HostFrame = (
      | HostHarnessStartupResultFrame
      | HostMcpServersFrame
      | HostMcpServersResultFrame
@@ -334,7 +334,7 @@ index 35e0767f4505bd29dc0856728cf15890a93f047e..7b44d11fce4b9a789a6d0b09bb6454fe
      | HostImportLocalFrame
      | HostImportLocalByIdFrame
      | HostImportLocalSessionFrame
-@@ -2259,6 +2292,7 @@ def encode_host_frame(frame: HostFrame) -> str:
+@@ -2267,6 +2300,7 @@ def encode_host_frame(frame: HostFrame) -> str:
              "harness": frame.harness,
              "inference_config": frame.inference_config,
              "session_env_handoff_id": frame.session_env_handoff_id,
@@ -342,7 +342,7 @@ index 35e0767f4505bd29dc0856728cf15890a93f047e..7b44d11fce4b9a789a6d0b09bb6454fe
          }
          if frame.mcp_disabled_servers_active_harnesses is not None:
              payload["mcp_disabled_servers_active_harnesses"] = (
-@@ -2879,6 +2913,24 @@ def encode_host_frame(frame: HostFrame) -> str:
+@@ -2893,6 +2927,24 @@ def encode_host_frame(frame: HostFrame) -> str:
                  "error": frame.error,
              }
          )
@@ -367,7 +367,7 @@ index 35e0767f4505bd29dc0856728cf15890a93f047e..7b44d11fce4b9a789a6d0b09bb6454fe
      if isinstance(frame, HostImportLocalFrame):
          return _encode_payload(
              {
-@@ -3578,6 +3630,13 @@ def _decode_known_host_frame(
+@@ -3598,6 +3650,13 @@ def _decode_known_host_frame(
              )
          case HostFrameKind.MCP_TOOLS_RESULT:
              return _decode_mcp_tools_result(msg)
@@ -381,7 +381,7 @@ index 35e0767f4505bd29dc0856728cf15890a93f047e..7b44d11fce4b9a789a6d0b09bb6454fe
          case HostFrameKind.IMPORT_LOCAL:
              return _decode_import_local(msg)
          case HostFrameKind.IMPORT_LOCAL_BY_ID:
-@@ -3822,6 +3881,7 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
+@@ -3842,6 +3901,7 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
              else None
          ),
          session_env_handoff_id=_optional_nullable_str(msg, "session_env_handoff_id"),
@@ -389,7 +389,7 @@ index 35e0767f4505bd29dc0856728cf15890a93f047e..7b44d11fce4b9a789a6d0b09bb6454fe
      )
  
  
-@@ -4497,6 +4557,36 @@ def _decode_plugins_result(msg: _JsonObject) -> HostPluginsResultFrame:
+@@ -4517,6 +4577,36 @@ def _decode_plugins_result(msg: _JsonObject) -> HostPluginsResultFrame:
      )
  
  
@@ -427,10 +427,10 @@ index 35e0767f4505bd29dc0856728cf15890a93f047e..7b44d11fce4b9a789a6d0b09bb6454fe
      request_id = _required_str(msg, "request_id")
      try:
 diff --git a/omnigent/onboarding/provider_config.py b/omnigent/onboarding/provider_config.py
-index 2217bac7801483ef89df8e1d85b6a01b543e1ab9..e3e897caf452d1dece19f6b75f0972f66d72054d 100644
+index 5e49986001e4ed6bf0170e62bc747a881c850671..218a5b7d6afcfe56e7a650f783460c7ecf3fa3be 100644
 --- a/omnigent/onboarding/provider_config.py
 +++ b/omnigent/onboarding/provider_config.py
-@@ -125,6 +125,10 @@ DATABRICKS_KIND: Literal["databricks"] = "databricks"
+@@ -128,6 +128,10 @@ DATABRICKS_KIND: Literal["databricks"] = "databricks"
  CLI_CONFIG_KIND = "cli-config"
  BEDROCK_KIND = "bedrock"
  
@@ -441,7 +441,7 @@ index 2217bac7801483ef89df8e1d85b6a01b543e1ab9..e3e897caf452d1dece19f6b75f0972f6
  # The env var each subscription CLI reads its login directory from. A
  # ``subscription`` entry's ``config_dir`` is exported under this name so
  # several accounts of the same CLI can coexist on one host.
-@@ -1339,12 +1343,40 @@ def provider_families(entry: ProviderEntry) -> frozenset[str]:
+@@ -1374,12 +1378,40 @@ def provider_families(entry: ProviderEntry) -> frozenset[str]:
      return frozenset()
  
  
@@ -483,7 +483,7 @@ index 2217bac7801483ef89df8e1d85b6a01b543e1ab9..e3e897caf452d1dece19f6b75f0972f6
  
      :param config: The parsed config mapping (``providers:`` block).
      :param family: The scope to resolve a default for, ``"anthropic"``,
-@@ -1354,6 +1386,9 @@ def get_default_provider(config: dict[str, object], family: str) -> ProviderEntr
+@@ -1389,6 +1421,9 @@ def get_default_provider(config: dict[str, object], family: str) -> ProviderEntr
      :raises OmnigentError: If any provider is malformed, or more than one
          ``default: true`` provider serves *family*.
      """
@@ -654,10 +654,10 @@ index 4c73e577e24fb04662217fcb5140ef0da2ee3a53..9c15f3ea556f6772cb8eda8f173e5eef
 +        )
 +    return rows
 diff --git a/omnigent/runner/native/orchestration.py b/omnigent/runner/native/orchestration.py
-index 6b706adc6a2788e1a970120c64283404f4839bbf..6315c7faf6c46c66ca592f340b44ee8fc54994df 100644
+index 925bd5276eaa77eba8c92c4f8acf67ecfc961780..c2418581966e8f5e39def61d12d16cc10bc4a0a6 100644
 --- a/omnigent/runner/native/orchestration.py
 +++ b/omnigent/runner/native/orchestration.py
-@@ -9728,6 +9728,7 @@ async def _auto_create_claude_terminal(
+@@ -9885,6 +9885,7 @@ async def _auto_create_claude_terminal(
          apply_claude_launch_mcp_policy,
          apply_claude_launch_shell_settings,
          augment_claude_args,
@@ -665,7 +665,7 @@ index 6b706adc6a2788e1a970120c64283404f4839bbf..6315c7faf6c46c66ca592f340b44ee8f
          claude_terminal_relay_env,
          ensure_claude_workspace_trusted,
          prepare_bridge_dir,
-@@ -9736,6 +9737,7 @@ async def _auto_create_claude_terminal(
+@@ -9893,6 +9894,7 @@ async def _auto_create_claude_terminal(
      from omnigent.harnesses.claude_native.forwarder import reset_transcript_forward_state
      from omnigent.inner.bundle_skills import claude_agents_skill_overlay
      from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
@@ -673,7 +673,7 @@ index 6b706adc6a2788e1a970120c64283404f4839bbf..6315c7faf6c46c66ca592f340b44ee8f
  
      workspace = str(
          _claude_session_workspace(
-@@ -10587,7 +10589,8 @@ async def _auto_create_claude_terminal(
+@@ -10754,7 +10756,8 @@ async def _auto_create_claude_terminal(
          # the watcher reports the exit deterministically via `#{pane_dead}`.
          keep_alive_after_exit=True,
      )
@@ -683,7 +683,7 @@ index 6b706adc6a2788e1a970120c64283404f4839bbf..6315c7faf6c46c66ca592f340b44ee8f
      try:
          from omnigent.mcp_inheritance import resolve_mcp_inheritance
          from omnigent.server.feature_flags import Feature, resolve_feature_flags
-@@ -10596,6 +10599,7 @@ async def _auto_create_claude_terminal(
+@@ -10763,6 +10766,7 @@ async def _auto_create_claude_terminal(
          launch_env, launch_env_resolved = _resolve_claude_terminal_launch_env(
              env_spec, require_resolved=not resolve_mcp_inheritance("claude-native").inherit
          )
@@ -692,10 +692,10 @@ index 6b706adc6a2788e1a970120c64283404f4839bbf..6315c7faf6c46c66ca592f340b44ee8f
              env_spec.command or "", list(env_spec.args), _claude_terminal_pre_wrapper_env(env_spec)
          )
 diff --git a/omnigent/server/app.py b/omnigent/server/app.py
-index 4c84f29e04f7ba9a89f001121d8854566a4edfba..e84c2f98c60bb2f36839fa6026a7095d7ce7ae8c 100644
+index c50292b91f19b4aa9cb8c707293712c7dd638807..e945b5cdd4e76cb73bfd041b1b2ef9747d49cc6a 100644
 --- a/omnigent/server/app.py
 +++ b/omnigent/server/app.py
-@@ -6498,6 +6498,7 @@ def create_app(
+@@ -6684,6 +6684,7 @@ def create_app(
      # not enabled (host connects get 404), rather than silently broken.
      if host_store is not None:
          from omnigent.server.routes.harness_startup import create_harness_startup_router
@@ -703,7 +703,7 @@ index 4c84f29e04f7ba9a89f001121d8854566a4edfba..e84c2f98c60bb2f36839fa6026a7095d
          from omnigent.server.routes.host_tunnel import create_host_tunnel_router
          from omnigent.server.routes.hosts import create_hosts_router
          from omnigent.server.routes.mcp_servers import create_mcp_servers_router
-@@ -6600,6 +6601,11 @@ def create_app(
+@@ -6786,6 +6787,11 @@ def create_app(
              prefix="/v1",
              tags=["hosts"],
          )
@@ -774,10 +774,10 @@ index 76234a1aac04c92b90f9b46befc466db094e7184..588cf781275c6181d455055506f25a51
  
      def mark_frame_seen(self, conn: HostConnection) -> bool:
 diff --git a/omnigent/server/routes/_sessions/helpers.py b/omnigent/server/routes/_sessions/helpers.py
-index 178c09078b409396f9560faebafa71e57a25a307..fe2fcc7c28e52c2e749c97f70147407ab7ccd0ee 100644
+index fa743ab318e4bb4c59050964d8d216466af8a795..22f70470e7715d2330e56b3cdb4f06460f84f03e 100644
 --- a/omnigent/server/routes/_sessions/helpers.py
 +++ b/omnigent/server/routes/_sessions/helpers.py
-@@ -2479,6 +2479,97 @@ def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
+@@ -2537,6 +2537,97 @@ def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
      return value if namespaced_acp else canonical
  
  
@@ -875,7 +875,7 @@ index 178c09078b409396f9560faebafa71e57a25a307..fe2fcc7c28e52c2e749c97f70147407a
  def _validated_harness_override_executor_type(agent: Agent) -> None:
      """Validate that *agent* is an ``executor.type: omnigent`` spec.
  
-@@ -7378,6 +7469,7 @@ async def _launch_runner_on_host_locked(
+@@ -7507,6 +7598,7 @@ async def _launch_runner_on_host_locked(
                  # runner may now serve its /clear or /switch successor.
                  superseded_runner_ids=(superseded_runner_id,) if superseded_runner_id else (),
                  recovery=recovery is not None,
@@ -883,7 +883,7 @@ index 178c09078b409396f9560faebafa71e57a25a307..fe2fcc7c28e52c2e749c97f70147407a
              )
          )
          if recovery is not None and (
-@@ -13957,6 +14049,7 @@ __all__ = [
+@@ -14184,6 +14276,7 @@ __all__ = [
      "_host_model_options_via_registry",
      "_if_none_match_matches",
      "_inherited_parent_permission_launch_args",
@@ -891,7 +891,7 @@ index 178c09078b409396f9560faebafa71e57a25a307..fe2fcc7c28e52c2e749c97f70147407a
      "_invalidate_runner_backed_snapshot_state",
      "_is_acp_executor_harness",
      "_is_claude_native_subagent",
-@@ -14109,6 +14202,7 @@ __all__ = [
+@@ -14339,6 +14432,7 @@ __all__ = [
      "_validated_cost_control_mode_override",
      "_validated_harness_override",
      "_validated_harness_override_executor_type",
@@ -900,10 +900,10 @@ index 178c09078b409396f9560faebafa71e57a25a307..fe2fcc7c28e52c2e749c97f70147407a
      "_validated_subagent_routing_override",
      "_wait_for_managed_runner_tunnel",
 diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
-index 69609b6af6dadee561951bbe10099acc225890b4..c99b53b700e530224391e66cd2b46994174e425f 100644
+index 9f15cb4b95595e7eca0b4997ee5e705ca14c0dd6..dde8598e270ae8db9feab723fcc5c55b6cbe704d 100644
 --- a/omnigent/server/routes/_sessions/orchestration.py
 +++ b/omnigent/server/routes/_sessions/orchestration.py
-@@ -319,6 +319,7 @@ from omnigent.server.routes._sessions.helpers import (
+@@ -324,6 +324,7 @@ from omnigent.server.routes._sessions.helpers import (
      _handle_advise_models_mcp,
      _HostRunnerStopAttempt,
      _inherited_parent_permission_launch_args,
@@ -911,7 +911,7 @@ index 69609b6af6dadee561951bbe10099acc225890b4..c99b53b700e530224391e66cd2b46994
      _invalidate_runner_backed_snapshot_state,
      _is_acp_executor_harness,
      _is_codex_native_subagent,
-@@ -405,6 +406,7 @@ from omnigent.server.routes._sessions.helpers import (
+@@ -411,6 +412,7 @@ from omnigent.server.routes._sessions.helpers import (
      _validated_cost_control_mode_override,
      _validated_harness_override,
      _validated_harness_override_executor_type,
@@ -919,7 +919,7 @@ index 69609b6af6dadee561951bbe10099acc225890b4..c99b53b700e530224391e66cd2b46994
      _validated_spec_smart_routing_harness,
      _validated_subagent_routing_override,
      _wait_for_managed_runner_tunnel,
-@@ -1900,6 +1902,7 @@ def _build_session_response(
+@@ -1917,6 +1919,7 @@ def _build_session_response(
          harness=harness,
          permission_mode=session_permission_mode(conv, harness) if harness else None,
          model_override=conv.model_override,
@@ -927,7 +927,7 @@ index 69609b6af6dadee561951bbe10099acc225890b4..c99b53b700e530224391e66cd2b46994
          cost_control_mode_override=conv.cost_control_mode_override,
          subagent_routing_override=conv.subagent_routing_override,
          share_workspace_files=conv.share_workspace_files,
-@@ -14161,6 +14164,36 @@ async def _create_session_from_existing_agent(
+@@ -14360,6 +14363,36 @@ async def _create_session_from_existing_agent(
              _validated_harness_override, body.harness_override, agent
          )
  
@@ -964,7 +964,7 @@ index 69609b6af6dadee561951bbe10099acc225890b4..c99b53b700e530224391e66cd2b46994
      inference_snapshot = None
      selection_spec = None
      from omnigent.server.runtime_compatibility import (
-@@ -14751,6 +14784,7 @@ async def _create_session_from_existing_agent(
+@@ -14956,6 +14989,7 @@ async def _create_session_from_existing_agent(
                  "cost_control_mode_override": cost_control_mode_override,
                  "subagent_routing_override": subagent_routing_override,
                  "harness_override": harness_override,
@@ -972,7 +972,7 @@ index 69609b6af6dadee561951bbe10099acc225890b4..c99b53b700e530224391e66cd2b46994
              }
          )
          with creation_stage("create_persistence_ms"):
-@@ -14775,6 +14809,7 @@ async def _create_session_from_existing_agent(
+@@ -14980,6 +15014,7 @@ async def _create_session_from_existing_agent(
                      cost_control_mode_override=cost_control_mode_override,
                      subagent_routing_override=subagent_routing_override,
                      harness_override=harness_override,
@@ -1103,7 +1103,7 @@ index 0000000000000000000000000000000000000000..e6887885dd8b77ee1805bcf5ec2da1c7
 +    finally:
 +        host_conn.pending_providers.pop(request_id, None)
 diff --git a/omnigent/server/routes/host_tunnel.py b/omnigent/server/routes/host_tunnel.py
-index 54934c6d829ea64e3732fce6a380f635060c3e41..3942ba0f20bb0fcd319c0ebd87cee4ccfac10572 100644
+index 2bb003e13733337f7131b09536d92c3bc6858111..be49bfc656e8ab86447a1302c30db05dfc647d80 100644
 --- a/omnigent/server/routes/host_tunnel.py
 +++ b/omnigent/server/routes/host_tunnel.py
 @@ -79,6 +79,7 @@ from omnigent.host.frames import (
@@ -1114,7 +1114,7 @@ index 54934c6d829ea64e3732fce6a380f635060c3e41..3942ba0f20bb0fcd319c0ebd87cee4cc
      HostRecoverSessionsFrame,
      HostRefreshHarnessesResultFrame,
      HostRemoveWorktreeResultFrame,
-@@ -1431,6 +1432,11 @@ async def _receive_loop(
+@@ -1434,6 +1435,11 @@ async def _receive_loop(
              if tools_future is not None and not tools_future.done():
                  tools_future.set_result(frame)
              continue
@@ -1139,10 +1139,10 @@ index 766a1d857ffb58cb0851fd91340e28919d351d5e..2e1675fe945e25c4989ad87a0b39bfe5
          )
          try:
 diff --git a/omnigent/server/routes/sessions/routes_core.py b/omnigent/server/routes/sessions/routes_core.py
-index 3211d4f6cbe0be5a51db9fb34630997a83e73ad6..055e57fed4cae34c1aa4c0d9ae9769c5bde698a3 100644
+index 1a7209a71d5820620685f6918e2807e8b93735cd..05b793affaed810f6c237282b4803a26207b65f4 100644
 --- a/omnigent/server/routes/sessions/routes_core.py
 +++ b/omnigent/server/routes/sessions/routes_core.py
-@@ -1778,6 +1778,7 @@ def register_core_routes(
+@@ -1815,6 +1815,7 @@ def register_core_routes(
                  ),
                  # The session had no runner bound, so nothing is superseded.
                  superseded_runner_ids=(),
@@ -1151,7 +1151,7 @@ index 3211d4f6cbe0be5a51db9fb34630997a83e73ad6..055e57fed4cae34c1aa4c0d9ae9769c5
          )
          launch_timeout_s = resolve_launch_timeout_s()
 diff --git a/omnigent/server/schemas.py b/omnigent/server/schemas.py
-index fc54ee21430e43e696f69a4d0829e99bea36843f..317edabdd044a60f860a72490301bb550997284c 100644
+index 1530f59bdc82c7c355125b8c8e9db0e905850a82..2dd1b4a9cc8e06009baec9685f8584a74bcc7c43 100644
 --- a/omnigent/server/schemas.py
 +++ b/omnigent/server/schemas.py
 @@ -1787,6 +1787,13 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
@@ -1185,7 +1185,7 @@ index fc54ee21430e43e696f69a4d0829e99bea36843f..317edabdd044a60f860a72490301bb55
      :param share_workspace_files: Whether the owner opted into letting
          view-level collaborators browse the workspace (Files/Changes/GitHub
          surfaces). ``False`` by default — read grants share the conversation
-@@ -2669,6 +2679,7 @@ class SessionResponse(BaseModel):
+@@ -2674,6 +2684,7 @@ class SessionResponse(BaseModel):
      harness: str | None = None
      permission_mode: str | None = None
      model_override: str | None = None
@@ -1194,10 +1194,10 @@ index fc54ee21430e43e696f69a4d0829e99bea36843f..317edabdd044a60f860a72490301bb55
      subagent_routing_override: str | None = None
      share_workspace_files: bool = False
 diff --git a/omnigent/stores/conversation_store/__init__.py b/omnigent/stores/conversation_store/__init__.py
-index 1a17bd743e6d401c657008a80ba050754c1bb9c4..e9a6f5bcaacafedab515766f6322f91a48060016 100644
+index b95d6be5587d122e0307a43e9c8bc15677c0b8a2..722737583dcfcf309224abd36a27830360df20cb 100644
 --- a/omnigent/stores/conversation_store/__init__.py
 +++ b/omnigent/stores/conversation_store/__init__.py
-@@ -823,6 +823,7 @@ class ConversationStore(ABC):
+@@ -890,6 +890,7 @@ class ConversationStore(ABC):
          subagent_routing_override: str | None = None,
          harness_override: str | None = None,
          side_chat_parent_id: str | None = None,
@@ -1205,7 +1205,7 @@ index 1a17bd743e6d401c657008a80ba050754c1bb9c4..e9a6f5bcaacafedab515766f6322f91a
      ) -> Conversation:
          """
          Create a new conversation. Generates a unique
-@@ -888,6 +889,7 @@ class ConversationStore(ABC):
+@@ -955,6 +956,7 @@ class ConversationStore(ABC):
          :param side_chat_parent_id: The session whose Workspace rail lists this
              conversation as a side chat, e.g. ``"conv_abc123"``; ``None`` for
              anything else.
@@ -1214,7 +1214,7 @@ index 1a17bd743e6d401c657008a80ba050754c1bb9c4..e9a6f5bcaacafedab515766f6322f91a
          :raises NameAlreadyExistsError: If
              ``parent_conversation_id`` is not ``None`` and a
 diff --git a/omnigent/stores/conversation_store/overrides.py b/omnigent/stores/conversation_store/overrides.py
-index 8c7650ac94f75c216c5793fecceb612c26ab5f41..c285cea491b905e0a20e33bbc0f591474363159d 100644
+index eaead5fcfe7fcc648f381465cceb195eb58844ad..4dd832810b916121b088b78d6bc87e6491dd9e45 100644
 --- a/omnigent/stores/conversation_store/overrides.py
 +++ b/omnigent/stores/conversation_store/overrides.py
 @@ -18,6 +18,9 @@ _SESSION_OVERRIDE_KEYS = (
@@ -1228,10 +1228,10 @@ index 8c7650ac94f75c216c5793fecceb612c26ab5f41..c285cea491b905e0a20e33bbc0f59147
      # with view-level collaborators; absent (SQL NULL blob key) otherwise.
      "share_workspace_files",
 diff --git a/omnigent/stores/conversation_store/sqlalchemy_store.py b/omnigent/stores/conversation_store/sqlalchemy_store.py
-index 21f2c9bb491287696eb1c71900d6bc7bb9ae70ae..6c30496cdb42b2ddafcb43c7f79b435374697344 100644
+index 9e5821dd01f94ec1e215d0106b48cae1520e8ddd..fc0150536da7dcfd6f8d54bffdbf86d1a5e6665d 100644
 --- a/omnigent/stores/conversation_store/sqlalchemy_store.py
 +++ b/omnigent/stores/conversation_store/sqlalchemy_store.py
-@@ -417,6 +417,7 @@ def _to_conversation(
+@@ -425,6 +425,7 @@ def _to_conversation(
          cost_control_mode_override=overrides["cost_control_mode_override"],
          subagent_routing_override=overrides["subagent_routing_override"],
          harness_override=overrides["harness_override"],
@@ -1239,7 +1239,7 @@ index 21f2c9bb491287696eb1c71900d6bc7bb9ae70ae..6c30496cdb42b2ddafcb43c7f79b4353
          # Stored as ``"on"`` / absent; surfaced as a plain bool on the entity.
          share_workspace_files=overrides["share_workspace_files"] == "on",
          sub_agent_name=meta.sub_agent_name if meta else None,
-@@ -1565,6 +1566,7 @@ class SqlAlchemyConversationStore(ConversationStore):
+@@ -1576,6 +1577,7 @@ class SqlAlchemyConversationStore(ConversationStore):
          subagent_routing_override: str | None = None,
          harness_override: str | None = None,
          side_chat_parent_id: str | None = None,
@@ -1247,7 +1247,7 @@ index 21f2c9bb491287696eb1c71900d6bc7bb9ae70ae..6c30496cdb42b2ddafcb43c7f79b4353
      ) -> Conversation:
          """
          Create a new conversation in the database.
-@@ -1645,6 +1647,7 @@ class SqlAlchemyConversationStore(ConversationStore):
+@@ -1656,6 +1658,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                  "cost_control_mode_override": cost_control_mode_override,
                  "subagent_routing_override": subagent_routing_override,
                  "harness_override": harness_override,
@@ -1255,7 +1255,7 @@ index 21f2c9bb491287696eb1c71900d6bc7bb9ae70ae..6c30496cdb42b2ddafcb43c7f79b4353
              }
          )
          prepared_labels = _prepare_label_updates(labels) if labels else {}
-@@ -7895,6 +7898,9 @@ class SqlAlchemyConversationStore(ConversationStore):
+@@ -8218,6 +8221,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                          if continue_source
                          else {}
                      ),
@@ -1266,10 +1266,10 @@ index 21f2c9bb491287696eb1c71900d6bc7bb9ae70ae..6c30496cdb42b2ddafcb43c7f79b4353
              )
              new_conv_values: dict[str, Any] = {
 diff --git a/openapi.json b/openapi.json
-index ed05ad21b46d36ca93a2154ac6a55a66c28aee19..2a0907d7bf632254046150af1157695bfd57a103 100644
+index ff94f2ad08ac360a238ba972b185616029a47b6f..fec71ae5ed743b47c8dbe4ea62192e725387d991 100644
 --- a/openapi.json
 +++ b/openapi.json
-@@ -4612,6 +4612,62 @@
+@@ -4630,6 +4630,62 @@
          "title": "HostModelOptionsResponse",
          "type": "object"
        },
@@ -1332,7 +1332,7 @@ index ed05ad21b46d36ca93a2154ac6a55a66c28aee19..2a0907d7bf632254046150af1157695b
        "ImportFailureRef": {
          "description": "One session that could not be imported, with a user-facing reason.\n\n`external_session_id` / `source` name the source session when known (a\nhost that reports only a count leaves them `None`); `reason` explains the\nfailure so the UI can show it instead of an anonymous \"N failed\". Also the\nshape of each `{\"event\": \"failed\", ...}` line on the stream endpoint.",
          "properties": {
-@@ -7359,6 +7415,18 @@
+@@ -7377,6 +7433,18 @@
              "default": null,
              "title": "Project Identity Id"
            },
@@ -1351,7 +1351,7 @@ index ed05ad21b46d36ca93a2154ac6a55a66c28aee19..2a0907d7bf632254046150af1157695b
            "reasoning_effort": {
              "anyOf": [
                {
-@@ -10435,6 +10503,18 @@
+@@ -10458,6 +10526,18 @@
              "default": null,
              "title": "Project Identity Id"
            },
@@ -1370,7 +1370,7 @@ index ed05ad21b46d36ca93a2154ac6a55a66c28aee19..2a0907d7bf632254046150af1157695b
            "reasoning_effort": {
              "anyOf": [
                {
-@@ -14097,6 +14177,18 @@
+@@ -14138,6 +14218,18 @@
              ],
              "title": "Project Id"
            },
@@ -1389,7 +1389,7 @@ index ed05ad21b46d36ca93a2154ac6a55a66c28aee19..2a0907d7bf632254046150af1157695b
            "reasoning_effort": {
              "anyOf": [
                {
-@@ -20810,6 +20902,59 @@
+@@ -21040,6 +21132,59 @@
          ]
        }
      },
@@ -1450,10 +1450,10 @@ index ed05ad21b46d36ca93a2154ac6a55a66c28aee19..2a0907d7bf632254046150af1157695b
        "post": {
          "description": "Clone a git repository into a new directory on a host.\n\nUsed by the New project dialog to check out the project's repository\nbefore the project is saved. Owner-scoped like the directory routes.\nThe host refuses to clone into an existing path.\n\n**Parameters**\n\n- `body` \u2014 The clone URL, optional branch, and destination path.\n\n**Returns:** `{\"object\": \"repository\", \"path\": \"<checkout abs path>\"}`.\n\n**Raises**\n\n- `HTTPException` \u2014 404 if host not found, 403 if not owned by the caller, 400 on invalid input, 409 when the destination exists or the host predates clone support, 504 on clone timeout, 502 on clone failure or lost contact.",
 diff --git a/tests/harnesses/claude_native/test_claude_native_bridge.py b/tests/harnesses/claude_native/test_claude_native_bridge.py
-index e5089a07af3dce8b7121e0c02866672e4821dd04..9d9f8b09d5b977009c1c552aa4485ed20c1d574b 100644
+index d9721335d2e466b41860a700d506b75fba92429a..d046f1a803e35f2e00f9e276049c972552943230 100644
 --- a/tests/harnesses/claude_native/test_claude_native_bridge.py
 +++ b/tests/harnesses/claude_native/test_claude_native_bridge.py
-@@ -52,6 +52,7 @@ from omnigent.harnesses.claude_native.bridge import (
+@@ -54,6 +54,7 @@ from omnigent.harnesses.claude_native.bridge import (
      apply_claude_launch_mcp_policy,
      augment_claude_args,
      claude_global_config_path,
@@ -1461,7 +1461,7 @@ index e5089a07af3dce8b7121e0c02866672e4821dd04..9d9f8b09d5b977009c1c552aa4485ed2
      count_hook_events,
      display_cost_approval_popup,
      ensure_claude_workspace_trusted,
-@@ -11336,6 +11337,24 @@ def test_absolute_claude_config_paths_do_not_require_process_cwd(
+@@ -11508,6 +11509,24 @@ def test_absolute_claude_config_paths_do_not_require_process_cwd(
      assert claude_user_settings_path(env=env) == config_dir / "settings.json"
  
  
@@ -1487,7 +1487,7 @@ index e5089a07af3dce8b7121e0c02866672e4821dd04..9d9f8b09d5b977009c1c552aa4485ed2
      tmp_path: Path,
      monkeypatch: pytest.MonkeyPatch,
 diff --git a/tests/host/test_frames.py b/tests/host/test_frames.py
-index 17f09549904ca1998c1b40eb5e25fd23860f5b6a..0da95fb8db86129672d6607ccb66b7eb0ed23462 100644
+index d44925bfcc2ad2ef0dd9462b05c69d7556884492..2df63dfa74bf3c46e4e42db6db4c78fb12cf7f1d 100644
 --- a/tests/host/test_frames.py
 +++ b/tests/host/test_frames.py
 @@ -62,6 +62,8 @@ from omnigent.host.frames import (
@@ -1737,10 +1737,10 @@ index b81d0d09b151b6d414bfbe12543f8fd57eb299cf..c2fbbd281502e67f007528d60c4f9cbe
 +    with pytest.raises(OmnigentError, match="not logged in"):
 +        _runner_account_env(frame)
 diff --git a/tests/runner/test_app_claude_native_launch_args.py b/tests/runner/test_app_claude_native_launch_args.py
-index 56c718bb7e4bf631eeec84ca3bf933588c77ea35..9fbcbd8c98b0fa4617abefdec7dec0381f8760f6 100644
+index 49d62ab3f186e0a1a6265d1b7253f5d94dfb5507..f33241ffe95dd329440051a7c7241be0d99ee8e7 100644
 --- a/tests/runner/test_app_claude_native_launch_args.py
 +++ b/tests/runner/test_app_claude_native_launch_args.py
-@@ -1731,6 +1731,70 @@ async def test_auto_create_claude_terminal_logs_stage_timings(
+@@ -1965,6 +1965,70 @@ async def test_auto_create_claude_terminal_logs_stage_timings(
      ) - len(stages)
  
  
@@ -1812,10 +1812,10 @@ index 56c718bb7e4bf631eeec84ca3bf933588c77ea35..9fbcbd8c98b0fa4617abefdec7dec038
      "subagent_started,turn_started",
      [(True, True), (True, False), (False, True), (False, False)],
 diff --git a/tests/server/integration/test_session_host_launch.py b/tests/server/integration/test_session_host_launch.py
-index 426ae456b792cc36d6637598f40716aec094e84f..54fec20857b14d07a43adee65d6bda33a4157417 100644
+index 89664de5169e572dc78a7b2f17951818a5320475..c66f50a78c4dbea677d867007781ee88fa02e938 100644
 --- a/tests/server/integration/test_session_host_launch.py
 +++ b/tests/server/integration/test_session_host_launch.py
-@@ -38,6 +38,7 @@ from omnigent.entities import Conversation, MessageData, NewConversationItem
+@@ -39,6 +39,7 @@ from omnigent.entities import Conversation, MessageData, NewConversationItem
  from omnigent.entities.scheduled_task import ScheduledRunLogContext
  from omnigent.host.connect import HostProcess
  from omnigent.host.frames import (
@@ -1823,15 +1823,10 @@ index 426ae456b792cc36d6637598f40716aec094e84f..54fec20857b14d07a43adee65d6bda33
      HARNESS_NOT_CONFIGURED_ERROR_CODE,
      WORKSPACE_MISSING_ERROR_CODE,
      HostHarnessReadinessFrame,
-@@ -231,13 +232,18 @@ async def test_host_notifications_survive_recovery_retirement(
- 
- 
- async def _connect_host(
--    app: FastAPI, host_id: str = _HOST_ID, *, name: str = "laptop"
-+    app: FastAPI,
-+    host_id: str = _HOST_ID,
-+    *,
-+    name: str = "laptop",
+@@ -238,12 +239,14 @@ async def _connect_host(
+     *,
+     name: str = "laptop",
+     recover_interrupted_sessions: bool = False,
 +    capabilities: list[str] | None = None,
  ) -> ApplicationCommunicator:
      """Connect a mock host over the WebSocket tunnel and wait for it
@@ -1843,21 +1838,15 @@ index 426ae456b792cc36d6637598f40716aec094e84f..54fec20857b14d07a43adee65d6bda33
      :returns: The connected ASGI communicator, ready to exchange frames.
      """
      path = f"/v1/hosts/{host_id}/tunnel"
-@@ -247,7 +253,12 @@ async def _connect_host(
-     assert accepted["type"] == "websocket.accept"
- 
-     hello = encode_host_frame(
--        HostHelloFrame(version="0.1.0-test", frame_protocol_version=1, name=name)
-+        HostHelloFrame(
-+            version="0.1.0-test",
-+            frame_protocol_version=1,
-+            name=name,
+@@ -258,6 +261,7 @@ async def _connect_host(
+             frame_protocol_version=1,
+             name=name,
+             recover_interrupted_sessions=recover_interrupted_sessions,
 +            capabilities=capabilities or [],
-+        )
+         )
      )
      await comm.send_input({"type": "websocket.receive", "text": hello})
-     registry = app.state.host_registry
-@@ -547,6 +558,72 @@ async def test_inline_launch_binds_runner_and_returns_host(
+@@ -558,6 +562,72 @@ async def test_inline_launch_binds_runner_and_returns_host(
      assert conv.workspace == _WORKSPACE
  
  

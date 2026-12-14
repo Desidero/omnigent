@@ -41,12 +41,12 @@ Signed-off-by: Desidero <desidero@gmail.com>
  omnigent/inner/codex_executor.py              |   8 +-
  omnigent/process_logging.py                   |   3 +
  omnigent/runtime/telemetry.py                 |  87 ++++++-
- omnigent/server/app.py                        |   2 +
- tests/runtime/test_telemetry.py               | 226 +++++++++++++++++-
+ omnigent/server/app.py                        |   3 +
+ tests/runtime/test_telemetry.py               | 233 +++++++++++++++++-
  tests/server/test_audit_logging_middleware.py |  23 ++
  tests/test_debug_logging.py                   |  20 ++
  tests/test_process_logging.py                 |  16 ++
- 12 files changed, 437 insertions(+), 36 deletions(-)
+ 12 files changed, 445 insertions(+), 36 deletions(-)
 
 diff --git a/designs/OBSERVABILITY.md b/designs/OBSERVABILITY.md
 index 6907e682d38e4541e91b307b3aec863210f273ab..d522f48457bb30dee0131b3596991fe31ecef93b 100644
@@ -197,10 +197,10 @@ index 9e7ce670f7b524729bf2894e66a32f41078b0ae1..978ecab449730d7f73d8c051585dd0d2
          "turn_id": getattr(record, "turn_id", None),
          "source": source,
 diff --git a/omnigent/host/connect.py b/omnigent/host/connect.py
-index 76d0b6a3c74f69396e4ecc5924e4c877f66da510..cecfdcd74132761e6e50279bd77233c34bee88da 100644
+index d5d09289bf5a8e99f5142690748644601bfa14f6..4ce94967e1f1a1de2539fbb8e07e0a52a9875c95 100644
 --- a/omnigent/host/connect.py
 +++ b/omnigent/host/connect.py
-@@ -7558,15 +7558,6 @@ def _serve_host_until_exit(
+@@ -7564,15 +7564,6 @@ def _serve_host_until_exit(
      :returns: Whether the daemon exited because it lost its registry record.
      """
      from omnigent.host import crash_reporting
@@ -216,7 +216,7 @@ index 76d0b6a3c74f69396e4ecc5924e4c877f66da510..cecfdcd74132761e6e50279bd77233c3
      from omnigent.host.identity import export_configured_slice_key, host_config_path
  
      path = host_config_path(config_path)
-@@ -7583,6 +7574,19 @@ def _serve_host_until_exit(
+@@ -7589,6 +7580,19 @@ def _serve_host_until_exit(
          )
          raise SystemExit(HOST_FATAL_EXIT_CODE) from None
      crash_reporting.set_host_exit_context(host_id=identity.host_id)
@@ -237,7 +237,7 @@ index 76d0b6a3c74f69396e4ecc5924e4c877f66da510..cecfdcd74132761e6e50279bd77233c3
      if not path.exists():
          _print_host_status(f"Auto-generated {path} ({identity.host_id}, name: {identity.name})")
 diff --git a/omnigent/inner/codex_executor.py b/omnigent/inner/codex_executor.py
-index 9106d63a9d95061c98c3940548f4339af1c13c85..cac93910b0c11a0a17f01a6768a10ac3dae63a49 100644
+index d6d4ecc98a7761d8164e47fd25e542619da3a503..5470389d7b9a753de00873caceb1417a32f00ac5 100644
 --- a/omnigent/inner/codex_executor.py
 +++ b/omnigent/inner/codex_executor.py
 @@ -76,6 +76,7 @@ from omnigent.models.model_override import is_databricks_model_id
@@ -436,10 +436,10 @@ index 10908eca04ecba4f9f68f11b79921fa13f253e2c..de6f22ae5a8ade49b7ad29ad85fc4691
 +        _capture_user,
      )
 diff --git a/omnigent/server/app.py b/omnigent/server/app.py
-index 4c84f29e04f7ba9a89f001121d8854566a4edfba..3acf5e4bd31e93e1d115e080f51db1dfd7bf3986 100644
+index c50292b91f19b4aa9cb8c707293712c7dd638807..a4ed79be6304f7aab06b3b723615130eb20593f4 100644
 --- a/omnigent/server/app.py
 +++ b/omnigent/server/app.py
-@@ -48,6 +48,7 @@ from omnigent.debug_logging import (
+@@ -49,6 +49,7 @@ from omnigent.debug_logging import (
      add_audit_attrs,
      audit_event_logger,
      current_request_audit_attrs,
@@ -447,16 +447,24 @@ index 4c84f29e04f7ba9a89f001121d8854566a4edfba..3acf5e4bd31e93e1d115e080f51db1df
      debug_event,
      debug_sink_enabled,
      reset_request_audit_attrs,
-@@ -3744,6 +3745,7 @@ def create_app(
+@@ -103,6 +104,7 @@ from omnigent.runtime import (
+     set_runner_router,
+     set_runner_ws_factory,
+ )
++from omnigent.runtime import telemetry as runtime_telemetry
+ from omnigent.runtime.agent_cache import AgentCache
+ from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+ from omnigent.server import (
+@@ -1168,6 +1170,7 @@ class _HttpMetricsMiddleware:
              )
          except Exception:  # noqa: BLE001 — attribution is best-effort
              set_current_user_id(None)
-+        telemetry.set_request_user(current_user_id())
++        runtime_telemetry.set_request_user(current_user_id())
  
          # Resolve the operation + session id from the matched route up front so
          # the audit ``start`` event is named and records emitted while handling a
 diff --git a/tests/runtime/test_telemetry.py b/tests/runtime/test_telemetry.py
-index 331b5420f913b6af38e7cc781998182a6873ed16..bb13ab9a58017a8c1b6152eb2cb472ff7c00cad3 100644
+index 331b5420f913b6af38e7cc781998182a6873ed16..3d8fc7e40ac91c51b56b41fbec471e19aee8ef5d 100644
 --- a/tests/runtime/test_telemetry.py
 +++ b/tests/runtime/test_telemetry.py
 @@ -11,6 +11,7 @@ from __future__ import annotations
@@ -484,11 +492,9 @@ index 331b5420f913b6af38e7cc781998182a6873ed16..bb13ab9a58017a8c1b6152eb2cb472ff
 +
 +
 +def test_init_resource_carries_host_id_from_env(
-     monkeypatch: pytest.MonkeyPatch,
- ) -> None:
-     """
--    ``init`` reads ``OMNIGENT_OTEL_CAPTURE_CONTENT`` each call
--    so operators can toggle it after restart.
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    """
 +    A host id placed in ``OTEL_RESOURCE_ATTRIBUTES`` before ``init`` lands on
 +    the provider's resource next to the service name, as the host daemon does
 +    for itself and the runners it spawns.
@@ -516,9 +522,11 @@ index 331b5420f913b6af38e7cc781998182a6873ed16..bb13ab9a58017a8c1b6152eb2cb472ff
 +
 +
 +def test_init_reads_capture_flags(
-+    monkeypatch: pytest.MonkeyPatch,
-+) -> None:
-+    """
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     """
+-    ``init`` reads ``OMNIGENT_OTEL_CAPTURE_CONTENT`` each call
+-    so operators can toggle it after restart.
 +    ``init`` reads ``OMNIGENT_OTEL_CAPTURE_CONTENT`` and
 +    ``OMNIGENT_OTEL_CAPTURE_USER`` each call so operators can toggle
 +    them after restart.
@@ -542,7 +550,7 @@ index 331b5420f913b6af38e7cc781998182a6873ed16..bb13ab9a58017a8c1b6152eb2cb472ff
  
  
  def test_init_disabled_by_default_is_noop(
-@@ -900,6 +947,179 @@ def test_active_skill_processor_stamps_spans_while_active() -> None:
+@@ -900,6 +947,186 @@ def test_active_skill_processor_stamps_spans_while_active() -> None:
      assert telemetry._active_skill_var.get() is None
  
  
@@ -655,10 +663,10 @@ index 331b5420f913b6af38e7cc781998182a6873ed16..bb13ab9a58017a8c1b6152eb2cb472ff
 +    The SERVER span and its children carry ``enduser.id`` once the gate is on.
 +
 +    The FastAPI server span starts before the app's own HTTP middleware runs,
-+    so the processor's ``on_start`` misses it; ``set_request_user`` from that
-+    middleware stamps it, and the user it binds covers the children. The
-+    middleware is registered after ``instrument_fastapi_app``, as the server
-+    app factory does, which pins that the server span is still current there.
++    so the processor's ``on_start`` misses it; the server's request middleware
++    stamps it, and the user it binds covers the children. The middleware is
++    added after ``instrument_fastapi_app``, as the server app factory does,
++    which pins that the server span is still current there.
 +
 +    :param in_memory_exporter: In-memory span exporter fixture.
 +    :param monkeypatch: Pytest monkeypatch fixture.
@@ -668,7 +676,12 @@ index 331b5420f913b6af38e7cc781998182a6873ed16..bb13ab9a58017a8c1b6152eb2cb472ff
 +    from starlette.requests import Request
 +    from starlette.testclient import TestClient
 +
-+    from omnigent.debug_logging import USER_ID_ENV_VAR, current_user_id, set_current_user_id
++    from omnigent.debug_logging import USER_ID_ENV_VAR
++    from omnigent.server.app import _HttpMetricsMiddleware
++    from omnigent.server.performance_metrics import (
++        ServerMetricsOtelPublisher,
++        ServerPerformanceMetrics,
++    )
 +
 +    monkeypatch.delenv(USER_ID_ENV_VAR, raising=False)
 +    monkeypatch.setenv("OMNIGENT_OTEL_FASTAPI_INSTRUMENTATION", "true")
@@ -677,14 +690,16 @@ index 331b5420f913b6af38e7cc781998182a6873ed16..bb13ab9a58017a8c1b6152eb2cb472ff
 +    app = FastAPI()
 +    telemetry.instrument_fastapi_app(app)
 +
-+    @app.middleware("http")
-+    async def _bind_user(request: Request, call_next: Any) -> Any:
-+        set_current_user_id(request.headers.get("x-forwarded-email"))
-+        telemetry.set_request_user(current_user_id())
-+        try:
-+            return await call_next(request)
-+        finally:
-+            set_current_user_id(None)
++    class _HeaderAuth:
++        def get_user_id(self, request: Request) -> str | None:
++            return request.headers.get("x-forwarded-email")
++
++    app.add_middleware(
++        _HttpMetricsMiddleware,
++        metrics=ServerPerformanceMetrics(),
++        otel=ServerMetricsOtelPublisher(),
++        auth_provider=_HeaderAuth(),
++    )
 +
 +    @app.get("/v1/sessions/{session_id}/ping")
 +    def ping(session_id: str) -> dict[str, bool]:

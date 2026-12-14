@@ -1,7 +1,7 @@
 # databricks-sandbox-bearer-refresh
 
 Needs: databricks-token-refresh
-Covers: 5dfb1f5552b7082d
+Covers: 4326f2b04a3ddb67
 
 A Databricks Sandbox behind the Databricks Apps OAuth proxy keeps working after
 it idles. Its proxy bearer (the owner's hour-long OAuth token) was renewed only

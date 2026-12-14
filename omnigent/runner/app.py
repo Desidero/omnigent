@@ -115,12 +115,19 @@ from omnigent.runner.background_titles import (
 )
 from omnigent.runner.background_titles.service import BACKGROUND_TITLE_MAX_PROMPT_CHARS
 from omnigent.runner.background_work_reports import BackgroundWorkReporter
+from omnigent.runner.bounded_queue import (
+    EVENT_QUEUE_CAP,
+    bounded_put,
+    forget_bounded_queue_drops,
+    retire_bounded_queue,
+)
 from omnigent.runner.chrome_browser import register_chrome_browser_routes
 from omnigent.runner.codex.goal import CodexGoalRunner
 from omnigent.runner.journal_tools import (
     answer_arrives_as_message,
     cancel_session_questions,
-    invalidate_server_workflow_flag,
+    invalidate_server_features,
+    server_session_triggers_enabled,
     server_workflows_enabled,
 )
 from omnigent.runner.launch_failure import (
@@ -1645,7 +1652,7 @@ def create_runner_app(
     # snapshot and updated by ``effort_change``. In-process harnesses learn the
     # effort only from the forwarded turn body, which is built field by field.
     _session_reasoning_effort: dict[str, str] = {}
-    _session_skills_cache: dict[str, tuple[float, list[SkillSpec], bool]] = {}
+    _session_skills_cache: dict[str, tuple[float, list[SkillSpec], bool, bool]] = {}
     _session_workspace_cache: dict[str, str | None] = {}  # session_id → workspace path
     _session_cursor_model_names: dict[str, dict[str, str]] = {}
     _session_claude_launch_configs: dict[str, ClaudeNativeUcodeConfig | None] = {}
@@ -1913,6 +1920,7 @@ def create_runner_app(
 
     _session_inboxes = _session_inboxes_ref
     _session_async_tasks: dict[str, dict[str, tuple[asyncio.Task[str], asyncio.Event]]] = {}
+    app.state.session_async_tasks = _session_async_tasks
 
     def _native_pane_shows_live_work(
         terminals: Any, session_id: str, terminal_name: str, *, include_pane_activity: bool = True
@@ -1973,7 +1981,13 @@ def create_runner_app(
         for session_id in list(_undelivered_input_reports):
             queue = _session_event_queues.get(session_id)
             if queue is not None:
-                queue.put_nowait(_INPUT_REPORTS_READY)
+                bounded_put(
+                    queue,
+                    _INPUT_REPORTS_READY,
+                    cap=EVENT_QUEUE_CAP,
+                    what="event queue",
+                    session_id=session_id,
+                )
 
     def _record_native_pane_status(
         session_id: str, status: str, blocked_on: object = None, *, inferred: object = False
@@ -2189,6 +2203,7 @@ def create_runner_app(
     app.state.has_sandbox_work = lambda: _has_active_work(include_pane_activity=False)
 
     def _drain_session_streams() -> None:
+        # Close sentinels are plain puts: the cap must never drop one.
         for queue in list(_session_event_queues.values()):
             queue.put_nowait(None)
 
@@ -2209,7 +2224,9 @@ def create_runner_app(
         if queue is None:
             queue = asyncio.Queue()
             _session_event_queues[session_id] = queue
-        queue.put_nowait(event_body)
+        bounded_put(
+            queue, event_body, cap=EVENT_QUEUE_CAP, what="event queue", session_id=session_id
+        )
         if event_body.get("type") == "session.status":
             _status_value = event_body.get("status")
             if isinstance(_status_value, str):
@@ -3092,11 +3109,16 @@ def create_runner_app(
             body_sub_agent if isinstance(body_sub_agent, str) else None
         ):
             raise ValueError("session initialization envelope sub-agent mismatch")
-        return _load_envelope_session_init_context(
+        context = _load_envelope_session_init_context(
             envelope,
             session_id=session_id,
             agent_id=agent_id,
         )
+        from omnigent.runner.chrome_browser_agent_routing import apply_host_chrome_answer
+
+        # Validated: an off answer stops the watches and any action still setting up.
+        await apply_host_chrome_answer(server_client, envelope.chrome_browser_agent_tools)
+        return context
 
     async def _resolve_session_fs_registry(
         session_id: str,
@@ -3770,6 +3792,9 @@ def create_runner_app(
                             bundle_dir,
                             spec,
                             workflows_enabled=await server_workflows_enabled(server_client),
+                            session_triggers_enabled=await server_session_triggers_enabled(
+                                server_client
+                            ),
                         )
                     return dataclasses.replace(
                         ctx,
@@ -3835,6 +3860,9 @@ def create_runner_app(
                             bundle_dir,
                             spec,
                             workflows_enabled=await server_workflows_enabled(server_client),
+                            session_triggers_enabled=await server_session_triggers_enabled(
+                                server_client
+                            ),
                         )
                     # Preserve the inline arm's use of the outer spec_entry (not the
                     # locally-resolved spec) as agent_spec.
@@ -4318,7 +4346,13 @@ def create_runner_app(
                 try:
                     yield frame.encode("utf-8")
                 except (GeneratorExit, asyncio.CancelledError):
-                    queue.put_nowait(event)
+                    bounded_put(
+                        queue,
+                        event,
+                        cap=EVENT_QUEUE_CAP,
+                        what="event queue",
+                        session_id=session_id,
+                    )
                     return
             yield b"data: [DONE]\n\n"
 
@@ -4555,8 +4589,13 @@ def create_runner_app(
             _binding.relay.close()
         _session_histories.pop(session_id, None)
         _last_server_item_id.pop(session_id, None)
-        _session_event_queues.pop(session_id, None)
-        _session_inboxes.pop(session_id, None)
+        if torn_down_event_queue := _session_event_queues.pop(session_id, None):
+            # A suspended event stream may still re-put its event on cancellation.
+            retire_bounded_queue(torn_down_event_queue)
+        if torn_down_inbox := _session_inboxes.pop(session_id, None):
+            # Late async-tool cancellations still hold this queue and report into it.
+            retire_bounded_queue(torn_down_inbox)
+        forget_bounded_queue_drops(session_id)
         _subagent_recovery_done.discard(session_id)
         _subagent_recovery_locks.pop(session_id, None)
         _subagent_wake_pending.discard(session_id)
@@ -4822,7 +4861,7 @@ def create_runner_app(
         )
 
     codex_goal_runner = CodexGoalRunner(
-        bridge_state_for_session=_codex_native_bridge_state_for_session,
+        bridge_state_and_dir_for_session=_codex_native_bridge_state_and_dir_for_session,
         client_safe_error_detail=_client_safe_error_detail,
         logger=_logger,
         bridge_is_inactive=_codex_goal_bridge_is_inactive,
@@ -6236,6 +6275,14 @@ def create_runner_app(
                 session_labels.get(BRIDGE_ID_LABEL_KEY) or session_id
             )
 
+        from omnigent.runner.chrome_browser_agent import HOST_CHROME_BROWSER_TOOLS
+        from omnigent.runner.chrome_browser_agent_routing import host_chrome_browser_enabled
+
+        host_chrome = await host_chrome_browser_enabled(
+            server_client,
+            _unwrap_spec_entry(spec_entry),
+            harness=_session_harness_name(session_id),
+        )
         # Same agent and no bridge hint to check against: skip the lookup that
         # would cost a server round trip. This rests on a bridge id only ever
         # being reassigned alongside the agent (a native-harness-family
@@ -6248,6 +6295,7 @@ def create_runner_app(
             and current.spec_entry is spec_entry
             and current.workflows_enabled == workflows_enabled
             and current.routing_available == routing_stamp()
+            and current.host_chrome == host_chrome
             and known_bridge_dir is None
         ):
             return
@@ -6271,6 +6319,7 @@ def create_runner_app(
             and current.spec_entry is spec_entry
             and current.workflows_enabled == workflows_enabled
             and current.routing_available == routing_stamp()
+            and current.host_chrome == host_chrome
             and current.bridge_dir == bridge_dir
         ):
             return
@@ -6294,6 +6343,7 @@ def create_runner_app(
             session_id=session_id,
             server_client=server_client,
             session_labels=session_labels,
+            host_chrome_tools=HOST_CHROME_BROWSER_TOOLS if host_chrome else None,
         )
         # Only the runner's built-ins can receive native memory permissions.
         managed_memory_tools = MEMORY_TOOL_NAMES.intersection(s["name"] for s in relay_schemas)
@@ -6315,6 +6365,7 @@ def create_runner_app(
                 and current.spec_entry is spec_entry
                 and current.workflows_enabled == workflows_enabled
                 and current.routing_available == routing_stamp()
+                and current.host_chrome == host_chrome
                 and current.bridge_dir == bridge_dir
             ):
                 return
@@ -6465,6 +6516,7 @@ def create_runner_app(
             bridge_dir=bridge_dir,
             workflows_enabled=workflows_enabled,
             routing_available=relay_routing,
+            host_chrome=host_chrome,
         )
         # Close last: the new advertisement is already written, and
         # ClaudeNativeToolRelay.close only unlinks a tool_relay.json that
@@ -6968,19 +7020,11 @@ def create_runner_app(
             _session_tool_schemas.get(conv) or [],
             enabled=await server_workflows_enabled(server_client),
         )
-        # Request-driven harnesses should not advertise browser tools when no
-        # renderer is subscribed. Native harnesses ignore this per-turn list
-        # and keep their session-scoped relay surface; their calls still use
-        # the prompt no-renderer failure below. An absent hint from an older
-        # server preserves the previous advertised surface. Only the spec
-        # surface is filtered; request-supplied tools remain caller-owned.
-        if msg_body.get("browser_renderer_available") is False:
-            from omnigent.runner.tool_dispatch import strip_browser_tool_schemas
+        from omnigent.runner.tool_dispatch import shape_turn_browser_tools
 
-            _spec_tools = strip_browser_tool_schemas(_spec_tools)
-        from omnigent.tools.browser_agent_tools import filter_turn_browser_tools
-
-        _spec_tools = filter_turn_browser_tools(_spec_tools, msg_body)
+        _spec_tools = await shape_turn_browser_tools(
+            _spec_tools, msg_body, server_client=server_client, agent_spec=cached_spec
+        )
         _client_tools = cast(list[_JsonObject], msg_body.get("tools") or [])
         merged_tools = _merge_request_client_tools(_spec_tools, _client_tools)
         if merged_tools:
@@ -8459,6 +8503,13 @@ def create_runner_app(
                 if authorized_command is not None:
                     body["authorized_native_shell_command"] = authorized_command
         body_type = body.get("type") if isinstance(body, dict) else None
+        if isinstance(body, dict):
+            from omnigent.runner.chrome_browser_agent_routing import apply_host_chrome_answer
+            from omnigent.tools.browser_agent_tools import HOST_CHROME_AGENT_TOOLS_TURN_KEY
+
+            await apply_host_chrome_answer(
+                server_client, body.get(HOST_CHROME_AGENT_TOOLS_TURN_KEY)
+            )
         _logger.info(
             "post_session_events: conv=%s type=%s active=%s buffer_len=%d content_types=%s "
             "model_override=%s",
@@ -9297,6 +9348,11 @@ def create_runner_app(
                 return await _handle_claude_native_btw_dismiss(conversation_id)
             return Response(status_code=204)
 
+        if body_type == "run_in_background":
+            if _session_harness_name(conversation_id) == "claude-native":
+                return await _handle_claude_native_run_in_background(conversation_id)
+            return Response(status_code=204)
+
         if body_type == "codex_approval_mode_change":
             harness = _session_harness_name(conversation_id)
             if harness == "codex-native":
@@ -9575,10 +9631,15 @@ def create_runner_app(
 
     async def _resolve_session_skills(session_id: str) -> list[SkillSpec]:
         workflows_enabled = await server_workflows_enabled(server_client)
+        session_triggers_enabled = await server_session_triggers_enabled(server_client)
         cached = _session_skills_cache.get(session_id)
         if cached is not None:
-            expires_at, cached_skills, cached_workflows_enabled = cached
-            if time.monotonic() < expires_at and cached_workflows_enabled == workflows_enabled:
+            expires_at, cached_skills, cached_workflows_enabled, cached_triggers_enabled = cached
+            if (
+                time.monotonic() < expires_at
+                and cached_workflows_enabled == workflows_enabled
+                and cached_triggers_enabled == session_triggers_enabled
+            ):
                 return cached_skills
         entry = await _resolve_session_spec_entry(session_id)
         spec = _unwrap_resolved_spec(entry) if entry is not None else None
@@ -9607,11 +9668,13 @@ def create_runner_app(
             tuple(roots),
             _resolved_spec_workdir(entry),
             workflows_enabled=workflows_enabled,
+            session_triggers_enabled=session_triggers_enabled,
         )
         _session_skills_cache[session_id] = (
             time.monotonic() + _SESSION_SKILLS_CACHE_TTL_SECONDS,
             skills,
             workflows_enabled,
+            session_triggers_enabled,
         )
         return skills
 
@@ -9700,6 +9763,9 @@ def create_runner_app(
     )
     _codex_native_model_options = _native_controls.codex_native_model_options
     _handle_claude_native_btw_dismiss = _native_controls.handle_claude_native_btw_dismiss
+    _handle_claude_native_run_in_background = (
+        _native_controls.handle_claude_native_run_in_background
+    )
     _handle_claude_native_clear = _native_controls.handle_claude_native_clear
     _handle_claude_native_compact = _native_controls.handle_claude_native_compact
     _handle_claude_native_cost_popup = _native_controls.handle_claude_native_cost_popup
@@ -10214,7 +10280,16 @@ def create_runner_app(
 
     async def _catch_up_scan() -> None:
         global _server_accepts_inferred_status, _server_accepts_input_only_failures
-        invalidate_server_workflow_flag(server_client)
+        invalidate_server_features(server_client)
+        # A server that restarted with ``chrome_browser`` off stops the host-Chrome tab watches.
+        from omnigent.runner.chrome_browser_agent_routing import (
+            refresh_host_chrome_after_reconnect,
+        )
+
+        try:
+            await refresh_host_chrome_after_reconnect(server_client)
+        except Exception:
+            _logger.warning("Host Chrome refresh after reconnect failed", exc_info=True)
         # The new connection may reach an older server; it must accept inferred status
         # and input-only failures anew.
         _server_accepts_inferred_status = False

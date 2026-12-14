@@ -27,11 +27,11 @@ Signed-off-by: Desidero <desidero@gmail.com>
 ---
  omnigent/server/API.md                        |  35 ++++
  omnigent/server/routes/_errors.py             |  13 ++
- .../server/routes/sessions/routes_items.py    | 126 ++++++++++++--
+ .../server/routes/sessions/routes_items.py    | 130 ++++++++++++--
  openapi.json                                  |  66 +++++++
  .../integration/test_sessions_endpoints.py    | 162 ++++++++++++++++++
  .../routes/test_session_items_preview.py      |  34 ++++
- 6 files changed, 426 insertions(+), 10 deletions(-)
+ 6 files changed, 429 insertions(+), 11 deletions(-)
  create mode 100644 tests/server/routes/test_session_items_preview.py
 
 diff --git a/omnigent/server/API.md b/omnigent/server/API.md
@@ -112,7 +112,7 @@ index 51a134f0f91e96a052d39bbc63de752953c57208..5b1e89b9b859327eacab5c74322abfee
      400: {
          "model": ErrorResponse,
 diff --git a/omnigent/server/routes/sessions/routes_items.py b/omnigent/server/routes/sessions/routes_items.py
-index 3386014ef549f8d6c21b80f405fc4620c8d4d388..ea51586e229dc04c2932f2707cbbe0d3b00e6bb7 100644
+index 0334d97b1a56d772e8066973f966e8b73191af12..1ee5179774d9f9ce2116327974d9a933142fb084 100644
 --- a/omnigent/server/routes/sessions/routes_items.py
 +++ b/omnigent/server/routes/sessions/routes_items.py
 @@ -5,6 +5,7 @@ from __future__ import annotations
@@ -123,17 +123,17 @@ index 3386014ef549f8d6c21b80f405fc4620c8d4d388..ea51586e229dc04c2932f2707cbbe0d3
  
  from fastapi import (
      APIRouter,
-@@ -47,7 +48,9 @@ from omnigent.server.routes._auth_helpers import (
+@@ -51,7 +52,9 @@ from omnigent.server.routes._auth_helpers import (
  from omnigent.server.routes._errors import (
      STALE_CURSOR_RESPONSE,
  )
 +from omnigent.server.routes._errors import item_not_found as _item_not_found
  from omnigent.server.routes._errors import session_not_found as _session_not_found
 +from omnigent.server.routes._gzip_route import GZipFileContentRoute
+ from omnigent.server.routes._json_response import json_model_response
  from omnigent.server.routes._sessions.common import (
      _session_status_cache,
-     get_server_runner_router,
-@@ -63,12 +66,17 @@ from omnigent.server.schemas import (
+@@ -68,12 +71,17 @@ from omnigent.server.schemas import (
      AgentCostList,
      ChildSessionList,
      PaginatedList,
@@ -152,7 +152,7 @@ index 3386014ef549f8d6c21b80f405fc4620c8d4d388..ea51586e229dc04c2932f2707cbbe0d3
  from omnigent.stores.permission_store import PermissionStore
  
  # ``?descendants=true`` depth: the default matches the CLI tree and the web
-@@ -97,6 +105,41 @@ def _is_settle_candidate(conv: Conversation) -> bool:
+@@ -102,6 +110,41 @@ def _is_settle_candidate(conv: Conversation) -> bool:
      )
  
  
@@ -194,7 +194,7 @@ index 3386014ef549f8d6c21b80f405fc4620c8d4d388..ea51586e229dc04c2932f2707cbbe0d3
  def register_items_routes(
      router: APIRouter,
      *,
-@@ -108,6 +151,29 @@ def register_items_routes(
+@@ -114,6 +157,32 @@ def register_items_routes(
  ) -> None:
      """Register the items routes on router."""
  
@@ -204,27 +204,30 @@ index 3386014ef549f8d6c21b80f405fc4620c8d4d388..ea51586e229dc04c2932f2707cbbe0d3
 +    # into ``router`` at the end of this function.
 +    item_read_router = APIRouter(route_class=GZipFileContentRoute)
 +
-+    async def _require_session_read(request: Request, session_id: str) -> None:
++    async def _require_session_read(request: Request, session_id: str) -> Conversation:
 +        """
 +        Authorize READ on the session, raising 404 when it does not exist.
 +
 +        :param request: Inbound HTTP request carrying the caller identity.
 +        :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
++        :returns: The session.
 +        :raises OmnigentError: 403 without READ; 404 if no session exists.
 +        """
 +        user_id = _get_user_id(request, auth_provider)
 +        access = await _require_access_and_level(
 +            user_id, session_id, LEVEL_READ, permission_store, conversation_store
 +        )
-+        if access.conversation is None:
++        conv = access.conversation
++        if conv is None:
 +            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
 +            if conv is None:
 +                raise _session_not_found()
++        return conv
 +
      async def _may_settle_children(
          user_id: str | None, parent: Conversation, displayed_level: int | None
      ) -> bool:
-@@ -178,7 +244,7 @@ def register_items_routes(
+@@ -184,7 +253,7 @@ def register_items_routes(
              may_settle=lambda _conv: True,
          )
  
@@ -233,15 +236,15 @@ index 3386014ef549f8d6c21b80f405fc4620c8d4d388..ea51586e229dc04c2932f2707cbbe0d3
          "/sessions/{session_id}/items",
          response_model=None,
          responses={200: {"model": SessionItemList}, **STALE_CURSOR_RESPONSE},
-@@ -190,6 +256,7 @@ def register_items_routes(
+@@ -196,6 +265,7 @@ def register_items_routes(
          after: str | None = Query(default=None),
          before: str | None = Query(default=None),
          order: str = Query(default="asc", pattern="^(asc|desc)$"),
 +        tool_output: str = Query(default="full", pattern="^(full|preview)$"),
          type: str | None = Query(default=None, pattern=_ITEM_TYPE_PATTERN),
-     ) -> PaginatedList:
+     ) -> Response:
          """
-@@ -208,20 +275,21 @@ def register_items_routes(
+@@ -214,6 +284,14 @@ def register_items_routes(
          :param before: Cursor — return items before this item ID.
          :param order: Sort order, ``"asc"`` (chronological,
              default) or ``"desc"``.
@@ -256,32 +259,34 @@ index 3386014ef549f8d6c21b80f405fc4620c8d4d388..ea51586e229dc04c2932f2707cbbe0d3
          :param type: Only items of this type, e.g. ``"message"``; ``None``
              lists every type. An unknown type is a 422.
          :returns: A page of flattened conversation items, documented as
-             :class:`SessionItemList`.
-         :raises OmnigentError: 404 if no session exists.
-         """
+@@ -223,15 +301,7 @@ def register_items_routes(
+         # An empty cursor (``?after=``) means the same as omitting it.
+         after = after or None
+         before = before or None
 -        user_id = _get_user_id(request, auth_provider)
 -        access = await _require_access_and_level(
 -            user_id, session_id, LEVEL_READ, permission_store, conversation_store
 -        )
--        if access.conversation is None:
+-        conv = access.conversation
+-        if conv is None:
 -            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
 -            if conv is None:
 -                raise _session_not_found()
-+        await _require_session_read(request, session_id)
++        conv = await _require_session_read(request, session_id)
          page = await asyncio.to_thread(
              conversation_store.list_items,
              session_id,
-@@ -232,6 +300,8 @@ def register_items_routes(
-             type=type,
-         )
-         data = [m.to_api_dict() for m in page.data]
+@@ -258,6 +328,8 @@ def register_items_routes(
+                     rendered = runner_message_content(content, item.get("created_by"), harness)
+                     if rendered != content:
+                         item["agent_content"] = rendered
 +        if tool_output == "preview":
 +            data = [project_tool_output_preview(item) for item in data]
-         return PaginatedList(
-             data=data,
-             first_id=page.first_id,
-@@ -239,6 +309,40 @@ def register_items_routes(
-             has_more=page.has_more,
+         # Serialize in pydantic's core: returned as a model, a response_model=None
+         # route runs FastAPI's jsonable_encoder, a Python walk of every node on the
+         # event loop. by_alias matches jsonable_encoder's field names.
+@@ -271,6 +343,40 @@ def register_items_routes(
+             media_type="application/json",
          )
  
 +    @item_read_router.get(
@@ -321,17 +326,17 @@ index 3386014ef549f8d6c21b80f405fc4620c8d4d388..ea51586e229dc04c2932f2707cbbe0d3
      # ── GET /sessions/{session_id}/agent_costs ───────────────────
  
      @router.get(
-@@ -588,3 +692,5 @@ def register_items_routes(
+@@ -627,3 +733,5 @@ def register_items_routes(
              last_id=ids[-1] if ids else None,
              has_more=has_more,
          )
 +
 +    router.include_router(item_read_router)
 diff --git a/openapi.json b/openapi.json
-index ed05ad21b46d36ca93a2154ac6a55a66c28aee19..4f17e1acde83213d9bcefe22f6726197a26c533c 100644
+index ff94f2ad08ac360a238ba972b185616029a47b6f..b79d7a883eb617a664e714b474a0937a41c057e7 100644
 --- a/openapi.json
 +++ b/openapi.json
-@@ -25816,6 +25816,18 @@
+@@ -26101,6 +26101,18 @@
                "type": "string"
              }
            },
@@ -350,7 +355,7 @@ index ed05ad21b46d36ca93a2154ac6a55a66c28aee19..4f17e1acde83213d9bcefe22f6726197
            {
              "description": "Only items of this type, e.g. `\"message\"`; `None` lists every type. An unknown type is a 422.",
              "in": "query",
-@@ -25873,6 +25885,60 @@
+@@ -26158,6 +26170,60 @@
          ]
        }
      },
@@ -412,7 +417,7 @@ index ed05ad21b46d36ca93a2154ac6a55a66c28aee19..4f17e1acde83213d9bcefe22f6726197
        "get": {
          "description": "One page of the session's journal by position; requires read access.\n\n`after` continues in the sort order and `before` goes against it,\nboth taking entry IDs, as for conversation items.",
 diff --git a/tests/server/integration/test_sessions_endpoints.py b/tests/server/integration/test_sessions_endpoints.py
-index 8d07b28988f3ee29fc9d85caad513715615167a5..4ddcb285970826b707c92ecbd150731822025427 100644
+index 3d29b859d75b274d9af6fd1f275b876c807f05e8..cf97ae26ea137414dc7e2b88bb2665b98be9f681 100644
 --- a/tests/server/integration/test_sessions_endpoints.py
 +++ b/tests/server/integration/test_sessions_endpoints.py
 @@ -33,6 +33,7 @@ from omnigent.entities import (
@@ -435,8 +440,8 @@ index 8d07b28988f3ee29fc9d85caad513715615167a5..4ddcb285970826b707c92ecbd1507318
  from omnigent.stores.conversation_store.sqlalchemy_store import (
      SqlAlchemyConversationStore,
  )
-@@ -5338,6 +5341,165 @@ async def test_list_session_items_404_for_nonexistent(
-     assert resp.status_code == 404
+@@ -5471,6 +5474,165 @@ async def test_list_session_items_round_trips_unicode_floats_nested_keys_and_ali
+     assert page["first_id"] == page["data"][0]["id"]
  
  
 +def _seed_tool_call(

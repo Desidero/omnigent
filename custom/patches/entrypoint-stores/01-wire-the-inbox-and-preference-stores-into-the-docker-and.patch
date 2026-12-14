@@ -31,10 +31,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  7 files changed, 200 insertions(+), 38 deletions(-)
 
 diff --git a/deploy/databricks/src/app.py b/deploy/databricks/src/app.py
-index 09a5cdcf81b78ce079f09a3e569e546d363c414e..331a0da8b958b94ddb8ecf8a3a65bf9ce7effd7b 100644
+index d477d1664bd80072a517d397ab0a71f83afb5744..4b769ca6a1b7936d75ef61cee8140cd7f324381b 100644
 --- a/deploy/databricks/src/app.py
 +++ b/deploy/databricks/src/app.py
-@@ -248,13 +248,20 @@ try:
+@@ -251,14 +251,21 @@ try:
      agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=CACHE_DIR)
  
      from omnigent.cli import (
@@ -47,6 +47,7 @@ index 09a5cdcf81b78ce079f09a3e569e546d363c414e..331a0da8b958b94ddb8ecf8a3a65bf9c
      from omnigent.spec import parse_default_policies, parse_server_llm
  
      cfg = load_server_config()
+     memory_store = create_memory_store(None, DB_URI, cfg.get("memory"))
 +    # Inbox, proactive-agent and shared-preference stores, as `omnigent server` builds them.
 +    inbox_and_preference_stores = _build_inbox_and_preference_stores(
 +        DB_URI,
@@ -55,7 +56,7 @@ index 09a5cdcf81b78ce079f09a3e569e546d363c414e..331a0da8b958b94ddb8ecf8a3a65bf9c
      server_llm = parse_server_llm(cfg.get("llm"))
      routing_settings = parse_routing_settings(cfg.get("routing"))
      routing_backends = _build_routing_backends(cfg, server_llm, routing_settings)
-@@ -336,6 +343,9 @@ try:
+@@ -340,6 +347,9 @@ try:
          artifact_store=artifact_store,
          agent_cache=agent_cache,
          comment_store=file_comment_store,
@@ -66,10 +67,10 @@ index 09a5cdcf81b78ce079f09a3e569e546d363c414e..331a0da8b958b94ddb8ecf8a3a65bf9c
          policy_store=policy_store,
          project_store=project_store,
 diff --git a/deploy/docker/entrypoint.py b/deploy/docker/entrypoint.py
-index 44e3d0f84bc3adeafca6f297aaca2ff9bb0fbe12..dca8150abd08a31bcbd4155f05a335c93f86ec33 100644
+index 070f491ddd71e845ecc15add935a8f7e1558a9b6..daf0ff9b16e14ff84417995199b54393bf9c4d8d 100644
 --- a/deploy/docker/entrypoint.py
 +++ b/deploy/docker/entrypoint.py
-@@ -372,11 +372,19 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
+@@ -377,11 +377,19 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
      # Same routing wiring as `omnigent server`: the external router and the
      # built-in judge are built as a pair, not as alternatives.
      from omnigent.cli import (
@@ -89,7 +90,7 @@ index 44e3d0f84bc3adeafca6f297aaca2ff9bb0fbe12..dca8150abd08a31bcbd4155f05a335c9
      routing_settings = parse_routing_settings(cfg.get("routing"))
      routing_backends = _build_routing_backends(cfg, server_llm, routing_settings)
  
-@@ -471,6 +479,9 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
+@@ -476,6 +484,9 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
          artifact_store=artifact_store,
          agent_cache=agent_cache,
          comment_store=comment_store,
@@ -120,7 +121,7 @@ index 7ff8d69aebf8d623c1664b9736861e10e8266d83..46daa2d3989d952cfd1526f01150d38a
  Embedded deployments opt in by passing a `PreferenceStore` to `create_app`.
  With no auth provider, requests use the reserved `local` user namespace.
 diff --git a/omnigent/cli.py b/omnigent/cli.py
-index 40765ba9576c345cce291648e6523a0369637373..511e81acbe05730c4c6aa6dfa8648e96946d3faf 100644
+index f64309130d92cac1f58ca7706ebeed273aa91cb1..0c5d12fef2e325d4efb7466f2f0b2bef54b4224b 100644
 --- a/omnigent/cli.py
 +++ b/omnigent/cli.py
 @@ -35,6 +35,7 @@ from typing import (
@@ -240,7 +241,7 @@ index 40765ba9576c345cce291648e6523a0369637373..511e81acbe05730c4c6aa6dfa8648e96
  def _create_memory_store(
      backend: str | None,
      db_uri: str,
-@@ -5174,9 +5237,7 @@ def server(
+@@ -5150,9 +5213,7 @@ def server(
          SqlAlchemyConversationStore,
      )
      from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
@@ -250,7 +251,7 @@ index 40765ba9576c345cce291648e6523a0369637373..511e81acbe05730c4c6aa6dfa8648e96
      from omnigent.util.tunnel_limits import uvicorn_tunnel_kwargs
  
      if resolved_configuration is None:
-@@ -5205,20 +5266,13 @@ def server(
+@@ -5181,20 +5242,13 @@ def server(
      file_store = SqlAlchemyFileStore(db_uri, **schema_kwargs)
      conversation_store = SqlAlchemyConversationStore(db_uri, conv_db_uri, **schema_kwargs)
      comment_store = SqlAlchemyCommentStore(db_uri, **schema_kwargs)
@@ -274,7 +275,7 @@ index 40765ba9576c345cce291648e6523a0369637373..511e81acbe05730c4c6aa6dfa8648e96
      if pair_lease is not None:
          arguments = [
              "--host",
-@@ -5463,8 +5517,8 @@ def server(
+@@ -5439,8 +5493,8 @@ def server(
          file_store=file_store,
          conversation_store=conversation_store,
          comment_store=comment_store,
@@ -285,7 +286,7 @@ index 40765ba9576c345cce291648e6523a0369637373..511e81acbe05730c4c6aa6dfa8648e96
          policy_store=policy_store,
          artifact_store=artifact_store,
          agent_cache=agent_cache,
-@@ -5474,7 +5528,7 @@ def server(
+@@ -5450,7 +5504,7 @@ def server(
          permission_store=permission_store,
          scheduled_task_store=scheduled_task_store,
          project_store=project_store,
@@ -295,7 +296,7 @@ index 40765ba9576c345cce291648e6523a0369637373..511e81acbe05730c4c6aa6dfa8648e96
          space_store=space_store,
          auth_provider=auth_provider,
 diff --git a/tests/deploy/test_databricks_app_lakebase_cold_start.py b/tests/deploy/test_databricks_app_lakebase_cold_start.py
-index 230db268d003940ea5def060d881e1e5d1b96588..37b585c3e6959942d46b82a73192f459af96a7fa 100644
+index d465cca21e1dd1c3fb233f31b61896cb39153c23..7fee5c102d919fef993a4a0cee07c90a55d0cdeb 100644
 --- a/tests/deploy/test_databricks_app_lakebase_cold_start.py
 +++ b/tests/deploy/test_databricks_app_lakebase_cold_start.py
 @@ -59,9 +59,12 @@ _BOOT_STORE_CLASSES = (
@@ -312,10 +313,10 @@ index 230db268d003940ea5def060d881e1e5d1b96588..37b585c3e6959942d46b82a73192f459
      "omnigent.stores.scheduled_task_store.sqlalchemy_store.SqlAlchemyScheduledTaskStore",
  )
 diff --git a/tests/deploy/test_databricks_app_sandbox_config.py b/tests/deploy/test_databricks_app_sandbox_config.py
-index 645484120d008dd748c39baa5e0a34482ee18167..9bb34060bcae0b34d7633374cca03848d06482c8 100644
+index da68767e5fd040d0e2257a35e18e326be93b9484..592cd509015041b2f2171736e79d68ab1048268e 100644
 --- a/tests/deploy/test_databricks_app_sandbox_config.py
 +++ b/tests/deploy/test_databricks_app_sandbox_config.py
-@@ -146,6 +146,40 @@ def test_databricks_account_connection_needs_a_cipher(
+@@ -147,6 +147,40 @@ def test_databricks_account_connection_needs_a_cipher(
      assert create_app.call_args.kwargs["databricks_store"] is None
  
  
@@ -357,10 +358,10 @@ index 645484120d008dd748c39baa5e0a34482ee18167..9bb34060bcae0b34d7633374cca03848
  def test_runtime_and_module_configuration_reaches_databricks_boot(
      request: pytest.FixtureRequest,
 diff --git a/tests/deploy/test_docker_entrypoint_import.py b/tests/deploy/test_docker_entrypoint_import.py
-index 9d1d5a130964121b7dbc0a78ae701fcab4c70981..e4dfaea4d0e956229691c1dd22d07ba92ac3bb8f 100644
+index f9e41e0f853456eb36aeb52551ec090b6469b3fd..b1d88bbe7b7574e707b4cac8c52b73d9a6970c5b 100644
 --- a/tests/deploy/test_docker_entrypoint_import.py
 +++ b/tests/deploy/test_docker_entrypoint_import.py
-@@ -212,20 +212,29 @@ def _build_app_from_config(
+@@ -215,20 +215,29 @@ def _build_app_from_config(
      return build_app(resolved).app
  
  
@@ -396,7 +397,7 @@ index 9d1d5a130964121b7dbc0a78ae701fcab4c70981..e4dfaea4d0e956229691c1dd22d07ba9
  
      app = _build_app_from_config(
          monkeypatch,
-@@ -242,6 +251,46 @@ def test_build_app_passes_configured_policy_and_debug_router_modules(
+@@ -245,6 +254,46 @@ def test_build_app_passes_configured_policy_and_debug_router_modules(
      assert "/__runner_lifecycle/state/{runner_id}" in {route.path for route in app.routes}
  
  
