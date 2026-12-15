@@ -8730,12 +8730,13 @@ def create_runner_app(
                         "detail": _rpc_message,
                     },
                 )
-            except side_chat.SideChatEffortUnavailable:
+            except side_chat.SideChatEffortUnavailable as exc:
                 return JSONResponse(
                     status_code=409,
                     content={
                         "error": "codex_side_chat_settings_unavailable",
-                        "detail": (
+                        "detail": exc.reason
+                        or (
                             "Could not resolve the side chat's default effort. "
                             "Select an explicit effort and retry."
                         ),
@@ -9281,6 +9282,18 @@ def create_runner_app(
                     # Confirm the refusal was not kept, so the server may roll it back.
                     return _acknowledge_settings_rollback(response)
                 return response
+            from omnigent.util.reasoning_effort import UNRANKED_EFFORTS, efforts_for_harness
+
+            supported = efforts_for_harness(harness)
+            if effort in UNRANKED_EFFORTS and supported is not None and effort not in supported:
+                # Another harness would map an unknown mode onto its own ladder.
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "unsupported_reasoning_effort",
+                        "detail": f"Harness {harness!r} has no reasoning effort {effort!r}",
+                    },
+                )
             # In-process harnesses apply the effort on their next turn, from the
             # forwarded turn body (see ``_turn_reasoning``).
             if effort:

@@ -11,6 +11,8 @@ import { ComposerConfigSections } from "@/components/composer/ComposerConfigSect
 import {
   compactModelTriggerLabel,
   defaultModelLabel,
+  effortChoiceHint,
+  effortChoiceLabel,
   findModelLabelOption,
   formatStatusEffortLabel,
   formatStatusModelLabel,
@@ -216,7 +218,8 @@ export function SideChatSettings({
                 header: "Effort",
                 choices: efforts.map((level) => ({
                   key: level,
-                  label: formatStatusEffortLabel(level) ?? level,
+                  label: effortChoiceLabel(level),
+                  title: effortChoiceHint(level),
                   checked: effort === level,
                   disabled,
                   onSelect: () => void save({ reasoningEffort: level }),

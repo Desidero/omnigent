@@ -1032,6 +1032,15 @@ Cross-harness journeys:
   still use it and retry the write until a terminal switch rewrites the config.
   Routed switches and turns read the same record
   (`tests/harnesses/codex_native/test_codex_native_hook.py::test_routed_model_switch_keeps_an_effort_whose_config_write_failed`).
+  Persistent mode (`persistent`) sits outside the effort ladder: it applies
+  only where the model's catalog lists it, falls back to the listed level
+  nearest the new model's default on a model switch, and an explicit pick
+  (including a model and effort sent together) for a model without it is
+  refused (component test
+  `tests/runner/test_app_sessions_native_events_lifecycle.py::test_codex_native_persistent_mode_follows_the_models_catalog`;
+  public PATCH
+  `tests/server/integration/test_codex_effort_forward_failure.py::test_persistent_mode_on_a_model_without_it_is_refused_with_the_reason`).
+  An in-TUI `/persistent` mirrors to the session like any other effort.
 - **`model-and-effort`, rejected Codex reset (server/runner integration):**
   `tests/server/integration/test_codex_effort_forward_failure.py::test_rejected_reset_returns_error_and_preserves_applied_settings`,
   `tests/server/integration/test_codex_effort_forward_failure.py::test_rejected_change_preserves_concurrent_selection_and_sibling_settings`,

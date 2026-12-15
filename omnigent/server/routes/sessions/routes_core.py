@@ -887,6 +887,16 @@ def _unsupported_model_detail(result: _RunnerForwardResult | None) -> str | None
     return detail if isinstance(detail, str) and detail else "This terminal cannot use that model."
 
 
+def _refused_effort_detail(result: _RunnerForwardResult | None) -> str | None:
+    """Return the runner's reason when the current model cannot take the requested effort."""
+    if result is None or _runner_reply_field(result.body, "error") != (
+        "unsupported_reasoning_effort"
+    ):
+        return None
+    detail = _runner_reply_field(result.body, "detail")
+    return detail if isinstance(detail, str) and detail else None
+
+
 @dataclasses.dataclass(frozen=True)
 class _SessionBatchReads:
     """Per-batch enrichment reads behind one ``GET /sessions`` page."""
@@ -5766,12 +5776,29 @@ def register_core_routes(
                     began=began,
                     saved=saved,
                 )
+                if refused := _refused_effort_detail(effort_forward):
+                    raise OmnigentError(refused, code=ErrorCode.INVALID_INPUT)
                 raise OmnigentError(
                     _CODEX_SETTINGS_RESTORED_MESSAGE
                     if restore_model
                     else "The terminal did not apply the reasoning effort change. Please try again.",
                     code=ErrorCode.RUNNER_UNAVAILABLE,
                 )
+            if not codex_native and (refused := _refused_effort_detail(effort_forward)):
+                # Another harness refused an effort it has no way to run; the
+                # runner kept its previous one, so the session must too.
+                if conv is not None:
+                    await _restore_refused_settings(
+                        conversation_store,
+                        session_id,
+                        previous=conv,
+                        attempted=updated,
+                        restore_model=False,
+                        live_change=live_change,
+                        began=began,
+                        saved=saved,
+                    )
+                raise OmnigentError(refused, code=ErrorCode.INVALID_INPUT)
         if live_model_change:
             if not combined_model_forward:
                 _model_forward = await _forward_session_change_to_runner(

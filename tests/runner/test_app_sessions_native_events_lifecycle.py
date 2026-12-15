@@ -337,6 +337,48 @@ async def test_codex_native_reset_without_a_current_model_is_rejected_before_con
 
 
 @pytest.mark.asyncio
+async def test_codex_native_persistent_pick_without_a_current_model_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Persistent mode cannot be confirmed without a model, so nothing is sent to Codex."""
+    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+
+    conv_id = uuid.uuid4().hex
+    monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path)
+    bridge_dir = codex_native_bridge.bridge_dir_for_bridge_id(conv_id)
+    codex_home = codex_native_bridge.codex_home_for_bridge_dir(bridge_dir)
+    codex_home.mkdir(parents=True)
+    (codex_home / "config.toml").write_text('model_reasoning_effort = "high"\n')
+    codex_native_bridge.write_bridge_state(
+        bridge_dir,
+        codex_native_bridge.CodexNativeBridgeState(
+            session_id=conv_id,
+            socket_path=str(tmp_path / "codex.sock"),
+            thread_id="thread_codex",
+            codex_home=str(codex_home),
+        ),
+    )
+    factory = Mock()
+    monkeypatch.setattr(codex_native_app_server, "client_for_transport", factory)
+    app, _ = await _build_app_for_spec(_harness_spec("codex-native", model="gpt-5.4"))
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": conv_id, "agent_id": uuid.uuid4().hex}
+        )
+        assert created.status_code == 201, created.text
+        response = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={"type": "effort_change", "effort": "persistent"},
+        )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"] == "unsupported_reasoning_effort"
+    factory.assert_not_called()
+    assert codex_native_bridge.read_codex_config_effort(bridge_dir) == "high"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stalled", ["connect", "update", "resume", "retry", "close"])
 async def test_codex_native_settings_update_times_out_and_releases_the_lock(
     monkeypatch: pytest.MonkeyPatch,
@@ -574,6 +616,91 @@ async def test_codex_native_model_switch_inherits_an_effort_whose_config_write_f
     updates = [params for method, params in fake.requests if method == "thread/settings/update"]
     assert updates[-1] == {"threadId": "thread_codex", "model": "gpt-5.4", "effort": "xhigh"}
     assert codex_native_bridge.read_codex_config_effort(bridge_dir) == expected_config_effort
+
+
+@pytest.mark.asyncio
+async def test_codex_native_persistent_mode_follows_the_models_catalog(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Persistent mode applies where listed, drops to the default on a switch, else is refused."""
+    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+
+    conv_id = uuid.uuid4().hex
+    transport = str(tmp_path / "codex.sock")
+    monkeypatch.setattr(codex_native_app_server, "_effort_catalog_cache", {})
+    monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path)
+    bridge_dir = codex_native_bridge.bridge_dir_for_bridge_id(conv_id)
+    codex_home = codex_native_bridge.codex_home_for_bridge_dir(bridge_dir)
+    codex_home.mkdir(parents=True)
+    (codex_home / "config.toml").write_text(
+        'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "medium"\n'
+    )
+    codex_native_bridge.write_bridge_state(
+        bridge_dir,
+        codex_native_bridge.CodexNativeBridgeState(
+            session_id=conv_id,
+            socket_path=transport,
+            thread_id="thread_codex",
+            codex_home=str(codex_home),
+        ),
+    )
+    catalog = {
+        "result": {
+            "data": [
+                {
+                    "id": model,
+                    "defaultReasoningEffort": "medium",
+                    "supportedReasoningEfforts": [{"reasoningEffort": value} for value in levels],
+                }
+                for model, levels in [
+                    ("gpt-6.3-astra", ["low", "medium", "high", "persistent"]),
+                    ("gpt-6-sol", ["low", "medium", "high", "max"]),
+                ]
+            ],
+            "nextCursor": None,
+        }
+    }
+    fake = _RecordingCodexAppServerClient(transport, "effort-test")
+    fake.model_list_responses = [catalog] * 3
+    monkeypatch.setattr(codex_native_app_server, "client_for_transport", lambda *a, **kw: fake)
+    app, _ = await _build_app_for_spec(_harness_spec("codex-native", model="gpt-6.3-astra"))
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": conv_id, "agent_id": uuid.uuid4().hex}
+        )
+        assert created.status_code == 201, created.text
+        picked = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={"type": "effort_change", "effort": "persistent"},
+        )
+        assert picked.status_code == 204, picked.text
+        # A model-only switch inherits the applied Persistent mode from config.
+        switched = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={"type": "model_change", "model": "gpt-6-sol"},
+        )
+        assert switched.status_code == 204, switched.text
+        refused = [
+            await client.post(f"/v1/sessions/{conv_id}/events", json=event)
+            for event in (
+                {"type": "effort_change", "effort": "persistent", "rollback_on_refusal": True},
+                # A model and effort sent together are both the caller's pick.
+                {"type": "model_change", "model": "gpt-6-sol", "effort": "persistent"},
+            )
+        ]
+
+    updates = [params for method, params in fake.requests if method == "thread/settings/update"]
+    assert updates == [
+        {"threadId": "thread_codex", "effort": "persistent"},
+        {"threadId": "thread_codex", "model": "gpt-6-sol", "effort": "medium"},
+    ]
+    for response in refused:
+        assert response.status_code == 400, response.text
+        assert response.json()["error"] == "unsupported_reasoning_effort"
+        assert "not available for model 'gpt-6-sol'" in response.json()["detail"]
+    assert refused[0].json()["rollback_on_refusal"] is True
+    assert codex_native_bridge.read_codex_config_effort(bridge_dir) == "medium"
 
 
 @pytest.mark.asyncio

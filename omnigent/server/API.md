@@ -570,7 +570,7 @@ Request parts:
 
   metadata (JSON string, required)
     Session metadata. Shape matches `SessionCreateMetadata`:
-    `{title?: string | null, labels?: object, reasoning_effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | null, model_override?: string | null, workspace?: string | null, terminal_launch_args?: string[] | null}`.
+    `{title?: string | null, labels?: object, reasoning_effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent" | null, model_override?: string | null, workspace?: string | null, terminal_launch_args?: string[] | null}`.
     `model_override` and `reasoning_effort` are session-level and win over
     the uploaded bundle's `executor.model` / `executor.reasoning_effort`, as on
     the JSON create. Servers that accept `model_override` here report

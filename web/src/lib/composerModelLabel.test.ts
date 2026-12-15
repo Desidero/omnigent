@@ -5,6 +5,8 @@ import type { NativeModelOption } from "@/lib/types";
 import {
   compactModelTriggerLabel,
   defaultModelLabel,
+  effortChoiceHint,
+  effortChoiceLabel,
   formatModelEffortStatusLabel,
   formatStatusEffortLabel,
   formatStatusModelLabel,
@@ -190,6 +192,14 @@ describe("effort labels", () => {
     expect(formatStatusEffortLabel("high")).toBe("High");
     expect(formatStatusEffortLabel(null)).toBeNull();
     expect(formatStatusEffortLabel("")).toBeNull();
+  });
+
+  it("names Persistent mode in menus and warns about its token cost", () => {
+    expect(effortChoiceLabel("persistent")).toBe("Persistent (long-running)");
+    expect(formatStatusEffortLabel("persistent")).toBe("Persistent");
+    expect(effortChoiceHint("persistent")).toMatch(/tokens/);
+    expect(effortChoiceLabel("xhigh")).toBe("xHigh");
+    expect(effortChoiceHint("xhigh")).toBeUndefined();
   });
 
   it("joins the unmodified model ID and effort", () => {

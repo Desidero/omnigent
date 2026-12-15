@@ -81,7 +81,14 @@ from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from omnigent.spec.repo_scope import repo_scope_dirs
 from omnigent.spec.types import RetryPolicy
 from omnigent.telemetry.surface import harness_client_surface
-from omnigent.util.reasoning_effort import CODEX_EFFORTS, EFFORT_ALIASES, validate_effort
+from omnigent.util.reasoning_effort import (
+    CODEX_EFFORTS,
+    EFFORT_ALIASES,
+    UNRANKED_EFFORTS,
+    codex_advertised_efforts,
+    unadvertised_unranked_effort_message,
+    validate_effort,
+)
 
 from . import _proc
 from ._subprocess_lifecycle import (
@@ -4280,29 +4287,63 @@ class _CodexAppServerSession:
             if phase == "final_answer":
                 return final_response
 
+    async def _thread_model_catalog_entry(self) -> dict[str, Any] | None:
+        """Return the app-server's ``model/list`` row for the thread's model, if listed."""
+        if self._thread_model is None:
+            return None
+        # Gateway and catalog spellings of one model differ in prefix and punctuation.
+        wanted = comparable_model_id(self._thread_model)
+        params: CodexParams = {"includeHidden": True}
+        seen_cursors: set[str] = set()
+        while True:
+            response = await self._request("model/list", params.copy())
+            result = response.get("result", {})
+            for entry in result.get("data", []):
+                names = (entry.get("model"), entry.get("id"))
+                if any(
+                    isinstance(name, str) and comparable_model_id(name) == wanted for name in names
+                ):
+                    return entry
+            cursor = result.get("nextCursor")
+            if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+                return None
+            seen_cursors.add(cursor)
+            params["cursor"] = cursor
+
+    async def _require_advertised_effort(self, effort: str) -> None:
+        """Refuse Persistent mode unless the model's catalog row lists it.
+
+        Codex would quietly run such a turn at the model's default effort.
+        """
+        if effort not in UNRANKED_EFFORTS:
+            return
+        model = self._thread_model or "unknown"
+        try:
+            entry = await self._thread_model_catalog_entry()
+        except (HarnessTransportClosedError, ProviderAuthRequired):
+            raise  # The executor boundary recovers these.
+        except Exception as exc:
+            raise ValueError(
+                f"Could not read the Codex model catalog to confirm that {model!r} "
+                f"offers reasoning effort {effort!r}: {exc}"
+            ) from exc
+        message = unadvertised_unranked_effort_message(
+            effort, model, codex_advertised_efforts(entry)
+        )
+        if message is not None:
+            raise ValueError(message)
+
     async def _resolve_default_effort(self) -> str:
         """Resolve the thread's original configured or model-default effort."""
         if self._default_effort is not None:
             return self._default_effort
         # Null is a no-op for both settings/update and legacy turn/start.
         # Resolve an explicit value without replacing the thread or its history.
-        if self._thread_model is not None:
-            params: CodexParams = {"includeHidden": True}
-            seen_cursors: set[str] = set()
-            while True:
-                response = await self._request("model/list", params.copy())
-                result = response.get("result", {})
-                for entry in result.get("data", []):
-                    if entry.get("model") == self._thread_model:
-                        effort = entry.get("defaultReasoningEffort")
-                        if isinstance(effort, str) and effort:
-                            self._default_effort = effort
-                            return effort
-                cursor = result.get("nextCursor")
-                if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
-                    break
-                seen_cursors.add(cursor)
-                params["cursor"] = cursor
+        entry = await self._thread_model_catalog_entry()
+        effort = entry.get("defaultReasoningEffort") if entry is not None else None
+        if isinstance(effort, str) and effort:
+            self._default_effort = effort
+            return effort
         raise RuntimeError(
             f"Cannot restore Codex default reasoning effort for {self._thread_model!r}: "
             "the app-server did not provide a default. Select an explicit effort or "
@@ -4385,6 +4426,16 @@ class _CodexAppServerSession:
             self._last_turn_usage = None
 
         assert self.thread_id is not None
+        if reasoning_effort is not None and reasoning_effort != self._applied_effort:
+            # Before any goal or settings change, so a refused turn changes nothing.
+            try:
+                await self._require_advertised_effort(reasoning_effort)
+            except ValueError as exc:
+                if is_new_thread:
+                    # Nothing ran on it, so the next turn starts afresh and replays history.
+                    self.thread_id = None
+                yield ExecutorError(message=str(exc), retryable=False)
+                return
         latest_user_content = _extract_latest_user_content(messages)
         goal_objective = _goal_objective_from_content(latest_user_content)
         if goal_objective is not None:

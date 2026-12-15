@@ -551,7 +551,7 @@ def build_native_controls(
         )
         from omnigent.runner.native.orchestration import _AUTO_CODEX_APP_SERVERS
         from omnigent.runner.turn_routing import SETTINGS_UPDATE_TIMEOUT_S
-        from omnigent.util.reasoning_effort import effort_for_model_switch
+        from omnigent.util.reasoning_effort import UNRANKED_EFFORTS, effort_for_model_switch
 
         if ready_deadline is None:
             # Only an explicit capability promises enough forward time for cold startup.
@@ -628,6 +628,17 @@ def build_native_controls(
                     "detail": "Codex effort reset requires a current model",
                 },
             ), settings
+        if settings.get("effort") in UNRANKED_EFFORTS and not isinstance(model, str):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "unsupported_reasoning_effort",
+                    "detail": (
+                        f"Cannot confirm reasoning effort {settings['effort']!r} "
+                        "without a current Codex model"
+                    ),
+                },
+            ), settings
         if isinstance(settings.get("effort"), str) and not isinstance(model, str):
             _logger.warning(
                 "Codex-native effort change without a known model skips validation for session=%s",
@@ -682,9 +693,24 @@ def build_native_controls(
                 if isinstance(model, str) and (
                     isinstance(effort, str) or ("effort" in settings and effort is None)
                 ):
-                    resolved = await resolve_codex_effort_for_model(
-                        codex_client, effort, model, transport=state.socket_path
-                    )
+                    try:
+                        resolved = await resolve_codex_effort_for_model(
+                            codex_client,
+                            effort,
+                            model,
+                            transport=state.socket_path,
+                            # A sent effort is the caller's pick; one inherited
+                            # from config across a model switch falls back instead.
+                            reject_unadvertised="effort" in settings,
+                        )
+                    except ValueError as exc:
+                        if effort not in UNRANKED_EFFORTS:
+                            raise
+                        # Nothing was sent, so refuse the pick instead of applying a default.
+                        return JSONResponse(
+                            status_code=400,
+                            content={"error": "unsupported_reasoning_effort", "detail": str(exc)},
+                        ), settings
                     settings["effort"] = resolved
             update_pending = False
             try:

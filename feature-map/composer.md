@@ -104,7 +104,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   agent itself offers, available after its first successful turn.
 - `effort-picker`: reasoning effort for harnesses that support it (Codex, Claude,
   Pi, Devin). States: available, unavailable placeholder, max/ultra levels, refused
-  change (the pill keeps the applied level).
+  change (the pill keeps the applied level). Codex models whose catalog lists
+  Persistent mode offer **Persistent (long-running)**, with a hover note on its
+  token cost; the pill reads `Persistent`. A Persistent pick the model lacks is
+  refused with the model's levels, and a model switch drops it to the level
+  nearest the new model's default. Ctrl+Alt+E never cycles onto it.
 - `side-chat-settings`: the side-chat model/effort pill uses the same catalog
   and capability rules. Draft selections apply when the child is created;
   live selections update that child's session. A live Claude picker follows
@@ -611,7 +615,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   opening the menu; the draft and focus stay put.
 - For a custom `claude-sdk` or `codex` agent session, open configuration and
   pick an effort rung; the ladder is the harness's declared family (anthropic
-  or openai) and the pick persists on the session. Changing effort after a
+  or codex, the OpenAI ladder) and the pick persists on the session. A `codex`
+  agent can also use Persistent mode via `reasoning_effort: persistent` in its
+  spec or the API, on a model that lists it; the menu leaves it out, since its
+  static ladder cannot tell which models do. Changing effort after a
   completed turn applies on the next conversational turn and keeps the history.
   Claude SDK `/compact` still operates on the existing client's context.
   `/effort default` restores the harness's default. This is the in-session

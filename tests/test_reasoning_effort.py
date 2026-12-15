@@ -19,14 +19,18 @@ from omnigent.util.reasoning_effort import (
     CODEX_EFFORTS,
     CODEX_NATIVE_EFFORTS,
     DEFAULT_MODEL_EFFORT_CAPS,
+    EFFORT_ORDER,
     EFFORT_VALUES,
+    OPENAI_EFFORTS,
     PI_EFFORTS,
     ModelEffortCaps,
     clamp_effort_for_model,
+    codex_advertised_efforts,
     effort_for_model_switch,
     model_effort_caps,
     nearest_pi_thinking_level,
     to_pi_thinking_level,
+    unadvertised_unranked_effort_message,
     validate_effort,
 )
 
@@ -50,6 +54,38 @@ def test_codex_native_accepts_max_and_ultra() -> None:
     """
     assert validate_effort("ultra", "codex", CODEX_NATIVE_EFFORTS) == "ultra"
     assert validate_effort("max", "codex", CODEX_NATIVE_EFFORTS) == "max"
+
+
+def test_persistent_is_a_codex_only_unranked_effort() -> None:
+    """Persistent mode is stored and reaches both Codex harnesses, never another ladder."""
+    assert "persistent" not in EFFORT_ORDER
+    assert validate_effort("persistent", "session metadata", EFFORT_VALUES) == "persistent"
+    assert validate_effort("persistent", "codex", CODEX_EFFORTS) == "persistent"
+    assert validate_effort("persistent", "codex", CODEX_NATIVE_EFFORTS) == "persistent"
+    for ladder in (OPENAI_EFFORTS, ANTHROPIC_EFFORTS, PI_EFFORTS):
+        with pytest.raises(ValueError, match="persistent"):
+            validate_effort("persistent", "provider", ladder)
+
+
+def test_codex_advertised_efforts_reads_both_catalog_shapes() -> None:
+    model_list_row = {"supportedReasoningEfforts": [{"reasoningEffort": "persistent"}, "bad"]}
+    debug_models_row = {"supported_reasoning_levels": [{"effort": "high"}, {"effort": 3}]}
+    assert codex_advertised_efforts(model_list_row) == ["persistent"]
+    assert codex_advertised_efforts(debug_models_row) == ["high"]
+    assert codex_advertised_efforts({"supportedReasoningEfforts": None}) is None
+    assert codex_advertised_efforts(None) is None
+
+
+def test_unadvertised_unranked_effort_message_names_the_model_ladder() -> None:
+    message = unadvertised_unranked_effort_message("persistent", "gpt-6-sol", ["low", "ultra"])
+    assert message is not None
+    assert "'gpt-6-sol'" in message and "low, ultra" in message
+    assert unadvertised_unranked_effort_message("persistent", "m", ["persistent"]) is None
+    # Ranked efforts clamp instead of failing, so they never produce a message.
+    assert unadvertised_unranked_effort_message("ultra", "m", ["low"]) is None
+    # A model the catalog lists no levels for cannot confirm it either.
+    unlisted = unadvertised_unranked_effort_message("persistent", "gpt-x", None)
+    assert unlisted is not None and "lists no reasoning levels for 'gpt-x'" in unlisted
 
 
 def test_ultra_preserved_in_session_metadata_vocabulary() -> None:
@@ -193,9 +229,9 @@ def test_routing_settings_effort_caps_reach_the_clamp() -> None:
 
 
 def test_pi_ladder_is_the_full_canonical_set() -> None:
-    """pi accepts every canonical effort, so nothing is rejected at validation."""
-    assert PI_EFFORTS == EFFORT_VALUES
-    for effort in sorted(EFFORT_VALUES):
+    """pi accepts every ranked effort, so nothing on the ladder is rejected."""
+    assert frozenset(EFFORT_ORDER) == PI_EFFORTS
+    for effort in EFFORT_ORDER:
         assert validate_effort(effort, "pi", PI_EFFORTS) == effort
     with pytest.raises(ValueError):
         validate_effort("turbo", "pi", PI_EFFORTS)
@@ -250,6 +286,10 @@ def test_efforts_for_harness_distinguishes_unsupported_from_unknown() -> None:
     # at ultra to Codex's default before its first turn.
     assert efforts_for_harness("codex-native") == CODEX_NATIVE_EFFORTS
     assert efforts_for_harness("codex") == CODEX_EFFORTS
+    # Both Codex harnesses take Persistent mode; harnesses on the bare OpenAI
+    # ladder do not, so the runner never delivers it to them.
+    assert "persistent" in CODEX_EFFORTS
+    assert efforts_for_harness("openai-agents") == OPENAI_EFFORTS
     # Known, but declared EffortFamily.NONE.
     assert efforts_for_harness("opencode-native") == frozenset()
     # Not in the registry at all — unclassifiable, not unsupported.

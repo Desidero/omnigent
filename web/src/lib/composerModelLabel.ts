@@ -97,6 +97,21 @@ export function normalizeEffortLabel(effort: string): string {
   return effort.charAt(0).toUpperCase() + effort.slice(1);
 }
 
+/** Codex modes outside the effort ladder (``UNRANKED_EFFORTS`` in reasoning_effort.py). */
+export const UNRANKED_EFFORTS: ReadonlySet<string> = new Set(["persistent"]);
+
+/** Menu label for an effort choice; Persistent mode also says what it is for. */
+export function effortChoiceLabel(effort: string): string {
+  if (effort.toLowerCase() === "persistent") return "Persistent (long-running)";
+  return normalizeEffortLabel(effort);
+}
+
+/** Hover hint for an effort choice, or ``undefined`` when it needs none. */
+export function effortChoiceHint(effort: string): string | undefined {
+  if (effort.toLowerCase() !== "persistent") return undefined;
+  return "Keeps working on long-running tasks. Can use many more tokens than other efforts.";
+}
+
 /** Display label for a reasoning-effort value, or ``null`` when unset. */
 export function formatStatusEffortLabel(effort: string | null): string | null {
   if (!effort) return null;
