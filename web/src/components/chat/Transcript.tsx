@@ -12,6 +12,7 @@ import { createPortal, flushSync } from "react-dom";
 import {
   type VirtualItem,
   type Virtualizer,
+  elementScroll,
   measureElement,
   useVirtualizer,
 } from "@tanstack/react-virtual";
@@ -1221,6 +1222,11 @@ export function VirtualBubbleList({
     // The follow gate, read live: the controller also pushes each change at once.
     // While open, a row resizing at the end keeps the end.
     scrollEndThreshold: endThreshold(follow ? gateOpen(follow.getState()) : false),
+    // The library's own writes (end pins, size corrections) are not the reader's moves.
+    scrollToFn: (offset, options, instance) => {
+      elementScroll(offset, options, instance);
+      followRef.current?.virtualizerWrote();
+    },
     // Unrounded, unlike the library default: in-flow rows sit at their exact
     // heights, so rounded sizes would drift each row off its virtual offset.
     measureElement: (element, entry, instance) => {
@@ -1548,19 +1554,21 @@ export function VirtualBubbleList({
   // Rows stay in flow (the browser resolves a drag ending beside out-of-flow
   // rows to the start of the list). The header fills paddingStart; the rows'
   // offset is a margin, not padding, because under an iOS hold the first row's
-  // start can fall below paddingStart.
+  // start can fall below paddingStart. The block's minimum height reaches the
+  // total size, so nothing after it depends on which rows are mounted: React
+  // removes rows that leave the window before it updates the block's style,
+  // and on iOS a layout of that in-between DOM clamped the pane to its range.
   const firstItem = virtualItems[0];
-  const lastItem = virtualItems.at(-1);
   return (
-    <div
-      ref={wrapperRef}
-      className="flex w-full flex-col"
-      style={{ paddingBottom: lastItem ? Math.max(0, totalSize - lastItem.end) : 0 }}
-    >
+    <div ref={wrapperRef} className="flex w-full flex-col">
       {headerBlock}
       <div
         className="flex w-full flex-col"
-        style={{ rowGap: ROW_GAP_PX, marginTop: firstItem ? firstItem.start - paddingStart : 0 }}
+        style={{
+          rowGap: ROW_GAP_PX,
+          marginTop: firstItem ? firstItem.start - paddingStart : 0,
+          minHeight: firstItem ? Math.max(0, totalSize - firstItem.start) : 0,
+        }}
       >
         {virtualItems.map((item) => {
           const bubble = bubbles[item.index];
