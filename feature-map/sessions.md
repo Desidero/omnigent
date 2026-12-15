@@ -335,6 +335,8 @@ the header menu), and each place is a separate entry point.
   picked with **Browse…**, before the role saves; changing the host clears the
   folder, and the two refresh together. This lets the Lead run on a connected host while
   the other roles run in sandboxes. The choice applies from the role's next session.
+  A role set to the sandbox starts each session in a new sandbox, with the project's
+  saved repository if it has one, and none of its host, folder or worktree, whatever host the project uses.
   Under **Routing**, **Receives routed events** picks the router, and under
   one **Reviewer** section, the project owner or a Manager can use **Add reviewer**
   and each role's **Remove** button to keep an ordered list of up to five reviewers.
