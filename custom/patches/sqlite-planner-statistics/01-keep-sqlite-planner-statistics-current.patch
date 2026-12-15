@@ -1,0 +1,453 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Tue, 15 Dec 2026 20:29:10 +0000
+Subject: [PATCH] fix(db): keep SQLite planner statistics current
+
+SQLite orders joins from sqlite_stat1, which only ANALYZE or PRAGMA
+optimize writes, and Omnigent never ran either. On a database that was
+never analyzed, the child-session preview query
+(_latest_message_items_query) drives its join from every item in the
+workspace and probes the ranked top-N rows for each one: 10-80 s for
+5-112 children on a database with ~340k items, under 0.2 s once
+analyzed.
+
+The server now refreshes the statistics of every SQLite database it
+opened, once at startup and then hourly, in a worker thread:
+PRAGMA optimize=0x10002, which analyzes only tables whose statistics are
+missing or stale, or ANALYZE on SQLite before 3.46, where optimize only
+checks tables the same connection has queried. Both run under
+PRAGMA analysis_limit=1000, which keeps a pass to tens of milliseconds
+on that database and still gives the keyed plan. The refresh uses a raw
+DBAPI connection so it stays out of statement listeners; other dialects
+are skipped, and a failure (such as a lock held past busy_timeout by
+another process) is logged and retried on the next pass.
+
+Forcing the join order in the query instead would need a SQLite-only
+CROSS JOIN construct and leave other statistics-sensitive queries
+exposed, so this fixes the statistics.
+
+Not upstream yet: proposed from fix/sqlite-planner-statistics; drop this copy once it merges.
+
+Signed-off-by: Desidero <desidero@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/DATABASE_BEST_PRACTICES.md    |   7 ++
+ omnigent/db/sqlite_statistics.py   | 170 +++++++++++++++++++++++++++++
+ omnigent/db/utils.py               |   8 ++
+ omnigent/server/app.py             |  10 +-
+ tests/db/test_sqlite_statistics.py | 143 ++++++++++++++++++++++++
+ 5 files changed, 337 insertions(+), 1 deletion(-)
+ create mode 100644 omnigent/db/sqlite_statistics.py
+ create mode 100644 tests/db/test_sqlite_statistics.py
+
+diff --git a/docs/DATABASE_BEST_PRACTICES.md b/docs/DATABASE_BEST_PRACTICES.md
+index fdf74c8bfca4ea37b2c875bf0426ca30356ec3c7..c9b483820ab165826c6b74aea0e5a439c6986fca 100644
+--- a/docs/DATABASE_BEST_PRACTICES.md
++++ b/docs/DATABASE_BEST_PRACTICES.md
+@@ -102,6 +102,13 @@ Returning few rows with `LIMIT` does not bound an otherwise unbounded scan.
+   supported and needed to preserve the bound. A covering index for the filters
+   and ordering is the starting point; verify the actual plan and residual
+   filters rather than assuming the index guarantees bounded work.
++- SQLite orders joins from `sqlite_stat1`, which it never writes by itself,
++  and a connection reads it only when it opens. The server refreshes it at
++  startup and hourly (`omnigent/db/sqlite_statistics.py`): `PRAGMA
++  optimize=0x10002`, or a sampled `ANALYZE` before SQLite 3.46; pooled
++  connections reopen when the statistics change. A SQLite plan check should
++  state whether it runs with statistics; to repair a database by hand, run
++  `ANALYZE;` on it once and restart the processes that use it.
+ 
+ ## Deletion, normalization, and vertical splits
+ 
+diff --git a/omnigent/db/sqlite_statistics.py b/omnigent/db/sqlite_statistics.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..20d724f51aa48f4a9bbeeff35b123aec321a826a
+--- /dev/null
++++ b/omnigent/db/sqlite_statistics.py
+@@ -0,0 +1,170 @@
++"""Keep SQLite query-planner statistics current.
++
++SQLite chooses join order and indexes from ``sqlite_stat1``, which only
++``ANALYZE`` or ``PRAGMA optimize`` writes. Without it, joins against
++``conversation_items`` can scan a whole workspace instead of seeking by key.
++Other dialects maintain their own statistics, so these helpers skip them.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import logging
++import sqlite3
++import threading
++from collections.abc import Awaitable, Callable, Sequence
++from typing import Any
++from weakref import WeakKeyDictionary
++
++from sqlalchemy import Engine, event
++from sqlalchemy.engine.interfaces import DBAPICursor
++from sqlalchemy.exc import DisconnectionError
++
++_logger = logging.getLogger(__name__)
++
++# Rows sampled per index. SQLite recommends 100-1000; this keeps a refresh to
++# tens of milliseconds on databases with hundreds of thousands of items.
++SQLITE_ANALYSIS_LIMIT = 1000
++# Before 3.32 SQLite ignores the limit, so it only analyzes a database without statistics.
++_ANALYSIS_LIMIT_VERSION = (3, 32, 0)
++# A pass gives up on a busy write lock quickly, so shutdown never waits long on it.
++_REFRESH_BUSY_TIMEOUT_MS = 2000
++# SQLite suggests running ``PRAGMA optimize`` periodically on long-lived connections.
++SQLITE_STATISTICS_REFRESH_SECONDS = 60 * 60
++# ``PRAGMA optimize=0x10002`` checks every table from 3.46.0; older releases
++# only check tables the same connection has queried, so they need ``ANALYZE``.
++_OPTIMIZE_CHECKS_ALL_TABLES_VERSION = (3, 46, 0)
++_GENERATION_KEY = "omnigent_sqlite_statistics_generation"
++
++
++class _StatisticsGeneration:
++    """Counts the statistics changes an engine's connections must load."""
++
++    def __init__(self) -> None:
++        self.value = 0
++
++
++_generations: WeakKeyDictionary[Engine, _StatisticsGeneration] = WeakKeyDictionary()
++_generations_lock = threading.Lock()
++
++
++def reload_statistics_on_change(engine: Engine) -> None:
++    """
++    Reopen a SQLite engine's pooled connections after its statistics change.
++
++    A connection reads ``sqlite_stat1`` when it opens and keeps those statistics
++    until it closes, so a refresh would not reach connections already in the pool.
++
++    :param engine: A SQLite engine, before it hands out connections.
++    """
++    generation = _StatisticsGeneration()
++    with _generations_lock:
++        if engine in _generations:
++            return
++        _generations[engine] = generation
++
++    def stamp(_dbapi_connection: Any, record: Any) -> None:
++        record.info[_GENERATION_KEY] = generation.value
++
++    def check(_dbapi_connection: Any, record: Any, _proxy: Any) -> None:
++        if record.info.get(_GENERATION_KEY) != generation.value:
++            # The pool replaces a connection that raises this on checkout.
++            raise DisconnectionError("SQLite planner statistics changed")
++
++    event.listen(engine, "connect", stamp)
++    event.listen(engine, "checkout", check)
++
++
++def _statistics_rows(cursor: DBAPICursor) -> list[Any] | None:
++    """Return the rows of ``sqlite_stat1``, or ``None`` when it does not exist."""
++    cursor.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'")
++    if cursor.fetchone() is None:
++        return None
++    cursor.execute("SELECT tbl, idx, stat FROM sqlite_stat1 ORDER BY tbl, idx")
++    return list(cursor.fetchall())
++
++
++def refresh_sqlite_statistics(
++    engine: Engine, *, sqlite_version: tuple[int, int, int] | None = None
++) -> bool:
++    """
++    Refresh the planner statistics of a SQLite database; skip other dialects.
++
++    Runs ``PRAGMA optimize=0x10002``, which analyzes only tables whose statistics
++    are missing or stale, or a sampled ``ANALYZE`` on SQLite before 3.46. When
++    the statistics change, the engine's pooled connections reopen on their next
++    checkout to load them.
++
++    :param engine: Engine whose database to refresh, e.g. the shared ``chat.db`` engine.
++    :param sqlite_version: SQLite library version, e.g. ``(3, 45, 1)``; defaults
++        to the version of the engine's driver.
++    :returns: Whether the statistics changed.
++    """
++    if engine.dialect.name != "sqlite":
++        return False
++    reload_statistics_on_change(engine)
++    if sqlite_version is None:
++        sqlite_version = getattr(engine.dialect.dbapi, "sqlite_version_info", None) or (
++            sqlite3.sqlite_version_info
++        )
++    statement = (
++        "PRAGMA optimize=0x10002"
++        if sqlite_version >= _OPTIMIZE_CHECKS_ALL_TABLES_VERSION
++        else "ANALYZE"
++    )
++    # A raw DBAPI connection keeps this maintenance out of statement listeners.
++    connection = engine.raw_connection()
++    try:
++        cursor = connection.cursor()
++        try:
++            cursor.execute(f"PRAGMA busy_timeout={_REFRESH_BUSY_TIMEOUT_MS}")
++            before = _statistics_rows(cursor)
++            if before is not None and sqlite_version < _ANALYSIS_LIMIT_VERSION:
++                return False
++            cursor.execute(f"PRAGMA analysis_limit={SQLITE_ANALYSIS_LIMIT}")
++            cursor.execute(statement)
++            connection.commit()
++            changed = _statistics_rows(cursor) != before
++        finally:
++            cursor.close()
++    finally:
++        # Discards this connection's busy timeout and analysis limit, even after a failure.
++        connection.invalidate()
++        connection.close()
++    if changed:
++        with _generations_lock:
++            _generations[engine].value += 1
++    return changed
++
++
++async def refresh_sqlite_statistics_periodically(
++    engines: Callable[[], Sequence[Engine]],
++    *,
++    interval_seconds: float = SQLITE_STATISTICS_REFRESH_SECONDS,
++    sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
++) -> None:
++    """
++    Refresh each SQLite engine's statistics now, then every ``interval_seconds``.
++
++    Each refresh runs in a worker thread so the event loop stays responsive. A
++    failure, such as another process holding the write lock past
++    ``busy_timeout``, is logged and retried on the next pass.
++
++    :param engines: Returns the engines to maintain on each pass, e.g.
++        :func:`~omnigent.db.utils.cached_engines`; non-SQLite engines are skipped.
++    :param interval_seconds: Seconds between passes, e.g. ``3600``.
++    :param sleep: Awaits the delay between passes; tests substitute a fake.
++    """
++    while True:
++        for engine in engines():
++            if engine.dialect.name != "sqlite":
++                continue
++            try:
++                await asyncio.to_thread(refresh_sqlite_statistics, engine)
++            except Exception:
++                _logger.warning(
++                    "Could not refresh SQLite planner statistics for %s; retrying later",
++                    engine.url.render_as_string(hide_password=True),
++                    exc_info=True,
++                )
++        await sleep(interval_seconds)
+diff --git a/omnigent/db/utils.py b/omnigent/db/utils.py
+index cdf0dbe3d2f010b293b7a8e75ef5b18ced2a0ccc..909cc66f0114479a1b0bdc6d09872ec0a32527ae 100644
+--- a/omnigent/db/utils.py
++++ b/omnigent/db/utils.py
+@@ -36,6 +36,7 @@ from omnigent.db.cockroachdb import (
+ )
+ from omnigent.db.metrics import record_transaction_retry
+ from omnigent.db.query_context import query_name_scope
++from omnigent.db.sqlite_statistics import reload_statistics_on_change
+ from omnigent.entities import NewConversationItem
+ 
+ _logger = logging.getLogger(__name__)
+@@ -332,6 +333,7 @@ def _create_engine(db_uri: str, *, pool: dict[str, Any] | None = None) -> Engine
+             finally:
+                 cur.close()
+ 
++        reload_statistics_on_change(engine)
+         return engine
+     # Lakebase (managed Postgres) authenticates with a short-lived OAuth token
+     # re-minted per connection; everything else uses the static URI as-is. The
+@@ -933,6 +935,12 @@ def _initialize_or_verify_schema(
+             )
+ 
+ 
++def cached_engines() -> list[Engine]:
++    """Return the engines this process has opened through the engine cache."""
++    with _engine_lock:
++        return list(_engine_cache.values())
++
++
+ def clear_engine_cache() -> None:
+     """
+     Dispose of all cached engines and clear the engine cache.
+diff --git a/omnigent/server/app.py b/omnigent/server/app.py
+index f4008c269dcaf2cbc9c9e50aa004064db3be09ee..d51de5076ec490f6a7aab018c70e91a385f9e921 100644
+--- a/omnigent/server/app.py
++++ b/omnigent/server/app.py
+@@ -44,7 +44,8 @@ from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+ from omnigent.db.account_authority import account_authority_scope
+ from omnigent.db.db_models import InvalidUuidError
+ from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
+-from omnigent.db.utils import shared_read_scope
++from omnigent.db.sqlite_statistics import refresh_sqlite_statistics_periodically
++from omnigent.db.utils import cached_engines, shared_read_scope
+ from omnigent.debug_logging import (
+     add_audit_attrs,
+     audit_event_logger,
+@@ -3378,6 +3379,10 @@ def create_app(
+             stuck_tool_calls.start()
+         # Startup is done; uvicorn starts serving once this lifespan yields.
+         froze_startup_heap = _freeze_startup_heap()
++        # SQLite plans joins from statistics it never gathers by itself.
++        sqlite_statistics_task = asyncio.create_task(
++            refresh_sqlite_statistics_periodically(cached_engines)
++        )
+         try:
+             with monitor_event_loop():
+                 yield
+@@ -3427,6 +3432,9 @@ def create_app(
+             metrics_publish_task.cancel()
+             with suppress(asyncio.CancelledError):
+                 await metrics_publish_task
++            sqlite_statistics_task.cancel()
++            with suppress(asyncio.CancelledError):
++                await sqlite_statistics_task
+             # Stop in-flight background managed-sandbox launches so a
+             # slow provision doesn't outlive the ASGI shutdown, after giving
+             # unbound ones the deployment's drain to bind their host (see the
+diff --git a/tests/db/test_sqlite_statistics.py b/tests/db/test_sqlite_statistics.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d131021c18540903d1f81240551f54aa551155ed
+--- /dev/null
++++ b/tests/db/test_sqlite_statistics.py
+@@ -0,0 +1,143 @@
++"""SQLite planner statistics keep the latest-message join keyed by its top-N rows."""
++
++from __future__ import annotations
++
++import asyncio
++import re
++import sqlite3
++from pathlib import Path
++from types import SimpleNamespace
++from typing import cast
++
++import pytest
++import sqlalchemy as sa
++
++from omnigent.db.sqlite_statistics import (
++    refresh_sqlite_statistics,
++    refresh_sqlite_statistics_periodically,
++)
++from omnigent.entities.conversation import MessageData, NewConversationItem
++from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
++
++_HAS_STAT1 = "SELECT count(*) FROM sqlite_master WHERE name = 'sqlite_stat1'"
++# The analyzed plan seeks each ranked key; without statistics SQLite instead walks
++# every item in the workspace and probes the ranked rows for each one.
++_KEYED_ITEM_LOOKUP = re.compile(
++    r"SEARCH (TABLE )?conversation_items USING (COVERING )?INDEX \w+ "
++    r"\(.*conversation_id=\? .*position=\?\)"
++)
++
++
++def _seeded_store(tmp_path: Path) -> tuple[SqlAlchemyConversationStore, list[str]]:
++    """Return a fresh, never-analyzed SQLite store with several chatty conversations."""
++    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'chat.db'}")
++    conversation_ids = []
++    for index in range(12):
++        conversation = store.create_conversation(title=f"child {index}")
++        store.append(
++            conversation.id,
++            [
++                NewConversationItem(
++                    type="message",
++                    response_id=f"resp_{turn}",
++                    data=MessageData(
++                        role="assistant",
++                        content=[{"type": "output_text", "text": f"turn {turn}"}],
++                        agent="worker",
++                    ),
++                )
++                for turn in range(40)
++            ],
++        )
++        conversation_ids.append(conversation.id)
++    return store, conversation_ids
++
++
++def _latest_message_plans(
++    store: SqlAlchemyConversationStore, conversation_ids: list[str]
++) -> list[str]:
++    """Run the child-preview read, then plan its statement on two pooled connections at once."""
++    captured: list[tuple[str, object]] = []
++
++    def record(_connection, _cursor, statement, parameters, *_args) -> None:
++        if "row_number()" in statement:
++            captured.append((statement, parameters))
++
++    sa.event.listen(store._conv_engine, "before_cursor_execute", record)
++    try:
++        latest = store.list_latest_message_items_for_conversations(conversation_ids, 10)
++    finally:
++        sa.event.remove(store._conv_engine, "before_cursor_execute", record)
++    assert all(len(items) == 10 for items in latest.values())
++    (statement, parameters), *_ = captured
++    with store._conv_engine.connect() as first, store._conv_engine.connect() as second:
++        return [
++            "\n".join(
++                row[-1]
++                for row in connection.exec_driver_sql(
++                    "EXPLAIN QUERY PLAN " + statement, parameters
++                ).all()
++            )
++            for connection in (first, second)
++        ]
++
++
++@pytest.mark.parametrize(
++    "sqlite_version",
++    [
++        pytest.param(
++            sqlite3.sqlite_version_info,
++            id="optimize",
++            marks=pytest.mark.skipif(
++                sqlite3.sqlite_version_info < (3, 46, 0),
++                reason="PRAGMA optimize=0x10002 checks every table from SQLite 3.46",
++            ),
++        ),
++        pytest.param((3, 45, 1), id="analyze-before-3.46"),
++    ],
++)
++def test_refresh_keys_the_latest_message_join_on_an_unanalyzed_database(
++    tmp_path: Path, sqlite_version: tuple[int, int, int]
++) -> None:
++    store, conversation_ids = _seeded_store(tmp_path)
++    with store._conv_engine.connect() as connection:
++        assert connection.exec_driver_sql(_HAS_STAT1).scalar() == 0
++
++    # Both pooled connections load the schema, and so the statistics, before the refresh.
++    _latest_message_plans(store, conversation_ids)
++
++    assert refresh_sqlite_statistics(store._conv_engine, sqlite_version=sqlite_version)
++
++    with store._conv_engine.connect() as connection:
++        assert connection.exec_driver_sql("SELECT count(*) FROM sqlite_stat1").scalar() > 0
++    for plan in _latest_message_plans(store, conversation_ids):
++        assert _KEYED_ITEM_LOOKUP.search(plan), plan
++    # Unchanged statistics leave the pooled connections open.
++    assert refresh_sqlite_statistics(store._conv_engine, sqlite_version=sqlite_version) is False
++    # SQLite before 3.32 cannot sample, so it never re-analyzes existing statistics.
++    assert refresh_sqlite_statistics(store._conv_engine, sqlite_version=(3, 31, 1)) is False
++
++
++def test_periodic_refresh_runs_now_and_skips_other_dialects(tmp_path: Path) -> None:
++    store, _ = _seeded_store(tmp_path)
++    # No connection is opened for a non-SQLite engine, so a bare dialect name suffices.
++    postgres = cast(sa.Engine, SimpleNamespace(dialect=SimpleNamespace(name="postgresql")))
++    delays: list[float] = []
++
++    async def stop_after_first_pass(delay: float) -> None:
++        delays.append(delay)
++        raise asyncio.CancelledError
++
++    with pytest.raises(asyncio.CancelledError):
++        asyncio.run(
++            refresh_sqlite_statistics_periodically(
++                lambda: [postgres, store._conv_engine],
++                interval_seconds=60,
++                sleep=stop_after_first_pass,
++            )
++        )
++
++    assert delays == [60]
++    with store._conv_engine.connect() as connection:
++        assert connection.exec_driver_sql("SELECT count(*) FROM sqlite_stat1").scalar() > 0
++    assert refresh_sqlite_statistics(postgres) is False
