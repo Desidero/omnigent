@@ -30,6 +30,18 @@ def test_each_unprompted_tool_is_a_registered_omnigent_tool_named_once() -> None
     assert len(UNPROMPTED_OMNIGENT_TOOLS) == len(set(UNPROMPTED_OMNIGENT_TOOLS))
 
 
+def test_the_open_items_tools_run_unprompted() -> None:
+    """They change only the session's own open items list, which an agent keeps as it plans."""
+    from omnigent.tools.builtins.open_items import OPEN_ITEMS_TOOL_NAMES
+
+    assert OPEN_ITEMS_TOOL_NAMES == {
+        "sys_open_items_raise",
+        "sys_open_items_update",
+        "sys_open_items_list",
+    }
+    assert set(UNPROMPTED_OMNIGENT_TOOLS) >= OPEN_ITEMS_TOOL_NAMES
+
+
 def test_reviewed_and_memory_tools_stay_off_the_exact_name_list() -> None:
     """Reviewed changes keep Omnigent's review; memory tools go through Claude's hook."""
     unprompted = set(UNPROMPTED_OMNIGENT_TOOLS)
