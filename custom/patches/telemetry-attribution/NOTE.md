@@ -1,7 +1,7 @@
 # telemetry-attribution
 
 Needs: none
-Covers: a4b3a0e98881dff8
+Covers: 2c27a81fc8336166
 
 Exported spans carry the runner (`omnigent.runner.id`), the host
 (`omnigent.host.id`, a resource attribute) and, when you opt in, the acting

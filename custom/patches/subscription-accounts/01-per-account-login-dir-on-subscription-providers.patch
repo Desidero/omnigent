@@ -37,7 +37,7 @@ Docs: none (documented with its series in docs/providers.md)
  omnigent/harnesses/codex_native/main.py       |   3 +
  omnigent/host/connect.py                      |   7 +
  omnigent/onboarding/configure_models.py       |  14 +-
- omnigent/onboarding/harness_install.py        |  53 +++-
+ omnigent/onboarding/harness_install.py        |  44 +++-
  omnigent/onboarding/harness_readiness.py      |  28 ++
  omnigent/onboarding/provider_config.py        |  53 +++-
  omnigent/onboarding/subscription_accounts.py  | 194 ++++++++++++++
@@ -46,15 +46,15 @@ Docs: none (documented with its series in docs/providers.md)
  tests/onboarding/test_harness_install.py      |   2 +-
  .../onboarding/test_subscription_accounts.py  | 241 ++++++++++++++++++
  tests/runtime/test_provider_spawn_env.py      |  59 +++++
- 15 files changed, 767 insertions(+), 36 deletions(-)
+ 15 files changed, 760 insertions(+), 34 deletions(-)
  create mode 100644 omnigent/onboarding/subscription_accounts.py
  create mode 100644 tests/onboarding/test_subscription_accounts.py
 
 diff --git a/omnigent/cli_config.py b/omnigent/cli_config.py
-index 8b74bc019986ed763e7e071b67d052675d1c30c4..ef6afbe44bd4799a186289473021480ee5e50375 100644
+index e1350188197074bef12db1be11b5397b6ae8f396..7d710a185da13c554e705633dd291bc2a3f89a44 100644
 --- a/omnigent/cli_config.py
 +++ b/omnigent/cli_config.py
-@@ -621,6 +621,7 @@ def _configure_harness_add(family: str | None = None) -> str | None:
+@@ -622,6 +622,7 @@ def _configure_harness_add(family: str | None = None) -> str | None:
          OPENAI_FAMILY,
          PI_SURFACE,
          RESPONSES_WIRE_API,
@@ -62,7 +62,7 @@ index 8b74bc019986ed763e7e071b67d052675d1c30c4..ef6afbe44bd4799a186289473021480e
          SUBSCRIPTION_KIND,
          load_providers,
          provider_entry_settings,
-@@ -824,22 +825,41 @@ def _configure_harness_add(family: str | None = None) -> str | None:
+@@ -825,22 +826,41 @@ def _configure_harness_add(family: str | None = None) -> str | None:
              raise click.ClickException("internal: subscription option missing a cli login")
          from omnigent.onboarding.configure_models import cli_display_name
  
@@ -112,7 +112,7 @@ index 8b74bc019986ed763e7e071b67d052675d1c30c4..ef6afbe44bd4799a186289473021480e
                  return None
          # CLIs listed in _CLI_LOGIN_BRAND (claude / codex) require a login step.
          # CLIs not listed (pi) manage their own auth — no login step needed.
-@@ -856,8 +876,13 @@ def _configure_harness_add(family: str | None = None) -> str | None:
+@@ -857,8 +877,13 @@ def _configure_harness_add(family: str | None = None) -> str | None:
              # once the CLI is actually authenticated — otherwise we'd persist a
              # phantom subscription that strands the user at the harness's own login
              # screen at run time (the exact bug this whole flow fixes).
@@ -127,7 +127,7 @@ index 8b74bc019986ed763e7e071b67d052675d1c30c4..ef6afbe44bd4799a186289473021480e
                  return f"✗ {disp} login not completed — subscription not added"
          # Drop the existing subscription(s) now that we know we're proceeding.
          # Done after any login so a failed login leaves the existing entry intact.
-@@ -868,9 +893,9 @@ def _configure_harness_add(family: str | None = None) -> str | None:
+@@ -869,9 +894,9 @@ def _configure_harness_add(family: str | None = None) -> str | None:
                  _save_global_config({"providers": remaining})
          # Signing in again re-enables a login dismissed when setup removed an invalid entry.
          _clear_detection_dismissal(cli_name)
@@ -140,7 +140,7 @@ index 8b74bc019986ed763e7e071b67d052675d1c30c4..ef6afbe44bd4799a186289473021480e
  
      elif kind == "gateway":
          gemini_gateway = family == GEMINI_FAMILY
-@@ -3392,6 +3417,13 @@ def _remove_subscription(provider: str, family: str) -> str | None:
+@@ -3454,6 +3479,13 @@ def _remove_subscription(provider: str, family: str) -> str | None:
          if spec is not None and spec.logout_args is not None
          else "logout"
      )
@@ -154,7 +154,7 @@ index 8b74bc019986ed763e7e071b67d052675d1c30c4..ef6afbe44bd4799a186289473021480e
      choice = select(
          f"Remove {disp} subscription?",
          [f"Yes — sign out of {disp} and remove", "No — keep it"],
-@@ -3405,7 +3437,7 @@ def _remove_subscription(provider: str, family: str) -> str | None:
+@@ -3467,7 +3499,7 @@ def _remove_subscription(provider: str, family: str) -> str | None:
      )
      if choice != 0:
          return None
@@ -211,10 +211,10 @@ index 12974099e2d1d4d3bce88bc9377d44eb7a0c32ab..bc5723c059880a171f80d1064c8d7b70
              return _native_claude_config_from_entry(entry, refresh_models=refresh_models)
          ucode_config = _ucode_config_for_profile(
 diff --git a/omnigent/harnesses/codex_native/app_server.py b/omnigent/harnesses/codex_native/app_server.py
-index e21b81b5cc4487f7b9e413aafce7aa46e12cb3e6..b33c9ddfe8b63226eba6b131a6076b3b29661e76 100644
+index 182d1cf13718fb52a62c8d8010aaab62e47ec3a7..b6c95fb52c6ef8d40c0502774f215114a85480de 100644
 --- a/omnigent/harnesses/codex_native/app_server.py
 +++ b/omnigent/harnesses/codex_native/app_server.py
-@@ -4894,6 +4894,15 @@ def _ambient_builtin_codex_provider(config_profile: str | None) -> str | None:
+@@ -4934,6 +4934,15 @@ def _ambient_builtin_codex_provider(config_profile: str | None) -> str | None:
      return effective_self_sufficient_builtin_provider(config)
  
  
@@ -230,7 +230,7 @@ index e21b81b5cc4487f7b9e413aafce7aa46e12cb3e6..b33c9ddfe8b63226eba6b131a6076b3b
  def _resolve_subscription_launch(
      entry: ProviderEntry, model: str | None, explicit: dict[str, object]
  ) -> NativeCodexLaunch:
-@@ -4920,7 +4929,7 @@ def _resolve_subscription_launch(
+@@ -4960,7 +4969,7 @@ def _resolve_subscription_launch(
      # Gateway provider), which would silently hijack a Subscription selection. A
      # no-op when the user's config sets no custom default.
      subscription_overrides = ['model_provider="openai"']
@@ -239,7 +239,7 @@ index e21b81b5cc4487f7b9e413aafce7aa46e12cb3e6..b33c9ddfe8b63226eba6b131a6076b3b
          log_info_once(
              _logger,
              "native-codex routing: Codex CLI login (subscription provider %r; Codex is logged in)",
-@@ -4932,7 +4941,14 @@ def _resolve_subscription_launch(
+@@ -4972,7 +4981,14 @@ def _resolve_subscription_launch(
              profile=None,
              summary=f"Codex CLI login (subscription provider {entry.name!r}; Codex is logged in)",
          )
@@ -255,7 +255,7 @@ index e21b81b5cc4487f7b9e413aafce7aa46e12cb3e6..b33c9ddfe8b63226eba6b131a6076b3b
      if fallback is not None:
          return fallback
      log_info_once(
-@@ -5066,6 +5082,11 @@ def resolve_native_codex_launch(
+@@ -5106,6 +5122,11 @@ def resolve_native_codex_launch(
          )
          if spec_entry is not None:
              if spec_entry.kind == SUBSCRIPTION_KIND:
@@ -268,10 +268,10 @@ index e21b81b5cc4487f7b9e413aafce7aa46e12cb3e6..b33c9ddfe8b63226eba6b131a6076b3b
                  # logged in or not. The machine-default path would substitute
                  # the first OTHER routable provider on a logged-out Codex
 diff --git a/omnigent/harnesses/codex_native/main.py b/omnigent/harnesses/codex_native/main.py
-index f5706efa788ac0e9f44cb6177654543961667749..a7c44fe7616163d3e785558ef658bd10e983b475 100644
+index e3b1a1c142e4676447cc7873780883f5b09f006d..ca0ad0f59a4b09535b065477660418da11e78c36 100644
 --- a/omnigent/harnesses/codex_native/main.py
 +++ b/omnigent/harnesses/codex_native/main.py
-@@ -471,6 +471,9 @@ def run_codex_native(
+@@ -472,6 +472,9 @@ def run_codex_native(
      if not resolved_command:
          raise click.ClickException("Codex command must not be empty.")
      _preflight_local_tools()
@@ -282,10 +282,10 @@ index f5706efa788ac0e9f44cb6177654543961667749..a7c44fe7616163d3e785558ef658bd10
          raise click.ClickException(
              "Codex requires a resolved Omnigent server URL. The CLI should call "
 diff --git a/omnigent/host/connect.py b/omnigent/host/connect.py
-index d5d09289bf5a8e99f5142690748644601bfa14f6..83af96b94945d5cc9e5361489cd7e740f08d0cd0 100644
+index e72e9a5d06dde02b0007907113c7e25ebb8f258a..9914d5021b0525f4337314b34f76c85c2f3e94ca 100644
 --- a/omnigent/host/connect.py
 +++ b/omnigent/host/connect.py
-@@ -2448,6 +2448,13 @@ class HostProcess:
+@@ -2462,6 +2462,13 @@ class HostProcess:
                      frame, f"Cannot install session inference config: {exc}"
                  )
              env["OMNIGENT_INFERENCE_CONFIG"] = str(inference_path)
@@ -339,18 +339,18 @@ index 5d34e0ecd749e90423780d8408868fbde51b6429..33706ff0c437311032886b4f77e8ad1a
  
  def build_cli_config_provider_entry(
 diff --git a/omnigent/onboarding/harness_install.py b/omnigent/onboarding/harness_install.py
-index 0e02d3de1a13af450c3081d374f176d3a64a6c9c..1992364233cde6269962dc1c0a0246f380e1f3d2 100644
+index ca2f3c322f881506165ae22bbdf7196918cc82cf..fdd6f5e50f5149b37a2fd7ff4236720589ebb536 100644
 --- a/omnigent/onboarding/harness_install.py
 +++ b/omnigent/onboarding/harness_install.py
-@@ -46,6 +46,7 @@ import sys
+@@ -47,6 +47,7 @@ import tempfile
  import threading
  import time
  from collections import deque
 +from collections.abc import Mapping
  from pathlib import Path
- from typing import NamedTuple
- 
-@@ -846,7 +847,7 @@ READINESS_CLI_PROBE_TIMEOUT_S = 10.0
+ from typing import Any, NamedTuple
+ from urllib.parse import urlparse
+@@ -932,7 +933,7 @@ READINESS_CLI_PROBE_TIMEOUT_S = 10.0
  # Cache successful probes to limit subprocess churn during readiness checks.
  # Launchers can delegate to an updated executable without changing themselves.
  _VERSION_PROBE_CACHE: dict[tuple[str, int, int], tuple[str, float]] = {}
@@ -359,7 +359,7 @@ index 0e02d3de1a13af450c3081d374f176d3a64a6c9c..1992364233cde6269962dc1c0a0246f3
  _PROBE_CACHE_LOCK = threading.Lock()
  # ponytail: a 60s TTL bounds staleness without tracking launcher dependencies.
  _VERSION_PROBE_CACHE_TTL_S = 60.0
-@@ -1405,7 +1406,22 @@ def install_harness_cli(key: str) -> bool:
+@@ -1491,7 +1492,22 @@ def install_harness_cli(key: str) -> bool:
      return try_install_harness_cli(key).installed
  
  
@@ -383,7 +383,7 @@ index 0e02d3de1a13af450c3081d374f176d3a64a6c9c..1992364233cde6269962dc1c0a0246f3
      """Return whether the harness CLI itself reports a usable login.
  
      Asks the CLI's own status command (``claude auth status`` /
-@@ -1432,6 +1448,8 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
+@@ -1518,6 +1534,8 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
          ``"openai"`` (Codex), or ``"gemini"`` (Antigravity, via ``agy models``).
      :param timeout: Seconds to wait for the status subprocess, e.g. ``10.0`` on
          the readiness path where a hung CLI must not stall the refresh.
@@ -392,7 +392,7 @@ index 0e02d3de1a13af450c3081d374f176d3a64a6c9c..1992364233cde6269962dc1c0a0246f3
      :returns: ``True`` when the CLI reports a usable login; ``False`` when the
          key has no status command, the CLI binary is missing, the status
          process failed to spawn, or the CLI reports no login.
-@@ -1452,7 +1470,7 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
+@@ -1538,7 +1556,7 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
      # are sticky, and the readiness loop re-probing a logged-in CLI every
      # refresh is the ambient storm. Negatives always re-probe so a login
      # made a moment ago is seen immediately.
@@ -401,7 +401,7 @@ index 0e02d3de1a13af450c3081d374f176d3a64a6c9c..1992364233cde6269962dc1c0a0246f3
      with _PROBE_CACHE_LOCK:
          if time.monotonic() < _LOGIN_PROBE_CACHE.get(cache_key, 0.0):
              return True
-@@ -1465,6 +1483,7 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
+@@ -1551,6 +1569,7 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
              capture_output=True,
              text=True,
              cwd=probe_cwd,
@@ -409,7 +409,7 @@ index 0e02d3de1a13af450c3081d374f176d3a64a6c9c..1992364233cde6269962dc1c0a0246f3
          )
      except (OSError, subprocess.TimeoutExpired):
          return False
-@@ -1491,7 +1510,7 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
+@@ -1577,7 +1596,7 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
      return logged_in
  
  
@@ -418,7 +418,7 @@ index 0e02d3de1a13af450c3081d374f176d3a64a6c9c..1992364233cde6269962dc1c0a0246f3
      """Run the harness CLI's interactive subscription login; return logged-in state.
  
      Lets ``configure harnesses`` be the single place to sign in: when the user
-@@ -1505,6 +1524,8 @@ def harness_login(key: str) -> bool:
+@@ -1591,6 +1610,8 @@ def harness_login(key: str) -> bool:
  
      :param key: A harness family, ``"anthropic"`` (Claude), ``"openai"``
          (Codex), or ``"gemini"`` (Antigravity).
@@ -427,38 +427,29 @@ index 0e02d3de1a13af450c3081d374f176d3a64a6c9c..1992364233cde6269962dc1c0a0246f3
      :returns: ``True`` when the harness CLI is logged in after the attempt
          (including the already-logged-in short-circuit); ``False`` when the key
          has no login command, the CLI binary is missing, the login process
-@@ -1517,7 +1538,7 @@ def harness_login(key: str) -> bool:
-     if binary is None:
-         return False
-     argv_binary = binary if key == GEMINI_FAMILY else spec.binary
--    if harness_cli_logged_in(key):
-+    if _logged_in_as(key, env):
+@@ -1611,7 +1632,7 @@ def harness_login(key: str) -> bool:
+ 
+     def _logged_in() -> bool:
+         # Genie has no status command; its onboarding writes the provider instead.
+-        return genie_onboarded() if key == GENIE_KEY else harness_cli_logged_in(key)
++        return genie_onboarded() if key == GENIE_KEY else _logged_in_as(key, env)
+ 
+     if _logged_in():
          return True
-     try:
-         # Open /dev/tty explicitly so the child process sees a real TTY even
-@@ -1536,19 +1557,25 @@ def harness_login(key: str) -> bool:
-         try:
-             if tty_fd is not None:
-                 subprocess.run(
--                    argv, check=False, timeout=600, stdin=tty_fd, stdout=tty_fd, stderr=tty_fd
-+                    argv,
-+                    check=False,
-+                    timeout=600,
-+                    stdin=tty_fd,
-+                    stdout=tty_fd,
-+                    stderr=tty_fd,
+@@ -1643,9 +1664,10 @@ def harness_login(key: str) -> bool:
+                     stdout=tty_fd,
+                     stderr=tty_fd,
+                     cwd=cwd,
 +                    env=_subprocess_env(env),
                  )
              else:
--                subprocess.run(argv, check=False, timeout=600)
-+                subprocess.run(argv, check=False, timeout=600, env=_subprocess_env(env))
+-                subprocess.run(argv, check=False, timeout=600, cwd=cwd)
++                subprocess.run(argv, check=False, timeout=600, cwd=cwd, env=_subprocess_env(env))
          finally:
              if tty_fd is not None:
                  os.close(tty_fd)
-     except (OSError, subprocess.TimeoutExpired):
-         return False
--    return harness_cli_logged_in(key)
-+    return _logged_in_as(key, env)
+@@ -1656,7 +1678,7 @@ def harness_login(key: str) -> bool:
+     return _logged_in()
  
  
 -def harness_logout(key: str) -> bool:
@@ -466,7 +457,7 @@ index 0e02d3de1a13af450c3081d374f176d3a64a6c9c..1992364233cde6269962dc1c0a0246f3
      """Run the harness CLI's logout; return whether it is now logged out.
  
      Drives the harness's own logout command (``claude auth logout`` /
-@@ -1559,6 +1586,8 @@ def harness_logout(key: str) -> bool:
+@@ -1667,6 +1689,8 @@ def harness_logout(key: str) -> bool:
  
      :param key: A harness family, ``"anthropic"`` (Claude) or ``"openai"``
          (Codex).
@@ -475,7 +466,7 @@ index 0e02d3de1a13af450c3081d374f176d3a64a6c9c..1992364233cde6269962dc1c0a0246f3
      :returns: ``True`` when the harness CLI is logged out after the attempt;
          ``False`` when the key has no logout command, the binary is missing, the
          process failed to spawn, or a login still resolves afterward.
-@@ -1569,7 +1598,9 @@ def harness_logout(key: str) -> bool:
+@@ -1677,7 +1701,9 @@ def harness_logout(key: str) -> bool:
      if shutil.which(spec.binary) is None:
          return False
      try:
@@ -486,17 +477,17 @@ index 0e02d3de1a13af450c3081d374f176d3a64a6c9c..1992364233cde6269962dc1c0a0246f3
      except (OSError, subprocess.TimeoutExpired):
          return False
      # Drop cached logged-in verdicts so the confirmation below re-probes —
-@@ -1577,4 +1608,4 @@ def harness_logout(key: str) -> bool:
+@@ -1685,4 +1711,4 @@ def harness_logout(key: str) -> bool:
      with _PROBE_CACHE_LOCK:
          for cache_key in [k for k in _LOGIN_PROBE_CACHE if k[0] == key]:
              del _LOGIN_PROBE_CACHE[cache_key]
 -    return not harness_cli_logged_in(key)
 +    return not _logged_in_as(key, env)
 diff --git a/omnigent/onboarding/harness_readiness.py b/omnigent/onboarding/harness_readiness.py
-index c7eb0295de17ac32f9a1f8396ef9e492d27c6b7b..297ccae8c90f12e231c31f5f3bddffc841f9dec6 100644
+index e13ec8d32284ee6901264635bd61e286071e842b..10b25b74adf9f78bd5c34c1d7a7758ce88a11c16 100644
 --- a/omnigent/onboarding/harness_readiness.py
 +++ b/omnigent/onboarding/harness_readiness.py
-@@ -604,6 +604,24 @@ def _claude_token_env_configured() -> bool:
+@@ -611,6 +611,24 @@ def _claude_token_env_configured() -> bool:
      )
  
  
@@ -521,7 +512,7 @@ index c7eb0295de17ac32f9a1f8396ef9e492d27c6b7b..297ccae8c90f12e231c31f5f3bddffc8
  def _claude_code_login_configured() -> bool:
      """Whether Claude Code's own subscription login is present on this machine.
  
-@@ -613,6 +631,11 @@ def _claude_code_login_configured() -> bool:
+@@ -620,6 +638,11 @@ def _claude_code_login_configured() -> bool:
  
      :returns: ``True`` when a usable Claude Code login is detected.
      """
@@ -533,7 +524,7 @@ index c7eb0295de17ac32f9a1f8396ef9e492d27c6b7b..297ccae8c90f12e231c31f5f3bddffc8
      try:
          from omnigent.onboarding import ambient
  
-@@ -990,6 +1013,11 @@ def _cli_family_availability(canonical: str, install_key: str) -> HarnessAvailab
+@@ -997,6 +1020,11 @@ def _cli_family_availability(canonical: str, install_key: str) -> HarnessAvailab
      # without depending on the probe resolving the CLI on PATH.
      if install_key == ANTHROPIC_FAMILY and _claude_managed_gateway_configured():
          return True
@@ -546,7 +537,7 @@ index c7eb0295de17ac32f9a1f8396ef9e492d27c6b7b..297ccae8c90f12e231c31f5f3bddffc8
          True
          if harness_cli_logged_in(install_key, timeout=READINESS_CLI_PROBE_TIMEOUT_S)
 diff --git a/omnigent/onboarding/provider_config.py b/omnigent/onboarding/provider_config.py
-index e77fd0abfad2563e5808ee865cc4d1ecda0018be..5e49986001e4ed6bf0170e62bc747a881c850671 100644
+index 902805787020572e474cd83557547c1f22c2627c..9a4a1f17ffb107c4cfafa5af1fc4971a01e894bd 100644
 --- a/omnigent/onboarding/provider_config.py
 +++ b/omnigent/onboarding/provider_config.py
 @@ -51,6 +51,7 @@ import os
@@ -557,7 +548,7 @@ index e77fd0abfad2563e5808ee865cc4d1ecda0018be..5e49986001e4ed6bf0170e62bc747a88
  from typing import Literal
  
  from omnigent.cli_invocation import cli_invocation
-@@ -127,6 +128,14 @@ DATABRICKS_KIND: Literal["databricks"] = "databricks"
+@@ -126,6 +127,14 @@ DATABRICKS_KIND: Literal["databricks"] = "databricks"
  CLI_CONFIG_KIND = "cli-config"
  BEDROCK_KIND = "bedrock"
  
@@ -572,7 +563,7 @@ index e77fd0abfad2563e5808ee865cc4d1ecda0018be..5e49986001e4ed6bf0170e62bc747a88
  # The CLIs whose own config file this build knows how to drive for a
  # ``cli-config`` provider. A ``cli-config`` entry naming any other CLI is a
  # shape from a newer build (or a stale entry a newer build wrote, e.g. a
-@@ -416,6 +425,10 @@ class ProviderEntry:
+@@ -415,6 +424,10 @@ class ProviderEntry:
          human display name (the table's ``name`` field, snapshotted at
          adoption), e.g. ``"Databricks Unity Gateway"``. ``None`` otherwise and
          when the table named none.
@@ -583,7 +574,7 @@ index e77fd0abfad2563e5808ee865cc4d1ecda0018be..5e49986001e4ed6bf0170e62bc747a88
      :param default_families: The set of model families this provider is
          the **default** for. Sourced from the entry's ``default:`` flag:
          ``true`` → every family it serves (:func:`provider_families`); a
-@@ -439,6 +452,7 @@ class ProviderEntry:
+@@ -438,6 +451,7 @@ class ProviderEntry:
      default_families: frozenset[str] = frozenset()
      # Databricks Gemini routing is opt-in and has a separate default scope.
      native_gemini: bool = False
@@ -591,7 +582,7 @@ index e77fd0abfad2563e5808ee865cc4d1ecda0018be..5e49986001e4ed6bf0170e62bc747a88
  
      @property
      def default(self) -> bool:
-@@ -994,6 +1008,17 @@ def _parse_provider(name: str, raw: dict[str, object]) -> ProviderEntry:
+@@ -998,6 +1012,17 @@ def _parse_provider(name: str, raw: dict[str, object]) -> ProviderEntry:
              if cli_raw == "claude"
              else ({OPENAI_FAMILY} if cli_raw == "codex" else set())
          )
@@ -609,7 +600,7 @@ index e77fd0abfad2563e5808ee865cc4d1ecda0018be..5e49986001e4ed6bf0170e62bc747a88
          # claude/codex subscriptions are locked to their own CLIs and cannot
          # drive pi. A pi subscription explicitly opts into Pi's own native auth
          # and may default the pi surface (pi_capable=True, served={}).
-@@ -1004,6 +1029,7 @@ def _parse_provider(name: str, raw: dict[str, object]) -> ProviderEntry:
+@@ -1008,6 +1033,7 @@ def _parse_provider(name: str, raw: dict[str, object]) -> ProviderEntry:
              default_families=_parse_default_families(
                  name, default_raw, served, pi_capable=(cli_raw == "pi")
              ),
@@ -617,7 +608,7 @@ index e77fd0abfad2563e5808ee865cc4d1ecda0018be..5e49986001e4ed6bf0170e62bc747a88
          )
  
      if kind == CLI_CONFIG_KIND:
-@@ -1630,7 +1656,7 @@ def describe_active_credential(
+@@ -1639,7 +1665,7 @@ def describe_active_credential(
              kind=provider.kind,
              family=None,
              model=model_override,
@@ -626,7 +617,7 @@ index e77fd0abfad2563e5808ee865cc4d1ecda0018be..5e49986001e4ed6bf0170e62bc747a88
              base_url=None,
          )
  
-@@ -1676,6 +1702,31 @@ def describe_active_credential(
+@@ -1685,6 +1711,31 @@ def describe_active_credential(
      )
  
  
@@ -859,7 +850,7 @@ index 0000000000000000000000000000000000000000..4c73e577e24fb04662217fcb5140ef0d
 +    if entry is not None:
 +        target.update(subscription_home_env(entry))
 diff --git a/omnigent/runtime/workflow.py b/omnigent/runtime/workflow.py
-index 11bc798dacf1e88feea1872898f2be94335c585a..7c13a467c10eba6138f77254ae2e6ececb7c05f9 100644
+index 6acf4a58a9619abdd32fd88230c29091ad2f379a..5af6697f05b42760be4da438d6cd1781975b56a2 100644
 --- a/omnigent/runtime/workflow.py
 +++ b/omnigent/runtime/workflow.py
 @@ -700,6 +700,12 @@ def configure_agent_harness_with_provider(
@@ -876,10 +867,10 @@ index 11bc798dacf1e88feea1872898f2be94335c585a..7c13a467c10eba6138f77254ae2e6ece
  
      if entry.kind == CLI_CONFIG_KIND:
 diff --git a/tests/cli/test_configure_models.py b/tests/cli/test_configure_models.py
-index eeb91f071269149c6afaf6f9a8032398f14d967d..cc05b2d9fc136dd0b4166654e6e0a8a612041bd4 100644
+index 574e06f28316ffdd0242b9f662bfdd0af7e8987f..fc9b13ddb329aa35e8083f8c0cc9f146d7b3325f 100644
 --- a/tests/cli/test_configure_models.py
 +++ b/tests/cli/test_configure_models.py
-@@ -126,11 +126,11 @@ def _harnesses_installed(monkeypatch):
+@@ -127,11 +127,11 @@ def _harnesses_installed(monkeypatch, tmp_path):
      )
      monkeypatch.setattr(
          "omnigent.onboarding.harness_install.harness_login",
@@ -893,7 +884,7 @@ index eeb91f071269149c6afaf6f9a8032398f14d967d..cc05b2d9fc136dd0b4166654e6e0a8a6
      )
      monkeypatch.setattr(
          "omnigent.onboarding.harness_install.harness_cli_logged_in",
-@@ -822,7 +822,7 @@ def test_add_subscription_invokes_harness_login(isolated_config, monkeypatch) ->
+@@ -849,7 +849,7 @@ def test_add_subscription_invokes_harness_login(isolated_config, monkeypatch) ->
      calls: list[str] = []
      monkeypatch.setattr(
          "omnigent.onboarding.harness_install.harness_login",
@@ -902,7 +893,7 @@ index eeb91f071269149c6afaf6f9a8032398f14d967d..cc05b2d9fc136dd0b4166654e6e0a8a6
      )
      (isolated_config / "config.yaml").write_text(
          yaml.safe_dump({"dismissed_detections": ["claude", "ollama"]})
-@@ -845,7 +845,9 @@ def test_add_subscription_aborts_when_login_fails(isolated_config, monkeypatch)
+@@ -872,7 +872,9 @@ def test_add_subscription_aborts_when_login_fails(isolated_config, monkeypatch)
      must not persist a subscription entry — otherwise routing would later strand
      the user at the harness's own login screen, exactly what we're fixing.
      """
@@ -913,7 +904,7 @@ index eeb91f071269149c6afaf6f9a8032398f14d967d..cc05b2d9fc136dd0b4166654e6e0a8a6
      stdin = "\n".join(["1", "1", "2", "q", "q"]) + "\n"  # Claude → +Add → subscription
      result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
      assert result.exit_code == 0, result.output
-@@ -869,7 +871,7 @@ def test_remove_subscription_signs_out_and_removes(isolated_config, monkeypatch)
+@@ -896,7 +898,7 @@ def test_remove_subscription_signs_out_and_removes(isolated_config, monkeypatch)
      calls: list[str] = []
      monkeypatch.setattr(
          "omnigent.onboarding.harness_install.harness_logout",
@@ -922,7 +913,7 @@ index eeb91f071269149c6afaf6f9a8032398f14d967d..cc05b2d9fc136dd0b4166654e6e0a8a6
      )
      # L1 1=Claude → L2 1=select the subscription → L3 2=Remove → confirm 1=Yes
      # (sign out + remove) → L2 q → L1 q.
-@@ -1160,6 +1162,39 @@ def test_add_subscription_keep_current_aborts(isolated_config) -> None:
+@@ -1187,6 +1189,39 @@ def test_add_subscription_keep_current_aborts(isolated_config) -> None:
      assert get_default_provider(cfg, "anthropic").name == "claude"
  
  
@@ -963,10 +954,10 @@ index eeb91f071269149c6afaf6f9a8032398f14d967d..cc05b2d9fc136dd0b4166654e6e0a8a6
      """A second API key from a new source coexists with the first.
  
 diff --git a/tests/onboarding/test_harness_install.py b/tests/onboarding/test_harness_install.py
-index adb2d004a38ea5eacc28a7159a303c166d1c3f4e..8f348a8a5862319974833db07f5b00e924ed0efa 100644
+index 7c3654da4f6a91110926ab2130f2e64b62efc5f8..01c3ba16ffc4bff7849cc65b099e705934bd9f70 100644
 --- a/tests/onboarding/test_harness_install.py
 +++ b/tests/onboarding/test_harness_install.py
-@@ -1534,7 +1534,7 @@ def test_harness_logout_runs_cli_logout_then_verifies(
+@@ -1634,7 +1634,7 @@ def test_harness_logout_runs_cli_logout_then_verifies(
          lambda k: state["logged_in"],
      )
  
@@ -1223,10 +1214,10 @@ index 0000000000000000000000000000000000000000..b81d0d09b151b6d414bfbe12543f8fd5
 +
 +    assert launch.login_required
 diff --git a/tests/runtime/test_provider_spawn_env.py b/tests/runtime/test_provider_spawn_env.py
-index af10d0dcaf64632bce82333e6ec2effdfdc25a1d..08928c7b2ad2a8ebbcc633e464bd64eb9cb8cb5b 100644
+index 69f2f6cca8a77a09369bedff6afe38f51a05db1a..a6c68ecd8c485b28c81dc22fa755b7c6e6ba0304 100644
 --- a/tests/runtime/test_provider_spawn_env.py
 +++ b/tests/runtime/test_provider_spawn_env.py
-@@ -2143,6 +2143,65 @@ def test_codex_subscription_default_pins_builtin_openai(config_home: Path) -> No
+@@ -2144,6 +2144,65 @@ def test_codex_subscription_default_pins_builtin_openai(config_home: Path) -> No
      assert "HARNESS_CODEX_GATEWAY" not in env
  
  

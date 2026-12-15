@@ -1,7 +1,7 @@
 # lean-history-items
 
 Needs: history-prefetch
-Covers: ecb310860eb5ecaa
+Covers: dd471193dba9d581
 
 History pages carry only the head of long tool outputs, and expanding a tool
 row fetches the full result. Needs `history-prefetch`.
