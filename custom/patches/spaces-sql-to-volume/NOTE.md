@@ -1,7 +1,7 @@
 # spaces-sql-to-volume
 
 Needs: none
-Covers: 14966a708e06820c
+Covers: b1eb6cd13db75643
 
 A Databricks App that kept spaces in its database (the `omx_spaces` tables of
 the earlier database space store) serves them from the Unity Catalog volume
