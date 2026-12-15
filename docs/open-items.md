@@ -76,6 +76,12 @@ item.
   **codex-native**, **pi-native**, **antigravity-native** and **hermes** get
   them through the Omnigent tool relay, like the Inbox tools. Native harnesses
   without the relay never see them and keep the text-label instruction.
+- **claude-native** and **codex-native** run the three tools without a default
+  approval prompt (they are in `UNPROMPTED_OMNIGENT_TOOLS`, with the journal and
+  inbox tools), so raising, updating or listing items doesn't stop a turn in
+  their default modes. They reach only the session's own items. Explicit ask and
+  deny rules, hook asks, Codex per-tool prompt settings and Claude's plan mode
+  still ask.
 - The runner keeps the group only when the server says, on the agent bundle
   download, that it stores open items (`X-Omnigent-Open-Items: 1`). A server
   without this feature sends no such header, so its sessions keep the
