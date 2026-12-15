@@ -6,7 +6,7 @@ export interface RegistryService {
   id: string;
   title: string;
   description: string;
-  auth: "none" | "bearer" | "oauth" | "github" | "databricks";
+  auth: "none" | "bearer" | "oauth" | "github" | "databricks" | "databricks_profile";
   connected: boolean;
   tools: string[];
   connect_provider: string;

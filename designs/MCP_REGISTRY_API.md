@@ -88,9 +88,10 @@ Example catalog entry:
 }
 ```
 
-`auth` is `none`, `bearer`, `oauth`, `github` or `databricks`. `connected` means a
-connection record exists (or auth is unnecessary), not that all tool calls will
-succeed. The test endpoint lists tools; it does not prove invocation permissions.
+`auth` is `none`, `bearer`, `oauth`, `github`, `databricks` or
+`databricks_profile`. `connected` means a connection record exists (or no
+per-user account is needed), not that all tool calls will succeed. The test
+endpoint lists tools; it does not prove invocation permissions.
 No URLs, access tokens or refresh tokens are returned. Bearer tokens must be
 nonempty, at most 16,000 characters and contain no whitespace.
 

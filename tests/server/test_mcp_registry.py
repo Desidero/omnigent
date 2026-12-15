@@ -206,6 +206,8 @@ async def test_oauth_exchange_requests_json(registry, monkeypatch, grant_type):
         {"auth": "oauth"},
         {"unknown": "typo"},
         {"id": "ambiguous__namespace"},
+        {"auth": "databricks_profile"},
+        {"profile": "work"},
     ],
 )
 def test_invalid_operator_configuration_fails_early(override):
@@ -258,6 +260,81 @@ async def test_existing_provider_resolver_is_reused(registry):
         )
         == "github-token"
     )
+
+
+@pytest.mark.asyncio
+async def test_profile_service_mints_from_the_server_profile_without_an_account(monkeypatch):
+    from omnigent.inner import credential_proxy
+
+    configs, minted = [], []
+    release = threading.Event()
+
+    def config(profile):
+        configs.append(profile)
+        return SimpleNamespace(host="https://workspace.example.test", profile=profile)
+
+    def authenticate(config):
+        minted.append(config.profile)
+        if len(minted) == 1:
+            raise RuntimeError("sdk detail with client_secret=not-for-users")
+        if len(minted) == 4:
+            release.wait(10)
+        return f"profile-token-{len(minted)}"
+
+    monkeypatch.setattr(credential_proxy, "_databricks_config", config)
+    monkeypatch.setattr(credential_proxy, "_databricks_authenticate", authenticate)
+    entry = service(auth="databricks_profile", profile="work", timeout=1)
+    registry = McpRegistry(McpRegistryConfig(services=[entry]), None)
+    app = FastAPI()
+    app.include_router(create_mcp_registry_router(registry, None), prefix="/v1")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        catalog = (await client.get("/v1/mcp-registry/services")).json()["data"][0]
+        rejected = await client.put(
+            "/v1/mcp-registry/services/tracker/connection", json={"token": "pasted"}
+        )
+    assert (catalog["auth"], catalog["connected"]) == ("databricks_profile", True)
+    assert rejected.status_code == 400
+    assert minted == []
+
+    with pytest.raises(ConnectionError, match="databricks auth login --profile work") as failed:
+        await registry.token(entry, "local", app.state)
+    assert "not-for-users" not in str(failed.value)
+    # A failed provider is rebuilt; a healthy one is reused and asks the SDK's cache each time.
+    assert await registry.token(entry, "local", app.state) == "profile-token-2"
+    assert await registry.token(entry, "local", app.state) == "profile-token-3"
+    assert configs == ["work", "work"]
+    # A stalled mint fails within the service timeout.
+    with pytest.raises(ConnectionError, match="could not authenticate"):
+        await registry.token(entry, "local", app.state)
+    release.set()
+
+
+@pytest.mark.parametrize(
+    ("env", "accepted"),
+    [
+        ({"OMNIGENT_LOCAL_SINGLE_USER": "1"}, True),
+        ({}, False),
+        ({"OMNIGENT_LOCAL_SINGLE_USER": "1", "OMNIGENT_AUTH_ENABLED": "1"}, False),
+        ({"OMNIGENT_AUTH_ENABLED": "1"}, False),
+    ],
+)
+def test_profile_service_is_refused_on_a_shared_server(monkeypatch, env, accepted):
+    for name in ("OMNIGENT_LOCAL_SINGLE_USER", "OMNIGENT_AUTH_ENABLED", "OMNIGENT_AUTH_PROVIDER"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    # allowed_users limits who may use the service; it does not unlock a shared server.
+    entry = service(auth="databricks_profile", profile="work", allowed_users=["alice"])
+    config = McpRegistryConfig(services=[entry])
+    if not accepted:
+        with pytest.raises(ValueError, match="only for single-user local servers"):
+            McpRegistry(config, None)
+        return
+    registry = McpRegistry(config, None)
+    with pytest.raises(ConnectionError, match="unavailable"):
+        registry.service("tracker", "bob")
 
 
 @pytest.mark.asyncio
