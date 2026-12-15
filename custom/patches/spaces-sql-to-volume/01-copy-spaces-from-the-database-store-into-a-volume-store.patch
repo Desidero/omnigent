@@ -1,0 +1,1113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Tue, 15 Dec 2026 14:23:44 +0000
+Subject: [PATCH] feat(spaces): copy spaces from the database store into a
+ volume store
+
+A Databricks App built from a release that kept spaces in its database
+(the omx_spaces tables of a database space store) serves spaces from
+DatabricksVolumeSpaceStore once it moves to this base, and no longer
+reads those tables, so its existing spaces would disappear from view.
+
+`omnigent debug copy-spaces-to-volume` copies them over once. It reads
+the old tables with plain SQLAlchemy in read-only transactions (the
+store that wrote them is not in this build) and walks each live space's
+and user's tree from its root, so deleted spaces, directories and files,
+which are no longer reachable, are skipped. Spaces keep their ID, owner,
+registration, name and creation time through a new
+`DatabricksVolumeSpaceStore.import_space`, which publishes a given
+record the way `create` does (now one shared `_publish`) and is a no-op
+for an existing ID; `user_files_by_key` opens a user scope by the key
+the old store kept. Files go in create-only, so nothing in the volume is
+overwritten, and each scope copied whole is recorded under
+`.copied-from-database/`, so later runs skip it and never bring back
+what users deleted since. `--app-env` takes the database, Lakebase
+endpoint and volume from a Databricks App's environment; `--dry-run`
+only counts.
+
+Local only, not proposed upstream: it moves data out of a store upstream
+never had.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ deploy/databricks/README.md                   |  48 ++
+ designs/SPACES.md                             |   5 +
+ omnigent/cli.py                               | 123 +++++-
+ .../stores/space_store/databricks_volume.py   |  32 +-
+ omnigent/stores/space_store/sql_to_volume.py  | 418 ++++++++++++++++++
+ tests/stores/test_spaces_sql_to_volume.py     | 362 +++++++++++++++
+ 6 files changed, 980 insertions(+), 8 deletions(-)
+ create mode 100644 omnigent/stores/space_store/sql_to_volume.py
+ create mode 100644 tests/stores/test_spaces_sql_to_volume.py
+
+diff --git a/deploy/databricks/README.md b/deploy/databricks/README.md
+index 55c66bbae27fc918dfa3b4ab4e918b6978462a76..297840e15697a7658c0b1e90af76d9e8f2cba4b9 100644
+--- a/deploy/databricks/README.md
++++ b/deploy/databricks/README.md
+@@ -258,6 +258,54 @@ the store's cleanup, which reads the flag live, waits until the feature is
+ on. Include `spaces` in `--features` for the apps that should serve them, as
+ with `canvas` above.
+ 
++#### Moving spaces from the database store
++
++An app built from a release that kept spaces in its Lakebase database (tables
++in the schema `omx_spaces`) serves them from the volume once it runs this
++store, and no longer reads those tables. `omnigent debug
++copy-spaces-to-volume` copies them over: every live space with its ID, owner,
++name and creation time, its files, and each user's own space files (drafts,
++pins, per-space folders). It only reads `omx_spaces` and only adds to the
++volume, create-only, so anything already in the volume is skipped and never
++overwritten; deleted spaces, directories and files are not copied. Each space
++or user scope it copies whole is recorded under `.copied-from-database/` in the
++volume's `spaces/` folder, so a later run skips it, even if its owner deleted
++it since. A run that stops part-way is safe to repeat. It prints how many
++spaces, user scopes, files and directories it copied or skipped, and lists any
++item it could not copy (then exits 1; run it again to retry them). Add
++`--dry-run` to only count.
++
++The app's own identity can read `omx_spaces` and write the volume, so the
++simplest way is to run it once in the app's environment: deploy once with the
++command in `src/app.yaml` set to
++
++```yaml
++command: ["sh", "-c", "python -m omnigent debug copy-spaces-to-volume --app-env; exec opentelemetry-instrument python app.py"]
++```
++
++check the app's logs for the counts, then deploy again with the original
++command. `--app-env` reads `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`,
++`PGSSLMODE`, `AP_LAKEBASE_ENDPOINT` and `AP_ARTIFACT_VOLUME_PATH`, mints
++Lakebase tokens as `src/app.py` does, and copies into
++`dbfs:$AP_ARTIFACT_VOLUME_PATH/spaces`.
++
++From a workstation, with workspace auth for the SDK (for example
++`DATABRICKS_CONFIG_PROFILE`), a Lakebase role that can read the `omx_spaces`
++tables, and write access to the volume:
++
++```bash
++omnigent debug copy-spaces-to-volume \
++  --database-url 'postgresql+psycopg://<your Lakebase role>@<PGHOST>:5432/<PGDATABASE>?sslmode=require' \
++  --lakebase-endpoint projects/<project>/branches/<branch>/endpoints/<endpoint> \
++  --volume-root dbfs:/Volumes/<catalog>/<schema>/<volume>/spaces \
++  --dry-run   # drop it to copy
++```
++
++Use the app's own database: the store's advisory locks are per database.
++Without `--lakebase-endpoint`, put a password in the URL instead. The tables
++are left as they were, so redeploying a release that kept spaces in the
++database serves them again; spaces made since in the volume are not in them.
++
+ Known limitations of the interim store: cleanup of a deleted tree runs in
+ bounded steps piggybacked on committed writes, so a large tree takes a while
+ to disappear physically after it is already gone logically (a cleanup note
+diff --git a/designs/SPACES.md b/designs/SPACES.md
+index 476581ec271c38039d3f6fc30e026e297deaeb41..00371fb026acbce5769d5373d04690bfb5129604 100644
+--- a/designs/SPACES.md
++++ b/designs/SPACES.md
+@@ -74,6 +74,11 @@ the defaults. The default store is a local directory: replicas that serve the sa
+ atomic file operations (create-only `link`, `rename`) and file locks that hold across hosts
+ (writers and removers of a record coordinate through them), or a shared custom store.
+ 
++A Databricks App keeps spaces in its Unity Catalog volume (`DatabricksVolumeSpaceStore`). A
++deployment that kept them in the database store's `omx_spaces` tables copies them there once
++with `omnigent debug copy-spaces-to-volume`; see
++[Databricks Apps: Moving spaces from the database store](../deploy/databricks/README.md#moving-spaces-from-the-database-store).
++
+ ### Why a document store, not the relational stores
+ 
+ Everything a space keeps beyond its metadata (revisions, publication, records, comments, the
+diff --git a/omnigent/cli.py b/omnigent/cli.py
+index dde1d8074a1e8882cd982eb68feaf1712fe23f3c..c49e8c4b9da632d4dd276cec839605ce79a8467e 100644
+--- a/omnigent/cli.py
++++ b/omnigent/cli.py
+@@ -13627,8 +13627,9 @@ def debug() -> None:
+     """Internal maintenance commands.
+ 
+     Houses operator-only database and accounts maintenance: tracking-DB
+-    schema upgrades (``db-upgrade``) and the accounts→OIDC identity remap
+-    (``migrate-accounts-to-oidc``).
++    schema upgrades (``db-upgrade``), the accounts→OIDC identity remap
++    (``migrate-accounts-to-oidc``) and the copy of spaces from the database
++    store into a volume (``copy-spaces-to-volume``).
+     """
+ 
+ 
+@@ -13910,6 +13911,124 @@ def debug_migrate_accounts_to_oidc(
+         click.echo("\nDone. Flip OMNIGENT_AUTH_PROVIDER=oidc and restart.\n")
+ 
+ 
++@debug.command("copy-spaces-to-volume")
++@click.option(
++    "--database-url",
++    default=None,
++    metavar="URL",
++    help="The PostgreSQL database holding the omx_spaces tables, which the app also uses "
++    "for the volume store's locks, e.g. postgresql+psycopg://<user>@<host>:5432/<db>"
++    "?sslmode=require.",
++)
++@click.option(
++    "--volume-root",
++    default=None,
++    metavar="URI",
++    help="The volume store's root, e.g. dbfs:/Volumes/<catalog>/<schema>/<volume>/spaces.",
++)
++@click.option(
++    "--lakebase-endpoint",
++    default=None,
++    metavar="ENDPOINT",
++    help="Mint Lakebase tokens for the URL's user with your workspace credentials, e.g. "
++    "projects/<project>/branches/<branch>/endpoints/<endpoint>.",
++)
++@click.option(
++    "--app-env",
++    is_flag=True,
++    default=False,
++    help="Take the database, Lakebase endpoint and volume root from a Databricks App's "
++    "environment (PGHOST, PGUSER, PGDATABASE, AP_LAKEBASE_ENDPOINT, "
++    "AP_ARTIFACT_VOLUME_PATH), as the app does.",
++)
++@click.option(
++    "--dry-run", is_flag=True, default=False, help="Only count; write nothing to the volume."
++)
++def debug_copy_spaces_to_volume(
++    database_url: str | None,
++    volume_root: str | None,
++    lakebase_endpoint: str | None,
++    app_env: bool,
++    dry_run: bool,
++) -> None:
++    """Copy spaces from the database store into a Databricks App's volume store.
++
++    For a Databricks App that kept spaces in its database (the omx_spaces tables) before
++    it moved to the Unity Catalog volume store. Copies every live space with its ID,
++    owner and creation time, its files, and each user's own space files. It only reads
++    the tables and only adds to the volume: anything already there is skipped, never
++    overwritten. A space or user scope copied whole is recorded in the volume and skipped
++    by later runs, so running it again copies only what an earlier run missed.
++
++    \b
++    Examples:
++      # Inside the app's environment (see deploy/databricks/README.md)
++      omnigent debug copy-spaces-to-volume --app-env --dry-run
++      omnigent debug copy-spaces-to-volume --app-env
++      # From a workstation with workspace auth (DATABRICKS_CONFIG_PROFILE)
++      omnigent debug copy-spaces-to-volume \\
++        --database-url 'postgresql+psycopg://<user>@<host>:5432/<db>?sslmode=require' \\
++        --lakebase-endpoint projects/<p>/branches/<b>/endpoints/<e> \\
++        --volume-root dbfs:/Volumes/<catalog>/<schema>/<volume>/spaces --dry-run
++    """
++    from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
++    from omnigent.stores.space_store.sql_to_volume import (
++        SourceMissing,
++        app_settings,
++        copy_spaces_to_volume,
++        create_source_engine,
++    )
++
++    if app_env:
++        try:
++            settings = app_settings()
++        except KeyError as missing:
++            raise click.UsageError(f"--app-env needs {missing} in the environment") from None
++        database_url = database_url or settings.database_url
++        lakebase_endpoint = lakebase_endpoint or settings.lakebase_endpoint
++        volume_root = volume_root or settings.volume_root
++    if not database_url or not volume_root:
++        raise click.UsageError("pass --database-url and --volume-root, or --app-env")
++    from sqlalchemy.engine import make_url
++
++    if make_url(database_url).get_backend_name() != "postgresql":
++        raise click.UsageError("--database-url must be a PostgreSQL database")
++
++    from databricks.sdk import WorkspaceClient
++
++    client = WorkspaceClient()
++    engine = create_source_engine(
++        database_url, lakebase_endpoint=lakebase_endpoint, workspace_client=client
++    )
++    try:
++        store = DatabricksVolumeSpaceStore(
++            volume_root, engine=engine, workspace_client=client, maintain=False
++        )
++        try:
++            click.echo(f"Copying spaces from {_display_db_uri(database_url)} to {volume_root}")
++            report = copy_spaces_to_volume(engine, store, dry_run=dry_run)
++        except SourceMissing as error:
++            raise click.ClickException(str(error)) from None
++        finally:
++            store.close()
++    finally:
++        engine.dispose()
++
++    verb = "to copy" if dry_run else "copied"
++    click.echo("DRY RUN: nothing written" if dry_run else "Done")
++    click.echo(f"  spaces {verb}: {report.spaces_copied}, skipped: {report.spaces_skipped}")
++    click.echo(
++        f"  user scopes {verb}: {report.user_scopes_copied}, skipped: {report.user_scopes_skipped}"
++    )
++    click.echo(f"  files {verb}: {report.files_copied}, skipped: {report.files_skipped}")
++    click.echo(f"  directories {'to make' if dry_run else 'made'}: {report.directories}")
++    if report.errors:
++        click.echo(f"  errors ({len(report.errors)}); run it again to retry them:")
++        for error in report.errors:
++            click.echo(f"    {error}")
++        raise SystemExit(1)
++
++
+ @debug.command("logs")
+ @click.option(
+     "--type",
+diff --git a/omnigent/stores/space_store/databricks_volume.py b/omnigent/stores/space_store/databricks_volume.py
+index 898603d2929830ed4e67d17f4178bcf52a114956..13dbfc7384a96f874208ed17fea0af3c43642a24 100644
+--- a/omnigent/stores/space_store/databricks_volume.py
++++ b/omnigent/stores/space_store/databricks_volume.py
+@@ -1098,14 +1098,29 @@ class DatabricksVolumeSpaceStore(SpaceStore):
+             created_at=time.time(),
+             owner_registration=owner_registration,
+         )
+-        owner_dir = self._owner_dir(owner_id, owner_registration)
++        self._publish(space, query_name="create_space")
++        self._drain_piggyback()
++        return space
++
++    def import_space(self, space: Space) -> bool:
++        """Publish a space kept by another store with its own ID, owner and creation
++        time, as :meth:`create` does; ``False`` when a space with that ID exists."""
++        if not _valid_space_id(space.id):
++            raise InvalidInput("Invalid space ID")
++        return self._publish(space, query_name="import_space", only_new=True)
++
++    def _publish(self, space: Space, *, query_name: str, only_new: bool = False) -> bool:
++        owner_dir = self._owner_dir(space.owner_id, space.owner_registration)
+         # The lock covers the whole publication, so a stale-marker reclaim
+         # never interleaves with a live create; the marker goes first, so a
+         # stopped create leaves a marker the next owner page repairs.
+-        with self._owner_index(owner_dir, query_name="create_space"):
++        with self._owner_index(owner_dir, query_name=query_name):
++            if only_new and self._read_record(space.id) is not None:
++                return False
+             segment = self._segment_with_room(owner_dir)
+             marker = self._join(owner_dir, segment, space.id)
+-            if not self._upload_create_only(marker, b""):
++            # An import may meet the marker of its own stopped attempt.
++            if not self._upload_create_only(marker, b"") and not only_new:
+                 raise Conflict("A space with this ID already exists", reason="already_exists")
+             metadata = self._join(_SPACES_DIR, space.id, _METADATA_FILE)
+             try:
+@@ -1124,8 +1139,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
+                     self._delete_directory(self._join(_SPACES_DIR, space.id, _FILES_DIR))
+                     self._delete_directory(self._join(_SPACES_DIR, space.id))
+                 raise
+-        self._drain_piggyback()
+-        return space
++        return True
+ 
+     def _read_record(self, space_id: str) -> tuple[Space, str] | None:
+         """The space and the owner segment holding its marker."""
+@@ -1219,7 +1233,13 @@ class DatabricksVolumeSpaceStore(SpaceStore):
+         return self._files(f"{_SPACES_DIR}/{space_id}/{_FILES_DIR}", create_root=False)
+ 
+     def user_files(self, user_id: str, *, owner_registration: str | None = None) -> SpaceFiles:
+-        user_key = self._user_dir_name(user_id, owner_registration)
++        return self.user_files_by_key(self._user_dir_name(user_id, owner_registration))
++
++    def user_files_by_key(self, user_key: str) -> SpaceFiles:
++        """A user's scope by its key (:func:`_user_key`), for a copy from a store that
++        keeps only the key."""
++        if not _valid_user_key(user_key):
++            raise InvalidInput("Invalid user key")
+         return self._files(f"{_USERS_DIR}/{user_key}", create_root=True, user_key=user_key)
+ 
+     def delete_user_files(self, user_id: str, *, owner_registration: str | None = None) -> None:
+diff --git a/omnigent/stores/space_store/sql_to_volume.py b/omnigent/stores/space_store/sql_to_volume.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..406bccf214a296653d58df6f4c7dd5a34bbb1923
+--- /dev/null
++++ b/omnigent/stores/space_store/sql_to_volume.py
+@@ -0,0 +1,418 @@
++"""Copy spaces from an earlier database store into a :class:`DatabricksVolumeSpaceStore`.
++
++Some deployments kept spaces in the server's database, in tables of their own: the schema
++``omx_spaces`` on PostgreSQL (``spaces_*`` tables beside the main ones on SQLite). A
++server that now keeps them in a Unity Catalog volume no longer reads those tables, so
++:func:`copy_spaces_to_volume` copies them over once, keeping every space's ID, owner and
++creation time.
++
++The tables are only read. The volume is only added to: spaces and files go in create-only,
++so a space or file already there is skipped, never overwritten. A scope (a space, or one
++user's files) that was copied whole is recorded under ``.copied-from-database/`` in the
++volume root and skipped on later runs, so a run after the upgrade never brings back what
++users deleted since. An interrupted run picks up where it stopped.
++
++Layout read (the old store's): ``spaces_spaces`` holds one row per live space;
++``spaces_entries`` the file tree, one row per file or directory keyed by its parent
++directory's ID and name, with a space's root under a fixed parent and named by its ID, and
++a user's root under another, named by the user's key; ``spaces_chunks`` a file's UTF-8
++JSON in numbered pieces. A deleted space or directory has no row reachable from a root, so
++a walk from the roots sees only live data.
++"""
++
++from __future__ import annotations
++
++import contextlib
++import logging
++import os
++import re
++import threading
++import time
++from collections.abc import Callable, Iterator, Mapping
++from dataclasses import dataclass, field
++from typing import TYPE_CHECKING, Any
++
++from sqlalchemy import (
++    BigInteger,
++    Boolean,
++    Column,
++    Integer,
++    LargeBinary,
++    MetaData,
++    String,
++    Table,
++    inspect,
++    select,
++)
++
++from omnigent.db.db_models import Uuid16
++from omnigent.stores.space_store import (
++    Conflict,
++    CorruptData,
++    NotFound,
++    Space,
++    SpaceFiles,
++    StoreError,
++    _decode_stored_json,
++)
++
++if TYPE_CHECKING:
++    from sqlalchemy import Engine
++    from sqlalchemy.engine import Connection
++
++    from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
++
++_LOG = logging.getLogger(__name__)
++
++SOURCE_SCHEMA = "omx_spaces"
++# The fixed parents of the old store's scope roots.
++_SPACES_ROOT = f"{1:032x}"
++_USERS_ROOT = f"{2:032x}"
++_USER_KEY = re.compile(r"[0-9a-f]{32}")
++# Scopes copied whole, beside the volume store's own folders.
++LEDGER_DIR = ".copied-from-database"
++_TABLES = ("spaces_spaces", "spaces_entries", "spaces_chunks")
++# Lakebase tokens last about an hour; mint a new one well before.
++_TOKEN_TTL_S = 50 * 60
++
++
++class SourceMissing(Exception):
++    """The database has no space tables to copy from."""
++
++
++@dataclass
++class CopyReport:
++    """What a run copied (or, in a dry run, would copy) and skipped."""
++
++    dry_run: bool = False
++    spaces_copied: int = 0
++    spaces_skipped: int = 0
++    user_scopes_copied: int = 0
++    user_scopes_skipped: int = 0
++    files_copied: int = 0
++    files_skipped: int = 0
++    directories: int = 0
++    errors: list[str] = field(default_factory=list)
++
++
++class _Source:
++    """Read-only access to the old store's tables."""
++
++    def __init__(self, engine: Engine) -> None:
++        self._engine = engine
++        self._schema = SOURCE_SCHEMA if engine.dialect.name == "postgresql" else None
++        metadata = MetaData(schema=self._schema)
++        self.spaces = Table(
++            "spaces_spaces",
++            metadata,
++            Column("space_id", String),
++            Column("owner_id", String),
++            Column("owner_registration", String),
++            Column("name", String),
++            Column("created_at_us", BigInteger),
++        )
++        self.entries = Table(
++            "spaces_entries",
++            metadata,
++            Column("parent_id", Uuid16()),
++            Column("name", String),
++            Column("entry_id", Uuid16()),
++            Column("is_dir", Boolean),
++            Column("size", Integer),
++        )
++        self.chunks = Table(
++            "spaces_chunks",
++            metadata,
++            Column("file_id", Uuid16()),
++            Column("seq", Integer),
++            Column("data", LargeBinary),
++        )
++
++    def check(self) -> None:
++        inspector = inspect(self._engine)
++        missing = [t for t in _TABLES if not inspector.has_table(t, schema=self._schema)]
++        if missing:
++            where = f"schema {self._schema}" if self._schema else "this database"
++            raise SourceMissing(f"No space tables in {where} (missing {', '.join(missing)})")
++
++    @contextlib.contextmanager
++    def _connection(self) -> Iterator[Connection]:
++        with self._engine.connect() as connection:
++            if self._engine.dialect.name == "sqlite":
++                connection.exec_driver_sql("PRAGMA query_only = ON")
++                try:
++                    yield connection
++                finally:
++                    connection.rollback()
++                    connection.exec_driver_sql("PRAGMA query_only = OFF")
++                return
++            if self._engine.dialect.name == "postgresql":
++                connection.exec_driver_sql("SET TRANSACTION READ ONLY")
++            try:
++                yield connection
++            finally:
++                connection.rollback()
++
++    def _rows(self, statement: Any) -> list[Any]:
++        with self._connection() as connection:
++            return list(connection.execute(statement).all())
++
++    def live_spaces(self) -> list[Space]:
++        rows = self._rows(
++            select(self.spaces).order_by(self.spaces.c.created_at_us, self.spaces.c.space_id)
++        )
++        return [
++            Space(
++                id=row.space_id,
++                owner_id=row.owner_id,
++                name=row.name,
++                created_at=row.created_at_us / 1_000_000,
++                owner_registration=row.owner_registration,
++            )
++            for row in rows
++        ]
++
++    def roots(self, parent: str) -> dict[str, str]:
++        """Scope root directories under a fixed parent: name to directory ID."""
++        entries = self.entries.c
++        rows = self._rows(
++            select(entries.name, entries.entry_id)
++            .where(entries.parent_id == parent, entries.is_dir.is_(True))
++            .order_by(entries.name)
++        )
++        return {row.name: row.entry_id for row in rows}
++
++    def children(self, directory_id: str) -> list[Any]:
++        entries = self.entries.c
++        return self._rows(
++            select(entries.name, entries.entry_id, entries.is_dir, entries.size)
++            .where(entries.parent_id == directory_id)
++            .order_by(entries.name)
++        )
++
++    def read_file(self, file_id: str, size: int) -> dict:
++        chunks = self.chunks.c
++        rows = self._rows(
++            select(chunks.data).where(chunks.file_id == file_id).order_by(chunks.seq)
++        )
++        raw = b"".join(bytes(row.data) for row in rows)
++        if len(raw) != size:
++            raise CorruptData("Space file is incomplete in the database")
++        return _decode_stored_json(raw)
++
++
++def _walk(source: _Source, root_id: str) -> tuple[list[str], list[tuple[str, str, int]]]:
++    """The directories without subdirectories, and the files (path, ID, size), under a root."""
++    leaves: list[str] = []
++    files: list[tuple[str, str, int]] = []
++    stack: list[tuple[tuple[str, ...], str]] = [((), root_id)]
++    while stack:
++        path, directory_id = stack.pop()
++        has_subdirectory = False
++        for row in source.children(directory_id):
++            child = (*path, row.name)
++            if row.is_dir:
++                has_subdirectory = True
++                stack.append((child, row.entry_id))
++            else:
++                files.append(("/".join(child), row.entry_id, row.size))
++        if path and not has_subdirectory:
++            leaves.append("/".join(path))
++    return sorted(leaves), sorted(files)
++
++
++def _copy_scope(
++    source: _Source,
++    target: SpaceFiles,
++    root_id: str,
++    report: CopyReport,
++    label: str,
++    *,
++    dry_run: bool,
++    gone: Callable[[], bool],
++) -> bool:
++    """Copy one scope's tree; whether everything is now in the target (or the target
++    scope was deleted meanwhile, so nothing more belongs there)."""
++    leaves, files = _walk(source, root_id)
++    if dry_run:
++        report.directories += len(leaves)
++        report.files_copied += len(files)
++        return True
++    complete = True
++    # mkdirs makes each missing ancestor too, so the leaves give every directory.
++    for path in leaves:
++        try:
++            target.mkdirs(path)
++            report.directories += 1
++        except NotFound:
++            if gone():
++                return True
++            report.errors.append(f"{label}: directory {path}: not found")
++            complete = False
++        except StoreError as error:
++            report.errors.append(f"{label}: directory {path}: {error}")
++            complete = False
++    for path, file_id, size in files:
++        try:
++            target.create_json(path, source.read_file(file_id, size))
++            report.files_copied += 1
++        except Conflict as error:
++            if error.reason == "already_exists":
++                report.files_skipped += 1
++                continue
++            report.errors.append(f"{label}: {path}: {error}")
++            complete = False
++        except NotFound as error:
++            if gone():
++                return True
++            report.errors.append(f"{label}: {path}: {error}")
++            complete = False
++        except StoreError as error:
++            report.errors.append(f"{label}: {path}: {error}")
++            complete = False
++    return complete
++
++
++def _ledger(store: DatabricksVolumeSpaceStore, kind: str, name: str) -> str:
++    return store._join(LEDGER_DIR, kind, name)
++
++
++def copy_spaces_to_volume(
++    engine: Engine, store: DatabricksVolumeSpaceStore, *, dry_run: bool = False
++) -> CopyReport:
++    """Copy every live space and user scope from the old store's tables into *store*.
++
++    :param engine: The database holding the old tables; only read.
++    :param store: The volume store to add them to.
++    :param dry_run: Only count: write nothing to the volume.
++    :returns: The counts, with an entry in ``errors`` per item that was not copied.
++    :raises SourceMissing: When the database has no space tables.
++    """
++    source = _Source(engine)
++    source.check()
++    report = CopyReport(dry_run=dry_run)
++
++    def done(kind: str, name: str) -> bool:
++        return store._file_exists(_ledger(store, kind, name))
++
++    def mark_done(kind: str, name: str) -> None:
++        store._upload_create_only(_ledger(store, kind, name), b"")
++
++    space_roots = source.roots(_SPACES_ROOT)
++    for space in source.live_spaces():
++        label = f"space {space.id}"
++        if done("spaces", space.id):
++            report.spaces_skipped += 1
++            continue
++        if dry_run:
++            if store.get(space.id) is None:
++                report.spaces_copied += 1
++            else:
++                report.spaces_skipped += 1
++        else:
++            try:
++                imported = store.import_space(space)
++            except StoreError as error:
++                report.errors.append(f"{label}: {error}")
++                continue
++            if imported:
++                report.spaces_copied += 1
++            else:
++                report.spaces_skipped += 1
++        root = space_roots.get(space.id)
++        complete = root is None or _copy_scope(
++            source,
++            store.space_files(space.id),
++            root,
++            report,
++            label,
++            dry_run=dry_run,
++            gone=lambda space_id=space.id: store.get(space_id) is None,
++        )
++        if complete and not dry_run:
++            mark_done("spaces", space.id)
++            _LOG.info("Copied %s", label)
++
++    for key, root in source.roots(_USERS_ROOT).items():
++        label = f"user scope {key}"
++        if _USER_KEY.fullmatch(key) is None:
++            report.errors.append(f"{label}: not a user key")
++            continue
++        if done("users", key):
++            report.user_scopes_skipped += 1
++            continue
++        report.user_scopes_copied += 1
++        complete = _copy_scope(
++            source,
++            store.user_files_by_key(key),
++            root,
++            report,
++            label,
++            dry_run=dry_run,
++            gone=lambda: False,
++        )
++        if complete and not dry_run:
++            mark_done("users", key)
++            _LOG.info("Copied %s", label)
++    return report
++
++
++@dataclass(frozen=True)
++class AppSettings:
++    """Where a Databricks App keeps its database and spaces, from its environment."""
++
++    database_url: str
++    lakebase_endpoint: str | None
++    volume_root: str
++
++
++def app_settings(environ: Mapping[str, str] | None = None) -> AppSettings:
++    """The database and volume root a Databricks App of this server uses.
++
++    Reads the variables the app's runtime sets (``PGHOST``, ``PGUSER``, ``PGDATABASE``,
++    ``PGPORT``, ``PGSSLMODE``, ``AP_LAKEBASE_ENDPOINT``, ``AP_ARTIFACT_VOLUME_PATH``) and
++    builds them as ``deploy/databricks/src/app.py`` does.
++
++    :raises KeyError: For a required variable that is not set.
++    """
++    env = os.environ if environ is None else environ
++    port = env.get("PGPORT", "5432")
++    sslmode = env.get("PGSSLMODE", "require")
++    return AppSettings(
++        database_url=(
++            f"postgresql+psycopg://{env['PGUSER']}@{env['PGHOST']}:{port}/"
++            f"{env['PGDATABASE']}?sslmode={sslmode}"
++        ),
++        lakebase_endpoint=env.get("AP_LAKEBASE_ENDPOINT") or None,
++        volume_root=f"dbfs:{env['AP_ARTIFACT_VOLUME_PATH']}/spaces",
++    )
++
++
++def create_source_engine(
++    database_url: str, *, lakebase_endpoint: str | None = None, workspace_client: Any = None
++) -> Engine:
++    """An engine for the copy: it reads the old tables and holds the volume store's locks.
++
++    :param lakebase_endpoint: Mint a Lakebase token with *workspace_client* for each new
++        connection (cached for 50 minutes) instead of a password in the URL.
++    """
++    from sqlalchemy import create_engine, event
++
++    engine = create_engine(database_url, pool_pre_ping=True, pool_recycle=300)
++    if lakebase_endpoint:
++        token: dict[str, Any] = {}
++        lock = threading.Lock()
++
++        @event.listens_for(engine, "do_connect")
++        def _password(_dialect: Any, _record: Any, _args: Any, params: dict) -> None:
++            with lock:
++                if token.get("expires", 0.0) <= time.monotonic():
++                    credential = workspace_client.postgres.generate_database_credential(
++                        endpoint=lakebase_endpoint
++                    )
++                    if not credential.token:
++                        raise RuntimeError("Lakebase returned a credential without a token")
++                    token.update(value=credential.token, expires=time.monotonic() + _TOKEN_TTL_S)
++                params["password"] = token["value"]
++
++    return engine
+diff --git a/tests/stores/test_spaces_sql_to_volume.py b/tests/stores/test_spaces_sql_to_volume.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..19c388a37c1119253ed996ba26709fb5f2a7aa40
+--- /dev/null
++++ b/tests/stores/test_spaces_sql_to_volume.py
+@@ -0,0 +1,362 @@
++"""Copying spaces from the earlier database store's tables into the volume store."""
++
++from __future__ import annotations
++
++import json
++import uuid
++from collections.abc import Iterator
++from pathlib import Path
++from typing import Any
++
++import pytest
++import sqlalchemy as sa
++
++from omnigent.db.db_models import Uuid16
++from omnigent.stores.space_store import NotFound, Space, _user_key
++from omnigent.stores.space_store.sql_to_volume import (
++    LEDGER_DIR,
++    SourceMissing,
++    app_settings,
++    copy_spaces_to_volume,
++)
++from tests.stores.fake_databricks_files import make_volume_space_store
++
++ALICE = "alice@example.com"
++BOB = "bob@example.com"
++SPACES_ROOT = f"{1:032x}"
++USERS_ROOT = f"{2:032x}"
++CHUNK_BYTES = 16_000
++
++# The tables as the old store's first migration made them on SQLite.
++_METADATA = sa.MetaData()
++SPACES = sa.Table(
++    "spaces_spaces",
++    _METADATA,
++    sa.Column("space_id", sa.String(64), primary_key=True),
++    sa.Column("owner_key", sa.String(32), nullable=False),
++    sa.Column("owner_id", sa.String(1024), nullable=False),
++    sa.Column("owner_registration", sa.String(255), nullable=True),
++    sa.Column("name", sa.String(120), nullable=False),
++    sa.Column("created_at_us", sa.BigInteger(), nullable=False),
++    sa.Index("ix_spaces_spaces_owner", "owner_key", "created_at_us", "space_id"),
++)
++ENTRIES = sa.Table(
++    "spaces_entries",
++    _METADATA,
++    sa.Column("parent_id", Uuid16(), primary_key=True),
++    sa.Column("name", sa.String(255), primary_key=True),
++    sa.Column("entry_id", Uuid16(), nullable=False),
++    sa.Column("is_dir", sa.Boolean(), nullable=False),
++    sa.Column("size", sa.Integer(), nullable=False),
++)
++CHUNKS = sa.Table(
++    "spaces_chunks",
++    _METADATA,
++    sa.Column("file_id", Uuid16(), primary_key=True),
++    sa.Column("seq", sa.Integer(), primary_key=True, autoincrement=False),
++    sa.Column("data", sa.LargeBinary(), nullable=False),
++)
++TRASH = sa.Table("spaces_trash", _METADATA, sa.Column("dir_id", Uuid16(), primary_key=True))
++
++
++class OldStore:
++    """Writes rows the way the old database store did."""
++
++    def __init__(self, engine: sa.Engine) -> None:
++        self.engine = engine
++        _METADATA.create_all(engine)
++
++    def space(self, owner: str, name: str, created_at_us: int, registration: str | None = None):
++        space_id = uuid.uuid4().hex
++        root = uuid.uuid4().hex
++        with self.engine.begin() as connection:
++            connection.execute(
++                SPACES.insert().values(
++                    space_id=space_id,
++                    owner_key=_user_key(owner, registration),
++                    owner_id=owner,
++                    owner_registration=registration,
++                    name=name,
++                    created_at_us=created_at_us,
++                )
++            )
++            connection.execute(
++                ENTRIES.insert().values(
++                    parent_id=SPACES_ROOT, name=space_id, entry_id=root, is_dir=True, size=0
++                )
++            )
++        expected = Space(space_id, owner, name, created_at_us / 1_000_000, registration)
++        return expected, root
++
++    def user_root(self, user_id: str) -> str:
++        return self.mkdir(USERS_ROOT, _user_key(user_id))
++
++    def mkdir(self, parent: str, name: str) -> str:
++        directory = uuid.uuid4().hex
++        with self.engine.begin() as connection:
++            connection.execute(
++                ENTRIES.insert().values(
++                    parent_id=parent, name=name, entry_id=directory, is_dir=True, size=0
++                )
++            )
++        return directory
++
++    def file(self, parent: str, name: str, value: dict) -> None:
++        encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
++        file_id = uuid.uuid4().hex
++        with self.engine.begin() as connection:
++            connection.execute(
++                ENTRIES.insert().values(
++                    parent_id=parent, name=name, entry_id=file_id, is_dir=False, size=len(encoded)
++                )
++            )
++            for seq, start in enumerate(range(0, len(encoded), CHUNK_BYTES)):
++                connection.execute(
++                    CHUNKS.insert().values(
++                        file_id=file_id, seq=seq, data=encoded[start : start + CHUNK_BYTES]
++                    )
++                )
++
++    def detach(self, parent: str, name: str) -> None:
++        """Delete an entry as the old store did: a file with its pieces, a directory
++        into the trash with its contents left for a later cleanup."""
++        with self.engine.begin() as connection:
++            row = connection.execute(
++                sa.select(ENTRIES).where(ENTRIES.c.parent_id == parent, ENTRIES.c.name == name)
++            ).one()
++            connection.execute(
++                ENTRIES.delete().where(ENTRIES.c.parent_id == parent, ENTRIES.c.name == name)
++            )
++            if row.is_dir:
++                connection.execute(TRASH.insert().values(dir_id=row.entry_id))
++            else:
++                connection.execute(CHUNKS.delete().where(CHUNKS.c.file_id == row.entry_id))
++
++    def delete_space(self, space_id: str) -> None:
++        with self.engine.begin() as connection:
++            connection.execute(SPACES.delete().where(SPACES.c.space_id == space_id))
++        self.detach(SPACES_ROOT, space_id)
++
++    def dump(self) -> dict[str, list[Any]]:
++        with self.engine.connect() as connection:
++            return {
++                table.name: sorted(tuple(row) for row in connection.execute(sa.select(table)))
++                for table in (SPACES, ENTRIES, CHUNKS, TRASH)
++            }
++
++
++@pytest.fixture
++def old(tmp_path: Path) -> Iterator[OldStore]:
++    engine = sa.create_engine(f"sqlite:///{tmp_path / 'old.db'}")
++    yield OldStore(engine)
++    engine.dispose()
++
++
++def _tree(files: Any) -> dict[str, tuple[bool, bytes]]:
++    return {path: (entry.is_directory, entry.content) for path, entry in files.tree().items()}
++
++
++def _populate(old: OldStore) -> dict[str, Any]:
++    """Two of Alice's spaces, one of Bob's (with a registration), and Alice's own files."""
++    board, board_root = old.space(ALICE, "Board", 1_700_000_000_123_456)
++    code = old.mkdir(board_root, "code")
++    old.file(code, "index.json", {"html": "<p>hi</p>"})
++    cards = old.mkdir(old.mkdir(board_root, "data"), "cards")
++    card = old.mkdir(cards, "c1")
++    big = {"text": "é" * 20_000}  # Over two pieces.
++    old.file(card, "00000001.json", big)
++    old.mkdir(old.mkdir(board_root, "empty"), "nested")
++    notes, notes_root = old.space(ALICE, "Notes", 1_700_000_100_000_000)
++    old.file(notes_root, "top.json", {"n": 1})
++    bobs, _ = old.space(BOB, "Bob's", 1_700_000_200_000_000, registration="reg-1")
++    alice_root = old.user_root(ALICE)
++    old.file(alice_root, "spaces.json", {"space_folders": True})
++    draft_dir = old.mkdir(old.mkdir(alice_root, "spaces"), bobs.id)
++    old.file(draft_dir, "draft.json", {"draft": "x"})
++    return {"board": board, "notes": notes, "bobs": bobs, "big": big}
++
++
++def test_copies_spaces_files_and_user_scopes(old: OldStore) -> None:
++    made = _populate(old)
++    store, _, _ = make_volume_space_store()
++
++    report = copy_spaces_to_volume(old.engine, store)
++
++    assert report.errors == []
++    assert (report.spaces_copied, report.spaces_skipped) == (3, 0)
++    assert (report.user_scopes_copied, report.files_copied, report.files_skipped) == (1, 5, 0)
++    board, notes, bobs = made["board"], made["notes"], made["bobs"]
++    assert store.get(board.id) == board
++    assert store.get(bobs.id) == bobs
++    owned, cursor = store.list_owned_page(ALICE, limit=10)
++    assert sorted(space.id for space in owned) == sorted([board.id, notes.id])
++    assert cursor is None
++    assert store.list_owned_page(BOB, limit=10, owner_registration="reg-1")[0] == [bobs]
++    files = store.space_files(board.id)
++    assert files.list_paths("data") == ["cards"]
++    assert files.list_paths("empty") == ["nested"]
++    assert files.read_json("data/cards/c1/00000001.json") == made["big"]
++    assert store.template_files(store.template_id(board.id)).read_json("index.json") == {
++        "html": "<p>hi</p>"
++    }
++    assert store.space_files(notes.id).read_json("top.json") == {"n": 1}
++    alice = store.user_files(ALICE)
++    assert alice.read_json("spaces.json") == {"space_folders": True}
++    assert alice.read_json(f"spaces/{bobs.id}/draft.json") == {"draft": "x"}
++
++
++def test_a_second_run_copies_nothing_and_changes_nothing(old: OldStore) -> None:
++    _populate(old)
++    store, fake, _ = make_volume_space_store()
++    copy_spaces_to_volume(old.engine, store)
++    before = _tree(fake)
++
++    again = copy_spaces_to_volume(old.engine, store)
++
++    assert again.errors == []
++    assert (again.spaces_copied, again.spaces_skipped) == (0, 3)
++    assert (again.user_scopes_copied, again.user_scopes_skipped) == (0, 1)
++    assert (again.files_copied, again.directories) == (0, 0)
++    assert _tree(fake) == before
++
++
++def test_an_interrupted_run_resumes_without_overwriting(old: OldStore) -> None:
++    made = _populate(old)
++    store, fake, _ = make_volume_space_store()
++    board = made["board"]
++    # A run that stopped after the space and one file went in, before its record.
++    assert store.import_space(board) is True
++    store.space_files(board.id).mkdirs("code")
++    store.space_files(board.id).create_json("code/index.json", {"html": "newer"})
++
++    report = copy_spaces_to_volume(old.engine, store)
++
++    assert report.errors == []
++    assert (report.spaces_copied, report.spaces_skipped) == (2, 1)
++    assert (report.files_copied, report.files_skipped) == (4, 1)
++    assert store.space_files(board.id).read_json("code/index.json") == {"html": "newer"}
++    assert f"{LEDGER_DIR}/spaces/{board.id}" in "\n".join(fake.tree())
++
++
++def test_spaces_deleted_after_the_copy_stay_deleted(old: OldStore) -> None:
++    made = _populate(old)
++    store, _, _ = make_volume_space_store()
++    copy_spaces_to_volume(old.engine, store)
++    assert store.delete(made["notes"].id)
++
++    report = copy_spaces_to_volume(old.engine, store)
++
++    assert report.spaces_copied == 0
++    assert store.get(made["notes"].id) is None
++
++
++def test_deleted_spaces_directories_and_files_are_not_copied(old: OldStore) -> None:
++    kept, kept_root = old.space(ALICE, "Kept", 1_700_000_000_000_000)
++    gone_dir = old.mkdir(kept_root, "old")
++    old.file(gone_dir, "a.json", {"a": 1})
++    old.file(kept_root, "b.json", {"b": 1})
++    old.file(kept_root, "c.json", {"c": 1})
++    old.detach(kept_root, "old")
++    old.detach(kept_root, "c.json")
++    dropped, dropped_root = old.space(ALICE, "Dropped", 1_700_000_100_000_000)
++    old.file(dropped_root, "d.json", {"d": 1})
++    old.delete_space(dropped.id)
++    store, fake, _ = make_volume_space_store()
++
++    report = copy_spaces_to_volume(old.engine, store)
++
++    assert (report.spaces_copied, report.files_copied, report.errors) == (1, 1, [])
++    kept_files = store.space_files(kept.id)
++    assert kept_files.read_json("b.json") == {"b": 1}
++    with pytest.raises(NotFound):
++        kept_files.read_json("c.json")
++    with pytest.raises(NotFound):
++        kept_files.list_paths("old")
++    assert store.get(dropped.id) is None
++    assert not any(dropped.id in path for path in fake.tree())
++
++
++def test_the_source_tables_are_left_unchanged(old: OldStore) -> None:
++    _populate(old)
++    before = old.dump()
++    store, _, _ = make_volume_space_store()
++
++    copy_spaces_to_volume(old.engine, store)
++    copy_spaces_to_volume(old.engine, store, dry_run=True)
++
++    assert old.dump() == before
++
++
++def test_a_dry_run_counts_and_writes_nothing(old: OldStore) -> None:
++    _populate(old)
++    store, fake, _ = make_volume_space_store()
++
++    report = copy_spaces_to_volume(old.engine, store, dry_run=True)
++
++    assert report.dry_run
++    assert (report.spaces_copied, report.user_scopes_copied, report.files_copied) == (3, 1, 5)
++    assert report.errors == []
++    assert _tree(fake) == {}
++
++
++def test_a_database_without_the_tables_is_refused(tmp_path: Path) -> None:
++    engine = sa.create_engine(f"sqlite:///{tmp_path / 'empty.db'}")
++    store, _, _ = make_volume_space_store()
++    try:
++        with pytest.raises(SourceMissing, match="spaces_spaces"):
++            copy_spaces_to_volume(engine, store)
++    finally:
++        engine.dispose()
++
++
++def test_import_space_is_a_no_op_for_an_existing_space() -> None:
++    store, _, _ = make_volume_space_store()
++    created = store.create(ALICE, "Mine")
++    other = Space(created.id, BOB, "Other", 1.0)
++
++    assert store.import_space(other) is False
++    assert store.get(created.id) == created
++    assert store.list_owned_page(BOB, limit=10)[0] == []
++
++
++def test_app_settings_follow_the_app_environment() -> None:
++    settings = app_settings(
++        {
++            "PGHOST": "db.example.com",
++            "PGUSER": "app-sp",
++            "PGDATABASE": "omnigent",
++            "AP_LAKEBASE_ENDPOINT": "projects/p/branches/b/endpoints/e",
++            "AP_ARTIFACT_VOLUME_PATH": "/Volumes/c/s/v",
++        }
++    )
++
++    assert settings.database_url == (
++        "postgresql+psycopg://app-sp@db.example.com:5432/omnigent?sslmode=require"
++    )
++    assert settings.lakebase_endpoint == "projects/p/branches/b/endpoints/e"
++    assert settings.volume_root == "dbfs:/Volumes/c/s/v/spaces"
++
++
++def test_the_command_needs_a_postgres_database_and_a_volume_root() -> None:
++    from click.testing import CliRunner
++
++    from omnigent.cli import cli
++
++    runner = CliRunner()
++    missing = runner.invoke(cli, ["debug", "copy-spaces-to-volume", "--dry-run"])
++    sqlite = runner.invoke(
++        cli,
++        [
++            "debug",
++            "copy-spaces-to-volume",
++            "--database-url",
++            "sqlite:///spaces.db",
++            "--volume-root",
++            "dbfs:/Volumes/c/s/v/spaces",
++        ],
++    )
++
++    assert missing.exit_code == 2
++    assert "--database-url and --volume-root, or --app-env" in missing.output
++    assert sqlite.exit_code == 2
++    assert "must be a PostgreSQL database" in sqlite.output
