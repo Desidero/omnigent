@@ -1098,20 +1098,55 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             created_at=time.time(),
             owner_registration=owner_registration,
         )
-        owner_dir = self._owner_dir(owner_id, owner_registration)
+        self._publish(space, query_name="create_space")
+        self._drain_piggyback()
+        return space
+
+    def import_space(self, space: Space) -> bool:
+        """Publish a space kept by another store with its own ID, owner and creation
+        time, as :meth:`create` does; ``False`` when it is here already.
+
+        Imports of one ID take turns (and turns with its deletion), and a failed one
+        leaves what it wrote for the next attempt to finish.
+
+        :raises Conflict: When a space with that ID has another owner.
+        """
+        if not _valid_space_id(space.id):
+            raise InvalidInput("Invalid space ID")
+        scope = f"{_SPACES_DIR}/{space.id}/{_FILES_DIR}"
+        with self._hold_exclusive_dir(scope, (), query_name="import_space") as held:
+            if not held:
+                raise self._busy()
+            found = self._read_record(space.id)
+            if found is None:
+                return self._publish(space, query_name="import_space", resume=True)
+            if (found[0].owner_id, found[0].owner_registration) != (
+                space.owner_id,
+                space.owner_registration,
+            ):
+                raise Conflict("A space with this ID has another owner", reason="owner_mismatch")
+            return False
+
+    def _publish(self, space: Space, *, query_name: str, resume: bool = False) -> bool:
+        owner_dir = self._owner_dir(space.owner_id, space.owner_registration)
         # The lock covers the whole publication, so a stale-marker reclaim
         # never interleaves with a live create; the marker goes first, so a
         # stopped create leaves a marker the next owner page repairs.
-        with self._owner_index(owner_dir, query_name="create_space"):
-            segment = self._segment_with_room(owner_dir)
+        with self._owner_index(owner_dir, query_name=query_name):
+            # An import resumes with the marker its stopped attempt left, wherever it is.
+            segment = self._marker_segment(owner_dir, space.id) if resume else None
+            if segment is None:
+                segment = self._segment_with_room(owner_dir)
+                if not self._upload_create_only(self._join(owner_dir, segment, space.id), b""):
+                    raise Conflict("A space with this ID already exists", reason="already_exists")
             marker = self._join(owner_dir, segment, space.id)
-            if not self._upload_create_only(marker, b""):
-                raise Conflict("A space with this ID already exists", reason="already_exists")
             metadata = self._join(_SPACES_DIR, space.id, _METADATA_FILE)
             try:
                 self._client.files.create_directory(self._join(_SPACES_DIR, space.id, _FILES_DIR))
                 self._upload(metadata, _encode(_space_metadata(space, segment)))
             except BaseException:
+                if resume:
+                    raise  # Left for the next attempt, which finishes it.
                 # The half-made space was never handed to anyone. An upload that
                 # failed may still have stored the metadata, so the marker goes
                 # only once the metadata is confirmed gone: a live space always
@@ -1124,8 +1159,17 @@ class DatabricksVolumeSpaceStore(SpaceStore):
                     self._delete_directory(self._join(_SPACES_DIR, space.id, _FILES_DIR))
                     self._delete_directory(self._join(_SPACES_DIR, space.id))
                 raise
-        self._drain_piggyback()
-        return space
+        return True
+
+    def _marker_segment(self, owner_dir: str, space_id: str) -> str | None:
+        """The owner segment already holding the space's marker, if any; newest first,
+        where a stopped import left it."""
+        first, last, _ = self._read_head(owner_dir)
+        for number in range(last, first - 1, -1):
+            segment = self._segment_name(number)
+            if self._file_exists(self._join(owner_dir, segment, space_id)):
+                return segment
+        return None
 
     def _read_record(self, space_id: str) -> tuple[Space, str] | None:
         """The space and the owner segment holding its marker."""
@@ -1203,8 +1247,9 @@ class DatabricksVolumeSpaceStore(SpaceStore):
                 }
             )
             self._delete_file(self._join(_SPACES_DIR, space.id, _METADATA_FILE))
-        owner_dir = self._owner_dir(space.owner_id, space.owner_registration)
-        self._delete_file(self._join(owner_dir, segment, space_id))
+            # Inside the ID's lock, so an import of the same ID never reuses this marker.
+            owner_dir = self._owner_dir(space.owner_id, space.owner_registration)
+            self._delete_file(self._join(owner_dir, segment, space_id))
         # The delete has committed: a busy owner index only puts off retiring
         # the emptied segment, which a later delete or page does.
         with contextlib.suppress(Busy, Conflict, NotFound):
@@ -1219,7 +1264,13 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         return self._files(f"{_SPACES_DIR}/{space_id}/{_FILES_DIR}", create_root=False)
 
     def user_files(self, user_id: str, *, owner_registration: str | None = None) -> SpaceFiles:
-        user_key = self._user_dir_name(user_id, owner_registration)
+        return self.user_files_by_key(self._user_dir_name(user_id, owner_registration))
+
+    def user_files_by_key(self, user_key: str) -> SpaceFiles:
+        """A user's scope by its key (:func:`_user_key`), for a copy from a store that
+        keeps only the key."""
+        if not _valid_user_key(user_key):
+            raise InvalidInput("Invalid user key")
         return self._files(f"{_USERS_DIR}/{user_key}", create_root=True, user_key=user_key)
 
     def delete_user_files(self, user_id: str, *, owner_registration: str | None = None) -> None:
@@ -2453,6 +2504,32 @@ class _VolumeSpaceFiles(SpaceFiles):
     def _scope_root(self) -> str:
         """The scope's plain root path."""
         return self._store._join(self._scope)
+
+    def root_generation(self) -> int | None:
+        """A user scope's root generation: ``None`` until the scope is first deleted."""
+        snapshot, _, _, _ = self._probe_scope(())
+        return snapshot.get("")
+
+    def root_exists(self) -> bool:
+        """Whether the scope's live root is there: a user scope's can be deleted."""
+        snapshot, alive, _, _ = self._probe_scope((), liveness=self._alive_path())
+        return alive and self._scope_alive_now(snapshot)
+
+    def make_root(self) -> None:
+        """Materialize a user scope's live root, as its first ``mkdirs`` does, for a
+        scope whose files all sit at its root."""
+        if not self._create_root:
+            raise InvalidInput("Only a user scope makes its own root")
+        with self._store._hold_exclusive_dir(
+            self._scope, (), query_name="make_space_directories"
+        ) as held:
+            if not held:
+                raise self._store._busy()
+            snapshot, _, _, _ = self._probe_scope(())
+            root = self._resolve((), include_self=True, snapshot=snapshot)
+            if root is None:
+                raise NotFound("Space not found")
+            self._store._client.files.create_directory(root[0])
 
     def mkdirs(self, path: str) -> None:
         parts = _validate_segments(path)

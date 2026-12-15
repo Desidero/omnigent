@@ -14052,8 +14052,9 @@ def debug() -> None:
     """Internal maintenance commands.
 
     Houses operator-only database and accounts maintenance: tracking-DB
-    schema upgrades (``db-upgrade``) and the accounts→OIDC identity remap
-    (``migrate-accounts-to-oidc``).
+    schema upgrades (``db-upgrade``), the accounts→OIDC identity remap
+    (``migrate-accounts-to-oidc``) and the copy of spaces from the database
+    store into a volume (``copy-spaces-to-volume``).
     """
 
 
@@ -14333,6 +14334,142 @@ def debug_migrate_accounts_to_oidc(
         click.echo("\nThis was a dry run. Re-run with --commit to apply.\n")
     else:
         click.echo("\nDone. Flip OMNIGENT_AUTH_PROVIDER=oidc and restart.\n")
+
+
+@debug.command("copy-spaces-to-volume")
+@click.option(
+    "--database-url",
+    default=None,
+    metavar="URL",
+    help="The PostgreSQL database holding the omx_spaces tables, which the app also uses "
+    "for the volume store's locks, e.g. postgresql+psycopg://<user>@<host>:5432/<db>"
+    "?sslmode=require.",
+)
+@click.option(
+    "--volume-root",
+    default=None,
+    metavar="URI",
+    help="The volume store's root, e.g. dbfs:/Volumes/<catalog>/<schema>/<volume>/spaces.",
+)
+@click.option(
+    "--lakebase-endpoint",
+    default=None,
+    metavar="ENDPOINT",
+    help="Mint Lakebase tokens for the URL's user with your workspace credentials, e.g. "
+    "projects/<project>/branches/<branch>/endpoints/<endpoint>.",
+)
+@click.option(
+    "--app-env",
+    is_flag=True,
+    default=False,
+    help="Take the database, Lakebase endpoint and volume root from a Databricks App's "
+    "environment (PGHOST, PGUSER, PGDATABASE, AP_LAKEBASE_ENDPOINT, "
+    "AP_ARTIFACT_VOLUME_PATH), as the app does.",
+)
+@click.option(
+    "--dry-run", is_flag=True, default=False, help="Only count; write nothing to the volume."
+)
+def debug_copy_spaces_to_volume(
+    database_url: str | None,
+    volume_root: str | None,
+    lakebase_endpoint: str | None,
+    app_env: bool,
+    dry_run: bool,
+) -> None:
+    """Copy spaces from the database store into a Databricks App's volume store.
+
+    For a Databricks App that kept spaces in its database (the omx_spaces tables) before
+    it moved to the Unity Catalog volume store. Copies every live space with its ID,
+    owner and creation time, its files, and each user's own space files. It only reads
+    the tables and only adds to the volume: anything already there is skipped, never
+    overwritten. A space or user scope copied whole is recorded in the volume and skipped
+    by later runs, so running it again copies only what an earlier run missed; a whole
+    space or user scope deleted in the volume since stays deleted. It is an offline
+    migration: run it as one process, after stopping every server that still writes the
+    tables (the previous release) and before the upgraded app serves.
+
+    \b
+    Examples:
+      # Inside the app's environment (see deploy/databricks/README.md)
+      omnigent debug copy-spaces-to-volume --app-env --dry-run
+      omnigent debug copy-spaces-to-volume --app-env
+      # From a workstation with workspace auth (DATABRICKS_CONFIG_PROFILE)
+      omnigent debug copy-spaces-to-volume \\
+        --database-url 'postgresql+psycopg://<user>@<host>:5432/<db>?sslmode=require' \\
+        --lakebase-endpoint projects/<p>/branches/<b>/endpoints/<e> \\
+        --volume-root dbfs:/Volumes/<catalog>/<schema>/<volume>/spaces --dry-run
+    """
+    from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
+    from omnigent.stores.space_store.sql_to_volume import (
+        SourceError,
+        SourceMissing,
+        app_settings,
+        copy_spaces_to_volume,
+        create_source_engine,
+    )
+
+    if app_env:
+        try:
+            settings = app_settings()
+        except KeyError as missing:
+            raise click.UsageError(f"--app-env needs {missing} in the environment") from None
+        database_url = database_url or settings.database_url
+        lakebase_endpoint = lakebase_endpoint or settings.lakebase_endpoint
+        volume_root = volume_root or settings.volume_root
+    if not database_url or not volume_root:
+        raise click.UsageError("pass --database-url and --volume-root, or --app-env")
+    from sqlalchemy.engine import make_url
+
+    url = make_url(database_url)
+    if url.get_backend_name() != "postgresql":
+        raise click.UsageError("--database-url must be a PostgreSQL database")
+
+    from databricks.sdk import WorkspaceClient
+
+    client = WorkspaceClient()
+    engine = create_source_engine(
+        database_url, lakebase_endpoint=lakebase_endpoint, workspace_client=client
+    )
+    try:
+        store = DatabricksVolumeSpaceStore(
+            volume_root, engine=engine, workspace_client=client, maintain=False
+        )
+        try:
+            # Host and database only: a URL can carry credentials in its query too.
+            click.echo(f"Copying spaces from {url.host}/{url.database} to {volume_root}")
+            report = copy_spaces_to_volume(engine, store, dry_run=dry_run)
+        except SourceMissing as error:
+            raise click.ClickException(str(error)) from None
+        except SourceError as error:
+            raise click.ClickException(f"reading the database failed: {error}") from None
+        finally:
+            store.close()
+    finally:
+        engine.dispose()
+
+    if dry_run:
+        # Files are counted from the database: some may already be in the volume.
+        click.echo("DRY RUN: nothing written; scopes not yet copied hold")
+        click.echo(f"  spaces to copy: {report.spaces_copied}, skipped: {report.spaces_skipped}")
+        click.echo(
+            f"  user scopes to copy: {report.user_scopes_copied}, "
+            f"skipped: {report.user_scopes_skipped}"
+        )
+        click.echo(f"  files: {report.files_copied}, directories: {report.directories}")
+    else:
+        click.echo("Done")
+        click.echo(f"  spaces copied: {report.spaces_copied}, skipped: {report.spaces_skipped}")
+        click.echo(
+            f"  user scopes copied: {report.user_scopes_copied}, "
+            f"skipped: {report.user_scopes_skipped}"
+        )
+        click.echo(f"  files copied: {report.files_copied}, skipped: {report.files_skipped}")
+        click.echo(f"  directories made: {report.directories}")
+    if report.errors:
+        click.echo(f"  errors ({len(report.errors)}); run it again to retry them:")
+        for error in report.errors:
+            click.echo(f"    {error}")
+        raise SystemExit(1)
 
 
 @debug.command("logs")
