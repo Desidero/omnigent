@@ -739,6 +739,28 @@ describe("end commands through a virtualizer", () => {
     expect(follow().following).toBe(true);
   });
 
+  it("stops pinning once commands keep settling short at one spot, until the range changes or Jump", () => {
+    const { h, follow, virtualizer, settles, grow } = withVirtualizer();
+    act(() => follow().jumpToLatest());
+    for (let retired = 0; retired < 4; retired++) act(() => settles.at(-1)!(false));
+    expect(virtualizer.scrollToEnd).toHaveBeenCalledTimes(4);
+    // The pane going quiet would start a fresh command with a fresh budget.
+    act(() => {
+      h.pane().dispatchEvent(new Event("scrollend"));
+    });
+    h.frame(3);
+    expect(virtualizer.scrollToEnd).toHaveBeenCalledTimes(4);
+    expect(follow().following).toBe(true);
+    // New output moves the end: pins resume.
+    grow("a", 3_200);
+    h.frame();
+    expect(virtualizer.scrollToEnd).toHaveBeenCalledTimes(5);
+    for (let retired = 0; retired < 4; retired++) act(() => settles.at(-1)!(false));
+    expect(virtualizer.scrollToEnd).toHaveBeenCalledTimes(8);
+    act(() => follow().jumpToLatest());
+    expect(virtualizer.scrollToEnd).toHaveBeenCalledTimes(9);
+  });
+
   it("does not reissue a command reader input cancelled", () => {
     const { h, follow, virtualizer, settles } = withVirtualizer();
     act(() => follow().jumpToLatest());
