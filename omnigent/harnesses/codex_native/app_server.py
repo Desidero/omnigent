@@ -132,8 +132,11 @@ from omnigent.process_logging import (
 from omnigent.util.reasoning_effort import (
     CODEX_NATIVE_EFFORTS,
     EFFORT_ORDER,
+    UNRANKED_EFFORTS,
     clamp_effort_for_model,
+    codex_advertised_efforts,
     effort_for_model_switch,
+    unadvertised_unranked_effort_message,
 )
 
 _logger = logging.getLogger(__name__)
@@ -893,29 +896,37 @@ def clamp_codex_effort_for_model(
     Codex's catalog cannot lift a deployment's backend restrictions. Accept
     both ``model/list`` and ``codex debug models`` catalogs; missing or unusable
     capabilities retain the gateway-capped effort, never another model's ladder.
+    An unranked effort (Persistent mode) the model does not list falls back to
+    the listed level nearest the model's default, as Codex does for a saved
+    choice; with no ranked level listed, Codex decides.
     """
     effort = clamp_effort_for_model(effort, model)
     if effort is None or model is None:
         return effort
     entry = _codex_model_catalog_entry(catalog, model)
-    if entry is None:
+    advertised = codex_advertised_efforts(entry)
+    if entry is None or advertised is None:
         return effort
-    levels = entry.get("supportedReasoningEfforts", entry.get("supported_reasoning_levels"))
-    if not isinstance(levels, list):
-        return effort
-    advertised = [
-        level.get("reasoningEffort", level.get("effort"))
-        for level in levels
-        if isinstance(level, dict)
-    ]
     supported = [
         value
         for value in EFFORT_ORDER
         if value in advertised and clamp_effort_for_model(value, model) == value
     ]
-    if not supported or effort in supported or effort not in EFFORT_ORDER:
+    if (
+        not supported
+        or effort in supported
+        or (effort in UNRANKED_EFFORTS and effort in advertised)
+    ):
         return effort
-    target = EFFORT_ORDER.index(effort)
+    target_effort = effort
+    if effort in UNRANKED_EFFORTS:
+        default = entry.get("defaultReasoningEffort", entry.get("default_reasoning_level"))
+        target_effort = (
+            default if isinstance(default, str) and default in EFFORT_ORDER else "medium"
+        )
+    elif effort not in EFFORT_ORDER:
+        return effort
+    target = EFFORT_ORDER.index(target_effort)
     resolved = min(supported, key=lambda value: abs(EFFORT_ORDER.index(value) - target))
     log_once(
         _logger,
@@ -926,6 +937,10 @@ def clamp_codex_effort_for_model(
         resolved,
     )
     return resolved
+
+
+class CodexEffortUnconfirmed(ValueError):
+    """The Codex model catalog could not be read to confirm an explicit effort."""
 
 
 _effort_catalog_cache: TTLCache[str, list[_JsonObject]] = TTLCache(maxsize=128, ttl=60.0)
@@ -939,6 +954,7 @@ async def resolve_codex_effort_for_model(
     model: str | None,
     *,
     transport: str | None = None,
+    reject_unadvertised: bool = False,
 ) -> str:
     """Resolve against live capabilities, reusing successful discovery for one minute.
 
@@ -947,6 +963,10 @@ async def resolve_codex_effort_for_model(
     discovery failures are never cached. Explicit levels retain the gateway
     fallback; resets raise without a discoverable model default because Codex
     treats a null effort in ``thread/settings/update`` as unchanged.
+
+    :param reject_unadvertised: Raise ``ValueError`` for an explicit pick of
+        Persistent mode unless the model's catalog row lists it, rather than
+        falling back to a level the model has.
     """
     catalog = _effort_catalog_cache.get(transport) if transport is not None else None
     if (
@@ -989,6 +1009,15 @@ async def resolve_codex_effort_for_model(
         if not isinstance(default, str) or not default:
             raise ValueError("Codex model catalog did not provide a default reasoning effort")
         effort = default
+    elif reject_unadvertised and effort in UNRANKED_EFFORTS:
+        if catalog is None or not model:
+            raise CodexEffortUnconfirmed(
+                f"Could not read the Codex model catalog to confirm reasoning effort {effort!r}"
+            )
+        advertised = codex_advertised_efforts(_codex_model_catalog_entry(catalog, model))
+        message = unadvertised_unranked_effort_message(effort, model, advertised)
+        if message is not None:
+            raise ValueError(message)
     return clamp_codex_effort_for_model(effort, model, catalog) or effort
 
 

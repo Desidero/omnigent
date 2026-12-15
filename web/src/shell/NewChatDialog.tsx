@@ -63,6 +63,8 @@ import { useComposerConfigCycleHotkeys } from "@/hooks/useComposerConfigCycleHot
 import { buildFusionSections } from "@/components/composer/fusionSections";
 import {
   compactModelTriggerLabel,
+  effortChoiceHint,
+  effortChoiceLabel,
   nativeModelTooltip,
   normalizeEffortLabel,
 } from "@/lib/composerModelLabel";
@@ -4560,7 +4562,7 @@ function NewChatLandingContent({
   const pickerEffortOptions = sandboxDefaultModelsEnabled
     ? sandboxEffortLevels(pickerModelOptions, pickedModel).map((value) => ({
         value,
-        label: normalizeEffortLabel(value),
+        label: effortChoiceLabel(value),
       }))
     : (nativeEffortOptions(selectedNativeHarness, pickerModelOptions, pickedModel) ?? []);
   const rememberPickerOptions = (harness: string, options: HarnessOptions) => {
@@ -4780,6 +4782,7 @@ function NewChatLandingContent({
               disabled: routingOn,
               onSelect: () => selectPickerEffort(option.value),
               testId: `new-chat-landing-agent-effort-${option.value}`,
+              title: effortChoiceHint(option.value),
             })),
           ],
         }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { ComposerConfigChoice } from "@/components/composer/ComposerConfigSections";
+import { UNRANKED_EFFORTS } from "@/lib/composerModelLabel";
 import { useIsEmbedded } from "@/lib/embedded";
 import { getEmbedRoot } from "@/lib/host";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
@@ -96,6 +97,8 @@ export function useComposerConfigCycleHotkeys(
       for (let step = 1; step <= choices.length; step += 1) {
         const choice = choices[(current + step) % choices.length]!;
         if (choice.checked || choice.disabled || !choice.onSelect) continue;
+        // Costly modes such as Persistent are picked from the menu, never cycled onto.
+        if (section === "efforts" && UNRANKED_EFFORTS.has(choice.key)) continue;
         event.preventDefault();
         event.stopPropagation();
         choice.onSelect();

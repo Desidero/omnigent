@@ -67,6 +67,8 @@ describe("effortLevelsForFamily", () => {
       "high",
       "xhigh",
     ]);
+    // Persistent mode is per model, so the codex app-server ladder omits it.
+    expect(effortLevelsForFamily("codex")).toEqual(effortLevelsForFamily("openai"));
     expect(effortLevelsForFamily("gemini")).toEqual(["low", "medium", "high"]);
     expect(effortLevelsForFamily("copilot")).toEqual(["low", "medium", "high", "xhigh"]);
     expect(effortLevelsForFamily("pi")).toEqual([

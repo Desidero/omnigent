@@ -30,6 +30,8 @@ import { buildFusionSections } from "@/components/composer/fusionSections";
 import { fusionOption, isFusionModelUid } from "@/lib/devinFusion";
 import {
   compactModelTriggerLabel,
+  effortChoiceHint,
+  effortChoiceLabel,
   formatStatusEffortLabel,
   nativeModelTooltip,
 } from "@/lib/composerModelLabel";
@@ -349,11 +351,12 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
     header: modelPickerKind === "pi" ? "Thinking level" : "Effort",
     choices: levels.map((effort) => ({
       key: effort,
-      label: formatStatusEffortLabel(effort) ?? effort,
+      label: effortChoiceLabel(effort),
       checked: !routed && effort === current,
       disabled: routed || busy || pendingModelChange !== null,
       onSelect: () => onSelect(effort),
       testId: `composer-agent-effort-${effort}`,
+      title: effortChoiceHint(effort),
       data: { "data-effort-level": effort },
     })),
   });

@@ -426,7 +426,14 @@ async def fork_ephemeral_side_thread(
 
 
 class SideChatEffortUnavailable(ValueError):
-    """The selected model has no discoverable default effort."""
+    """The selected model has no discoverable default effort, or lacks the picked one.
+
+    :param reason: User-facing reason for a refused explicit pick, else ``None``.
+    """
+
+    def __init__(self, message: str, *, reason: str | None = None) -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 async def _resolve_side_effort(
@@ -437,7 +444,10 @@ async def _resolve_side_effort(
     transport: str | None,
 ) -> str:
     """Resolve effort against the live thread when no model override was saved."""
-    from omnigent.harnesses.codex_native.app_server import resolve_codex_effort_for_model
+    from omnigent.harnesses.codex_native.app_server import (
+        CodexEffortUnconfirmed,
+        resolve_codex_effort_for_model,
+    )
 
     if model is None:
         response = await codex_client.request(
@@ -448,11 +458,18 @@ async def _resolve_side_effort(
         actual_model = thread.get("model") if isinstance(thread, dict) else None
         model = actual_model if isinstance(actual_model, str) and actual_model else None
     try:
-        return await resolve_codex_effort_for_model(
-            codex_client, effort, model, transport=transport
-        )
+        try:
+            return await resolve_codex_effort_for_model(
+                codex_client, effort, model, transport=transport, reject_unadvertised=True
+            )
+        except CodexEffortUnconfirmed:
+            # The saved effort is resent every turn; an unreadable catalog must not block them.
+            return await resolve_codex_effort_for_model(
+                codex_client, effort, model, transport=transport
+            )
     except ValueError as exc:
-        raise SideChatEffortUnavailable(str(exc)) from exc
+        reason = str(exc) if effort is not None else None
+        raise SideChatEffortUnavailable(str(exc), reason=reason) from exc
 
 
 async def submit_side_turn(

@@ -99,6 +99,18 @@ launch. The older `llm.reasoning_effort` is still accepted as a back-compat alia
 (lifted to `executor.reasoning_effort` at parse time); when both are set,
 `executor.reasoning_effort` takes precedence.
 
+The `codex` and `codex-native` harnesses also accept `persistent`, Codex's
+Persistent mode for long-running tasks. It is a mode, not a level on the
+ladder: Omnigent never ranks or clamps toward it. Codex offers it only on
+models whose catalog lists it (`codex debug models` shows each model's levels;
+`gpt-6.3-astra` today). An explicit pick for a model that does not list it
+(or when the catalog cannot be read) is refused with the model's levels. On
+`codex-native`, an effort carried across a model switch, or a launch default,
+falls back to the listed level nearest that model's default; the `codex`
+harness instead fails each turn with the same message until the effort or
+model changes. Other harnesses refuse it. Persistent turns can use many more
+tokens than other efforts, so the effort hotkey never cycles onto it.
+
 The `cursor` harness (Cursor's `cursor-agent`) is the exception: it talks
 only to Cursor's own backend and has no custom API base-URL, so the Databricks
 gateway / `auth.type: databricks` does not apply. Authenticate it with
