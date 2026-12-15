@@ -1,0 +1,455 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mh-avant <87989871+mh-avant@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 13:46:35 -0600
+Subject: [PATCH] fix(codex-native): mint the gateway token for the provider's
+ profile
+
+On the Databricks profile route, native Codex takes its gateway URL and
+token command from the saved gateway setup state for the workspace. That
+setup records the profile it chose when it ran, which without an explicit
+choice is the first ~/.databrickscfg profile matching the host, often
+DEFAULT. Codex ran that command as-is, so it minted a token for another
+profile than the provider names, or none, and failed with "The model
+provider's token command returned no usable token".
+
+Codex now pins the recorded command to the provider's profile the same way
+claude-native already does: the profile's mint runs first and the recorded
+command stays as a fallback. The claude-native helper moves to
+databricks_executor.profile_pinned_token_command so both harnesses share
+it. When the command is pinned, the structured auth argv is dropped,
+because Codex would run it instead of the pinned command. Its timeout was
+sized for the recorded command alone, so it applies only when longer than
+the default; the refresh cadence still applies and the saved gateway URL
+is kept.
+
+Docs: feature-map/native-harnesses.md (gateway-token-refresh)
+
+Not upstream yet: proposed from fix/codex-ucode-profile-pin on top of fix/claude-native-databricks-helper-refresh; drop this copy once it merges.
+
+Signed-off-by: mh-avant <87989871+mh-avant@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ feature-map/native-harnesses.md               |  7 +-
+ omnigent/harnesses/claude_native/main.py      | 66 +----------------
+ omnigent/harnesses/codex_native/app_server.py | 19 ++++-
+ omnigent/inner/databricks_executor.py         | 56 ++++++++++++++
+ .../claude_native/test_claude_native.py       | 21 +++---
+ .../app_server/test_launch_config.py          | 73 ++++++++++++-------
+ 6 files changed, 138 insertions(+), 104 deletions(-)
+
+diff --git a/feature-map/native-harnesses.md b/feature-map/native-harnesses.md
+index 5177161827b9622255ae01cf3d2ded55e1e39dd2..027c79c316f34e4ac11d2745045c95f5a2107358 100644
+--- a/feature-map/native-harnesses.md
++++ b/feature-map/native-harnesses.md
+@@ -92,8 +92,11 @@ implements them separately, so a fix for one harness does not reach the others.
+   recorded token command that only re-prints a cached token, such as a read of a
+   token file or of an exported bearer, runs only when none of those mints a
+   token, so a long session keeps working after the cached token expires.
+-  Provider `auth_command`s on other routes are used as written. Coverage:
+-  `tests/harnesses/claude_native/test_claude_native.py::test_a_token_command_that_may_not_renew_runs_last`
++  Codex on the same route keeps the saved gateway URL but mints for the
++  profile the same way, even when the gateway setup chose another profile on
++  that host. Provider `auth_command`s on other routes are used as written. Coverage:
++  `tests/harnesses/claude_native/test_claude_native.py::test_a_token_command_that_may_not_renew_runs_last`,
++  `tests/harnesses/codex_native/app_server/test_launch_config.py::test_build_codex_native_server_pins_the_saved_gateway_login_to_the_profile`
+   and `tests/inner/test_databricks_auth_command.py::test_a_cached_token_command_runs_only_when_nothing_mints`.
+ - `gemini-gateways`: configure native Gemini URL/key or Databricks profile routing,
+   repair conflicting defaults, and keep the connection across tool turns.
+diff --git a/omnigent/harnesses/claude_native/main.py b/omnigent/harnesses/claude_native/main.py
+index c2895b0a62892847669d6af71bdf646fd9af5cbb..d087a70624e868a3ae08ec5533026d2dc138d8b1 100644
+--- a/omnigent/harnesses/claude_native/main.py
++++ b/omnigent/harnesses/claude_native/main.py
+@@ -3458,6 +3458,7 @@ def _ucode_config_for_profile(
+     if not profile:
+         return None
+ 
++    from omnigent.inner.databricks_executor import profile_pinned_token_command
+     from omnigent.onboarding.databricks_config import get_workspace_url_for_profile
+     from omnigent.onboarding.ucode_state import read_ucode_state
+ 
+@@ -3603,7 +3604,7 @@ def _ucode_config_for_profile(
+     # rejects.
+     return ClaudeNativeUcodeConfig(
+         env=env,
+-        api_key_helper=_profile_pinned_auth_command(
++        api_key_helper=profile_pinned_token_command(
+             agent_state.auth_command, workspace_url, profile
+         ),
+         model=default_model
+@@ -3616,69 +3617,6 @@ def _ucode_config_for_profile(
+     )
+ 
+ 
+-# Omnigent's own token commands, which mint a current token on every run.
+-_OMNIGENT_TOKEN_MINT_MODULES = (
+-    "omnigent.host.databricks_credential",
+-    "omnigent.inner.databricks_token",
+-)
+-
+-
+-def _profile_pinned_auth_command(
+-    auth_command: str,
+-    workspace_url: str,
+-    profile: str,
+-) -> str:
+-    """Make the recorded token command mint a current token for the named profile.
+-
+-    ucode writes its own token command into ``~/.ucode/state.json``, and it
+-    selects the workspace however ucode was configured — often by host. The
+-    server's router client instead authenticates as the ``kind: databricks``
+-    provider's named profile. When two ``~/.databrickscfg`` profiles point at
+-    one host, those are two different identities: re-authing one leaves the
+-    other's token expired, and the pane and the router disagree about whether
+-    the workspace is reachable. The named profile is the authority, so the
+-    helper mints from it first.
+-
+-    A recorded ``databricks auth token`` command stays as the fallback before
+-    the databricks-sdk mint: the named profile may hold no usable credential
+-    (the config names ``DEFAULT`` while the user authenticated under another
+-    profile). Omnigent's own mints are kept as they are. Any other command, such
+-    as a read of a cached token file or of an exported bearer, may not renew its
+-    token, and Claude Code would keep sending it after it expires; it runs only
+-    when nothing else mints one.
+-
+-    :param auth_command: The token command ucode recorded for this agent.
+-    :param workspace_url: The profile's workspace, e.g.
+-        ``"https://example.databricks.com"``.
+-    :param profile: The ``~/.databrickscfg`` profile the config named.
+-    :returns: The command to install as ``apiKeyHelper``.
+-    """
+-    from omnigent.inner.databricks_executor import databricks_bearer_token_command
+-
+-    if "databricks auth token" not in auth_command:
+-        if any(module in auth_command for module in _OMNIGENT_TOKEN_MINT_MODULES):
+-            return auth_command
+-        # Name the profile only: the recorded command may carry a token.
+-        log_info_once(
+-            _logger,
+-            "native-claude: the recorded token command may serve a cached token; minting "
+-            "from Databricks profile %r first and keeping it as the last resort",
+-            profile,
+-        )
+-        return databricks_bearer_token_command(
+-            workspace_url, profile, last_resort_command=auth_command
+-        )
+-    pinned = databricks_bearer_token_command(workspace_url, profile)
+-    if pinned == auth_command:
+-        return auth_command
+-    _logger.info(
+-        "native-claude: pinning the token helper to Databricks profile %r "
+-        "(ucode's recorded command selects the workspace its own way)",
+-        profile,
+-    )
+-    return databricks_bearer_token_command(workspace_url, profile, fallback_command=auth_command)
+-
+-
+ def _provider_config_for_native_claude(entry: ProviderEntry) -> ClaudeNativeUcodeConfig | None:
+     """Build native Claude Code launch config from a generic provider.
+ 
+diff --git a/omnigent/harnesses/codex_native/app_server.py b/omnigent/harnesses/codex_native/app_server.py
+index 182d1cf13718fb52a62c8d8010aaab62e47ec3a7..857f8d22301dae48ba23dc54b0d637e090ce8e45 100644
+--- a/omnigent/harnesses/codex_native/app_server.py
++++ b/omnigent/harnesses/codex_native/app_server.py
+@@ -95,6 +95,7 @@ from omnigent.inner import _proc
+ from omnigent.inner._subprocess_lifecycle import subprocess_exited
+ from omnigent.inner.codex_executor import (
+     _CODEX_ROUTER_HOOK_MODULE,
++    _GATEWAY_AUTH_TIMEOUT_MS,
+     _clean_codex_env,
+     _codex_cli_version,
+     _codex_home_config_source_from_env,
+@@ -4211,13 +4212,17 @@ def _databricks_codex_gateway(
+     Return the Codex gateway URL, shell helper, cadence and structured auth for *host*.
+ 
+     ucode state is the source of truth for the gateway and auth; the
+-    profile-derived gateway is the fallback.
++    profile-derived gateway is the fallback. The recorded token command may
++    select another profile on the same host, so it is pinned to *profile*
++    (:func:`~omnigent.inner.databricks_executor.profile_pinned_token_command`).
+ 
+     :param host: Databricks workspace host, e.g. ``"https://example.databricks.com"``.
+     :param profile: ``~/.databrickscfg`` profile name, e.g. ``"oss"``.
+     :returns: ucode's ``codex`` entry for *host* when it names both a base URL and
+-        an auth command, else the profile-derived gateway with default auth settings.
++        an auth command, its token command pinned to *profile*, else the
++        profile-derived gateway with default auth settings.
+     """
++    from omnigent.inner.databricks_executor import profile_pinned_token_command
+     from omnigent.onboarding.ucode_state import read_ucode_state
+ 
+     try:
+@@ -4232,7 +4237,15 @@ def _databricks_codex_gateway(
+         workspace_state = None
+     agent = workspace_state.agent("codex") if workspace_state is not None else None
+     if agent is not None and agent.base_url and agent.auth_command:
+-        return agent.base_url, agent.auth_command, agent.auth_refresh_interval_ms, agent.auth
++        auth_command = profile_pinned_token_command(agent.auth_command, host, profile)
++        auth: dict[str, object] | None = agent.auth
++        if auth_command != agent.auth_command:
++            # The structured argv would run the recorded command instead. Its deadline
++            # was sized for that command alone, so it may only extend the default.
++            timeout = agent.auth.get("timeout_ms")
++            longer = type(timeout) is int and timeout > _GATEWAY_AUTH_TIMEOUT_MS
++            auth = {"timeout_ms": timeout} if longer else None
++        return agent.base_url, auth_command, agent.auth_refresh_interval_ms, auth
+     return (
+         _databricks_codex_base_url(host),
+         _databricks_codex_auth_command(host, profile),
+diff --git a/omnigent/inner/databricks_executor.py b/omnigent/inner/databricks_executor.py
+index 36a6d65e2909c729d758f7f8c1125eb70f90a52d..7262d6c9b7a615315ac8415d475d803b6e58bf84 100644
+--- a/omnigent/inner/databricks_executor.py
++++ b/omnigent/inner/databricks_executor.py
+@@ -460,6 +460,62 @@ def databricks_bearer_token_command(
+     )
+ 
+ 
++# Omnigent's own token commands, which mint a current token on every run.
++_OMNIGENT_TOKEN_MINT_MODULES = (
++    "omnigent.host.databricks_credential",
++    "omnigent.inner.databricks_token",
++)
++
++
++def profile_pinned_token_command(auth_command: str, host: str, profile: str) -> str:
++    """Make a recorded token command mint a current token for the named profile.
++
++    The gateway setup records its own token command, which selects the
++    workspace however the setup was configured: by host, or by the profile
++    chosen then. The server's router client instead authenticates as the
++    ``kind: databricks`` provider's named profile. When two
++    ``~/.databrickscfg`` profiles point at one host, those are two different
++    identities: re-authing one leaves the other's token expired, and the
++    harness and the router disagree about whether the workspace is reachable.
++    The named profile is the authority, so the helper mints from it first.
++
++    A recorded ``databricks auth token`` command stays as the fallback before
++    the databricks-sdk mint: the named profile may hold no usable credential
++    (the config names ``DEFAULT`` while the user authenticated under another
++    profile). Omnigent's own mints are kept as they are. Any other command, such
++    as a read of a cached token file or of an exported bearer, may not renew its
++    token, and the harness would keep sending it after it expires; it runs only
++    when nothing else mints one.
++
++    :param auth_command: The token command the gateway setup recorded.
++    :param host: The profile's workspace, e.g. ``"https://workspace.example"``.
++    :param profile: The ``~/.databrickscfg`` profile the config named.
++    :returns: The token command the harness should run.
++    """
++    from omnigent.process_logging import log_info_once
++
++    if "databricks auth token" not in auth_command:
++        if any(module in auth_command for module in _OMNIGENT_TOKEN_MINT_MODULES):
++            return auth_command
++        # Name the profile only: the recorded command may carry a token.
++        log_info_once(
++            logger,
++            "databricks token helper: the recorded token command may serve a cached token; "
++            "minting from Databricks profile %r first and keeping it as the last resort",
++            profile,
++        )
++        return databricks_bearer_token_command(host, profile, last_resort_command=auth_command)
++    pinned = databricks_bearer_token_command(host, profile)
++    if pinned == auth_command:
++        return auth_command
++    logger.info(
++        "databricks token helper: pinning to Databricks profile %r "
++        "(the recorded command selects the workspace its own way)",
++        profile,
++    )
++    return databricks_bearer_token_command(host, profile, fallback_command=auth_command)
++
++
+ def _read_databrickscfg_host(profile: str | None = None) -> str | None:
+     """
+     Read only the workspace host from the Databricks config file.
+diff --git a/tests/harnesses/claude_native/test_claude_native.py b/tests/harnesses/claude_native/test_claude_native.py
+index ab080f8c40355f89b9d39dba88b2da470872a9e3..eddada49a2756771d3ffb17e2867507e2ff411cc 100644
+--- a/tests/harnesses/claude_native/test_claude_native.py
++++ b/tests/harnesses/claude_native/test_claude_native.py
+@@ -776,12 +776,14 @@ def test_a_token_command_that_may_not_renew_runs_last(
+     token expires. The named profile is minted first and the recorded command
+     is the last resort.
+     """
+-    from omnigent.inner.databricks_executor import databricks_bearer_token_command
++    from omnigent.inner import databricks_executor
++    from omnigent.inner.databricks_executor import (
++        databricks_bearer_token_command,
++        profile_pinned_token_command,
++    )
+ 
+-    with caplog.at_level(logging.INFO, logger=claude_native._logger.name):
+-        helper = claude_native._profile_pinned_auth_command(
+-            recorded, "https://workspace.example", "agent"
+-        )
++    with caplog.at_level(logging.INFO, logger=databricks_executor.logger.name):
++        helper = profile_pinned_token_command(recorded, "https://workspace.example", "agent")
+ 
+     assert helper == databricks_bearer_token_command(
+         "https://workspace.example", "agent", last_resort_command=recorded
+@@ -791,16 +793,17 @@ def test_a_token_command_that_may_not_renew_runs_last(
+ 
+ def test_a_token_command_that_already_mints_is_kept() -> None:
+     """A command that already mints for the named profile is installed as recorded."""
+-    from omnigent.inner.databricks_executor import databricks_bearer_token_command
++    from omnigent.inner.databricks_executor import (
++        databricks_bearer_token_command,
++        profile_pinned_token_command,
++    )
+ 
+     for recorded in (
+         databricks_bearer_token_command("https://workspace.example", "agent"),
+         "python3 -m omnigent.host.databricks_credential token --coords /home/user/sidecar",
+     ):
+         assert (
+-            claude_native._profile_pinned_auth_command(
+-                recorded, "https://workspace.example", "agent"
+-            )
++            profile_pinned_token_command(recorded, "https://workspace.example", "agent")
+             == recorded
+         )
+ 
+diff --git a/tests/harnesses/codex_native/app_server/test_launch_config.py b/tests/harnesses/codex_native/app_server/test_launch_config.py
+index df0f1391392b9ba6380aa26c7038a85498600f4b..14b3fc8e7d966b6ccc0fd515a01caef082bab92a 100644
+--- a/tests/harnesses/codex_native/app_server/test_launch_config.py
++++ b/tests/harnesses/codex_native/app_server/test_launch_config.py
+@@ -25,6 +25,7 @@ from omnigent.harnesses.codex_native.app_server import (
+     build_codex_native_server,
+     codex_terminal_env,
+ )
++from omnigent.inner.codex_executor import _databricks_codex_config_overrides
+ from omnigent.runner.native.orchestration import _native_terminal_start_error_payload
+ from tests.harnesses.codex_native.app_server._support import (
+     _disable_codex_startup_rpc,
+@@ -243,16 +244,16 @@ def _ucode_codex_overrides(
+     return "\n".join(app_server.config_overrides)
+ 
+ 
+-def test_build_codex_native_server_takes_gateway_and_auth_from_ucode_state(
++def test_build_codex_native_server_pins_the_saved_gateway_login_to_the_profile(
+     tmp_path: Path,
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+     """
+     ucode's ``codex`` entry supplies the gateway, auth command, and refresh cadence.
+ 
+-    ucode is the source of truth for Databricks routing, as it already is for
+-    native Claude, so a profile whose workspace ucode configured uses ucode's
+-    gateway and login instead of ``databricks auth token --profile``.
++    The gateway setup records the profile chosen when it ran, which can be
++    another profile on the same host. The launch mints for its own profile
++    first and runs the recorded command only when that mints nothing.
+     """
+     overrides = _ucode_codex_overrides(
+         tmp_path,
+@@ -261,14 +262,17 @@ def test_build_codex_native_server_takes_gateway_and_auth_from_ucode_state(
+             "base_url": _UCODE_BASE_URL,
+             "auth_command": _UCODE_AUTH,
+             # ucode writes Codex's cadence inside its ``auth`` table.
+-            "auth": {"refresh_interval_ms": 60000},
++            "auth": {"refresh_interval_ms": 60000, "timeout_ms": 5000},
+         },
+     )
+ 
+     assert json.dumps(_UCODE_BASE_URL) in overrides
+-    assert json.dumps(_UCODE_AUTH) in overrides
+-    assert "refresh_interval_ms=60000" in overrides
+-    assert "databricks auth token" not in overrides
++    auth = tomllib.loads(overrides)["model_providers"]["omnigent_databricks"]["auth"]
++    assert auth["refresh_interval_ms"] == 60000
++    # A deadline sized for the recorded command alone does not shorten the pinned helper's.
++    assert auth["timeout_ms"] == 15000
++    helper = auth["args"][1]
++    assert helper.index('databricks auth token --profile "oss"') < helper.index("ug auth-token")
+ 
+ 
+ def test_build_codex_native_server_defaults_cadence_without_one_in_ucode_state(
+@@ -280,14 +284,14 @@ def test_build_codex_native_server_defaults_cadence_without_one_in_ucode_state(
+         tmp_path, monkeypatch, {"base_url": _UCODE_BASE_URL, "auth_command": _UCODE_AUTH}
+     )
+ 
+-    assert json.dumps(_UCODE_AUTH) in overrides
++    assert "ug auth-token" in overrides
+     assert "refresh_interval_ms=900000" in overrides
+ 
+ 
+-def test_build_codex_native_server_preserves_structured_ucode_auth(
++def test_build_codex_native_server_drops_a_pinned_login_argv_but_keeps_its_deadline(
+     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+ ) -> None:
+-    """The native launch retains ucode's direct argv and OAuth refresh deadline."""
++    """The recorded argv would bypass the profile pin; its refresh deadline still applies."""
+     auth = {
+         "command": "/opt/tools with spaces/ug",
+         "args": ["auth-token", "--profile", 'gateway "profile"', "--host", _UCODE_HOST],
+@@ -300,7 +304,9 @@ def test_build_codex_native_server_preserves_structured_ucode_auth(
+         {"base_url": _UCODE_BASE_URL, "auth_command": _UCODE_AUTH, "auth": auth},
+     )
+     provider = tomllib.loads(overrides)["model_providers"]["omnigent_databricks"]
+-    assert provider["auth"] == auth
++    assert provider["auth"]["command"] == "sh"
++    assert provider["auth"]["timeout_ms"] == 180000
++    assert provider["auth"]["refresh_interval_ms"] == 60000
+     assert provider["base_url"] == _UCODE_BASE_URL
+ 
+ 
+@@ -318,12 +324,9 @@ def test_build_codex_native_server_preserves_legacy_auth_timeout(
+         },
+     )
+     auth = tomllib.loads(overrides)["model_providers"]["omnigent_databricks"]["auth"]
+-    assert auth == {
+-        "command": "sh",
+-        "args": ["-c", _UCODE_AUTH],
+-        "timeout_ms": 180000,
+-        "refresh_interval_ms": 900000,
+-    }
++    assert auth["command"] == "sh"
++    assert auth["timeout_ms"] == 180000
++    assert auth["refresh_interval_ms"] == 900000
+ 
+ 
+ @pytest.mark.parametrize("timeout", [None, 0, -1, True, "180000", 1.5])
+@@ -353,18 +356,36 @@ def test_build_codex_native_server_defaults_invalid_ucode_auth_timeout(
+         {"command": "ug", "args": ["auth-token", None]},
+     ],
+ )
+-def test_build_codex_native_server_falls_back_from_malformed_auth_argv(
+-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, structured: dict[str, object]
++def test_databricks_codex_config_overrides_fall_back_from_malformed_auth_argv(
++    structured: dict[str, object],
+ ) -> None:
+     """An invalid structured command keeps the working legacy shell helper."""
+-    overrides = _ucode_codex_overrides(
+-        tmp_path,
+-        monkeypatch,
+-        {"base_url": _UCODE_BASE_URL, "auth_command": _UCODE_AUTH, "auth": structured},
++    overrides = _databricks_codex_config_overrides(
++        model="test-model",
++        base_url="https://gateway.example/codex/v1",
++        auth_command="recorded-helper",
++        auth_config=structured,
+     )
+-    auth = tomllib.loads(overrides)["model_providers"]["omnigent_databricks"]["auth"]
++    auth = tomllib.loads("\n".join(overrides))["model_providers"]["omnigent_databricks"]["auth"]
+     assert auth["command"] == "sh"
+-    assert auth["args"] == ["-c", _UCODE_AUTH]
++    assert auth["args"] == ["-c", "recorded-helper"]
++
++
++def test_databricks_codex_config_overrides_keep_a_structured_auth_argv() -> None:
++    """A valid structured command runs directly, with its own argv and deadline."""
++    structured = {
++        "command": "/opt/tools with spaces/login",
++        "args": ["token", "--profile", 'gateway "profile"'],
++        "timeout_ms": 180000,
++    }
++    overrides = _databricks_codex_config_overrides(
++        model="test-model",
++        base_url="https://gateway.example/codex/v1",
++        auth_command="recorded-helper",
++        auth_config=structured,
++    )
++    auth = tomllib.loads("\n".join(overrides))["model_providers"]["omnigent_databricks"]["auth"]
++    assert auth == {**structured, "refresh_interval_ms": 900000}
+ 
+ 
+ def test_build_codex_native_server_keeps_profile_path_when_ucode_state_is_unreadable(
