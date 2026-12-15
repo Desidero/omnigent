@@ -357,10 +357,10 @@ class PlacementChoices:
                 else None
             ),
         )
-        if overrides.get("host_id"):
-            config.pop("host_type", None)
-        elif managed:
+        if managed:
             config["host_type"] = "managed"
+        elif overrides.get("host_id"):
+            config.pop("host_type", None)
         return config
 
     def validate_runtime(self, effective: dict[str, Any]) -> None:
