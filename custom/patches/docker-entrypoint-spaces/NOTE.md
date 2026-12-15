@@ -1,7 +1,7 @@
 # docker-entrypoint-spaces
 
 Needs: none
-Covers: 4071fda1fe2b4b81
+Covers: 96bf16cf268a0299
 
 Spaces can turn on in the Docker image. Its entrypoint called `create_app`
 without a space store, so `/v1/info` reported `spaces: false` even with
