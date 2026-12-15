@@ -56,7 +56,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  14 files changed, 650 insertions(+), 33 deletions(-)
 
 diff --git a/docs/AUTOMATIONS.md b/docs/AUTOMATIONS.md
-index c399d429b62d320972ada15fec227dceb98284df..c7a58845d0b151ba599bfbe45af4d4c468971fa9 100644
+index 7fae19e8d3a08e7a5db8e781e6dc9305d54ccd25..e4145c2381098b5721d7d21c80bed095ba4be78d 100644
 --- a/docs/AUTOMATIONS.md
 +++ b/docs/AUTOMATIONS.md
 @@ -177,6 +177,8 @@ prompt, host and permission settings in that request. This also applies when
@@ -69,10 +69,10 @@ index c399d429b62d320972ada15fec227dceb98284df..c7a58845d0b151ba599bfbe45af4d4c4
  
  New automations default to the **Omnigent Automation** project, which is created or reused when you save. That includes an automation created from a session's **Create automation** menu item, and one an agent creates with `sys_scheduled_task_create` without naming a project (see **Agent tools** above). Choose another project or remove the selection to opt out. Run sessions and their workers inherit the project, keeping automated work together in the sidebar. Existing automations keep their selected project.
 diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
-index cc968ad8a9af8ebb447c925015043cef791bae74..8613bf644c70977e28776cf8299ebc2dae43c969 100644
+index 66be53a674e8f649bee9dcbe7c0afe679d815193..2721472cd01be955d153eadef9bb010a79e6a168 100644
 --- a/omnigent/runner/tool_dispatch.py
 +++ b/omnigent/runner/tool_dispatch.py
-@@ -5876,7 +5876,11 @@ _REMINDER_SESSION_PARAMS = {
+@@ -5908,7 +5908,11 @@ _REMINDER_SESSION_PARAMS = {
  
  
  async def _reminder_schedule_mismatch(
@@ -85,7 +85,7 @@ index cc968ad8a9af8ebb447c925015043cef791bae74..8613bf644c70977e28776cf8299ebc2d
  ) -> str | None:
      """
      An error for a reminder the server scheduled at another time, or ``None``.
-@@ -5901,7 +5905,7 @@ async def _reminder_schedule_mismatch(
+@@ -5933,7 +5937,7 @@ async def _reminder_schedule_mismatch(
      if task_url is None:
          return json.dumps({"error": f"{problem}; it returned no task id to delete"})
      try:
@@ -94,7 +94,7 @@ index cc968ad8a9af8ebb447c925015043cef791bae74..8613bf644c70977e28776cf8299ebc2d
          removed = deleted.status_code < 400
      except Exception:  # noqa: BLE001
          removed = False
-@@ -6024,7 +6028,9 @@ async def _execute_reminder_set(
+@@ -6057,7 +6061,9 @@ async def _execute_reminder_set(
      except ValueError:
          # Accepted, but the body can't be read: the reminder likely exists.
          return _reminder_may_exist(tool_name, "the server's reply to the create was unreadable")
@@ -105,7 +105,7 @@ index cc968ad8a9af8ebb447c925015043cef791bae74..8613bf644c70977e28776cf8299ebc2d
      if mismatch is not None:
          return mismatch
      return json.dumps(
-@@ -6239,7 +6245,7 @@ async def _execute_scheduled_task_tool(
+@@ -6287,7 +6293,7 @@ async def _execute_scheduled_task_tool(
                      }
                  )
              if tool_name == "sys_scheduled_task_delete":
@@ -339,7 +339,7 @@ index 4ae2362d5d6578cad56e2a3681b0fa6a93972ca7..0b3dfbea11ff581ef6235a9bb8671c7a
          request: Request, body: ProactiveAgentToggle
      ) -> ProactiveAgentSettings:
 diff --git a/omnigent/server/routes/scheduled_tasks.py b/omnigent/server/routes/scheduled_tasks.py
-index f03be87a5be0291a12fb461618aef4465462c95d..207b9b51fdb00df6ef6b3ab9382545e39d372949 100644
+index 7dd92070cfad31784d59fb55b1ffd974f8fab0b9..7afea472cbfaac418e4e9c6b535043fe5a19123f 100644
 --- a/omnigent/server/routes/scheduled_tasks.py
 +++ b/omnigent/server/routes/scheduled_tasks.py
 @@ -1045,6 +1045,26 @@ def create_scheduled_tasks_router(
@@ -369,7 +369,7 @@ index f03be87a5be0291a12fb461618aef4465462c95d..207b9b51fdb00df6ef6b3ab9382545e3
      def _scheduler(request: Request) -> Any | None:
          """The live scheduler off app state, or ``None`` if not running."""
          return getattr(request.app.state, "scheduled_task_scheduler", None)
-@@ -1890,15 +1910,7 @@ def create_scheduled_tasks_router(
+@@ -1927,15 +1947,7 @@ def create_scheduled_tasks_router(
      ) -> dict[str, Any]:
          """Create a task from *body*; a clone may copy *cloned_from*'s source copy and pause."""
          owner = _owner(request)
@@ -386,7 +386,7 @@ index f03be87a5be0291a12fb461618aef4465462c95d..207b9b51fdb00df6ef6b3ab9382545e3
          await require_automation_scope(request, body.session_id, body.project_id, rrule=body.rrule)
          _reject_proactive_agent(body.agent_id)
          workflow: Workflow | None = None
-@@ -2703,6 +2715,7 @@ def create_scheduled_tasks_router(
+@@ -2747,6 +2759,7 @@ def create_scheduled_tasks_router(
          The database scheduler also returns ``run_id`` to identify the queued run.
          """
          owner = _owner(request)
@@ -394,7 +394,7 @@ index f03be87a5be0291a12fb461618aef4465462c95d..207b9b51fdb00df6ef6b3ab9382545e3
          owner_id = None if owner == RESERVED_USER_LOCAL else owner
          task = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
          _refuse_timer(task)
-@@ -2752,15 +2765,7 @@ def create_scheduled_tasks_router(
+@@ -2796,15 +2809,7 @@ def create_scheduled_tasks_router(
      ) -> dict[str, Any]:
          """Update mutable fields of a task and re-sync the scheduler."""
          owner = _owner(request)
@@ -411,7 +411,7 @@ index f03be87a5be0291a12fb461618aef4465462c95d..207b9b51fdb00df6ef6b3ab9382545e3
          owner_id = None if owner == RESERVED_USER_LOCAL else owner
          stored = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
          await require_automation_scope(
-@@ -3206,6 +3211,7 @@ def create_scheduled_tasks_router(
+@@ -3266,6 +3271,7 @@ def create_scheduled_tasks_router(
          owner_id = None if owner == RESERVED_USER_LOCAL else owner
          caller_session_id: str | None = None
          if request_from_agent(request):
@@ -419,7 +419,7 @@ index f03be87a5be0291a12fb461618aef4465462c95d..207b9b51fdb00df6ef6b3ab9382545e3
              caller_session_id = await asyncio.to_thread(
                  require_agent_origin,
                  request,
-@@ -3215,6 +3221,7 @@ def create_scheduled_tasks_router(
+@@ -3275,6 +3281,7 @@ def create_scheduled_tasks_router(
                  conversation_store=conversation_store,
                  permission_store=permission_store,
                  required=True,
@@ -427,7 +427,7 @@ index f03be87a5be0291a12fb461618aef4465462c95d..207b9b51fdb00df6ef6b3ab9382545e3
              )
          stored = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
          _refuse_timer(stored)
-@@ -3326,6 +3333,7 @@ def create_scheduled_tasks_router(
+@@ -3386,6 +3393,7 @@ def create_scheduled_tasks_router(
          Remove the timer after deletion.
          """
          owner = _owner(request)
@@ -436,10 +436,10 @@ index f03be87a5be0291a12fb461618aef4465462c95d..207b9b51fdb00df6ef6b3ab9382545e3
          task = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
          await require_automation_scope(request, task.session_id, task.project_id)
 diff --git a/tests/runner/test_scheduled_task_tool_dispatch.py b/tests/runner/test_scheduled_task_tool_dispatch.py
-index b40215ec380eb355411080d9a980965b352e7eee..3822996efcbd1a519ce93f98c14d644163cef171 100644
+index 6c06583896cf1f5e36414405bd220fdf3744a515..bd98174aebea323a227d21e04cbb63222310fd84 100644
 --- a/tests/runner/test_scheduled_task_tool_dispatch.py
 +++ b/tests/runner/test_scheduled_task_tool_dispatch.py
-@@ -110,8 +110,11 @@ class _RecordingClient:
+@@ -111,8 +111,11 @@ class _RecordingClient:
          self.headers.append(headers)
          return self._response
  
@@ -452,7 +452,7 @@ index b40215ec380eb355411080d9a980965b352e7eee..3822996efcbd1a519ce93f98c14d6441
          return self._response
  
  
-@@ -1030,8 +1033,10 @@ async def test_delete_by_id(task_id: str, path_id: str) -> None:
+@@ -1079,8 +1082,10 @@ async def test_delete_by_id(task_id: str, path_id: str) -> None:
          "sys_scheduled_task_delete",
          json.dumps({"scheduled_task_id": task_id}),
          server_client=client,
@@ -463,7 +463,7 @@ index b40215ec380eb355411080d9a980965b352e7eee..3822996efcbd1a519ce93f98c14d6441
  
  
  @pytest.mark.asyncio
-@@ -1330,8 +1335,11 @@ class _ReminderClient(_RecordingClient):
+@@ -1379,8 +1384,11 @@ class _ReminderClient(_RecordingClient):
              return self._info
          return self._session
  
@@ -476,7 +476,7 @@ index b40215ec380eb355411080d9a980965b352e7eee..3822996efcbd1a519ce93f98c14d6441
          return self.delete_response
  
  
-@@ -1514,6 +1522,8 @@ async def test_reminder_scheduled_for_another_time_is_deleted(next_run_at: str |
+@@ -1590,6 +1598,8 @@ async def test_reminder_scheduled_for_another_time_is_deleted(next_run_at: str |
      assert "it was deleted" in out["error"]
      assert "status" not in out
      assert client.calls[-1] == ("DELETE", f"/v1/scheduled-tasks/{_TASK_ID}", None)
@@ -485,7 +485,7 @@ index b40215ec380eb355411080d9a980965b352e7eee..3822996efcbd1a519ce93f98c14d6441
  
  
  @pytest.mark.asyncio
-@@ -1529,7 +1539,9 @@ async def test_reminder_reports_a_wrong_schedule_it_could_not_delete(
+@@ -1605,7 +1615,9 @@ async def test_reminder_reports_a_wrong_schedule_it_could_not_delete(
          client.delete_response = _Resp(status_code=503, body={"error": "unavailable"})
      else:
  
@@ -497,7 +497,7 @@ index b40215ec380eb355411080d9a980965b352e7eee..3822996efcbd1a519ce93f98c14d6441
              raise httpx.ConnectError("server unreachable")
  
 diff --git a/tests/server/integration/test_scheduled_task_session_triggers.py b/tests/server/integration/test_scheduled_task_session_triggers.py
-index 41a1d79643aa7d8c78f69b277faeef9c2bf11fea..5ddc89e06e83f09fba8ea4c99e1da4d02fbde430 100644
+index 54dd994a7887f56fa16fd848009a9cc28230695b..06eac2955539e4abc8bf3f68af181acb01e996ff 100644
 --- a/tests/server/integration/test_scheduled_task_session_triggers.py
 +++ b/tests/server/integration/test_scheduled_task_session_triggers.py
 @@ -11,7 +11,7 @@ import pytest
@@ -509,7 +509,7 @@ index 41a1d79643aa7d8c78f69b277faeef9c2bf11fea..5ddc89e06e83f09fba8ea4c99e1da4d0
  from omnigent.server.scheduled import session_triggers
  from omnigent.server.scheduled.session_triggers import EVENT_TRIGGER_RULE
  from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-@@ -409,6 +409,72 @@ async def test_continued_session_can_edit_only_its_own_omnigent_trigger_subscrip
+@@ -411,6 +411,72 @@ async def test_continued_session_can_edit_only_its_own_omnigent_trigger_subscrip
      assert not_event.status_code == 400, not_event.text
  
  
@@ -583,7 +583,7 @@ index 41a1d79643aa7d8c78f69b277faeef9c2bf11fea..5ddc89e06e83f09fba8ea4c99e1da4d0
      client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
  ) -> None:
 diff --git a/tests/server/integration/test_scheduled_tasks_routes.py b/tests/server/integration/test_scheduled_tasks_routes.py
-index 64d55cd21c3d3662daca0be8b0b82daa6a20ed94..6ba64643ad58939998b4af27d4e16205f0e2ee45 100644
+index 9b7954faf20fda4866732ed5c59c65140bf515b3..eaa1deff9a69e6c23015c599603ddb5c23526204 100644
 --- a/tests/server/integration/test_scheduled_tasks_routes.py
 +++ b/tests/server/integration/test_scheduled_tasks_routes.py
 @@ -37,6 +37,7 @@ from omnigent.runner.identity import (
@@ -612,7 +612,7 @@ index 64d55cd21c3d3662daca0be8b0b82daa6a20ed94..6ba64643ad58939998b4af27d4e16205
  from tests._helpers.statements import recorded_statements
  from tests.budgets import budget
  from tests.debug_log_helpers import capture_debug_rows
-@@ -749,6 +754,7 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
+@@ -754,6 +759,7 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
      mode: str,
      expected_status: int,
  ) -> None:
@@ -620,7 +620,7 @@ index 64d55cd21c3d3662daca0be8b0b82daa6a20ed94..6ba64643ad58939998b4af27d4e16205
      token = "scheduled-approval-token"
      conversations = SqlAlchemyConversationStore(db_uri)
      source = conversations.create_conversation()
-@@ -799,6 +805,12 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
+@@ -804,6 +810,12 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
          assert updated.status_code == expected_status, updated.text
          stored = await auth_client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
          assert stored.json()["state"] == ("paused" if expected_status == 200 else "active")
@@ -633,7 +633,7 @@ index 64d55cd21c3d3662daca0be8b0b82daa6a20ed94..6ba64643ad58939998b4af27d4e16205
  
  
  @pytest.mark.parametrize(
-@@ -1517,14 +1529,26 @@ async def test_database_scheduler_accepts_a_one_time_rule(
+@@ -1625,14 +1637,26 @@ async def test_database_scheduler_accepts_a_one_time_rule(
  
  
  @pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
@@ -661,7 +661,7 @@ index 64d55cd21c3d3662daca0be8b0b82daa6a20ed94..6ba64643ad58939998b4af27d4e16205
      rule, fire_at = _one_time_rule_in(hours=2)
      when = datetime.fromtimestamp(fire_at, UTC)
      # The request body sys_reminder_set sends: no host or workspace, the session's own
-@@ -1543,7 +1567,7 @@ async def test_the_reminder_tools_request_continues_its_session(
+@@ -1651,7 +1675,7 @@ async def test_the_reminder_tools_request_continues_its_session(
              "kind": "reminder",
              "first_run_at": fire_at,
          },
@@ -670,7 +670,7 @@ index 64d55cd21c3d3662daca0be8b0b82daa6a20ed94..6ba64643ad58939998b4af27d4e16205
      )
      assert resp.status_code == 200, resp.text
      assert resp.json()["kind"] == "reminder"
-@@ -7445,6 +7469,11 @@ async def test_agents_cannot_reach_an_automations_permissions(
+@@ -7553,6 +7577,11 @@ async def test_agents_cannot_reach_an_automations_permissions(
      assert _task_grantees(db_uri, task_id) == ["bob@example.com"]
  
  
@@ -682,7 +682,7 @@ index 64d55cd21c3d3662daca0be8b0b82daa6a20ed94..6ba64643ad58939998b4af27d4e16205
  def _agent_headers(db_uri: str) -> dict[str, str]:
      """Headers of an agent tool call from a session Alice owns, on its bound runner."""
      token = "scheduled-approval-token"
-@@ -7851,6 +7880,215 @@ async def test_manual_agent_runs_preserve_the_authorized_target(
+@@ -7959,6 +7988,215 @@ async def test_manual_agent_runs_preserve_the_authorized_target(
              assert snapshot.session_id == target
  
  

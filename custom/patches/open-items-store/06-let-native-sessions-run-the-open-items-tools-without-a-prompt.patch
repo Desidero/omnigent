@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Tue, 15 Dec 2026 14:14:21 +0000
+Subject: [PATCH] feat(open-items): let native sessions run the open items
+ tools without a prompt
+
+In Codex's default "Ask for approval" mode and in Claude Code's default
+mode, every call to sys_open_items_raise, sys_open_items_update and
+sys_open_items_list stopped the turn at an approval prompt. The
+instruction asks the agent to raise every question as an item, so a
+session that plans anything stalled on prompts for its own bookkeeping.
+
+Add the three names to UNPROMPTED_OMNIGENT_TOOLS, the Omnigent tools
+native Claude Code and Codex sessions run without a default prompt (the
+journal, timer and inbox tools are there already). The tools read and
+write only the calling session's own open items list: the server accepts
+raises and agent updates only from that session's bound runner, and
+nothing else in the session or on the host changes. Explicit ask and
+deny rules still apply.
+
+Not proposed upstream yet; it goes with the open items tools.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ docs/open-items.md                                   |  5 +++++
+ feature-map/open-items.md                            |  1 +
+ omnigent/native/unprompted_tools.py                  |  5 +++++
+ .../claude_native/test_claude_native_bridge.py       |  3 +++
+ tests/harnesses/codex_native/app_server/_support.py  |  3 +++
+ tests/native/test_unprompted_tools.py                | 12 ++++++++++++
+ 6 files changed, 29 insertions(+)
+
+diff --git a/docs/open-items.md b/docs/open-items.md
+index d59ff995cacfa58f469e61e98df6892f51c5e863..ccd00d20a2af6d95316b4a15b969c82a8aa8fc52 100644
+--- a/docs/open-items.md
++++ b/docs/open-items.md
+@@ -71,6 +71,11 @@ item.
+   **codex-native**, **pi-native**, **antigravity-native** and **hermes** get
+   them through the Omnigent tool relay, like the Inbox tools. Native harnesses
+   without the relay never see them and keep the text-label instruction.
++- **claude-native** and **codex-native** run the three tools without a default
++  approval prompt (they are in `UNPROMPTED_OMNIGENT_TOOLS`, with the journal and
++  inbox tools), so a turn never stops to ask before raising, updating or listing
++  items. They reach only the session's own items. Explicit ask and deny rules
++  for them still apply.
+ - The runner keeps the group only when the server says, on the agent bundle
+   download, that it stores open items (`X-Omnigent-Open-Items: 1`). A server
+   without this feature sends no such header, so its sessions keep the
+diff --git a/feature-map/open-items.md b/feature-map/open-items.md
+index 83fce6a7ff2fbf7d909327786081fc5f33f0c69d..9724d1495db89c36d35a1efa24751b823effac84 100644
+--- a/feature-map/open-items.md
++++ b/feature-map/open-items.md
+@@ -26,6 +26,7 @@ Preconditions: a local server and runner from this checkout; any harness.
+ - Store (labels under concurrency, retries, imported labels, caps, close and reopen, reply threads, list filters, session delete, the migration that drops the retired chat notes table): `tests/stores/test_open_items_store.py`. Set `OMNIGENT_TEST_DB_URI` to run it on PostgreSQL or CockroachDB.
+ - Routes, permissions, the live event, `/v1/info` and the bundle header, and the runner's tool handlers through the real routes: `tests/server/routes/test_open_items_routes.py::test_the_agents_tools_raise_update_and_list_through_the_runner`.
+ - Registration, the native relay and an older server: `tests/runner/test_open_items_tool_dispatch.py`, `tests/runner/test_tool_groups_surface.py`, `tests/runner/test_runner_entry.py::test_runner_keeps_open_items_tools_only_when_the_server_stores_them`.
++- Native approval: `tests/native/test_unprompted_tools.py::test_the_open_items_tools_run_unprompted`, and the Codex approval tables in `tests/harnesses/codex_native/app_server/test_session_profiles.py`.
+ - Instruction text: `tests/runtime/test_prompt.py::test_stored_items_guidance_follows_the_open_items_tool_group`, `::test_stored_items_guidance_names_the_tools_and_never_strikes_labels`.
+ - Human check: in a new session, ask the agent to review a small change and list its open questions. Expect one `sys_open_items_raise` tool row and the items written as `[Q1] **Title** detail`. Then `curl -H 'X-Forwarded-Email: <you>' <server>/v1/sessions/<id>/open-items` lists them as `open`. Answer one in chat and ask the agent to close it: expect a `sys_open_items_update` row with a `reply`, and the item `closed` with `closed_by: agent` and the reply in its `replies` in the API. The agent does not strike labels.
+ 
+diff --git a/omnigent/native/unprompted_tools.py b/omnigent/native/unprompted_tools.py
+index 59cee9e637c9aee40bb6391c188ea6c87206c395..0e73ad0d44d9a5cbc51fbe802219485cb2dbc37c 100644
+--- a/omnigent/native/unprompted_tools.py
++++ b/omnigent/native/unprompted_tools.py
+@@ -56,6 +56,11 @@ UNPROMPTED_OMNIGENT_TOOLS: tuple[str, ...] = (
+     "sys_user_inbox_post",
+     "update_comment",
+     "ui_open_file",
++    # The session's own open items list; the server takes raises and agent updates
++    # only from the session's bound runner.
++    "sys_open_items_raise",
++    "sys_open_items_update",
++    "sys_open_items_list",
+ )
+ """The Omnigent tools native sessions run without a default prompt."""
+ 
+diff --git a/tests/harnesses/claude_native/test_claude_native_bridge.py b/tests/harnesses/claude_native/test_claude_native_bridge.py
+index a6a005d53b0712d41b969f5a4b47831755d48785..4659e43933c9cda2ee79a626dc162e5c8e77a01a 100644
+--- a/tests/harnesses/claude_native/test_claude_native_bridge.py
++++ b/tests/harnesses/claude_native/test_claude_native_bridge.py
+@@ -5143,6 +5143,9 @@ _OMNIGENT_ALLOW_RULES = (
+     "mcp__omnigent__sys_user_inbox_post",
+     "mcp__omnigent__update_comment",
+     "mcp__omnigent__ui_open_file",
++    "mcp__omnigent__sys_open_items_raise",
++    "mcp__omnigent__sys_open_items_update",
++    "mcp__omnigent__sys_open_items_list",
+ )
+ 
+ 
+diff --git a/tests/harnesses/codex_native/app_server/_support.py b/tests/harnesses/codex_native/app_server/_support.py
+index 11204cb1f8e1e3df0dcf745d921ee6a60bb1536f..7876d005e50da7488c9bf8aa32469befe5979d8a 100644
+--- a/tests/harnesses/codex_native/app_server/_support.py
++++ b/tests/harnesses/codex_native/app_server/_support.py
+@@ -67,6 +67,9 @@ _PLAIN_TOOL_APPROVALS = {
+         "sys_user_inbox_post",
+         "update_comment",
+         "ui_open_file",
++        "sys_open_items_raise",
++        "sys_open_items_update",
++        "sys_open_items_list",
+     )
+ }
+ 
+diff --git a/tests/native/test_unprompted_tools.py b/tests/native/test_unprompted_tools.py
+index f0ca6cdce87c8ae3550bf81b524e7b355c87dbf4..69389bb96b03c467cce674d0596530fbf22521d8 100644
+--- a/tests/native/test_unprompted_tools.py
++++ b/tests/native/test_unprompted_tools.py
+@@ -30,6 +30,18 @@ def test_each_unprompted_tool_is_a_registered_omnigent_tool_named_once() -> None
+     assert len(UNPROMPTED_OMNIGENT_TOOLS) == len(set(UNPROMPTED_OMNIGENT_TOOLS))
+ 
+ 
++def test_the_open_items_tools_run_unprompted() -> None:
++    """They change only the session's own open items list, which an agent keeps as it plans."""
++    from omnigent.tools.builtins.open_items import OPEN_ITEMS_TOOL_NAMES
++
++    assert OPEN_ITEMS_TOOL_NAMES == {
++        "sys_open_items_raise",
++        "sys_open_items_update",
++        "sys_open_items_list",
++    }
++    assert set(UNPROMPTED_OMNIGENT_TOOLS) >= OPEN_ITEMS_TOOL_NAMES
++
++
+ def test_reviewed_and_memory_tools_stay_off_the_exact_name_list() -> None:
+     """Reviewed changes keep Omnigent's review; memory tools go through Claude's hook."""
+     unprompted = set(UNPROMPTED_OMNIGENT_TOOLS)
