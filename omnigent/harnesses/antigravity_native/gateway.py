@@ -12,7 +12,7 @@ import secrets
 import signal
 import socket
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from urllib.parse import urlsplit
 
 import httpx
@@ -99,6 +99,45 @@ def agy_model_names(available: Iterable[str]) -> tuple[str, ...]:
             continue
         routable.append(name)
     return tuple(sorted(routable, key=_natural_model_key, reverse=True))
+
+
+def agy_model_choice(requested: str, names: Sequence[str]) -> str:
+    """The served agy name a requested model means.
+
+    Takes the exact name or its served spelling (``system.ai.gemini-4-neon``), else
+    the newest model of that kind (``pro``, ``flash``, ``flash-lite``), else the
+    newest name with that word segment (``neon``).
+
+    :param requested: Model as the session asked for it, e.g. ``"neon"``.
+    :param names: Served agy names, newest first (:func:`agy_model_names`).
+    :returns: The served name, e.g. ``"gemini-4-neon"``.
+    :raises OmnigentError: When no served model matches, since agy would
+        otherwise switch to its default model without saying so.
+    """
+    spelled = agy_model_name(requested.strip())
+    if spelled in names:
+        return spelled
+    match = next((name for name in names if _model_kind(name) == spelled), None)
+    if match is None and spelled.isalpha() and spelled != "gemini":
+        match = next((name for name in names if spelled in name.split("-")), None)
+    if match is None:
+        raise OmnigentError(
+            f"agy model {requested!r} is not served by this workspace. "
+            f"Use one of: {', '.join(names)}.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return match
+
+
+def with_served_model(argv: list[str], names: Sequence[str]) -> list[str]:
+    """*argv* with its ``--model`` value spelled as a served agy name."""
+    resolved = list(argv)
+    for index, arg in enumerate(resolved):
+        if arg == "--model" and index + 1 < len(resolved):
+            resolved[index + 1] = agy_model_choice(resolved[index + 1], names)
+        elif arg.startswith("--model="):
+            resolved[index] = f"--model={agy_model_choice(arg.removeprefix('--model='), names)}"
+    return resolved
 
 
 def _model_kind(name: str) -> str | None:
@@ -208,6 +247,7 @@ async def run(profile: str, argv: list[str]) -> int:
             "The selected Databricks profile exposes no Gemini model services.",
             code=ErrorCode.INVALID_INPUT,
         )
+    argv = with_served_model(argv, names)
     timeout = httpx.Timeout(connect=15, read=None, write=60, pool=15)
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
         gateway = GeminiDatabricksGateway(source, models, client)

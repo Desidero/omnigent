@@ -504,6 +504,17 @@ def test_discover_gemini_models_uses_supported_api_types_with_prefix_fallback() 
         {"name": "model-services/system.ai.gemini-2-5-pro", "supported_api_types": []},
         {"name": "model-services/system.ai.gemini-2-5-lite", "supported_api_types": None},
         {"name": "model-services/system.ai.claude-opus-5"},
+        # A service that reports no function calling cannot run an agy turn.
+        {
+            "name": "model-services/system.ai.gemini-nano-banana-2-1",
+            "supported_api_types": ["gemini/v1/streamGenerateContent"],
+            "capabilities": {"function_calling": False, "image_input": True},
+        },
+        {
+            "name": "model-services/system.ai.gemini-4-neon",
+            "supported_api_types": ["gemini/v1/streamGenerateContent"],
+            "capabilities": {"function_calling": True},
+        },
         # Malformed non-list supported_api_types is rejected rather than treated as legacy.
         {
             "name": "model-services/system.ai.gemini-9-9",
@@ -521,6 +532,7 @@ def test_discover_gemini_models_uses_supported_api_types_with_prefix_fallback() 
         "system.ai.gemini-2-5-flash",
         "system.ai.gemini-2-5-lite",
         "system.ai.gemini-2-5-pro",
+        "system.ai.gemini-4-neon",
         "system.ai.google-model-1",
         "system.ai.google-model-2",
         "system.ai.google-model-3",
