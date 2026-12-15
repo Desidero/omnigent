@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Tue, 15 Dec 2026 14:40:17 +0000
+Subject: [PATCH] fix(factory): start a role whose own host is the sandbox
+ choice in a new sandbox
+
+The role host picker offers a sandbox option, which saves the role's
+`session_overrides.host_id` as `"__sandbox__"`. Upstream starts a role in
+a new sandbox only when the project runs on sandboxes and the role names
+no host of its own, so a role set to the sandbox (in a project on a
+connected host, or explicitly in a sandbox project) was created with no
+host and no `host_type`, and never ran.
+
+`uses_sandbox_placement` now also answers true when the role's own host
+is the sandbox choice, and the placement preview's effective settings
+mark such a role `host_type: "managed"`. The start then launches a
+managed sandbox with the project's saved repository and provider, and
+takes none of the project's host, folder or worktree; a role with a real
+host of its own still runs there.
+
+Not upstream yet: proposed from feat/factory-role-host-picker; drop this copy once it merges.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ feature-map/sessions.md                       |  2 ++
+ omnigent/factory/identity_placement.py        |  6 ++--
+ omnigent/factory/session_overlay.py           | 11 ++++---
+ .../routes/test_factory_identity_placement.py | 22 +++++++++++++
+ .../routes/test_factory_identity_sessions.py  | 31 +++++++++++++------
+ 5 files changed, 54 insertions(+), 18 deletions(-)
+
+diff --git a/feature-map/sessions.md b/feature-map/sessions.md
+index 300a81bbdfe07c58d59247eaab043c0dcac4c72c..0c3ad1208b5a83e353258401d91f0b77fdff17b2 100644
+--- a/feature-map/sessions.md
++++ b/feature-map/sessions.md
+@@ -280,6 +280,8 @@ the header menu), and each place is a separate entry point.
+   picked with **Browse…**, before the role saves; changing the host clears the
+   folder, and the two refresh together. This lets the Lead run on a connected host while
+   the other roles run in sandboxes. The choice applies from the role's next session.
++  A role set to the sandbox starts each session in a new sandbox, with the project's
++  saved repository if it has one, and none of its host, folder or worktree, whatever host the project uses.
+   With beta available, a selected role other than the Lead also shows its own KPI
+   values over the last seven completed days, or says it has none yet.
+   Under **Routing**, **Receives routed events** picks the router, and under
+diff --git a/omnigent/factory/identity_placement.py b/omnigent/factory/identity_placement.py
+index 3806fadf4a027bce5354c7667491c667b75fb372..cdf1c281c653e0fb9bab36723d9ad4ab31e40baa 100644
+--- a/omnigent/factory/identity_placement.py
++++ b/omnigent/factory/identity_placement.py
+@@ -260,10 +260,10 @@ class PlacementChoices:
+     def effective(self, overrides: dict[str, Any]) -> dict[str, Any]:
+         managed = uses_sandbox_placement(overrides, self.project.config)
+         config = with_project_defaults(overrides, self.project.config, managed=managed)
+-        if overrides.get("host_id"):
+-            config.pop("host_type", None)
+-        elif managed:
++        if managed:
+             config["host_type"] = "managed"
++        elif overrides.get("host_id"):
++            config.pop("host_type", None)
+         return config
+ 
+     def validate_runtime(self, effective: dict[str, Any]) -> None:
+diff --git a/omnigent/factory/session_overlay.py b/omnigent/factory/session_overlay.py
+index 73105d8f76f8b94809fba8a4202a8c3218ad50b0..7e6c392e11f7fc570cd7ab8b48463bbf18d9d9e3 100644
+--- a/omnigent/factory/session_overlay.py
++++ b/omnigent/factory/session_overlay.py
+@@ -40,11 +40,12 @@ def _invalid(message: str) -> OmnigentError:
+ 
+ 
+ def uses_sandbox_placement(overrides: Mapping[str, Any], config: Mapping[str, Any]) -> bool:
+-    """Whether a role's sessions get a new sandbox: the project runs on sandboxes and
+-    the role names no host of its own."""
+-    return not overrides.get("host_id") and (
+-        config.get("host_type") == "managed" or config.get("host_id") == SANDBOX_HOST_CHOICE
+-    )
++    """Whether a role's sessions get a new sandbox: the role's own host is the sandbox
++    choice, or the project runs on sandboxes and the role names no host of its own."""
++    own_host = overrides.get("host_id")
++    if own_host:
++        return own_host == SANDBOX_HOST_CHOICE
++    return config.get("host_type") == "managed" or config.get("host_id") == SANDBOX_HOST_CHOICE
+ 
+ 
+ def with_project_defaults(
+diff --git a/tests/server/routes/test_factory_identity_placement.py b/tests/server/routes/test_factory_identity_placement.py
+index 1b0d240a3e9b7e69427f6b52b3cba84bae324cfc..6facb6824015741c82e6093b41ed6d8250772464 100644
+--- a/tests/server/routes/test_factory_identity_placement.py
++++ b/tests/server/routes/test_factory_identity_placement.py
+@@ -376,6 +376,28 @@ async def test_project_placement_grid(client_for: Any, db_uri: str, state: str)
+         assert identities.get_identity(project_id, identity_id).active_session_id == before.id
+ 
+ 
++# A role whose own host is the sandbox choice shows the sandbox in a connected-host project.
++async def test_role_sandbox_choice_shows_the_sandbox(client_for: Any, db_uri: str) -> None:
++    client = client_for("factory")
++    app = client._transport.app
++    project_id, identity_id = await sessions._project_with_identity(
++        client, db_uri, factory_on=True
++    )
++    host_id = uuid.uuid4().hex
++    app.state.host_store.upsert_on_connect(host_id, "Computer", ALICE)
++    config = {"host_id": host_id, "workspace": "/project", "agent_id": sessions.PROJECT_AGENT_ID}
++    SqlAlchemyProjectStore(db_uri).update(project_id, user_id=ALICE, config=config)
++    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
++        project_id,
++        identity_id,
++        actor_user_id=ALICE,
++        session_overrides={"host_id": "__sandbox__"},
++    )
++    url = f"/v1/projects/{project_id}/factory/identities/{identity_id}/placement"
++    view = (await client.get(url, headers=AS_ALICE)).json()
++    assert (view["host_name"], view["host_id"], view["workspace"]) == ("Sandbox", None, None)
++
++
+ # Guard concurrent repairs and revoked access through real transactional writes.
+ async def test_repair_conflicts_and_live_access(client_for: Any, db_uri: str) -> None:
+     client = client_for("factory")
+diff --git a/tests/server/routes/test_factory_identity_sessions.py b/tests/server/routes/test_factory_identity_sessions.py
+index 6915f745cec661ce7ed1c53b791e53345947541e..2d9c16652a5868447049a11d88fba070547d72cf 100644
+--- a/tests/server/routes/test_factory_identity_sessions.py
++++ b/tests/server/routes/test_factory_identity_sessions.py
+@@ -5220,7 +5220,7 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
+ 
+ # Guards that a sandbox project's role launches its own sandbox; missed because role starts
+ # build their create fields apart from the project create that already does this.
+-@pytest.mark.parametrize("placement", ["sandbox", "connected-host"])
++@pytest.mark.parametrize("placement", ["sandbox", "connected-host", "role-sandbox"])
+ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
+     client_for: Any, monkeypatch: pytest.MonkeyPatch, placement: str
+ ) -> None:
+@@ -5254,17 +5254,28 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
+         f"/v1/projects/{pid}/factory", json={"enabled": True}, headers=HEADERS
+     )
+     assert enabled.status_code == 200, enabled.text
+-    started = await _start(client, pid, "orchestrator")
++    role = "orchestrator"
++    if placement == "role-sandbox":
++        # A role whose own host is the sandbox choice gets one in a connected-host project.
++        created = await client.post(
++            f"/v1/projects/{pid}/identities",
++            json={"name": "Sandboxed", "session_overrides": {"host_id": "__sandbox__"}},
++            headers=HEADERS,
++        )
++        assert created.status_code == 200, created.text
++        role = created.json()["id"]
++    started = await _start(client, pid, role)
+     assert started.status_code == 200, started.text
+-    if placement == "sandbox":
+-        await poll_until_async(lambda: launches, timeout_s=5)
+-        (launch,) = launches
+-        assert [(repo.url, repo.branch) for repo in launch["repos"]] == [
+-            tuple(repository.values())
+-        ]
+-        assert launch["provider"] == "daytona"
+-    else:
++    if placement == "connected-host":
+         assert launches == []
++        return
++    await poll_until_async(lambda: launches, timeout_s=5)
++    (launch,) = launches
++    assert [(repo.url, repo.branch) for repo in launch["repos"]] == [tuple(repository.values())]
++    assert launch["provider"] == ("daytona" if placement == "sandbox" else None)
++    session = app.state.factory.conversation_store.get_conversation(started.json()["session_id"])
++    # The sandbox binds its host and workspace once it is up, never the project's.
++    assert session is not None and (session.host_id, session.workspace) == (None, None)
+ 
+ 
+ async def _filed_session(client: httpx.AsyncClient, project_id: str, **fields: Any) -> str:

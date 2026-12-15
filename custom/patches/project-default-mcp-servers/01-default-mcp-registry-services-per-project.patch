@@ -76,7 +76,7 @@ index 63d623792ac0130bd24f5c5fbf84a003b40e2567..8c9445af7d6744c142b482dcf5c69fbb
  
  Two kinds of session are created for an owner rather than from the composer,
 diff --git a/feature-map/composer.md b/feature-map/composer.md
-index 34515265efb0592f7a7eaa7fe6b2df6b954ff44e..af6269550e92e4112d99c8cbaf3634c18e31da76 100644
+index 14052a8c1220441d75c7005f1dc374cc0cb5389e..f58b8eb8e9104120b55b00c4cf8f3ce212e19ae8 100644
 --- a/feature-map/composer.md
 +++ b/feature-map/composer.md
 @@ -125,7 +125,15 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
@@ -96,7 +96,7 @@ index 34515265efb0592f7a7eaa7fe6b2df6b954ff44e..af6269550e92e4112d99c8cbaf3634c1
  - `project-factory-slack-links`: Connections → **Manage channel links** shows
    **Slack channels · Beta** only to the project owner when Factory and beta storage
    are available. The owner can page through linked channels and link or unlink
-@@ -170,7 +178,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
+@@ -177,7 +185,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
    agents, and a connected host too old to start Codex in Plan mode (create refused).
  - `managed-mcp-picker`: choose administrator-configured services before launch
    on a host or sandbox. States: loading, empty, error/retry, selected, unavailable,
@@ -106,7 +106,7 @@ index 34515265efb0592f7a7eaa7fe6b2df6b954ff44e..af6269550e92e4112d99c8cbaf3634c1
  - `managed-mcp-sign-in`: selecting an unconnected service opens inline sign-in;
    selection and launch wait for success. States: connected, pending, cancelled,
    failed, popup blocked, Databricks workspace prompt, bearer token needed.
-@@ -797,6 +806,12 @@ and opens the composer with its prompt`).
+@@ -818,6 +827,12 @@ and opens the composer with its prompt`).
    Reload to verify both remembered selections and choosing none.
    If the catalog fails, retry or turn off saved services by ID to launch without
    MCPs. The error itself leaves preferences intact.
@@ -143,7 +143,7 @@ index 2747a84076c8420199cfa954d3124426890509e7..f22a7df2754fff683e7d550e805e869d
      How the session's host is obtained. `"external"` (the default,
      and the pre-existing behavior): the session runs on
 diff --git a/omnigent/server/routes/_session_create_validation.py b/omnigent/server/routes/_session_create_validation.py
-index 71645413a14e180c234012f1ad0f734d5faca4e1..06d2165a80c515c3a8e996369ae6f1db59dc8129 100644
+index 1c3de230390df222dc98878bd68f53a911d50e5b..9de1630b9a847ef02218dd5bb1171d4d6ca1179d 100644
 --- a/omnigent/server/routes/_session_create_validation.py
 +++ b/omnigent/server/routes/_session_create_validation.py
 @@ -10,6 +10,7 @@ from __future__ import annotations
@@ -156,13 +156,13 @@ index 71645413a14e180c234012f1ad0f734d5faca4e1..06d2165a80c515c3a8e996369ae6f1db
  from typing import TYPE_CHECKING, Any
 @@ -31,6 +32,7 @@ from omnigent.util.reasoning_effort import EFFORT_VALUES, validate_effort
  if TYPE_CHECKING:
-     from omnigent.entities import Conversation
+     from omnigent.entities import Conversation, Project
      from omnigent.factory.runtime import FactoryRuntime
 +    from omnigent.server.mcp_registry import McpRegistry
      from omnigent.spec import AgentSpec
  
  _logger = logging.getLogger(__name__)
-@@ -83,6 +85,7 @@ async def resolve_project_session_create(
+@@ -85,6 +87,7 @@ async def resolve_project_session_create(
      factory: FactoryRuntime | None = None,
      source_session_id: str | None = None,
      from_agent: bool = False,
@@ -170,7 +170,7 @@ index 71645413a14e180c234012f1ad0f734d5faca4e1..06d2165a80c515c3a8e996369ae6f1db
  ) -> ProjectCreateResolution:
      """Apply opt-in project defaults before any create-side validation.
  
-@@ -98,6 +101,12 @@ async def resolve_project_session_create(
+@@ -100,6 +103,12 @@ async def resolve_project_session_create(
      *source_session_id* (the verified agent session a server route starts an
      identity's session for) and *from_agent* (whether a runner sent the request)
      decide which identities it may start.
@@ -183,7 +183,7 @@ index 71645413a14e180c234012f1ad0f734d5faca4e1..06d2165a80c515c3a8e996369ae6f1db
      """
      fields_set = set(body.model_fields_set)
      project_id = getattr(body, "project_id", None)
-@@ -166,6 +175,16 @@ async def resolve_project_session_create(
+@@ -170,6 +179,16 @@ async def resolve_project_session_create(
              updates[field] = config[field]
      if repository is not None and not {"workspace", "workspaces"} & fields_set:
          updates["workspaces"] = [repository]
@@ -200,7 +200,7 @@ index 71645413a14e180c234012f1ad0f734d5faca4e1..06d2165a80c515c3a8e996369ae6f1db
      saved_provider = config.get("sandbox_provider")
      if (
          managed
-@@ -208,6 +227,88 @@ async def resolve_project_session_create(
+@@ -214,6 +233,88 @@ async def resolve_project_session_create(
      )
  
  
@@ -290,10 +290,10 @@ index 71645413a14e180c234012f1ad0f734d5faca4e1..06d2165a80c515c3a8e996369ae6f1db
      request: Any,
      body: Any,
 diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
-index 9f15cb4b95595e7eca0b4997ee5e705ca14c0dd6..fb92abf9cbad97ea118418475d482022f7053c13 100644
+index 15acd051bbde1d7d854e7b673412304409f61a93..d583ef9e67d66ec12fbeb3431b02e0d523da5edf 100644
 --- a/omnigent/server/routes/_sessions/orchestration.py
 +++ b/omnigent/server/routes/_sessions/orchestration.py
-@@ -14012,12 +14012,21 @@ async def _create_session_from_existing_agent(
+@@ -14372,12 +14372,21 @@ async def _create_session_from_existing_agent(
              # Only the start route's caller: an agent creating sessions itself is refused.
              source_session_id=identity_source_session_id,
              from_agent=request_from_agent(request),
@@ -316,12 +316,12 @@ index 9f15cb4b95595e7eca0b4997ee5e705ca14c0dd6..fb92abf9cbad97ea118418475d482022
 +            ),
              project_id=role_session.project_id,
              project_identity_id=role_session.identity_id,
-         )
+             project=getattr(request.state, "role_project", None),
 diff --git a/omnigent/server/routes/sessions/routes_core.py b/omnigent/server/routes/sessions/routes_core.py
-index 1a7209a71d5820620685f6918e2807e8b93735cd..d31317115c2b713ffca3ada37f13bbf88700d504 100644
+index 3b1120ec0dbb8f2a509ef03afa790e7146a86116..9aee6cefa980676e823e08f2d37e6ce1e0df33e4 100644
 --- a/omnigent/server/routes/sessions/routes_core.py
 +++ b/omnigent/server/routes/sessions/routes_core.py
-@@ -2713,6 +2713,7 @@ def register_core_routes(
+@@ -2787,6 +2787,7 @@ def register_core_routes(
              user_id=user_id,
              project_store=project_store,
              launchable_sandbox_providers=server_sandbox_providers(request),
@@ -353,7 +353,7 @@ index 5885c392c1ba58527284ffd85f97e9c65089513c..f5a132fbd3a91c5845d67c5ac170c017
                          },
                          "sandbox_provider": {
 diff --git a/tests/server/routes/test_factory_identity_sessions.py b/tests/server/routes/test_factory_identity_sessions.py
-index a8514005acb2146c894922c05abbf601a3a3af06..a83cb7b25f449b79d90bfe207c0e3383cb49712c 100644
+index 6915f745cec661ce7ed1c53b791e53345947541e..f67902f86bfe4d17564000d49186e182fdaf60da 100644
 --- a/tests/server/routes/test_factory_identity_sessions.py
 +++ b/tests/server/routes/test_factory_identity_sessions.py
 @@ -25,6 +25,7 @@ from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjec
@@ -361,10 +361,10 @@ index a8514005acb2146c894922c05abbf601a3a3af06..a83cb7b25f449b79d90bfe207c0e3383
  from omnigent.factory.runtime import FactoryRuntime
  from omnigent.factory.session_overlay import identity_create_fields
 +from omnigent.mcp_selection import MCP_SELECTION_PREFIX
- from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
- from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
- from omnigent.planes.api import (
-@@ -74,6 +75,7 @@ from tests._helpers.statements import recorded_statements
+ from omnigent.native.native_coding_agents import (
+     CLAUDE_NATIVE_AGENT_NAME,
+     CODEX_NATIVE_AGENT_NAME,
+@@ -77,6 +78,7 @@ from tests._helpers.statements import is_write_statement, recorded_statements
  from tests.budgets import budget
  from tests.factory.test_session_ids import DECIMAL, OWNER, _project
  from tests.server.routes.test_factory_routes import AS_BOB, BOB, _from_agent, _share, _token_only
@@ -372,7 +372,7 @@ index a8514005acb2146c894922c05abbf601a3a3af06..a83cb7b25f449b79d90bfe207c0e3383
  
  pytestmark = pytest.mark.asyncio
  
-@@ -2230,6 +2232,65 @@ async def test_the_owner_starts_an_identity_session_in_person_and_later_starts_r
+@@ -2234,6 +2236,65 @@ async def test_the_owner_starts_an_identity_session_in_person_and_later_starts_r
      assert (await _start(client, project_id, "0" * 31 + "2")).status_code == 404
  
  
@@ -439,7 +439,7 @@ index a8514005acb2146c894922c05abbf601a3a3af06..a83cb7b25f449b79d90bfe207c0e3383
  @pytest.mark.parametrize(
      "actor",
 diff --git a/tests/server/routes/test_session_create_project_consistency.py b/tests/server/routes/test_session_create_project_consistency.py
-index ef548bf6358df70ea44a9a8f86dae590f242c9cd..461adf6f1b949ad17d0fb5a16e994fc7b0586bc1 100644
+index ce988dd45186b2cef21980e09c40ac33c88d000a..7a6976121ae5760b9af1bb2743c269c454be87fe 100644
 --- a/tests/server/routes/test_session_create_project_consistency.py
 +++ b/tests/server/routes/test_session_create_project_consistency.py
 @@ -19,6 +19,7 @@ from omnigent.runtime.agent_cache import AgentCache
@@ -450,7 +450,7 @@ index ef548bf6358df70ea44a9a8f86dae590f242c9cd..461adf6f1b949ad17d0fb5a16e994fc7
  from omnigent.server.routes._session_create_validation import (
      resolve_project_session_create,
  )
-@@ -1012,3 +1013,87 @@ async def test_legacy_string_repository_is_ignored_without_failing_the_create(db
+@@ -1177,3 +1178,87 @@ async def test_legacy_string_repository_is_ignored_without_failing_the_create(db
          )
          assert resolved.body.workspaces is None
          assert resolved.body.sandbox_provider == "modal"
@@ -709,7 +709,7 @@ index c34dc117af71dbec94cc881955ce310b30cddec6..fa1d3fca3b3671fcf833089aecf133ac
      selected,
      toggle,
 diff --git a/web/src/lib/projectsApi.ts b/web/src/lib/projectsApi.ts
-index 386f87f09512a39d8d4dabfe6569d57b5ab84bdf..a4553aef705808ff96febdcdf8f0d8f628ba868a 100644
+index c49fb1508f612b8754515f40e175845c11ca8f68..b5f2f8a7f39633cd2138a0777f2bcf91dfc0b4d6 100644
 --- a/web/src/lib/projectsApi.ts
 +++ b/web/src/lib/projectsApi.ts
 @@ -59,6 +59,13 @@ export interface ProjectConfig {
@@ -727,10 +727,10 @@ index 386f87f09512a39d8d4dabfe6569d57b5ab84bdf..a4553aef705808ff96febdcdf8f0d8f6
     * Default model for new sessions when the default agent is a native coding
     * harness with a model choice (e.g. Claude Code's version-agnostic "opus"
 diff --git a/web/src/projectHome/FactorySmokeJourneys.test.tsx b/web/src/projectHome/FactorySmokeJourneys.test.tsx
-index a0774422968962551eba5ac8bb94741192210cda..30605ca004a9856bcccd4552b3446a4e077694fc 100644
+index 5e9dcdb568b145437aa7749bd014eb3b7b23a2df..beb7b0bac5aa11cced183ddce09d73225d78d74a 100644
 --- a/web/src/projectHome/FactorySmokeJourneys.test.tsx
 +++ b/web/src/projectHome/FactorySmokeJourneys.test.tsx
-@@ -254,6 +254,8 @@ function serve({
+@@ -267,6 +267,8 @@ function serve({
          hosts: [{ host_id: "intake-host", name: "Synthetic host", status: "online" }],
        });
      if (path === "/v1/harnesses") return json({ data: [] });
@@ -740,7 +740,7 @@ index a0774422968962551eba5ac8bb94741192210cda..30605ca004a9856bcccd4552b3446a4e
      if (path === "/v1/projects")
        return json({ data: [{ id: PROJECT_ID, name: "Payments" }], has_more: false });
 diff --git a/web/src/shell/NewChatDialog.flow.test.tsx b/web/src/shell/NewChatDialog.flow.test.tsx
-index 2c63d20d1d54bd32b13e63b40ac82962306d8ec3..ae300aada2dfcbbf3620a8d6426f54d79e4dfce3 100644
+index 0c5c96c57e5daf0e01db9fbee3b72e1d9f9e7a3c..f9bb2d742fb1f8722a5d1f6d07b7c85e47a1dd92 100644
 --- a/web/src/shell/NewChatDialog.flow.test.tsx
 +++ b/web/src/shell/NewChatDialog.flow.test.tsx
 @@ -105,6 +105,7 @@ const hydrateLocalConversationMock = vi.fn();
@@ -812,10 +812,10 @@ index 2c63d20d1d54bd32b13e63b40ac82962306d8ec3..ae300aada2dfcbbf3620a8d6426f54d7
      searchParams = new URLSearchParams("project=Alpha");
      projects = [{ id: "proj_alpha", name: "Alpha" }];
 diff --git a/web/src/shell/NewChatDialog.tsx b/web/src/shell/NewChatDialog.tsx
-index a6a7d2b345036c499c53787dff3d6a57c88158fb..e853c873391d6a3ef8bb4956a29e7fa11fa10934 100644
+index ea40a9f4971e7bba74822983bbd3c1ca4e878120..3eac2592090302b4ac230a097e53ff41e32c572d 100644
 --- a/web/src/shell/NewChatDialog.tsx
 +++ b/web/src/shell/NewChatDialog.tsx
-@@ -236,6 +236,7 @@ import {
+@@ -237,6 +237,7 @@ import {
    initialPrefillState,
    prefillDone,
    projectPrefillStep,
@@ -823,7 +823,7 @@ index a6a7d2b345036c499c53787dff3d6a57c88158fb..e853c873391d6a3ef8bb4956a29e7fa1
    projectRepository,
    withProjectLaunchDefaults,
    type ProjectPrefillConfig,
-@@ -2541,6 +2542,7 @@ function NewChatLandingContent({
+@@ -2652,6 +2653,7 @@ function NewChatLandingContent({
            effort: c.effort,
            sandboxProvider: c.sandbox_provider,
            repository: projectRepository(c.repository),
@@ -831,7 +831,7 @@ index a6a7d2b345036c499c53787dff3d6a57c88158fb..e853c873391d6a3ef8bb4956a29e7fa1
          }
        : {};
      return withProjectLaunchDefaults(stored, projectLaunch);
-@@ -2934,7 +2936,13 @@ function NewChatLandingContent({
+@@ -3065,7 +3067,13 @@ function NewChatLandingContent({
      catalog: mcpRegistryCatalog,
      selectionError: mcpSelectionError,
      servicesForLaunch: mcpServicesForLaunch,
@@ -846,7 +846,7 @@ index a6a7d2b345036c499c53787dff3d6a57c88158fb..e853c873391d6a3ef8bb4956a29e7fa1
    const smartRoutingEnabled = info !== "loading" && info.smart_routing_enabled;
    // Which router can answer a pick. The external AI-Gateway router only covers
    // a family the host runs through the gateway; the built-in judge covers any
-@@ -6694,7 +6702,7 @@ function NewChatLandingContent({
+@@ -6908,7 +6916,7 @@ function NewChatLandingContent({
              };
            }
          }
@@ -855,7 +855,7 @@ index a6a7d2b345036c499c53787dff3d6a57c88158fb..e853c873391d6a3ef8bb4956a29e7fa1
            metadata.mcp_registry_services = mcpServicesForLaunch;
          }
          // A config-seeded workspace is omitted on a `project_id` create so the
-@@ -6785,7 +6793,10 @@ function NewChatLandingContent({
+@@ -6999,7 +7007,10 @@ function NewChatLandingContent({
            // Config-seeded agent on a `project_id` create: omitted so the
            // server default-fills it from the project config.
            ...(agentFromProjectConfig ? {} : { agent_id: effectiveAgentId }),

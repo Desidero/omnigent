@@ -38,8 +38,9 @@ Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
  .../runtime/harnesses/_executor_adapter.py    |  12 ++
  tests/inner/test_codex_executor.py            |  12 +-
  tests/inner/test_tracing_genai_semconv.py     |  15 +++
+ .../harnesses/test_executor_adapter.py        |   5 +-
  .../harnesses/test_executor_adapter_skill.py  | 106 ++++++++++++++++-
- 9 files changed, 304 insertions(+), 11 deletions(-)
+ 10 files changed, 308 insertions(+), 12 deletions(-)
 
 diff --git a/designs/OBSERVABILITY.md b/designs/OBSERVABILITY.md
 index d522f48457bb30dee0131b3596991fe31ecef93b..5e12808411bb42058ffa6c294a6f12c7642cf3f6 100644
@@ -102,10 +103,10 @@ index 2877739f321dba130c9a57200163a945bc132eb9..cf98e71df22ae97c091b82356b8e293e
  
  Emitted a synthetic trace from a local Python script (using the same
 diff --git a/omnigent/inner/codex_executor.py b/omnigent/inner/codex_executor.py
-index 5470389d7b9a753de00873caceb1417a32f00ac5..1b47f7bfb0c15f2929c4a4c3d4991ead1eecc9e9 100644
+index 0a00184f5cf34b11e4cc662eecad7aab771c56db..13d0887748646c8c50b98f9fd23eef78a24ec624 100644
 --- a/omnigent/inner/codex_executor.py
 +++ b/omnigent/inner/codex_executor.py
-@@ -4328,6 +4328,8 @@ class _CodexAppServerSession:
+@@ -4462,6 +4462,8 @@ class _CodexAppServerSession:
              self._interruption_marker_pending = False
          if effort_via_turn_start:
              self._applied_effort = reasoning_effort
@@ -114,7 +115,7 @@ index 5470389d7b9a753de00873caceb1417a32f00ac5..1b47f7bfb0c15f2929c4a4c3d4991ead
          raw_active_turn_id = start_response.get("result", {}).get("turn", {}).get("id")
          if not isinstance(raw_active_turn_id, str) or not raw_active_turn_id:
              yield ExecutorError(message="Codex App Server did not return a turn id")
-@@ -4665,7 +4667,11 @@ class _CodexAppServerSession:
+@@ -4808,7 +4810,11 @@ class _CodexAppServerSession:
                              )
                              turn_usage = self._consume_turn_usage()
                              _notify_usage_from_dict(model=model, usage=turn_usage)
@@ -127,7 +128,7 @@ index 5470389d7b9a753de00873caceb1417a32f00ac5..1b47f7bfb0c15f2929c4a4c3d4991ead
                              return
                          continue
                      if item_type == "dynamicToolCall":
-@@ -4727,7 +4733,9 @@ class _CodexAppServerSession:
+@@ -4870,7 +4876,9 @@ class _CodexAppServerSession:
                          )
                      turn_usage = self._consume_turn_usage()
                      _notify_usage_from_dict(model=model, usage=turn_usage)
@@ -323,12 +324,12 @@ index f8ef01bd1cc2be645aa123fa58938cd0e3463962..8ea143fe7f0a9029fc9a28817c5bfe9d
          """Stamp ``omnigent.skill.name`` on a Skill / load_skill tool span."""
          if span is not None and skill_name:
 diff --git a/omnigent/runtime/harnesses/_executor_adapter.py b/omnigent/runtime/harnesses/_executor_adapter.py
-index 4d0feec38cf358626f2f7148327729f71c2c036c..bc025b4237a04345e2d06d8cb513d1b6380ee8ed 100644
+index f8b1546ae64a4c6580e0e5e2f68394e57b474153..30581e5696356116a1e9276a9b759e5c50e737cb 100644
 --- a/omnigent/runtime/harnesses/_executor_adapter.py
 +++ b/omnigent/runtime/harnesses/_executor_adapter.py
-@@ -422,6 +422,13 @@ class ExecutorAdapter(HarnessApp):
+@@ -420,6 +420,13 @@ class ExecutorAdapter(HarnessApp):
                          agent_name=request.model or "unknown",
-                         user_message=user_message,
+                         user_message=_extract_last_user_message(request.input),
                          model=request.model_override or request.model,
 +                        # ``request.model`` is the agent name, never a requested model.
 +                        request_model=request.model_override,
@@ -340,7 +341,7 @@ index 4d0feec38cf358626f2f7148327729f71c2c036c..bc025b4237a04345e2d06d8cb513d1b6
                      )
  
                  response_text: str | None = None
-@@ -503,6 +510,11 @@ class ExecutorAdapter(HarnessApp):
+@@ -501,6 +508,11 @@ class ExecutorAdapter(HarnessApp):
                                  from omnigent.runtime.telemetry import record_llm_usage
  
                                  record_llm_usage(agent_span, event.usage)
@@ -353,7 +354,7 @@ index 4d0feec38cf358626f2f7148327729f71c2c036c..bc025b4237a04345e2d06d8cb513d1b6
                      self._translate_event(event, ctx)
                      if isinstance(event, TurnComplete):
 diff --git a/tests/inner/test_codex_executor.py b/tests/inner/test_codex_executor.py
-index d81b9477d6d40239117e7a44b4155e468636088f..d27fbf386f3274a1c25c3010795f2b9ab7730971 100644
+index 53f91e110b5865fbd0c616e4972c5be691664411..8f1109a151f22abc3448f184d729a5170557df5d 100644
 --- a/tests/inner/test_codex_executor.py
 +++ b/tests/inner/test_codex_executor.py
 @@ -1400,9 +1400,10 @@ class TestCodexExecutor(unittest.TestCase):
@@ -417,6 +418,22 @@ index cf796abdb8de5d7e223c74782b94785d140b5ccf..2d1c0351b98432076f5b4a94c04cc23f
  # ---
  # TOOL span gen_ai semconv attributes
  # ---
+diff --git a/tests/runtime/harnesses/test_executor_adapter.py b/tests/runtime/harnesses/test_executor_adapter.py
+index d70950a05916dc7195f25657cd89bc6c80a8c753..496df34114a5a45053a4a9b21783885206c4b8bc 100644
+--- a/tests/runtime/harnesses/test_executor_adapter.py
++++ b/tests/runtime/harnesses/test_executor_adapter.py
+@@ -1696,7 +1696,10 @@ async def test_adapter_extracts_trace_input_only_when_tracing(
+     if tracing_enabled:
+         extract.assert_called_once_with(request.input)
+         tracing_context.start_agent_span.assert_called_once_with(
+-            agent_name="test-agent", user_message="newest", model="test-agent"
++            agent_name="test-agent",
++            user_message="newest",
++            model="test-agent",
++            request_model=None,
+         )
+     else:
+         extract.assert_not_called()
 diff --git a/tests/runtime/harnesses/test_executor_adapter_skill.py b/tests/runtime/harnesses/test_executor_adapter_skill.py
 index 8fdd794d56f8cbefb60ac555e5c9a0391f863895..e72b095eb053e57e93385ea6ee90d9dfc9fe7b0b 100644
 --- a/tests/runtime/harnesses/test_executor_adapter_skill.py

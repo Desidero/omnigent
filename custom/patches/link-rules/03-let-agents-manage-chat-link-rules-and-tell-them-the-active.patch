@@ -58,7 +58,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  omnigent/runner/native/orchestration.py       |  29 ++-
  omnigent/runner/pr_resource.py                |  90 +++++++++
  omnigent/runner/tool_dispatch.py              | 120 ++++++++++++
- omnigent/runtime/policies/builder.py          |  36 +++-
+ omnigent/runtime/policies/builder.py          |  46 ++++-
  omnigent/runtime/prompt.py                    |  81 +++++++-
  omnigent/spec/types.py                        |   2 +
  omnigent/tools/builtins/link_rules.py         |  98 ++++++++++
@@ -73,7 +73,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  tests/server/test_proactive_agent.py          |   2 +
  tests/test_native_terminal.py                 |  26 +++
  tests/tools/test_manager.py                   |   6 +-
- 27 files changed, 1119 insertions(+), 32 deletions(-)
+ 27 files changed, 1127 insertions(+), 34 deletions(-)
  create mode 100644 omnigent/tools/builtins/link_rules.py
  create mode 100644 tests/runner/test_link_rules_tool_dispatch.py
 
@@ -148,10 +148,10 @@ index 8d442ba1d3b71c8c0c099476cdd2db6bde4168e3..a220a36030126c371361aa4ab08df7d3
 +Native Claude and Codex sessions get their instructions once, at launch, so
 +they see a changed rule in their prompt only after their next launch.
 diff --git a/feature-map/preferences.md b/feature-map/preferences.md
-index f70140c201d0c8c9f7fee0ad116b067b9ba723b3..884111e1468be41986d44d78898264aa33e7d7bc 100644
+index 7e9b3b35e6a0d7211e34882f163cfe963d0eba03..78e2edf14cfeffb272f9c31eeaa8e159ecf8f0a4 100644
 --- a/feature-map/preferences.md
 +++ b/feature-map/preferences.md
-@@ -27,7 +27,8 @@ local; automatic client sync and shared/machine scope controls remain deferred.
+@@ -31,7 +31,8 @@ local; automatic client sync and shared/machine scope controls remain deferred.
  - `chat-link-rules`: the user's [chat link rules](../docs/chat-link-rules.md),
    the `link_rules` shared preference, validated on save and served with the
    defaults by `GET`/`PUT /v1/link-rules`, edited in Settings → General → Chat
@@ -161,7 +161,7 @@ index f70140c201d0c8c9f7fee0ad116b067b9ba723b3..884111e1468be41986d44d78898264aa
  
  - `configuration-copy`: review, save, show and import model defaults, harness
    selection/arguments and launcher plugin opt-outs; preserve local-only values.
-@@ -98,6 +99,22 @@ cd web && npx vitest run src/lib/linkRules.test.ts \
+@@ -108,6 +109,22 @@ cd web && npx vitest run src/lib/linkRules.test.ts \
    src/pages/settings/LinkRulesSettingsGroup.test.tsx
  ```
  
@@ -242,10 +242,10 @@ index 12974099e2d1d4d3bce88bc9377d44eb7a0c32ab..4f49a92a7f2e02352b5686e8346e627b
          _mark_startup_step(
              startup_profiler,
 diff --git a/omnigent/harnesses/codex_native/main.py b/omnigent/harnesses/codex_native/main.py
-index f5706efa788ac0e9f44cb6177654543961667749..bd97c7d65bf41c0a3d7629bc5c607d4a54a467b4 100644
+index e3b1a1c142e4676447cc7873780883f5b09f006d..6f328320d97d25d1f15db68be32b1e749931af7c 100644
 --- a/omnigent/harnesses/codex_native/main.py
 +++ b/omnigent/harnesses/codex_native/main.py
-@@ -103,13 +103,19 @@ from omnigent.native.native_terminal import (
+@@ -104,13 +104,19 @@ from omnigent.native.native_terminal import (
  from omnigent.native.native_terminal import (
      bind_session_runner as _bind_session_runner,
  )
@@ -266,7 +266,7 @@ index f5706efa788ac0e9f44cb6177654543961667749..bd97c7d65bf41c0a3d7629bc5c607d4a
  from omnigent.runtime.tool_result_replay import sanitize_replayed_image_blocks
  from omnigent.util.http_retry import jittered_retry_delay
  from omnigent.util.json_types import JsonObject as _JsonObject
-@@ -1165,7 +1171,8 @@ async def _prepare_codex_terminal(
+@@ -1166,7 +1172,8 @@ async def _prepare_codex_terminal(
      :param model: Optional model id.
      :param startup_progress: Optional user-visible progress renderer,
          e.g. a handle from :func:`runner_startup_progress`.
@@ -276,7 +276,7 @@ index f5706efa788ac0e9f44cb6177654543961667749..bd97c7d65bf41c0a3d7629bc5c607d4a
          Codex's private per-session config, applied on fresh launch and
          cold resume only — the reattach branch below returns before this
          is used, so it never relaunches or duplicates the value.
-@@ -1273,7 +1280,12 @@ async def _prepare_codex_terminal(
+@@ -1274,7 +1281,12 @@ async def _prepare_codex_terminal(
              bridge_dir=bridge_dir,
              ap_server_url=base_url,
              ap_auth_headers=headers,
@@ -351,10 +351,10 @@ index dbb220911284746057e30f19b2d6d984c088269e..ad18d232d0c83aa9c03f71527577e36b
      client: httpx.AsyncClient,
      session_id: str,
 diff --git a/omnigent/policies/builtins/safety.py b/omnigent/policies/builtins/safety.py
-index 8a5e837c9a692f0c25e7df22340dec2338280df1..95ee85641f0631889b1349e3579b68b797f84db0 100644
+index 4b2172fdd840a735ab418ff54c737f66300b891b..cabad2614ddaccd21f321703bf7048371b89b6e3 100644
 --- a/omnigent/policies/builtins/safety.py
 +++ b/omnigent/policies/builtins/safety.py
-@@ -759,6 +759,43 @@ def _scheduled_task_change_verdict(event: PolicyEvent, *, ask: bool) -> PolicyRe
+@@ -783,6 +783,43 @@ def _scheduled_task_change_verdict(
      }
  
  
@@ -421,7 +421,7 @@ index a03a19b80022c81d5042a723567ebc0bd2591d65..be64d5bf8d8183b4958012688d7e8934
      no_spaces:
        type: function
 diff --git a/omnigent/runner/app.py b/omnigent/runner/app.py
-index c22bc60508da54898dd0885c2c966ca3b90a5593..ba0a38942326c4782ea76c977ca70c9a00c01c75 100644
+index e56e5c835a027d611f9a72b1c4ff884b90873f54..fdfacf6180e904239f66703ffae5d91881af6b68 100644
 --- a/omnigent/runner/app.py
 +++ b/omnigent/runner/app.py
 @@ -34,6 +34,7 @@ if TYPE_CHECKING:
@@ -432,7 +432,7 @@ index c22bc60508da54898dd0885c2c966ca3b90a5593..ba0a38942326c4782ea76c977ca70c9a
      from omnigent.runner.tool_dispatch import UnknownSessionWorkspace
      from omnigent.terminals.registry import TerminalRegistry
  
-@@ -77,12 +78,14 @@ from omnigent.harness_plugins import (
+@@ -78,12 +79,14 @@ from omnigent.harness_plugins import (
  )
  from omnigent.inner.databricks_executor import DatabricksAuthError
  from omnigent.inner.executor import NativeTurnAcceptance
@@ -447,7 +447,7 @@ index c22bc60508da54898dd0885c2c966ca3b90a5593..ba0a38942326c4782ea76c977ca70c9a
  from omnigent.runner import native as _native
  from omnigent.runner import pending_approvals, pr_reports
  from omnigent.runner import subagent_work as _subagent_work
-@@ -243,6 +246,7 @@ from omnigent.runtime.prompt import (
+@@ -246,6 +249,7 @@ from omnigent.runtime.prompt import (
      GATED_COMPOSED_INSTRUCTION_HARNESSES,
      build_instructions,
      build_instructions_nullable,
@@ -455,7 +455,7 @@ index c22bc60508da54898dd0885c2c966ca3b90a5593..ba0a38942326c4782ea76c977ca70c9a
      raw_author_instructions,
  )
  from omnigent.scheduled_context import current_scheduled_run, scheduled_run_scope
-@@ -262,6 +266,10 @@ _BRIDGE_NOTIFICATIONS = DedicatedExecutor(max_workers=2, thread_name_prefix="run
+@@ -265,6 +269,10 @@ _BRIDGE_NOTIFICATIONS = DedicatedExecutor(max_workers=2, thread_name_prefix="run
  
  # Allow process termination and forwarder cleanup to finish before DELETE proceeds.
  _SESSION_INIT_CANCEL_TIMEOUT_S = 20.0
@@ -466,7 +466,7 @@ index c22bc60508da54898dd0885c2c966ca3b90a5593..ba0a38942326c4782ea76c977ca70c9a
  
  
  # Pending questions outlive prompt delivery; poll outside the turn watchdog.
-@@ -1652,6 +1660,10 @@ def create_runner_app(
+@@ -1660,6 +1668,10 @@ def create_runner_app(
      # snapshot and updated by ``effort_change``. In-process harnesses learn the
      # effort only from the forwarded turn body, which is built field by field.
      _session_reasoning_effort: dict[str, str] = {}
@@ -474,10 +474,10 @@ index c22bc60508da54898dd0885c2c966ca3b90a5593..ba0a38942326c4782ea76c977ca70c9a
 +    _link_rules_cache: list[tuple[float, tuple[LinkRule, ...]]] = []
 +    # Each workspace's git remote, made on the first turn that needs one.
 +    _git_workspace_cache: list[WorkspaceGitCache] = []
-     _session_skills_cache: dict[str, tuple[float, list[SkillSpec], bool, bool]] = {}
-     _session_workspace_cache: dict[str, str | None] = {}  # session_id → workspace path
-     _session_cursor_model_names: dict[str, dict[str, str]] = {}
-@@ -6674,6 +6686,32 @@ def create_runner_app(
+     _session_skills_cache: dict[
+         str, tuple[float, list[SkillSpec], bool, bool, frozenset[str]]
+     ] = {}
+@@ -6717,6 +6729,32 @@ def create_runner_app(
                  if _turn_message_bodies.get(conv) is msg_body:
                      _turn_message_bodies.pop(conv, None)
  
@@ -510,7 +510,7 @@ index c22bc60508da54898dd0885c2c966ca3b90a5593..ba0a38942326c4782ea76c977ca70c9a
      def _turn_reasoning(conv: str, msg_body: _JsonObject) -> _JsonObject | None:
          """Reasoning block to forward on a turn, or ``None`` when unset.
  
-@@ -6804,15 +6842,20 @@ def create_runner_app(
+@@ -6847,15 +6885,20 @@ def create_runner_app(
              )
              # Gated harnesses use nullable to avoid the fallback literal.
              _authored_bg = raw_author_instructions(cached_spec) is not None
@@ -532,7 +532,7 @@ index c22bc60508da54898dd0885c2c966ca3b90a5593..ba0a38942326c4782ea76c977ca70c9a
                  )
              # Warn once per (conversation, harness, delivery) if the agent has
              # authored instructions but the harness can't deliver them.
-@@ -7606,10 +7649,14 @@ def create_runner_app(
+@@ -7650,10 +7693,14 @@ def create_runner_app(
                      if _instr_spec_ds is not None:
                          _per_req_instr = cast(str | None, body.get("instructions"))
                          _authored_ds = raw_author_instructions(_instr_spec_ds) is not None
@@ -548,7 +548,7 @@ index c22bc60508da54898dd0885c2c966ca3b90a5593..ba0a38942326c4782ea76c977ca70c9a
                              ),
                          )
                          # Gated harnesses get nullable — skip the fallback literal.
-@@ -7621,7 +7668,10 @@ def create_runner_app(
+@@ -7665,7 +7712,10 @@ def create_runner_app(
                              _instr_body = {
                                  **body,
                                  "instructions": build_instructions(
@@ -561,10 +561,10 @@ index c22bc60508da54898dd0885c2c966ca3b90a5593..ba0a38942326c4782ea76c977ca70c9a
                              }
                          if _authored_ds and harness_name:
 diff --git a/omnigent/runner/native/orchestration.py b/omnigent/runner/native/orchestration.py
-index 925bd5276eaa77eba8c92c4f8acf67ecfc961780..41273d881a55fe9725571d505f90fb73a56ba55a 100644
+index 7f2a31518f821abd5aaaf3497bdd8d8795508f7d..71c988ae3f14b8b1410e5e1300a7b138526570a3 100644
 --- a/omnigent/runner/native/orchestration.py
 +++ b/omnigent/runner/native/orchestration.py
-@@ -80,6 +80,7 @@ from omnigent.host.harness_startup import (
+@@ -85,6 +85,7 @@ from omnigent.host.harness_startup import (
  )
  from omnigent.inference_config import ModelNotAllowedError
  from omnigent.inner.terminal import build_terminal_os_env_spec, terminal_pane_environment
@@ -572,7 +572,7 @@ index 925bd5276eaa77eba8c92c4f8acf67ecfc961780..41273d881a55fe9725571d505f90fb73
  from omnigent.models.model_override import validate_model_override
  from omnigent.native.failure_telemetry import (
      FailureContext,
-@@ -91,6 +92,7 @@ from omnigent.native.native_coding_agents import (
+@@ -96,6 +97,7 @@ from omnigent.native.native_coding_agents import (
      native_coding_agent_for_terminal_name,
  )
  from omnigent.native.native_dispatch import resolve_hook
@@ -580,7 +580,7 @@ index 925bd5276eaa77eba8c92c4f8acf67ecfc961780..41273d881a55fe9725571d505f90fb73
  from omnigent.native.permission_modes import without_codex_permission_args
  from omnigent.pi_prompt import pi_prompt_args
  from omnigent.process_logging import process_log_reference
-@@ -6191,6 +6193,8 @@ async def _auto_create_codex_terminal(
+@@ -6222,6 +6224,8 @@ async def _auto_create_codex_terminal(
          _codex_routing_note,
          _codex_memory_import,
          workspace=workspace,
@@ -589,7 +589,7 @@ index 925bd5276eaa77eba8c92c4f8acf67ecfc961780..41273d881a55fe9725571d505f90fb73
      )
      # SDK initialization can block on DNS/auth before model discovery times out.
      # Keep it off the runner loop so heartbeats and other sessions can progress.
-@@ -8230,8 +8234,21 @@ def _opencode_session_instructions_from_spec(
+@@ -8261,8 +8265,21 @@ def _opencode_session_instructions_from_spec(
      return build_instructions_nullable(spec, None, [])
  
  
@@ -611,7 +611,7 @@ index 925bd5276eaa77eba8c92c4f8acf67ecfc961780..41273d881a55fe9725571d505f90fb73
  ) -> str:
      """Compose native startup instructions without turn-bound framework metadata.
  
-@@ -8241,12 +8258,14 @@ def _native_startup_instructions_from_spec(
+@@ -8272,12 +8289,14 @@ def _native_startup_instructions_from_spec(
  
      :param agent_spec: Agent spec object, or a resolved wrapper carrying a
          ``spec`` attribute. ``None`` means no spec was available.
@@ -627,7 +627,7 @@ index 925bd5276eaa77eba8c92c4f8acf67ecfc961780..41273d881a55fe9725571d505f90fb73
  
  
  async def _antigravity_startup_agent_spec(
-@@ -8274,6 +8293,8 @@ async def _native_startup_instructions(
+@@ -8305,6 +8324,8 @@ async def _native_startup_instructions(
      session_id: str,
      *launch_notes: str | None,
      workspace: str | Path | None = None,
@@ -636,7 +636,7 @@ index 925bd5276eaa77eba8c92c4f8acf67ecfc961780..41273d881a55fe9725571d505f90fb73
  ) -> str:
      """
      Compose a native harness's startup instructions, including long-term memory.
-@@ -8289,10 +8310,12 @@ async def _native_startup_instructions(
+@@ -8320,10 +8341,12 @@ async def _native_startup_instructions(
      :param launch_notes: Additional framework notes, in order; ``None`` skipped.
      :param workspace: The session's working directory, which names its project
          in the memory guidance.
@@ -650,7 +650,7 @@ index 925bd5276eaa77eba8c92c4f8acf67ecfc961780..41273d881a55fe9725571d505f90fb73
          *launch_notes,
          await memory_startup_guidance(server_client, session_id, agent_spec, workspace=workspace),
          latest_session_instructions(session_id),
-@@ -10708,6 +10731,8 @@ async def _auto_create_claude_terminal(
+@@ -10772,6 +10795,8 @@ async def _auto_create_claude_terminal(
              routed_spawn_note,
              claude_memory_import,
              workspace=workspace,
@@ -782,7 +782,7 @@ index e1e194029443ce0b04bfb0a11f95fcaf352298a9..60cfbb77fec6d34afe6b84f4a1e93153
      """Return the provider's pull request facet, or ``None`` when it has none."""
      return load_facet(provider_id, "pull_requests") if provider_id else None
 diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
-index cc968ad8a9af8ebb447c925015043cef791bae74..a95509185141f23af8a125102532157e8c45961b 100644
+index 66be53a674e8f649bee9dcbe7c0afe679d815193..1cad13d632c2fd12cee1eafe559827fa6e220348 100644
 --- a/omnigent/runner/tool_dispatch.py
 +++ b/omnigent/runner/tool_dispatch.py
 @@ -41,6 +41,7 @@ from datetime import UTC, datetime
@@ -791,9 +791,9 @@ index cc968ad8a9af8ebb447c925015043cef791bae74..a95509185141f23af8a125102532157e
  
 +from omnigent.link_rules import LinkRuleError, validate_link_rules
  from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY, MAX_PENDING_INPUTS
- from omnigent.util.http_retry import jittered_retry_delay
+ from omnigent.util.http_retry import jittered_retry_delay, wait_out_rate_limits
  from omnigent.util.json_serialization import json_dumps_transport_safe
-@@ -522,6 +523,9 @@ _SPACE_TOOLS = SPACE_TOOL_NAMES
+@@ -532,6 +533,9 @@ _SPACE_TOOLS = SPACE_TOOL_NAMES
  # Priority 5l.2: Owner Inbox — the runner proxies /v1/inbox/items. Registered
  # only for agents that opt into ``tool_groups.user_inbox``.
  _USER_INBOX_TOOLS = frozenset({"sys_user_inbox_post", "sys_user_inbox_list"})
@@ -803,7 +803,7 @@ index cc968ad8a9af8ebb447c925015043cef791bae74..a95509185141f23af8a125102532157e
  
  # Priority 5l.3: Long-term memory — proxied to the server's /v1/memory routes, which
  # decide whose memory it is. Proxy them only for memory-enabled specs; otherwise
-@@ -595,6 +599,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
+@@ -605,6 +609,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
      | _SPACE_TOOLS
      | _USER_INBOX_TOOLS
      | _MEMORY_TOOLS
@@ -811,7 +811,7 @@ index cc968ad8a9af8ebb447c925015043cef791bae74..a95509185141f23af8a125102532157e
      | _TERMINAL_TOOLS
      # A timer's wake reaches a native session as a message does, and a saved one
      # outlives the CLI's own background waits.
-@@ -1158,6 +1163,7 @@ _ALL_LOCAL_TOOLS = (
+@@ -1168,6 +1173,7 @@ _ALL_LOCAL_TOOLS = (
      | _SPACE_TOOLS
      | _USER_INBOX_TOOLS
      | _MEMORY_TOOLS
@@ -819,7 +819,7 @@ index cc968ad8a9af8ebb447c925015043cef791bae74..a95509185141f23af8a125102532157e
  )
  _PLACEHOLDER_CWDS = (None, "", ".", "./")
  
-@@ -6516,6 +6522,118 @@ def _with_memory_dates(value: object) -> object:
+@@ -6582,6 +6588,118 @@ def _with_memory_dates(value: object) -> object:
      return converted
  
  
@@ -938,7 +938,7 @@ index cc968ad8a9af8ebb447c925015043cef791bae74..a95509185141f23af8a125102532157e
  @dataclass
  class _ParsedTitle:
      """
-@@ -9202,6 +9320,8 @@ async def execute_tool(
+@@ -9275,6 +9393,8 @@ async def execute_tool(
                  server_client=server_client,
                  conversation_id=conversation_id,
              )
@@ -948,10 +948,10 @@ index cc968ad8a9af8ebb447c925015043cef791bae74..a95509185141f23af8a125102532157e
              output = await _execute_browser_tool(
                  tool_name,
 diff --git a/omnigent/runtime/policies/builder.py b/omnigent/runtime/policies/builder.py
-index e82ca6847d9f93ee488da61cfbb03a0560bd9bbd..79756e33759c0dd114dbd22a6b1b5626ed1e609f 100644
+index 1fd7f223e201e87aa496f1453b2272fb25535818..5731618006a9093d578e5a85b68fe9fe5851f88c 100644
 --- a/omnigent/runtime/policies/builder.py
 +++ b/omnigent/runtime/policies/builder.py
-@@ -33,7 +33,10 @@ from omnigent.errors import ErrorCode, OmnigentError, restart_on_stale_cursor
+@@ -34,7 +34,10 @@ from omnigent.harness_aliases import canonicalize_harness
  from omnigent.llms.context_window import fetch_model_pricing_with_provider
  from omnigent.models.model_override import is_databricks_model_id
  from omnigent.policies.base import Policy
@@ -963,14 +963,15 @@ index e82ca6847d9f93ee488da61cfbb03a0560bd9bbd..79756e33759c0dd114dbd22a6b1b5626
  from omnigent.policies.function import resolve_function_policy
  from omnigent.policies.registry import function_policy_handler_allowed
  from omnigent.policies.schema import (
-@@ -121,10 +124,21 @@ _CHECK_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
-     ),
+@@ -134,10 +137,22 @@ _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC = FunctionPolicySpec(
  )
+ _UNREVIEWED_REMINDER_HARNESSES = frozenset({"claude-native", "codex-native"})
  
 +# Chat link rules run in every viewer's browser: each change asks first.
 +_ASK_ON_LINK_RULE_CHANGE_SPEC = FunctionPolicySpec(
 +    name="__ask_on_link_rule_change",
-+    on=None,
++    # Tool calls only: a policy that could see tool results makes the MCP proxy parse them.
++    on=[PhaseSelector(Phase.TOOL_CALL)],
 +    function=FunctionRef(
 +        path="omnigent.policies.builtins.safety.ask_on_link_rule_change",
 +        arguments=None,
@@ -985,20 +986,23 @@ index e82ca6847d9f93ee488da61cfbb03a0560bd9bbd..79756e33759c0dd114dbd22a6b1b5626
  )
  
  
-@@ -134,9 +148,9 @@ def _required_approval_specs(
+@@ -147,10 +162,11 @@ def _required_approval_specs(
      """
      The approval guards appended to *conversation*'s engine.
  
 -    Adding a policy always asks. A session whose harness doesn't ask a person, in a
 -    mode that skips approval, in an automatic mode, or in Pi, gets the scheduled-task
--    check instead of the review, so malformed changes are still refused.
+-    check instead of the review, so malformed changes are still refused. Native Claude
+-    Code and Codex sessions otherwise keep the review for everything but a reminder.
 +    Adding a policy and changing a link rule always ask. A session whose harness doesn't
 +    ask a person, in a mode that skips approval, in an automatic mode, or in Pi, gets
 +    the scheduled-task check instead of the review, so malformed changes are still refused.
++    Native Claude Code and Codex sessions otherwise keep the review for everything but a
++    reminder.
  
      :param conversation: The refreshed conversation row, or ``None`` when there is none.
      :param harness: The harness the session runs, e.g. ``"claude-native"``.
-@@ -145,7 +159,11 @@ def _required_approval_specs(
+@@ -159,9 +175,17 @@ def _required_approval_specs(
      from omnigent.server.scheduled.harness_settings import session_skips_scheduled_task_review
  
      if conversation is not None and session_skips_scheduled_task_review(conversation, harness):
@@ -1008,10 +1012,17 @@ index e82ca6847d9f93ee488da61cfbb03a0560bd9bbd..79756e33759c0dd114dbd22a6b1b5626
 +            _CHECK_SCHEDULED_TASK_CHANGE_SPEC,
 +            _ASK_ON_LINK_RULE_CHANGE_SPEC,
 +        )
+     if canonicalize_harness(harness) in _UNREVIEWED_REMINDER_HARNESSES:
+-        return (_ASK_ON_ADD_POLICY_SPEC, _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC)
++        return (
++            _ASK_ON_ADD_POLICY_SPEC,
++            _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC,
++            _ASK_ON_LINK_RULE_CHANGE_SPEC,
++        )
      return _REQUIRED_APPROVAL_SPECS
  
  
-@@ -517,10 +535,12 @@ def any_policies_apply(
+@@ -533,10 +557,12 @@ def any_policies_apply(
          ``evaluate()`` would unconditionally return ALLOW/UNSPECIFIED.
      """
      # The engine appends the approval guards (_required_approval_specs), so their
@@ -1285,7 +1296,7 @@ index e9ad93bce803be673ba04cccf34f7bf01cd4d18b..f30a4e948b537a5070b613d35ba8693b
          os_env=child_os_env,
          instructions=_RESEARCHER_INSTRUCTIONS,
 diff --git a/omnigent/tools/manager.py b/omnigent/tools/manager.py
-index 692514e823d63357d7ca5804d3eabeb0cc4910c8..e389082d5932f69ef6e18375625a297854dc3b9d 100644
+index e04cc52d1138f1e371f4046ef1ca47eec5d1e094..dc19a94b58a6116cea803e474a2a09bee4116962 100644
 --- a/omnigent/tools/manager.py
 +++ b/omnigent/tools/manager.py
 @@ -205,6 +205,7 @@ class ToolManager:
@@ -1612,7 +1623,7 @@ index 3cf016d8ab0dbfb94ce893189fd27868223b452d..16edbbeb9ae51e17c3ec9077f9b5ff1d
 +    lookup.released.set()
 +    await _await_remote(cache, repo, _GITLAB)
 diff --git a/tests/runtime/policies/test_builder.py b/tests/runtime/policies/test_builder.py
-index 93b639e489fcb89d4d593e333d4199f402953ee1..d910f25b86abac0742a4e072876cf4518dc6bfab 100644
+index 42613ae4ca0e230b40e0f202f4e1959c1995d26b..ec68f0b235ad88b47bd2704ff5c0af8237eb8fff 100644
 --- a/tests/runtime/policies/test_builder.py
 +++ b/tests/runtime/policies/test_builder.py
 @@ -123,6 +123,7 @@ name: no-guardrails
@@ -1633,10 +1644,10 @@ index 93b639e489fcb89d4d593e333d4199f402953ee1..d910f25b86abac0742a4e072876cf451
 +        scheduled,
 +        "__ask_on_link_rule_change",
 +    ]
- 
- 
- @pytest.mark.parametrize(("wrapped", "reviewed"), [(True, False), (False, True)])
-@@ -242,7 +247,11 @@ def test_a_wrapper_only_claude_session_follows_its_live_mode(
+     if reviewed:
+         # Both reviews share a name; native Claude Code and Codex skip it for a reminder.
+         function = "ask_on_scheduled_task_change"
+@@ -249,7 +254,11 @@ def test_a_wrapper_only_claude_session_follows_its_live_mode(
          conversation_store=conversation_store,
      )
      scheduled = "__ask_on_scheduled_task_change" if reviewed else "__check_scheduled_task_change"
@@ -1649,7 +1660,7 @@ index 93b639e489fcb89d4d593e333d4199f402953ee1..d910f25b86abac0742a4e072876cf451
  
  
  def test_a_sub_agent_in_auto_mode_keeps_the_scheduled_task_review(
-@@ -266,6 +275,7 @@ def test_a_sub_agent_in_auto_mode_keeps_the_scheduled_task_review(
+@@ -273,6 +282,7 @@ def test_a_sub_agent_in_auto_mode_keeps_the_scheduled_task_review(
      assert [p.spec.name for p in engine.policies] == [
          "__ask_on_add_policy",
          "__ask_on_scheduled_task_change",
@@ -1657,7 +1668,7 @@ index 93b639e489fcb89d4d593e333d4199f402953ee1..d910f25b86abac0742a4e072876cf451
      ]
  
  
-@@ -296,6 +306,7 @@ guardrails: {}
+@@ -303,6 +313,7 @@ guardrails: {}
      assert [p.spec.name for p in engine.policies] == [
          "__ask_on_add_policy",
          "__ask_on_scheduled_task_change",
@@ -1665,7 +1676,7 @@ index 93b639e489fcb89d4d593e333d4199f402953ee1..d910f25b86abac0742a4e072876cf451
      ]
      assert engine.label_defs == {}
      assert engine.labels == {}
-@@ -351,6 +362,7 @@ guardrails:
+@@ -358,6 +369,7 @@ guardrails:
          "charlie",
          "__ask_on_add_policy",
          "__ask_on_scheduled_task_change",
@@ -1673,7 +1684,7 @@ index 93b639e489fcb89d4d593e333d4199f402953ee1..d910f25b86abac0742a4e072876cf451
      ]
  
  
-@@ -833,9 +845,10 @@ def test_build_from_programmatic_spec(
+@@ -840,9 +852,10 @@ def test_build_from_programmatic_spec(
      )
      assert engine.ask_timeout == 45
      assert engine.policies[0].spec.name == "taint_web"
@@ -1685,7 +1696,7 @@ index 93b639e489fcb89d4d593e333d4199f402953ee1..d910f25b86abac0742a4e072876cf451
      ]
      assert engine.labels == {"integrity": "1"}
  
-@@ -878,6 +891,7 @@ def test_default_policies_appended_after_agent_policies(
+@@ -885,6 +898,7 @@ def test_default_policies_appended_after_agent_policies(
          "admin_policy",
          "__ask_on_add_policy",
          "__ask_on_scheduled_task_change",
@@ -1693,7 +1704,7 @@ index 93b639e489fcb89d4d593e333d4199f402953ee1..d910f25b86abac0742a4e072876cf451
      ]
  
  
-@@ -903,9 +917,10 @@ def test_default_policies_alone_builds_live_engine(
+@@ -910,9 +924,10 @@ def test_default_policies_alone_builds_live_engine(
          default_policies=[admin_policy],
      )
      assert engine.policies[0].spec.name == "admin_audit"
@@ -1705,7 +1716,7 @@ index 93b639e489fcb89d4d593e333d4199f402953ee1..d910f25b86abac0742a4e072876cf451
      ]
  
  
-@@ -931,7 +946,11 @@ def test_empty_default_policies_preserves_existing_behaviour(
+@@ -938,7 +953,11 @@ def test_empty_default_policies_preserves_existing_behaviour(
          default_policies=[],
      )
      # Only the two hardcoded approval guards.
