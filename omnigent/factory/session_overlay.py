@@ -40,11 +40,12 @@ def _invalid(message: str) -> OmnigentError:
 
 
 def uses_sandbox_placement(overrides: Mapping[str, Any], config: Mapping[str, Any]) -> bool:
-    """Whether a role's sessions get a new sandbox: the project runs on sandboxes and
-    the role names no host of its own."""
-    return not overrides.get("host_id") and (
-        config.get("host_type") == "managed" or config.get("host_id") == SANDBOX_HOST_CHOICE
-    )
+    """Whether a role's sessions get a new sandbox: the role's own host is the sandbox
+    choice, or the project runs on sandboxes and the role names no host of its own."""
+    own_host = overrides.get("host_id")
+    if own_host:
+        return own_host == SANDBOX_HOST_CHOICE
+    return config.get("host_type") == "managed" or config.get("host_id") == SANDBOX_HOST_CHOICE
 
 
 def with_project_defaults(
