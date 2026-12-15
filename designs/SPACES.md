@@ -74,6 +74,11 @@ the defaults. The default store is a local directory: replicas that serve the sa
 atomic file operations (create-only `link`, `rename`) and file locks that hold across hosts
 (writers and removers of a record coordinate through them), or a shared custom store.
 
+A Databricks App keeps spaces in its Unity Catalog volume (`DatabricksVolumeSpaceStore`). A
+deployment that kept them in the database store's `omx_spaces` tables copies them there once
+with `omnigent debug copy-spaces-to-volume`; see
+[Databricks Apps: Moving spaces from the database store](../deploy/databricks/README.md#moving-spaces-from-the-database-store).
+
 ### Why a document store, not the relational stores
 
 Everything a space keeps beyond its metadata (revisions, publication, records, comments, the
