@@ -3118,10 +3118,6 @@ def create_app(
                 otel_publisher=server_metrics_otel,
             )
         )
-        # SQLite plans joins from statistics it never gathers by itself.
-        sqlite_statistics_task = asyncio.create_task(
-            refresh_sqlite_statistics_periodically(cached_engines())
-        )
         # A deleted account's space cleanup noted while spaces were off goes on once they
         # are on, without waiting for the next account deletion or registration.
         deleted_account_spaces = getattr(app_inst.state, "deleted_account_spaces", None)
@@ -3383,6 +3379,10 @@ def create_app(
             stuck_tool_calls.start()
         # Startup is done; uvicorn starts serving once this lifespan yields.
         froze_startup_heap = _freeze_startup_heap()
+        # SQLite plans joins from statistics it never gathers by itself.
+        sqlite_statistics_task = asyncio.create_task(
+            refresh_sqlite_statistics_periodically(cached_engines)
+        )
         try:
             with monitor_event_loop():
                 yield

@@ -23,7 +23,8 @@ _HAS_STAT1 = "SELECT count(*) FROM sqlite_master WHERE name = 'sqlite_stat1'"
 # The analyzed plan seeks each ranked key; without statistics SQLite instead walks
 # every item in the workspace and probes the ranked rows for each one.
 _KEYED_ITEM_LOOKUP = re.compile(
-    r"SEARCH conversation_items USING (COVERING )?INDEX \w+ \(.*conversation_id=\? .*position=\?\)"
+    r"SEARCH (TABLE )?conversation_items USING (COVERING )?INDEX \w+ "
+    r"\(.*conversation_id=\? .*position=\?\)"
 )
 
 
@@ -52,8 +53,10 @@ def _seeded_store(tmp_path: Path) -> tuple[SqlAlchemyConversationStore, list[str
     return store, conversation_ids
 
 
-def _latest_message_plan(store: SqlAlchemyConversationStore, conversation_ids: list[str]) -> str:
-    """Run the child-preview read and return SQLite's plan for the statement it sent."""
+def _latest_message_plans(
+    store: SqlAlchemyConversationStore, conversation_ids: list[str]
+) -> list[str]:
+    """Run the child-preview read, then plan its statement on two pooled connections at once."""
     captured: list[tuple[str, object]] = []
 
     def record(_connection, _cursor, statement, parameters, *_args) -> None:
@@ -67,9 +70,16 @@ def _latest_message_plan(store: SqlAlchemyConversationStore, conversation_ids: l
         sa.event.remove(store._conv_engine, "before_cursor_execute", record)
     assert all(len(items) == 10 for items in latest.values())
     (statement, parameters), *_ = captured
-    with store._conv_engine.connect() as connection:
-        rows = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
-    return "\n".join(row[-1] for row in rows)
+    with store._conv_engine.connect() as first, store._conv_engine.connect() as second:
+        return [
+            "\n".join(
+                row[-1]
+                for row in connection.exec_driver_sql(
+                    "EXPLAIN QUERY PLAN " + statement, parameters
+                ).all()
+            )
+            for connection in (first, second)
+        ]
 
 
 @pytest.mark.parametrize(
@@ -93,13 +103,19 @@ def test_refresh_keys_the_latest_message_join_on_an_unanalyzed_database(
     with store._conv_engine.connect() as connection:
         assert connection.exec_driver_sql(_HAS_STAT1).scalar() == 0
 
+    # Both pooled connections load the schema, and so the statistics, before the refresh.
+    _latest_message_plans(store, conversation_ids)
+
     assert refresh_sqlite_statistics(store._conv_engine, sqlite_version=sqlite_version)
 
     with store._conv_engine.connect() as connection:
         assert connection.exec_driver_sql("SELECT count(*) FROM sqlite_stat1").scalar() > 0
-        assert connection.exec_driver_sql("PRAGMA analysis_limit").scalar() == 0
-    plan = _latest_message_plan(store, conversation_ids)
-    assert _KEYED_ITEM_LOOKUP.search(plan), plan
+    for plan in _latest_message_plans(store, conversation_ids):
+        assert _KEYED_ITEM_LOOKUP.search(plan), plan
+    # Unchanged statistics leave the pooled connections open.
+    assert refresh_sqlite_statistics(store._conv_engine, sqlite_version=sqlite_version) is False
+    # SQLite before 3.32 cannot sample, so it never re-analyzes existing statistics.
+    assert refresh_sqlite_statistics(store._conv_engine, sqlite_version=(3, 31, 1)) is False
 
 
 def test_periodic_refresh_runs_now_and_skips_other_dialects(tmp_path: Path) -> None:
@@ -115,7 +131,9 @@ def test_periodic_refresh_runs_now_and_skips_other_dialects(tmp_path: Path) -> N
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(
             refresh_sqlite_statistics_periodically(
-                [postgres, store._conv_engine], interval_seconds=60, sleep=stop_after_first_pass
+                lambda: [postgres, store._conv_engine],
+                interval_seconds=60,
+                sleep=stop_after_first_pass,
             )
         )
 
