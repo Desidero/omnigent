@@ -267,6 +267,32 @@ describe("following", () => {
     atEnd();
   });
 
+  it("counts a shrink the virtualizer wrote ahead of its layout once, across another resize report", () => {
+    const { h, follow, grow } = mount([
+      ["a", 3_000],
+      ["tail", 300],
+    ]);
+    const controller = follow() as unknown as { onResize: () => void };
+    for (let round = 0; round < 2; round++) {
+      // The virtualizer moves the pane up to the shrunk end before the shrink is laid out.
+      act(() => {
+        h.pane().scrollTop -= 100;
+        follow().virtualizerWrote();
+      });
+      h.dispatchScroll();
+      // A report whose sizes leave the range as it was (a width change).
+      act(() => controller.onResize());
+      grow("tail", 200);
+      h.deliverResize();
+      h.frame(2);
+      grow("tail", 300);
+      h.frame(3);
+    }
+    expect(follow().getState().looping).toBe(false);
+    expect(follow().following).toBe(true);
+    atEnd();
+  });
+
   it("follows a block at the end that flickers three times quickly, once it stays", async () => {
     const { h, follow, show } = mount([
       ["a", 3_000],
