@@ -260,10 +260,10 @@ class PlacementChoices:
     def effective(self, overrides: dict[str, Any]) -> dict[str, Any]:
         managed = uses_sandbox_placement(overrides, self.project.config)
         config = with_project_defaults(overrides, self.project.config, managed=managed)
-        if overrides.get("host_id"):
-            config.pop("host_type", None)
-        elif managed:
+        if managed:
             config["host_type"] = "managed"
+        elif overrides.get("host_id"):
+            config.pop("host_type", None)
         return config
 
     def validate_runtime(self, effective: dict[str, Any]) -> None:
