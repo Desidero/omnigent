@@ -15,7 +15,7 @@ import time
 from builtins import ExceptionGroup
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlencode, urlsplit
 from weakref import WeakValueDictionary
 
@@ -26,9 +26,13 @@ from mcp.client.streamable_http import streamable_http_client
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from omnigent.entities import ProviderConnection
+from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.routes.connections_base import ConnectionError, ConnectStart
 from omnigent.stores.credential_store.secret_cipher import SecretTooLargeError, build_secret_cipher
 from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
+
+if TYPE_CHECKING:
+    from omnigent.inner.credential_proxy import DatabricksProfileTokenProvider
 
 _logger = logging.getLogger(__name__)
 
@@ -146,8 +150,11 @@ class McpService(BaseModel):
     title: str
     description: str = ""
     url: str
-    auth: Literal["none", "bearer", "oauth", "github", "databricks"] = "bearer"
+    auth: Literal["none", "bearer", "oauth", "github", "databricks", "databricks_profile"] = (
+        "bearer"
+    )
     oauth: OAuthConfig | None = None
+    profile: str | None = Field(default=None, min_length=1)
     allowed_users: list[str] | None = None
     tools: list[str] = Field(min_length=1)
     allow_http: bool = False
@@ -157,6 +164,8 @@ class McpService(BaseModel):
     def validate_service(self) -> McpService:
         if "__" in self.id:
             raise ValueError("MCP service ids cannot contain the tool namespace separator '__'")
+        if (self.auth == "databricks_profile") != (self.profile is not None):
+            raise ValueError("profile is required only for auth=databricks_profile")
         if (self.auth == "oauth") != (self.oauth is not None):
             raise ValueError("oauth configuration is required only for auth=oauth")
         urls = [self.url]
@@ -184,6 +193,9 @@ class McpService(BaseModel):
         return self
 
     def permits(self, user_id: str) -> bool:
+        # The server's own Databricks identity serves only the server's single local user.
+        if self.auth == "databricks_profile" and user_id != RESERVED_USER_LOCAL:
+            return False
         return self.allowed_users is None or user_id in self.allowed_users
 
     @property
@@ -272,6 +284,9 @@ class McpRegistry:
         )
         if any(s.auth in {"oauth", "bearer"} for s in config.services) and store is None:
             raise ValueError("MCP account connections require the existing KMS or Vault cipher")
+        self._profile_tokens: dict[str, DatabricksProfileTokenProvider] = {}
+        self._profile_mints: dict[str, asyncio.Future[str]] = {}
+        _check_profile_services(config.services)
         self.state_secret = os.environ.get("OMNIGENT_MCP_OAUTH_STATE_SECRET", "")
         if any(s.oauth for s in config.services) and len(self.state_secret) < 32:
             raise ValueError(
@@ -296,7 +311,7 @@ class McpRegistry:
             return (
                 self.store is not None and self.store.get(user_id, f"mcp:{service.id}") is not None
             )
-        return service.auth == "none"
+        return service.auth in {"none", "databricks_profile"}
 
     def _stored_account(
         self, service: McpService, user_id: str, app_state: Any
@@ -327,7 +342,7 @@ class McpRegistry:
         service itself is never contacted. ``workspace_host`` is the connected Databricks
         workspace, for signing in again.
         """
-        if service.auth == "none":
+        if service.auth in {"none", "databricks_profile"}:
             return "not_needed", None, None
         label = _PROVIDER_LABELS.get(service.auth)
         if label and getattr(app_state, f"{service.auth}_store", None) is None:
@@ -353,6 +368,8 @@ class McpRegistry:
         return "connected", None, workspace_host
 
     async def token(self, service: McpService, user_id: str, app_state: Any) -> str | None:
+        if service.auth == "databricks_profile":
+            return await self._profile_token(service)
         if service.auth == "none":
             return None
         from omnigent.db.db_models import current_workspace_id
@@ -412,6 +429,48 @@ class McpRegistry:
                     raise McpSignInRequired("MCP account disconnected")
                 return str(tokens["access_token"])
             return str(conn.secret["access_token"])
+
+    async def _profile_token(self, service: McpService) -> str:
+        """Mint a bearer from the server's own Databricks CLI profile, bounded by the timeout."""
+        assert service.profile is not None
+        mint = self._profile_mints.get(service.profile)
+        if mint is None or mint.done():
+            # Callers share one mint per profile, so a hung CLI holds one thread, not one per call.
+            mint = asyncio.ensure_future(
+                asyncio.to_thread(self._mint_profile_token, service.profile)
+            )
+            mint.add_done_callback(_consume_mint_outcome)
+            self._profile_mints[service.profile] = mint
+        try:
+            return await asyncio.wait_for(asyncio.shield(mint), service.timeout)
+        except Exception as exc:  # noqa: BLE001 — SDK errors may contain profile details
+            _logger.warning(
+                "Registry MCP profile token failed service=%s error=%s",
+                service.id,
+                type(exc).__name__,
+            )
+            raise ConnectionError(
+                f"Databricks profile {service.profile!r} could not authenticate. Run "
+                f"`databricks auth login --profile {service.profile}` on the server host."
+            ) from None
+
+    def _mint_profile_token(self, profile: str) -> str:
+        """Blocking; the SDK caches the token and renews it before it expires."""
+        from omnigent.inner.credential_proxy import DatabricksProfileTokenProvider
+
+        provider = self._profile_tokens.get(profile)
+        if provider is None:
+            # No throttle: a second cache over the SDK's could outlive the token.
+            provider = self._profile_tokens.setdefault(
+                profile, DatabricksProfileTokenProvider(profile, refresh_interval=0)
+            )
+        try:
+            return provider.resolve()
+        except Exception:
+            # Rebuild from the profile file on the next call, after a fresh CLI login.
+            if self._profile_tokens.get(profile) is provider:
+                self._profile_tokens.pop(profile, None)
+            raise
 
     @staticmethod
     def metadata(tokens: dict[str, Any]) -> dict[str, Any]:
@@ -531,6 +590,31 @@ class McpRegistry:
                 failure.status_code,
             )
             raise failure from None
+
+
+def _consume_mint_outcome(mint: asyncio.Future[str]) -> None:
+    """Mark a shared mint's error retrieved, so a mint every caller gave up on logs nothing."""
+    if not mint.cancelled():
+        mint.exception()
+
+
+def _check_profile_services(services: list[McpService]) -> None:
+    """Allow the server's own Databricks identity only on the single-user local runtime."""
+    from omnigent.server.auth import local_single_user_enabled, resolve_auth_source
+
+    profiled = [s.id for s in services if s.auth == "databricks_profile"]
+    if not profiled:
+        return
+    try:
+        import databricks.sdk.config  # noqa: F401
+    except ImportError:
+        raise ValueError("auth=databricks_profile requires the 'databricks' extra") from None
+    if not (local_single_user_enabled() and resolve_auth_source() == "header"):
+        raise ValueError(
+            f"MCP services {', '.join(profiled)} use auth=databricks_profile, which is only "
+            "for single-user local servers: every user would act as the server's own "
+            "Databricks identity"
+        )
 
 
 def build_mcp_registry_from_env(db_uri: str) -> McpRegistry | None:

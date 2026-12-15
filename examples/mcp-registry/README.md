@@ -291,7 +291,8 @@ admin database/UI. Settings shows users only the entries they can access.
 | `url` | Administrator-approved Streamable HTTP MCP destination. |
 | `tools` | Required, nonempty list of allowed upstream tool names or `*` patterns; see [Tool allowlist patterns](#tool-allowlist-patterns). |
 | `allowed_users` | Optional list of authenticated user IDs; omitted permits all users. |
-| `auth` | `none`, personal `bearer`, configured `oauth`, or existing `github`/`databricks`. |
+| `auth` | `none`, personal `bearer`, configured `oauth`, existing `github`/`databricks`, or the server's `databricks_profile`. |
+| `profile` | Databricks CLI profile on the server host; required for, and only for, `databricks_profile`. |
 | `oauth` | Authorization/token URLs, client ID, scopes, optional `resource` and `client_secret_env`. |
 | `timeout` | Overall MCP request timeout in seconds; default 60, maximum 300. |
 | `allow_http` | Explicit local-development opt-in for upstream HTTP URLs. |
@@ -310,7 +311,7 @@ before opening the existing Databricks OAuth flow.
 
 **Sign-in status.** Settings → MCP and the launch picker show each service's
 state for the signed-in user, read from the account the server holds:
-**Connected**, **Sign in needed**, **No sign-in needed** (`auth: none`),
+**Connected**, **Sign in needed**, **No sign-in needed** (`none`, `databricks_profile`),
 **Unavailable** (`github` or `databricks` when that connection is not set up on
 the server) or **Error** (the check itself failed). A stored account whose
 access token has expired is refreshed first, so a refresh the provider refuses
@@ -352,6 +353,29 @@ Only use an existing provider token with an upstream explicitly trusted to recei
 it, with the correct audience/scopes. Reusing a GitHub/Databricks resolver does not
 perform a new audience exchange. Its existing sandbox token-brokering behavior is
 unchanged; generic MCP credentials stay on the server.
+
+On a single-user local server, a Databricks service can use the server's own
+Databricks CLI profile instead of a per-user account:
+
+```yaml
+services:
+  - id: dbsql
+    title: Databricks SQL
+    url: https://<workspace-host>/api/2.0/mcp/sql
+    auth: databricks_profile
+    profile: work
+    tools: [execute_sql_read_only, poll_sql_result]
+```
+
+The server mints the token from the profile in process, caches it and renews it
+before it expires, so there is nothing to paste and the service reads No sign-in
+needed. A failed mint asks for `databricks auth login --profile <profile>` on
+the server host. Every user would act as the profile's identity, so the server
+refuses to start with such a service unless it is the single-user local runtime
+(header auth with `OMNIGENT_LOCAL_SINGLE_USER`), and only its local user (no
+identity header) sees or calls the service; `allowed_users` does not lift this.
+Ambient `DATABRICKS_*` credential variables in the server's environment
+take precedence over the profile.
 
 Native `config.yaml` bundles (`spec_version: 1`) can select services without the UI:
 
