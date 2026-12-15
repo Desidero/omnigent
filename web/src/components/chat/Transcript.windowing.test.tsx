@@ -57,12 +57,14 @@ function makeScroller() {
         // The list: an empty header, then the mounted rows at their offset.
         const rows = wrapper.querySelector<HTMLElement>("[data-bubble-key]")?.parentElement;
         const count = wrapper.querySelectorAll("[data-bubble-key]").length;
+        // The row block reaches the total size through its minimum height.
         return Math.max(
           viewport,
           parseFloat(rows?.style.marginTop || "0") +
-            parseFloat(wrapper.style.paddingBottom || "0") +
-            count * rowHeight +
-            Math.max(0, count - 1) * gap,
+            Math.max(
+              parseFloat(rows?.style.minHeight || "0"),
+              count * rowHeight + Math.max(0, count - 1) * gap,
+            ),
         );
       },
     },
