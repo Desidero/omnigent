@@ -376,6 +376,28 @@ async def test_project_placement_grid(client_for: Any, db_uri: str, state: str) 
         assert identities.get_identity(project_id, identity_id).active_session_id == before.id
 
 
+# A role whose own host is the sandbox choice shows the sandbox in a connected-host project.
+async def test_role_sandbox_choice_shows_the_sandbox(client_for: Any, db_uri: str) -> None:
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, identity_id = await sessions._project_with_identity(
+        client, db_uri, factory_on=True
+    )
+    host_id = uuid.uuid4().hex
+    app.state.host_store.upsert_on_connect(host_id, "Computer", ALICE)
+    config = {"host_id": host_id, "workspace": "/project", "agent_id": sessions.PROJECT_AGENT_ID}
+    SqlAlchemyProjectStore(db_uri).update(project_id, user_id=ALICE, config=config)
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        session_overrides={"host_id": "__sandbox__"},
+    )
+    url = f"/v1/projects/{project_id}/factory/identities/{identity_id}/placement"
+    view = (await client.get(url, headers=AS_ALICE)).json()
+    assert (view["host_name"], view["host_id"], view["workspace"]) == ("Sandbox", None, None)
+
+
 # Guard concurrent repairs and revoked access through real transactional writes.
 async def test_repair_conflicts_and_live_access(client_for: Any, db_uri: str) -> None:
     client = client_for("factory")
