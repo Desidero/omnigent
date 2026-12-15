@@ -460,6 +460,62 @@ def databricks_bearer_token_command(
     )
 
 
+# Omnigent's own token commands, which mint a current token on every run.
+_OMNIGENT_TOKEN_MINT_MODULES = (
+    "omnigent.host.databricks_credential",
+    "omnigent.inner.databricks_token",
+)
+
+
+def profile_pinned_token_command(auth_command: str, host: str, profile: str) -> str:
+    """Make a recorded token command mint a current token for the named profile.
+
+    The gateway setup records its own token command, which selects the
+    workspace however the setup was configured: by host, or by the profile
+    chosen then. The server's router client instead authenticates as the
+    ``kind: databricks`` provider's named profile. When two
+    ``~/.databrickscfg`` profiles point at one host, those are two different
+    identities: re-authing one leaves the other's token expired, and the
+    harness and the router disagree about whether the workspace is reachable.
+    The named profile is the authority, so the helper mints from it first.
+
+    A recorded ``databricks auth token`` command stays as the fallback before
+    the databricks-sdk mint: the named profile may hold no usable credential
+    (the config names ``DEFAULT`` while the user authenticated under another
+    profile). Omnigent's own mints are kept as they are. Any other command, such
+    as a read of a cached token file or of an exported bearer, may not renew its
+    token, and the harness would keep sending it after it expires; it runs only
+    when nothing else mints one.
+
+    :param auth_command: The token command the gateway setup recorded.
+    :param host: The profile's workspace, e.g. ``"https://workspace.example"``.
+    :param profile: The ``~/.databrickscfg`` profile the config named.
+    :returns: The token command the harness should run.
+    """
+    from omnigent.process_logging import log_info_once
+
+    if "databricks auth token" not in auth_command:
+        if any(module in auth_command for module in _OMNIGENT_TOKEN_MINT_MODULES):
+            return auth_command
+        # Name the profile only: the recorded command may carry a token.
+        log_info_once(
+            logger,
+            "databricks token helper: the recorded token command may serve a cached token; "
+            "minting from Databricks profile %r first and keeping it as the last resort",
+            profile,
+        )
+        return databricks_bearer_token_command(host, profile, last_resort_command=auth_command)
+    pinned = databricks_bearer_token_command(host, profile)
+    if pinned == auth_command:
+        return auth_command
+    logger.info(
+        "databricks token helper: pinning to Databricks profile %r "
+        "(the recorded command selects the workspace its own way)",
+        profile,
+    )
+    return databricks_bearer_token_command(host, profile, fallback_command=auth_command)
+
+
 def _read_databrickscfg_host(profile: str | None = None) -> str | None:
     """
     Read only the workspace host from the Databricks config file.
