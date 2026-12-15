@@ -28,7 +28,7 @@ vi.mock("./chatBubbleParts", async (importOriginal) => {
 vi.setConfig({ testTimeout: 60_000 });
 
 // The phone pane of the captured session: 874px, 68 rows, the last thirteen
-// 300-400px, so the six rows the window keeps above the view outweigh it.
+// 300-400px, so the rows a jump to the end drops from the window outweigh the view.
 const VIEWPORT = 874;
 const COUNT = 68;
 const TAIL: Record<number, number> = {
@@ -122,6 +122,11 @@ it.each(CASES)(
   "a reader scrolling up across a range change moves by their scroll alone (%s)",
   async (_name, ios, trailing) => {
     const { h, follow } = await session({ ios, trailing });
+    // Visit the rows once, so the scroll below crosses measured heights.
+    h.wheel(-1_700);
+    await mounted!.settle();
+    follow().jumpToLatest();
+    await mounted!.settle();
     expect(h.distance()).toBeLessThanOrEqual(1);
     h.wheel(-1_700);
     await mounted!.settle();
