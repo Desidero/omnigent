@@ -58,7 +58,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  omnigent/runner/native/orchestration.py       |  29 ++-
  omnigent/runner/pr_resource.py                |  90 +++++++++
  omnigent/runner/tool_dispatch.py              | 120 ++++++++++++
- omnigent/runtime/policies/builder.py          |  45 ++++-
+ omnigent/runtime/policies/builder.py          |  46 ++++-
  omnigent/runtime/prompt.py                    |  81 +++++++-
  omnigent/spec/types.py                        |   2 +
  omnigent/tools/builtins/link_rules.py         |  98 ++++++++++
@@ -73,7 +73,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  tests/server/test_proactive_agent.py          |   2 +
  tests/test_native_terminal.py                 |  26 +++
  tests/tools/test_manager.py                   |   6 +-
- 27 files changed, 1126 insertions(+), 34 deletions(-)
+ 27 files changed, 1127 insertions(+), 34 deletions(-)
  create mode 100644 omnigent/tools/builtins/link_rules.py
  create mode 100644 tests/runner/test_link_rules_tool_dispatch.py
 
@@ -948,7 +948,7 @@ index 66be53a674e8f649bee9dcbe7c0afe679d815193..1cad13d632c2fd12cee1eafe559827fa
              output = await _execute_browser_tool(
                  tool_name,
 diff --git a/omnigent/runtime/policies/builder.py b/omnigent/runtime/policies/builder.py
-index 1fd7f223e201e87aa496f1453b2272fb25535818..be43e258e6ccda96f3ebd4c7975716efd66fa701 100644
+index 1fd7f223e201e87aa496f1453b2272fb25535818..5731618006a9093d578e5a85b68fe9fe5851f88c 100644
 --- a/omnigent/runtime/policies/builder.py
 +++ b/omnigent/runtime/policies/builder.py
 @@ -34,7 +34,10 @@ from omnigent.harness_aliases import canonicalize_harness
@@ -963,14 +963,15 @@ index 1fd7f223e201e87aa496f1453b2272fb25535818..be43e258e6ccda96f3ebd4c7975716ef
  from omnigent.policies.function import resolve_function_policy
  from omnigent.policies.registry import function_policy_handler_allowed
  from omnigent.policies.schema import (
-@@ -134,10 +137,21 @@ _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC = FunctionPolicySpec(
+@@ -134,10 +137,22 @@ _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC = FunctionPolicySpec(
  )
  _UNREVIEWED_REMINDER_HARNESSES = frozenset({"claude-native", "codex-native"})
  
 +# Chat link rules run in every viewer's browser: each change asks first.
 +_ASK_ON_LINK_RULE_CHANGE_SPEC = FunctionPolicySpec(
 +    name="__ask_on_link_rule_change",
-+    on=None,
++    # Tool calls only: a policy that could see tool results makes the MCP proxy parse them.
++    on=[PhaseSelector(Phase.TOOL_CALL)],
 +    function=FunctionRef(
 +        path="omnigent.policies.builtins.safety.ask_on_link_rule_change",
 +        arguments=None,
@@ -985,7 +986,7 @@ index 1fd7f223e201e87aa496f1453b2272fb25535818..be43e258e6ccda96f3ebd4c7975716ef
  )
  
  
-@@ -147,10 +161,11 @@ def _required_approval_specs(
+@@ -147,10 +162,11 @@ def _required_approval_specs(
      """
      The approval guards appended to *conversation*'s engine.
  
@@ -1001,7 +1002,7 @@ index 1fd7f223e201e87aa496f1453b2272fb25535818..be43e258e6ccda96f3ebd4c7975716ef
  
      :param conversation: The refreshed conversation row, or ``None`` when there is none.
      :param harness: The harness the session runs, e.g. ``"claude-native"``.
-@@ -159,9 +174,17 @@ def _required_approval_specs(
+@@ -159,9 +175,17 @@ def _required_approval_specs(
      from omnigent.server.scheduled.harness_settings import session_skips_scheduled_task_review
  
      if conversation is not None and session_skips_scheduled_task_review(conversation, harness):
@@ -1021,7 +1022,7 @@ index 1fd7f223e201e87aa496f1453b2272fb25535818..be43e258e6ccda96f3ebd4c7975716ef
      return _REQUIRED_APPROVAL_SPECS
  
  
-@@ -533,10 +556,12 @@ def any_policies_apply(
+@@ -533,10 +557,12 @@ def any_policies_apply(
          ``evaluate()`` would unconditionally return ALLOW/UNSPECIFIED.
      """
      # The engine appends the approval guards (_required_approval_specs), so their
