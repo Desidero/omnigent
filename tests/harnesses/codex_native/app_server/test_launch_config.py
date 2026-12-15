@@ -25,6 +25,7 @@ from omnigent.harnesses.codex_native.app_server import (
     build_codex_native_server,
     codex_terminal_env,
 )
+from omnigent.inner.codex_executor import _databricks_codex_config_overrides
 from omnigent.runner.native.orchestration import _native_terminal_start_error_payload
 from tests.harnesses.codex_native.app_server._support import (
     _disable_codex_startup_rpc,
@@ -243,16 +244,16 @@ def _ucode_codex_overrides(
     return "\n".join(app_server.config_overrides)
 
 
-def test_build_codex_native_server_takes_gateway_and_auth_from_ucode_state(
+def test_build_codex_native_server_pins_the_saved_gateway_login_to_the_profile(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     ucode's ``codex`` entry supplies the gateway, auth command, and refresh cadence.
 
-    ucode is the source of truth for Databricks routing, as it already is for
-    native Claude, so a profile whose workspace ucode configured uses ucode's
-    gateway and login instead of ``databricks auth token --profile``.
+    The gateway setup records the profile chosen when it ran, which can be
+    another profile on the same host. The launch mints for its own profile
+    first and runs the recorded command only when that mints nothing.
     """
     overrides = _ucode_codex_overrides(
         tmp_path,
@@ -261,14 +262,17 @@ def test_build_codex_native_server_takes_gateway_and_auth_from_ucode_state(
             "base_url": _UCODE_BASE_URL,
             "auth_command": _UCODE_AUTH,
             # ucode writes Codex's cadence inside its ``auth`` table.
-            "auth": {"refresh_interval_ms": 60000},
+            "auth": {"refresh_interval_ms": 60000, "timeout_ms": 5000},
         },
     )
 
     assert json.dumps(_UCODE_BASE_URL) in overrides
-    assert json.dumps(_UCODE_AUTH) in overrides
-    assert "refresh_interval_ms=60000" in overrides
-    assert "databricks auth token" not in overrides
+    auth = tomllib.loads(overrides)["model_providers"]["omnigent_databricks"]["auth"]
+    assert auth["refresh_interval_ms"] == 60000
+    # A deadline sized for the recorded command alone does not shorten the pinned helper's.
+    assert auth["timeout_ms"] == 15000
+    helper = auth["args"][1]
+    assert helper.index('databricks auth token --profile "oss"') < helper.index("ug auth-token")
 
 
 def test_build_codex_native_server_defaults_cadence_without_one_in_ucode_state(
@@ -280,14 +284,14 @@ def test_build_codex_native_server_defaults_cadence_without_one_in_ucode_state(
         tmp_path, monkeypatch, {"base_url": _UCODE_BASE_URL, "auth_command": _UCODE_AUTH}
     )
 
-    assert json.dumps(_UCODE_AUTH) in overrides
+    assert "ug auth-token" in overrides
     assert "refresh_interval_ms=900000" in overrides
 
 
-def test_build_codex_native_server_preserves_structured_ucode_auth(
+def test_build_codex_native_server_drops_a_pinned_login_argv_but_keeps_its_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The native launch retains ucode's direct argv and OAuth refresh deadline."""
+    """The recorded argv would bypass the profile pin; its refresh deadline still applies."""
     auth = {
         "command": "/opt/tools with spaces/ug",
         "args": ["auth-token", "--profile", 'gateway "profile"', "--host", _UCODE_HOST],
@@ -300,7 +304,9 @@ def test_build_codex_native_server_preserves_structured_ucode_auth(
         {"base_url": _UCODE_BASE_URL, "auth_command": _UCODE_AUTH, "auth": auth},
     )
     provider = tomllib.loads(overrides)["model_providers"]["omnigent_databricks"]
-    assert provider["auth"] == auth
+    assert provider["auth"]["command"] == "sh"
+    assert provider["auth"]["timeout_ms"] == 180000
+    assert provider["auth"]["refresh_interval_ms"] == 60000
     assert provider["base_url"] == _UCODE_BASE_URL
 
 
@@ -318,12 +324,9 @@ def test_build_codex_native_server_preserves_legacy_auth_timeout(
         },
     )
     auth = tomllib.loads(overrides)["model_providers"]["omnigent_databricks"]["auth"]
-    assert auth == {
-        "command": "sh",
-        "args": ["-c", _UCODE_AUTH],
-        "timeout_ms": 180000,
-        "refresh_interval_ms": 900000,
-    }
+    assert auth["command"] == "sh"
+    assert auth["timeout_ms"] == 180000
+    assert auth["refresh_interval_ms"] == 900000
 
 
 @pytest.mark.parametrize("timeout", [None, 0, -1, True, "180000", 1.5])
@@ -353,18 +356,36 @@ def test_build_codex_native_server_defaults_invalid_ucode_auth_timeout(
         {"command": "ug", "args": ["auth-token", None]},
     ],
 )
-def test_build_codex_native_server_falls_back_from_malformed_auth_argv(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, structured: dict[str, object]
+def test_databricks_codex_config_overrides_fall_back_from_malformed_auth_argv(
+    structured: dict[str, object],
 ) -> None:
     """An invalid structured command keeps the working legacy shell helper."""
-    overrides = _ucode_codex_overrides(
-        tmp_path,
-        monkeypatch,
-        {"base_url": _UCODE_BASE_URL, "auth_command": _UCODE_AUTH, "auth": structured},
+    overrides = _databricks_codex_config_overrides(
+        model="test-model",
+        base_url="https://gateway.example/codex/v1",
+        auth_command="recorded-helper",
+        auth_config=structured,
     )
-    auth = tomllib.loads(overrides)["model_providers"]["omnigent_databricks"]["auth"]
+    auth = tomllib.loads("\n".join(overrides))["model_providers"]["omnigent_databricks"]["auth"]
     assert auth["command"] == "sh"
-    assert auth["args"] == ["-c", _UCODE_AUTH]
+    assert auth["args"] == ["-c", "recorded-helper"]
+
+
+def test_databricks_codex_config_overrides_keep_a_structured_auth_argv() -> None:
+    """A valid structured command runs directly, with its own argv and deadline."""
+    structured = {
+        "command": "/opt/tools with spaces/login",
+        "args": ["token", "--profile", 'gateway "profile"'],
+        "timeout_ms": 180000,
+    }
+    overrides = _databricks_codex_config_overrides(
+        model="test-model",
+        base_url="https://gateway.example/codex/v1",
+        auth_command="recorded-helper",
+        auth_config=structured,
+    )
+    auth = tomllib.loads("\n".join(overrides))["model_providers"]["omnigent_databricks"]["auth"]
+    assert auth == {**structured, "refresh_interval_ms": 900000}
 
 
 def test_build_codex_native_server_keeps_profile_path_when_ucode_state_is_unreadable(

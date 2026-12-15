@@ -776,12 +776,14 @@ def test_a_token_command_that_may_not_renew_runs_last(
     token expires. The named profile is minted first and the recorded command
     is the last resort.
     """
-    from omnigent.inner.databricks_executor import databricks_bearer_token_command
+    from omnigent.inner import databricks_executor
+    from omnigent.inner.databricks_executor import (
+        databricks_bearer_token_command,
+        profile_pinned_token_command,
+    )
 
-    with caplog.at_level(logging.INFO, logger=claude_native._logger.name):
-        helper = claude_native._profile_pinned_auth_command(
-            recorded, "https://workspace.example", "agent"
-        )
+    with caplog.at_level(logging.INFO, logger=databricks_executor.logger.name):
+        helper = profile_pinned_token_command(recorded, "https://workspace.example", "agent")
 
     assert helper == databricks_bearer_token_command(
         "https://workspace.example", "agent", last_resort_command=recorded
@@ -791,16 +793,17 @@ def test_a_token_command_that_may_not_renew_runs_last(
 
 def test_a_token_command_that_already_mints_is_kept() -> None:
     """A command that already mints for the named profile is installed as recorded."""
-    from omnigent.inner.databricks_executor import databricks_bearer_token_command
+    from omnigent.inner.databricks_executor import (
+        databricks_bearer_token_command,
+        profile_pinned_token_command,
+    )
 
     for recorded in (
         databricks_bearer_token_command("https://workspace.example", "agent"),
         "python3 -m omnigent.host.databricks_credential token --coords /home/user/sidecar",
     ):
         assert (
-            claude_native._profile_pinned_auth_command(
-                recorded, "https://workspace.example", "agent"
-            )
+            profile_pinned_token_command(recorded, "https://workspace.example", "agent")
             == recorded
         )
 
