@@ -10808,6 +10808,44 @@ async def test_patch_model_override_surfaces_a_refused_native_forward(
     assert "did not confirm the switch" in errors[0]["error"]["message"]
 
 
+async def test_patch_effort_rolls_back_an_effort_another_harness_refused(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex's Persistent mode refused by a Pi pane is not kept on the session."""
+
+    async def _runner_refused(*_args: Any, **_kwargs: Any) -> _RunnerForwardResult:
+        return _RunnerForwardResult(
+            status_code=400,
+            body=json.dumps(
+                {
+                    "error": "unsupported_reasoning_effort",
+                    "detail": "Harness 'pi-native' has no reasoning effort 'persistent'",
+                }
+            ),
+        )
+
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._forward_session_change_to_runner",
+        _runner_refused,
+    )
+    agent = await create_test_agent(client)
+    session = await _create_session(
+        client,
+        agent["id"],
+        labels={"omnigent.ui": "terminal", "omnigent.wrapper": "pi-native-ui"},
+    )
+
+    patch = await client.patch(
+        f"/v1/sessions/{session['id']}", json={"reasoning_effort": "persistent"}
+    )
+
+    assert patch.status_code == 400, patch.text
+    assert "no reasoning effort 'persistent'" in patch.text
+    snapshot = await client.get(f"/v1/sessions/{session['id']}")
+    assert snapshot.json()["reasoning_effort"] is None
+
+
 async def test_patch_model_override_stays_quiet_when_no_runner_answers(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,

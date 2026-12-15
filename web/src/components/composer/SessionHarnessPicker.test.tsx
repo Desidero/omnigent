@@ -213,3 +213,35 @@ it("shows and changes the given session, not the active conversation", async () 
   fireEvent.click(screen.getByTestId("composer-agent-effort-high"));
   await waitFor(() => expect(setEffort).toHaveBeenCalledWith("high", "cell"));
 });
+
+it("labels Persistent mode in the effort menu and explains its token cost", () => {
+  render(
+    <TooltipProvider>
+      <SessionHarnessPicker
+        busy={false}
+        busyRef={{ current: false }}
+        setBusy={() => {}}
+        agentName={null}
+        harnessLabel="Codex"
+        showModels={false}
+        showEffort
+        effortLevels={["high", "persistent"]}
+        modelPickerKind={null}
+        supportsModelReset={false}
+        codexModelOptions={[]}
+        modelLabelOptions={[]}
+        modelLabelHostId={null}
+        costRoutingEligible={false}
+        modelPickWakesSession={false}
+        disabled={false}
+      />
+    </TooltipProvider>,
+  );
+  fireEvent.keyDown(screen.getByTestId("composer-config-gear"), { key: "ArrowDown" });
+  fireEvent.click(screen.getByTestId("composer-agent-edit"));
+
+  const persistent = screen.getByTestId("composer-agent-effort-persistent");
+  expect(persistent).toHaveTextContent("Persistent (long-running)");
+  expect(persistent).toHaveAttribute("title", expect.stringMatching(/tokens/));
+  expect(screen.getByTestId("composer-agent-effort-high")).not.toHaveAttribute("title");
+});

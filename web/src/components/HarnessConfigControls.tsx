@@ -12,7 +12,7 @@ import {
 } from "@/components/ui/select";
 import { SMART_ROUTING_LABEL } from "@/lib/agentLabels";
 import { codexEffortLevelsForModel } from "@/lib/codexNativeModels";
-import { normalizeEffortLabel } from "@/lib/composerModelLabel";
+import { effortChoiceLabel } from "@/lib/composerModelLabel";
 import { MODEL_CATALOG_BROWSE_MIN, groupByModelCreator } from "@/lib/modelCreators";
 import type { NativeModelOption } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -187,7 +187,7 @@ export function nativeEffortOptions(
   const effortModel = model || modelOptions.find((option) => option.isDefault)?.id;
   return codexEffortLevelsForModel(modelOptions, effortModel).map((value) => ({
     value,
-    label: normalizeEffortLabel(value),
+    label: effortChoiceLabel(value),
   }));
 }
 

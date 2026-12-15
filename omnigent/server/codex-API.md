@@ -27,6 +27,14 @@ native backend stopped the mutation.
 All routes are valid only for sessions stamped with
 `omnigent.wrapper=codex-native-ui`.
 
+Goals and Persistent mode are separate. Omnigent's `/goal` always sets a
+thread goal through these routes; it does not switch the session to the
+`persistent` reasoning effort. From Codex 0.178 the TUI's `/goal` turns on
+Persistent mode where the model offers it, and new TUI chats start without goal
+tools when the provider's catalog offers Persistent mode. A goal set from Chat
+on such a thread may then go unused by the model; pick
+**Persistent (long-running)** as the effort instead.
+
 ```
 GET /v1/sessions/{session_id}/codex_goal
 ```

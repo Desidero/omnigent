@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from omnigent.errors import HarnessTransportClosedError
 from omnigent.inner.codex_executor import (
     _TURN_EVENT_WARN_SECONDS,
     CodexExecutor,
@@ -1438,6 +1439,94 @@ class TestCodexExecutor(unittest.TestCase):
         self.assertEqual(methods.count("thread/settings/update"), 4)
         self.assertEqual(methods.count("model/list"), 0 if configured_default else 2)
         self.assertIsNone(session._applied_effort)
+
+    def test_app_server_run_turn_gates_persistent_mode_on_the_model_catalog(self):
+        """Persistent mode applies only where Codex lists it; elsewhere the turn fails clearly."""
+
+        async def _t(model: str, *, catalog_error: Exception | None = None):
+            session = _CodexAppServerSession(
+                codex_path="/bin/echo", cwd="/tmp/workspace", env={}, tool_executor=None
+            )
+            session.start = AsyncMock()
+            session._proc = _FakeProcess()
+
+            async def request(method, params):
+                if method == "thread/start":
+                    return {"result": {"thread": {"id": "thread-1"}, "model": model}}
+                if method == "model/list":
+                    if catalog_error is not None:
+                        raise catalog_error
+                    return {
+                        "result": {
+                            "data": [
+                                {
+                                    "model": "gpt-6.3-astra",
+                                    "supportedReasoningEfforts": [
+                                        {"reasoningEffort": "high"},
+                                        {"reasoningEffort": "persistent"},
+                                    ],
+                                },
+                                {
+                                    "model": "gpt-6-sol",
+                                    "supportedReasoningEfforts": [{"reasoningEffort": "high"}],
+                                },
+                            ]
+                        }
+                    }
+                if method == "thread/settings/update":
+                    return {"result": {}}
+                turn = {"id": "turn-1"}
+                asyncio.get_running_loop().call_soon(
+                    session._events.put_nowait,
+                    {"method": "turn/completed", "params": {"turn": turn}},
+                )
+                return {"result": {"turn": turn}}
+
+            session._request = AsyncMock(side_effect=request)
+            events = [
+                event
+                async for event in session.run_turn(
+                    messages=[{"role": "user", "content": "keep going"}],
+                    tools=[],
+                    system_prompt="",
+                    model=model,
+                    cwd=".",
+                    sandbox="workspace-write",
+                    reasoning_effort="persistent",
+                )
+            ]
+            return session, events, [call.args for call in session._request.await_args_list]
+
+        # A gateway spelling of the model still matches its catalog row.
+        _, events, calls = _run(_t("databricks-gpt-6-3-astra"))
+        self.assertIn(
+            (
+                "thread/settings/update",
+                {"threadId": "thread-1", "effort": "persistent", "summary": "detailed"},
+            ),
+            calls,
+        )
+        self.assertFalse(any(isinstance(event, ExecutorError) for event in events))
+
+        for model, catalog_error, reason in (
+            ("gpt-6-sol", None, "not available for model 'gpt-6-sol'"),
+            ("gpt-unlisted", None, "lists no reasoning levels for 'gpt-unlisted'"),
+            ("gpt-6.3-astra", RuntimeError("down"), "Could not read the Codex model catalog"),
+        ):
+            with self.subTest(model=model, catalog_error=catalog_error):
+                session, events, calls = _run(_t(model, catalog_error=catalog_error))
+                self.assertEqual([type(event) for event in events], [ExecutorError])
+                self.assertIn(reason, events[0].message)
+                self.assertFalse(events[0].retryable)
+                methods = [method for method, _ in calls]
+                self.assertNotIn("thread/settings/update", methods)
+                self.assertNotIn("turn/start", methods)
+                # The refused fresh thread is dropped, so the next turn replays history.
+                self.assertIsNone(session.thread_id)
+
+        # A closed transport is left to the executor boundary, which recovers it.
+        with self.assertRaises(HarnessTransportClosedError):
+            _run(_t("gpt-6.3-astra", catalog_error=HarnessTransportClosedError("closed")))
 
     def test_app_server_run_turn_retries_failed_effort_reset(self):
         """Failed resets must not start with stale effort or mark Default applied."""

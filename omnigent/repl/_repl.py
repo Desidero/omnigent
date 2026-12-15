@@ -5168,7 +5168,17 @@ async def _cmd_theme(
     host.output(_build_preview(selected.name))
 
 
-_EFFORT_VALUES = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+_EFFORT_VALUES = (
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+)
 _EFFORT_CLEAR_ALIASES = {"default", "off", "reset"}
 
 
@@ -5235,7 +5245,7 @@ async def _cmd_effort(
             Text.from_markup(
                 "  [bold red]Invalid effort: "
                 f"{value} · expected none, minimal, low, medium, high, "
-                "xhigh, max, ultra, or default[/]"
+                "xhigh, max, ultra, persistent (Codex), or default[/]"
             )
         )
         return
