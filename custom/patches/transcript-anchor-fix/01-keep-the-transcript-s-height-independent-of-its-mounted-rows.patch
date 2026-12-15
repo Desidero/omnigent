@@ -1,0 +1,536 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Tue, 15 Dec 2026 12:54:21 +0000
+Subject: [PATCH] fix(web): keep the transcript's height independent of its
+ mounted rows
+
+On an iPhone the transcript could flip between two positions about 30
+times a second after Jump to latest, with nothing touching the screen.
+The end command wrote the DOM end while the window still held the rows
+for the old position; the scroll event moved the window on, which
+removes rows from its top and grows the row block's top margin by their
+height. React removes those rows before it updates the block's style,
+and something (not identified) laid out that in-between DOM, clamping
+the pane to its range, a whole window's worth of rows short of the end. Back
+there the window moved back, the controller pinned again, and so on:
+the captured trace shows scrollTop going 21036 -> 19344 (21036 minus
+the 1692px of rows that left) 42 times with no script write in between,
+and never moving on the way back. Native scroll anchoring does not fit:
+overflow-anchor is none on the pane itself, an anchor adjustment would
+undo itself on the final layout, and a 744px growth above the view
+earlier in the trace got no compensation.
+
+The row block now has a minimum height that reaches the virtualizer's
+total size, in place of the wrapper's bottom padding. Until its own
+style update lands, the block keeps the height it had, so neither the
+scroll range nor anything after the rows (the latest-turn spacer, cards
+below the list) depends on which rows are mounted, in any layout during
+the commit. Rows stay in flow, so a selection drag and a row that grew
+before its measure still behave as before.
+
+A row at the end that shrinks now keeps its height until the library
+measures it, and the library then moves a following pane up to the new
+end itself, before the browser lays the shrink out. The controller used
+to learn of such a shrink from its resize observer, which now reports it
+a frame late. So the library's writes go through a scrollToFn that tells
+the controller (virtualizerWrote): its scroll event is not the reader's
+move, and an upward write from the end of a following pane counts as a
+shrink at the end for the existing loop hold, as the observer's did.
+
+Tests: the scroll harness can lay the pane out each time a node leaves
+it (layoutOnRemoval, a worst case of that in-between layout) and fire
+scrollend. With both, Transcript.rangeChange.test.tsx replays the
+captured session's shape: Jump to latest from rest and from a fling's
+tail (on the iOS 26 and the iOS 27 core paths), with and without the
+trailing spacer, lands with one write and no flips (before: 43-69 flips
+in 60-90 frames, forever), and a reader wheeling up across a window
+change near the end moves by exactly their wheel (before, under the
+model: 423px more).
+
+Not upstream: fixes the transcript-chat-mode series, which is not
+upstream yet.
+
+Docs: none (fix)
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ .../chat/Transcript.rangeChange.test.tsx      | 184 ++++++++++++++++++
+ web/src/components/chat/Transcript.tsx        |  24 ++-
+ .../chat/Transcript.windowing.test.tsx        |   8 +-
+ .../components/chat/testing/scrollHarness.ts  |  31 ++-
+ .../chat/testing/transcriptHarness.tsx        |  12 +-
+ .../chat/transcriptFollow.scenarios.test.tsx  |  26 +++
+ web/src/components/chat/transcriptFollow.ts   |  35 +++-
+ 7 files changed, 303 insertions(+), 17 deletions(-)
+ create mode 100644 web/src/components/chat/Transcript.rangeChange.test.tsx
+
+diff --git a/web/src/components/chat/Transcript.rangeChange.test.tsx b/web/src/components/chat/Transcript.rangeChange.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..099ad4bc9dab47d963937885f65ce1b6d42804f3
+--- /dev/null
++++ b/web/src/components/chat/Transcript.rangeChange.test.tsx
+@@ -0,0 +1,184 @@
++// A commit that changes the mounted range: React removes the rows leaving the
++// window before it updates the row block's style, and on iOS a layout of that
++// in-between DOM clamped the pane to its range. Over the scroll harness, laying
++// out at each removal (`layoutOnRemoval`, a worst case) and firing `scrollend`,
++// with the real virtual-core.
++
++import { cleanup } from "@testing-library/react";
++import { afterEach, expect, it, vi } from "vitest";
++import type { Bubble } from "@/lib/renderItems";
++import type * as ChatBubblePartsModule from "./chatBubbleParts";
++import {
++  type MountedTranscript,
++  mountTranscript,
++  resetTranscriptHarness,
++} from "./testing/transcriptHarness";
++
++vi.mock("@tanstack/react-virtual", async (importOriginal) => importOriginal());
++vi.mock("./chatBubbleParts", async (importOriginal) => {
++  const original = await importOriginal<typeof ChatBubblePartsModule>();
++  return {
++    ...original,
++    BubbleView: ({ bubble }: { bubble: Bubble }) => (
++      <div data-testid={original.bubbleKey(bubble)} />
++    ),
++  };
++});
++
++vi.setConfig({ testTimeout: 60_000 });
++
++// The phone pane of the captured session: 874px, 68 rows, the last thirteen
++// 300-400px, so the six rows the window keeps above the view outweigh it.
++const VIEWPORT = 874;
++const COUNT = 68;
++const TAIL: Record<number, number> = {
++  55: 407, 56: 407, 57: 407, 58: 407, 59: 300, 60: 300, 61: 400,
++  62: 400, 63: 400, 64: 300, 65: 300, 66: 300, 67: 300,
++};
++
++let mounted: MountedTranscript | null = null;
++let conversation = 0;
++
++afterEach(() => {
++  cleanup();
++  resetTranscriptHarness(mounted);
++  mounted = null;
++});
++
++const user = (index: number): Bubble => ({
++  kind: "user",
++  itemId: `m-${index}`,
++  content: [{ type: "input_text", text: `message ${index}` }],
++});
++
++async function session({ ios, trailing }: { ios: boolean; trailing: boolean }) {
++  conversation += 1;
++  mounted = await mountTranscript(
++    {
++      bubbles: Array.from({ length: COUNT }, (_, index) => user(index)),
++      conversationId: `range-${conversation}`,
++      header: <div data-testid="hdr" />,
++      // The latest-turn spacer a short last reply leaves.
++      below: trailing ? <div data-testid="spacer" /> : undefined,
++    },
++    {
++      viewport: VIEWPORT,
++      ios,
++      layoutOnRemoval: true,
++      scrollEnd: true,
++      heightOf: (key) => {
++        if (key === "hdr") return 186;
++        if (key === "spacer") return 148;
++        if (!key.startsWith("user:m-")) return undefined;
++        return TAIL[Number(key.slice("user:m-".length))] ?? 280;
++      },
++    },
++  );
++  await mounted.settle();
++  return mounted;
++}
++
++/** scrollTop after each of `count` frames, and the pane's writes over them. */
++async function track(count: number) {
++  const { h, frames } = mounted!;
++  const before = h.writes().length;
++  const tops: number[] = [];
++  for (let frame = 0; frame < count; frame++) {
++    // oxlint-disable-next-line no-await-in-loop -- one frame after another
++    await frames();
++    tops.push(h.pane().scrollTop);
++  }
++  return { tops, writes: h.writes().length - before };
++}
++
++/** Frames where the pane goes back to where it was two frames earlier. */
++function flips(tops: number[]): number {
++  let count = 0;
++  for (let index = 2; index < tops.length; index++) {
++    const [a, b, c] = [tops[index - 2]!, tops[index - 1]!, tops[index]!];
++    if (Math.abs(a - b) > 1 && Math.abs(a - c) <= 1) count++;
++  }
++  return count;
++}
++
++const CASES = [
++  ["desktop", false, true],
++  ["ios", true, true],
++  ["ios, no trailing spacer", true, false],
++] as const;
++
++it.each(CASES)(
++  "a reader scrolling up across a range change moves by their scroll alone (%s)",
++  async (_name, ios, trailing) => {
++    const { h, follow } = await session({ ios, trailing });
++    expect(h.distance()).toBeLessThanOrEqual(1);
++    h.wheel(-1_700);
++    await mounted!.settle();
++    expect(follow().following).toBe(false);
++    expect(h.distance()).toBeCloseTo(1_700, 0);
++  },
++);
++
++it.each(CASES)(
++  "Jump to latest from rest, rows taller than the view leaving the window, lands once (%s)",
++  async (_name, ios, trailing) => {
++    const { h, follow } = await session({ ios, trailing });
++    h.wheel(-1_700);
++    await mounted!.settle();
++    // At rest: no finger, no fling, the gesture long over.
++    await mounted!.frames(30);
++    const atRest = firstMounted();
++    h.clearWrites();
++    follow().jumpToLatest();
++    const { tops, writes } = await track(60);
++    expect({ flips: flips(tops), distance: h.distance(), following: follow().following }).toEqual(
++      { flips: 0, distance: 0, following: true },
++    );
++    expect(writes).toBeLessThanOrEqual(2);
++    // The window moved on: rows left its top while the pane sat at the end.
++    expect(firstMounted()).toBeGreaterThan(atRest);
++  },
++);
++
++/** The first row the window mounts. */
++const firstMounted = () =>
++  Number(mounted!.h.pane().querySelector<HTMLElement>("[data-index]")!.dataset.index);
++
++it.each([
++  ["ios 26", false],
++  // WebKit with overflow-anchor (iOS 27): core stops the fling before it writes.
++  ["ios 27", true],
++])("Jump to latest during a fling's tail, across a range change, lands once (%s)", async (_name, ios27) => {
++  if (ios27) {
++    const real = globalThis.CSS;
++    vi.stubGlobal("CSS", {
++      ...real,
++      escape: real.escape,
++      supports: (text: string) => text.replace(/\s/g, "") === "overflow-anchor:auto",
++    });
++  }
++  const { h, follow } = await session({ ios: true, trailing: true });
++  const atEnd = firstMounted();
++  h.touchDown(800);
++  h.touchMove(500);
++  await mounted!.frames();
++  h.touchMove(100);
++  h.touchUp();
++  // The tail: the pane keeps moving up, slower each frame.
++  for (const step of [400, 300, 200, 120, 60, 30, 8, 4]) {
++    h.readerScrollsTo(h.pane().scrollTop - step);
++    // oxlint-disable-next-line no-await-in-loop -- one frame after another
++    await mounted!.frames();
++  }
++  expect(follow().following).toBe(false);
++  expect(firstMounted()).toBeLessThan(atEnd);
++  h.clearWrites();
++  follow().jumpToLatest();
++  const { tops } = await track(90);
++  expect({ flips: flips(tops), distance: h.distance(), following: follow().following }).toEqual({
++    flips: 0,
++    distance: 0,
++    following: true,
++  });
++  expect(firstMounted()).toBe(atEnd);
++});
+diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
+index 27c4b5c4a7b95ad81663b12131da128c80337df7..e94d8f3997e3f3cffe6b036afbc1a1448a717ff6 100644
+--- a/web/src/components/chat/Transcript.tsx
++++ b/web/src/components/chat/Transcript.tsx
+@@ -12,6 +12,7 @@ import { createPortal, flushSync } from "react-dom";
+ import {
+   type VirtualItem,
+   type Virtualizer,
++  elementScroll,
+   measureElement,
+   useVirtualizer,
+ } from "@tanstack/react-virtual";
+@@ -1221,6 +1222,11 @@ export function VirtualBubbleList({
+     // The follow gate, read live: the controller also pushes each change at once.
+     // While open, a row resizing at the end keeps the end.
+     scrollEndThreshold: endThreshold(follow ? gateOpen(follow.getState()) : false),
++    // The library's own writes (end pins, size corrections) are not the reader's moves.
++    scrollToFn: (offset, options, instance) => {
++      elementScroll(offset, options, instance);
++      followRef.current?.virtualizerWrote();
++    },
+     // Unrounded, unlike the library default: in-flow rows sit at their exact
+     // heights, so rounded sizes would drift each row off its virtual offset.
+     measureElement: (element, entry, instance) => {
+@@ -1548,19 +1554,21 @@ export function VirtualBubbleList({
+   // Rows stay in flow (the browser resolves a drag ending beside out-of-flow
+   // rows to the start of the list). The header fills paddingStart; the rows'
+   // offset is a margin, not padding, because under an iOS hold the first row's
+-  // start can fall below paddingStart.
++  // start can fall below paddingStart. The block's minimum height reaches the
++  // total size, so nothing after it depends on which rows are mounted: React
++  // removes rows that leave the window before it updates the block's style,
++  // and on iOS a layout of that in-between DOM clamped the pane to its range.
+   const firstItem = virtualItems[0];
+-  const lastItem = virtualItems.at(-1);
+   return (
+-    <div
+-      ref={wrapperRef}
+-      className="flex w-full flex-col"
+-      style={{ paddingBottom: lastItem ? Math.max(0, totalSize - lastItem.end) : 0 }}
+-    >
++    <div ref={wrapperRef} className="flex w-full flex-col">
+       {headerBlock}
+       <div
+         className="flex w-full flex-col"
+-        style={{ rowGap: ROW_GAP_PX, marginTop: firstItem ? firstItem.start - paddingStart : 0 }}
++        style={{
++          rowGap: ROW_GAP_PX,
++          marginTop: firstItem ? firstItem.start - paddingStart : 0,
++          minHeight: firstItem ? Math.max(0, totalSize - firstItem.start) : 0,
++        }}
+       >
+         {virtualItems.map((item) => {
+           const bubble = bubbles[item.index];
+diff --git a/web/src/components/chat/Transcript.windowing.test.tsx b/web/src/components/chat/Transcript.windowing.test.tsx
+index d78688a40685cbb0738b969142d07d7f93b9f687..fa382236692b2a6f5d7c3d808e8ab8ea35003242 100644
+--- a/web/src/components/chat/Transcript.windowing.test.tsx
++++ b/web/src/components/chat/Transcript.windowing.test.tsx
+@@ -57,12 +57,14 @@ function makeScroller() {
+         // The list: an empty header, then the mounted rows at their offset.
+         const rows = wrapper.querySelector<HTMLElement>("[data-bubble-key]")?.parentElement;
+         const count = wrapper.querySelectorAll("[data-bubble-key]").length;
++        // The row block reaches the total size through its minimum height.
+         return Math.max(
+           viewport,
+           parseFloat(rows?.style.marginTop || "0") +
+-            parseFloat(wrapper.style.paddingBottom || "0") +
+-            count * rowHeight +
+-            Math.max(0, count - 1) * gap,
++            Math.max(
++              parseFloat(rows?.style.minHeight || "0"),
++              count * rowHeight + Math.max(0, count - 1) * gap,
++            ),
+         );
+       },
+     },
+diff --git a/web/src/components/chat/testing/scrollHarness.ts b/web/src/components/chat/testing/scrollHarness.ts
+index ff5818b501715ca1c820ae0f36effcd15435b865..d4fe77241d5b6ec4ff92bf974dca5c692e5fcf85 100644
+--- a/web/src/components/chat/testing/scrollHarness.ts
++++ b/web/src/components/chat/testing/scrollHarness.ts
+@@ -27,6 +27,14 @@ export interface ScrollHarnessOptions {
+   isPane?: (element: HTMLElement) => boolean;
+   /** Report as iOS WebKit, and count a script write while a finger is down as a failure. */
+   ios?: boolean;
++  /**
++   * Lay the pane out each time a node leaves it: the scroll position is clamped
++   * to the range of the DOM as it stands then, before the rest of the commit's
++   * changes apply. A worst case of the in-between layout an iOS trace showed.
++   */
++  layoutOnRemoval?: boolean;
++  /** Fire `scrollend` once a frame passes with no scroll after one that scrolled. */
++  scrollEnd?: boolean;
+ }
+ 
+ export interface ScrollWrite {
+@@ -159,6 +167,7 @@ export function createScrollHarness(options: ScrollHarnessOptions): ScrollHarnes
+   let viewport = options.viewport;
+   let top = 0;
+   let scrollQueued = false;
++  let scrollEndDue = false;
+   let touching = false;
+   let touchY = 0;
+   let bounceBy = 0;
+@@ -213,7 +222,7 @@ export function createScrollHarness(options: ScrollHarnessOptions): ScrollHarnes
+       height += px(child.style.marginTop) + childHeight + px(child.style.marginBottom);
+       count++;
+     }
+-    return height + px(style.rowGap) * Math.max(0, count - 1);
++    return Math.max(px(style.minHeight), height + px(style.rowGap) * Math.max(0, count - 1));
+   };
+ 
+   /** Top of an element inside the pane's content, from the top of the scrolled content. */
+@@ -369,6 +378,16 @@ export function createScrollHarness(options: ScrollHarnessOptions): ScrollHarnes
+     },
+   });
+ 
++  const realRemoveChild = Node.prototype.removeChild;
++  if (options.layoutOnRemoval) {
++    Node.prototype.removeChild = function <T extends Node>(this: Node, child: T): T {
++      const inside = this instanceof Element && inPane(this);
++      const removed = realRemoveChild.call(this, child) as T;
++      if (inside) clampTop();
++      return removed;
++    };
++  }
++
+   vi.stubGlobal("ResizeObserver", HarnessResizeObserver);
+   vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+     const id = nextFrameId++;
+@@ -389,8 +408,15 @@ export function createScrollHarness(options: ScrollHarnessOptions): ScrollHarnes
+     dispatchScroll() {
+       act(() => {
+         clampTop();
+-        if (!scrollQueued) return;
++        if (!scrollQueued) {
++          if (scrollEndDue && options.scrollEnd) {
++            scrollEndDue = false;
++            pane().dispatchEvent(new Event("scrollend"));
++          }
++          return;
++        }
+         scrollQueued = false;
++        scrollEndDue = !touching;
+         fireEvent.scroll(pane());
+       });
+     },
+@@ -543,6 +569,7 @@ export function createScrollHarness(options: ScrollHarnessOptions): ScrollHarnes
+         if (descriptor) Object.defineProperty(proto, name, descriptor);
+         else Reflect.deleteProperty(proto, name);
+       }
++      Node.prototype.removeChild = realRemoveChild;
+       for (const observer of [...HarnessResizeObserver.all]) observer.disconnect();
+       vi.unstubAllGlobals();
+       vi.restoreAllMocks();
+diff --git a/web/src/components/chat/testing/transcriptHarness.tsx b/web/src/components/chat/testing/transcriptHarness.tsx
+index e87c04b457814eb7a80462a858a24fcbefea86d7..5bbdd0bcbd4b069e36162d499a203a6c5d2cc276 100644
+--- a/web/src/components/chat/testing/transcriptHarness.tsx
++++ b/web/src/components/chat/testing/transcriptHarness.tsx
+@@ -87,10 +87,18 @@ export async function mountTranscript(
+     viewport,
+     heightOf,
+     ios = false,
+-  }: { viewport: number; heightOf: (key: string) => number | undefined; ios?: boolean },
++    layoutOnRemoval = false,
++    scrollEnd = false,
++  }: {
++    viewport: number;
++    heightOf: (key: string) => number | undefined;
++    ios?: boolean;
++    layoutOnRemoval?: boolean;
++    scrollEnd?: boolean;
++  },
+ ): Promise<MountedTranscript> {
+   useChatStore.setState({ conversationId: view.conversationId });
+-  const h = createScrollHarness({ viewport, ios, heightOf });
++  const h = createScrollHarness({ viewport, ios, heightOf, layoutOnRemoval, scrollEnd });
+   const rendered = render(<Chat view={view} />);
+   const frames = async (count = 1) => {
+     for (let frame = 0; frame < count; frame++) {
+diff --git a/web/src/components/chat/transcriptFollow.scenarios.test.tsx b/web/src/components/chat/transcriptFollow.scenarios.test.tsx
+index 5b0ccf993764e8b2792ef56028af59446d6039cf..d2e00dd5153f8304d3d04e02af4c43e2159db7bf 100644
+--- a/web/src/components/chat/transcriptFollow.scenarios.test.tsx
++++ b/web/src/components/chat/transcriptFollow.scenarios.test.tsx
+@@ -267,6 +267,32 @@ describe("following", () => {
+     atEnd();
+   });
+ 
++  it("counts a shrink the virtualizer wrote ahead of its layout once, across another resize report", () => {
++    const { h, follow, grow } = mount([
++      ["a", 3_000],
++      ["tail", 300],
++    ]);
++    const controller = follow() as unknown as { onResize: () => void };
++    for (let round = 0; round < 2; round++) {
++      // The virtualizer moves the pane up to the shrunk end before the shrink is laid out.
++      act(() => {
++        h.pane().scrollTop -= 100;
++        follow().virtualizerWrote();
++      });
++      h.dispatchScroll();
++      // A report whose sizes leave the range as it was (a width change).
++      act(() => controller.onResize());
++      grow("tail", 200);
++      h.deliverResize();
++      h.frame(2);
++      grow("tail", 300);
++      h.frame(3);
++    }
++    expect(follow().getState().looping).toBe(false);
++    expect(follow().following).toBe(true);
++    atEnd();
++  });
++
+   it("follows a block at the end that flickers three times quickly, once it stays", async () => {
+     const { h, follow, show } = mount([
+       ["a", 3_000],
+diff --git a/web/src/components/chat/transcriptFollow.ts b/web/src/components/chat/transcriptFollow.ts
+index 3be79c474b4f3901cd1f4af311b15481cd0f5877..45b86b38691a7b885b9d53ae77d5a51a37e600d5 100644
+--- a/web/src/components/chat/transcriptFollow.ts
++++ b/web/src/components/chat/transcriptFollow.ts
+@@ -218,6 +218,8 @@ export class TranscriptFollow {
+   private retriedAt = 0;
+   private loopTimer: ReturnType<typeof setTimeout> | null = null;
+   private undonePins = 0;
++  /** The end a virtualizer write moved a following pane up to, before the shrink was laid out. */
++  private shrinkWritten: number | null = null;
+   /** The scroll range at the previous resize. */
+   private resizedRange = 0;
+ 
+@@ -264,6 +266,31 @@ export class TranscriptFollow {
+   /** A message or command was sent: follow its reply, before its row renders. */
+   onSend = (): void => this.jumpToLatest();
+ 
++  /**
++   * The virtualizer wrote the pane's position: its scroll event is not the
++   * reader's move. Moving a following pane up from the end, it follows content
++   * that shrank there before the browser lays the shrink out, which is the
++   * shrink the resize observer would otherwise report: count it the same way,
++   * unless the layout already shows the shrink (the observer counted it).
++   */
++  virtualizerWrote = (): void => {
++    const el = this.el;
++    if (!el) return;
++    const top = el.scrollTop;
++    const from = this.state.lastTop;
++    const range = this.range();
++    if (
++      this.state.following &&
++      top < from - 0.5 &&
++      top < range - 0.5 &&
++      from >= range - AT_END_PX
++    ) {
++      this.noteUndonePin(from, top);
++      this.shrinkWritten = top;
++    }
++    this.dispatch({ type: "wrote", top });
++  };
++
+   /** Stop following before the app moves the reader somewhere else. */
+   detach = (): void => {
+     this.dispatch({ type: "detach" });
+@@ -523,12 +550,16 @@ export class TranscriptFollow {
+   private onResize(): void {
+     const el = this.el;
+     const range = this.range();
+-    // The content shrank under the pane at its end and took the end with it.
++    // The content shrank under the pane at its end and took the end with it,
++    // unless the virtualizer's write already counted this shrink.
++    const written = this.shrinkWritten;
++    if (Math.abs(range - this.resizedRange) > 0.5) this.shrinkWritten = null;
+     if (
+       el &&
+       this.state.following &&
+       range < this.resizedRange - 0.5 &&
+-      el.scrollTop >= range - AT_END_PX
++      el.scrollTop >= range - AT_END_PX &&
++      !(written !== null && Math.abs(range - written) <= AT_END_PX)
+     )
+       this.noteUndonePin(this.resizedRange, range);
+     this.resizedRange = range;
