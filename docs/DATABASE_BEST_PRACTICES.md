@@ -102,6 +102,13 @@ Returning few rows with `LIMIT` does not bound an otherwise unbounded scan.
   supported and needed to preserve the bound. A covering index for the filters
   and ordering is the starting point; verify the actual plan and residual
   filters rather than assuming the index guarantees bounded work.
+- SQLite orders joins from `sqlite_stat1`, which it never writes by itself,
+  and a connection reads it only when it opens. The server refreshes it at
+  startup and hourly (`omnigent/db/sqlite_statistics.py`): `PRAGMA
+  optimize=0x10002`, or a sampled `ANALYZE` before SQLite 3.46; pooled
+  connections reopen when the statistics change. A SQLite plan check should
+  state whether it runs with statistics; to repair a database by hand, run
+  `ANALYZE;` on it once and restart the processes that use it.
 
 ## Deletion, normalization, and vertical splits
 
