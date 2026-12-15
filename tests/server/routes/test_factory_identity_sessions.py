@@ -8124,6 +8124,7 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
         "remote",
         "unbound",
         "connected-host",
+        "role-sandbox",
     ],
 )
 async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
@@ -8173,7 +8174,7 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     monkeypatch.setattr(routes_core, "_run_managed_launch", record_launch)
     repository = {"url": "https://git.example.com/team/app.git", "branch": "main"}
     config: dict[str, Any] = {"agent_id": PROJECT_AGENT_ID, "repository": repository}
-    if placement not in {"connected-host", "move-failed"}:
+    if placement not in {"connected-host", "move-failed", "role-sandbox"}:
         config.update(host_id="__sandbox__", sandbox_provider="daytona")
     else:
         config.update(host_id=_online_host(app, monkeypatch), workspace="/work/app")
@@ -8315,7 +8316,17 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
         assert identities.get_identity(pid, LEAD_IDENTITY_UUID).active_session_id is None
         return
 
-    started = await _start(client, pid, "orchestrator", headers)
+    role = "orchestrator"
+    if placement == "role-sandbox":
+        # A role whose own host is the sandbox choice gets one in a connected-host project.
+        added = await client.post(
+            f"/v1/projects/{pid}/identities",
+            json={"name": "Sandboxed", "session_overrides": {"host_id": "__sandbox__"}},
+            headers=HEADERS,
+        )
+        assert added.status_code == 200, added.text
+        role = added.json()["id"]
+    started = await _start(client, pid, role, headers)
     assert started.status_code == 200, started.text
     session_id = started.json()["session_id"]
     if placement == "shared-lost-bind":
@@ -8368,12 +8379,15 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
         assert [(repo.url, repo.branch) for repo in launch["repos"]] == [
             tuple(repository.values())
         ]
-        assert launch["provider"] == "daytona"
+        assert launch["provider"] == (None if placement == "role-sandbox" else "daytona")
         if OMNIGENT_SLICE_KEY_HEADER in headers:
             assert launch["host_id"]
             assert launch["host_id"] != slice_key
         else:
             assert launch["host_id"] is None
+        # The sandbox binds its host and workspace once it is up, never the project's.
+        session = store.get_conversation(session_id)
+        assert session is not None and (session.host_id, session.workspace) == (None, None)
     else:
         assert launches == []
 
