@@ -273,6 +273,8 @@ the header menu), and each place is a separate entry point.
   picked with **Browse…**, before the role saves; changing the host clears the
   folder, and the two refresh together. This lets the Lead run on a connected host while
   the other roles run in sandboxes. The choice applies from the role's next session.
+  A role set to the sandbox starts each session in a new sandbox, with the project's
+  saved repository if it has one, and none of its host, folder or worktree, whatever host the project uses.
   With beta available, a selected role other than the Lead also shows its own KPI
   values over the last seven completed days, or says it has none yet.
   Under **Routing**, **Receives routed events** picks the router, and under

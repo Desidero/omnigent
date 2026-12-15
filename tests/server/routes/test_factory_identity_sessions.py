@@ -5513,7 +5513,9 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
 
 # Guards that a sandbox project's role launches its own sandbox; missed because role starts
 # build their create fields apart from the project create that already does this.
-@pytest.mark.parametrize("placement", ["sandbox", "sharded-sandbox", "connected-host"])
+@pytest.mark.parametrize(
+    "placement", ["sandbox", "sharded-sandbox", "connected-host", "role-sandbox"]
+)
 async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     client_for: Any, monkeypatch: pytest.MonkeyPatch, placement: str
 ) -> None:
@@ -5538,7 +5540,7 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     monkeypatch.setattr(routes_core, "_run_managed_launch", record_launch)
     repository = {"url": "https://git.example.com/team/app.git", "branch": "main"}
     config: dict[str, Any] = {"agent_id": PROJECT_AGENT_ID, "repository": repository}
-    if placement != "connected-host":
+    if placement in ("sandbox", "sharded-sandbox"):
         config.update(host_id="__sandbox__", sandbox_provider="daytona")
     else:
         config.update(host_id=_online_host(app, monkeypatch), workspace="/work/app")
@@ -5549,18 +5551,29 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
         f"/v1/projects/{pid}/factory", json={"enabled": True}, headers=HEADERS
     )
     assert enabled.status_code == 200, enabled.text
-    started = await _start(client, pid, "orchestrator")
+    role = "orchestrator"
+    if placement == "role-sandbox":
+        # A role whose own host is the sandbox choice gets one in a connected-host project.
+        created = await client.post(
+            f"/v1/projects/{pid}/identities",
+            json={"name": "Sandboxed", "session_overrides": {"host_id": "__sandbox__"}},
+            headers=HEADERS,
+        )
+        assert created.status_code == 200, created.text
+        role = created.json()["id"]
+    started = await _start(client, pid, role)
     assert started.status_code == 200, started.text
-    if placement != "connected-host":
-        await poll_until_async(lambda: launches, timeout_s=5)
-        (launch,) = launches
-        assert [(repo.url, repo.branch) for repo in launch["repos"]] == [
-            tuple(repository.values())
-        ]
-        assert launch["provider"] == "daytona"
-        assert launch["host_id"] is None
-    else:
+    if placement == "connected-host":
         assert launches == []
+        return
+    await poll_until_async(lambda: launches, timeout_s=5)
+    (launch,) = launches
+    assert [(repo.url, repo.branch) for repo in launch["repos"]] == [tuple(repository.values())]
+    assert launch["provider"] == (None if placement == "role-sandbox" else "daytona")
+    assert launch["host_id"] is None
+    session = app.state.factory.conversation_store.get_conversation(started.json()["session_id"])
+    # The sandbox binds its host and workspace once it is up, never the project's.
+    assert session is not None and (session.host_id, session.workspace) == (None, None)
 
 
 async def _filed_session(client: httpx.AsyncClient, project_id: str, **fields: Any) -> str:
