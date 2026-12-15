@@ -1,7 +1,7 @@
 # subscription-accounts
 
 Needs: claude-config-dir
-Covers: 28f30813885e5272
+Covers: 998729114160ee5f
 
 Several Claude or Codex subscription accounts on one host: pick the account a
 new session runs on, give a project a default account, switch a running Claude
@@ -26,7 +26,7 @@ session to another account, keep Claude token accounts that share one
 - A session created with `provider_override` (stored and returned on the session, carried on forks that keep model settings) runs on that provider of its host and never on a fallback: the API rejects the choice where the host cannot apply it or the agent pins another credential in `executor.auth`, and the launch fails, naming the account, when the provider is unknown, cannot serve the harness, is not signed in, or the launch env would start Claude on another login directory or token.
 - `GET /v1/hosts/{host_id}/providers?harness=...` returns names, labels, the default, signed-in state and an opaque `switch_group`, never credentials or directory paths; the web **Account** section is hidden with one choice, and a project's default account falls back to the host default with a visible reason.
 - `POST /v1/sessions/{id}/provider` (owner only, Claude harnesses only) saves the provider and restarts the runner at once when every session on it is idle, otherwise when their turns end; it refuses a target that is not configured, not signed in, or in another `switch_group`.
-- A sub-agent in the same provider family on the same host inherits its parent's provider; `sys_session_create` with `provider` (with `agent_id` only; `sys_list_models` lists the choices under `host_providers`) keeps the child on the parent's runner when that runner already uses the provider and otherwise gives it its own runner on the same host and workspace; the server relays such a child's status edges to its parent's runner, so a message to it is acknowledged when it starts (no false "no start acknowledgment" after three minutes), and its one result per message reaches the parent's inbox and wakes the parent.
+- A sub-agent in the same provider family on the same host inherits its parent's provider; `sys_session_create` with `provider` (with `agent_id` only; `sys_list_models` lists the choices under `host_providers`) keeps the child on the parent's runner when that runner already uses the provider and otherwise gives it its own runner on the same host and workspace; the server relays such a child's status edges to its parent's runner, so a message to it is acknowledged when it starts (no false "no start acknowledgment" after three minutes), its one result per message reaches the parent's inbox and wakes the parent, and a confirmed stop reports it cancelled.
 - Smart Routing never treats a session on its own account (`provider_override`, or a child whose account differs from its parent's) as gateway-backed: the workspace router and the static gateway model table stay out, and the built-in judge answers from the catalog that session's own runner resolved (a native create on a chosen account routes on its first prompt instead). Sessions without an override are routed as before.
 
 ## Key code

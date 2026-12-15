@@ -39,20 +39,21 @@ A child in its own runner reports to its parent like any child. The
 dispatch its first message registers, the parent's inbox and its wake live
 in the parent's runner, while the child's status edges reach the child's
 own runner. The server therefore relays them to the parent's runner as
-well (omnigent/server/child_status_relay.py): a native forwarder's edges
-as they arrive, a terminal one with its outcome decided by the server's
-sub-agent return rule (the parent's runner does not host the pane and
-cannot tell a Claude lull from a turn end), and, for a turn its runner
-runs itself, the runner stream's start and end, as a co-located runner
-would settle them. The parent's runner answers for delivery of a terminal
-edge, so the forwarder retries until the result lands. Without the relay
-the launch reaper reported every message to such a child as failed after
+well (omnigent/server/child_status_relay.py): a forwarder's edges as they
+arrive, a terminal one with its outcome decided by the server's sub-agent
+return rule (the parent's runner does not host the pane and cannot tell a
+Claude lull from a turn end); from the child runner's stream, a busy edge
+once per turn (a Claude pane's start comes only from there) and the end
+of a turn the runner runs itself, with that turn's own output; and the
+outcomes the server settles, a confirmed stop and a boot failure. The
+parent's runner answers for delivery of a forwarded end, so the forwarder
+retries until it lands; when that runner is away the server retries
+instead, so the child's forwarder keeps moving. Without the relay the
+launch reaper reported every message to such a child as failed after
 three minutes ("no start acknowledgment"), a send to the idle child was
 refused as "still starting", and the real result surfaced only when
-restart recovery found it hours later. The child's runner still
-acknowledges the edge it cannot deliver, instead of making the forwarder
-retry. Known limit: a parent that interrupts such a child is not told
-the turn was cancelled.
+restart recovery found it hours later. Known limit: an interrupt that
+leaves the child's process running is not reported as cancelled.
 
 Smart Routing decides which router may answer from the gateway backing a
 host reports, and a host reports it for its default provider only. A
@@ -87,37 +88,37 @@ Signed-off-by: Desidero <desidero@gmail.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 (cherry picked from commit f72a7ba03eae839f9dff878bfa34669902c32daf)
 ---
- docs/providers.md                             |  38 +++
+ docs/providers.md                             |  41 ++
  feature-map/native-harnesses.md               |  12 +
- omnigent/onboarding/subscription_accounts.py  |  35 +++
+ omnigent/onboarding/subscription_accounts.py  |  35 ++
  omnigent/runner/app.py                        |   8 +-
- omnigent/runner/child_account.py              | 130 ++++++++
- omnigent/runner/tool_dispatch.py              | 204 +++++++++++--
- omnigent/server/child_status_relay.py         | 282 ++++++++++++++++++
- .../server/routes/_sessions/orchestration.py  | 152 +++++++++-
- .../server/routes/sessions/routes_events.py   |  24 ++
+ omnigent/runner/child_account.py              | 130 ++++++
+ omnigent/runner/tool_dispatch.py              | 204 ++++++++-
+ omnigent/server/child_status_relay.py         | 402 ++++++++++++++++++
+ .../server/routes/_sessions/orchestration.py  | 165 ++++++-
+ .../server/routes/sessions/routes_events.py   |  30 ++
  omnigent/server/schemas.py                    |   3 +-
- omnigent/tools/builtins/list_models.py        |  41 ++-
- omnigent/tools/builtins/spawn.py              |  19 ++
- .../onboarding/test_subscription_accounts.py  |  61 ++++
- .../test_native_subagent_inbox_delivery.py    |  83 ++++++
- tests/runner/test_runner_dispatch.py          | 224 +++++++++++++-
- .../integration/test_routing_integration.py   | 246 ++++++++++++++-
- .../integration/test_session_host_launch.py   | 127 ++++++++
- .../test_native_smart_routing_create.py       |  84 ++++++
+ omnigent/tools/builtins/list_models.py        |  41 +-
+ omnigent/tools/builtins/spawn.py              |  19 +
+ .../onboarding/test_subscription_accounts.py  |  61 +++
+ .../test_native_subagent_inbox_delivery.py    |  83 ++++
+ tests/runner/test_runner_dispatch.py          | 224 +++++++++-
+ .../integration/test_routing_integration.py   | 246 ++++++++++-
+ .../integration/test_session_host_launch.py   | 130 ++++++
+ .../test_native_smart_routing_create.py       |  84 ++++
  .../test_subagent_status_forward_recovery.py  |  33 ++
- tests/server/test_child_status_relay.py       | 228 ++++++++++++++
- tests/tools/builtins/test_list_models.py      |  42 +++
- 21 files changed, 2035 insertions(+), 41 deletions(-)
+ tests/server/test_child_status_relay.py       | 325 ++++++++++++++
+ tests/tools/builtins/test_list_models.py      |  42 ++
+ 21 files changed, 2276 insertions(+), 42 deletions(-)
  create mode 100644 omnigent/runner/child_account.py
  create mode 100644 omnigent/server/child_status_relay.py
  create mode 100644 tests/server/test_child_status_relay.py
 
 diff --git a/docs/providers.md b/docs/providers.md
-index aab5b61f7e379140766ee392e6d102f962c91914..a84ec25292fff857c5ffa17809b2ee5c38d92b81 100644
+index aab5b61f7e379140766ee392e6d102f962c91914..bd902040b0d0a031a9589c1f24be974d38843066 100644
 --- a/docs/providers.md
 +++ b/docs/providers.md
-@@ -130,6 +130,44 @@ How the choice applies:
+@@ -130,6 +130,47 @@ How the choice applies:
    choice for it.
  - Only sessions on a connected host can choose. Managed sandboxes use their
    deployment's inference settings.
@@ -156,9 +157,12 @@ index aab5b61f7e379140766ee392e6d102f962c91914..a84ec25292fff857c5ffa17809b2ee5c
 +A child on an account other than the one its parent's runner uses gets its own
 +runner on the same host and workspace. The server relays its status to the
 +parent's runner, so the parent sees it start, gets its result in its inbox and
-+is woken, once per message, like for any child. Known limit: a parent that
-+interrupts such a child (`sys_cancel_task`) is not told the turn was
-+cancelled; check the child with `sys_session_get_info`.
++is woken, once per message, like for any child; a confirmed stop of the child
++(`sys_cancel_task` on a Claude child) reports it cancelled. Known limit: after
++an interrupt that leaves the child's process running (Esc in its terminal, or
++interrupting it from the web UI), a Claude child's parent hears nothing until
++the child's next turn ends, and a Codex child's interrupted turn is reported as
++completed with its partial output.
  
  ## Switching a running session
  
@@ -647,10 +651,10 @@ index 66be53a674e8f649bee9dcbe7c0afe679d815193..e426d37db78fa738b7bb9d6ca757f1f2
      *,
 diff --git a/omnigent/server/child_status_relay.py b/omnigent/server/child_status_relay.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..34e58f0935ef4915c607effa54ab3e08ad6aa1fa
+index 0000000000000000000000000000000000000000..7f8f56b29a5371a7d05cfe7464b12c72503ed338
 --- /dev/null
 +++ b/omnigent/server/child_status_relay.py
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,402 @@
 +"""Relay the status of a child on another account to its parent's runner.
 +
 +A ``sys_session_create`` child started on another account runs in its own
@@ -680,6 +684,9 @@ index 0000000000000000000000000000000000000000..34e58f0935ef4915c607effa54ab3e08
 +_logger = logging.getLogger(__name__)
 +
 +_RELAY_TIMEOUT_S = 5.0
++# Waits before each retry of a turn's end the parent's runner did not take.
++_TERMINAL_RETRY_DELAYS_S = (1.0, 4.0, 15.0, 60.0)
++_retry_tasks: set[asyncio.Task[None]] = set()
 +
 +
 +def runs_in_own_account_runner(child: Conversation) -> bool:
@@ -756,8 +763,9 @@ index 0000000000000000000000000000000000000000..34e58f0935ef4915c607effa54ab3e08
 +) -> dict[str, Any] | None:
 +    """A runner-stream status edge of the child, as the parent's runner should act on it.
 +
-+    The same rules as a co-located child: a turn the runner runs itself (an
-+    SDK harness) starts on ``running`` and ends with the runner's outcome; a
++    The same rules as a co-located child: any busy edge acknowledges the
++    start (a Claude pane's comes only from its activity watcher); a turn the
++    runner runs itself (an SDK harness) ends with the runner's outcome; a
 +    native turn's end comes from its forwarder instead, so only a failed or
 +    cancelled prompt delivery (a runner response that ended) is relayed for it.
 +
@@ -772,8 +780,8 @@ index 0000000000000000000000000000000000000000..34e58f0935ef4915c607effa54ab3e08
 +    """
 +    status = event.get("status")
 +    native = is_native_harness(harness)
-+    if status == "running":
-+        return None if native else {"status": "running"}
++    if status in ("running", "waiting") and turn_end is None:
++        return {"status": status}
 +    if status == "failed" and (turn_end is not None or not native):
 +        # A native pane's own failed status is a UI signal; its delivery's end is not.
 +        outcome = "failed"
@@ -818,7 +826,18 @@ index 0000000000000000000000000000000000000000..34e58f0935ef4915c607effa54ab3e08
 +        _RunnerForwardResult,
 +    )
 +
-+    client = await _get_runner_client(parent.id, runner_router)
++    try:
++        client = await _get_runner_client(parent.id, runner_router)
++    except Exception:
++        # A relay never fails the child's own status report.
++        _logger.warning(
++            "No runner to relay a child's status to: child=%s parent=%s",
++            child.id,
++            parent.id,
++            exc_info=True,
++            extra={"session_id": child.id},
++        )
++        return None
 +    if client is None:
 +        return None
 +    try:
@@ -849,6 +868,85 @@ index 0000000000000000000000000000000000000000..34e58f0935ef4915c607effa54ab3e08
 +    return _RunnerForwardResult(status_code=response.status_code, body=response.text)
 +
 +
++def _delivered(result: _RunnerForwardResult | None) -> bool:
++    return result is not None and result.status_code < 500
++
++
++async def relay_outcome_to_parent(
++    child: Conversation,
++    conversation_store: ConversationStore,
++    runner_router: Any,
++    data: dict[str, Any],
++) -> None:
++    """Relay an outcome the server itself settled (a boot failure, a confirmed stop).
++
++    :param child: The child session.
++    :param conversation_store: Store used to read the parent's binding.
++    :param runner_router: The server's runner router, or ``None`` in-process.
++    :param data: ``external_session_status`` data with its ``turn_outcome``.
++    """
++    parent = await parent_on_another_runner(child, conversation_store)
++    if parent is not None:
++        await _relay_turn_end(child, parent, data, runner_router)
++
++
++async def relay_forwarded_edge(
++    child: Conversation,
++    parent: Conversation,
++    data: dict[str, Any],
++    harness: str | None,
++    runner_router: Any,
++) -> _RunnerForwardResult | None:
++    """Relay a forwarder's status edge to the parent's runner.
++
++    :param child: The child the edge is about.
++    :param parent: Its parent, on another runner.
++    :param data: The edge's ``external_session_status`` data.
++    :param harness: The child's harness, e.g. ``"claude-native"``.
++    :param runner_router: The server's runner router, or ``None`` in-process.
++    :returns: The parent's runner's answer to a turn's end, which the
++        forwarder's retry follows; ``None`` when the child's runner's answer
++        stands (a start, an edge with no outcome, or a parent's runner that
++        is away, to which the end is retried from here instead).
++    """
++    relayed = forwarded_status_for_parent(data, harness)
++    if relayed is None:
++        return None
++    result = await relay_to_parent_runner(child, parent, relayed, runner_router)
++    if relayed["status"] not in ("idle", "failed"):
++        return None
++    if result is None:
++        _retry_in_background(child, parent, relayed, runner_router)
++    return result
++
++
++async def _relay_turn_end(
++    child: Conversation, parent: Conversation, data: dict[str, Any], runner_router: Any
++) -> None:
++    """Relay a turn's end, retrying in the background until the parent's runner takes it."""
++    if not _delivered(await relay_to_parent_runner(child, parent, data, runner_router)):
++        _retry_in_background(child, parent, data, runner_router)
++
++
++def _retry_in_background(
++    child: Conversation, parent: Conversation, data: dict[str, Any], runner_router: Any
++) -> None:
++    async def _retry() -> None:
++        for delay in _TERMINAL_RETRY_DELAYS_S:
++            await asyncio.sleep(delay)
++            if _delivered(await relay_to_parent_runner(child, parent, data, runner_router)):
++                return
++        _logger.warning(
++            "Gave up relaying a child's turn end; restart recovery delivers it: child=%s",
++            child.id,
++            extra={"session_id": child.id},
++        )
++
++    task = asyncio.create_task(_retry())
++    _retry_tasks.add(task)
++    task.add_done_callback(_retry_tasks.discard)
++
++
 +class RunnerStatusRelay:
 +    """Relays one session's runner-stream status edges to its parent's runner.
 +
@@ -867,6 +965,8 @@ index 0000000000000000000000000000000000000000..34e58f0935ef4915c607effa54ab3e08
 +        self._harness: str | None = None
 +        # A turn's end is relayed once, though ``waiting`` and ``idle`` both follow it.
 +        self._ended_response_id: str | None = None
++        # The busy status last relayed, so a pane's repeated busy edges post once.
++        self._relayed_busy: str | None = None
 +
 +    async def on_status(
 +        self,
@@ -877,8 +977,8 @@ index 0000000000000000000000000000000000000000..34e58f0935ef4915c607effa54ab3e08
 +    ) -> None:
 +        """Relay one ``session.status`` edge when the parent's runner needs it.
 +
-+        Never raises: a lost relay leaves the dispatch to the launch reaper or
-+        restart recovery, as a lost edge would for a co-located child.
++        Never raises: a turn's end the parent's runner does not take is
++        retried in the background, then left to restart recovery.
 +
 +        :param event: The runner's ``session.status`` event.
 +        :param turn_end: See :func:`runner_status_for_parent`.
@@ -917,31 +1017,55 @@ index 0000000000000000000000000000000000000000..34e58f0935ef4915c607effa54ab3e08
 +        data = runner_status_for_parent(
 +            event, harness=self._harness, turn_end=turn_end, response_id=response_id
 +        )
++        busy = data is not None and data["status"] in ("running", "waiting")
++        if busy and data is not None and data["status"] == self._relayed_busy:
++            return
++        if not busy and event.get("status") in ("idle", "failed", "waiting"):
++            self._relayed_busy = None
 +        if data is None:
 +            return
 +        parent = await parent_on_another_runner(child, self._store)
 +        if parent is None:
 +            return
-+        if data["status"] in ("idle", "failed"):
-+            from omnigent.server.routes._sessions.orchestration import (
-+                _enrich_terminal_status_with_subagent_output,
-+            )
-+
-+            data = await _enrich_terminal_status_with_subagent_output(
-+                data, data["status"], child.id, self._store
-+            )
 +        from omnigent.runtime import get_runner_router
 +
-+        await relay_to_parent_runner(child, parent, data, get_runner_router())
++        if busy:
++            result = await relay_to_parent_runner(child, parent, data, get_runner_router())
++            if _delivered(result):
++                self._relayed_busy = data["status"]
++            return
++        data = await self._with_turn_output(child, data, response_id)
++        await _relay_turn_end(child, parent, data, get_runner_router())
++
++    async def _with_turn_output(
++        self, child: Conversation, data: dict[str, Any], response_id: str | None
++    ) -> dict[str, Any]:
++        """Attach the output of the turn that ended, never an earlier turn's."""
++        from omnigent.server.routes._sessions.helpers import _latest_assistant_text_from_store
++        from omnigent.server.routes._sessions.orchestration import (
++            _enrich_terminal_status_with_subagent_output,
++        )
++
++        if data.get("turn_outcome") == "completed" and response_id:
++            text = await asyncio.to_thread(
++                _latest_assistant_text_from_store,
++                self._store,
++                child.id,
++                response_id=response_id,
++            )
++            data = {**data, "output": text or ""}
++        return await _enrich_terminal_status_with_subagent_output(
++            data, data["status"], child.id, self._store
++        )
 diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
-index ffbfff99843f1bff689f585bc97fb0c408eee59b..351dba54324cb49e997ec3d30d2192a2cc1efdfd 100644
+index ffbfff99843f1bff689f585bc97fb0c408eee59b..d9236aac85e512b227e8b4cd3b65f59b2df0fd30 100644
 --- a/omnigent/server/routes/_sessions/orchestration.py
 +++ b/omnigent/server/routes/_sessions/orchestration.py
 @@ -181,6 +181,7 @@ from omnigent.server.bundles import (
      validate_agent_bundle,
      validate_cross_user_agent,
  )
-+from omnigent.server.child_status_relay import RunnerStatusRelay
++from omnigent.server.child_status_relay import RunnerStatusRelay, relay_outcome_to_parent
  from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
  from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
  from omnigent.server.feature_flags import Feature
@@ -956,7 +1080,55 @@ index ffbfff99843f1bff689f585bc97fb0c408eee59b..351dba54324cb49e997ec3d30d2192a2
      candidate_ids: list[str] = []
      if child_conv.parent_conversation_id and child_conv.parent_conversation_id != child_conv.id:
          candidate_ids.append(child_conv.parent_conversation_id)
-@@ -9400,14 +9405,20 @@ async def _forward_event_to_runner(
+@@ -8224,6 +8229,7 @@ async def _persist_native_terminal_failure(
+         conv,
+         error,
+         runner_router,
++        conversation_store,
+     )
+     return consumed.id
+ 
+@@ -8321,7 +8327,9 @@ async def _persist_host_launch_failure_turn(
+     )
+     # A host-launched sub-agent that cannot start must wake its parent,
+     # the same way a boot failure does — no-ops for top-level sessions.
+-    await _forward_native_subagent_terminal_failure(session_id, conv, error, runner_router)
++    await _forward_native_subagent_terminal_failure(
++        session_id, conv, error, runner_router, conversation_store
++    )
+     return consumed.id
+ 
+ 
+@@ -8330,6 +8338,7 @@ async def _forward_native_subagent_terminal_failure(
+     conv: Conversation,
+     error: ErrorData,
+     runner_router: RunnerRouter | None,
++    conversation_store: ConversationStore,
+ ) -> None:
+     """
+     Wake the parent runner when a native sub-agent fails to boot its terminal.
+@@ -8357,6 +8366,7 @@ async def _forward_native_subagent_terminal_failure(
+     :param error: Boot error to relay to the parent as the turn result.
+     :param runner_router: Router used to resolve the sub-agent's runner,
+         or ``None`` (then the global client is used).
++    :param conversation_store: Store used to find a parent on another runner.
+     :returns: None.
+     """
+     if conv.kind != "sub_agent" or _is_codex_native_subagent(conv):
+@@ -8372,6 +8382,12 @@ async def _forward_native_subagent_terminal_failure(
+         runner_router,
+         forward_body,
+     )
++    await relay_outcome_to_parent(
++        conv,
++        conversation_store,
++        runner_router,
++        {**forward_body["data"], "turn_outcome": "failed"},
++    )
+     try:
+         _require_external_status_forward(session_id, "failed", runner_result)
+     except OmnigentError as exc:
+@@ -9400,14 +9416,20 @@ async def _forward_event_to_runner(
              # every one of them must be gateway-backed for the workspace router
              # to serve the pick; otherwise the built-in judge does.
              _auto_backed = _gateway_backed(
@@ -979,7 +1151,7 @@ index ffbfff99843f1bff689f585bc97fb0c408eee59b..351dba54324cb49e997ec3d30d2192a2
                  runner_client=runner_client,
                  gateway_backed=_auto_backed,
                  allow_static_fallback=_auto_backed,
-@@ -9548,18 +9559,30 @@ async def _forward_event_to_runner(
+@@ -9548,18 +9570,30 @@ async def _forward_event_to_runner(
                  _child_host = await _session_routing_host(conv, host_store)
                  if _child_host is None and _parent_conv is not None:
                      _child_host = await _session_routing_host(_parent_conv, host_store)
@@ -1012,7 +1184,7 @@ index ffbfff99843f1bff689f585bc97fb0c408eee59b..351dba54324cb49e997ec3d30d2192a2
                      gateway_backed=_child_backed,
                      allow_static_fallback=_child_backed,
                  )
-@@ -9606,7 +9629,9 @@ async def _forward_event_to_runner(
+@@ -9606,7 +9640,9 @@ async def _forward_event_to_runner(
                  # A turn cannot change harness, so only this session's own
                  # family has to be gateway-backed for the workspace router.
                  _turn_backed = _gateway_backed(
@@ -1023,7 +1195,7 @@ index ffbfff99843f1bff689f585bc97fb0c408eee59b..351dba54324cb49e997ec3d30d2192a2
                  )
                  # ``_or_decline``: a routing outage returns an error string
                  # rather than raising. Raised here it became a 500 on the
-@@ -10443,7 +10468,9 @@ async def _dispatch_session_event_to_runner_impl(
+@@ -10443,7 +10479,9 @@ async def _dispatch_session_event_to_runner_impl(
                  # the gateway the built-in judge routes off the pane's picker
                  # vocabulary, which is the only reachable candidate set anyway.
                  _native_backed = _gateway_backed(
@@ -1034,7 +1206,7 @@ index ffbfff99843f1bff689f585bc97fb0c408eee59b..351dba54324cb49e997ec3d30d2192a2
                  )
                  # ``_or_decline``: a routing outage must not 500 the message
                  # POST. The pane keeps its own model and the card says why.
-@@ -11552,6 +11579,8 @@ async def _relay_runner_stream_once(
+@@ -11552,6 +11590,8 @@ async def _relay_runner_stream_once(
      turn_last_item_id: str | None = None
      pending_subagent_return_id: str | None = None
      pending_subagent_return_status = "completed"
@@ -1043,7 +1215,7 @@ index ffbfff99843f1bff689f585bc97fb0c408eee59b..351dba54324cb49e997ec3d30d2192a2
      # Model/agent label from the turn header, stamped on text segments
      # flushed at tool-call boundaries (the boundary event carries no model).
      current_model: str | None = None
-@@ -11781,6 +11810,15 @@ async def _relay_runner_stream_once(
+@@ -11781,6 +11821,15 @@ async def _relay_runner_stream_once(
  
                      if evt_type == "session.status":
                          status = event.get("status", "")
@@ -1059,7 +1231,7 @@ index ffbfff99843f1bff689f585bc97fb0c408eee59b..351dba54324cb49e997ec3d30d2192a2
                          if status in {"idle", "failed"} and pending_subagent_return_id is not None:
                              await record_subagent_activity(
                                  session_id,
-@@ -13356,16 +13394,87 @@ def _ungatewayed_native_harnesses(host: Host | None, harnesses: Sequence[str]) -
+@@ -13356,16 +13405,87 @@ def _ungatewayed_native_harnesses(host: Host | None, harnesses: Sequence[str]) -
      return not_gateway_backed(reported_gateway_inference(host), harnesses)
  
  
@@ -1149,7 +1321,7 @@ index ffbfff99843f1bff689f585bc97fb0c408eee59b..351dba54324cb49e997ec3d30d2192a2
  def _oss_routing_available(caps: Any = None) -> bool:  # type: ignore[explicit-any]
      """Whether the built-in judge can answer for a harness off the gateway.
  
-@@ -13461,10 +13570,15 @@ async def _spawn_gateway_backed(
+@@ -13461,10 +13581,15 @@ async def _spawn_gateway_backed(
      :param request: Used to reach the app's host store.
      :param conv: The parent session row.
      :param harnesses: Every harness family the spawn may land on.
@@ -1167,7 +1339,7 @@ index ffbfff99843f1bff689f585bc97fb0c408eee59b..351dba54324cb49e997ec3d30d2192a2
  
  
  def _harness_labels(harnesses: Sequence[str]) -> str:
-@@ -13757,6 +13871,10 @@ def _fixed_native_routing_harness(
+@@ -13757,6 +13882,10 @@ def _fixed_native_routing_harness(
      # A client-pinned model wins over the router, exactly as it does per turn.
      if body.model_override is not None:
          return None
@@ -1178,7 +1350,7 @@ index ffbfff99843f1bff689f585bc97fb0c408eee59b..351dba54324cb49e997ec3d30d2192a2
      harness = _create_resolved_harness(agent, body.harness_override, agent_cache)
      return harness if harness in AUTO_NATIVE_ROUTING_HARNESSES else None
  
-@@ -14463,7 +14581,15 @@ async def _create_session_from_existing_agent(
+@@ -14463,7 +14592,15 @@ async def _create_session_from_existing_agent(
      _native_routed_model: str | None = None
      _native_routing_verdict: dict[str, Any] | None = None
      _native_routing_error: str | None = None
@@ -1195,7 +1367,7 @@ index ffbfff99843f1bff689f585bc97fb0c408eee59b..351dba54324cb49e997ec3d30d2192a2
          (
              _routed_agent_name,
              _native_routed_model,
-@@ -14869,7 +14995,9 @@ async def _create_session_from_existing_agent(
+@@ -14869,7 +15006,9 @@ async def _create_session_from_existing_agent(
          if continuation is not None and has_level_cap(continuation.labels)
          else None
      )
@@ -1207,7 +1379,7 @@ index ffbfff99843f1bff689f585bc97fb0c408eee59b..351dba54324cb49e997ec3d30d2192a2
  
      registry_labels: dict[str, str] = {}
 diff --git a/omnigent/server/routes/sessions/routes_events.py b/omnigent/server/routes/sessions/routes_events.py
-index 6e29e8d174fa4148df60037913ae793af0e99f72..5008e55ca501178c718716472416875f8b993f2c 100644
+index 6e29e8d174fa4148df60037913ae793af0e99f72..69c4b4d058d5ad4fa9dd39e1fbd26d318bada9d4 100644
 --- a/omnigent/server/routes/sessions/routes_events.py
 +++ b/omnigent/server/routes/sessions/routes_events.py
 @@ -127,6 +127,11 @@ from omnigent.server.background_session_titles import (
@@ -1215,14 +1387,29 @@ index 6e29e8d174fa4148df60037913ae793af0e99f72..5008e55ca501178c718716472416875f
      schedule_background_child_task_summary,
  )
 +from omnigent.server.child_status_relay import (
-+    forwarded_status_for_parent,
 +    parent_on_another_runner,
-+    relay_to_parent_runner,
++    relay_forwarded_edge,
++    relay_outcome_to_parent,
 +)
  from omnigent.server.failed_status_diagnostics import (
      bound_runner_connection,
      failed_status_intake_attributes,
-@@ -3705,6 +3710,25 @@ def register_events_routes(
+@@ -2935,6 +2940,14 @@ def register_events_routes(
+                     "Couldn't confirm the session's runner stopped; no replacement was created.",
+                     code=ErrorCode.RUNNER_UNAVAILABLE,
+                 )
++            if stop_confirmed:
++                # A child on another account: only its parent's runner holds the dispatch.
++                await relay_outcome_to_parent(
++                    conv,
++                    conversation_store,
++                    runner_router,
++                    {"status": "idle", "turn_outcome": "cancelled"},
++                )
+             if not stop_delivered:
+                 # False-success backstop. The stop reached NO live runner
+                 # (``_stop_session_via_runner`` returned False, so there was
+@@ -3705,6 +3718,23 @@ def register_events_routes(
                  runner_router,
                  forward_body,
              )
@@ -1238,13 +1425,11 @@ index 6e29e8d174fa4148df60037913ae793af0e99f72..5008e55ca501178c718716472416875f
 +                        agent_cache=agent_cache,
 +                    )
 +                    harness_resolved = True
-+                relayed = forwarded_status_for_parent(data, harness)
-+                if relayed is not None:
-+                    parent_result = await relay_to_parent_runner(
-+                        conv, relay_parent, relayed, runner_router
-+                    )
-+                    if status in {"idle", "failed"}:
-+                        runner_result = parent_result
++                parent_answer = await relay_forwarded_edge(
++                    conv, relay_parent, data, harness, runner_router
++                )
++                if parent_answer is not None:
++                    runner_result = parent_answer
              if (
                  conv.kind == "sub_agent"
                  and status in {"idle", "failed"}
@@ -2069,10 +2254,10 @@ index 78e87e0b42831ff8929678115951d72941d80eba..fd941634ee0fafd1d2f77146ae3e9dbb
 +    assert resp.json()["model"] == _ACCOUNT_PICK
 +    assert external.calls == []
 diff --git a/tests/server/integration/test_session_host_launch.py b/tests/server/integration/test_session_host_launch.py
-index 57a83c839b71ce985e7b89b8e4907b4f707abddb..2c30b69b13f5e47588d512d6725342f0b32e01bb 100644
+index 57a83c839b71ce985e7b89b8e4907b4f707abddb..143bbf0007ac3626b1b5d9444624f2defbdc7e99 100644
 --- a/tests/server/integration/test_session_host_launch.py
 +++ b/tests/server/integration/test_session_host_launch.py
-@@ -595,6 +595,133 @@ async def test_inline_launch_carries_the_session_provider(
+@@ -595,6 +595,136 @@ async def test_inline_launch_carries_the_session_provider(
      assert conv.provider_override == "claude-max2"
  
  
@@ -2169,7 +2354,7 @@ index 57a83c839b71ce985e7b89b8e4907b4f707abddb..2c30b69b13f5e47588d512d6725342f0
 +            transport=httpx.MockTransport(_parent_runner), base_url="http://parent-runner"
 +        ) as parent_runner,
 +    ):
-+        runners = {parent.json()["id"]: parent_runner, child_id: child_runner}
++        runners: dict[str, Any] = {parent.json()["id"]: parent_runner, child_id: child_runner}
 +
 +        async def _resolve(session_id: str, runner_router: object, **_: object) -> Any:
 +            return runners[session_id]
@@ -2182,7 +2367,6 @@ index 57a83c839b71ce985e7b89b8e4907b4f707abddb..2c30b69b13f5e47588d512d6725342f0
 +                json={"type": "external_session_status", "data": data},
 +            )
 +
-+        started = await _post({"status": "running"})
 +        lull = await _post({"status": "idle"})
 +        finished = await _post({"status": "idle", "turn_completed": True, "output": "done"})
 +        parent_runner_answer = httpx.Response(
@@ -2190,17 +2374,21 @@ index 57a83c839b71ce985e7b89b8e4907b4f707abddb..2c30b69b13f5e47588d512d6725342f0
 +            json={"error": "subagent_delivery_not_confirmed", "reason": "missing_parent_inbox"},
 +        )
 +        undelivered = await _post({"status": "idle", "turn_completed": True, "output": "done"})
++        # A parent's runner that is away is retried by the server, not the forwarder.
++        monkeypatch.setattr("omnigent.server.child_status_relay._TERMINAL_RETRY_DELAYS_S", ())
++        runners[parent.json()["id"]] = None
++        parent_away = await _post({"status": "idle", "turn_completed": True, "output": "done"})
 +
-+    assert started.status_code == 202, started.text
 +    assert lull.status_code == 202, lull.text
 +    assert finished.status_code == 202, finished.text
 +    # A Claude idle without its Stop hook may be a lull, so it is not relayed.
-+    assert [event["data"]["status"] for event in relayed] == ["running", "idle", "idle"]
-+    assert relayed[1]["type"] == "external_session_status"
-+    assert relayed[1]["data"]["turn_outcome"] == "completed"
-+    assert relayed[1]["data"]["output"] == "done"
++    assert [event["data"]["status"] for event in relayed] == ["idle", "idle"]
++    assert relayed[0]["type"] == "external_session_status"
++    assert relayed[0]["data"]["turn_outcome"] == "completed"
++    assert relayed[0]["data"]["output"] == "done"
 +    # The parent's runner answers for delivery, so the forwarder retries until it lands.
 +    assert undelivered.status_code == 503, undelivered.text
++    assert parent_away.status_code == 202, parent_away.text
 +
 +
  @pytest.mark.parametrize(
@@ -2368,10 +2556,10 @@ index b4b455ff3a98d45d7c8e2a98ca1abfa0e2cda13f..053d0080821316991702b0e7a83a373f
  ) -> None:
 diff --git a/tests/server/test_child_status_relay.py b/tests/server/test_child_status_relay.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..5cfc25d4d05fcbcd34e43827067534be9ecd9568
+index 0000000000000000000000000000000000000000..e7f9ee88e157acf0ad6fe55ff8b51da6aae13934
 --- /dev/null
 +++ b/tests/server/test_child_status_relay.py
-@@ -0,0 +1,228 @@
+@@ -0,0 +1,325 @@
 +"""Which status edges of a child on another account reach its parent's runner."""
 +
 +from __future__ import annotations
@@ -2382,9 +2570,12 @@ index 0000000000000000000000000000000000000000..5cfc25d4d05fcbcd34e43827067534be
 +import httpx
 +import pytest
 +
++from omnigent.entities.conversation import MessageData
++from omnigent.server import child_status_relay
 +from omnigent.server.child_status_relay import (
 +    RunnerStatusRelay,
 +    forwarded_status_for_parent,
++    relay_outcome_to_parent,
 +    runner_status_for_parent,
 +)
 +
@@ -2423,8 +2614,10 @@ index 0000000000000000000000000000000000000000..5cfc25d4d05fcbcd34e43827067534be
 +    ("status", "harness", "turn_end", "expected"),
 +    [
 +        ("running", "claude-sdk", None, {"status": "running"}),
-+        # A native pane's start and end come from its forwarder.
-+        ("running", "claude-native", None, None),
++        # A Claude pane's start comes only from its activity watcher.
++        ("running", "claude-native", None, {"status": "running"}),
++        ("waiting", "claude-native", None, {"status": "waiting"}),
++        # A native turn's end comes from its forwarder.
 +        ("idle", "claude-native", "completed", None),
 +        ("idle", "claude-sdk", None, None),
 +        (
@@ -2500,18 +2693,24 @@ index 0000000000000000000000000000000000000000..5cfc25d4d05fcbcd34e43827067534be
 +
 +
 +class _Store:
-+    """Conversation rows by id, as the relay reads them."""
++    """Conversation rows by id, and the child's messages newest first."""
 +
-+    def __init__(self, *rows: Any) -> None:
++    def __init__(self, *rows: Any, messages: list[Any] | None = None) -> None:
 +        self.rows = {row.id: row for row in rows}
-+        self.reads = 0
++        self.messages = messages or []
 +
 +    def get_conversation(self, conversation_id: str, **_: object) -> Any:
-+        self.reads += 1
 +        return self.rows.get(conversation_id)
 +
 +    def list_items(self, *_: object, **__: object) -> Any:
-+        return types.SimpleNamespace(data=[], has_more=False)
++        return types.SimpleNamespace(data=self.messages, has_more=False)
++
++
++def _reply(response_id: str, text: str) -> Any:
++    data = MessageData(
++        role="assistant", agent="reviewer", content=[{"type": "output_text", "text": text}]
++    )
++    return types.SimpleNamespace(data=data, response_id=response_id)
 +
 +
 +def _row(conv_id: str, **fields: Any) -> Any:
@@ -2559,15 +2758,101 @@ index 0000000000000000000000000000000000000000..5cfc25d4d05fcbcd34e43827067534be
 +            "omnigent.server.routes._sessions.orchestration._native_pane_harness",
 +            lambda conv: "claude-sdk",
 +        )
-+        relay = RunnerStatusRelay("conv_child", _Store(parent, child))  # type: ignore[arg-type]
++        store = _Store(parent, child, messages=[_reply("resp_1", "first answer")])
++        relay = RunnerStatusRelay("conv_child", store)  # type: ignore[arg-type]
 +
 +        await relay.on_status({"status": "running"}, turn_end=None, response_id=None)
 +        await relay.on_status({"status": "waiting"}, turn_end="completed", response_id="resp_1")
 +        await relay.on_status({"status": "idle"}, turn_end="completed", response_id="resp_1")
++        # A second turn that wrote no text must not return the first turn's answer.
++        await relay.on_status({"status": "running"}, turn_end=None, response_id=None)
++        await relay.on_status({"status": "idle"}, turn_end="completed", response_id="resp_2")
 +
-+    assert [path for path, _ in posted] == ["/v1/sessions/conv_child/events"] * 2
-+    assert [data["status"] for _, data in posted] == ["running", "idle"]
++    assert [path for path, _ in posted] == ["/v1/sessions/conv_child/events"] * 4
++    assert [data["status"] for _, data in posted] == ["running", "idle", "running", "idle"]
++    assert [data.get("output") for _, data in posted] == [None, "first answer", None, ""]
 +    assert posted[1][1]["turn_outcome"] == "completed"
++
++
++async def test_a_pane_start_is_relayed_once_per_turn(monkeypatch: pytest.MonkeyPatch) -> None:
++    """A Claude pane reports busy repeatedly; the parent needs one start per turn."""
++    parent = _row("conv_parent", runner_id="runner_parent")
++    child = _row(
++        "conv_child",
++        parent_conversation_id="conv_parent",
++        provider_override="claude-max2",
++        runner_id="runner_child",
++        harness_override="claude-native",
++    )
++    posted: list[dict[str, Any]] = []
++
++    def _runner(request: httpx.Request) -> httpx.Response:
++        import json
++
++        posted.append(json.loads(request.content)["data"])
++        return httpx.Response(204)
++
++    async with httpx.AsyncClient(
++        transport=httpx.MockTransport(_runner), base_url="http://parent-runner"
++    ) as parent_runner:
++
++        async def _resolve(*_: object, **__: object) -> Any:
++            return parent_runner
++
++        monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", _resolve)
++        monkeypatch.setattr(
++            "omnigent.server.routes._sessions.orchestration._native_pane_harness",
++            lambda conv: "claude-native",
++        )
++        relay = RunnerStatusRelay("conv_child", _Store(parent, child))  # type: ignore[arg-type]
++
++        for status in ("running", "running", "idle", "running"):
++            await relay.on_status({"status": status}, turn_end=None, response_id=None)
++
++    assert posted == [{"status": "running"}, {"status": "running"}]
++
++
++async def test_an_outcome_the_parent_did_not_take_is_retried(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    """A parent's runner that is briefly away still gets the child's stop."""
++    parent = _row("conv_parent", runner_id="runner_parent")
++    child = _row(
++        "conv_child",
++        parent_conversation_id="conv_parent",
++        provider_override="claude-max2",
++        runner_id="runner_child",
++    )
++    answers = [503, 204]
++    posted: list[dict[str, Any]] = []
++
++    def _runner(request: httpx.Request) -> httpx.Response:
++        import json
++
++        posted.append(json.loads(request.content)["data"])
++        return httpx.Response(answers.pop(0))
++
++    async with httpx.AsyncClient(
++        transport=httpx.MockTransport(_runner), base_url="http://parent-runner"
++    ) as parent_runner:
++
++        async def _resolve(*_: object, **__: object) -> Any:
++            return parent_runner
++
++        monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", _resolve)
++        monkeypatch.setattr(child_status_relay, "_TERMINAL_RETRY_DELAYS_S", (0.0, 0.0))
++
++        await relay_outcome_to_parent(
++            child,
++            _Store(parent, child),  # type: ignore[arg-type]
++            None,
++            {"status": "idle", "turn_outcome": "cancelled"},
++        )
++        for task in list(child_status_relay._retry_tasks):
++            await task
++
++    assert posted == [{"status": "idle", "turn_outcome": "cancelled"}] * 2
++    assert answers == []
 +
 +
 +async def test_a_child_sharing_its_parents_runner_relays_nothing(
