@@ -44,7 +44,8 @@ from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import InvalidUuidError
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
-from omnigent.db.utils import shared_read_scope
+from omnigent.db.sqlite_statistics import refresh_sqlite_statistics_periodically
+from omnigent.db.utils import cached_engines, shared_read_scope
 from omnigent.debug_logging import (
     add_audit_attrs,
     audit_event_logger,
@@ -3413,6 +3414,10 @@ def create_app(
             stuck_tool_calls.start()
         # Startup is done; uvicorn starts serving once this lifespan yields.
         froze_startup_heap = _freeze_startup_heap()
+        # SQLite plans joins from statistics it never gathers by itself.
+        sqlite_statistics_task = asyncio.create_task(
+            refresh_sqlite_statistics_periodically(cached_engines)
+        )
         try:
             with monitor_event_loop():
                 yield
@@ -3464,6 +3469,9 @@ def create_app(
             metrics_publish_task.cancel()
             with suppress(asyncio.CancelledError):
                 await metrics_publish_task
+            sqlite_statistics_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await sqlite_statistics_task
             # Stop in-flight background managed-sandbox launches so a
             # slow provision doesn't outlive the ASGI shutdown, after giving
             # unbound ones the deployment's drain to bind their host (see the
