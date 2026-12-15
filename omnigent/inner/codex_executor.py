@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -23,6 +24,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -39,6 +41,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias, cast
 
+from filelock import FileLock
 from packaging.version import InvalidVersion, Version
 
 from omnigent._platform import resolve_cli_binary
@@ -2227,6 +2230,54 @@ def model_catalog_with_alias(catalog: dict[str, Any], model: str) -> dict[str, A
     return {**catalog, "models": [*models, alias]}
 
 
+def model_catalog_with_served_models(
+    catalog: dict[str, Any],
+    served_models: Sequence[str],
+    reference_models: Sequence[object],
+) -> dict[str, Any] | None:
+    """
+    List the served models a provider's catalog lacks, with Codex's metadata for each.
+
+    A gateway's ``/models`` can omit models the workspace serves. Each missing
+    id is cloned from the *reference_models* entry for the same model, e.g.
+    ``system.ai.gpt-6-3-astra`` from ``gpt-6.3-astra``; an id with no such
+    entry is left out.
+
+    :param catalog: ``codex debug models`` output for the launch's provider.
+    :param served_models: Ids the workspace serves, e.g. ``("system.ai.gpt-6-3-astra",)``.
+    :param reference_models: Codex's bundled catalog rows.
+    :returns: A new catalog including the added models, or ``None`` when none is added.
+    """
+    models = catalog.get("models")
+    if not isinstance(models, list):
+        return None
+    listed = {
+        comparable_model_id(entry["slug"])
+        for entry in models
+        if isinstance(entry, dict) and isinstance(entry.get("slug"), str)
+    }
+    sources = {
+        comparable_model_id(entry["slug"]): entry
+        for entry in reversed(reference_models)
+        if isinstance(entry, dict) and isinstance(entry.get("slug"), str)
+    }
+    added: list[dict[str, Any]] = []
+    for model in served_models:
+        key = comparable_model_id(model)
+        source = sources.get(key)
+        if key in listed or source is None:
+            continue
+        entry = copy.deepcopy(source)
+        entry.update(
+            {"slug": model, "visibility": "list", "availability_nux": None, "upgrade": None}
+        )
+        added.append(entry)
+        listed.add(key)
+    if not added:
+        return None
+    return {**catalog, "models": [*models, *added]}
+
+
 # Cached ``codex debug models`` result, keyed by (binary, CODEX_HOME). The
 # catalog is a property of the installed CLI, not of a session, so a successful
 # probe is paid once per host process rather than once per session.
@@ -2365,8 +2416,9 @@ def _run_codex_debug_models(
     env: Mapping[str, str],
     timeout: float,
     cwd: Path | None = None,
+    log_level: int = logging.WARNING,
 ) -> dict[str, Any] | None:
-    """Run a ``codex debug models`` command, returning a valid catalog or ``None``."""
+    """Run a ``codex debug models`` command; a failure logs at *log_level* and returns ``None``."""
     try:
         completed = _proc.run_isolated(
             list(argv),
@@ -2377,24 +2429,234 @@ def _run_codex_debug_models(
             cwd=cwd,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        logger.warning("could not read the codex model catalog (%s)", exc)
+        logger.log(log_level, "could not read the codex model catalog (%s)", exc)
         return None
     if completed.returncode != 0:
-        logger.warning(
-            "codex debug models exited %s: %s", completed.returncode, completed.stderr[:200]
+        logger.log(
+            log_level,
+            "codex debug models exited %s: %s",
+            completed.returncode,
+            completed.stderr[:200],
         )
         return None
     try:
         catalog = json.loads(completed.stdout)
     except ValueError as exc:
-        logger.warning("could not parse the codex model catalog (%s)", exc)
+        logger.log(log_level, "could not parse the codex model catalog (%s)", exc)
         return None
     if not _valid_model_catalog(catalog):
-        logger.warning(
-            "codex debug models returned an unusable catalog; keeping codex's bundled one"
+        logger.log(
+            log_level,
+            "codex debug models returned an unusable catalog; keeping codex's bundled one",
         )
         return None
     return cast(dict[str, Any], catalog)
+
+
+# A Databricks profile launch probes ``codex debug models`` twice (the
+# gateway's catalog and the bundled one), about a second each. Each session
+# runs in its own process, so the answers are cached on disk; a failure is kept
+# only briefly so concurrent launches don't each wait out its timeout.
+_LAUNCH_PROBE_CACHE_TTL_S = 600.0
+_LAUNCH_PROBE_FAILURE_TTL_S = 60.0
+_LAUNCH_PROBE_PRUNE_AGE_S = 86400.0
+
+
+def _launch_probe_cache_dir() -> Path:
+    """Return the directory holding cached launch probe answers."""
+    return Path.home() / ".omnigent" / "cache" / "codex-launch-catalog"
+
+
+def _launch_probe_config_identity(codex_home: Path) -> dict[str, object]:
+    """
+    Return the non-secret ``config.toml`` settings a launch probe's answer depends on.
+
+    Provider tables are reduced to their ``base_url`` (the gateway): their auth
+    settings can carry credentials and never reach the cache key.
+
+    :param codex_home: The session's private ``CODEX_HOME``.
+    :returns: The settings, e.g. ``{"model_provider": "gateway", ...}``.
+    """
+    try:
+        config = tomllib.loads((codex_home / "config.toml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    providers = config.get("model_providers")
+    catalog = config.get("model_catalog_json")
+    catalog_digest: str | None = None
+    if isinstance(catalog, str):
+        try:
+            catalog_digest = hashlib.sha256((codex_home / catalog).read_bytes()).hexdigest()
+        except OSError:
+            catalog_digest = catalog
+    return {
+        "model_provider": config.get("model_provider"),
+        "profile": config.get("profile"),
+        "base_urls": {
+            name: table.get("base_url")
+            for name, table in providers.items()
+            if isinstance(table, dict)
+        }
+        if isinstance(providers, dict)
+        else None,
+        "model_catalog_json": catalog_digest,
+    }
+
+
+def _launch_probe_cache_key(
+    argv: Sequence[str],
+    scope: Sequence[str],
+    codex_home: Path,
+    *,
+    env: Mapping[str, str],
+    cwd: Path,
+) -> str:
+    """
+    Key a launch probe by everything that changes its answer.
+
+    :param argv: The probe command: binary or wrapper, ``-c`` overrides and subcommand.
+    :param scope: The caller's launch identity, e.g. ``("prod", "https://ws.example", "0.140.0")``.
+    :param codex_home: The session's private ``CODEX_HOME``.
+    :param env: The probe's environment, whose ``PATH`` finds the executable.
+    :param cwd: The probe's working directory, which a relative executable resolves against.
+    :returns: A hex digest.
+    """
+    # Resolve the executable the way the probe will run it, not from this process.
+    command = argv[0]
+    if os.sep in command or (os.altsep is not None and os.altsep in command):
+        executable = str(cwd / command)
+    else:
+        search_path = os.pathsep.join(
+            str(cwd / entry) for entry in (env.get("PATH") or os.defpath).split(os.pathsep)
+        )
+        executable = shutil.which(command, path=search_path) or command
+    try:
+        stat_result = os.stat(executable)
+        binary: list[object] = [executable, stat_result.st_mtime_ns, stat_result.st_size]
+    except OSError:
+        binary = [executable]
+    identity = {
+        "argv": list(argv),
+        "scope": list(scope),
+        "binary": binary,
+        "config": _launch_probe_config_identity(codex_home),
+    }
+    # ``default=str``: a TOML date in the config must not stop the launch.
+    encoded = json.dumps(identity, sort_keys=True, default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _read_launch_probe_cache(path: Path) -> tuple[bool, dict[str, Any] | None]:
+    """Return ``(hit, catalog)``; a fresh failure entry is a hit whose catalog is ``None``."""
+    try:
+        entry = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, None
+    if not isinstance(entry, dict):
+        return False, None
+    expires_at = entry.get("expires_at")
+    now = time.time()
+    # An entry from a clock that has since jumped back is not trusted either.
+    if not isinstance(expires_at, int | float) or not (
+        now < expires_at <= now + _LAUNCH_PROBE_CACHE_TTL_S
+    ):
+        return False, None
+    catalog = entry.get("catalog")
+    if catalog is None:
+        return True, None
+    if not _valid_model_catalog(catalog):
+        return False, None
+    return True, cast(dict[str, Any], catalog)
+
+
+def _write_launch_probe_cache(path: Path, catalog: dict[str, Any] | None) -> None:
+    """Store a probe answer atomically and drop expired entries; failures to write are ignored."""
+    ttl = _LAUNCH_PROBE_CACHE_TTL_S if catalog is not None else _LAUNCH_PROBE_FAILURE_TTL_S
+    entry = {"expires_at": time.time() + ttl, "catalog": catalog}
+    temporary: str | None = None
+    try:
+        descriptor, temporary = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(entry, handle)
+        os.replace(temporary, path)
+    except OSError as exc:
+        logger.debug("could not cache the codex launch catalog (%s)", exc)
+        if temporary is not None:
+            with suppress(OSError):
+                os.unlink(temporary)
+        return
+    # Only long-unused entries go; losing a race with a refresh costs one re-probe.
+    stale_before = time.time() - _LAUNCH_PROBE_PRUNE_AGE_S
+    for stale in (*path.parent.glob("*.json"), *path.parent.glob("*.tmp")):
+        with suppress(OSError):
+            if stale != path and stale.stat().st_mtime < stale_before:
+                stale.unlink()
+    # A key's lock goes once its entry has, unless a launch has just made it.
+    for lock_path in path.parent.glob("*.lock"):
+        with suppress(OSError):
+            if (
+                not lock_path.with_suffix(".json").exists()
+                and lock_path.stat().st_mtime < stale_before
+            ):
+                lock_path.unlink()
+
+
+def _from_launch_probe_cache(catalog: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Return a cached answer, saying so when it is another launch's recent failure."""
+    if catalog is None:
+        logger.debug("a recent codex launch catalog probe failed; keeping codex's own catalog")
+    return catalog
+
+
+def _cached_launch_probe(
+    argv: Sequence[str],
+    *,
+    scope: Sequence[str],
+    codex_home: Path,
+    env: Mapping[str, str],
+    cwd: Path,
+    probe: Callable[[], dict[str, Any] | None],
+    timeout: float,
+) -> dict[str, Any] | None:
+    """
+    Run a launch's ``codex debug models`` *probe* through the on-disk cache.
+
+    Concurrent launches with the same key share one probe: the others wait on
+    the key's lock, then read its answer. Only the catalog is stored.
+
+    :param argv: The probe command, part of the key.
+    :param scope: The caller's launch identity, part of the key.
+    :param codex_home: The session's private ``CODEX_HOME``, whose provider
+        settings are part of the key.
+    :param env: The probe's environment, part of the key through ``PATH``.
+    :param cwd: The probe's working directory, part of the key for a relative executable.
+    :param probe: Runs the probe, returning the catalog or ``None``.
+    :param timeout: The probe's timeout, which bounds the wait for another launch's probe.
+    :returns: The catalog, or ``None`` when the probe failed.
+    """
+    # The cache must never stop a launch: anything unexpected probes uncached.
+    try:
+        directory = _launch_probe_cache_dir()
+        key = _launch_probe_cache_key(argv, scope, codex_home, env=env, cwd=cwd)
+        path = directory / f"{key}.json"
+        hit, catalog = _read_launch_probe_cache(path)
+        if hit:
+            return _from_launch_probe_cache(catalog)
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock = FileLock(str(directory / f"{key}.lock"), timeout=timeout + 5.0, mode=0o600)
+        lock.acquire()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("probing the codex launch catalog uncached (%s)", exc)
+        return probe()
+    try:
+        hit, catalog = _read_launch_probe_cache(path)
+        if hit:
+            return _from_launch_probe_cache(catalog)
+        catalog = probe()
+        _write_launch_probe_cache(path, catalog)
+        return catalog
+    finally:
+        lock.release()
 
 
 def write_codex_model_catalog(
@@ -2445,13 +2707,17 @@ def write_launch_model_catalog(
     env: Mapping[str, str],
     cwd: Path,
     timeout: float = 10.0,
+    served_models: Sequence[str] = (),
+    cache_scope: Sequence[str] = (),
 ) -> Path | None:
     """
     Write a catalog for one launch in which *model* has the metadata codex lists for it.
 
     Reads the catalog codex would use for this launch, provider-listed models
-    included, then adds the alias from :func:`model_catalog_with_alias`. Every
-    failure returns ``None`` and leaves codex on its own catalog.
+    included, then adds the served models it lacks, with metadata from codex's
+    bundled catalog (:func:`model_catalog_with_served_models`), and the alias from
+    :func:`model_catalog_with_alias`. Every failure returns ``None`` and leaves
+    codex on its own catalog.
 
     :param codex_home: The session's private ``CODEX_HOME``.
     :param model: The model the session launches with.
@@ -2460,22 +2726,55 @@ def write_launch_model_catalog(
     :param env: The launch environment.
     :param cwd: The launch working directory.
     :param timeout: Seconds to wait for codex.
+    :param served_models: Ids the launch's Databricks workspace serves.
+    :param cache_scope: The launch's identity, e.g. its Databricks profile,
+        workspace host and Codex version. When given, both probes are cached on
+        disk for ``_LAUNCH_PROBE_CACHE_TTL_S`` under that scope.
     :returns: The written catalog path, or ``None`` when nothing was written.
     """
-    if _UNITY_CATALOG_MODEL_RE.fullmatch(model) is None:
+    aliasable = _UNITY_CATALOG_MODEL_RE.fullmatch(model) is not None
+    if not aliasable and not served_models:
         return None
-    catalog = _run_codex_debug_models(
-        [*command, "debug", "models"],
-        env={**env, "CODEX_HOME": str(codex_home)},
-        timeout=timeout,
-        cwd=cwd,
+
+    def _probe(subcommand: Sequence[str], log_level: int) -> dict[str, Any] | None:
+        argv = [*command, *subcommand]
+        run = partial(
+            _run_codex_debug_models,
+            argv,
+            env={**env, "CODEX_HOME": str(codex_home)},
+            timeout=timeout,
+            cwd=cwd,
+            log_level=log_level,
+        )
+        if not cache_scope:
+            return run()
+        return _cached_launch_probe(
+            argv,
+            scope=cache_scope,
+            codex_home=codex_home,
+            env=env,
+            cwd=cwd,
+            probe=run,
+            timeout=timeout,
+        )
+
+    # Without an alias to write, a failure only keeps today's catalog.
+    catalog = _probe(("debug", "models"), logging.WARNING if aliasable else logging.DEBUG)
+    if catalog is None:
+        return None
+    # A gateway's /models can omit models its workspace serves.
+    bundled = _probe(("debug", "models", "--bundled"), logging.DEBUG) if served_models else None
+    extended = (
+        model_catalog_with_served_models(catalog, served_models, bundled["models"])
+        if bundled is not None
+        else None
     )
-    aliased = model_catalog_with_alias(catalog, model) if catalog is not None else None
-    if aliased is None:
+    written = model_catalog_with_alias(extended or catalog, model) or extended
+    if written is None:
         return None
     path = codex_home / _CODEX_LAUNCH_MODEL_CATALOG_FILENAME
     try:
-        path.write_text(json.dumps(aliased), encoding="utf-8")
+        path.write_text(json.dumps(written), encoding="utf-8")
     except OSError as exc:
         logger.warning("could not write %s (%s)", path, exc)
         return None
