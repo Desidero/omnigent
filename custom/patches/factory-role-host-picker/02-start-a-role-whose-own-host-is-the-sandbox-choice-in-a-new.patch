@@ -26,11 +26,12 @@ Signed-off-by: Desidero <desidero@gmail.com>
  feature-map/sessions.md                       |  2 ++
  omnigent/factory/identity_placement.py        |  6 ++--
  omnigent/factory/session_overlay.py           | 11 ++++---
+ .../routes/test_factory_identity_placement.py | 22 +++++++++++++
  .../routes/test_factory_identity_sessions.py  | 31 +++++++++++++------
- 4 files changed, 32 insertions(+), 18 deletions(-)
+ 5 files changed, 54 insertions(+), 18 deletions(-)
 
 diff --git a/feature-map/sessions.md b/feature-map/sessions.md
-index 300a81bbdfe07c58d59247eaab043c0dcac4c72c..a26fe4b92c7dd0068900cd68c1833f60f1c08505 100644
+index 300a81bbdfe07c58d59247eaab043c0dcac4c72c..0c3ad1208b5a83e353258401d91f0b77fdff17b2 100644
 --- a/feature-map/sessions.md
 +++ b/feature-map/sessions.md
 @@ -280,6 +280,8 @@ the header menu), and each place is a separate entry point.
@@ -38,7 +39,7 @@ index 300a81bbdfe07c58d59247eaab043c0dcac4c72c..a26fe4b92c7dd0068900cd68c1833f60
    folder, and the two refresh together. This lets the Lead run on a connected host while
    the other roles run in sandboxes. The choice applies from the role's next session.
 +  A role set to the sandbox starts each session in a new sandbox, with the project's
-+  saved repository and none of its host, folder or worktree, whatever host the project uses.
++  saved repository if it has one, and none of its host, folder or worktree, whatever host the project uses.
    With beta available, a selected role other than the Lead also shows its own KPI
    values over the last seven completed days, or says it has none yet.
    Under **Routing**, **Receives routed events** picks the router, and under
@@ -82,6 +83,39 @@ index 73105d8f76f8b94809fba8a4202a8c3218ad50b0..7e6c392e11f7fc570cd7ab8b48463bbf
  
  
  def with_project_defaults(
+diff --git a/tests/server/routes/test_factory_identity_placement.py b/tests/server/routes/test_factory_identity_placement.py
+index 1b0d240a3e9b7e69427f6b52b3cba84bae324cfc..6facb6824015741c82e6093b41ed6d8250772464 100644
+--- a/tests/server/routes/test_factory_identity_placement.py
++++ b/tests/server/routes/test_factory_identity_placement.py
+@@ -376,6 +376,28 @@ async def test_project_placement_grid(client_for: Any, db_uri: str, state: str)
+         assert identities.get_identity(project_id, identity_id).active_session_id == before.id
+ 
+ 
++# A role whose own host is the sandbox choice shows the sandbox in a connected-host project.
++async def test_role_sandbox_choice_shows_the_sandbox(client_for: Any, db_uri: str) -> None:
++    client = client_for("factory")
++    app = client._transport.app
++    project_id, identity_id = await sessions._project_with_identity(
++        client, db_uri, factory_on=True
++    )
++    host_id = uuid.uuid4().hex
++    app.state.host_store.upsert_on_connect(host_id, "Computer", ALICE)
++    config = {"host_id": host_id, "workspace": "/project", "agent_id": sessions.PROJECT_AGENT_ID}
++    SqlAlchemyProjectStore(db_uri).update(project_id, user_id=ALICE, config=config)
++    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
++        project_id,
++        identity_id,
++        actor_user_id=ALICE,
++        session_overrides={"host_id": "__sandbox__"},
++    )
++    url = f"/v1/projects/{project_id}/factory/identities/{identity_id}/placement"
++    view = (await client.get(url, headers=AS_ALICE)).json()
++    assert (view["host_name"], view["host_id"], view["workspace"]) == ("Sandbox", None, None)
++
++
+ # Guard concurrent repairs and revoked access through real transactional writes.
+ async def test_repair_conflicts_and_live_access(client_for: Any, db_uri: str) -> None:
+     client = client_for("factory")
 diff --git a/tests/server/routes/test_factory_identity_sessions.py b/tests/server/routes/test_factory_identity_sessions.py
 index 6915f745cec661ce7ed1c53b791e53345947541e..2d9c16652a5868447049a11d88fba070547d72cf 100644
 --- a/tests/server/routes/test_factory_identity_sessions.py

@@ -1,7 +1,7 @@
 # factory-role-host-picker
 
 Needs: none
-Covers: 1472ecdce008089e
+Covers: 2263c8e842c72d00
 
 The project owner picks where each Factory role runs, in the role's
 **Agent & model** settings: **Project default**, the sandbox option when the
@@ -22,7 +22,7 @@ for a role without a host of its own in a project that runs on sandboxes.
 - Moving a role onto a connected host needs an absolute folder there before **Add member** or **Save**; a host saved earlier without its own folder doesn't block other edits.
 - A background refresh keeps or replaces `host_id` and `workspace` together, never one from each side.
 - The folder is trimmed on submit, and an online host can be browsed for it.
-- Starting a role whose own host is the sandbox choice launches one managed sandbox, also in a project on a connected host, with the project's saved repository and none of its host, folder or worktree; a role with a real host of its own still runs there.
+- Starting a role whose own host is the sandbox choice launches one managed sandbox, also in a project on a connected host, with the project's saved repository (if any) and none of its host, folder or worktree; a role with a real host of its own still runs there.
 
 ## Key code
 
@@ -35,3 +35,4 @@ for a role without a host of its own in a project that runs on sandboxes.
 
 - `web/src/projectHome/FactoryTeamDialog.test.tsx`
 - `tests/server/routes/test_factory_identity_sessions.py::test_a_role_in_a_sandbox_project_launches_its_own_sandbox`
+- `tests/server/routes/test_factory_identity_placement.py::test_role_sandbox_choice_shows_the_sandbox`
