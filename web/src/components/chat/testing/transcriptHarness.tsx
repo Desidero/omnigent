@@ -87,10 +87,18 @@ export async function mountTranscript(
     viewport,
     heightOf,
     ios = false,
-  }: { viewport: number; heightOf: (key: string) => number | undefined; ios?: boolean },
+    layoutOnRemoval = false,
+    scrollEnd = false,
+  }: {
+    viewport: number;
+    heightOf: (key: string) => number | undefined;
+    ios?: boolean;
+    layoutOnRemoval?: boolean;
+    scrollEnd?: boolean;
+  },
 ): Promise<MountedTranscript> {
   useChatStore.setState({ conversationId: view.conversationId });
-  const h = createScrollHarness({ viewport, ios, heightOf });
+  const h = createScrollHarness({ viewport, ios, heightOf, layoutOnRemoval, scrollEnd });
   const rendered = render(<Chat view={view} />);
   const frames = async (count = 1) => {
     for (let frame = 0; frame < count; frame++) {

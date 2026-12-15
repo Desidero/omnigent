@@ -218,6 +218,8 @@ export class TranscriptFollow {
   private retriedAt = 0;
   private loopTimer: ReturnType<typeof setTimeout> | null = null;
   private undonePins = 0;
+  /** The end a virtualizer write moved a following pane up to, before the shrink was laid out. */
+  private shrinkWritten: number | null = null;
   /** The scroll range at the previous resize. */
   private resizedRange = 0;
 
@@ -263,6 +265,31 @@ export class TranscriptFollow {
 
   /** A message or command was sent: follow its reply, before its row renders. */
   onSend = (): void => this.jumpToLatest();
+
+  /**
+   * The virtualizer wrote the pane's position: its scroll event is not the
+   * reader's move. Moving a following pane up from the end, it follows content
+   * that shrank there before the browser lays the shrink out, which is the
+   * shrink the resize observer would otherwise report: count it the same way,
+   * unless the layout already shows the shrink (the observer counted it).
+   */
+  virtualizerWrote = (): void => {
+    const el = this.el;
+    if (!el) return;
+    const top = el.scrollTop;
+    const from = this.state.lastTop;
+    const range = this.range();
+    if (
+      this.state.following &&
+      top < from - 0.5 &&
+      top < range - 0.5 &&
+      from >= range - AT_END_PX
+    ) {
+      this.noteUndonePin(from, top);
+      this.shrinkWritten = top;
+    }
+    this.dispatch({ type: "wrote", top });
+  };
 
   /** Stop following before the app moves the reader somewhere else. */
   detach = (): void => {
@@ -523,12 +550,16 @@ export class TranscriptFollow {
   private onResize(): void {
     const el = this.el;
     const range = this.range();
-    // The content shrank under the pane at its end and took the end with it.
+    // The content shrank under the pane at its end and took the end with it,
+    // unless the virtualizer's write already counted this shrink.
+    const written = this.shrinkWritten;
+    if (Math.abs(range - this.resizedRange) > 0.5) this.shrinkWritten = null;
     if (
       el &&
       this.state.following &&
       range < this.resizedRange - 0.5 &&
-      el.scrollTop >= range - AT_END_PX
+      el.scrollTop >= range - AT_END_PX &&
+      !(written !== null && Math.abs(range - written) <= AT_END_PX)
     )
       this.noteUndonePin(this.resizedRange, range);
     this.resizedRange = range;
