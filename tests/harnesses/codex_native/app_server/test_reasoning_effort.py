@@ -129,6 +129,83 @@ def test_missing_capabilities_do_not_guess_another_models_effort(catalog: object
     assert app_server.clamp_codex_effort_for_model("ultra", "glm-5-2", catalog) == "medium"
 
 
+_PERSISTENT_CATALOG = [
+    {
+        "id": "gpt-6.3-astra",
+        "defaultReasoningEffort": "medium",
+        "supportedReasoningEfforts": [
+            {"reasoningEffort": value} for value in ("medium", "ultra", "persistent")
+        ],
+    },
+    {
+        "id": "gpt-6-sol",
+        "defaultReasoningEffort": "medium",
+        "supportedReasoningEfforts": [
+            {"reasoningEffort": value} for value in ("low", "medium", "max", "ultra")
+        ],
+    },
+    {
+        "id": "gpt-no-default",
+        "supportedReasoningEfforts": [{"reasoningEffort": value} for value in ("low", "high")],
+    },
+]
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("gpt-6.3-astra", "persistent"),
+        # An unlisted mode falls back to the model's default, never a nearby rung.
+        ("gpt-6-sol", "medium"),
+        # Without a usable default, the listed level nearest medium (ties downward).
+        ("gpt-no-default", "low"),
+        # Without capabilities Codex decides.
+        ("gpt-unlisted", "persistent"),
+    ],
+)
+def test_persistent_mode_is_never_ranked_against_the_ladder(model: str, expected: str) -> None:
+    clamped = app_server.clamp_codex_effort_for_model("persistent", model, _PERSISTENT_CATALOG)
+    assert clamped == expected
+
+
+async def test_explicit_persistent_pick_is_refused_for_a_model_without_it() -> None:
+    client = AsyncMock(spec=app_server.CodexAppServerClient)
+    client.request.return_value = {"result": {"data": _PERSISTENT_CATALOG}}
+
+    with pytest.raises(ValueError, match="not available for model 'gpt-6-sol'"):
+        await app_server.resolve_codex_effort_for_model(
+            client, "persistent", "gpt-6-sol", reject_unadvertised=True
+        )
+    assert (
+        await app_server.resolve_codex_effort_for_model(
+            client, "persistent", "gpt-6.3-astra", reject_unadvertised=True
+        )
+        == "persistent"
+    )
+    # Ranked levels still clamp rather than fail.
+    assert (
+        await app_server.resolve_codex_effort_for_model(
+            client, "xhigh", "gpt-6-sol", reject_unadvertised=True
+        )
+        == "max"
+    )
+    # An explicit pick needs the catalog to list it, not just to be silent.
+    with pytest.raises(ValueError, match="lists no reasoning levels for 'gpt-unlisted'"):
+        await app_server.resolve_codex_effort_for_model(
+            client, "persistent", "gpt-unlisted", reject_unadvertised=True
+        )
+
+
+async def test_explicit_persistent_pick_is_refused_when_the_catalog_cannot_be_read() -> None:
+    client = AsyncMock(spec=app_server.CodexAppServerClient)
+    client.request.side_effect = ConnectionError("app-server unreachable")
+
+    with pytest.raises(ValueError, match="Could not read the Codex model catalog"):
+        await app_server.resolve_codex_effort_for_model(
+            client, "persistent", "gpt-6.3-astra", reject_unadvertised=True
+        )
+
+
 async def test_live_effort_validation_reads_hidden_models_and_later_pages() -> None:
     client = AsyncMock(spec=app_server.CodexAppServerClient)
     client.request.side_effect = [

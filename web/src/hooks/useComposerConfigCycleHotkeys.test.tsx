@@ -73,6 +73,23 @@ describe("useComposerConfigCycleHotkeys", () => {
     expect(select).not.toHaveBeenCalled();
   });
 
+  it("never cycles onto Persistent mode, but cycles away from it", () => {
+    const select = vi.fn();
+    const efforts = (current: string) =>
+      ["high", "xhigh", "persistent"].map((key) =>
+        choice(key, { checked: key === current, onSelect: () => select(key) }),
+      );
+    const { rerender } = renderHook(
+      ({ current }) => useComposerConfigCycleHotkeys(undefined, efforts(current)),
+      { initialProps: { current: "xhigh" } },
+    );
+
+    act(() => window.dispatchEvent(event({ code: "KeyE" })));
+    rerender({ current: "persistent" });
+    act(() => window.dispatchEvent(event({ code: "KeyE" })));
+    expect(select.mock.calls).toEqual([["high"], ["high"]]);
+  });
+
   it("starts an unknown selection at the first selectable choice", () => {
     const select = vi.fn();
     renderHook(() =>

@@ -1163,3 +1163,40 @@ def test_old_side_chat_forwarder_cannot_unregister_its_replacement(tmp_path: Pat
     side_chat.unregister_side_chat_forwarder(tmp_path, old)
     assert side_chat._side_chat_forwarders[tmp_path].codex_client is replacement
     side_chat.unregister_side_chat_forwarder(tmp_path, replacement)
+
+
+@pytest.mark.asyncio
+async def test_side_persistent_effort_needs_the_models_catalog_to_list_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Persistent pick the model lacks is refused; an unreadable catalog does not block turns."""
+    monkeypatch.setattr(codex_app_server, "_effort_catalog_cache", {})
+    client = _FakeCodexClient({"model/list": _CATALOG})
+    with pytest.raises(side_chat.SideChatEffortUnavailable) as refused:
+        await side_chat.submit_side_turn(
+            client, "thread_side", "hello", model="gpt-6-sol", effort="persistent"
+        )
+    assert refused.value.reason is not None
+    assert "not available for model 'gpt-6-sol'" in refused.value.reason
+    assert [method for method, _ in client.calls] == ["model/list"]
+
+    class _NoCatalogClient(_FakeCodexClient):
+        async def request(self, method: str, params: _JsonObject) -> _JsonObject:
+            if method == "model/list":
+                raise ConnectionError("catalog unavailable")
+            return await super().request(method, params)
+
+    # The saved effort is resent every turn, so a catalog outage leaves it to Codex.
+    unreadable = _NoCatalogClient({})
+    await side_chat.submit_side_turn(
+        unreadable, "thread_side", "hello", model="gpt-6-sol", effort="persistent"
+    )
+    assert unreadable.calls[-1] == (
+        "turn/start",
+        {
+            "threadId": "thread_side",
+            "input": [{"type": "text", "text": "hello"}],
+            "model": "gpt-6-sol",
+            "effort": "persistent",
+        },
+    )
