@@ -91,14 +91,15 @@ Example catalog entry:
 }
 ```
 
-`auth` is `none`, `bearer`, `oauth`, `github` or `databricks`. `status` is the
-caller's sign-in state, read from the stored account:
+`auth` is `none`, `bearer`, `oauth`, `github`, `databricks` or
+`databricks_profile`. `status` is the caller's sign-in state, read from the
+stored account:
 
 | `status` | Meaning |
 | --- | --- |
 | `connected` | An account is stored and its access token is unexpired, or was just refreshed. |
 | `sign_in_required` | No account is stored, or its expired token could not be refreshed. |
-| `not_needed` | `auth: none`. |
+| `not_needed` | `auth: none` or `databricks_profile` (no per-user account). |
 | `unavailable` | `github`/`databricks` whose connection is not configured on the server. |
 | `error` | The refresh failed for another reason (timeout, provider unreachable). |
 
