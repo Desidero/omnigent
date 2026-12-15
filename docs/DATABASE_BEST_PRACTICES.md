@@ -238,6 +238,14 @@ longer reads too many rows; bound it instead.
 does. **Required:** a hint names an index that exists and is visible.
 **Recommended:** the filter binds the hinted index's leading columns.
 
+SQLite orders joins from `sqlite_stat1`, which it never writes by itself, and a
+connection reads it only when it opens. The server refreshes it at startup and
+hourly (`omnigent/db/sqlite_statistics.py`): `PRAGMA optimize=0x10002`, or a
+sampled `ANALYZE` before SQLite 3.46; pooled connections reopen when the
+statistics change. A SQLite plan check states whether it runs with statistics;
+to repair a database by hand, run `ANALYZE;` on it once and restart the
+processes that use it.
+
 **Recommended:** Test every variant a query can send: each optional filter
 present and absent, and the first page and a cursor page. The store suites run
 on SQLite, PostgreSQL, CockroachDB, and MySQL in CI, so one store test covers

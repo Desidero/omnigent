@@ -36,6 +36,7 @@ from omnigent.db.cockroachdb import (
 )
 from omnigent.db.metrics import record_transaction_retry
 from omnigent.db.query_context import query_name_scope
+from omnigent.db.sqlite_statistics import reload_statistics_on_change
 from omnigent.entities import NewConversationItem
 
 _logger = logging.getLogger(__name__)
@@ -332,6 +333,7 @@ def _create_engine(db_uri: str, *, pool: dict[str, Any] | None = None) -> Engine
             finally:
                 cur.close()
 
+        reload_statistics_on_change(engine)
         return engine
     # Lakebase (managed Postgres) authenticates with a short-lived OAuth token
     # re-minted per connection; everything else uses the static URI as-is. The
@@ -931,6 +933,12 @@ def _initialize_or_verify_schema(
                 f"\n"
                 f"to inspect or retry the migration manually."
             )
+
+
+def cached_engines() -> list[Engine]:
+    """Return the engines this process has opened through the engine cache."""
+    with _engine_lock:
+        return list(_engine_cache.values())
 
 
 def clear_engine_cache() -> None:
