@@ -1,7 +1,7 @@
 # reconnect-keeps-history
 
-Needs: lean-history-items, transcript-in-row-anchor
-Covers: 32cc3a8fb2e95af9
+Needs: lean-history-items, transcript-hold-position
+Covers: 323c5c8e8e104500
 
 Scrolled up in a conversation when the connection drops, you keep the
 history you were reading: after a long gap the client reads back far enough

@@ -1,6 +1,6 @@
 # remember-opened-parts
 
-Needs: lean-history-items, transcript-in-row-anchor
+Needs: lean-history-items, transcript-hold-position
 Covers: 525e18264b44b149
 
 What you open in a reply (a tool card or tool group, the "Worked for" fold,
