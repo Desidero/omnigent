@@ -1,7 +1,7 @@
 # session-telemetry
 
 Needs: telemetry-attribution
-Covers: fe055cdf07631ff3
+Covers: 5e7b11c10e7ebfcc
 
 Every span of a turn carries session metadata (title, labels, project, agent,
 git branch and remote, workspace, host name), and the agent span records the
