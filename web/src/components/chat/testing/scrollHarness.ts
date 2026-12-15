@@ -27,6 +27,14 @@ export interface ScrollHarnessOptions {
   isPane?: (element: HTMLElement) => boolean;
   /** Report as iOS WebKit, and count a script write while a finger is down as a failure. */
   ios?: boolean;
+  /**
+   * Lay the pane out each time a node leaves it: the scroll position is clamped
+   * to the range of the DOM as it stands then, before the rest of the commit's
+   * changes apply. A worst case of the in-between layout an iOS trace showed.
+   */
+  layoutOnRemoval?: boolean;
+  /** Fire `scrollend` once a frame passes with no scroll after one that scrolled. */
+  scrollEnd?: boolean;
 }
 
 export interface ScrollWrite {
@@ -159,6 +167,7 @@ export function createScrollHarness(options: ScrollHarnessOptions): ScrollHarnes
   let viewport = options.viewport;
   let top = 0;
   let scrollQueued = false;
+  let scrollEndDue = false;
   let touching = false;
   let touchY = 0;
   let bounceBy = 0;
@@ -213,7 +222,7 @@ export function createScrollHarness(options: ScrollHarnessOptions): ScrollHarnes
       height += px(child.style.marginTop) + childHeight + px(child.style.marginBottom);
       count++;
     }
-    return height + px(style.rowGap) * Math.max(0, count - 1);
+    return Math.max(px(style.minHeight), height + px(style.rowGap) * Math.max(0, count - 1));
   };
 
   /** Top of an element inside the pane's content, from the top of the scrolled content. */
@@ -369,6 +378,16 @@ export function createScrollHarness(options: ScrollHarnessOptions): ScrollHarnes
     },
   });
 
+  const realRemoveChild = Node.prototype.removeChild;
+  if (options.layoutOnRemoval) {
+    Node.prototype.removeChild = function <T extends Node>(this: Node, child: T): T {
+      const inside = this instanceof Element && inPane(this);
+      const removed = realRemoveChild.call(this, child) as T;
+      if (inside) clampTop();
+      return removed;
+    };
+  }
+
   vi.stubGlobal("ResizeObserver", HarnessResizeObserver);
   vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
     const id = nextFrameId++;
@@ -389,8 +408,15 @@ export function createScrollHarness(options: ScrollHarnessOptions): ScrollHarnes
     dispatchScroll() {
       act(() => {
         clampTop();
-        if (!scrollQueued) return;
+        if (!scrollQueued) {
+          if (scrollEndDue && options.scrollEnd) {
+            scrollEndDue = false;
+            pane().dispatchEvent(new Event("scrollend"));
+          }
+          return;
+        }
         scrollQueued = false;
+        scrollEndDue = !touching;
         fireEvent.scroll(pane());
       });
     },
@@ -543,6 +569,7 @@ export function createScrollHarness(options: ScrollHarnessOptions): ScrollHarnes
         if (descriptor) Object.defineProperty(proto, name, descriptor);
         else Reflect.deleteProperty(proto, name);
       }
+      Node.prototype.removeChild = realRemoveChild;
       for (const observer of [...HarnessResizeObserver.all]) observer.disconnect();
       vi.unstubAllGlobals();
       vi.restoreAllMocks();
