@@ -142,6 +142,13 @@ export interface FollowSnapshot {
 export const GESTURE_QUIET_MS = 150;
 /** An end command that settles short of the end, with no reader input since, is reissued this often. */
 export const END_RETRIES = 3;
+/**
+ * End commands settling short at the same spot, with the same range and no
+ * input between them, this many times in a row stop pins until the range
+ * changes, the reader acts or Jump to latest: something outside the transcript
+ * keeps moving the pane back, and fighting it makes the view flip.
+ */
+export const SHORT_SETTLES = END_RETRIES + 1;
 /** The same shrink at the end this many times in a row stops pins until the content changes otherwise. */
 export const LOOP_PINS = 3;
 /** Shrinks further apart than this are separate changes, not a loop. */
@@ -218,8 +225,14 @@ export class TranscriptFollow {
   private retriedAt = 0;
   private loopTimer: ReturnType<typeof setTimeout> | null = null;
   private undonePins = 0;
+  /** Where the last end command settled short (range and scrollTop), and how many times in a row. */
+  private shortLanding: { range: number; top: number } | null = null;
+  private shortSettles = 0;
+  /** Which detector holds pins (the `looping` hold): repeated shrinks, repeated short settles. */
+  private undoneHeld = false;
   /** The end a virtualizer write moved a following pane up to, before the shrink was laid out. */
   private shrinkWritten: number | null = null;
+  private shortHeld = false;
   /** The scroll range at the previous resize. */
   private resizedRange = 0;
 
@@ -489,13 +502,34 @@ export class TranscriptFollow {
   }
 
   private clearLoop(): void {
+    this.clearUndone();
+    this.clearShort();
+  }
+
+  /** Forget the repeated shrinks, and lift their hold. */
+  private clearUndone(): void {
     this.undoneEnd = null;
     this.undoneTo = null;
     this.undonePins = 0;
     this.loopRetried = false;
     if (this.loopTimer !== null) clearTimeout(this.loopTimer);
     this.loopTimer = null;
-    if (this.state.looping) this.dispatch({ type: "hold", hold: "loop", on: false });
+    this.undoneHeld = false;
+    this.syncLoopHold();
+  }
+
+  /** Forget the repeated short settles, and lift their hold. */
+  private clearShort(): void {
+    this.shortLanding = null;
+    this.shortSettles = 0;
+    this.shortHeld = false;
+    this.syncLoopHold();
+  }
+
+  /** Pins wait while either detector holds them. */
+  private syncLoopHold(): void {
+    const on = this.undoneHeld || this.shortHeld;
+    if (this.state.looping !== on) this.dispatch({ type: "hold", hold: "loop", on });
   }
 
   private onInput(intent: FollowIntent, target: EventTarget | null): void {
@@ -563,7 +597,7 @@ export class TranscriptFollow {
     )
       this.noteUndonePin(this.resizedRange, range);
     this.resizedRange = range;
-    if (this.state.looping && this.loopTimer !== null) this.armLoopRetry();
+    if (this.undoneHeld && this.loopTimer !== null) this.armLoopRetry();
     // A shrink that left the pane short of its new end did not clamp it.
     if (el && el.scrollTop < this.range() - AT_END_PX) this.resetRange();
     else this.lowestRange = Math.min(this.lowestRange, this.range());
@@ -605,15 +639,34 @@ export class TranscriptFollow {
     this.undoneTo = clampTo;
     this.undoneAt = now;
     this.undonePins = again ? this.undonePins + 1 : 1;
-    if (this.state.looping) return;
+    if (this.undoneHeld) return;
     // A retry that held past the window ended that loop; a later shrink starts afresh.
     if (this.loopRetried && now - this.retriedAt > LOOP_WINDOW_MS) this.loopRetried = false;
     // After one retry, the same shrink holds again for good (until the content moves on).
     if (this.undonePins < LOOP_PINS && !(this.loopRetried && samePair)) return;
-    this.dispatch({ type: "hold", hold: "loop", on: true });
+    this.undoneHeld = true;
+    this.syncLoopHold();
     // An end command still running would keep chasing the end.
     this.cancelScroll();
     if (!this.loopRetried) this.armLoopRetry();
+  }
+
+  /** Count an end command that settled short; true when that holds pins (see `SHORT_SETTLES`). */
+  private noteShortSettle(): boolean {
+    const el = this.el;
+    if (!el) return false;
+    const landing = { range: this.range(), top: el.scrollTop };
+    const previous = this.shortLanding;
+    const same =
+      previous !== null &&
+      Math.abs(landing.range - previous.range) <= AT_END_PX &&
+      Math.abs(landing.top - previous.top) <= AT_END_PX;
+    this.shortSettles = same ? this.shortSettles + 1 : 1;
+    this.shortLanding = landing;
+    if (this.shortSettles < SHORT_SETTLES) return false;
+    this.shortHeld = true;
+    this.syncLoopHold();
+    return true;
   }
 
   /** Content that toggled quickly and then stayed still gets one more pin. */
@@ -623,7 +676,8 @@ export class TranscriptFollow {
       this.loopTimer = null;
       this.loopRetried = true;
       this.retriedAt = performance.now();
-      this.dispatch({ type: "hold", hold: "loop", on: false });
+      this.undoneHeld = false;
+      this.syncLoopHold();
       this.reconcile();
       this.publish();
     }, LOOP_RETRY_MS);
@@ -638,7 +692,10 @@ export class TranscriptFollow {
       Math.abs(range - this.undoneEnd) > AT_END_PX &&
       Math.abs(range - this.undoneTo!) > AT_END_PX
     )
-      this.clearLoop();
+      this.clearUndone();
+    // So has content whose end commands kept settling short at one range.
+    if (this.shortLanding !== null && Math.abs(range - this.shortLanding.range) > AT_END_PX)
+      this.clearShort();
     if (!this.el || !gateOpen(this.state) || this.state.endPending) return;
     if (this.distance() <= AT_END_PX) return;
     this.endRetries = END_RETRIES;
@@ -661,6 +718,11 @@ export class TranscriptFollow {
       // Input and cancels supersede the command, so this one had none since it started.
       if (command !== this.endCommand) return;
       this.dispatch({ type: "endPending", pending: false });
+      if (reached) this.clearShort();
+      else if (this.noteShortSettle()) {
+        this.publish();
+        return;
+      }
       // Retired short of the end (a clamp read as external, a safety valve):
       // go again, a bounded number of times.
       if (!reached && this.endRetries > 0) {
