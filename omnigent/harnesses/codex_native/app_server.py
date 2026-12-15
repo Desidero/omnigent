@@ -95,6 +95,7 @@ from omnigent.inner import _proc
 from omnigent.inner._subprocess_lifecycle import subprocess_exited
 from omnigent.inner.codex_executor import (
     _CODEX_ROUTER_HOOK_MODULE,
+    _GATEWAY_AUTH_TIMEOUT_MS,
     _clean_codex_env,
     _codex_cli_version,
     _codex_home_config_source_from_env,
@@ -4211,13 +4212,17 @@ def _databricks_codex_gateway(
     Return the Codex gateway URL, shell helper, cadence and structured auth for *host*.
 
     ucode state is the source of truth for the gateway and auth; the
-    profile-derived gateway is the fallback.
+    profile-derived gateway is the fallback. The recorded token command may
+    select another profile on the same host, so it is pinned to *profile*
+    (:func:`~omnigent.inner.databricks_executor.profile_pinned_token_command`).
 
     :param host: Databricks workspace host, e.g. ``"https://example.databricks.com"``.
     :param profile: ``~/.databrickscfg`` profile name, e.g. ``"oss"``.
     :returns: ucode's ``codex`` entry for *host* when it names both a base URL and
-        an auth command, else the profile-derived gateway with default auth settings.
+        an auth command, its token command pinned to *profile*, else the
+        profile-derived gateway with default auth settings.
     """
+    from omnigent.inner.databricks_executor import profile_pinned_token_command
     from omnigent.onboarding.ucode_state import read_ucode_state
 
     try:
@@ -4232,7 +4237,15 @@ def _databricks_codex_gateway(
         workspace_state = None
     agent = workspace_state.agent("codex") if workspace_state is not None else None
     if agent is not None and agent.base_url and agent.auth_command:
-        return agent.base_url, agent.auth_command, agent.auth_refresh_interval_ms, agent.auth
+        auth_command = profile_pinned_token_command(agent.auth_command, host, profile)
+        auth: dict[str, object] | None = agent.auth
+        if auth_command != agent.auth_command:
+            # The structured argv would run the recorded command instead. Its deadline
+            # was sized for that command alone, so it may only extend the default.
+            timeout = agent.auth.get("timeout_ms")
+            longer = type(timeout) is int and timeout > _GATEWAY_AUTH_TIMEOUT_MS
+            auth = {"timeout_ms": timeout} if longer else None
+        return agent.base_url, auth_command, agent.auth_refresh_interval_ms, auth
     return (
         _databricks_codex_base_url(host),
         _databricks_codex_auth_command(host, profile),

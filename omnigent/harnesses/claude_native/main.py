@@ -3458,6 +3458,7 @@ def _ucode_config_for_profile(
     if not profile:
         return None
 
+    from omnigent.inner.databricks_executor import profile_pinned_token_command
     from omnigent.onboarding.databricks_config import get_workspace_url_for_profile
     from omnigent.onboarding.ucode_state import read_ucode_state
 
@@ -3603,7 +3604,7 @@ def _ucode_config_for_profile(
     # rejects.
     return ClaudeNativeUcodeConfig(
         env=env,
-        api_key_helper=_profile_pinned_auth_command(
+        api_key_helper=profile_pinned_token_command(
             agent_state.auth_command, workspace_url, profile
         ),
         model=default_model
@@ -3614,69 +3615,6 @@ def _ucode_config_for_profile(
         # Keep that translation here; launch consumers treat ids as opaque.
         model_overrides=served_canonical_overrides(routable_models),
     )
-
-
-# Omnigent's own token commands, which mint a current token on every run.
-_OMNIGENT_TOKEN_MINT_MODULES = (
-    "omnigent.host.databricks_credential",
-    "omnigent.inner.databricks_token",
-)
-
-
-def _profile_pinned_auth_command(
-    auth_command: str,
-    workspace_url: str,
-    profile: str,
-) -> str:
-    """Make the recorded token command mint a current token for the named profile.
-
-    ucode writes its own token command into ``~/.ucode/state.json``, and it
-    selects the workspace however ucode was configured — often by host. The
-    server's router client instead authenticates as the ``kind: databricks``
-    provider's named profile. When two ``~/.databrickscfg`` profiles point at
-    one host, those are two different identities: re-authing one leaves the
-    other's token expired, and the pane and the router disagree about whether
-    the workspace is reachable. The named profile is the authority, so the
-    helper mints from it first.
-
-    A recorded ``databricks auth token`` command stays as the fallback before
-    the databricks-sdk mint: the named profile may hold no usable credential
-    (the config names ``DEFAULT`` while the user authenticated under another
-    profile). Omnigent's own mints are kept as they are. Any other command, such
-    as a read of a cached token file or of an exported bearer, may not renew its
-    token, and Claude Code would keep sending it after it expires; it runs only
-    when nothing else mints one.
-
-    :param auth_command: The token command ucode recorded for this agent.
-    :param workspace_url: The profile's workspace, e.g.
-        ``"https://example.databricks.com"``.
-    :param profile: The ``~/.databrickscfg`` profile the config named.
-    :returns: The command to install as ``apiKeyHelper``.
-    """
-    from omnigent.inner.databricks_executor import databricks_bearer_token_command
-
-    if "databricks auth token" not in auth_command:
-        if any(module in auth_command for module in _OMNIGENT_TOKEN_MINT_MODULES):
-            return auth_command
-        # Name the profile only: the recorded command may carry a token.
-        log_info_once(
-            _logger,
-            "native-claude: the recorded token command may serve a cached token; minting "
-            "from Databricks profile %r first and keeping it as the last resort",
-            profile,
-        )
-        return databricks_bearer_token_command(
-            workspace_url, profile, last_resort_command=auth_command
-        )
-    pinned = databricks_bearer_token_command(workspace_url, profile)
-    if pinned == auth_command:
-        return auth_command
-    _logger.info(
-        "native-claude: pinning the token helper to Databricks profile %r "
-        "(ucode's recorded command selects the workspace its own way)",
-        profile,
-    )
-    return databricks_bearer_token_command(workspace_url, profile, fallback_command=auth_command)
 
 
 def _provider_config_for_native_claude(entry: ProviderEntry) -> ClaudeNativeUcodeConfig | None:
