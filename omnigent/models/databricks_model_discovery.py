@@ -180,7 +180,14 @@ def _advertises_api_type(service: dict[str, object], api_type: str) -> bool:
 
 
 def _is_gemini_service(service: dict[str, object], model_id: str) -> bool:
-    """Whether *service* supports the native Gemini gateway wire protocol."""
+    """Whether *service* serves the native Gemini wire protocol and can call tools.
+
+    A service whose ``capabilities`` report ``function_calling: false`` (image
+    models such as ``gemini-nano-banana-2-1``) cannot run an agent turn.
+    """
+    capabilities = service.get("capabilities")
+    if isinstance(capabilities, dict) and capabilities.get("function_calling") is False:
+        return False
     has_explicit, reported = _reported_api_types(service)
     if not has_explicit:
         return _bare_model_id(model_id).startswith("gemini-")
@@ -471,7 +478,7 @@ def discover_databricks_gemini_models(
     transport: httpx.BaseTransport | None = None,
     workspace_id: str | None = None,
 ) -> tuple[str, ...]:
-    """List model services accepted by the native Gemini gateway route."""
+    """List the model services agy can run through the native Gemini gateway route."""
     with httpx.Client(transport=transport, timeout=_HTTP_TIMEOUT_S) as client:
         models = _list_model_service_ids(
             client,
