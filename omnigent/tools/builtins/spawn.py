@@ -389,6 +389,7 @@ def _build_sys_session_send_schema(
                                             "xhigh",
                                             "max",
                                             "ultra",
+                                            "persistent",
                                         ],
                                         "description": (
                                             "Optional reasoning level for the "
@@ -396,7 +397,9 @@ def _build_sys_session_send_schema(
                                             "only when this send CREATES the "
                                             "session; unsupported harness/value "
                                             "combinations are rejected. Omitted = "
-                                            "the harness or model default."
+                                            "the harness or model default. "
+                                            "'persistent' is Codex's long-running "
+                                            "mode, only on models that list it."
                                         ),
                                     },
                                     "file_ids": {
@@ -1170,12 +1173,14 @@ class SysSessionCreateTool(Tool):
                                 "xhigh",
                                 "max",
                                 "ultra",
+                                "persistent",
                             ],
                             "description": (
                                 "Optional reasoning level for the child "
                                 "session, e.g. 'high'. Only for harnesses "
                                 "with effort plumbing; omit to use the "
-                                "agent's default."
+                                "agent's default. 'persistent' is Codex's "
+                                "long-running mode, only on models that list it."
                             ),
                         },
                         "permission_mode": {
