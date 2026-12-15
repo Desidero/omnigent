@@ -144,8 +144,15 @@ reach a Databricks session:
 | Variable | Value |
 |---|---|
 | `AGY_LLM_GATEWAY_URL`, `AGY_LLM_GATEWAY_API_KEY` | The adapter's local URL and its per-session key, sent as `Authorization: Bearer`. |
-| `AGY_LLM_GATEWAY_MODELS` | The discovered Gemini model services in agy's spelling, newest first: `system.ai.gemini-3-8-flash` becomes `gemini-3.8-flash`. Ambiguous spellings are left out. |
+| `AGY_LLM_GATEWAY_MODELS` | The discovered Gemini model services in agy's spelling, newest first: `system.ai.gemini-3-8-flash` becomes `gemini-3.8-flash`. agy starts on the first one when the session names no model. Ambiguous spellings are left out, and so are services whose listing reports `function_calling: false` (image models), since they cannot run an agent turn. |
 | `AGY_LLM_GATEWAY_TIER_PRO`, `_FLASH`, `_FLASH_LITE` | The newest served model of that kind. A missing kind takes the nearest served kind (Flash ↔ Flash-Lite, then Pro), else the newest model. agy runs background work, including Auto mode's command reviewer, on these tiers. |
+
+A session's model is matched to these names before agy starts: the exact name,
+its served spelling (`system.ai.gemini-4-neon`), a kind (`pro`, `flash`,
+`flash-lite`), which takes the newest model of that kind, or a word in the name
+(`neon` becomes `gemini-4-neon`).
+A model that matches nothing fails the launch and lists the served names; agy
+would otherwise switch to its default model without saying so.
 
 The session's `settings.json` does not select `modelProvider: "gemini"`; a value
 left from an earlier API-key launch is removed on resume.

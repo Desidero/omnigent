@@ -15,13 +15,16 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from omnigent.errors import OmnigentError
 from omnigent.harnesses.antigravity_native.credentials import databricks_token_source
 from omnigent.harnesses.antigravity_native.gateway import (
     GeminiDatabricksGateway,
+    agy_model_choice,
     agy_model_names,
     gateway_environment,
     resolve_model,
     run,
+    with_served_model,
     wrap_agy_gateway_launch,
 )
 from omnigent.inner.credential_proxy import DatabricksProfileTokenProvider
@@ -114,6 +117,51 @@ def test_gateway_environment_lists_served_models_and_tiers(served, models, tiers
     for name in names:
         assert resolve_model(name, served) in served
     assert agy_model_names(("system.ai.gemini-3-8-flash", "databricks-gemini-3-8-flash")) == ()
+
+
+_SERVED_NAMES = agy_model_names(
+    (
+        "system.ai.gemini-4-neon",
+        "system.ai.gemini-4-carbon",
+        "system.ai.gemini-3-8-flash",
+        "system.ai.gemini-3-8-flash-lite",
+        "system.ai.gemini-3-1-pro",
+    )
+)
+
+
+@pytest.mark.parametrize(
+    ("requested", "chosen"),
+    [
+        ("gemini-4-neon", "gemini-4-neon"),
+        ("system.ai.gemini-4-neon", "gemini-4-neon"),
+        ("gemini-3-8-flash", "gemini-3.8-flash"),
+        (" Neon ", "gemini-4-neon"),
+        # A kind takes its newest model, never a different kind of the same version.
+        ("flash", "gemini-3.8-flash"),
+        ("flash-lite", "gemini-3.8-flash-lite"),
+        ("pro", "gemini-3.1-pro"),
+        ("carbon", "gemini-4-carbon"),
+    ],
+)
+def test_agy_model_choice_matches_a_served_name(requested: str, chosen: str) -> None:
+    assert agy_model_choice(requested, _SERVED_NAMES) == chosen
+
+
+@pytest.mark.parametrize("requested", ["ultra", "gemini", "4", "3.8"])
+def test_agy_model_choice_refuses_an_unserved_model(requested: str) -> None:
+    with pytest.raises(OmnigentError, match=r"is not served.*gemini-4-neon"):
+        agy_model_choice(requested, _SERVED_NAMES)
+
+
+def test_launch_model_is_spelled_as_served() -> None:
+    argv = ["/test/agy", "--csrf_token=x", "--model", "neon"]
+    assert with_served_model(argv, _SERVED_NAMES) == [*argv[:-1], "gemini-4-neon"]
+    assert with_served_model(["/test/agy", "--model=flash"], _SERVED_NAMES) == [
+        "/test/agy",
+        "--model=gemini-3.8-flash",
+    ]
+    assert with_served_model(["/test/agy"], _SERVED_NAMES) == ["/test/agy"]
 
 
 def test_wrapper_is_scoped_to_resolved_launch() -> None:
