@@ -1,6 +1,6 @@
 # factory-role-host-picker
 
-Needs: factory-sandbox-role-start
+Needs: none
 Covers: 37c704c8b2c5da0b
 
 The project owner picks where each Factory role runs, in the role's
@@ -11,7 +11,7 @@ sandboxes. Before, a role's host could be set only through the API.
 
 - **Turn on:** on by default; the sandbox option needs managed sandboxes on the server.
 - **Docs:** [Sessions](../../feature-map/sessions.md) (Factory **Team**).
-- **Upstream:** proposed from https://github.com/Desidero/omnigent/tree/feat/factory-role-host-picker; stacked on the branch of `factory-sandbox-role-start`.
+- **Upstream:** proposed from https://github.com/Desidero/omnigent/tree/feat/factory-role-host-picker.
 
 ## Must hold
 
