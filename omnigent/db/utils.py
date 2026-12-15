@@ -933,6 +933,12 @@ def _initialize_or_verify_schema(
             )
 
 
+def cached_engines() -> list[Engine]:
+    """Return the engines this process has opened through the engine cache."""
+    with _engine_lock:
+        return list(_engine_cache.values())
+
+
 def clear_engine_cache() -> None:
     """
     Dispose of all cached engines and clear the engine cache.
