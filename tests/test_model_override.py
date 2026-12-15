@@ -180,6 +180,7 @@ class TestModelFamilyMismatch:
             # The native agy CLI serves Claude/GPT ids from the account's own
             # quota, so only the Gemini-API-key SDK harness is Gemini-only.
             ("antigravity-native", "claude-sonnet-4-6"),
+            ("antigravity-native", "system.ai.gemini-3-8-flash"),
             ("native-antigravity", "gpt-oss-120b-medium"),
             ("kiro-native", "claude-sonnet-4.5"),
             ("native-kiro", "gpt-5.4-mini"),
@@ -225,7 +226,7 @@ class TestModelFamilyMismatch:
             # The native agy CLI runs Claude/GPT ids but never a Databricks-served
             # spelling, so every such prefix is rejected for it.
             ("native-antigravity", "databricks-gpt-5-4", "not Databricks-served"),
-            ("antigravity-native", "system.ai.gemini-3-8-flash", "not Databricks-served"),
+            ("antigravity-native", "system.ai.claude-opus-4-8", "not Databricks-served"),
             ("agy-native", "databricks/databricks-gpt-5-4", "not Databricks-served"),
         ],
     )

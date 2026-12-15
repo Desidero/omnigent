@@ -159,7 +159,8 @@ def model_family_mismatch(harness: str, model: str) -> str | None:
     but accepts Gemini shapes and bare/ambiguous ids the SDK may honor.
     The native ``antigravity-native`` harness rejects only Databricks-served
     ids (:func:`is_databricks_model_id`): the agy CLI serves whatever its
-    account's catalog lists, under agy's own model names.
+    account's catalog lists, under agy's own model names. A served Gemini
+    spelling passes, since a Databricks profile's gateway maps it to agy's.
     Multi-model harnesses (pi, openai-agents) accept any validated id.
 
     :param harness: Harness id from the sub-agent spec, alias or
@@ -196,7 +197,11 @@ def model_family_mismatch(harness: str, model: str) -> str | None:
             f"Databricks-gateway models; got {model!r}. Use a Gemini id "
             "or the claude_code / codex / pi worker for those families."
         )
-    if canon in _ANTIGRAVITY_NATIVE_HARNESSES and is_databricks_model_id(model):
+    if (
+        canon in _ANTIGRAVITY_NATIVE_HARNESSES
+        and is_databricks_model_id(model)
+        and not lower.startswith("system.ai.gemini")
+    ):
         return (
             f"harness {canon!r} launches the agy CLI, which takes the ids `agy models` "
             f"lists, not Databricks-served ids; got {model!r}. Use an agy model id, "
