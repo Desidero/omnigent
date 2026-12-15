@@ -92,8 +92,11 @@ implements them separately, so a fix for one harness does not reach the others.
   recorded token command that only re-prints a cached token, such as a read of a
   token file or of an exported bearer, runs only when none of those mints a
   token, so a long session keeps working after the cached token expires.
-  Provider `auth_command`s on other routes are used as written. Coverage:
-  `tests/harnesses/claude_native/test_claude_native.py::test_a_token_command_that_may_not_renew_runs_last`
+  Codex on the same route keeps the saved gateway URL but mints for the
+  profile the same way, even when the gateway setup chose another profile on
+  that host. Provider `auth_command`s on other routes are used as written. Coverage:
+  `tests/harnesses/claude_native/test_claude_native.py::test_a_token_command_that_may_not_renew_runs_last`,
+  `tests/harnesses/codex_native/app_server/test_launch_config.py::test_build_codex_native_server_pins_the_saved_gateway_login_to_the_profile`
   and `tests/inner/test_databricks_auth_command.py::test_a_cached_token_command_runs_only_when_nothing_mints`.
 - `gemini-gateways`: configure native Gemini URL/key or Databricks profile routing,
   repair conflicting defaults, and keep the connection across tool turns.
