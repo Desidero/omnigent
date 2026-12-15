@@ -264,6 +264,104 @@ the store's cleanup, which reads the flag live, waits until the feature is
 on. Include `spaces` in `--features` for the apps that should serve them, as
 with `canvas` above.
 
+#### Moving spaces from the database store
+
+An app built from a release that kept spaces in its Lakebase database (tables
+in the schema `omx_spaces`) serves them from the volume once it runs this
+store, and no longer reads those tables. `omnigent debug
+copy-spaces-to-volume` copies them over: every live space with its ID, owner,
+name and creation time, its files, and each user's own space files (drafts,
+pins, per-space folders). Deleted spaces, directories and files are not
+copied. It only reads `omx_spaces` and only adds to the volume, create-only,
+so anything already in the volume is skipped and never overwritten; a space ID
+the volume holds for another owner is reported, not copied into.
+
+It is an offline migration: run it as one process, with nothing writing
+`omx_spaces` and nothing serving the volume. Before every run, stop each app or
+server still on the release that kept spaces in the database (the copy reads
+each scope in several transactions and would miss a write that lands
+meanwhile), and don't let the upgraded app serve until the copy has succeeded:
+deletions made in the upgraded app before or during the copy can be undone by
+it, and an account deleted there in between gets its spaces back (delete it
+again). If the app runs more than one instance, run the copy from a
+workstation with the app stopped instead of inside the app.
+
+Under `.copied-from-database/` in the volume's `spaces/` folder it marks each
+space or user scope `started` once its first write is in and `done` once it is
+copied whole. A later run skips done scopes, and started ones deleted in the
+volume since, and a user scope deleted in the volume before its copy began, so
+a whole space or user scope deleted there is not brought back. Files and
+folders deleted inside a scope whose copy had not finished are copied again. A
+run that stops part-way is safe to repeat. It prints how many spaces, user
+scopes, files and directories it copied or skipped and lists each item it could
+not copy, then exits 1 (run it again to retry them). With `--dry-run` it writes
+nothing and counts what the scopes not yet marked done hold in the database,
+some of which may already be in the volume.
+
+Caveats:
+
+- An error that repeats unchanged on every run keeps the command exiting 1 and
+  its scope unmarked: a name the volume store reserves (`.p`, `.ptr`, or a
+  name ending `.g<digits>`), a space ID another owner holds in the volume, an
+  incomplete file in the database, or a root that isn't a user key. When only
+  such errors are left, decide whether to leave those items in `omx_spaces`
+  only; once you accept that, the copy is finished and the app can serve with
+  its original command.
+- "A retired directory is still clearing; try again" means a folder deleted in
+  the volume still occupies that path. The copy doesn't clear it, and only the
+  serving app's cleanup does, so it can appear only if the upgraded app served
+  before the copy. Treat it like the errors above: leave that item in
+  `omx_spaces` only, or accept that letting the app serve to clear it can undo
+  deletions as described above, then run the copy again.
+- Progress of a deleted account's pending space cleanup is not copied; that
+  cleanup starts over in the volume.
+- Each file costs several Files API calls (about 200 ms each), so many spaces
+  take minutes.
+
+The app's own identity can read `omx_spaces` and write the volume, so the
+simplest way is to run it in the app's environment, as the upgraded build's
+first start. For a dry run first, deploy the upgraded build with this command
+in `src/app.yaml`; it runs the dry run and then idles without serving, so read
+its counts in the app's log (the platform may report the app as unhealthy,
+since it never listens on its port; that is expected):
+
+```yaml
+command: ["sh", "-c", "python -m omnigent debug copy-spaces-to-volume --app-env --dry-run; exec sleep infinity"]
+```
+
+Then copy, deploying with:
+
+```yaml
+command: ["sh", "-c", "python -m omnigent debug copy-spaces-to-volume --app-env && exec opentelemetry-instrument python app.py"]
+```
+
+The server starts only once the copy has succeeded; if it reports errors the
+app does not start, and the log names them. Fix the cause, then deploy again:
+the copy resumes. The copy delays start-up for as long as it runs, which can
+exceed the platform's start-up window for a large set of spaces; a restart
+resumes it. Once it has succeeded, deploy again with the original command.
+`--app-env` reads `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`, `PGSSLMODE`,
+`AP_LAKEBASE_ENDPOINT` and `AP_ARTIFACT_VOLUME_PATH`, mints Lakebase tokens as
+`src/app.py` does, and copies into `dbfs:$AP_ARTIFACT_VOLUME_PATH/spaces`.
+
+From a workstation, with workspace auth for the SDK (for example
+`DATABRICKS_CONFIG_PROFILE`), a Lakebase role that can read the `omx_spaces`
+tables, and write access to the volume:
+
+```bash
+omnigent debug copy-spaces-to-volume \
+  --database-url 'postgresql+psycopg://<your Lakebase role>@<PGHOST>:5432/<PGDATABASE>?sslmode=require' \
+  --lakebase-endpoint projects/<project>/branches/<branch>/endpoints/<endpoint> \
+  --volume-root dbfs:/Volumes/<catalog>/<schema>/<volume>/spaces \
+  --dry-run   # drop it to copy
+```
+
+Use the app's own database: the store's advisory locks are per database.
+Without `--lakebase-endpoint`, put a password in the URL instead; the command
+shows only the database's host and name. The tables are left as they were, so
+redeploying a release that kept spaces in the database serves them again;
+spaces made since in the volume are not in them.
+
 Known limitations of the interim store: cleanup of a deleted tree runs in
 bounded steps piggybacked on committed writes, so a large tree takes a while
 to disappear physically after it is already gone logically (a cleanup note
