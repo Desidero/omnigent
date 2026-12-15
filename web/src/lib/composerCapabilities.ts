@@ -96,7 +96,7 @@ export function effortLevelsForConv(
       return PI_NATIVE_EFFORT_LEVELS;
     default:
       // A non-native harness offers its declared family's ladder (claude-sdk →
-      // anthropic, codex → openai); with no family the shared default holds.
+      // anthropic, codex → codex); with no family the shared default holds.
       return effortFamily ? effortLevelsForFamily(effortFamily) : EFFORT_LEVELS;
   }
 }

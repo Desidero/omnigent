@@ -39,6 +39,8 @@ const DEVIN_NATIVE_WRAPPER = "devin-native-ui";
 const EFFORT_FAMILY_LEVELS: Readonly<Record<string, readonly string[]>> = {
   anthropic: ["low", "medium", "high", "xhigh", "max"],
   openai: ["none", "minimal", "low", "medium", "high", "xhigh"],
+  // Codex lists Persistent mode per model, so this static ladder leaves it out.
+  codex: ["none", "minimal", "low", "medium", "high", "xhigh"],
   gemini: ["low", "medium", "high"],
   copilot: ["low", "medium", "high", "xhigh"],
   pi: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],

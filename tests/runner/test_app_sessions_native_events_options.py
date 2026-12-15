@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -55,6 +55,36 @@ def _isolate_claude_model_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
         "ANTHROPIC_DEFAULT_HAIKU_MODEL",
     ):
         monkeypatch.delenv(var, raising=False)
+
+
+@pytest.mark.asyncio
+async def test_events_effort_change_refuses_codex_persistent_mode_on_pi_native(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Pi has no Persistent mode, so the runner refuses it instead of mapping it to ``max``."""
+    import omnigent.harnesses.pi_native.bridge as pi_native_bridge
+
+    conv_id = "5b0c6f2e9a7d4e1f8c3b2a1d0e9f8a7b"
+    monkeypatch.setattr(pi_native_bridge, "_BRIDGE_ROOT", tmp_path / "pi-bridge")
+    enqueue = Mock()
+    monkeypatch.setattr(pi_native_bridge, "enqueue_thinking_level_change", enqueue)
+    app, _ = await _build_app_for_spec(_harness_spec("pi-native"))
+
+    async with _runner_client(app) as client:
+        create_resp = await client.post(
+            "/v1/sessions",
+            json={"session_id": conv_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        resp = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={"type": "effort_change", "effort": "persistent"},
+        )
+
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"] == "unsupported_reasoning_effort"
+    enqueue.assert_not_called()
 
 
 @pytest.mark.asyncio
