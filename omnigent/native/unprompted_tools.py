@@ -56,6 +56,11 @@ UNPROMPTED_OMNIGENT_TOOLS: tuple[str, ...] = (
     "sys_user_inbox_post",
     "update_comment",
     "ui_open_file",
+    # The session's own open items list; the server takes raises and agent updates
+    # only from the session's bound runner.
+    "sys_open_items_raise",
+    "sys_open_items_update",
+    "sys_open_items_list",
 )
 """The Omnigent tools native sessions run without a default prompt."""
 
