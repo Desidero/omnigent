@@ -9,7 +9,13 @@ from types import MappingProxyType
 from omnigent.llms.errors import PermanentLLMError
 
 EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
-EFFORT_VALUES = frozenset(EFFORT_ORDER)
+#: Codex Persistent mode: keeps working on long-running tasks. Codex lists it
+#: per model in its catalog (``gpt-6.3-astra`` today).
+PERSISTENT_EFFORT = "persistent"
+#: Modes rather than rungs: kept out of ``EFFORT_ORDER`` so nothing ranks,
+#: clamps or cycles toward them. Only Codex accepts them.
+UNRANKED_EFFORTS = frozenset({PERSISTENT_EFFORT})
+EFFORT_VALUES = frozenset((*EFFORT_ORDER, *UNRANKED_EFFORTS))
 EFFORT_CLEAR_VALUES = frozenset({"default", "off", "reset"})
 
 # Fold a value to a canonical one, but only where the target ladder lacks it:
@@ -23,10 +29,12 @@ EFFORT_ALIASES: dict[str, str] = {"ultra": "xhigh", "max": "xhigh"}
 OPENAI_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh"})
 ANTHROPIC_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 CLAUDE_EFFORTS = ANTHROPIC_EFFORTS
-CODEX_EFFORTS = OPENAI_EFFORTS
+# The Codex app-server also takes Persistent mode on models that list it.
+CODEX_EFFORTS = OPENAI_EFFORTS | UNRANKED_EFFORTS
 # Codex advertises per-model reasoning levels via ``model/list``. Native launch
 # and dispatch clamp incompatible pairs; accept the full vocabulary here so
-# supported ``max``/``ultra`` settings survive harness-level validation.
+# supported ``max``/``ultra``/``persistent`` settings survive harness-level
+# validation.
 CODEX_NATIVE_EFFORTS = EFFORT_VALUES
 OPENAI_AGENTS_EFFORTS = OPENAI_EFFORTS
 GEMINI_EFFORTS = frozenset({"low", "medium", "high"})
@@ -38,7 +46,7 @@ COPILOT_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
 # pi's ``--thinking`` ladder is ``off|minimal|low|medium|high|xhigh|max``. Its
 # ``off`` is omnigent's ``none`` — ``off`` is reserved here as a
 # clear-to-default sentinel — so :func:`to_pi_thinking_level` translates.
-PI_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
+PI_EFFORTS = frozenset(EFFORT_ORDER)
 
 #: pi's spelling of "no thinking", i.e. canonical ``none``.
 PI_THINKING_OFF = "off"
@@ -137,6 +145,7 @@ def efforts_for_harness(harness: str | None) -> frozenset[str] | None:
     return {
         EffortFamily.ANTHROPIC: ANTHROPIC_EFFORTS,
         EffortFamily.OPENAI: OPENAI_EFFORTS,
+        EffortFamily.CODEX: CODEX_EFFORTS,
         EffortFamily.GEMINI: GEMINI_EFFORTS,
         EffortFamily.COPILOT: COPILOT_EFFORTS,
         EffortFamily.PI: PI_EFFORTS,
@@ -146,7 +155,7 @@ def efforts_for_harness(harness: str | None) -> frozenset[str] | None:
 
 def format_supported(values: Iterable[str]) -> str:
     """Return a stable comma-separated supported-values string."""
-    order = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+    order = [*EFFORT_ORDER, *sorted(UNRANKED_EFFORTS)]
     values_set = set(values)
     return ", ".join(value for value in order if value in values_set)
 
@@ -156,6 +165,52 @@ def unsupported_effort_message(effort: str, provider: str, supported: Iterable[s
     return (
         f"Effort {effort!r} is not supported by {provider}; "
         f"supported values: {format_supported(supported)}"
+    )
+
+
+def codex_advertised_efforts(entry: Mapping[str, object] | None) -> list[str] | None:
+    """Return the efforts one Codex catalog row lists, or ``None`` when it lists none.
+
+    Accepts ``model/list`` rows (``supportedReasoningEfforts`` /
+    ``reasoningEffort``) and ``codex debug models`` rows
+    (``supported_reasoning_levels`` / ``effort``).
+    """
+    if entry is None:
+        return None
+    levels = entry.get("supportedReasoningEfforts", entry.get("supported_reasoning_levels"))
+    if not isinstance(levels, list):
+        return None
+    return [
+        effort
+        for level in levels
+        if isinstance(level, dict)
+        and isinstance(effort := level.get("reasoningEffort", level.get("effort")), str)
+    ]
+
+
+def unadvertised_unranked_effort_message(
+    effort: str, model: str, advertised: Iterable[str] | None
+) -> str | None:
+    """Explain why *model* cannot take the unranked *effort*, or ``None`` when it can.
+
+    Only unranked efforts (Persistent mode) are checked: ranked ones clamp to
+    the nearest level the model lists instead of failing. ``None`` for
+    *advertised* means the catalog has no levels for *model*.
+    """
+    if effort not in UNRANKED_EFFORTS:
+        return None
+    if advertised is None:
+        return (
+            f"Codex's model catalog lists no reasoning levels for {model!r}, "
+            f"so reasoning effort {effort!r} cannot be confirmed."
+        )
+    listed = list(advertised)
+    if effort in listed:
+        return None
+    return (
+        f"Reasoning effort {effort!r} is not available for model {model!r}; "
+        f"Codex lists: {format_supported(listed) or 'none'}. "
+        "Pick a model that offers Persistent mode, or another effort."
     )
 
 

@@ -427,6 +427,52 @@ async def test_rejected_reset_returns_error_and_preserves_applied_settings(
     assert session.codex.catalog_cancelled == (failure == "timeout")
 
 
+@pytest.mark.parametrize("with_model", [False, True])
+async def test_persistent_mode_on_a_model_without_it_is_refused_with_the_reason(
+    client: httpx.AsyncClient,
+    native_session: _NativeSession,
+    with_model: bool,
+) -> None:
+    """The public PATCH names why Persistent mode was refused and keeps the applied settings."""
+    session = native_session
+    session.codex.failure = None
+    body = {"reasoning_effort": "persistent"}
+    if with_model:
+        body["model_override"] = "gpt-6-sol"
+
+    response = await client.patch(f"/v1/sessions/{session.session_id}", json=body)
+
+    assert response.status_code == 400, response.text
+    model = "gpt-6-sol" if with_model else "gpt-5.4"
+    assert f"not available for model '{model}'" in response.text
+    snapshot = await client.get(f"/v1/sessions/{session.session_id}")
+    assert snapshot.json()["reasoning_effort"] == "xhigh"
+    assert snapshot.json()["model_override"] == "gpt-5.4"
+    assert bridge.read_codex_config_effort(session.bridge_dir) == "xhigh"
+    assert bridge.read_codex_config_model(session.bridge_dir) == "gpt-5.4"
+    assert [method for method, _ in session.codex.requests] == ["model/list"]
+
+
+async def test_terminal_persistent_mode_is_mirrored_to_the_session(
+    client: httpx.AsyncClient,
+    native_session: _NativeSession,
+) -> None:
+    """An in-TUI ``/persistent`` reaches the session like any other effort, and resets."""
+    session = native_session
+    events = f"/v1/sessions/{session.session_id}/events"
+    for effort in ("persistent", None):
+        mirrored = await client.post(
+            events,
+            json={
+                "type": "external_reasoning_effort_change",
+                "data": {"reasoning_effort": effort},
+            },
+        )
+        assert mirrored.status_code < 300, mirrored.text
+        snapshot = await client.get(f"/v1/sessions/{session.session_id}")
+        assert snapshot.json()["reasoning_effort"] == effort
+
+
 @pytest.mark.parametrize(
     ("attempted", "newer_effort"),
     [("default", None), ("default", "high"), ("high", "high")],
