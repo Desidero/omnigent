@@ -53,6 +53,8 @@ N/A
 
 ## Release notes
 
+Should this change be included in the release notes? Choose exactly one.
+
 - [ ] No — no noteworthy user-facing change.
 - [x] Yes — include the entry in the Changelog section.
 
