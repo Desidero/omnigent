@@ -1,0 +1,253 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mh-avant <87989871+mh-avant@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 09:27:38 -0600
+Subject: [PATCH] fix(antigravity-native): start agy on a tool-capable model
+ and match model names
+
+On Databricks, agy starts on the first model in AGY_LLM_GATEWAY_MODELS when a
+session names none. The list sorted gemini-nano-banana-2.1, an image model
+without function calling, ahead of gemini-4-neon, so unpinned sessions ran agent
+turns on it. A session model such as "neon" went to agy's --model unchanged;
+agy rejected the name and fell back to that same default without saying so.
+
+Leave Gemini services whose listing reports function_calling: false out of the
+discovered models, and spell the session's --model as a served agy name before
+agy starts: the exact name, its served spelling, the newest model of a named
+kind (pro, flash, flash-lite), or the newest name with that word. A model that matches nothing fails the launch and lists the served
+names.
+
+Docs: docs/native-agy-gateways.md (Databricks)
+
+Not upstream yet: proposed from fix/agy-gateway-model-pick on top of fix/agy-databricks-gateway-mode; drop this copy once it merges.
+
+Signed-off-by: mh-avant <87989871+mh-avant@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/native-agy-gateways.md                   |  9 +++-
+ .../harnesses/antigravity_native/gateway.py   | 42 +++++++++++++++-
+ omnigent/models/databricks_model_discovery.py | 11 ++++-
+ .../test_antigravity_native_gateway.py        | 48 +++++++++++++++++++
+ tests/test_databricks_model_discovery.py      | 12 +++++
+ 5 files changed, 118 insertions(+), 4 deletions(-)
+
+diff --git a/docs/native-agy-gateways.md b/docs/native-agy-gateways.md
+index 0c9792c3822c91aa537b997093aad6439e5dc5e6..1f1a116c2aa440a3daff0f8d2181b6c4778caa3d 100644
+--- a/docs/native-agy-gateways.md
++++ b/docs/native-agy-gateways.md
+@@ -144,9 +144,16 @@ reach a Databricks session:
+ | Variable | Value |
+ |---|---|
+ | `AGY_LLM_GATEWAY_URL`, `AGY_LLM_GATEWAY_API_KEY` | The adapter's local URL and its per-session key, sent as `Authorization: Bearer`. |
+-| `AGY_LLM_GATEWAY_MODELS` | The discovered Gemini model services in agy's spelling, newest first: `system.ai.gemini-3-8-flash` becomes `gemini-3.8-flash`. Ambiguous spellings are left out. |
++| `AGY_LLM_GATEWAY_MODELS` | The discovered Gemini model services in agy's spelling, newest first: `system.ai.gemini-3-8-flash` becomes `gemini-3.8-flash`. agy starts on the first one when the session names no model. Ambiguous spellings are left out, and so are services whose listing reports `function_calling: false` (image models), since they cannot run an agent turn. |
+ | `AGY_LLM_GATEWAY_TIER_PRO`, `_FLASH`, `_FLASH_LITE` | The newest served model of that kind. A missing kind takes the nearest served kind (Flash ↔ Flash-Lite, then Pro), else the newest model. agy runs background work, including Auto mode's command reviewer, on these tiers. |
+ 
++A session's model is matched to these names before agy starts: the exact name,
++its served spelling (`system.ai.gemini-4-neon`), a kind (`pro`, `flash`,
++`flash-lite`), which takes the newest model of that kind, or a word in the name
++(`neon` becomes `gemini-4-neon`).
++A model that matches nothing fails the launch and lists the served names; agy
++would otherwise switch to its default model without saying so.
++
+ The session's `settings.json` does not select `modelProvider: "gemini"`; a value
+ left from an earlier API-key launch is removed on resume.
+ 
+diff --git a/omnigent/harnesses/antigravity_native/gateway.py b/omnigent/harnesses/antigravity_native/gateway.py
+index 28ea6e5e8a5553fe51bb656f5e0678587e8cb123..eee4ed6fb78caded9d92590b11753c1ee9957eca 100644
+--- a/omnigent/harnesses/antigravity_native/gateway.py
++++ b/omnigent/harnesses/antigravity_native/gateway.py
+@@ -12,7 +12,7 @@ import secrets
+ import signal
+ import socket
+ import sys
+-from collections.abc import Iterable
++from collections.abc import Iterable, Sequence
+ from urllib.parse import urlsplit
+ 
+ import httpx
+@@ -101,6 +101,45 @@ def agy_model_names(available: Iterable[str]) -> tuple[str, ...]:
+     return tuple(sorted(routable, key=_natural_model_key, reverse=True))
+ 
+ 
++def agy_model_choice(requested: str, names: Sequence[str]) -> str:
++    """The served agy name a requested model means.
++
++    Takes the exact name or its served spelling (``system.ai.gemini-4-neon``), else
++    the newest model of that kind (``pro``, ``flash``, ``flash-lite``), else the
++    newest name with that word segment (``neon``).
++
++    :param requested: Model as the session asked for it, e.g. ``"neon"``.
++    :param names: Served agy names, newest first (:func:`agy_model_names`).
++    :returns: The served name, e.g. ``"gemini-4-neon"``.
++    :raises OmnigentError: When no served model matches, since agy would
++        otherwise switch to its default model without saying so.
++    """
++    spelled = agy_model_name(requested.strip())
++    if spelled in names:
++        return spelled
++    match = next((name for name in names if _model_kind(name) == spelled), None)
++    if match is None and spelled.isalpha() and spelled != "gemini":
++        match = next((name for name in names if spelled in name.split("-")), None)
++    if match is None:
++        raise OmnigentError(
++            f"agy model {requested!r} is not served by this workspace. "
++            f"Use one of: {', '.join(names)}.",
++            code=ErrorCode.INVALID_INPUT,
++        )
++    return match
++
++
++def with_served_model(argv: list[str], names: Sequence[str]) -> list[str]:
++    """*argv* with its ``--model`` value spelled as a served agy name."""
++    resolved = list(argv)
++    for index, arg in enumerate(resolved):
++        if arg == "--model" and index + 1 < len(resolved):
++            resolved[index + 1] = agy_model_choice(resolved[index + 1], names)
++        elif arg.startswith("--model="):
++            resolved[index] = f"--model={agy_model_choice(arg.removeprefix('--model='), names)}"
++    return resolved
++
++
+ def _model_kind(name: str) -> str | None:
+     if "-flash-lite" in name:
+         return "flash-lite"
+@@ -208,6 +247,7 @@ async def run(profile: str, argv: list[str]) -> int:
+             "The selected Databricks profile exposes no Gemini model services.",
+             code=ErrorCode.INVALID_INPUT,
+         )
++    argv = with_served_model(argv, names)
+     timeout = httpx.Timeout(connect=15, read=None, write=60, pool=15)
+     async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+         gateway = GeminiDatabricksGateway(source, models, client)
+diff --git a/omnigent/models/databricks_model_discovery.py b/omnigent/models/databricks_model_discovery.py
+index 8d66b16b63f3c67f549b18e8c9223859c09e8525..c0bc478ce40ccf15d3ec11bba0289335332c7954 100644
+--- a/omnigent/models/databricks_model_discovery.py
++++ b/omnigent/models/databricks_model_discovery.py
+@@ -180,7 +180,14 @@ def _advertises_api_type(service: dict[str, object], api_type: str) -> bool:
+ 
+ 
+ def _is_gemini_service(service: dict[str, object], model_id: str) -> bool:
+-    """Whether *service* supports the native Gemini gateway wire protocol."""
++    """Whether *service* serves the native Gemini wire protocol and can call tools.
++
++    A service whose ``capabilities`` report ``function_calling: false`` (image
++    models such as ``gemini-nano-banana-2-1``) cannot run an agent turn.
++    """
++    capabilities = service.get("capabilities")
++    if isinstance(capabilities, dict) and capabilities.get("function_calling") is False:
++        return False
+     has_explicit, reported = _reported_api_types(service)
+     if not has_explicit:
+         return _bare_model_id(model_id).startswith("gemini-")
+@@ -471,7 +478,7 @@ def discover_databricks_gemini_models(
+     transport: httpx.BaseTransport | None = None,
+     workspace_id: str | None = None,
+ ) -> tuple[str, ...]:
+-    """List model services accepted by the native Gemini gateway route."""
++    """List the model services agy can run through the native Gemini gateway route."""
+     with httpx.Client(transport=transport, timeout=_HTTP_TIMEOUT_S) as client:
+         models = _list_model_service_ids(
+             client,
+diff --git a/tests/harnesses/antigravity_native/test_antigravity_native_gateway.py b/tests/harnesses/antigravity_native/test_antigravity_native_gateway.py
+index 99bbc6225acd56e79214d520144d7862d3a2fd8d..e0903625581f33421f672c5848e1ca3a86d07edf 100644
+--- a/tests/harnesses/antigravity_native/test_antigravity_native_gateway.py
++++ b/tests/harnesses/antigravity_native/test_antigravity_native_gateway.py
+@@ -15,13 +15,16 @@ from types import SimpleNamespace
+ import httpx
+ import pytest
+ 
++from omnigent.errors import OmnigentError
+ from omnigent.harnesses.antigravity_native.credentials import databricks_token_source
+ from omnigent.harnesses.antigravity_native.gateway import (
+     GeminiDatabricksGateway,
++    agy_model_choice,
+     agy_model_names,
+     gateway_environment,
+     resolve_model,
+     run,
++    with_served_model,
+     wrap_agy_gateway_launch,
+ )
+ from omnigent.inner.credential_proxy import DatabricksProfileTokenProvider
+@@ -116,6 +119,51 @@ def test_gateway_environment_lists_served_models_and_tiers(served, models, tiers
+     assert agy_model_names(("system.ai.gemini-3-8-flash", "databricks-gemini-3-8-flash")) == ()
+ 
+ 
++_SERVED_NAMES = agy_model_names(
++    (
++        "system.ai.gemini-4-neon",
++        "system.ai.gemini-4-carbon",
++        "system.ai.gemini-3-8-flash",
++        "system.ai.gemini-3-8-flash-lite",
++        "system.ai.gemini-3-1-pro",
++    )
++)
++
++
++@pytest.mark.parametrize(
++    ("requested", "chosen"),
++    [
++        ("gemini-4-neon", "gemini-4-neon"),
++        ("system.ai.gemini-4-neon", "gemini-4-neon"),
++        ("gemini-3-8-flash", "gemini-3.8-flash"),
++        (" Neon ", "gemini-4-neon"),
++        # A kind takes its newest model, never a different kind of the same version.
++        ("flash", "gemini-3.8-flash"),
++        ("flash-lite", "gemini-3.8-flash-lite"),
++        ("pro", "gemini-3.1-pro"),
++        ("carbon", "gemini-4-carbon"),
++    ],
++)
++def test_agy_model_choice_matches_a_served_name(requested: str, chosen: str) -> None:
++    assert agy_model_choice(requested, _SERVED_NAMES) == chosen
++
++
++@pytest.mark.parametrize("requested", ["ultra", "gemini", "4", "3.8"])
++def test_agy_model_choice_refuses_an_unserved_model(requested: str) -> None:
++    with pytest.raises(OmnigentError, match=r"is not served.*gemini-4-neon"):
++        agy_model_choice(requested, _SERVED_NAMES)
++
++
++def test_launch_model_is_spelled_as_served() -> None:
++    argv = ["/test/agy", "--csrf_token=x", "--model", "neon"]
++    assert with_served_model(argv, _SERVED_NAMES) == [*argv[:-1], "gemini-4-neon"]
++    assert with_served_model(["/test/agy", "--model=flash"], _SERVED_NAMES) == [
++        "/test/agy",
++        "--model=gemini-3.8-flash",
++    ]
++    assert with_served_model(["/test/agy"], _SERVED_NAMES) == ["/test/agy"]
++
++
+ def test_wrapper_is_scoped_to_resolved_launch() -> None:
+     args = ["/test/agy", "--conversation", "existing"]
+     assert wrap_agy_gateway_launch(args, {}) == args
+diff --git a/tests/test_databricks_model_discovery.py b/tests/test_databricks_model_discovery.py
+index c89a5aa40dbb33f3003d455a3bf5f2e6948bf5d2..1d49c450ee2d3ff5f1fe5906b6a4a6f8dbf69272 100644
+--- a/tests/test_databricks_model_discovery.py
++++ b/tests/test_databricks_model_discovery.py
+@@ -504,6 +504,17 @@ def test_discover_gemini_models_uses_supported_api_types_with_prefix_fallback()
+         {"name": "model-services/system.ai.gemini-2-5-pro", "supported_api_types": []},
+         {"name": "model-services/system.ai.gemini-2-5-lite", "supported_api_types": None},
+         {"name": "model-services/system.ai.claude-opus-5"},
++        # A service that reports no function calling cannot run an agy turn.
++        {
++            "name": "model-services/system.ai.gemini-nano-banana-2-1",
++            "supported_api_types": ["gemini/v1/streamGenerateContent"],
++            "capabilities": {"function_calling": False, "image_input": True},
++        },
++        {
++            "name": "model-services/system.ai.gemini-4-neon",
++            "supported_api_types": ["gemini/v1/streamGenerateContent"],
++            "capabilities": {"function_calling": True},
++        },
+         # Malformed non-list supported_api_types is rejected rather than treated as legacy.
+         {
+             "name": "model-services/system.ai.gemini-9-9",
+@@ -521,6 +532,7 @@ def test_discover_gemini_models_uses_supported_api_types_with_prefix_fallback()
+         "system.ai.gemini-2-5-flash",
+         "system.ai.gemini-2-5-lite",
+         "system.ai.gemini-2-5-pro",
++        "system.ai.gemini-4-neon",
+         "system.ai.google-model-1",
+         "system.ai.google-model-2",
+         "system.ai.google-model-3",
