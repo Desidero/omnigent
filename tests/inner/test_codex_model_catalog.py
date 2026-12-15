@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import time
 from pathlib import Path
@@ -263,6 +264,258 @@ def test_no_launch_catalog_is_written_without_an_alias(
     assert list(tmp_path.iterdir()) == []
     # Only a Unity Catalog id pays for the probe.
     assert len(calls) == (0 if model == "databricks-gpt-6-1-sol" else 1)
+
+
+@pytest.mark.parametrize("failing_probe", ["provider", "bundled"])
+def test_a_failed_served_model_probe_keeps_codex_on_its_own_catalog(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failing_probe: str,
+) -> None:
+    class _Completed:
+        stderr = "boom"
+
+        def __init__(self, returncode: int) -> None:
+            self.returncode = returncode
+            self.stdout = json.dumps(_catalog())
+
+    def _run(argv: list[str], **kwargs: object) -> _Completed:
+        del kwargs
+        probe = "bundled" if argv[-1] == "--bundled" else "provider"
+        return _Completed(1 if probe == failing_probe else 0)
+
+    monkeypatch.setattr(codex_executor._proc, "run_isolated", _run)
+
+    with caplog.at_level(logging.DEBUG, logger=codex_executor.logger.name):
+        path = write_launch_model_catalog(
+            tmp_path,
+            "gpt-6.1-sol",
+            command=["/bin/codex"],
+            env={},
+            cwd=tmp_path,
+            served_models=("system.ai.gpt-5-6-luna",),
+        )
+
+    assert path is None
+    assert list(tmp_path.iterdir()) == []
+    assert [record.levelno for record in caplog.records] == [logging.DEBUG]
+
+
+_SERVED = ("system.ai.gpt-5-6-luna",)
+
+
+def _cached_launch(
+    codex_home: Path, scope: tuple[str, ...] = ("prod", "https://ws.example", "0.140.0")
+) -> Path | None:
+    codex_home.mkdir(exist_ok=True)
+    return write_launch_model_catalog(
+        codex_home,
+        "gpt-5.6-sol",
+        command=["/bin/codex", "-c", 'model_provider="gateway"'],
+        env={},
+        cwd=codex_home,
+        served_models=_SERVED,
+        cache_scope=scope,
+    )
+
+
+class _ProbeResult:
+    """A launch probe's output: the gateway lists only Sol, the bundled catalog has Luna too."""
+
+    stderr = "boom"
+
+    def __init__(self, argv: list[str], returncode: int = 0) -> None:
+        self.returncode = returncode
+        bundled = argv[-1] == "--bundled"
+        self.stdout = json.dumps(
+            _catalog() if bundled else {"models": [{"slug": "gpt-5.6-sol", "visibility": "list"}]}
+        )
+
+
+@pytest.fixture
+def launch_probes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Record each ``codex debug models`` launch probe; the cache lives under *tmp_path*."""
+    probes: list[list[str]] = []
+
+    def _run(argv: list[str], **kwargs: object) -> _ProbeResult:
+        del kwargs
+        probes.append(argv[3:])
+        return _ProbeResult(argv)
+
+    monkeypatch.setattr(codex_executor._proc, "run_isolated", _run)
+    monkeypatch.setattr(codex_executor, "_launch_probe_cache_dir", lambda: tmp_path / "cache")
+    return probes
+
+
+_BOTH_PROBES = [["debug", "models"], ["debug", "models", "--bundled"]]
+
+
+def test_a_second_profile_launch_reuses_the_cached_probes(
+    tmp_path: Path, launch_probes: list[list[str]]
+) -> None:
+    (tmp_path / "first").mkdir()
+    # A provider credential in the session config never reaches the cache.
+    (tmp_path / "first" / "config.toml").write_text(
+        '[model_providers.gateway]\nbase_url = "https://gw.example"\n'
+        'experimental_bearer_token = "secret-token"\n'
+    )
+    (tmp_path / "second").mkdir()
+    (tmp_path / "second" / "config.toml").write_text(
+        '[model_providers.gateway]\nbase_url = "https://gw.example"\n'
+        'experimental_bearer_token = "another-token"\n'
+    )
+
+    first = _cached_launch(tmp_path / "first")
+    second = _cached_launch(tmp_path / "second")
+
+    assert launch_probes == _BOTH_PROBES
+    assert first is not None and second is not None
+    assert first.read_text() == second.read_text()
+    cached = list((tmp_path / "cache").glob("*.json"))
+    assert len(cached) == 2
+    assert not any("token" in path.read_text() for path in cached)
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["scope", "gateway"],
+)
+def test_a_launch_with_another_key_probes_again(
+    tmp_path: Path, launch_probes: list[list[str]], change: str
+) -> None:
+    _cached_launch(tmp_path / "first")
+    second = tmp_path / "second"
+    second.mkdir()
+    if change == "gateway":
+        (second / "config.toml").write_text(
+            '[model_providers.gateway]\nbase_url = "https://other-gw.example"\n'
+        )
+        _cached_launch(second)
+    else:
+        _cached_launch(second, scope=("staging", "https://ws.example", "0.140.0"))
+
+    assert launch_probes == _BOTH_PROBES * 2
+
+
+def test_an_expired_launch_probe_runs_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launch_probes: list[list[str]]
+) -> None:
+    now = time.time()
+    monkeypatch.setattr(codex_executor.time, "time", lambda: now)
+    _cached_launch(tmp_path / "home")
+    monkeypatch.setattr(
+        codex_executor.time,
+        "time",
+        lambda: now + codex_executor._LAUNCH_PROBE_CACHE_TTL_S + 1,
+    )
+    _cached_launch(tmp_path / "home")
+
+    assert launch_probes == _BOTH_PROBES * 2
+
+
+def test_a_failed_launch_probe_is_not_cached_as_a_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probes: list[int] = []
+    returncodes = iter([1, 0, 0])
+
+    def _run(argv: list[str], **kwargs: object) -> _ProbeResult:
+        del kwargs
+        probes.append(next(returncodes))
+        return _ProbeResult(argv, probes[-1])
+
+    monkeypatch.setattr(codex_executor._proc, "run_isolated", _run)
+    monkeypatch.setattr(codex_executor, "_launch_probe_cache_dir", lambda: tmp_path / "cache")
+    now = time.time()
+    monkeypatch.setattr(codex_executor.time, "time", lambda: now)
+
+    assert _cached_launch(tmp_path / "home") is None
+    # Within the short failure window the failure is reused, not re-probed.
+    assert _cached_launch(tmp_path / "home") is None
+    assert probes == [1]
+
+    monkeypatch.setattr(
+        codex_executor.time,
+        "time",
+        lambda: now + codex_executor._LAUNCH_PROBE_FAILURE_TTL_S + 1,
+    )
+    assert _cached_launch(tmp_path / "home") is not None
+    assert probes == [1, 0, 0]
+
+
+def test_a_cache_that_cannot_key_the_launch_still_probes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launch_probes: list[list[str]]
+) -> None:
+    def _unkeyable(*args: object, **kwargs: object) -> str:
+        raise TypeError("unexpected config value")
+
+    monkeypatch.setattr(codex_executor, "_launch_probe_cache_key", _unkeyable)
+
+    assert _cached_launch(tmp_path / "home") is not None
+    assert launch_probes == _BOTH_PROBES
+
+
+def test_a_config_date_does_not_stop_the_launch(
+    tmp_path: Path, launch_probes: list[list[str]]
+) -> None:
+    (tmp_path / "home").mkdir()
+    (tmp_path / "home" / "config.toml").write_text("profile = 2026-12-16\n")
+
+    assert _cached_launch(tmp_path / "home") is not None
+    assert len(list((tmp_path / "cache").glob("*.json"))) == 2
+
+
+def test_long_unused_entries_take_their_locks_with_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launch_probes: list[list[str]]
+) -> None:
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    old = time.time() - codex_executor._LAUNCH_PROBE_PRUNE_AGE_S - 60
+    for name in ("old.json", "old.lock", "orphan.lock"):
+        (cache / name).write_text("")
+        os.utime(cache / name, (old, old))
+
+    _cached_launch(tmp_path / "home")
+
+    assert not (cache / "old.json").exists()
+    assert not (cache / "old.lock").exists()
+    assert not (cache / "orphan.lock").exists()
+    # The locks of the entries just written stay.
+    assert len(list(cache.glob("*.lock"))) == 2
+
+
+def test_concurrent_profile_launches_share_one_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    probes: list[list[str]] = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _run(argv: list[str], **kwargs: object) -> _ProbeResult:
+        del kwargs
+        probes.append(argv[3:])
+        entered.set()
+        release.wait(timeout=10)
+        return _ProbeResult(argv)
+
+    monkeypatch.setattr(codex_executor._proc, "run_isolated", _run)
+    monkeypatch.setattr(codex_executor, "_launch_probe_cache_dir", lambda: tmp_path / "cache")
+    results: list[Path | None] = []
+
+    first = threading.Thread(target=lambda: results.append(_cached_launch(tmp_path / "first")))
+    first.start()
+    assert entered.wait(timeout=10)
+    second = threading.Thread(target=lambda: results.append(_cached_launch(tmp_path / "second")))
+    second.start()
+    release.set()
+    first.join(timeout=10)
+    second.join(timeout=10)
+
+    assert probes == _BOTH_PROBES
+    assert len(results) == 2 and all(result is not None for result in results)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")

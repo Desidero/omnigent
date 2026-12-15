@@ -1044,7 +1044,17 @@ Cross-harness journeys:
   the harness row and blocks launch; agent rows are never grayed out. The
   connected-host picker catalog and bound (`inference_models`) targets are
   unchanged. Databricks codex launch discovery skips models whose
-  `supported_api_types` list omits `codex/v1/responses`.
+  `supported_api_types` list omits `codex/v1/responses`. A Databricks profile
+  launch adds the served models its gateway's `/models` omits to the session's
+  Codex catalog, with Codex's bundled metadata, so the in-session picker offers
+  them; a model Codex has no metadata for is left out
+  (`tests/harnesses/codex_native/app_server/test_launch_config.py::test_start_lists_served_models_the_gateway_catalog_omits`).
+  The two `codex debug models` probes this takes (the gateway's catalog and
+  `--bundled`) are cached in `~/.omnigent/cache/codex-launch-catalog/` for 10
+  minutes, keyed by the profile, workspace host, Codex version and binary,
+  launch overrides and gateway URL; a failed probe is kept for 60 seconds,
+  concurrent launches share one probe, and only catalog rows are stored
+  (`tests/inner/test_codex_model_catalog.py::test_a_second_profile_launch_reuses_the_cached_probes`).
 - **`model-and-effort`, Codex runtime settings:**
   A model/effort update before message delivery has a 30-second RPC budget.
   If its reply is rejected or lost, the message remains unsent even if the
