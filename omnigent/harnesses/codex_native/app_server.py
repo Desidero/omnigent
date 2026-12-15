@@ -2670,6 +2670,7 @@ class CodexNativeAppServer:
     pinned_model: str | None = None
     pinned_effort: str | None = None
     model_catalog_rows: list[_JsonObject] | None = None
+    served_models: tuple[str, ...] = ()
     process_registry_tag: str | None = None
     process_owner_lock: CodexNativeProcessOwnerLock | None = None
     codex_cli_version: tuple[int, int, int] | None = None
@@ -2938,6 +2939,7 @@ class CodexNativeAppServer:
                 ],
                 env=self.env,
                 cwd=self.cwd,
+                served_models=self.served_models,
             )
             if launch_catalog is not None:
                 self.config_overrides.append(
@@ -4134,11 +4136,14 @@ class _DatabricksLaunchMaterialization:
     :param model: The model the overrides pin, e.g. ``"databricks-gpt-5-4"``
         — the explicit *model* when given, else the catalog default.
     :param host: The profile's workspace origin for ``DATABRICKS_HOST``.
+    :param served_models: Codex-servable ids the workspace lists, e.g.
+        ``("system.ai.gpt-6-3-astra",)``; empty when no listing could be read.
     """
 
     config_overrides: list[str]
     model: str
     host: str
+    served_models: tuple[str, ...] = ()
 
 
 class CodexDatabricksProfileMissingError(OmnigentError, OSError):
@@ -4187,7 +4192,8 @@ def _databricks_launch_materialization(
     if not host:
         raise CodexDatabricksProfileMissingError(profile)
     host = host.rstrip("/")
-    resolved_model = _resolve_databricks_codex_model(host, profile, model)
+    served_models = _databricks_servable_codex_models(host, profile).ids
+    resolved_model = _resolve_databricks_codex_model(host, profile, model, served_models)
     base_url, auth_command, auth_refresh_interval_ms, auth_config = _databricks_codex_gateway(
         host, profile
     )
@@ -4201,6 +4207,7 @@ def _databricks_launch_materialization(
         ),
         model=resolved_model,
         host=host,
+        served_models=served_models,
     )
 
 
@@ -4242,7 +4249,9 @@ def _databricks_codex_gateway(
 
 
 # DATABRICKS-PATCH(codex-live-model-discovery)
-def _resolve_databricks_codex_model(host: str, profile: str, requested: str | None) -> str:
+def _resolve_databricks_codex_model(
+    host: str, profile: str, requested: str | None, servable: tuple[str, ...] | None = None
+) -> str:
     """Resolve the codex launch model against what the workspace serves.
 
     Codex used to take its model from the bundled MLflow catalog — a
@@ -4263,11 +4272,14 @@ def _resolve_databricks_codex_model(host: str, profile: str, requested: str | No
     :param profile: Databricks CLI profile backing the launch.
     :param requested: Explicit model id, or ``None`` to take the newest
         servable one.
+    :param servable: The workspace's servable ids when already listed;
+        ``None`` lists them.
     :returns: The model id to pin on the codex launch.
     """
     from omnigent.models.databricks_model_discovery import select_servable_model
 
-    servable = _databricks_servable_codex_models(host, profile).ids
+    if servable is None:
+        servable = _databricks_servable_codex_models(host, profile).ids
     if requested:
         return select_servable_model(requested, servable) or requested
     if servable:
@@ -4478,10 +4490,12 @@ def build_codex_native_server(
     env = _clean_codex_env()
     config_overrides: list[str] = []
     pinned_model = model
+    served_models: tuple[str, ...] = ()
     if profile is not None:
         databricks = _databricks_launch_materialization(model=model, profile=profile)
         config_overrides.extend(databricks.config_overrides)
         env["DATABRICKS_HOST"] = databricks.host
+        served_models = databricks.served_models
         # A launch that names no model still routes through the profile's
         # resolved model via ``-c model=``, which outranks the config.toml
         # copied from the user's shared home. Pin that model in codex's own
@@ -4533,6 +4547,7 @@ def build_codex_native_server(
         pinned_model=pinned_model,
         pinned_effort=reasoning_effort,
         model_catalog_rows=model_catalog_rows,
+        served_models=served_models,
         trust_project=trust_project,
         trust_all_hooks=trust_all_hooks,
         reconcile_process_registry=reconcile_process_registry,

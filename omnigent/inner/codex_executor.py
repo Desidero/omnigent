@@ -2210,6 +2210,54 @@ def model_catalog_with_alias(catalog: dict[str, Any], model: str) -> dict[str, A
     return {**catalog, "models": [*models, alias]}
 
 
+def model_catalog_with_served_models(
+    catalog: dict[str, Any],
+    served_models: Sequence[str],
+    reference_models: Sequence[object],
+) -> dict[str, Any] | None:
+    """
+    List the served models a provider's catalog lacks, with Codex's metadata for each.
+
+    A gateway's ``/models`` can omit models the workspace serves. Each missing
+    id is cloned from the *reference_models* entry for the same model, e.g.
+    ``system.ai.gpt-6-3-astra`` from ``gpt-6.3-astra``; an id with no such
+    entry is left out.
+
+    :param catalog: ``codex debug models`` output for the launch's provider.
+    :param served_models: Ids the workspace serves, e.g. ``("system.ai.gpt-6-3-astra",)``.
+    :param reference_models: Codex's bundled catalog rows.
+    :returns: A new catalog including the added models, or ``None`` when none is added.
+    """
+    models = catalog.get("models")
+    if not isinstance(models, list):
+        return None
+    listed = {
+        comparable_model_id(entry["slug"])
+        for entry in models
+        if isinstance(entry, dict) and isinstance(entry.get("slug"), str)
+    }
+    sources = {
+        comparable_model_id(entry["slug"]): entry
+        for entry in reversed(reference_models)
+        if isinstance(entry, dict) and isinstance(entry.get("slug"), str)
+    }
+    added: list[dict[str, Any]] = []
+    for model in served_models:
+        key = comparable_model_id(model)
+        source = sources.get(key)
+        if key in listed or source is None:
+            continue
+        entry = copy.deepcopy(source)
+        entry.update(
+            {"slug": model, "visibility": "list", "availability_nux": None, "upgrade": None}
+        )
+        added.append(entry)
+        listed.add(key)
+    if not added:
+        return None
+    return {**catalog, "models": [*models, *added]}
+
+
 # Cached ``codex debug models`` result, keyed by (binary, CODEX_HOME). The
 # catalog is a property of the installed CLI, not of a session, so a successful
 # probe is paid once per host process rather than once per session.
@@ -2348,8 +2396,9 @@ def _run_codex_debug_models(
     env: Mapping[str, str],
     timeout: float,
     cwd: Path | None = None,
+    log_level: int = logging.WARNING,
 ) -> dict[str, Any] | None:
-    """Run a ``codex debug models`` command, returning a valid catalog or ``None``."""
+    """Run a ``codex debug models`` command; a failure logs at *log_level* and returns ``None``."""
     try:
         completed = _proc.run_isolated(
             list(argv),
@@ -2360,21 +2409,25 @@ def _run_codex_debug_models(
             cwd=cwd,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        logger.warning("could not read the codex model catalog (%s)", exc)
+        logger.log(log_level, "could not read the codex model catalog (%s)", exc)
         return None
     if completed.returncode != 0:
-        logger.warning(
-            "codex debug models exited %s: %s", completed.returncode, completed.stderr[:200]
+        logger.log(
+            log_level,
+            "codex debug models exited %s: %s",
+            completed.returncode,
+            completed.stderr[:200],
         )
         return None
     try:
         catalog = json.loads(completed.stdout)
     except ValueError as exc:
-        logger.warning("could not parse the codex model catalog (%s)", exc)
+        logger.log(log_level, "could not parse the codex model catalog (%s)", exc)
         return None
     if not _valid_model_catalog(catalog):
-        logger.warning(
-            "codex debug models returned an unusable catalog; keeping codex's bundled one"
+        logger.log(
+            log_level,
+            "codex debug models returned an unusable catalog; keeping codex's bundled one",
         )
         return None
     return cast(dict[str, Any], catalog)
@@ -2428,13 +2481,16 @@ def write_launch_model_catalog(
     env: Mapping[str, str],
     cwd: Path,
     timeout: float = 10.0,
+    served_models: Sequence[str] = (),
 ) -> Path | None:
     """
     Write a catalog for one launch in which *model* has the metadata codex lists for it.
 
     Reads the catalog codex would use for this launch, provider-listed models
-    included, then adds the alias from :func:`model_catalog_with_alias`. Every
-    failure returns ``None`` and leaves codex on its own catalog.
+    included, then adds the served models it lacks, with metadata from codex's
+    bundled catalog (:func:`model_catalog_with_served_models`), and the alias from
+    :func:`model_catalog_with_alias`. Every failure returns ``None`` and leaves
+    codex on its own catalog.
 
     :param codex_home: The session's private ``CODEX_HOME``.
     :param model: The model the session launches with.
@@ -2443,22 +2499,45 @@ def write_launch_model_catalog(
     :param env: The launch environment.
     :param cwd: The launch working directory.
     :param timeout: Seconds to wait for codex.
+    :param served_models: Ids the launch's Databricks workspace serves.
     :returns: The written catalog path, or ``None`` when nothing was written.
     """
-    if _UNITY_CATALOG_MODEL_RE.fullmatch(model) is None:
+    aliasable = _UNITY_CATALOG_MODEL_RE.fullmatch(model) is not None
+    if not aliasable and not served_models:
         return None
     catalog = _run_codex_debug_models(
         [*command, "debug", "models"],
         env={**env, "CODEX_HOME": str(codex_home)},
         timeout=timeout,
         cwd=cwd,
+        # Without an alias to write, a failure only keeps today's catalog.
+        log_level=logging.WARNING if aliasable else logging.DEBUG,
     )
-    aliased = model_catalog_with_alias(catalog, model) if catalog is not None else None
-    if aliased is None:
+    if catalog is None:
+        return None
+    # A gateway's /models can omit models its workspace serves.
+    bundled = (
+        _run_codex_debug_models(
+            [*command, "debug", "models", "--bundled"],
+            env={**env, "CODEX_HOME": str(codex_home)},
+            timeout=timeout,
+            cwd=cwd,
+            log_level=logging.DEBUG,
+        )
+        if served_models
+        else None
+    )
+    extended = (
+        model_catalog_with_served_models(catalog, served_models, bundled["models"])
+        if bundled is not None
+        else None
+    )
+    written = model_catalog_with_alias(extended or catalog, model) or extended
+    if written is None:
         return None
     path = codex_home / _CODEX_LAUNCH_MODEL_CATALOG_FILENAME
     try:
-        path.write_text(json.dumps(aliased), encoding="utf-8")
+        path.write_text(json.dumps(written), encoding="utf-8")
     except OSError as exc:
         logger.warning("could not write %s (%s)", path, exc)
         return None

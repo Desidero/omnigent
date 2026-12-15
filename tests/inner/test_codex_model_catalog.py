@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import time
 from pathlib import Path
@@ -263,6 +264,42 @@ def test_no_launch_catalog_is_written_without_an_alias(
     assert list(tmp_path.iterdir()) == []
     # Only a Unity Catalog id pays for the probe.
     assert len(calls) == (0 if model == "databricks-gpt-6-1-sol" else 1)
+
+
+@pytest.mark.parametrize("failing_probe", ["provider", "bundled"])
+def test_a_failed_served_model_probe_keeps_codex_on_its_own_catalog(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failing_probe: str,
+) -> None:
+    class _Completed:
+        stderr = "boom"
+
+        def __init__(self, returncode: int) -> None:
+            self.returncode = returncode
+            self.stdout = json.dumps(_catalog())
+
+    def _run(argv: list[str], **kwargs: object) -> _Completed:
+        del kwargs
+        probe = "bundled" if argv[-1] == "--bundled" else "provider"
+        return _Completed(1 if probe == failing_probe else 0)
+
+    monkeypatch.setattr(codex_executor._proc, "run_isolated", _run)
+
+    with caplog.at_level(logging.DEBUG, logger=codex_executor.logger.name):
+        path = write_launch_model_catalog(
+            tmp_path,
+            "gpt-6.1-sol",
+            command=["/bin/codex"],
+            env={},
+            cwd=tmp_path,
+            served_models=("system.ai.gpt-5-6-luna",),
+        )
+
+    assert path is None
+    assert list(tmp_path.iterdir()) == []
+    assert [record.levelno for record in caplog.records] == [logging.DEBUG]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")

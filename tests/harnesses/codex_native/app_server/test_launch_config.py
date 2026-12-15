@@ -584,6 +584,7 @@ def test_build_codex_native_server_pins_profile_resolved_model(
             config_overrides=[f'model="{model or "databricks-gpt-5-4-mini"}"'],
             model=model or "databricks-gpt-5-4-mini",
             host="https://ws.example",
+            served_models=("databricks-gpt-5-4-mini",),
         ),
     )
 
@@ -599,6 +600,7 @@ def test_build_codex_native_server_pins_profile_resolved_model(
     )
 
     assert app_server.pinned_model == expected_pin
+    assert app_server.served_models == ("databricks-gpt-5-4-mini",)
 
 
 @pytest.mark.parametrize(
@@ -808,6 +810,64 @@ async def test_start_launches_a_unity_catalog_pin_with_its_launch_catalog(
             "availability_nux": None,
             "upgrade": None,
         },
+    ]
+
+
+async def test_start_lists_served_models_the_gateway_catalog_omits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A profile launch's catalog lists every served model Codex has metadata for."""
+    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+    from omnigent.inner import _proc
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "source"))
+    _disable_codex_startup_rpc(monkeypatch)
+    gateway_row = {"slug": "system.ai.kimi-k3", "visibility": "list"}
+    bundled_rows = [
+        {"slug": "gpt-6.1-sol", "visibility": "list", "context_window": 500_000},
+        {"slug": "gpt-5.6-luna", "visibility": "hide", "context_window": 272_000},
+    ]
+    probes: list[list[str]] = []
+    launched: list[list[str]] = []
+
+    def _run_isolated(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        probes.append(argv)
+        rows = bundled_rows if argv[-1] == "--bundled" else [gateway_row]
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"models": rows}), "")
+
+    async def _spawn(server: object, listen: str) -> None:
+        del listen
+        launched.append(list(server.config_overrides))  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(_proc, "run_isolated", _run_isolated)
+    monkeypatch.setattr(
+        codex_native_app_server.CodexNativeAppServer, "_spawn_app_server_process", _spawn
+    )
+    server = _test_app_server(tmp_path, tmp_path / "codex-home", tmp_path / "bridge", tmp_path)
+    # A profile launch pins Codex's spelling of the workspace's default.
+    server.pinned_model = "gpt-6.1-sol"
+    server.served_models = (
+        "system.ai.gpt-6-1-sol",
+        "system.ai.kimi-k3",
+        "system.ai.gpt-5-4",
+        "system.ai.gpt-5-6-luna",
+    )
+    server.config_overrides = ['model_provider="gateway"']
+
+    await server.start()
+    await server.close()
+
+    # The metadata comes from Codex's bundled catalog, whatever provider is configured.
+    assert [argv[3:] for argv in probes] == [["debug", "models"], ["debug", "models", "--bundled"]]
+    catalog_path = tmp_path / "codex-home" / "launch_model_catalog.json"
+    assert f"model_catalog_json={json.dumps(str(catalog_path))}" in launched[0]
+    # The listed Kimi row stays as is; gpt-5-4 has no bundled entry to clone.
+    cleared = {"visibility": "list", "availability_nux": None, "upgrade": None}
+    assert json.loads(catalog_path.read_text())["models"] == [
+        gateway_row,
+        {**bundled_rows[0], "slug": "system.ai.gpt-6-1-sol", **cleared},
+        {**bundled_rows[1], "slug": "system.ai.gpt-5-6-luna", **cleared},
     ]
 
 
