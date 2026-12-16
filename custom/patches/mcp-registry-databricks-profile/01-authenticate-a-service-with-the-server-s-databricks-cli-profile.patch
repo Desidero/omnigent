@@ -13,17 +13,20 @@ the service as connected.
 
 Every user would act as the profile's identity, so the registry refuses to
 start with such a service on a server that is not the single-user local
-runtime (header auth with OMNIGENT_LOCAL_SINGLE_USER); `allowed_users` does
-not lift this. A failed mint returns a fixed message naming the
-`databricks auth login` command; SDK error text is not passed on.
+runtime (header auth with OMNIGENT_LOCAL_SINGLE_USER), and only the server's
+local user (a request with no identity header) may see or call the service;
+`allowed_users` does not lift this. Concurrent mints for a profile share one
+worker thread, so a hung `databricks auth token` cannot exhaust the pool. A
+failed mint returns a fixed message naming the `databricks auth login`
+command; SDK error text is not passed on.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- designs/MCP_REGISTRY_API.md       |  7 +--
- examples/mcp-registry/README.md   | 27 ++++++++++-
- omnigent/server/mcp_registry.py   | 75 ++++++++++++++++++++++++++--
- tests/server/test_mcp_registry.py | 81 +++++++++++++++++++++++++++++++
- 4 files changed, 181 insertions(+), 9 deletions(-)
+ designs/MCP_REGISTRY_API.md       |  7 ++-
+ examples/mcp-registry/README.md   | 28 +++++++++-
+ omnigent/server/mcp_registry.py   | 92 +++++++++++++++++++++++++++++--
+ tests/server/test_mcp_registry.py | 91 ++++++++++++++++++++++++++++++
+ 4 files changed, 209 insertions(+), 9 deletions(-)
 
 diff --git a/designs/MCP_REGISTRY_API.md b/designs/MCP_REGISTRY_API.md
 index 381415f221acec4aac41f7a97c338d935391f4b6..48371a4c58946071bbfbedc75977c5748bf80d4d 100644
@@ -49,7 +52,7 @@ index 381415f221acec4aac41f7a97c338d935391f4b6..48371a4c58946071bbfbedc75977c574
  | `error` | The refresh failed for another reason (timeout, provider unreachable). |
  
 diff --git a/examples/mcp-registry/README.md b/examples/mcp-registry/README.md
-index 02d36373430a2e6326e3d2f67207a90631305f62..b079657df062f461381093a8e96daf7e4ed5a101 100644
+index 02d36373430a2e6326e3d2f67207a90631305f62..1685fab44c6e7ff19e4c2f5f10dd1d2283da82f4 100644
 --- a/examples/mcp-registry/README.md
 +++ b/examples/mcp-registry/README.md
 @@ -291,7 +291,8 @@ admin database/UI. Settings shows users only the entries they can access.
@@ -71,7 +74,7 @@ index 02d36373430a2e6326e3d2f67207a90631305f62..b079657df062f461381093a8e96daf7e
  **Unavailable** (`github` or `databricks` when that connection is not set up on
  the server) or **Error** (the check itself failed). A stored account whose
  access token has expired is refreshed first, so a refresh the provider refuses
-@@ -346,6 +347,28 @@ it, with the correct audience/scopes. Reusing a GitHub/Databricks resolver does
+@@ -346,6 +347,29 @@ it, with the correct audience/scopes. Reusing a GitHub/Databricks resolver does
  perform a new audience exchange. Its existing sandbox token-brokering behavior is
  unchanged; generic MCP credentials stay on the server.
  
@@ -93,15 +96,16 @@ index 02d36373430a2e6326e3d2f67207a90631305f62..b079657df062f461381093a8e96daf7e
 +needed. A failed mint asks for `databricks auth login --profile <profile>` on
 +the server host. Every user would act as the profile's identity, so the server
 +refuses to start with such a service unless it is the single-user local runtime
-+(header auth with `OMNIGENT_LOCAL_SINGLE_USER`); `allowed_users` does not lift
-+this. Ambient `DATABRICKS_*` credential variables in the server's environment
++(header auth with `OMNIGENT_LOCAL_SINGLE_USER`), and only its local user (no
++identity header) sees or calls the service; `allowed_users` does not lift this.
++Ambient `DATABRICKS_*` credential variables in the server's environment
 +take precedence over the profile.
 +
  Native `config.yaml` bundles (`spec_version: 1`) can select services without the UI:
  
  ```yaml
 diff --git a/omnigent/server/mcp_registry.py b/omnigent/server/mcp_registry.py
-index 20350e4ea5cd7a8fcb250d71b83fe94ba2e56a15..fe64d5b2a6a757f87c9dd0bf8a7e2fcff7d635a7 100644
+index 20350e4ea5cd7a8fcb250d71b83fe94ba2e56a15..ac6e5269d1030cdf51982a5adcdb5a8c88bc720a 100644
 --- a/omnigent/server/mcp_registry.py
 +++ b/omnigent/server/mcp_registry.py
 @@ -14,7 +14,7 @@ import ssl
@@ -113,7 +117,12 @@ index 20350e4ea5cd7a8fcb250d71b83fe94ba2e56a15..fe64d5b2a6a757f87c9dd0bf8a7e2fcf
  from urllib.parse import urlencode, urlsplit
  from weakref import WeakValueDictionary
  
-@@ -29,6 +29,9 @@ from omnigent.server.routes.connections_base import ConnectionError, ConnectStar
+@@ -25,10 +25,14 @@ from mcp.client.streamable_http import streamable_http_client
+ from pydantic import BaseModel, ConfigDict, Field, model_validator
+ 
+ from omnigent.entities import ProviderConnection
++from omnigent.server.auth import RESERVED_USER_LOCAL
+ from omnigent.server.routes.connections_base import ConnectionError, ConnectStart
  from omnigent.stores.credential_store.secret_cipher import SecretTooLargeError, build_secret_cipher
  from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
  
@@ -123,7 +132,7 @@ index 20350e4ea5cd7a8fcb250d71b83fe94ba2e56a15..fe64d5b2a6a757f87c9dd0bf8a7e2fcf
  _logger = logging.getLogger(__name__)
  
  
-@@ -121,8 +124,11 @@ class McpService(BaseModel):
+@@ -121,8 +125,11 @@ class McpService(BaseModel):
      title: str
      description: str = ""
      url: str
@@ -136,7 +145,7 @@ index 20350e4ea5cd7a8fcb250d71b83fe94ba2e56a15..fe64d5b2a6a757f87c9dd0bf8a7e2fcf
      allowed_users: list[str] | None = None
      tools: list[str] = Field(min_length=1)
      allow_http: bool = False
-@@ -132,6 +138,8 @@ class McpService(BaseModel):
+@@ -132,6 +139,8 @@ class McpService(BaseModel):
      def validate_service(self) -> McpService:
          if "__" in self.id:
              raise ValueError("MCP service ids cannot contain the tool namespace separator '__'")
@@ -145,16 +154,27 @@ index 20350e4ea5cd7a8fcb250d71b83fe94ba2e56a15..fe64d5b2a6a757f87c9dd0bf8a7e2fcf
          if (self.auth == "oauth") != (self.oauth is not None):
              raise ValueError("oauth configuration is required only for auth=oauth")
          urls = [self.url]
-@@ -216,6 +224,8 @@ class McpRegistry:
+@@ -152,6 +161,9 @@ class McpService(BaseModel):
+         return self
+ 
+     def permits(self, user_id: str) -> bool:
++        # The server's own Databricks identity serves only the server's single local user.
++        if self.auth == "databricks_profile" and user_id != RESERVED_USER_LOCAL:
++            return False
+         return self.allowed_users is None or user_id in self.allowed_users
+ 
+ 
+@@ -216,6 +228,9 @@ class McpRegistry:
          )
          if any(s.auth in {"oauth", "bearer"} for s in config.services) and store is None:
              raise ValueError("MCP account connections require the existing KMS or Vault cipher")
 +        self._profile_tokens: dict[str, DatabricksProfileTokenProvider] = {}
++        self._profile_mints: dict[str, asyncio.Future[str]] = {}
 +        _check_profile_services(config.services)
          self.state_secret = os.environ.get("OMNIGENT_MCP_OAUTH_STATE_SECRET", "")
          if any(s.oauth for s in config.services) and len(self.state_secret) < 32:
              raise ValueError(
-@@ -237,7 +247,7 @@ class McpRegistry:
+@@ -237,7 +252,7 @@ class McpRegistry:
              return (
                  self.store is not None and self.store.get(user_id, f"mcp:{service.id}") is not None
              )
@@ -163,7 +183,7 @@ index 20350e4ea5cd7a8fcb250d71b83fe94ba2e56a15..fe64d5b2a6a757f87c9dd0bf8a7e2fcf
  
      def _stored_account(
          self, service: McpService, user_id: str, app_state: Any
-@@ -268,7 +278,7 @@ class McpRegistry:
+@@ -268,7 +283,7 @@ class McpRegistry:
          service itself is never contacted. ``workspace_host`` is the connected Databricks
          workspace, for signing in again.
          """
@@ -172,7 +192,7 @@ index 20350e4ea5cd7a8fcb250d71b83fe94ba2e56a15..fe64d5b2a6a757f87c9dd0bf8a7e2fcf
              return "not_needed", None, None
          label = _PROVIDER_LABELS.get(service.auth)
          if label and getattr(app_state, f"{service.auth}_store", None) is None:
-@@ -294,6 +304,8 @@ class McpRegistry:
+@@ -294,6 +309,8 @@ class McpRegistry:
          return "connected", None, workspace_host
  
      async def token(self, service: McpService, user_id: str, app_state: Any) -> str | None:
@@ -181,17 +201,23 @@ index 20350e4ea5cd7a8fcb250d71b83fe94ba2e56a15..fe64d5b2a6a757f87c9dd0bf8a7e2fcf
          if service.auth == "none":
              return None
          from omnigent.db.db_models import current_workspace_id
-@@ -354,6 +366,42 @@ class McpRegistry:
+@@ -354,6 +371,48 @@ class McpRegistry:
                  return str(tokens["access_token"])
              return str(conn.secret["access_token"])
  
 +    async def _profile_token(self, service: McpService) -> str:
 +        """Mint a bearer from the server's own Databricks CLI profile, bounded by the timeout."""
 +        assert service.profile is not None
-+        try:
-+            return await asyncio.wait_for(
-+                asyncio.to_thread(self._mint_profile_token, service.profile), service.timeout
++        mint = self._profile_mints.get(service.profile)
++        if mint is None or mint.done():
++            # Callers share one mint per profile, so a hung CLI holds one thread, not one per call.
++            mint = asyncio.ensure_future(
++                asyncio.to_thread(self._mint_profile_token, service.profile)
 +            )
++            mint.add_done_callback(_consume_mint_outcome)
++            self._profile_mints[service.profile] = mint
++        try:
++            return await asyncio.wait_for(asyncio.shield(mint), service.timeout)
 +        except Exception as exc:  # noqa: BLE001 — SDK errors may contain profile details
 +            _logger.warning(
 +                "Registry MCP profile token failed service=%s error=%s",
@@ -224,10 +250,16 @@ index 20350e4ea5cd7a8fcb250d71b83fe94ba2e56a15..fe64d5b2a6a757f87c9dd0bf8a7e2fcf
      @staticmethod
      def metadata(tokens: dict[str, Any]) -> dict[str, Any]:
          expiry = tokens.get("expires_in")
-@@ -473,6 +521,25 @@ class McpRegistry:
+@@ -473,6 +532,31 @@ class McpRegistry:
              raise failure from None
  
  
++def _consume_mint_outcome(mint: asyncio.Future[str]) -> None:
++    """Mark a shared mint's error retrieved, so a mint every caller gave up on logs nothing."""
++    if not mint.cancelled():
++        mint.exception()
++
++
 +def _check_profile_services(services: list[McpService]) -> None:
 +    """Allow the server's own Databricks identity only on the single-user local runtime."""
 +    from omnigent.server.auth import local_single_user_enabled, resolve_auth_source
@@ -251,7 +283,7 @@ index 20350e4ea5cd7a8fcb250d71b83fe94ba2e56a15..fe64d5b2a6a757f87c9dd0bf8a7e2fcf
      """Build the operator catalog named by ``OMNIGENT_MCP_REGISTRY``, or ``None`` when unset.
  
 diff --git a/tests/server/test_mcp_registry.py b/tests/server/test_mcp_registry.py
-index df1674aa65b124ed631daf05f66facbbc5d32932..de76201c45a75453e37fa1f7bf3ff1aca831a72e 100644
+index df1674aa65b124ed631daf05f66facbbc5d32932..d45f0107b9354dcfcb7d46e8a330380eb4201bed 100644
 --- a/tests/server/test_mcp_registry.py
 +++ b/tests/server/test_mcp_registry.py
 @@ -208,6 +208,8 @@ async def test_oauth_exchange_requests_json(registry, monkeypatch, grant_type):
@@ -263,7 +295,7 @@ index df1674aa65b124ed631daf05f66facbbc5d32932..de76201c45a75453e37fa1f7bf3ff1ac
      ],
  )
  def test_invalid_operator_configuration_fails_early(override):
-@@ -262,6 +264,85 @@ async def test_existing_provider_resolver_is_reused(registry):
+@@ -262,6 +264,95 @@ async def test_existing_provider_resolver_is_reused(registry):
      )
  
  
@@ -314,9 +346,17 @@ index df1674aa65b124ed631daf05f66facbbc5d32932..de76201c45a75453e37fa1f7bf3ff1ac
 +    assert await registry.token(entry, "local", app.state) == "profile-token-2"
 +    assert await registry.token(entry, "local", app.state) == "profile-token-3"
 +    assert configs == ["work", "work"]
-+    # A stalled mint fails within the service timeout.
-+    with pytest.raises(ConnectionError, match="could not authenticate"):
-+        await registry.token(entry, "local", app.state)
++    # A stalled mint fails within the service timeout, and later callers wait on it
++    # instead of each parking another thread on the provider.
++    mint_threads = []
++    mint = registry._mint_profile_token
++    monkeypatch.setattr(
++        registry, "_mint_profile_token", lambda profile: mint_threads.append(1) or mint(profile)
++    )
++    for _ in range(2):
++        with pytest.raises(ConnectionError, match="could not authenticate"):
++            await registry.token(entry, "local", app.state)
++    assert mint_threads == [1]
 +    release.set()
 +
 +
@@ -342,8 +382,10 @@ index df1674aa65b124ed631daf05f66facbbc5d32932..de76201c45a75453e37fa1f7bf3ff1ac
 +            McpRegistry(config, None)
 +        return
 +    registry = McpRegistry(config, None)
-+    with pytest.raises(ConnectionError, match="unavailable"):
-+        registry.service("tracker", "bob")
++    # Only the server's local user acts as the profile, even when allowed_users names others.
++    for user_id in ("bob", "alice"):
++        with pytest.raises(ConnectionError, match="unavailable"):
++            registry.service("tracker", user_id)
 +
 +
  @pytest.mark.asyncio
