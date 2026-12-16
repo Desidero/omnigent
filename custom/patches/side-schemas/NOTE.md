@@ -1,15 +1,16 @@
 # side-schemas
 
 Needs: none
-Covers: db864250a8012612
+Covers: eed8aae4406b2836
 
 Infrastructure for other series, nothing a user sees: a feature outside the
 main Alembic chain can keep its own tables as a side store, with its own
 revisions and version table, in the schema `omx_<name>` on PostgreSQL and
 CockroachDB and as `<name>_<table>` tables on SQLite and MySQL. The store
-migrates itself on first use, after the main bootstrap, and deleting a
-conversation tells each registered store which conversations went. No series
-uses it yet; it adds no tables of its own.
+migrates itself on first use, after the main bootstrap; deleting a
+conversation tells each registered store which conversations went, and a fork
+that copied history tells each store that copies rows for forks. It adds no
+tables of its own.
 
 - **Turn on:** nothing to turn on; a series registers a store.
 - **Docs:** [side stores](../extending/side_schemas.md).
@@ -34,17 +35,23 @@ uses it yet; it adds no tables of its own.
   committed batches had not deleted (each batch is its own transaction) and
   neither fails nor rolls back the delete; if the delete fails, no side rows
   are touched.
+- Fork isolation: a store's fork copy runs once, in one transaction, only
+  for a fork that copied history and only after the fork has committed, with
+  the cut (the newest copied item's time, for a fork cut short) and whether
+  the fork takes over the source's state as it does the journal. A copy that
+  fails is logged and neither fails nor rolls back the fork.
 - A store whose tables break the database guide's rules (foreign keys,
   auto-increment, JSON, enums, unbounded columns, unprefixed names) refuses
   to start.
 
 ## Key code
 
-- `omnigent/db/side_schemas.py`: `SideStore`, `side_metadata`, `register_side_store`, `migration_schema`, `ensure_side_store`, `delete_conversation_rows`
+- `omnigent/db/side_schemas.py`: `SideStore`, `side_metadata`, `register_side_store`, `migration_schema`, `ensure_side_store`, `delete_conversation_rows`, `copy_forked_conversation_rows`, `ConversationFork`
 - `omnigent/db/side_migrations/env.py`
-- `omnigent/stores/conversation_store/sqlalchemy_store.py`: `delete_conversation`
+- `omnigent/stores/conversation_store/sqlalchemy_store.py`: `delete_conversation`, `_fork_conversation_with_id`
 
 ## Tests
 
 - `tests/db/test_migration_side_schemas.py`
+- `tests/db/test_migration_side_schemas.py::test_a_fork_that_copies_history_gets_the_stores_copy`
 - `tests/db/side_store_toy/__init__.py`

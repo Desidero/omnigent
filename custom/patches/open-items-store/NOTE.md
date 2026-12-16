@@ -1,7 +1,7 @@
 # open-items-store
 
 Needs: side-schemas, chat-item-labels
-Covers: 5fbe81799ece7cce
+Covers: e67a50fd65e3b6e2
 
 Open items (the questions, risks, findings, follow-ups and pinned links an agent raises) become
 records of their session, in the `open_items` side store, with labels such as `Q7` that the server
@@ -11,8 +11,8 @@ the agent's replies (`reply` on `sys_open_items_update`) and the resolution are 
 with the tools get one instruction for them in place of the text-label one. People read items
 through `/v1/sessions/{id}/open-items` and may reply, close, reopen or retopic. Every write
 publishes `session.open_items.changed`. Native Claude Code and Codex sessions run the three tools
-without a default approval prompt. The web does not read the store yet: label chips and the Open items bar still
-follow the chat text.
+without a default approval prompt. The web does not read the store yet: label chips and the Open
+items bar still follow the chat text.
 
 - **Turn on:** on by default; an agent opts out with `tool_groups.open_items: false`.
 - **Docs:** [Open items](../open-items.md).
@@ -29,13 +29,13 @@ follow the chat text.
 - `sys_open_items_raise`, `sys_open_items_update` and `sys_open_items_list` are in upstream's `UNPROMPTED_OMNIGENT_TOOLS`, so native Claude Code and Codex never stop a turn at a default approval prompt for them; explicit ask and deny rules still apply.
 - The tool descriptions say raising is the only way to create an item and that items and replies show to the user.
 - A database that ran the retired chat-notes revision (`open_items0002`) starts: `open_items0003` drops that table, and its downgrade restores it.
-- Deleting a session removes its items and counters; forks start with none.
+- Deleting a session removes its items and counters. A fork that copies history gets its source's items as they stand (cut short, only those raised by its newest copied message) and its counters, raised past any copied number, so no label the source used is allocated again; a side chat or automation run gets the counters only; a fork without history gets nothing. A failed copy leaves the fork without them and does not fail the fork.
 - Reads need read access; people's changes and answers need edit access.
 - The open_items tables stay out of the main migration chain, and a build without the series starts against a database that holds them.
 
 ## Key code
 
-- `omnigent/stores/open_items_store.py`: `OpenItemsStore`, `record_replies`, `_add_reply`, `delete_open_items_batch`, `OPEN_ITEMS_SIDE_STORE`
+- `omnigent/stores/open_items_store.py`: `OpenItemsStore`, `record_replies`, `_add_reply`, `delete_open_items_batch`, `copy_open_items_for_fork`, `OPEN_ITEMS_SIDE_STORE`
 - `omnigent/stores/open_items_migrations/open_items0001_create_tables.py`
 - `omnigent/stores/open_items_migrations/open_items0003_drop_chat_notes.py`
 - `omnigent/entities/open_items.py`: `normalize_new_item`, `normalize_change`, `page_items`
@@ -56,5 +56,4 @@ follow the chat text.
 - `tests/runner/test_runner_entry.py::test_runner_keeps_open_items_tools_only_when_the_server_stores_them`
 - `tests/runtime/test_prompt.py`
 - `tests/native/test_unprompted_tools.py::test_the_open_items_tools_run_unprompted`
-- `tests/stores/test_open_items_store.py::test_replies_build_one_chain_and_never_close_the_item`
-- `tests/stores/test_open_items_store.py::test_the_retired_chat_notes_table_is_dropped_and_a_downgrade_restores_it`
+- `tests/stores/test_open_items_store.py`

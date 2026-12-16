@@ -12,7 +12,8 @@ The open_items side store now keeps, per person and item, when they last
 saw the thread (open_items_reads, revision open_items0004). It is served by
 GET and POST /v1/sessions/{id}/open-items/reads with read access. A
 person's own reply counts as seeing the thread up to it, and an agent
-reply after that time is unread.
+reply after that time is unread. A fork that copies an item copies what
+each person had read of it, so its copied threads are not new again.
 
 While any item has an unread reply, the header button's open count turns
 blue (an empty blue dot in its place when nothing is open) and pulses once
@@ -32,15 +33,15 @@ drop this copy once it merges.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- docs/open-items.md                            |  25 +++-
+ docs/open-items.md                            |  39 +++--
  feature-map/open-items.md                     |   2 +
  omnigent/entities/open_items.py               |  25 ++++
  omnigent/server/API.md                        |  27 +++-
  omnigent/server/open_items.py                 |  52 +++++++
  .../open_items0004_reads.py                   |  60 ++++++++
- omnigent/stores/open_items_store.py           | 101 ++++++++++++-
+ omnigent/stores/open_items_store.py           | 137 ++++++++++++++++-
  tests/server/routes/test_open_items_routes.py |  35 +++++
- tests/stores/test_open_items_store.py         |  71 ++++++++-
+ tests/stores/test_open_items_store.py         |  93 +++++++++++-
  .../blocks/ChatMarkdown.storedItems.test.tsx  |  52 ++++++-
  web/src/components/blocks/ChatMarkdown.tsx    |  30 +++-
  .../components/chat/OpenItemsFilterBar.tsx    |  17 ++-
@@ -57,7 +58,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  web/src/lib/openItemReads.test.ts             |  76 ++++++++++
  web/src/lib/openItemReads.ts                  |  99 +++++++++++++
  web/src/lib/openItems.ts                      |   3 +
- 25 files changed, 1316 insertions(+), 60 deletions(-)
+ 25 files changed, 1376 insertions(+), 72 deletions(-)
  create mode 100644 omnigent/stores/open_items_migrations/open_items0004_reads.py
  create mode 100644 web/src/components/chat/OpenItemsUnread.test.tsx
  create mode 100644 web/src/components/chat/OpenItemsUnread.tsx
@@ -67,20 +68,34 @@ Signed-off-by: Desidero <desidero@gmail.com>
  create mode 100644 web/src/lib/openItemReads.ts
 
 diff --git a/docs/open-items.md b/docs/open-items.md
-index 8b3ed8e1ab677b170a3cc82ae7c09d9c4f8fdcbd..293c9a9f9cff7f8716d68d16913695022303a5f3 100644
+index 8057be585a679f94290dc121551c10eade4fe164..e8f8bb104b6a3d5f9a3ff781cdc1abddeda0fc5d 100644
 --- a/docs/open-items.md
 +++ b/docs/open-items.md
-@@ -28,7 +28,8 @@ decides whether an item is open. Agents without the tools keep writing
+@@ -28,14 +28,15 @@ decides whether an item is open. Agents without the tools keep writing
  | `resolution`, `closed_by` | How a closed item ended, and whether the agent or a person closed it. |
  | `replies` | The item's thread, oldest first: each with `author` (`user` or `agent`), `text` (at most 2,000 characters), `at`, and `by` for a person. The latest ten are kept, fewer if they would not fit the item's stored size. |
  
 -A session holds at most 500 items. Items are deleted with their session. A fork
+-that copies history gets its source's items as they stand, with their state,
+-replies and times, and goes on counting from its source's labels, so a label in
+-the copied chat never names a new item. A fork cut at an earlier message gets
+-only the items raised by then, still as they stand now: the store keeps no
+-history to roll them back to. A side chat and an automation run go on counting
+-too but get no items, as a side chat hides the copied chat and a run plans its
+-own work. Session export and import leave items out.
 +A session holds at most 500 items. Items, and what each person has read of
-+them, are deleted with their session. A fork
- or a side chat starts with none, and session export and import leave them out;
- the forked transcript's labels still render as chat labels.
++them, are deleted with their session. A fork that copies history gets its
++source's items as they stand, with their state, replies, times and what each
++person has read of them, and goes on counting from its source's labels, so a
++label in the copied chat never names a new item. A fork cut at an earlier
++message gets only the items raised by then, still as they stand now: the store
++keeps no history to roll them back to. A side chat and an automation run go on
++counting too but get no items, as a side chat hides the copied chat and a run
++plans its own work. Session export and import leave items out.
  
-@@ -176,6 +177,23 @@ stays current as the agent raises and closes them.
+ ## Agent tools
+ 
+@@ -181,6 +182,23 @@ stays current as the agent raises and closes them.
    `user`) with the comment as its resolution, cut to 2,000 characters. If the
    close fails, the item stays open with the comment and a toast says so. A
    close is never read from what a comment says.
@@ -104,7 +119,7 @@ index 8b3ed8e1ab677b170a3cc82ae7c09d9c4f8fdcbd..293c9a9f9cff7f8716d68d1691369502
  - **Chat-only items** keep their dismiss button; dismissals are still stored
    as the `omnigent.items_dismissed` session label, which is read for chat-only
    items and never written for stored ones.
-@@ -199,9 +217,12 @@ On a server without open items the panel reads the chat alone, exactly as
+@@ -213,9 +231,12 @@ On a server without open items the panel reads the chat alone, exactly as
  | `PATCH /sessions/{id}/open-items` | the session's runner, or a person with edit access | Reply to, close, reopen, retitle, retopic or relink items. |
  | `POST /sessions/{id}/open-items/replies` | edit access | Record a person's replies (a `ref` makes a retry add nothing); an open item becomes answered. |
  | `POST /sessions/{id}/open-items/import` | edit access | Store items written in the chat under their own labels, closed if the chat closed them. |
@@ -119,10 +134,10 @@ index 8b3ed8e1ab677b170a3cc82ae7c09d9c4f8fdcbd..293c9a9f9cff7f8716d68d1691369502
  [`omnigent/server/API.md`](../omnigent/server/API.md#open-items).
  
 diff --git a/feature-map/open-items.md b/feature-map/open-items.md
-index e0b745e2d5d1511885af6e4e9922dfae4cf67150..78f485e8c68604a25411e2f6de9f6ffd2456341c 100644
+index 7df89e9768de46256ddb17b1e8793112c92165be..fd513f85f1c6ad61d82b53ea7f8bf2c01b5bb656 100644
 --- a/feature-map/open-items.md
 +++ b/feature-map/open-items.md
-@@ -18,6 +18,7 @@ A session's agent creates the questions, risks, findings and follow-ups it raise
+@@ -20,6 +20,7 @@ A session's agent creates the questions, risks, findings and follow-ups it raise
  - `items-comment-replies`: sending a "Comments on N items" message first records each stored item's comments in its thread (once per message), so it shows answered; a failed or slow record never holds or changes the message.
  - `items-card`: a stored item's chip opens a card that leads with the stored item (raised time, title, a link item's URL as a link, detail, links), then the store's thread and resolution, each once, then the chat excerpt folded; a chat-only label's chip shows its chat block and offers **Record**.
  - `items-reply-in-card`: a stored item's card and its expanded panel row end with a reply box under the thread; typing saves the item's comment draft as it goes, shown under the thread as pending until the composer's send takes it along; in a card the box comes last (after the folded chat excerpt) and stays at the card's bottom, takes focus when a mouse click or key opens or pins the card (never a hover preview, a tap, or a panel row), and Reply closes the card; the box stays in view above a phone keyboard.
@@ -130,8 +145,8 @@ index e0b745e2d5d1511885af6e4e9922dfae4cf67150..78f485e8c68604a25411e2f6de9f6ffd
  - `items-comment-close`: **Comment and close**, chosen per item (beside Reply in the card and the panel row once there is a reply, the comment-mode header card, tray ✓), marks the item's heading `(closed by me)` and, before the message goes, closes it as the user with the comment as its resolution; only on stored items that are not closed.
  
  ## How to get to it (user POV)
-@@ -36,6 +37,7 @@ Preconditions: a local server and runner from this checkout; any harness.
- - Store (labels under concurrency, retries, imported labels, caps, close and reopen, reply threads, list filters, session delete, the migration that drops the retired chat notes table): `tests/stores/test_open_items_store.py`. Set `OMNIGENT_TEST_DB_URI` to run it on PostgreSQL or CockroachDB.
+@@ -38,6 +39,7 @@ Preconditions: a local server and runner from this checkout; any harness.
+ - Store (labels under concurrency, retries, imported labels, caps, close and reopen, reply threads, list filters, session delete, forks, the migration that drops the retired chat notes table): `tests/stores/test_open_items_store.py`. Set `OMNIGENT_TEST_DB_URI` to run it on PostgreSQL or CockroachDB.
  - Routes, permissions, the live event, `/v1/info` and the bundle header, and the runner's tool handlers through the real routes: `tests/server/routes/test_open_items_routes.py::test_the_agents_tools_raise_update_and_list_through_the_runner`.
  - Answers from comments (web): `web/src/lib/openItemAnswers.test.ts`, `web/src/hooks/useItemCommentMode.test.tsx`; the reply box under the thread: `web/src/components/blocks/ChatMarkdown.storedItems.test.tsx`, `web/src/components/chat/StoredOpenItemsPanel.test.tsx`. Human check: with an open stored item, type a reply in the box under the thread of its chip's card or its expanded panel row, tap **Reply**, close the card, and press the composer's send with nothing typed; the item moves to **Answered** with your text under it, and the badge drops by one. With **Comment and close** on, the row says **closes when sent** before sending and the item moves to **Closed** with your comment as its resolution after. On a phone, opening a card leaves the keyboard down until you tap the box, and the box stays above the keyboard.
 +- Unread replies: `tests/stores/test_open_items_store.py::test_seen_threads_are_kept_per_person_and_only_move_forward`, `tests/server/routes/test_open_items_routes.py::test_each_reader_marks_threads_seen_and_their_own_replies_count`, `web/src/lib/openItemReads.test.ts`, and the panel and card tests above. Human check: reply to an item, let the agent answer it with `sys_open_items_update`; the bookmark's count turns blue (no second dot), the panel lists the item under **New replies** with a blue dot, and its chip in the chat has a blue corner dot. Expand it: a **New** rule sits above the answer and the dot goes; fold it and it moves back to its group. Reload on another device or browser: no marker.
@@ -365,7 +380,7 @@ index 0000000000000000000000000000000000000000..3a4f7acb1a48e5b6df96e12ef8faa5dc
 +def downgrade() -> None:
 +    op.drop_table("open_items_reads", schema=migration_schema())
 diff --git a/omnigent/stores/open_items_store.py b/omnigent/stores/open_items_store.py
-index 2760c5065653bd05babaaf261b4e24fb82289724..78bc1b87cb47c9dd7d3bf31c87992d3964a4cbb2 100644
+index 1fa4d127a423e97d9ca9bf74e089aadb2228f2ea..e9c5876d10c10a17c837c164fae21b94981ce498 100644
 --- a/omnigent/stores/open_items_store.py
 +++ b/omnigent/stores/open_items_store.py
 @@ -3,7 +3,8 @@
@@ -378,7 +393,7 @@ index 2760c5065653bd05babaaf261b4e24fb82289724..78bc1b87cb47c9dd7d3bf31c87992d39
  kind's row, so two raises in one session never get the same label while
  other sessions don't wait. A raise carries an idempotency key per item, so a
  retried raise returns the labels its first attempt allocated.
-@@ -16,7 +17,7 @@ and a fork starts with none.
+@@ -18,7 +19,7 @@ heads, so a label in the copied chat never names a new item.
  from __future__ import annotations
  
  import threading
@@ -387,7 +402,7 @@ index 2760c5065653bd05babaaf261b4e24fb82289724..78bc1b87cb47c9dd7d3bf31c87992d39
  from dataclasses import dataclass
  from pathlib import Path
  from typing import Any
-@@ -146,6 +147,20 @@ class SqlOpenItemHead(OpenItemsBase):
+@@ -153,6 +154,20 @@ class SqlOpenItemHead(OpenItemsBase):
      next_number: Mapped[int] = mapped_column(Integer, nullable=False)
  
  
@@ -408,7 +423,7 @@ index 2760c5065653bd05babaaf261b4e24fb82289724..78bc1b87cb47c9dd7d3bf31c87992d39
  def delete_open_items_batch(session: Session, conversation_ids: Sequence[str]) -> bool:
      """Delete deleted sessions' heads and up to :data:`DELETE_BATCH` of their items.
  
-@@ -162,6 +177,12 @@ def delete_open_items_batch(session: Session, conversation_ids: Sequence[str]) -
+@@ -169,6 +184,12 @@ def delete_open_items_batch(session: Session, conversation_ids: Sequence[str]) -
              SqlOpenItemHead.conversation_id.in_(conversation_ids),
          )
      )
@@ -421,7 +436,57 @@ index 2760c5065653bd05babaaf261b4e24fb82289724..78bc1b87cb47c9dd7d3bf31c87992d39
      keys: list[Any] = []
      for conversation_id in sorted(set(conversation_ids)):
          if len(keys) == DELETE_BATCH:
-@@ -278,6 +299,10 @@ def _add_reply(
+@@ -201,11 +222,12 @@ def delete_open_items_batch(session: Session, conversation_ids: Sequence[str]) -
+ def copy_open_items_for_fork(session: Session, fork: ConversationFork) -> None:
+     """Give a fork its source's items and heads; the side-store fork callback.
+ 
+-    Items are copied as they stand, with their threads, times and owner and
+-    the fork as their root: all of them, or for a fork cut short those raised
+-    by its newest copied item. A fork that does not take over its source's
+-    state (a side chat, an automation run) gets none. Each kind's head is
+-    copied, so no label the source used, copied or not, is allocated again.
++    Items are copied as they stand, with their threads, times, owner and what
++    each person has read of them, the fork as their root: all of them, or for
++    a fork cut short those raised by its newest copied item. A fork that does
++    not take over its source's state (a side chat, an automation run) gets
++    none. Each kind's head is copied, so no label the source used, copied or
++    not, is allocated again.
+     """
+     workspace_id = current_workspace_id()
+     heads = session.execute(
+@@ -265,6 +287,31 @@ def copy_open_items_for_fork(session: Session, fork: ConversationFork) -> None:
+         )
+         for row in rows
+     )
++    copied = {(row.kind, row.number) for row in rows}
++    reads = (
++        session.execute(
++            select(SqlOpenItemRead).where(
++                SqlOpenItemRead.workspace_id == workspace_id,
++                SqlOpenItemRead.conversation_id == fork.source_id,
++            )
++        )
++        .scalars()
++        .all()
++        if copied
++        else []
++    )
++    session.add_all(
++        SqlOpenItemRead(
++            workspace_id=workspace_id,
++            conversation_id=fork.fork_id,
++            user_id=read.user_id,
++            kind=read.kind,
++            number=read.number,
++            seen_at=read.seen_at,
++        )
++        for read in reads
++        if (read.kind, read.number) in copied
++    )
+ 
+ 
+ OPEN_ITEMS_SIDE_STORE = register_side_store(
+@@ -355,6 +402,10 @@ def _add_reply(
          row.status = STATUSES["open"]
  
  
@@ -432,7 +497,7 @@ index 2760c5065653bd05babaaf261b4e24fb82289724..78bc1b87cb47c9dd7d3bf31c87992d39
  class OpenItemsStore:
      """SQLAlchemy-backed store of each session's open items."""
  
-@@ -609,8 +634,80 @@ class OpenItemsStore:
+@@ -686,8 +737,80 @@ class OpenItemsStore:
  
          return run_write_transaction(self._writes, "record_open_item_replies", write)
  
@@ -560,10 +625,10 @@ index 314edf6125d8925416c1e660dc25c9790001df64..a828f490a5cfe225557358f45cbd8dd7
      client: httpx.AsyncClient, stores: SimpleNamespace
  ) -> None:
 diff --git a/tests/stores/test_open_items_store.py b/tests/stores/test_open_items_store.py
-index 0dc5ac2050eeff57a811a02ef7b16b9a1404a987..844a7fa7f463421baf2275be915217c7e08aee3a 100644
+index fca69a1fa54b501188de33939332603d3866296b..6e7c0693a1782ade2373832586c54ae611c5b404 100644
 --- a/tests/stores/test_open_items_store.py
 +++ b/tests/stores/test_open_items_store.py
-@@ -21,6 +21,7 @@ from omnigent.entities.open_items import (
+@@ -23,6 +23,7 @@ from omnigent.entities.open_items import (
      normalize_change,
      normalize_new_item,
      page_items,
@@ -571,7 +636,7 @@ index 0dc5ac2050eeff57a811a02ef7b16b9a1404a987..844a7fa7f463421baf2275be915217c7
  )
  from omnigent.stores import open_items_store
  from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-@@ -341,9 +342,55 @@ def test_deleting_a_session_removes_its_items_in_batches(
+@@ -343,9 +344,77 @@ def test_deleting_a_session_removes_its_items_in_batches(
      kept = _session(conversations)
      for session in (parent, child, kept):
          _raise(store, session, _question(), _question(), {"kind": "risk", "title": "r"})
@@ -608,6 +673,28 @@ index 0dc5ac2050eeff57a811a02ef7b16b9a1404a987..844a7fa7f463421baf2275be915217c7
 +        store.mark_seen(session, "bob", {"X1": 1})
 +
 +
++def test_a_fork_keeps_what_each_person_read_of_its_copied_items(
++    store: OpenItemsStore, conversations: SqlAlchemyConversationStore
++) -> None:
++    source = _session(conversations)
++    _raise(store, source, _question(), _question("Shard it?"))
++    store.mark_seen(source, "bob", {"Q1": 1, "Q2": 2})
++    conversations.append(
++        source,
++        [
++            NewConversationItem(
++                type="message",
++                response_id="resp_1",
++                data=MessageData(role="user", content=[{"type": "input_text", "text": "[Q1]?"}]),
++            )
++        ],
++    )
++    fork = conversations.fork_conversation(source).id
++    side_chat = conversations.fork_conversation(source, side_chat_parent_id=source).id
++    assert store.seen(fork, "bob") == store.seen(source, "bob") == {"Q1": 1, "Q2": 2}
++    assert store.seen(side_chat, "bob") == {}
++
++
 +def test_a_person_s_own_reply_counts_as_seeing_the_thread(
 +    store: OpenItemsStore, conversations: SqlAlchemyConversationStore
 +) -> None:
@@ -626,8 +713,8 @@ index 0dc5ac2050eeff57a811a02ef7b16b9a1404a987..844a7fa7f463421baf2275be915217c7
 +    assert set(seen_with_own_replies(items, {}, "local", local=True)) == {"Q2"}
  
  
- def test_lists_filter_page_and_count_in_label_order(
-@@ -422,7 +469,7 @@ def test_the_retired_chat_notes_table_is_dropped_and_a_downgrade_restores_it(
+ def _say(
+@@ -475,7 +544,7 @@ def test_the_retired_chat_notes_table_is_dropped_and_a_downgrade_restores_it(
  
      side_schemas._migrated.pop(engine, None)
      side_schemas.ensure_side_store(store, engine)
@@ -636,7 +723,7 @@ index 0dc5ac2050eeff57a811a02ef7b16b9a1404a987..844a7fa7f463421baf2275be915217c7
      assert "open_items_chat_notes" not in tables()
      with engine.connect() as connection:
          assert connection.execute(text("SELECT next_number FROM open_items_heads")).all() == [(4,)]
-@@ -435,4 +482,24 @@ def test_the_retired_chat_notes_table_is_dropped_and_a_downgrade_restores_it(
+@@ -488,4 +557,24 @@ def test_the_retired_chat_notes_table_is_dropped_and_a_downgrade_restores_it(
      assert revision() == "open_items0002" and "open_items_chat_notes" in tables()
      side_schemas._migrated.pop(engine, None)
      side_schemas.ensure_side_store(store, engine)
@@ -1390,7 +1477,7 @@ index 7931c1f8017c6f9b9d38fdfd995ebec0271c46e4..a8396eeb5fa67248830e12cbeecec82c
      access.canEdit = false;
      renderPanel([ITEMS, "More on [Q2]."], [storedItem("Q1"), storedItem("Q2")]);
 diff --git a/web/src/components/chat/StoredOpenItemsPanel.tsx b/web/src/components/chat/StoredOpenItemsPanel.tsx
-index bda1ed0e64ce9617b4cfeadee2c550007158f8d5..8401319613ca4725a91cc62c7d6b2d93c2b83f82 100644
+index 63aa571f4ad3d41fa39b15929aa004a94e9b6dfb..f5df09b469d104b9fd00dce44f8f4aa169a108f9 100644
 --- a/web/src/components/chat/StoredOpenItemsPanel.tsx
 +++ b/web/src/components/chat/StoredOpenItemsPanel.tsx
 @@ -7,8 +7,17 @@ import {
@@ -1411,7 +1498,7 @@ index bda1ed0e64ce9617b4cfeadee2c550007158f8d5..8401319613ca4725a91cc62c7d6b2d93
  import { useCanEdit } from "@/hooks/usePermissions";
  import { ItemReplyBox } from "@/components/chat/ItemReplyBox";
  import { ItemReplyCloseToggle } from "@/components/chat/ItemReplyCloseToggle";
-@@ -26,6 +35,7 @@ import {
+@@ -27,6 +36,7 @@ import {
  } from "@/lib/itemLabels";
  import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
  import {
@@ -1419,7 +1506,7 @@ index bda1ed0e64ce9617b4cfeadee2c550007158f8d5..8401319613ca4725a91cc62c7d6b2d93
    NO_OPEN_ITEM_FILTERS,
    filterOpenItemRows,
    groupOpenItemRows,
-@@ -79,7 +89,15 @@ const threadMarkdown = (text: string) => (
+@@ -80,7 +90,15 @@ const threadMarkdown = (text: string) => (
    <FilePathAwareMessageResponse>{text}</FilePathAwareMessageResponse>
  );
  
@@ -1436,7 +1523,7 @@ index bda1ed0e64ce9617b4cfeadee2c550007158f8d5..8401319613ca4725a91cc62c7d6b2d93
    return (
      <>
        {item.links.length > 0 && (
-@@ -98,7 +116,12 @@ function StoredItemFacts({ item, messageId }: { item: StoredOpenItem; messageId:
+@@ -99,7 +117,12 @@ function StoredItemFacts({ item, messageId }: { item: StoredOpenItem; messageId:
            ))}
          </ul>
        )}
@@ -1450,7 +1537,7 @@ index bda1ed0e64ce9617b4cfeadee2c550007158f8d5..8401319613ca4725a91cc62c7d6b2d93
        <div className="text-xs text-muted-foreground">
          {`Raised ${ago(item.created_at)}`}
          {item.raised_by && ` for ${item.raised_by}`}
-@@ -165,6 +188,8 @@ function RowDetails({
+@@ -166,6 +189,8 @@ function RowDetails({
    const [resolution, setResolution] = useState("");
    const item = row.stored;
    const messageId = row.entry?.source.messageId;
@@ -1459,7 +1546,7 @@ index bda1ed0e64ce9617b4cfeadee2c550007158f8d5..8401319613ca4725a91cc62c7d6b2d93
    return (
      <div className="flex flex-col gap-2 px-3 pt-1 pb-2 text-sm" data-testid="open-item-details">
        {row.detail ? (
-@@ -172,7 +197,7 @@ function RowDetails({
+@@ -173,7 +198,7 @@ function RowDetails({
        ) : (
          <p className="text-muted-foreground">{row.title}</p>
        )}
@@ -1468,7 +1555,7 @@ index bda1ed0e64ce9617b4cfeadee2c550007158f8d5..8401319613ca4725a91cc62c7d6b2d93
        {canComment && sessionId !== null && (
          // Replies sent on a stored item are recorded in its thread once they post.
          <ItemReplyBox
-@@ -253,6 +278,7 @@ function ItemRowView({
+@@ -254,6 +279,7 @@ function ItemRowView({
    row,
    expanded,
    closing = false,
@@ -1476,7 +1563,7 @@ index bda1ed0e64ce9617b4cfeadee2c550007158f8d5..8401319613ca4725a91cc62c7d6b2d93
    onToggle,
    action,
    children,
-@@ -261,6 +287,8 @@ function ItemRowView({
+@@ -262,6 +288,8 @@ function ItemRowView({
    expanded: boolean;
    /** A comment draft closes the item when it is sent. */
    closing?: boolean;
@@ -1485,7 +1572,7 @@ index bda1ed0e64ce9617b4cfeadee2c550007158f8d5..8401319613ca4725a91cc62c7d6b2d93
    onToggle: () => void;
    action?: ReactNode;
    children?: ReactNode;
-@@ -270,7 +298,11 @@ function ItemRowView({
+@@ -271,7 +299,11 @@ function ItemRowView({
      <span className={cn(itemLabelChipClass(closed, row.recent), "shrink-0")}>{row.label}</span>
    );
    return (
@@ -1498,7 +1585,7 @@ index bda1ed0e64ce9617b4cfeadee2c550007158f8d5..8401319613ca4725a91cc62c7d6b2d93
        <div className="flex min-w-0 items-center">
          {/* The chip previews the item where the chat raised it, as chips in messages do. */}
          {row.entry?.source.messageId ? (
-@@ -289,11 +321,18 @@ function ItemRowView({
+@@ -290,11 +322,18 @@ function ItemRowView({
          <button
            type="button"
            aria-expanded={expanded}
@@ -1519,7 +1606,7 @@ index bda1ed0e64ce9617b4cfeadee2c550007158f8d5..8401319613ca4725a91cc62c7d6b2d93
              {row.title || row.label}
            </span>
            {row.status === "answered" && <span className={TAG_CLASS}>answered</span>}
-@@ -342,18 +381,24 @@ function GroupHeading({
+@@ -343,18 +382,24 @@ function GroupHeading({
    count,
    folded,
    onToggle,
@@ -1545,10 +1632,10 @@ index bda1ed0e64ce9617b4cfeadee2c550007158f8d5..8401319613ca4725a91cc62c7d6b2d93
          onClick={onToggle}
        >
          <ChevronRightIcon
-@@ -386,7 +431,11 @@ export function StoredOpenItemsPanel({
-   const closingLabels = useItemCommentClosingLabels(sessionId);
+@@ -388,7 +433,11 @@ export function StoredOpenItemsPanel({
    const update = useUpdateStoredOpenItems(sessionId);
    const importItems = useImportChatItems(sessionId);
+   const sessionStartS = useSessionStartS(sessionId);
 +  const unread = useUnreadOpenItems(sessionId, stored);
 +  const markSeen = useMarkOpenItemsSeen(sessionId);
    const [expanded, setExpanded] = useState<string | null>(null);
@@ -1556,8 +1643,8 @@ index bda1ed0e64ce9617b4cfeadee2c550007158f8d5..8401319613ca4725a91cc62c7d6b2d93
 +  const [expandedWhileNew, setExpandedWhileNew] = useState<string | null>(null);
    const [view, setView] = useOpenItemsView(sessionId);
    const grouping = useOpenItemGrouping();
-   const rows = useMemo(() => openItemRows(index, stored, dismissed), [index, stored, dismissed]);
-@@ -401,6 +450,9 @@ export function StoredOpenItemsPanel({
+   const rows = useMemo(
+@@ -406,6 +455,9 @@ export function StoredOpenItemsPanel({
    if (rows.length === 0) return null;
  
    const change = (patch: OpenItemUpdate) => update.mutate([patch]);
@@ -1567,7 +1654,7 @@ index bda1ed0e64ce9617b4cfeadee2c550007158f8d5..8401319613ca4725a91cc62c7d6b2d93
    const renderRow = (row: OpenItemRow) => {
      let action: ReactNode = null;
      if (row.stored && canEdit && row.status !== "closed") {
-@@ -438,7 +490,12 @@ export function StoredOpenItemsPanel({
+@@ -443,7 +495,12 @@ export function StoredOpenItemsPanel({
          row={row}
          expanded={expanded === row.label}
          closing={closingLabels.has(row.label)}
@@ -1581,7 +1668,7 @@ index bda1ed0e64ce9617b4cfeadee2c550007158f8d5..8401319613ca4725a91cc62c7d6b2d93
          action={action}
        >
          <RowDetails row={row} canEdit={canEdit} topics={topics} onUpdate={change} />
-@@ -448,10 +505,15 @@ export function StoredOpenItemsPanel({
+@@ -453,10 +510,15 @@ export function StoredOpenItemsPanel({
  
    const listed = rows.filter((row) => !row.dismissed);
    const filters = view.filters;
@@ -1598,7 +1685,7 @@ index bda1ed0e64ce9617b4cfeadee2c550007158f8d5..8401319613ca4725a91cc62c7d6b2d93
    );
    if (dismissedRows.length > 0) {
      groups.push({
-@@ -494,11 +556,25 @@ export function StoredOpenItemsPanel({
+@@ -499,11 +561,25 @@ export function StoredOpenItemsPanel({
              {importItems.isPending ? "Importing…" : `Import ${imports.length} from chat`}
            </Button>
          )}
@@ -1625,7 +1712,7 @@ index bda1ed0e64ce9617b4cfeadee2c550007158f8d5..8401319613ca4725a91cc62c7d6b2d93
            grouping={grouping}
            onFiltersChange={setFilters}
            onGroupingChange={writeOpenItemGrouping}
-@@ -526,6 +602,7 @@ export function StoredOpenItemsPanel({
+@@ -531,6 +607,7 @@ export function StoredOpenItemsPanel({
                  count={group.rows.length}
                  folded={folded}
                  onToggle={() => toggleGroup(group.key)}
@@ -2167,7 +2254,7 @@ index 0000000000000000000000000000000000000000..320b603bb519ea877c2f7d435bd12475
 +  return ((await response.json()) as { seen: OpenItemReads }).seen;
 +}
 diff --git a/web/src/lib/openItems.ts b/web/src/lib/openItems.ts
-index 5afc8bc302e2610c6ca0183280f8164d4ff20470..5f6e5f64a29fdeda0bbfa35745ea3a17a29801b8 100644
+index 5faa601b83b4b1cb067ed91c73dc4d29d2ef7ff5..0239a996b28fd6328db7a81631366b9163c15497 100644
 --- a/web/src/lib/openItems.ts
 +++ b/web/src/lib/openItems.ts
 @@ -14,6 +14,7 @@ import {

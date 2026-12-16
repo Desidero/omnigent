@@ -1,0 +1,508 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Wed, 16 Dec 2026 11:04:36 +0000
+Subject: [PATCH] fix(web): keep a fork's copied labels from standing for its
+ stored items
+
+A fork copies its source's messages with their original times, and its
+labels used to restart, so the panel read the copied chat as if it were
+the fork's own: every chat label of the source was listed as an open
+"chat only" row (inflating the badge, even for items the source had
+closed in its store), Import offered to store them as open, and a stored
+item that reused a label was anchored at the copied message that first
+used it, so its preview and "Show in conversation" went there.
+
+The fork now gets the source's stored items and counters
+(open-items-store), and the panel tells the copied history apart by the
+session's start: once the session stores items, a chat-only label that
+only messages older than the session mention is neither listed nor
+counted, nor offered for import. mergeStoredOpenItems anchors
+a stored item at the first message that mentions it after it was raised
+(within a small allowance for the browser's clock), not at the label's
+first definition; an item imported from the chat, which keeps the title
+or detail the chat gave it, keeps the message it came from, and an item no loaded
+message has mentioned since leaves the label unanchored.
+
+Docs: docs/open-items.md (In the web UI, Forked sessions),
+feature-map/open-items.md.
+
+Local only: extends the open-items-panel series, not proposed upstream
+yet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ docs/open-items.md                            |   9 ++
+ feature-map/open-items.md                     |   3 +
+ .../components/chat/StoredOpenItemsPanel.tsx  |  11 +-
+ web/src/components/chat/Transcript.tsx        |  22 +++-
+ web/src/hooks/useStoredOpenItems.ts           |  15 ++-
+ web/src/lib/openItems.test.ts                 | 119 ++++++++++++++++++
+ web/src/lib/openItems.ts                      |  71 ++++++++++-
+ 7 files changed, 239 insertions(+), 11 deletions(-)
+
+diff --git a/docs/open-items.md b/docs/open-items.md
+index ae2b45f93dc2952fdc2e52126b06717788077e87..bea07046363f7b1036e279f082c544c027e46461 100644
+--- a/docs/open-items.md
++++ b/docs/open-items.md
+@@ -136,6 +136,15 @@ stays current as the agent raises and closes them.
+   dismissed it, so counting moves past them and an agent never reuses one.
+   Pinned links (`[L1]`) are imported with their URL, and labels of other
+   letters (such as `[A4]`) stay chat only.
++- **Forked sessions:** a fork's copied messages keep the times they had in
++  the source session, so they are older than the fork. Once the fork stores
++  items (it gets the source's, see above), a chat-only label that only those
++  copied messages mention is neither listed, counted nor offered for import.
++  A stored item's chips, preview and **Show in conversation** go to the first
++  message that mentions it after it was raised, so an older message that used
++  its label for something else does not stand for it; an item imported from
++  the chat keeps the message it came from, and an item no loaded message has
++  mentioned since it was raised shows without one.
+ 
+ On a server without open items the panel reads the chat alone, exactly as
+ [item labels](chat-item-labels.md) describe.
+diff --git a/feature-map/open-items.md b/feature-map/open-items.md
+index 6bfb6f6a368d0163a95043fa2cf30bd235f5feea..54a0f7f7cd56c751f784ab8477fa16532054ea2f 100644
+--- a/feature-map/open-items.md
++++ b/feature-map/open-items.md
+@@ -14,6 +14,7 @@ A session's agent creates the questions, risks, findings and follow-ups it raise
+ - `items-fork`: a fork gets its source's items as they stand (cut at an earlier message, only those raised by then) and goes on counting from its source's labels; a side chat or an automation run only goes on counting.
+ - `items-panel`: on a server reporting `open_items`, the header panel, its badge and the chat's chips read the stored list (kept live by the event), with chat-only labels marked as such; without it, they read the chat alone.
+ - `items-import`: **Import N from chat** in the panel stores chat-only labels under their own labels (`POST …/open-items/import`, edit access), closed if the chat closed or dismissed them.
++- `items-fork-panel`: in a fork, once it stores items, chat-only labels only its copied history mentions are left out of the panel, the badge and the import, and a stored item is anchored at the first message that mentions it after it was raised.
+ - `items-user-change`: a person with edit access closes (one tap, or with a resolution), reopens and retopics stored items from the panel; the expanded row shows the stored thread.
+ 
+ ## How to get to it (user POV)
+@@ -37,10 +38,12 @@ Preconditions: a local server and runner from this checkout; any harness.
+ - Web merge and rows: `web/src/lib/openItems.test.ts`; panel, badge and user changes: `web/src/components/chat/StoredOpenItemsPanel.test.tsx`; the live event: `web/src/store/chatStore.openItems.test.ts`.
+ - Human check (panel): with items raised as above, open the header's bookmark button. Expect the badge to count the open items, each row its stored title, and an answered or closed one under its group. Tap ✕ on one: it moves to **Closed (N)**, the badge drops, its chips in the chat strike through, and `sys_open_items_list` shows it `closed_by: user`. On a server without the store the panel looks as before.
+ - Human check: in a new session, ask the agent to review a small change and list its open questions. Expect one `sys_open_items_raise` tool row and the items written as `[Q1] **Title** detail`. Then `curl -H 'X-Forwarded-Email: <you>' <server>/v1/sessions/<id>/open-items` lists them as `open`. Answer one in chat and ask the agent to close it: expect a `sys_open_items_update` row with a `reply`, and the item `closed` with `closed_by: agent` and the reply in its `replies` in the API. The agent does not strike labels.
++- Human check (fork): in a session with stored items, one of them closed, and an older chat-only label, fork it with its history. Expect the fork's panel to list the source's stored items in their states, the badge to count only the open ones, no row for the chat-only label, and the next item the fork's agent raises to take the number after the source's last (`Q4` after `Q3`), its chip and **Show in conversation** pointing at the fork's own message.
+ 
+ ## Gotchas
+ 
+ - A stored item closed only through the API shows struck chips; their popover's "Show" goes to the label's latest loaded mention, since no message closed it.
++- In a fork made before forks copied items, a stored item whose label the copied chat used for something else is anchored at its own later mention, but chips in the older messages still preview it.
+ - The pinned Open items bar (a transcript without the session header) reads the merged chip state but keeps its old layout and lists only labels in loaded messages.
+ - Hosts without the series do not know the `open_items` key in `tool_groups:`, and an agent spec naming it fails to load there.
+ - A CLI-launched claude-native or codex-native session composes its startup instruction from the local wrapper spec, so it mentions the tools even when the server lacks them; the tools then answer `unavailable`.
+diff --git a/web/src/components/chat/StoredOpenItemsPanel.tsx b/web/src/components/chat/StoredOpenItemsPanel.tsx
+index f5aa1c3a9c55d7d9abce0b4740752552ba144234..3373041a7640a5b340e8306628d49d16dad4fa54 100644
+--- a/web/src/components/chat/StoredOpenItemsPanel.tsx
++++ b/web/src/components/chat/StoredOpenItemsPanel.tsx
+@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
+ import { useCanEdit } from "@/hooks/usePermissions";
+ import {
+   useImportChatItems,
++  useSessionStartS,
+   useStoredOpenItems,
+   useUpdateStoredOpenItems,
+ } from "@/hooks/useStoredOpenItems";
+@@ -345,15 +346,19 @@ export function StoredOpenItemsPanel({
+   const canEdit = useCanEdit(sessionId ?? "");
+   const update = useUpdateStoredOpenItems(sessionId);
+   const importItems = useImportChatItems(sessionId);
++  const sessionStartS = useSessionStartS(sessionId);
+   const [expanded, setExpanded] = useState<string | null>(null);
+-  const rows = useMemo(() => openItemRows(index, stored, dismissed), [index, stored, dismissed]);
++  const rows = useMemo(
++    () => openItemRows(index, stored, dismissed, sessionStartS),
++    [index, stored, dismissed, sessionStartS],
++  );
+   const topics = useMemo(
+     () => [...new Set(stored.flatMap((item) => (item.topic ? [item.topic] : [])))].sort(),
+     [stored],
+   );
+   const imports = useMemo(
+-    () => (canEdit ? chatItemsToImport(index, stored, dismissed) : []),
+-    [canEdit, index, stored, dismissed],
++    () => (canEdit ? chatItemsToImport(index, stored, dismissed, sessionStartS) : []),
++    [canEdit, index, stored, dismissed, sessionStartS],
+   );
+   if (rows.length === 0) return null;
+ 
+diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
+index 6d4601185cfeebdf58b09f373f2161517f0d33b2..ef56281daba9b3fcfdded456f972b5b5c63c5823 100644
+--- a/web/src/components/chat/Transcript.tsx
++++ b/web/src/components/chat/Transcript.tsx
+@@ -526,7 +526,11 @@ function TranscriptImpl({
+   );
+   return (
+     <TaskMarkersProvider value={taskMarkers}>
+-      <ItemLabelScope index={itemLabelIndex} sessionId={display.conversationId ?? null}>
++      <ItemLabelScope
++        index={itemLabelIndex}
++        bubbles={display.bubbles}
++        sessionId={display.conversationId ?? null}
++      >
+         {/* Task preview pinned above the thread, or in the chat card's own toolbar row when it
+       has one. Sibling of the viewport (not an overlay) so it shrinks the scroll area rather than
+       covering messages. Self-hides with no tasks. */}
+@@ -831,16 +835,30 @@ function TranscriptTurnRailContent({
+ /** Gives the transcript's item labels their index, and the session they belong to. */
+ function ItemLabelScope({
+   index,
++  bubbles,
+   sessionId,
+   children,
+ }: {
+   index: ItemLabelIndex;
++  bubbles: readonly Bubble[];
+   sessionId: string | null;
+   children: React.ReactNode;
+ }) {
+   // Where the server stores open items, a stored label takes its state from the store.
+   const stored = useStoredOpenItems(sessionId);
+-  const merged = useMemo(() => mergeStoredOpenItems(index, stored), [index, stored]);
++  const merged = useMemo(
++    () =>
++      mergeStoredOpenItems(index, stored, (sinceS) =>
++        buildBubbleItemLabelIndex(
++          bubbles.filter(
++            (bubble) =>
++              (bubble.kind !== "user" && bubble.kind !== "assistant") ||
++              (bubble.createdAtS ?? sinceS) >= sinceS,
++          ),
++        ),
++      ),
++    [index, stored, bubbles],
++  );
+   return (
+     <ItemLabelIndexContext.Provider value={merged}>
+       <ItemLabelSessionContext.Provider value={sessionId}>
+diff --git a/web/src/hooks/useStoredOpenItems.ts b/web/src/hooks/useStoredOpenItems.ts
+index a86cd457ac0d8b9926799c9ae5400d972356dea1..e480508c7cd95da39f5cf8b2c1bf5530de8612e0 100644
+--- a/web/src/hooks/useStoredOpenItems.ts
++++ b/web/src/hooks/useStoredOpenItems.ts
+@@ -6,6 +6,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+ import { useContext, useEffect, useMemo } from "react";
+ import { useOpenItemCount, useDismissedItems } from "@/components/chat/OpenItemsPanel";
+ import { showToast } from "@/components/ui/toast";
++import { useSession } from "@/hooks/useSession";
+ import { useServerInfo } from "@/lib/CapabilitiesContext";
+ import {
+   ItemLabelIndexContext,
+@@ -68,6 +69,14 @@ export function useStoredOpenItems(
+   return active && query.data ? query.data : null;
+ }
+ 
++/**
++ * When the session began, in epoch seconds; a fork's copied history is older.
++ * Null while the session loads.
++ */
++export function useSessionStartS(sessionId: string | null): number | null {
++  return useSession(sessionId).session?.createdAt ?? null;
++}
++
+ /**
+  * Close, reopen or retopic stored items. The written items replace their
+  * cached copies at once; a refused write says why in a toast.
+@@ -128,9 +137,11 @@ export function useSessionOpenItemCount(): number {
+   const sessionId = useContext(ItemLabelSessionContext);
+   const stored = useStoredOpenItems(sessionId);
+   const { dismissed } = useDismissedItems(sessionId);
++  const sessionStartS = useSessionStartS(sessionId);
+   return useMemo(
+-    () => (stored ? countOpenRows(openItemRows(index, stored, dismissed)) : chatCount),
+-    [stored, index, dismissed, chatCount],
++    () =>
++      stored ? countOpenRows(openItemRows(index, stored, dismissed, sessionStartS)) : chatCount,
++    [stored, index, dismissed, sessionStartS, chatCount],
+   );
+ }
+ 
+diff --git a/web/src/lib/openItems.test.ts b/web/src/lib/openItems.test.ts
+index 058694e1e393424786e29836d07b88cc1313df69..d7f34084a46b3a6f582e8fc501d320c2c0846590 100644
+--- a/web/src/lib/openItems.test.ts
++++ b/web/src/lib/openItems.test.ts
+@@ -41,6 +41,36 @@ function index(texts: string[]) {
+ 
+ const ITEMS = "- [Q1] **Backfill window.** Batch it?\n- [Q2] **Soft-deleted rows.** Copy or drop?";
+ 
++// A fork made at FORKED_AT: its copied history keeps the source's older times.
++const COPIED_AT = 1_764_100_000;
++const FORKED_AT = 1_764_200_000;
++
++/** A transcript of `[epoch seconds, text]` messages, and the index of those written since a time. */
++function timedTranscript(messages: [number, string][]) {
++  const scans = messages.map(([createdAtS, text], position) => {
++    const source: ItemLabelSource = {
++      messageId: `m${position}`,
++      role: "assistant",
++      text,
++      createdAtS,
++    };
++    return { source, labels: itemLabelsIn(text), struck: struckItemLabelsIn(text) };
++  });
++  return {
++    index: buildItemLabelIndex(scans),
++    since: (sinceS: number) =>
++      buildItemLabelIndex(scans.filter(({ source }) => (source.createdAtS ?? sinceS) >= sinceS)),
++  };
++}
++
++/** A fork whose copied history used Q1, Q2 and T1, and whose own chat reuses Q2 and adds Q3. */
++const FORKED = timedTranscript([
++  [COPIED_AT + 10, "- [Q1] **Cache rows?** Old.\n- [Q2] **Shard it?** Old.\n- [T1] **Bench it.**"],
++  [COPIED_AT + 20, "~~[T1]~~ benched."],
++  [FORKED_AT + 10, "- [Q2] **New question.** Raised in the fork.\n- [Q3] **Another.**"],
++  [FORKED_AT + 20, "Still on [Q2]."],
++]);
++
+ describe("mergeStoredOpenItems", () => {
+   it("returns the chat's index itself while the store holds nothing", () => {
+     const chat = index([ITEMS]);
+@@ -70,6 +100,66 @@ describe("mergeStoredOpenItems", () => {
+     expect(q2.source).toBe(chat.items.get("Q2")!.source);
+   });
+ 
++  it("anchors a stored item at its first mention once it existed, not an older use of its label", () => {
++    const merged = mergeStoredOpenItems(
++      FORKED.index,
++      [
++        // Copied from the source with its original time.
++        storedItem("Q1", { created_at: COPIED_AT }),
++        // Raised in the fork under a label the copied history used for something else.
++        storedItem("Q2", { created_at: FORKED_AT + 5 }),
++        // Raised later than any loaded message that mentions it.
++        storedItem("T1", { created_at: FORKED_AT + 100 }),
++      ],
++      FORKED.since,
++    );
++    expect(merged.items.get("Q1")?.source.messageId).toBe("m0");
++    const q2 = merged.items.get("Q2")!;
++    expect([q2.source.messageId, q2.lastMention.messageId, q2.messageCount]).toEqual([
++      "m2",
++      "m3",
++      2,
++    ]);
++    expect(storedItemOf(q2)?.created_at).toBe(FORKED_AT + 5);
++    // No mention since it was raised: it has no anchor, and the old chips no title.
++    expect(merged.items.has("T1")).toBe(false);
++    // Without the later messages, every stored label keeps its first definition.
++    expect(
++      mergeStoredOpenItems(FORKED.index, [storedItem("Q2", { created_at: FORKED_AT })]).items.get(
++        "Q2",
++      )?.source.messageId,
++    ).toBe("m0");
++  });
++
++  it("keeps a mention stamped slightly before the raise, and an imported item's chat origin", () => {
++    const merged = mergeStoredOpenItems(
++      FORKED.index,
++      [
++        // The browser's clock ran behind the server's.
++        storedItem("Q3", { created_at: FORKED_AT + 25 }),
++        // Imported from the copied chat, so it carries that item's text.
++        storedItem("Q1", {
++          created_at: FORKED_AT + 50,
++          title: "Cache rows?",
++          detail: "[Q1] **Cache rows?** Old.",
++        }),
++      ],
++      FORKED.since,
++    );
++    expect(merged.items.get("Q3")?.source.messageId).toBe("m2");
++    expect(merged.items.get("Q1")?.source.messageId).toBe("m0");
++    // Retitled since its import, it still keeps the detail the chat gave it.
++    const retitled = storedItem("Q1", {
++      created_at: FORKED_AT + 50,
++      title: "Cache the rows per shard?",
++      detail: "[Q1] **Cache rows?** Old.",
++    });
++    expect(
++      mergeStoredOpenItems(FORKED.index, [retitled], FORKED.since).items.get("Q1")?.source
++        .messageId,
++    ).toBe("m0");
++  });
++
+   it("turns chips on for a stored label the chat mentions only once", () => {
+     const chat = index(["[Q1] **Only once.**"]);
+     expect(chat.enabled).toBe(false);
+@@ -112,6 +202,23 @@ describe("openItemRows", () => {
+     expect(countOpenRows(all)).toBe(3);
+   });
+ 
++  it("leaves out chat-only labels only a fork's copied history mentions, once it stores items", () => {
++    const stored = [storedItem("Q3", { created_at: FORKED_AT + 5 })];
++    const merged = mergeStoredOpenItems(FORKED.index, stored, FORKED.since);
++    const labels = (rows: { label: string }[]) => rows.map((row) => row.label);
++    // T1 was closed and Q1 left open in the copied chat; only Q2 is mentioned since the fork.
++    expect(labels(openItemRows(merged, stored, new Set(), FORKED_AT))).toEqual(["Q2", "Q3"]);
++    expect(countOpenRows(openItemRows(merged, stored, new Set(), FORKED_AT))).toBe(2);
++    // Without stored items, or without the session's start, the chat lists them all.
++    expect(labels(openItemRows(FORKED.index, [], new Set(), FORKED_AT))).toEqual([
++      "Q1",
++      "Q2",
++      "Q3",
++      "T1",
++    ]);
++    expect(labels(openItemRows(merged, stored, new Set(), null))).toEqual(["Q1", "Q2", "Q3", "T1"]);
++  });
++
+   it("lists every stored item even when no loaded message mentions it", () => {
+     const rows = openItemRows(null, [storedItem("Q4"), storedItem("F1")], new Set());
+     expect(rows.map((row) => [row.label, row.entry])).toEqual([
+@@ -210,6 +317,18 @@ describe("chatItemsToImport", () => {
+     ]);
+     expect(chatItemsToImport(index(["[Q1] once"]), [], new Set())).toEqual([]);
+   });
++
++  it("leaves out labels only a fork's copied history mentions, once it stores items", () => {
++    const stored = [storedItem("Q3", { created_at: FORKED_AT + 5 })];
++    const imports = chatItemsToImport(FORKED.index, stored, new Set(), FORKED_AT);
++    expect(imports.map((item) => item.label)).toEqual(["Q2"]);
++    // Q2 is mentioned since the fork, so it imports, as its first definition wrote it.
++    expect(imports[0].title).toBe("Shard it?");
++    // A fork that stores nothing lists and imports every chat label, as any session does.
++    expect(
++      chatItemsToImport(FORKED.index, [], new Set(), FORKED_AT).map((item) => item.label),
++    ).toEqual(["Q1", "Q2", "T1", "Q3"]);
++  });
+ });
+ 
+ describe("importChatItems", () => {
+diff --git a/web/src/lib/openItems.ts b/web/src/lib/openItems.ts
+index 5afc8bc302e2610c6ca0183280f8164d4ff20470..5faa601b83b4b1cb067ed91c73dc4d29d2ef7ff5 100644
+--- a/web/src/lib/openItems.ts
++++ b/web/src/lib/openItems.ts
+@@ -244,28 +244,57 @@ export function storedItemOf(entry: ItemLabelEntry): StoredOpenItem | undefined
+   return (entry as MergedItemLabelEntry).stored;
+ }
+ 
++// A mention stamped by the browser's clock may run this far behind the server's.
++const MENTION_CLOCK_SLACK_S = 30;
++
+ /**
+  * The transcript's label index with stored state applied: a stored item is
+  * closed exactly when the store says so, whatever the chat wrote; the label in
+  * the chat is only its anchor. Its close is described from the store.
+  *
++ * A stored item is anchored at the first mention written once it existed, so
++ * an older message that used its label for something else (copied from a fork
++ * source, or from before the session stored items) does not define it; one
++ * imported from the chat keeps the message it came from. A stored item with
++ * no such mention loaded has no anchor.
++ *
++ * @param indexSince - The label index of the messages written at or after an
++ *   epoch second, messages without a time included; without it every stored
++ *   item is anchored at its label's first definition.
+  * @returns `index` itself without stored items, so a session the store knows
+  *   nothing about renders as before.
+  */
+ export function mergeStoredOpenItems(
+   index: ItemLabelIndex,
+   stored: readonly StoredOpenItem[] | null,
++  indexSince?: (sinceS: number) => ItemLabelIndex,
+ ): ItemLabelIndex {
+   if (!stored || stored.length === 0) return index;
+   const byLabel = new Map(stored.map((item) => [item.label, item]));
++  const indexes = new Map<number, ItemLabelIndex>();
++  const laterEntry = (label: string, sinceS: number) => {
++    let later = indexes.get(sinceS);
++    if (!later) {
++      later = indexSince!(sinceS);
++      indexes.set(sinceS, later);
++    }
++    return later.items.get(label);
++  };
+   let storedInChat = false;
+   const items = new Map<string, ItemLabelEntry>();
+-  for (const [label, entry] of index.items) {
++  for (const [label, chatEntry] of index.items) {
+     const item = byLabel.get(label);
+     if (!item) {
+-      items.set(label, entry);
++      items.set(label, chatEntry);
+       continue;
+     }
++    const sinceS = item.created_at - MENTION_CLOCK_SLACK_S;
++    const definedBefore = (chatEntry.source.createdAtS ?? sinceS) < sinceS;
++    const entry =
++      definedBefore && indexSince && !importedFrom(chatEntry, item)
++        ? laterEntry(label, sinceS)
++        : chatEntry;
++    if (!entry) continue;
+     storedInChat = true;
+     const merged: MergedItemLabelEntry = {
+       ...entry,
+@@ -277,6 +306,26 @@ export function mergeStoredOpenItems(
+   return { ...index, enabled: index.enabled || storedInChat, items };
+ }
+ 
++/** Whether `item` was imported from the chat item `entry` defines: it carries that item's text. */
++/** Whether `item` was imported from `entry`: it keeps the title or detail the chat gave it. */
++function importedFrom(entry: ItemLabelEntry, item: StoredOpenItem): boolean {
++  const imported = chatItemImport(entry, new Set());
++  return (
++    imported !== null &&
++    (imported.title.trim() === item.title ||
++      (item.detail !== "" && imported.detail.trim() === item.detail))
++  );
++}
++
++/**
++ * Whether every loaded mention of `entry` was written before the session
++ * began: history a fork copied from its source.
++ */
++function onlyInCopiedHistory(entry: ItemLabelEntry, sessionStartS: number | null): boolean {
++  const writtenAt = entry.lastMention.createdAtS;
++  return sessionStartS !== null && writtenAt !== undefined && writtenAt < sessionStartS;
++}
++
+ /** Who closed a stored item and when; the resolution itself is the store's, shown from it. */
+ function storeClosingSource(entry: ItemLabelEntry, item: StoredOpenItem): ItemLabelSource {
+   return {
+@@ -368,12 +417,17 @@ export interface OpenItemRow {
+ /**
+  * The panel's rows in label order: every stored item but pinned links, then
+  * the chat's own labels the store does not hold. Chat labels count only once
+- * the transcript uses labels, as the chips do.
++ * the transcript uses labels, as the chips do, and once the session stores
++ * items, not those only its copied history mentions.
++ *
++ * @param sessionStartS - When the session began (epoch seconds); a fork's
++ *   copied messages are older. Null when unknown.
+  */
+ export function openItemRows(
+   index: ItemLabelIndex | null,
+   stored: readonly StoredOpenItem[],
+   dismissed: ReadonlySet<string>,
++  sessionStartS: number | null = null,
+ ): OpenItemRow[] {
+   const rows: OpenItemRow[] = [];
+   const storedLabels = new Set<string>();
+@@ -397,6 +451,7 @@ export function openItemRows(
+   if (index?.enabled) {
+     for (const entry of index.items.values()) {
+       if (storedLabels.has(entry.label) || isLinkItemLabel(entry.label)) continue;
++      if (stored.length > 0 && onlyInCopiedHistory(entry, sessionStartS)) continue;
+       const closed = entry.closedBy !== null;
+       rows.push({
+         label: entry.label,
+@@ -459,16 +514,24 @@ export function chatItemImport(
+   return item;
+ }
+ 
+-/** The chat's labels the store does not hold, as an import would store them. */
++/**
++ * The chat's labels the store does not hold, as an import would store them,
++ * leaving out those only a fork's copied history mentions.
++ *
++ * @param sessionStartS - When the session began (epoch seconds), as for
++ *   {@link openItemRows}.
++ */
+ export function chatItemsToImport(
+   index: ItemLabelIndex | null,
+   stored: readonly StoredOpenItem[],
+   dismissed: ReadonlySet<string>,
++  sessionStartS: number | null = null,
+ ): ChatItemImport[] {
+   if (!index?.enabled) return [];
+   const storedLabels = new Set(stored.map((item) => item.label));
+   return [...index.items.values()].flatMap((entry) => {
+     if (storedLabels.has(entry.label)) return [];
++    if (stored.length > 0 && onlyInCopiedHistory(entry, sessionStartS)) return [];
+     const item = chatItemImport(entry, dismissed);
+     return item ? [item] : [];
+   });
