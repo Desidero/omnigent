@@ -35,10 +35,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  feature-map/native-harnesses.md               |  12 +-
  omnigent/harnesses/codex_native/app_server.py |  33 +-
- omnigent/inner/codex_executor.py              | 318 +++++++++++++++++-
+ omnigent/inner/codex_executor.py              | 335 +++++++++++++++++-
  .../app_server/test_launch_config.py          |  62 ++++
- tests/inner/test_codex_model_catalog.py       | 212 ++++++++++++
- 5 files changed, 615 insertions(+), 22 deletions(-)
+ tests/inner/test_codex_model_catalog.py       | 253 +++++++++++++
+ 5 files changed, 673 insertions(+), 22 deletions(-)
 
 diff --git a/feature-map/native-harnesses.md b/feature-map/native-harnesses.md
 index 42371f45be8a96e2d5d56ac7dcb85f98188453a4..a3c382da54ab64d2e53006452edfaf2214d8b367 100644
@@ -177,7 +177,7 @@ index 2880753a1464fcd67222d7be006fcccdad67bd50..f018044e7e2eb1b5a41ef4ffdc4cb771
          trust_all_hooks=trust_all_hooks,
          reconcile_process_registry=reconcile_process_registry,
 diff --git a/omnigent/inner/codex_executor.py b/omnigent/inner/codex_executor.py
-index a540b066f4da68c068a5ff3037df6b21438b81bc..fe2127bdc6242a3928057218797df4082ddef4aa 100644
+index a540b066f4da68c068a5ff3037df6b21438b81bc..3b0182b97e9bf0508fbf47cae4160466d3c9586b 100644
 --- a/omnigent/inner/codex_executor.py
 +++ b/omnigent/inner/codex_executor.py
 @@ -10,6 +10,7 @@ from __future__ import annotations
@@ -196,16 +196,15 @@ index a540b066f4da68c068a5ff3037df6b21438b81bc..fe2127bdc6242a3928057218797df408
  from collections.abc import (
      AsyncIterator,
      Awaitable,
-@@ -39,6 +41,8 @@ from functools import partial
+@@ -39,6 +41,7 @@ from functools import partial
  from pathlib import Path
  from typing import Any, Protocol, TypeAlias, cast
  
 +from filelock import FileLock
-+from filelock import Timeout as FileLockTimeout
  from packaging.version import InvalidVersion, Version
  
  from omnigent._platform import resolve_cli_binary
-@@ -2220,6 +2224,54 @@ def model_catalog_with_alias(catalog: dict[str, Any], model: str) -> dict[str, A
+@@ -2220,6 +2223,54 @@ def model_catalog_with_alias(catalog: dict[str, Any], model: str) -> dict[str, A
      return {**catalog, "models": [*models, alias]}
  
  
@@ -260,7 +259,7 @@ index a540b066f4da68c068a5ff3037df6b21438b81bc..fe2127bdc6242a3928057218797df408
  # Cached ``codex debug models`` result, keyed by (binary, CODEX_HOME). The
  # catalog is a property of the installed CLI, not of a session, so a successful
  # probe is paid once per host process rather than once per session.
-@@ -2358,8 +2410,9 @@ def _run_codex_debug_models(
+@@ -2358,8 +2409,9 @@ def _run_codex_debug_models(
      env: Mapping[str, str],
      timeout: float,
      cwd: Path | None = None,
@@ -271,7 +270,7 @@ index a540b066f4da68c068a5ff3037df6b21438b81bc..fe2127bdc6242a3928057218797df408
      try:
          completed = _proc.run_isolated(
              list(argv),
-@@ -2370,26 +2423,218 @@ def _run_codex_debug_models(
+@@ -2370,26 +2422,236 @@ def _run_codex_debug_models(
              cwd=cwd,
          )
      except (OSError, subprocess.SubprocessError) as exc:
@@ -393,7 +392,9 @@ index a540b066f4da68c068a5ff3037df6b21438b81bc..fe2127bdc6242a3928057218797df408
 +        "binary": binary,
 +        "config": _launch_probe_config_identity(codex_home),
 +    }
-+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
++    # ``default=str``: a TOML date in the config must not stop the launch.
++    encoded = json.dumps(identity, sort_keys=True, default=str)
++    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 +
 +
 +def _read_launch_probe_cache(path: Path) -> tuple[bool, dict[str, Any] | None]:
@@ -441,6 +442,21 @@ index a540b066f4da68c068a5ff3037df6b21438b81bc..fe2127bdc6242a3928057218797df408
 +        with suppress(OSError):
 +            if stale != path and stale.stat().st_mtime < stale_before:
 +                stale.unlink()
++    # A key's lock goes once its entry has, unless a launch has just made it.
++    for lock_path in path.parent.glob("*.lock"):
++        with suppress(OSError):
++            if (
++                not lock_path.with_suffix(".json").exists()
++                and lock_path.stat().st_mtime < stale_before
++            ):
++                lock_path.unlink()
++
++
++def _from_launch_probe_cache(catalog: dict[str, Any] | None) -> dict[str, Any] | None:
++    """Return a cached answer, saying so when it is another launch's recent failure."""
++    if catalog is None:
++        logger.debug("a recent codex launch catalog probe failed; keeping codex's own catalog")
++    return catalog
 +
 +
 +def _cached_launch_probe(
@@ -469,23 +485,24 @@ index a540b066f4da68c068a5ff3037df6b21438b81bc..fe2127bdc6242a3928057218797df408
 +    :param timeout: The probe's timeout, which bounds the wait for another launch's probe.
 +    :returns: The catalog, or ``None`` when the probe failed.
 +    """
-+    directory = _launch_probe_cache_dir()
-+    key = _launch_probe_cache_key(argv, scope, codex_home, env=env, cwd=cwd)
-+    path = directory / f"{key}.json"
-+    hit, catalog = _read_launch_probe_cache(path)
-+    if hit:
-+        return catalog
++    # The cache must never stop a launch: anything unexpected probes uncached.
 +    try:
++        directory = _launch_probe_cache_dir()
++        key = _launch_probe_cache_key(argv, scope, codex_home, env=env, cwd=cwd)
++        path = directory / f"{key}.json"
++        hit, catalog = _read_launch_probe_cache(path)
++        if hit:
++            return _from_launch_probe_cache(catalog)
 +        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
 +        lock = FileLock(str(directory / f"{key}.lock"), timeout=timeout + 5.0, mode=0o600)
 +        lock.acquire()
-+    except (OSError, FileLockTimeout) as exc:
++    except Exception as exc:  # noqa: BLE001
 +        logger.debug("probing the codex launch catalog uncached (%s)", exc)
 +        return probe()
 +    try:
 +        hit, catalog = _read_launch_probe_cache(path)
 +        if hit:
-+            return catalog
++            return _from_launch_probe_cache(catalog)
 +        catalog = probe()
 +        _write_launch_probe_cache(path, catalog)
 +        return catalog
@@ -496,7 +513,7 @@ index a540b066f4da68c068a5ff3037df6b21438b81bc..fe2127bdc6242a3928057218797df408
  def write_codex_model_catalog(
      target_dir: Path,
      *,
-@@ -2438,13 +2683,17 @@ def write_launch_model_catalog(
+@@ -2438,13 +2700,17 @@ def write_launch_model_catalog(
      env: Mapping[str, str],
      cwd: Path,
      timeout: float = 10.0,
@@ -516,7 +533,7 @@ index a540b066f4da68c068a5ff3037df6b21438b81bc..fe2127bdc6242a3928057218797df408
  
      :param codex_home: The session's private ``CODEX_HOME``.
      :param model: The model the session launches with.
-@@ -2453,22 +2702,55 @@ def write_launch_model_catalog(
+@@ -2453,22 +2719,55 @@ def write_launch_model_catalog(
      :param env: The launch environment.
      :param cwd: The launch working directory.
      :param timeout: Seconds to wait for codex.
@@ -669,7 +686,7 @@ index df0f1391392b9ba6380aa26c7038a85498600f4b..51eed710d6006abad467f7b9987018c2
      ("requested", "inherited", "expected"),
      [
 diff --git a/tests/inner/test_codex_model_catalog.py b/tests/inner/test_codex_model_catalog.py
-index 81b901e558e31991e071b71f4c237a521e647b62..43bc13f621c3a433ab8d61fc194d50b52ac69492 100644
+index 81b901e558e31991e071b71f4c237a521e647b62..69efa6f05ddf455302cc70e348b1c316bd88513a 100644
 --- a/tests/inner/test_codex_model_catalog.py
 +++ b/tests/inner/test_codex_model_catalog.py
 @@ -10,6 +10,7 @@ from __future__ import annotations
@@ -680,7 +697,7 @@ index 81b901e558e31991e071b71f4c237a521e647b62..43bc13f621c3a433ab8d61fc194d50b5
  import os
  import time
  from pathlib import Path
-@@ -265,6 +266,217 @@ def test_no_launch_catalog_is_written_without_an_alias(
+@@ -265,6 +266,258 @@ def test_no_launch_catalog_is_written_without_an_alias(
      assert len(calls) == (0 if model == "databricks-gpt-6-1-sol" else 1)
  
  
@@ -860,6 +877,47 @@ index 81b901e558e31991e071b71f4c237a521e647b62..43bc13f621c3a433ab8d61fc194d50b5
 +    )
 +    assert _cached_launch(tmp_path / "home") is not None
 +    assert probes == [1, 0, 0]
++
++
++def test_a_cache_that_cannot_key_the_launch_still_probes(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launch_probes: list[list[str]]
++) -> None:
++    def _unkeyable(*args: object, **kwargs: object) -> str:
++        raise TypeError("unexpected config value")
++
++    monkeypatch.setattr(codex_executor, "_launch_probe_cache_key", _unkeyable)
++
++    assert _cached_launch(tmp_path / "home") is not None
++    assert launch_probes == _BOTH_PROBES
++
++
++def test_a_config_date_does_not_stop_the_launch(
++    tmp_path: Path, launch_probes: list[list[str]]
++) -> None:
++    (tmp_path / "home").mkdir()
++    (tmp_path / "home" / "config.toml").write_text("profile = 2026-12-16\n")
++
++    assert _cached_launch(tmp_path / "home") is not None
++    assert len(list((tmp_path / "cache").glob("*.json"))) == 2
++
++
++def test_long_unused_entries_take_their_locks_with_them(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launch_probes: list[list[str]]
++) -> None:
++    cache = tmp_path / "cache"
++    cache.mkdir()
++    old = time.time() - codex_executor._LAUNCH_PROBE_PRUNE_AGE_S - 60
++    for name in ("old.json", "old.lock", "orphan.lock"):
++        (cache / name).write_text("")
++        os.utime(cache / name, (old, old))
++
++    _cached_launch(tmp_path / "home")
++
++    assert not (cache / "old.json").exists()
++    assert not (cache / "old.lock").exists()
++    assert not (cache / "orphan.lock").exists()
++    # The locks of the entries just written stay.
++    assert len(list(cache.glob("*.lock"))) == 2
 +
 +
 +def test_concurrent_profile_launches_share_one_probe(

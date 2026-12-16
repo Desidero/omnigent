@@ -95,7 +95,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  omnigent/runner/app.py                        |   8 +-
  omnigent/runner/child_account.py              | 130 ++++++
  omnigent/runner/tool_dispatch.py              | 204 ++++++++-
- omnigent/server/child_status_relay.py         | 414 ++++++++++++++++++
+ omnigent/server/child_status_relay.py         | 417 ++++++++++++++++++
  .../server/routes/_sessions/orchestration.py  | 166 ++++++-
  .../server/routes/sessions/routes_events.py   |  30 ++
  omnigent/server/schemas.py                    |   3 +-
@@ -108,9 +108,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../integration/test_session_host_launch.py   | 130 ++++++
  .../test_native_smart_routing_create.py       |  84 ++++
  .../test_subagent_status_forward_recovery.py  |  33 ++
- tests/server/test_child_status_relay.py       | 333 ++++++++++++++
+ tests/server/test_child_status_relay.py       | 341 ++++++++++++++
  tests/tools/builtins/test_list_models.py      |  42 ++
- 21 files changed, 2297 insertions(+), 42 deletions(-)
+ 21 files changed, 2308 insertions(+), 42 deletions(-)
  create mode 100644 omnigent/runner/child_account.py
  create mode 100644 omnigent/server/child_status_relay.py
  create mode 100644 tests/server/test_child_status_relay.py
@@ -652,10 +652,10 @@ index af9b44ebe3ec8f76c996bf62732e1cca6a086abf..0566eaa3a19b71894879300cc9583d22
      *,
 diff --git a/omnigent/server/child_status_relay.py b/omnigent/server/child_status_relay.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..d80a11984e7041243f099bfff32a5a065d81f488
+index 0000000000000000000000000000000000000000..063e65560e8279a002d0fac810b5216db41a7635
 --- /dev/null
 +++ b/omnigent/server/child_status_relay.py
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,417 @@
 +"""Relay the status of a child on another account to its parent's runner.
 +
 +A ``sys_session_create`` child started on another account runs in its own
@@ -785,9 +785,12 @@ index 0000000000000000000000000000000000000000..d80a11984e7041243f099bfff32a5a06
 +    delivered = native and turn_end == "completed"
 +    if status in ("running", "waiting") and (turn_end is None or delivered):
 +        return {"status": status}
-+    if status == "failed" and (turn_end is not None or not native):
-+        # A native pane's own failed status is a UI signal; its delivery's end is not.
++    if status == "failed" and not native:
 +        outcome = "failed"
++    elif status == "failed" and turn_end in ("failed", "cancelled"):
++        # A native pane's own failed status is a UI signal; only a delivery that failed
++        # or was cancelled ends its turn.
++        outcome = turn_end
 +    elif status in ("idle", "waiting") and turn_end is not None:
 +        # ``waiting``: the turn ended while the child's own children still run.
 +        outcome = turn_end
@@ -2577,10 +2580,10 @@ index b4b455ff3a98d45d7c8e2a98ca1abfa0e2cda13f..053d0080821316991702b0e7a83a373f
  ) -> None:
 diff --git a/tests/server/test_child_status_relay.py b/tests/server/test_child_status_relay.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..e0119a9ff82ca760b278874b937cd235fde04ea6
+index 0000000000000000000000000000000000000000..db6a39cc13affa89de62bba3a8c0e93dca737b3b
 --- /dev/null
 +++ b/tests/server/test_child_status_relay.py
-@@ -0,0 +1,333 @@
+@@ -0,0 +1,341 @@
 +"""Which status edges of a child on another account reach its parent's runner."""
 +
 +from __future__ import annotations
@@ -2679,8 +2682,16 @@ index 0000000000000000000000000000000000000000..e0119a9ff82ca760b278874b937cd235
 +            "failed",
 +            {"status": "failed", "turn_outcome": "failed", "response_id": "resp_1"},
 +        ),
-+        # A native pane's watcher status is a UI signal, not the turn's end.
++        (
++            "failed",
++            "claude-native",
++            "cancelled",
++            {"status": "idle", "turn_outcome": "cancelled", "response_id": "resp_1"},
++        ),
++        # A native pane's watcher status is a UI signal, not the turn's end, even
++        # after its prompt's delivery completed.
 +        ("failed", "claude-native", None, None),
++        ("failed", "claude-native", "completed", None),
 +        (
 +            "failed",
 +            "claude-sdk",
