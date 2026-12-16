@@ -95,7 +95,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  omnigent/runner/app.py                        |   8 +-
  omnigent/runner/child_account.py              | 130 ++++++
  omnigent/runner/tool_dispatch.py              | 204 ++++++++-
- omnigent/server/child_status_relay.py         | 411 ++++++++++++++++++
+ omnigent/server/child_status_relay.py         | 413 ++++++++++++++++++
  .../server/routes/_sessions/orchestration.py  | 166 ++++++-
  .../server/routes/sessions/routes_events.py   |  30 ++
  omnigent/server/schemas.py                    |   3 +-
@@ -108,9 +108,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../integration/test_session_host_launch.py   | 130 ++++++
  .../test_native_smart_routing_create.py       |  84 ++++
  .../test_subagent_status_forward_recovery.py  |  33 ++
- tests/server/test_child_status_relay.py       | 329 ++++++++++++++
+ tests/server/test_child_status_relay.py       | 332 ++++++++++++++
  tests/tools/builtins/test_list_models.py      |  42 ++
- 21 files changed, 2290 insertions(+), 42 deletions(-)
+ 21 files changed, 2295 insertions(+), 42 deletions(-)
  create mode 100644 omnigent/runner/child_account.py
  create mode 100644 omnigent/server/child_status_relay.py
  create mode 100644 tests/server/test_child_status_relay.py
@@ -652,10 +652,10 @@ index 66be53a674e8f649bee9dcbe7c0afe679d815193..e426d37db78fa738b7bb9d6ca757f1f2
      *,
 diff --git a/omnigent/server/child_status_relay.py b/omnigent/server/child_status_relay.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..7cb47db283ee1e126860333e7d78cb06b7953122
+index 0000000000000000000000000000000000000000..9ec40944bce0498947693211a6c803d0384c5873
 --- /dev/null
 +++ b/omnigent/server/child_status_relay.py
-@@ -0,0 +1,411 @@
+@@ -0,0 +1,413 @@
 +"""Relay the status of a child on another account to its parent's runner.
 +
 +A ``sys_session_create`` child started on another account runs in its own
@@ -781,7 +781,9 @@ index 0000000000000000000000000000000000000000..7cb47db283ee1e126860333e7d78cb06
 +    """
 +    status = event.get("status")
 +    native = is_native_harness(harness)
-+    if status in ("running", "waiting") and turn_end is None:
++    # A native prompt's delivery often ends before the pane reports busy.
++    delivered = native and turn_end == "completed"
++    if status in ("running", "waiting") and (turn_end is None or delivered):
 +        return {"status": status}
 +    if status == "failed" and (turn_end is not None or not native):
 +        # A native pane's own failed status is a UI signal; its delivery's end is not.
@@ -2574,10 +2576,10 @@ index b4b455ff3a98d45d7c8e2a98ca1abfa0e2cda13f..053d0080821316991702b0e7a83a373f
  ) -> None:
 diff --git a/tests/server/test_child_status_relay.py b/tests/server/test_child_status_relay.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..41356072fcb0dcefbc2164bf20cb47c0b1b2b5e5
+index 0000000000000000000000000000000000000000..fb9209cce79c7e31b45e32f369bd9c0a7340bd9f
 --- /dev/null
 +++ b/tests/server/test_child_status_relay.py
-@@ -0,0 +1,329 @@
+@@ -0,0 +1,332 @@
 +"""Which status edges of a child on another account reach its parent's runner."""
 +
 +from __future__ import annotations
@@ -2635,6 +2637,9 @@ index 0000000000000000000000000000000000000000..41356072fcb0dcefbc2164bf20cb47c0
 +        # A Claude pane's start comes only from its activity watcher.
 +        ("running", "claude-native", None, {"status": "running"}),
 +        ("waiting", "claude-native", None, {"status": "waiting"}),
++        # The pane's start after its prompt's delivery ended.
++        ("running", "claude-native", "completed", {"status": "running"}),
++        ("waiting", "claude-native", "completed", {"status": "waiting"}),
 +        # A native turn's end comes from its forwarder.
 +        ("idle", "claude-native", "completed", None),
 +        ("idle", "claude-sdk", None, None),
