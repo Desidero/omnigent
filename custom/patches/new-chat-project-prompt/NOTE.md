@@ -1,7 +1,7 @@
 # new-chat-project-prompt
 
 Needs: none
-Covers: f82555579dc44ac2
+Covers: 6421eb51315d2b5d
 
 Starting a new session asks which project it belongs to: the new-session hotkey,
 the sidebar's New session links and ⌘K's New chat (either palette) open a
