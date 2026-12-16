@@ -1,7 +1,7 @@
 # mcp-registry-test-budget
 
 Needs: mcp-registry-tool-patterns, mcp-sign-in-status, mcp-registry-rpc-errors
-Covers: 10b13f9bf5088bad
+Covers: eecbf2e17797e6dd
 
 **Test connection** in Settings → MCP no longer waits a minute or more on a
 service that stalls. A service that answers a JSON-RPC request (such as

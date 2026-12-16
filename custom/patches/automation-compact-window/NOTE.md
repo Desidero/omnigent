@@ -1,7 +1,7 @@
 # automation-compact-window
 
 Needs: side-schemas
-Covers: a3ab17f35ec2a7b5
+Covers: f229d099ed35f6e2
 
 An automation can cap the context at which Claude Code auto-compacts in the
 sessions it runs: `compact_window_tokens` (100,000 to 10,000,000; blank keeps

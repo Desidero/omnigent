@@ -39,14 +39,14 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
  designs/MCP_REGISTRY_API.md             |  29 +++-
- omnigent/server/mcp_registry.py         | 186 ++++++++++++++++++++----
+ omnigent/server/mcp_registry.py         | 188 ++++++++++++++++++++----
  omnigent/server/routes/mcp_registry.py  |   4 +-
  tests/server/test_mcp_registry.py       | 136 +++++++++++++++--
  web/src/components/McpRegistry.test.tsx |  27 ++--
  web/src/components/McpRegistry.tsx      |   6 +-
  web/src/lib/mcpRegistry.test.ts         |  52 ++++++-
  web/src/lib/mcpRegistry.ts              |  33 +++++
- 8 files changed, 407 insertions(+), 66 deletions(-)
+ 8 files changed, 408 insertions(+), 67 deletions(-)
 
 diff --git a/designs/MCP_REGISTRY_API.md b/designs/MCP_REGISTRY_API.md
 index c368b1292ccd9d818e5b89cdfc4fb6726eb4f083..662ec61c1484711d8af0dfa113c37b6896b6c718 100644
@@ -96,7 +96,7 @@ index c368b1292ccd9d818e5b89cdfc4fb6726eb4f083..662ec61c1484711d8af0dfa113c37b68
  
  Add `mcp_registry_services` to the existing `POST /v1/sessions` JSON request:
 diff --git a/omnigent/server/mcp_registry.py b/omnigent/server/mcp_registry.py
-index 663256cac73f0ac8e25bb2eaca2e5d3262440fa3..9c9f6de210f60edfe69d55aa5043da6e2ede2fff 100644
+index 874dc2088127802e16d8a6d09b0321ff7f8642c6..c44aa2c884c3fa9ff43968e7922c6a71e96b8f76 100644
 --- a/omnigent/server/mcp_registry.py
 +++ b/omnigent/server/mcp_registry.py
 @@ -6,6 +6,7 @@ import asyncio
@@ -107,7 +107,7 @@ index 663256cac73f0ac8e25bb2eaca2e5d3262440fa3..9c9f6de210f60edfe69d55aa5043da6e
  import logging
  import math
  import os
-@@ -33,6 +34,11 @@ from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
+@@ -34,6 +35,11 @@ from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
  
  _logger = logging.getLogger(__name__)
  
@@ -119,7 +119,7 @@ index 663256cac73f0ac8e25bb2eaca2e5d3262440fa3..9c9f6de210f60edfe69d55aa5043da6e
  
  @functools.cache
  def _bundled_tls_context() -> ssl.SSLContext:
-@@ -47,6 +53,30 @@ async def _tls_context() -> ssl.SSLContext:
+@@ -48,6 +54,30 @@ async def _tls_context() -> ssl.SSLContext:
      return _bundled_tls_context()
  
  
@@ -150,7 +150,7 @@ index 663256cac73f0ac8e25bb2eaca2e5d3262440fa3..9c9f6de210f60edfe69d55aa5043da6e
  class McpUpstreamError(ConnectionError):
      """Credential-safe diagnosis of an upstream request failure."""
  
-@@ -152,6 +182,13 @@ def _upstream_error(
+@@ -153,6 +183,13 @@ def _upstream_error(
      for error in errors:
          if isinstance(error, McpError):
              return _rpc_error(error, auth, credential)
@@ -164,7 +164,7 @@ index 663256cac73f0ac8e25bb2eaca2e5d3262440fa3..9c9f6de210f60edfe69d55aa5043da6e
      if any(isinstance(error, (TimeoutError, httpx.TimeoutException)) for error in errors):
          return McpUpstreamError("MCP request timed out; completion is unknown.", kind="timeout")
      if any(isinstance(error, httpx.RequestError) for error in errors):
-@@ -316,6 +353,7 @@ class McpRegistry:
+@@ -333,6 +370,7 @@ class McpRegistry:
          self._locks: WeakValueDictionary[tuple[int, str, str], asyncio.Lock] = (
              WeakValueDictionary()
          )
@@ -172,7 +172,7 @@ index 663256cac73f0ac8e25bb2eaca2e5d3262440fa3..9c9f6de210f60edfe69d55aa5043da6e
          if any(s.auth in {"oauth", "bearer"} for s in config.services) and store is None:
              raise ValueError("MCP account connections require the existing KMS or Vault cipher")
          self.state_secret = os.environ.get("OMNIGENT_MCP_OAUTH_STATE_SECRET", "")
-@@ -534,36 +572,85 @@ class McpRegistry:
+@@ -551,37 +589,85 @@ class McpRegistry:
          if tool is not None and not service.allows_tool(tool):
              raise ConnectionError("Tool is not allowed by the MCP registry")
          token = await self.token(service, user_id, app_state)
@@ -249,11 +249,12 @@ index 663256cac73f0ac8e25bb2eaca2e5d3262440fa3..9c9f6de210f60edfe69d55aa5043da6e
 -                    await session.initialize()
 -                    if tool is not None:
 -                        return await session.call_tool(tool, arguments or {})
+-                    allowed = service.tool_matcher()
 -                    tools = []
 -                    cursor = None
 -                    for _ in range(100):
 -                        result = await session.list_tools(cursor=cursor)
--                        tools.extend(t for t in result.tools if service.allows_tool(t.name))
+-                        tools.extend(t for t in result.tools if allowed(t.name))
 -                        cursor = result.nextCursor
 -                        if not cursor:
 -                            return tools
@@ -285,7 +286,7 @@ index 663256cac73f0ac8e25bb2eaca2e5d3262440fa3..9c9f6de210f60edfe69d55aa5043da6e
          except ConnectionError:
              raise
          except Exception as exc:  # noqa: BLE001 — transport errors may contain credentials
-@@ -579,6 +666,51 @@ class McpRegistry:
+@@ -597,6 +683,52 @@ class McpRegistry:
              )
              raise failure from None
  
@@ -298,11 +299,12 @@ index 663256cac73f0ac8e25bb2eaca2e5d3262440fa3..9c9f6de210f60edfe69d55aa5043da6e
 +    ) -> Any:
 +        if tool is not None:
 +            return await session.call_tool(tool, arguments or {})
++        allowed = service.tool_matcher()
 +        tools = []
 +        cursor = None
 +        for _ in range(100):
 +            result = await session.list_tools(cursor=cursor)
-+            tools.extend(t for t in result.tools if service.allows_tool(t.name))
++            tools.extend(t for t in result.tools if allowed(t.name))
 +            cursor = result.nextCursor
 +            if not cursor:
 +                return tools
@@ -358,10 +360,10 @@ index f0a429f4c552c66aa03c319c939f24d037918b9b..20646f0b096d93f4d32878696d5aea41
              raise HTTPException(400, str(exc)) from exc
          except Exception as exc:
 diff --git a/tests/server/test_mcp_registry.py b/tests/server/test_mcp_registry.py
-index cce523f85226220ed6d1d35c9f263034709a104b..e6a9e52eaaaa7d16afc31ecba9ae15278d95e283 100644
+index 7bb6ed61957569c4197ba2b4d15adf59b0d747e2..48045affa47ccc525cb281b1bd53ada26b6b9e4a 100644
 --- a/tests/server/test_mcp_registry.py
 +++ b/tests/server/test_mcp_registry.py
-@@ -572,26 +572,136 @@ async def test_jsonrpc_error_message_is_trimmed_and_credential_values_are_remove
+@@ -670,26 +670,136 @@ async def test_jsonrpc_error_message_is_trimmed_and_credential_values_are_remove
  
  
  @pytest.mark.asyncio
@@ -510,7 +512,7 @@ index cce523f85226220ed6d1d35c9f263034709a104b..e6a9e52eaaaa7d16afc31ecba9ae1527
  
  
  @pytest.mark.asyncio
-@@ -1136,7 +1246,7 @@ async def test_failed_connection_test_says_when_signing_in_fixes_it(
+@@ -1234,7 +1344,7 @@ async def test_failed_connection_test_says_when_signing_in_fixes_it(
  ):
      app = FastAPI()
      app.include_router(create_mcp_registry_router(registry, TestIdentity()), prefix="/v1")

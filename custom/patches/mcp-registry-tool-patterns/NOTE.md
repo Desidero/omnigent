@@ -1,7 +1,7 @@
 # mcp-registry-tool-patterns
 
 Needs: none
-Covers: 3186018fbd03e596
+Covers: 439e3d0cbc2b384e
 
 An entry in an MCP registry service's `tools` allowlist can be a pattern in
 which `*` stands for any run of characters (`search_*`, `*_read`,
@@ -28,7 +28,7 @@ is callable as soon as its name matches.
 ## Must hold
 
 - The allowlist is enforced on the server for every call: a tool no entry admits is refused before the credential is resolved or the upstream is contacted, on the gateway route and the session route, whether or not it was ever listed.
-- Listings (connection test, gateway `tools/list`, session tool discovery) hold only tools an entry admits.
+- Listings (connection test, gateway `tools/list`, session tool discovery) hold only tools an entry admits, filtered in time linear in the listing: exact entries are indexed once and only `*` entries are compared per tool.
 - An entry without `*` admits exactly that name, as before the series.
 - A pattern is compared as literal text against the whole name; regular-expression syntax in an entry has no meaning and nothing from the file is compiled.
 - `"*"` allows every tool only when it is the sole entry, and the server logs a warning naming the service at startup; `tools` stays required and nonempty.
@@ -37,7 +37,7 @@ is callable as soon as its name matches.
 
 ## Key code
 
-- `omnigent/server/mcp_registry.py`: `_tool_pattern_matches`, `allows_tool`, `allows_every_tool`, `validate_service`
+- `omnigent/server/mcp_registry.py`: `_tool_pattern_matches`, `tool_matcher`, `allows_tool`, `allows_every_tool`, `validate_service`
 - `omnigent/server/registry_gateway.py`: `registry_tools`, `execute_registry_tool`
 - `omnigent/server/mcp_policy_adapter.py`: `list_tools`
 - `web/src/components/McpRegistry.tsx`: `ServiceConnection`
