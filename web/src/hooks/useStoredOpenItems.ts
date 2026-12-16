@@ -6,6 +6,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useContext, useEffect, useMemo } from "react";
 import { useOpenItemCount, useDismissedItems } from "@/components/chat/OpenItemsPanel";
 import { showToast } from "@/components/ui/toast";
+import { useSession } from "@/hooks/useSession";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
   ItemLabelIndexContext,
@@ -69,6 +70,14 @@ export function useStoredOpenItems(
 }
 
 /**
+ * When the session began, in epoch seconds; a fork's copied history is older.
+ * Null while the session loads.
+ */
+export function useSessionStartS(sessionId: string | null): number | null {
+  return useSession(sessionId).session?.createdAt ?? null;
+}
+
+/**
  * Close, reopen or retopic stored items. The written items replace their
  * cached copies at once; a refused write says why in a toast.
  */
@@ -128,9 +137,11 @@ export function useSessionOpenItemCount(): number {
   const sessionId = useContext(ItemLabelSessionContext);
   const stored = useStoredOpenItems(sessionId);
   const { dismissed } = useDismissedItems(sessionId);
+  const sessionStartS = useSessionStartS(sessionId);
   return useMemo(
-    () => (stored ? countOpenRows(openItemRows(index, stored, dismissed)) : chatCount),
-    [stored, index, dismissed, chatCount],
+    () =>
+      stored ? countOpenRows(openItemRows(index, stored, dismissed, sessionStartS)) : chatCount,
+    [stored, index, dismissed, sessionStartS, chatCount],
   );
 }
 
