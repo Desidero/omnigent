@@ -39,10 +39,10 @@ Signed-off-by: Desidero <desidero@gmail.com>
  create mode 100644 web/src/lib/openItemFilters.ts
 
 diff --git a/docs/open-items.md b/docs/open-items.md
-index 4c34403a860fc4b32db7843abf54ee0169b41a38..e7ca1dc267a69de573c33fae945a4c5c78657219 100644
+index bea07046363f7b1036e279f082c544c027e46461..d591eb2cfee23f5cb677db7b7514970c7400c0bf 100644
 --- a/docs/open-items.md
 +++ b/docs/open-items.md
-@@ -108,10 +108,25 @@ stays current as the agent raises and closes them.
+@@ -113,10 +113,25 @@ stays current as the agent raises and closes them.
  - **Chips:** a stored item's label in the chat is its anchor: its chips
    follow the stored status (struck once the item is closed, whatever the chat
    wrote), and a plain or struck mention never changes the item.
@@ -73,18 +73,18 @@ index 4c34403a860fc4b32db7843abf54ee0169b41a38..e7ca1dc267a69de573c33fae945a4c5c
    (your comments and the agent's replies, each once, in order), how it was
    closed (left out when the resolution only repeats the last reply), and
 diff --git a/feature-map/open-items.md b/feature-map/open-items.md
-index ebf8da75efb2d4caff3cdaa6d3da19c69d550339..9f63bbbb398aef56b06471735fb5175ffe5c6fc4 100644
+index 54a0f7f7cd56c751f784ab8477fa16532054ea2f..0c3d60bf90fbea76b2872c3b959857a73cadfcd7 100644
 --- a/feature-map/open-items.md
 +++ b/feature-map/open-items.md
-@@ -12,6 +12,7 @@ A session's agent creates the questions, risks, findings and follow-ups it raise
- - `items-unavailable`: on a server or host without open items, or an agent with `tool_groups.open_items: false`, there are no tools and the agent gets the text-label instruction.
- - `items-delete`: deleting a session deletes its items; a fork starts with none.
+@@ -13,6 +13,7 @@ A session's agent creates the questions, risks, findings and follow-ups it raise
+ - `items-delete`: deleting a session deletes its items.
+ - `items-fork`: a fork gets its source's items as they stand (cut at an earlier message, only those raised by then) and goes on counting from its source's labels; a side chat or an automation run only goes on counting.
  - `items-panel`: on a server reporting `open_items`, the header panel, its badge and the chat's chips read the stored list (kept live by the event), with chat-only labels marked as such; without it, they read the chat alone.
 +- `items-filters`: in the panel, from five items, a search (label, title, detail, topic), status chips with counts, kind and topic chips, and grouping by status, topic or kind (remembered per browser); the view survives closing the panel.
  - `items-import`: **Import N from chat** in the panel stores chat-only labels under their own labels (`POST …/open-items/import`, edit access), closed if the chat closed or dismissed them.
+ - `items-fork-panel`: in a fork, once it stores items, chat-only labels only its copied history mentions are left out of the panel, the badge and the import, and a stored item is anchored at the first message that mentions it after it was raised.
  - `items-user-change`: a person with edit access closes (one tap, or with a resolution), reopens and retopics stored items from the panel; the expanded row shows the stored thread.
- 
-@@ -33,8 +34,8 @@ Preconditions: a local server and runner from this checkout; any harness.
+@@ -35,8 +36,8 @@ Preconditions: a local server and runner from this checkout; any harness.
  - Registration, the native relay and an older server: `tests/runner/test_open_items_tool_dispatch.py`, `tests/runner/test_tool_groups_surface.py`, `tests/runner/test_runner_entry.py::test_runner_keeps_open_items_tools_only_when_the_server_stores_them`.
  - Native approval: `tests/native/test_unprompted_tools.py::test_the_open_items_tools_run_unprompted`, and the Codex approval tables in `tests/harnesses/codex_native/app_server/test_session_profiles.py`.
  - Instruction text: `tests/runtime/test_prompt.py::test_stored_items_guidance_follows_the_open_items_tool_group`, `::test_stored_items_guidance_names_the_tools_and_never_strikes_labels`.
@@ -93,8 +93,8 @@ index ebf8da75efb2d4caff3cdaa6d3da19c69d550339..9f63bbbb398aef56b06471735fb5175f
 +- Web merge and rows: `web/src/lib/openItems.test.ts`; panel, badge, user changes, search, chips and grouping: `web/src/components/chat/StoredOpenItemsPanel.test.tsx`; filter rules: `web/src/lib/openItemFilters.test.ts`; the live event: `web/src/store/chatStore.openItems.test.ts`.
 +- Human check (panel): with items raised as above, open the header's bookmark button. Expect the badge to count the open items, each row its stored title, and an answered or closed one under its group. Tap ✕ on one: it moves to **Closed (N)**, the badge drops, its chips in the chat strike through, and `sys_open_items_list` shows it `closed_by: user`. On a server without the store the panel looks as before. With five or more items, type a word from one item's detail: only it remains; pick **By topic**, close and reopen the panel: the grouping and search are kept. On a phone, opening the sheet brings up no keyboard (the search is not focused), and the chip row scrolls sideways without moving the sheet.
  - Human check: in a new session, ask the agent to review a small change and list its open questions. Expect one `sys_open_items_raise` tool row and the items written as `[Q1] **Title** detail`. Then `curl -H 'X-Forwarded-Email: <you>' <server>/v1/sessions/<id>/open-items` lists them as `open`. Answer one in chat and ask the agent to close it: expect a `sys_open_items_update` row with a `reply`, and the item `closed` with `closed_by: agent` and the reply in its `replies` in the API. The agent does not strike labels.
+ - Human check (fork): in a session with stored items, one of them closed, and an older chat-only label, fork it with its history. Expect the fork's panel to list the source's stored items in their states, the badge to count only the open ones, no row for the chat-only label, and the next item the fork's agent raises to take the number after the source's last (`Q4` after `Q3`), its chip and **Show in conversation** pointing at the fork's own message.
  
- ## Gotchas
 diff --git a/web/src/components/chat/OpenItemsFilterBar.tsx b/web/src/components/chat/OpenItemsFilterBar.tsx
 new file mode 100644
 index 0000000000000000000000000000000000000000..24bf810f60dbebc8347ac396aa49c9a349298ff8
@@ -403,7 +403,7 @@ index 17af493dd4c85d66d36ed0770315a0aae4701b9e..7c87caa8095db16a368b21c08635fdce
 +  });
 +});
 diff --git a/web/src/components/chat/StoredOpenItemsPanel.tsx b/web/src/components/chat/StoredOpenItemsPanel.tsx
-index f5aa1c3a9c55d7d9abce0b4740752552ba144234..086470f0e8582b1aff7933336d6624aa82ac79b4 100644
+index 3373041a7640a5b340e8306628d49d16dad4fa54..3f2e69dc5d83232bb437698d0164d61ac8df6a8b 100644
 --- a/web/src/components/chat/StoredOpenItemsPanel.tsx
 +++ b/web/src/components/chat/StoredOpenItemsPanel.tsx
 @@ -1,10 +1,11 @@
@@ -419,7 +419,7 @@ index f5aa1c3a9c55d7d9abce0b4740752552ba144234..086470f0e8582b1aff7933336d6624aa
  import { OpenItemsPanel, useDismissedItems } from "@/components/chat/OpenItemsPanel";
  import { StoredItemThread } from "@/components/chat/StoredItemThread";
  import { Button } from "@/components/ui/button";
-@@ -20,6 +21,16 @@ import {
+@@ -21,6 +22,16 @@ import {
    ItemLabelSessionContext,
  } from "@/lib/itemLabels";
  import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
@@ -436,7 +436,7 @@ index f5aa1c3a9c55d7d9abce0b4740752552ba144234..086470f0e8582b1aff7933336d6624aa
  import {
    chatItemsToImport,
    countOpenRows,
-@@ -35,6 +46,8 @@ import { cn } from "@/lib/utils";
+@@ -36,6 +47,8 @@ import { cn } from "@/lib/utils";
  /** What a close from the panel records when the person gives no reason. */
  export const PANEL_CLOSE_RESOLUTION = "Closed from the Open items panel";
  
@@ -445,7 +445,7 @@ index f5aa1c3a9c55d7d9abce0b4740752552ba144234..086470f0e8582b1aff7933336d6624aa
  const GROUP_HEADING_CLASS = "px-3 pt-2 pb-1 text-xs text-muted-foreground";
  const TAG_CLASS =
    "shrink-0 rounded-full border border-border px-1.5 text-[10px] leading-4 text-muted-foreground";
-@@ -299,39 +312,42 @@ function QuickAction({
+@@ -300,39 +313,42 @@ function QuickAction({
    );
  }
  
@@ -516,16 +516,16 @@ index f5aa1c3a9c55d7d9abce0b4740752552ba144234..086470f0e8582b1aff7933336d6624aa
   */
  export function StoredOpenItemsPanel({
    stored,
-@@ -346,6 +362,8 @@ export function StoredOpenItemsPanel({
-   const update = useUpdateStoredOpenItems(sessionId);
+@@ -348,6 +364,8 @@ export function StoredOpenItemsPanel({
    const importItems = useImportChatItems(sessionId);
+   const sessionStartS = useSessionStartS(sessionId);
    const [expanded, setExpanded] = useState<string | null>(null);
 +  const [view, setView] = useOpenItemsView(sessionId);
 +  const grouping = useOpenItemGrouping();
-   const rows = useMemo(() => openItemRows(index, stored, dismissed), [index, stored, dismissed]);
-   const topics = useMemo(
-     () => [...new Set(stored.flatMap((item) => (item.topic ? [item.topic] : [])))].sort(),
-@@ -403,11 +421,34 @@ export function StoredOpenItemsPanel({
+   const rows = useMemo(
+     () => openItemRows(index, stored, dismissed, sessionStartS),
+     [index, stored, dismissed, sessionStartS],
+@@ -408,11 +426,34 @@ export function StoredOpenItemsPanel({
    };
  
    const listed = rows.filter((row) => !row.dismissed);
@@ -565,7 +565,7 @@ index f5aa1c3a9c55d7d9abce0b4740752552ba144234..086470f0e8582b1aff7933336d6624aa
    return (
      <section data-testid="open-items" aria-label="Open items">
        <div className="flex items-center gap-2 px-3 py-2 text-ui font-medium">
-@@ -428,23 +469,42 @@ export function StoredOpenItemsPanel({
+@@ -433,23 +474,42 @@ export function StoredOpenItemsPanel({
            </Button>
          )}
        </div>

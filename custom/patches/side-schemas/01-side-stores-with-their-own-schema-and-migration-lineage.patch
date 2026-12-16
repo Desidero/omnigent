@@ -22,7 +22,10 @@ columns) or could collide with main names.
 
 Deleting a conversation now tells each registered store which
 conversations went, in batches, after the main delete has committed; a
-store whose cleanup fails is logged and skipped. The main bootstrap,
+store whose cleanup fails is logged and skipped. A fork that copied its
+source's history tells each store that registers a copy, once the fork
+has committed, so a store can give the fork the rows that go with the
+copied history; a copy that fails is logged and skipped. The main bootstrap,
 CockroachDB's table check and `omnigent debug db-upgrade` see nothing of
 a side store, so a build without one starts against a database that has
 one. Usage: docs/extending/side_schemas.md.
@@ -32,16 +35,16 @@ Not proposed upstream yet: upstream adds tables through its own chain.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- docs/extending/side_schemas.md                | 141 +++++
+ docs/extending/side_schemas.md                | 158 +++++
  omnigent/db/side_migrations/env.py            |  26 +
- omnigent/db/side_schemas.py                   | 425 +++++++++++++++
- .../conversation_store/sqlalchemy_store.py    |   3 +
- tests/db/side_store_toy/__init__.py           |  81 +++
+ omnigent/db/side_schemas.py                   | 481 +++++++++++++++
+ .../conversation_store/sqlalchemy_store.py    |  20 +
+ tests/db/side_store_toy/__init__.py           | 103 ++++
  tests/db/side_store_toy/__main__.py           |  10 +
  .../revisions/toy0001_create_notes.py         |  39 ++
  .../revisions/toy0002_add_pinned.py           |  27 +
- tests/db/test_migration_side_schemas.py       | 490 ++++++++++++++++++
- 9 files changed, 1242 insertions(+)
+ tests/db/test_migration_side_schemas.py       | 567 ++++++++++++++++++
+ 9 files changed, 1431 insertions(+)
  create mode 100644 docs/extending/side_schemas.md
  create mode 100644 omnigent/db/side_migrations/env.py
  create mode 100644 omnigent/db/side_schemas.py
@@ -53,10 +56,10 @@ Signed-off-by: Desidero <desidero@gmail.com>
 
 diff --git a/docs/extending/side_schemas.md b/docs/extending/side_schemas.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..d8f92299f36b57066d9b846e7f91abe520bb597b
+index 0000000000000000000000000000000000000000..23489a0561f9213bb30b1bf4130182018db416e1
 --- /dev/null
 +++ b/docs/extending/side_schemas.md
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,158 @@
 +# Side stores
 +
 +A side store gives a feature its own database tables and its own Alembic
@@ -153,6 +156,20 @@ index 0000000000000000000000000000000000000000..d8f92299f36b57066d9b846e7f91abe5
 +`register_side_store` at import time of a module the server imports at
 +startup, or it is not called.
 +
++## Forked conversations
++
++`SideStore.on_conversation_forked(session, fork)` is called once a fork that
++copied its source's history has committed, in one transaction of its own.
++`fork` is a `ConversationFork`: `source_id`, `fork_id`, `through` (for a
++fork cut short of the source's latest item, epoch seconds of the newest item
++it copied, so rows the source wrote later belong to history the fork does not
++have; `None` for a full fork) and `copies_state` (whether the fork takes over
++its source's working state, as it does the journal: false for a side chat,
++which hides the copied history, and for a copy that plans its own work, such
++as an automation run). Copy what the fork should start with; leave it `None`
++and the fork starts with none of the store's rows. A fork that copies no
++history calls nothing.
++
 +## What holds
 +
 +- The main lineage never sees a side store: the main `alembic_version`, the
@@ -167,6 +184,8 @@ index 0000000000000000000000000000000000000000..d8f92299f36b57066d9b846e7f91abe5
 +  succeeds, and that store keeps the rows it had not deleted yet (each
 +  transaction commits on its own). If the main delete fails, no cleanup runs
 +  and the side rows stay.
++- A fork's copy that fails is logged and skipped: the fork still succeeds,
++  without that store's rows.
 +
 +## What does not
 +
@@ -174,8 +193,9 @@ index 0000000000000000000000000000000000000000..d8f92299f36b57066d9b846e7f91abe5
 +  can fail, and a build without the store deletes conversations without
 +  telling it. Readers must ignore rows whose conversation is gone.
 +- Session export (`omnigent session export`) and import carry transcript items
-+  only, and forking a session copies only main rows; side rows go with none of
-+  them. Nothing in Omnigent copies a database table by table.
++  only; side rows go with neither. A fork gets only what a store's
++  `on_conversation_forked` copies. Nothing in Omnigent copies a database
++  table by table.
 +- On SQLite and MySQL, autogenerating a main revision against a database that
 +  holds side tables proposes dropping them. Delete those operations from the
 +  generated revision.
@@ -232,10 +252,10 @@ index 0000000000000000000000000000000000000000..dc59984096a8e0d1b9918703bd80651a
 +    context.run_migrations()
 diff --git a/omnigent/db/side_schemas.py b/omnigent/db/side_schemas.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..5e8ff7346caec0344793c269a4befe09df8d59e7
+index 0000000000000000000000000000000000000000..8c3b53ab1f14d5efd359c637dde0deb684a3383d
 --- /dev/null
 +++ b/omnigent/db/side_schemas.py
-@@ -0,0 +1,425 @@
+@@ -0,0 +1,481 @@
 +"""Side stores: feature tables with a migration lineage of their own.
 +
 +A side store keeps a feature's tables apart from the main Alembic lineage in
@@ -246,9 +266,10 @@ index 0000000000000000000000000000000000000000..5e8ff7346caec0344793c269a4befe09
 +prefix alone keeps it apart. The main lineage never sees a side store, and a
 +build without the feature starts against a database that holds one.
 +
-+Side tables carry no foreign keys. They reference main rows by value, and
++Side tables carry no foreign keys. They reference main rows by value;
 +:func:`delete_conversation_rows` tells each store which conversations were
-+deleted. Usage: ``docs/extending/side_schemas.md``.
++deleted, and :func:`copy_forked_conversation_rows` which fork copied a
++conversation's history. Usage: ``docs/extending/side_schemas.md``.
 +"""
 +
 +from __future__ import annotations
@@ -306,6 +327,30 @@ index 0000000000000000000000000000000000000000..5e8ff7346caec0344793c269a4befe09
 +ConversationCleanup = Callable[[Session, Sequence[str]], object]
 +
 +
++@dataclass(frozen=True)
++class ConversationFork:
++    """A fork that copied its source's history, as a side store's copy sees it.
++
++    :ivar source_id: The forked conversation, e.g. ``"conv_abc123"``.
++    :ivar fork_id: The new conversation.
++    :ivar through: For a fork cut short of the source's latest item, epoch
++        seconds of the newest item it copied: rows the source wrote later
++        belong to history the fork does not have. ``None`` for a full fork.
++    :ivar copies_state: The fork takes over its source's working state, as it
++        does its journal. False for a side chat, which hides the copied
++        history, and for a copy that plans its own work (an automation run).
++    """
++
++    source_id: str
++    fork_id: str
++    through: int | None = None
++    copies_state: bool = True
++
++
++# Copies a store's rows for one fork, in one transaction.
++ConversationCopy = Callable[[Session, ConversationFork], object]
++
++
 +def side_schema_name(name: str) -> str:
 +    """Return the schema that holds side store *name* on PostgreSQL-family backends."""
 +    return f"{SIDE_SCHEMA_PREFIX}{name}"
@@ -333,12 +378,15 @@ index 0000000000000000000000000000000000000000..5e8ff7346caec0344793c269a4befe09
 +    :ivar on_conversations_deleted: Called with the ids of deleted
 +        conversations, at most 100 per transaction; ``None`` for a store that
 +        keeps nothing per conversation.
++    :ivar on_conversation_forked: Called once when a fork has copied its
++        source's history; ``None`` for a store whose rows stay with the source.
 +    """
 +
 +    name: str
 +    metadata: MetaData
 +    migrations: Path
 +    on_conversations_deleted: ConversationCleanup | None = None
++    on_conversation_forked: ConversationCopy | None = None
 +
 +    def __post_init__(self) -> None:
 +        _validate_name(self.name)
@@ -639,6 +687,34 @@ index 0000000000000000000000000000000000000000..5e8ff7346caec0344793c269a4befe09
 +            )
 +
 +
++def copy_forked_conversation_rows(engine: Engine, fork: ConversationFork) -> None:
++    """Tell every registered side store that a fork copied its source's history.
++
++    Runs after the fork has committed and never raises: a store whose copy
++    fails is logged and skipped, and the fork keeps none of that store's rows.
++
++    :param engine: The main database engine.
++    :param fork: The source, the fork and how much history it copied.
++    """
++    for store in list(_registry.values()):
++        copy = store.on_conversation_forked
++        if copy is None:
++            continue
++        try:
++            sessions = _session_maker(
++                store, engine, f"omnigent.side_store.{store.name}", immediate=True
++            )
++            run_write_transaction(
++                sessions,
++                "copy_forked_conversation_rows",
++                lambda session, copy=copy: copy(session, fork),
++            )
++        except Exception:
++            _logger.exception(
++                "Side store %r copy failed; fork %s has none of its rows", store.name, fork.fork_id
++            )
++
++
 +def _run_cleanup(
 +    store: SideStore,
 +    cleanup: ConversationCleanup,
@@ -662,18 +738,49 @@ index 0000000000000000000000000000000000000000..5e8ff7346caec0344793c269a4befe09
 +                _MAX_CLEANUP_ROUNDS,
 +            )
 diff --git a/omnigent/stores/conversation_store/sqlalchemy_store.py b/omnigent/stores/conversation_store/sqlalchemy_store.py
-index a9380f72335187dbd76df2d2277550817c5b36fe..62d0451757897148e2095c4bd1b26f7b88320262 100644
+index a9380f72335187dbd76df2d2277550817c5b36fe..5630d7c06be35d265fe43a0518e4633afe730dd7 100644
 --- a/omnigent/stores/conversation_store/sqlalchemy_store.py
 +++ b/omnigent/stores/conversation_store/sqlalchemy_store.py
-@@ -74,6 +74,7 @@ from omnigent.db.enum_codecs import (
+@@ -74,6 +74,9 @@ from omnigent.db.enum_codecs import (
      encode_session_live_status,
  )
  from omnigent.db.query_context import query_name_scope
++from omnigent.db.side_schemas import ConversationFork
++from omnigent.db.side_schemas import copy_forked_conversation_rows as copy_side_store_rows
 +from omnigent.db.side_schemas import delete_conversation_rows as delete_side_store_rows
  from omnigent.db.utils import (
      SchemaPolicy,
      _supports_fts5,
-@@ -9556,6 +9557,8 @@ class SqlAlchemyConversationStore(ConversationStore):
+@@ -8703,6 +8706,8 @@ class SqlAlchemyConversationStore(ConversationStore):
+             # truncated fork what was written by its last copied item. A side chat
+             # is about the session, not a continuation, so it starts with none, as
+             # does a fork whose caller leaves the journal behind.
++            # Side stores take over the source's working state on the same terms.
++            copies_state = copy_journal and side_chat_parent_id is None
+             copy_journal = copy_journal and copy_items and side_chat_parent_id is None
+             journal_through: list[str] | None = [] if cutoff_position is not None else None
+             remapped_journal_data: dict[int, str] = {}
+@@ -9156,6 +9161,19 @@ class SqlAlchemyConversationStore(ConversationStore):
+             "insert_fork_metadata",
+             insert_metadata,
+         )
++        if prepared_item_rows:
++            # Side stores hold rows by conversation id; their failures stay theirs.
++            copy_side_store_rows(
++                self._engine,
++                ConversationFork(
++                    source_id=source_conversation_id,
++                    fork_id=new_conv_id,
++                    through=(
++                        max(row["created_at"] for row in prepared_item_rows) if truncated else None
++                    ),
++                    copies_state=copies_state,
++                ),
++            )
+ 
+         return _to_conversation(new_conv, fork_meta, fork_labels)
+ 
+@@ -9556,6 +9574,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                      "Deleted conversation %s but failed to clean up its remaining rows",
                      conversation_id,
                  )
@@ -684,10 +791,10 @@ index a9380f72335187dbd76df2d2277550817c5b36fe..62d0451757897148e2095c4bd1b26f7b
          from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 diff --git a/tests/db/side_store_toy/__init__.py b/tests/db/side_store_toy/__init__.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..b25741d874f82e36a901b4ee2a782a801904bd3f
+index 0000000000000000000000000000000000000000..7f0dcfba8b0c1ab5e050a0c7498c0abd704d0f03
 --- /dev/null
 +++ b/tests/db/side_store_toy/__init__.py
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,103 @@
 +"""A toy side store for the side-schema tests: notes kept per conversation."""
 +
 +from __future__ import annotations
@@ -700,7 +807,13 @@ index 0000000000000000000000000000000000000000..b25741d874f82e36a901b4ee2a782a80
 +from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 +
 +from omnigent.db.db_models import Uuid16, current_workspace_id
-+from omnigent.db.side_schemas import ConversationCleanup, SideStore, side_metadata
++from omnigent.db.side_schemas import (
++    ConversationCleanup,
++    ConversationCopy,
++    ConversationFork,
++    SideStore,
++    side_metadata,
++)
 +
 +REVISIONS = Path(__file__).parent / "revisions"
 +QUERY_NAME_PREFIX = "omnigent.toy_note_store"
@@ -737,14 +850,30 @@ index 0000000000000000000000000000000000000000..b25741d874f82e36a901b4ee2a782a80
 +    )
 +
 +
++def copy_notes(session: Session, fork: ConversationFork) -> None:
++    """Give a fork that takes over its source's state the source's notes."""
++    if not fork.copies_state:
++        return
++    for body in session.scalars(
++        select(ToyNote.body).where(
++            ToyNote.workspace_id == current_workspace_id(),
++            ToyNote.conversation_id == fork.source_id,
++        )
++    ).all():
++        session.add(ToyNote(conversation_id=fork.fork_id, body=f"{body} (copy)"))
++
++
 +def make_toy_store(
-+    migrations: Path = REVISIONS, cleanup: ConversationCleanup | None = delete_notes
++    migrations: Path = REVISIONS,
++    cleanup: ConversationCleanup | None = delete_notes,
++    fork_copy: ConversationCopy | None = None,
 +) -> SideStore:
 +    return SideStore(
 +        name="toy",
 +        metadata=ToyBase.metadata,
 +        migrations=migrations,
 +        on_conversations_deleted=cleanup,
++        on_conversation_forked=fork_copy,
 +    )
 +
 +
@@ -865,10 +994,10 @@ index 0000000000000000000000000000000000000000..c37fef59ed5583ce3817c75443cb1c97
 +        batch.drop_column("pinned")
 diff --git a/tests/db/test_migration_side_schemas.py b/tests/db/test_migration_side_schemas.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..33dbe182931b0c146c035ed06b27125158491bf2
+index 0000000000000000000000000000000000000000..2b04b5420357a8f938e4df8c1bbb7fcc4e9a29d2
 --- /dev/null
 +++ b/tests/db/test_migration_side_schemas.py
-@@ -0,0 +1,490 @@
+@@ -0,0 +1,567 @@
 +"""Side stores keep their tables and migration lineage apart from the main schema."""
 +
 +from __future__ import annotations
@@ -887,7 +1016,7 @@ index 0000000000000000000000000000000000000000..33dbe182931b0c146c035ed06b271251
 +
 +from omnigent.db import side_schemas
 +from omnigent.db.db_models import ConversationBase, OmnigentBase, Uuid16
-+from omnigent.db.side_schemas import SideStore, side_metadata
++from omnigent.db.side_schemas import ConversationFork, SideStore, side_metadata
 +from omnigent.db.utils import (
 +    _create_engine,
 +    _get_current_db_revision,
@@ -896,6 +1025,7 @@ index 0000000000000000000000000000000000000000..33dbe182931b0c146c035ed06b271251
 +    _run_migrations,
 +    get_or_create_engine,
 +)
++from omnigent.entities.conversation import MessageData, NewConversationItem
 +from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 +from tests._helpers.live_server import terminate_process
 +from tests._helpers.polling import poll_until
@@ -903,6 +1033,7 @@ index 0000000000000000000000000000000000000000..33dbe182931b0c146c035ed06b271251
 +    MIGRATION_DELAY_ENV,
 +    REVISIONS,
 +    add_note,
++    copy_notes,
 +    delete_notes,
 +    make_toy_store,
 +    note_bodies,
@@ -1359,3 +1490,78 @@ index 0000000000000000000000000000000000000000..33dbe182931b0c146c035ed06b271251
 +
 +    assert conversations.get_conversation(conversation.id) is not None
 +    assert note_bodies(db_uri) == ["kept"]
++
++
++# ── Copy when a conversation is forked ─────────────────
++
++
++def _say(conversations: SqlAlchemyConversationStore, conversation_id: str, text: str) -> None:
++    conversations.append(
++        conversation_id,
++        [
++            NewConversationItem(
++                type="message",
++                response_id=f"resp_{text}",
++                data=MessageData(role="user", content=[{"type": "input_text", "text": text}]),
++            )
++        ],
++    )
++
++
++def test_a_fork_that_copies_history_gets_the_stores_copy(
++    db_uri: str,
++    toy: SideStore,
++    conversations: SqlAlchemyConversationStore,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    source = conversations.create_conversation()
++    _say(conversations, source.id, "hello")
++    add_note(db_uri, source.id, "note")
++    forks: list[ConversationFork] = []
++
++    def copy(session: Session, fork: ConversationFork) -> None:
++        forks.append(fork)
++        copy_notes(session, fork)
++
++    monkeypatch.setattr(side_schemas, "_registry", {"toy": make_toy_store(fork_copy=copy)})
++
++    _say(conversations, source.id, "again")
++    hello = conversations.list_items(source.id).data[0]
++
++    fork = conversations.fork_conversation(source.id)
++    cut = conversations.fork_conversation(source.id, up_to_response_id=hello.response_id)
++    side_chat = conversations.fork_conversation(source.id, side_chat_parent_id=source.id)
++    run = conversations.fork_conversation(source.id, copy_journal=False)
++    conversations.fork_conversation(source.id, copy_items=False)
++
++    assert forks == [
++        ConversationFork(source.id, fork.id),
++        ConversationFork(source.id, cut.id, through=hello.created_at),
++        ConversationFork(source.id, side_chat.id, copies_state=False),
++        ConversationFork(source.id, run.id, copies_state=False),
++    ]
++    assert note_bodies(db_uri) == ["note", "note (copy)", "note (copy)"]
++
++
++def test_a_failing_copy_does_not_fail_the_fork(
++    db_uri: str,
++    toy: SideStore,
++    conversations: SqlAlchemyConversationStore,
++    monkeypatch: pytest.MonkeyPatch,
++    caplog: pytest.LogCaptureFixture,
++) -> None:
++    source = conversations.create_conversation()
++    _say(conversations, source.id, "hello")
++    add_note(db_uri, source.id, "note")
++
++    def refuse(session: Session, fork: ConversationFork) -> None:
++        copy_notes(session, fork)
++        raise OSError("side store is broken")
++
++    monkeypatch.setattr(side_schemas, "_registry", {"toy": make_toy_store(fork_copy=refuse)})
++
++    fork = conversations.fork_conversation(source.id)
++
++    assert conversations.get_conversation(fork.id) is not None
++    assert note_bodies(db_uri) == ["note"]
++    assert "Side store 'toy' copy failed" in caplog.text

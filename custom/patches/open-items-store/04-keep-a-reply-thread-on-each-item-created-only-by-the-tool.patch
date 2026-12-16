@@ -42,11 +42,11 @@ Signed-off-by: Desidero <desidero@gmail.com>
  omnigent/tools/builtins/open_items.py         |  36 +++---
  openapi.json                                  |  64 ++++++-----
  tests/server/routes/test_open_items_routes.py |  32 ++++--
- tests/stores/test_open_items_store.py         |  87 ++++++++++++---
- 11 files changed, 342 insertions(+), 181 deletions(-)
+ tests/stores/test_open_items_store.py         |  89 ++++++++++++---
+ 11 files changed, 343 insertions(+), 182 deletions(-)
 
 diff --git a/docs/open-items.md b/docs/open-items.md
-index be8ef7323d7070209e1c15aacb0d6b0323406285..d59ff995cacfa58f469e61e98df6892f51c5e863 100644
+index 054347dfb3f426de4d283d6c119f6f31e7d882df..d2c987245a07624f7f8e81c07b899f276e65eb1b 100644
 --- a/docs/open-items.md
 +++ b/docs/open-items.md
 @@ -7,24 +7,26 @@ Omnigent allocates, so a label is never reused in its session and an item's
@@ -82,8 +82,8 @@ index be8ef7323d7070209e1c15aacb0d6b0323406285..d59ff995cacfa58f469e61e98df6892f
 +| `replies` | The item's thread, oldest first: each with `author` (`user` or `agent`), `text` (at most 2,000 characters), `at`, and `by` for a person. The latest ten are kept, fewer if they would not fit the item's stored size. |
  
  A session holds at most 500 items. Items are deleted with their session. A fork
- or a side chat starts with none, and session export and import leave them out;
-@@ -37,34 +39,38 @@ calling session's items:
+ that copies history gets its source's items as they stand, with their state,
+@@ -42,34 +44,38 @@ calling session's items:
  
  | Tool | Arguments | Result |
  | --- | --- | --- |
@@ -139,7 +139,7 @@ index be8ef7323d7070209e1c15aacb0d6b0323406285..d59ff995cacfa58f469e61e98df6892f
  - The runner keeps the group only when the server says, on the agent bundle
    download, that it stores open items (`X-Omnigent-Open-Items: 1`). A server
    without this feature sends no such header, so its sessions keep the
-@@ -85,8 +91,8 @@ unless the user asks again, and label in chat only if the tools are missing.
+@@ -90,8 +96,8 @@ unless the user asks again, and label in chat only if the tools are missing.
  | --- | --- | --- |
  | `GET /sessions/{id}/open-items` | read access | One page in label order, with counts by status and kind over all items and the topics in use. Filters: `status` (repeatable; `all` for every status), `kind` (repeatable), `topic`, `raised_by`, `has_links`, `q` (text search), `limit` (1 to 200), `after` (a label). |
  | `POST /sessions/{id}/open-items` | the session's runner | Raise items for an agent with the `open_items` group. |
@@ -150,7 +150,7 @@ index be8ef7323d7070209e1c15aacb0d6b0323406285..d59ff995cacfa58f469e61e98df6892f
  
  Each write publishes `session.open_items.changed` on the session's stream with
  the labels written and the open count. `GET /v1/info` reports `open_items: true`
-@@ -96,7 +102,7 @@ when the server stores them. The request and response shapes are in
+@@ -101,7 +107,7 @@ when the server stores them. The request and response shapes are in
  ## Compatibility
  
  Nothing is backfilled: items a session labelled in chat before stay chat
@@ -160,10 +160,10 @@ index be8ef7323d7070209e1c15aacb0d6b0323406285..d59ff995cacfa58f469e61e98df6892f
  as before. The items live in their own tables, apart from the main migration
  chain (see [side stores](extending/side_schemas.md)): a build without the
 diff --git a/feature-map/open-items.md b/feature-map/open-items.md
-index 2e5e10b9e470677aa50e496de84dfb8604a745eb..83fce6a7ff2fbf7d909327786081fc5f33f0c69d 100644
+index 9d85ff4b8fc72ff87076e16775aea5cf5a5448e4..ff979fd40a2bae39989843140dddcb11263d3d8f 100644
 --- a/feature-map/open-items.md
 +++ b/feature-map/open-items.md
-@@ -1,37 +1,37 @@
+@@ -1,38 +1,38 @@
  # Open items
  
 -A session's agent records the questions, risks, findings and follow-ups it raises, and the links it pins, as stored open items with labels the server allocates (`Q7`), and still writes each one once in the chat. Agents close, reopen and list items through their tools; people read them over the API and may close, reopen, retopic or answer them. There is no panel for them yet: the chat's label chips and Open items bar still read the chat text.
@@ -181,7 +181,8 @@ index 2e5e10b9e470677aa50e496de84dfb8604a745eb..83fce6a7ff2fbf7d909327786081fc5f
  - `items-event`: every write publishes `session.open_items.changed` on the session's stream.
 -- `items-unavailable`: on a server or host without open items, or an agent with `tool_groups.open_items: false`, there are no tools and the agent labels items in chat only.
 +- `items-unavailable`: on a server or host without open items, or an agent with `tool_groups.open_items: false`, there are no tools and the agent gets the text-label instruction.
- - `items-delete`: deleting a session deletes its items; a fork starts with none.
+ - `items-delete`: deleting a session deletes its items.
+ - `items-fork`: a fork gets its source's items as they stand (cut at an earlier message, only those raised by then) and goes on counting from its source's labels; a side chat or an automation run only goes on counting.
  
  ## How to get to it (user POV)
  
@@ -197,7 +198,7 @@ index 2e5e10b9e470677aa50e496de84dfb8604a745eb..83fce6a7ff2fbf7d909327786081fc5f
  Preconditions: a local server and runner from this checkout; any harness.
  
 -- Store (labels under concurrency, retries, adoption, caps, close and reopen, answers, list filters, session delete): `tests/stores/test_open_items_store.py`. Set `OMNIGENT_TEST_DB_URI` to run it on PostgreSQL or CockroachDB.
-+- Store (labels under concurrency, retries, imported labels, caps, close and reopen, reply threads, list filters, session delete, the migration that drops the retired chat notes table): `tests/stores/test_open_items_store.py`. Set `OMNIGENT_TEST_DB_URI` to run it on PostgreSQL or CockroachDB.
++- Store (labels under concurrency, retries, imported labels, caps, close and reopen, reply threads, list filters, session delete, forks, the migration that drops the retired chat notes table): `tests/stores/test_open_items_store.py`. Set `OMNIGENT_TEST_DB_URI` to run it on PostgreSQL or CockroachDB.
  - Routes, permissions, the live event, `/v1/info` and the bundle header, and the runner's tool handlers through the real routes: `tests/server/routes/test_open_items_routes.py::test_the_agents_tools_raise_update_and_list_through_the_runner`.
  - Registration, the native relay and an older server: `tests/runner/test_open_items_tool_dispatch.py`, `tests/runner/test_tool_groups_surface.py`, `tests/runner/test_runner_entry.py::test_runner_keeps_open_items_tools_only_when_the_server_stores_them`.
 -- Instruction text: `tests/runtime/test_prompt.py::test_stored_items_guidance_follows_the_open_items_tool_group`.
@@ -554,11 +555,11 @@ index c338b4099ef4b1f6a4078cf0d905654fd9490113..6ee9f95584b644ef4b7f2dcdfadf52a3
          await _publish(store, session.id, [r.label for r in results if r.item is not None])
          return {"items": _changed_json(results)}
 diff --git a/omnigent/stores/open_items_store.py b/omnigent/stores/open_items_store.py
-index 376651467cceeba94da1f299d71c39d1623aa9e5..2760c5065653bd05babaaf261b4e24fb82289724 100644
+index 83cbcef2276e7dae2ac24592930d92b0404a5934..1fa4d127a423e97d9ca9bf74e089aadb2228f2ea 100644
 --- a/omnigent/stores/open_items_store.py
 +++ b/omnigent/stores/open_items_store.py
-@@ -49,12 +49,12 @@ from omnigent.db.envelope import EnvelopedJSON, seal
- from omnigent.db.side_schemas import SideStore, register_side_store, side_metadata
+@@ -56,12 +56,12 @@ from omnigent.db.side_schemas import (
+ )
  from omnigent.db.utils import now_epoch, run_write_transaction
  from omnigent.entities.open_items import (
 -    ANSWERS_KEPT,
@@ -571,7 +572,7 @@ index 376651467cceeba94da1f299d71c39d1623aa9e5..2760c5065653bd05babaaf261b4e24fb
      SESSION_HEAD_KIND,
      STATUS_BY_CODE,
      STATUSES,
-@@ -106,7 +106,7 @@ class SqlOpenItem(OpenItemsBase):
+@@ -113,7 +113,7 @@ class SqlOpenItem(OpenItemsBase):
          EnvelopedJSON(max_stored_bytes=MAX_STORED_VALUE_BYTES), nullable=False
      )
      # How it went, written apart from the content:
@@ -580,7 +581,7 @@ index 376651467cceeba94da1f299d71c39d1623aa9e5..2760c5065653bd05babaaf261b4e24fb
      outcome: Mapped[dict[str, Any] | None] = mapped_column(
          EnvelopedJSON(max_stored_bytes=MAX_STORED_VALUE_BYTES), nullable=True
      )
-@@ -244,6 +244,40 @@ def _check_size(content: dict[str, Any], label: str) -> None:
+@@ -321,6 +321,40 @@ def _check_size(content: dict[str, Any], label: str) -> None:
          )
  
  
@@ -621,7 +622,7 @@ index 376651467cceeba94da1f299d71c39d1623aa9e5..2760c5065653bd05babaaf261b4e24fb
  class OpenItemsStore:
      """SQLAlchemy-backed store of each session's open items."""
  
-@@ -346,7 +380,8 @@ class OpenItemsStore:
+@@ -423,7 +457,8 @@ class OpenItemsStore:
          Item ``i`` is written under ``<idempotency_key>:<i>``; a retry with the
          same key returns the items the first attempt wrote. A link whose URL
          the session already pinned returns that item as a duplicate. An item
@@ -631,7 +632,7 @@ index 376651467cceeba94da1f299d71c39d1623aa9e5..2760c5065653bd05babaaf261b4e24fb
  
          :param items: Checked items, see
              :func:`~omnigent.entities.open_items.normalize_new_item`.
-@@ -414,8 +449,8 @@ class OpenItemsStore:
+@@ -491,8 +526,8 @@ class OpenItemsStore:
              return RaisedItem(
                  error=OpenItemError(
                      "session_full",
@@ -642,7 +643,7 @@ index 376651467cceeba94da1f299d71c39d1623aa9e5..2760c5065653bd05babaaf261b4e24fb
                  )
              )
          next_number = self._lock_head(session, conversation_id, kind)
-@@ -430,8 +465,7 @@ class OpenItemsStore:
+@@ -507,8 +542,7 @@ class OpenItemsStore:
              return RaisedItem(
                  error=OpenItemError(
                      "label_taken",
@@ -652,7 +653,7 @@ index 376651467cceeba94da1f299d71c39d1623aa9e5..2760c5065653bd05babaaf261b4e24fb
                  )
              )
          now = now_epoch()
-@@ -461,23 +495,28 @@ class OpenItemsStore:
+@@ -538,23 +572,28 @@ class OpenItemsStore:
          conversation_id: str,
          changes: Sequence[OpenItemChange],
          *,
@@ -689,7 +690,7 @@ index 376651467cceeba94da1f299d71c39d1623aa9e5..2760c5065653bd05babaaf261b4e24fb
                  for change in changes
              ]
  
-@@ -488,8 +527,9 @@ class OpenItemsStore:
+@@ -565,8 +604,9 @@ class OpenItemsStore:
          session: Session,
          conversation_id: str,
          change: OpenItemChange,
@@ -701,7 +702,7 @@ index 376651467cceeba94da1f299d71c39d1623aa9e5..2760c5065653bd05babaaf261b4e24fb
      ) -> ChangedItem:
          label = format_label(change.kind, change.number)
          row = self._row(session, conversation_id, KINDS[change.kind][0], change.number, lock=True)
-@@ -512,15 +552,17 @@ class OpenItemsStore:
+@@ -589,15 +629,17 @@ class OpenItemsStore:
          except OpenItemError as exc:
              return ChangedItem(label, error=exc)
          now = now_epoch()
@@ -722,7 +723,7 @@ index 376651467cceeba94da1f299d71c39d1623aa9e5..2760c5065653bd05babaaf261b4e24fb
          elif change.status == "open":
              row.status = STATUSES["open"]
              row.closed_at = None
-@@ -531,18 +573,24 @@ class OpenItemsStore:
+@@ -608,18 +650,24 @@ class OpenItemsStore:
          row.updated_at = now
          return ChangedItem(label, item=_to_item(row))
  
@@ -752,7 +753,7 @@ index 376651467cceeba94da1f299d71c39d1623aa9e5..2760c5065653bd05babaaf261b4e24fb
                  kind, number = parse_label(label)
                  label = format_label(kind, number)
                  row = self._row(session, conversation_id, KINDS[kind][0], number, lock=True)
-@@ -553,16 +601,13 @@ class OpenItemsStore:
+@@ -630,16 +678,13 @@ class OpenItemsStore:
                      continue
                  now = now_epoch()
                  outcome = dict(row.outcome or {})
@@ -1060,18 +1061,18 @@ index 8f9c148b9ba5f294d634b51240a911b06b4050b2..1face6cd65afd9d3131ac9928acc0137
          }
      ]
 diff --git a/tests/stores/test_open_items_store.py b/tests/stores/test_open_items_store.py
-index fc7507384747667d1ab1b76789f560f3a28c1557..43fb09c710f75287608ac2665fe4663a84e4edd9 100644
+index d59a6ac56093193c5098939f89a28dc4a56f4e34..03b7286dfd9929bad7105f5ea20fae0215a9fc33 100644
 --- a/tests/stores/test_open_items_store.py
 +++ b/tests/stores/test_open_items_store.py
-@@ -12,6 +12,7 @@ from collections.abc import Sequence
- import pytest
- 
+@@ -14,6 +14,7 @@ import pytest
+ from omnigent.db.utils import now_epoch
+ from omnigent.entities.conversation import MessageData, NewConversationItem
  from omnigent.entities.open_items import (
 +    OpenItem,
      OpenItemError,
      OpenItemFilter,
      normalize_change,
-@@ -138,7 +139,7 @@ def test_pinning_a_link_twice_returns_one_item(
+@@ -140,7 +141,7 @@ def test_pinning_a_link_twice_returns_one_item(
      assert pinned[0].item.content["title"] == "github.com/a/b/…"  # type: ignore[union-attr]
  
  
@@ -1080,7 +1081,7 @@ index fc7507384747667d1ab1b76789f560f3a28c1557..43fb09c710f75287608ac2665fe4663a
      store: OpenItemsStore, conversations: SqlAlchemyConversationStore
  ) -> None:
      session = _session(conversations)
-@@ -189,8 +190,8 @@ def test_close_needs_a_resolution_and_reopen_clears_it(
+@@ -191,8 +192,8 @@ def test_close_needs_a_resolution_and_reopen_clears_it(
              normalize_change({"label": "Q1", "status": "closed", "resolution": "Kept as is"}),
              normalize_change({"label": "Q9", "topic": "x"}),
          ],
@@ -1091,7 +1092,7 @@ index fc7507384747667d1ab1b76789f560f3a28c1557..43fb09c710f75287608ac2665fe4663a
      )
      assert closed.item is not None and closed.item.status == "closed"
      assert closed.item.closed_at is not None
-@@ -202,7 +203,7 @@ def test_close_needs_a_resolution_and_reopen_clears_it(
+@@ -204,7 +205,7 @@ def test_close_needs_a_resolution_and_reopen_clears_it(
      assert missing.error is not None and missing.error.code == "not_found"
      assert store.open_count(session) == 1
      (reopened,) = store.change_items(
@@ -1100,7 +1101,7 @@ index fc7507384747667d1ab1b76789f560f3a28c1557..43fb09c710f75287608ac2665fe4663a
      )
      assert reopened.item is not None
      assert (reopened.item.status, reopened.item.closed_at, reopened.item.outcome) == (
-@@ -230,7 +231,7 @@ def test_edits_change_content_topic_and_links(
+@@ -232,7 +233,7 @@ def test_edits_change_content_topic_and_links(
                  }
              )
          ],
@@ -1109,7 +1110,7 @@ index fc7507384747667d1ab1b76789f560f3a28c1557..43fb09c710f75287608ac2665fe4663a
      )
      assert changed.item is not None
      assert changed.item.content == {
-@@ -248,24 +249,81 @@ def test_edits_change_content_topic_and_links(
+@@ -250,24 +251,81 @@ def test_edits_change_content_topic_and_links(
      (too_big,) = store.change_items(
          session,
          [normalize_change({"label": "Q1", "detail": detail, "add_links": links})],
@@ -1199,7 +1200,16 @@ index fc7507384747667d1ab1b76789f560f3a28c1557..43fb09c710f75287608ac2665fe4663a
      assert missing.error is not None and missing.error.code == "not_found"
  
  
-@@ -300,7 +358,7 @@ def test_lists_filter_page_and_count_in_label_order(
+@@ -306,7 +364,7 @@ def test_a_fork_keeps_its_sources_items_and_never_reuses_their_labels(
+     store.change_items(
+         source,
+         [normalize_change({"label": "Q2", "status": "closed", "resolution": "No"})],
+-        closed_by="user",
++        actor="user",
+     )
+     _say(conversations, source, "resp_1", "[Q1]?")
+     # Raised after the newest message, as an import is: a full fork keeps it,
+@@ -353,7 +411,7 @@ def test_lists_filter_page_and_count_in_label_order(
      store.change_items(
          session,
          [normalize_change({"label": "Q2", "status": "closed", "resolution": "Renamed it"})],
@@ -1208,7 +1218,7 @@ index fc7507384747667d1ab1b76789f560f3a28c1557..43fb09c710f75287608ac2665fe4663a
      )
      items = store.list_items(session)
  
-@@ -321,3 +379,4 @@ def test_lists_filter_page_and_count_in_label_order(
+@@ -374,3 +432,4 @@ def test_lists_filter_page_and_count_in_label_order(
      assert page.status_counts == {"open": 3, "answered": 0, "closed": 1}
      assert page.kind_counts == {"question": 2, "risk": 1, "finding": 0, "follow_up": 1, "link": 0}
      assert page.topics == ["cache", "release"]

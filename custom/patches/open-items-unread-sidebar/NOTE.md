@@ -1,7 +1,7 @@
 # open-items-unread-sidebar
 
 Needs: open-items-unread
-Covers: 9efc93cee6de2471
+Covers: bc0b169061bb8e76
 
 Shows, from the session list, which sessions have agent replies on open
 items you have not read. A sidebar row with such items carries a small blue
@@ -23,7 +23,7 @@ SQL: `GET /v1/open-items/unread` and `open_items_unread` frames on
 
 ## Must hold
 
-- `last_agent_reply_at` moves on every agent reply; `open_items0005` adds it and fills it from stored replies, skipping (not failing on) outcomes it cannot open, and records each person's past replies as reads without moving a read back.
+- `last_agent_reply_at` moves on every agent reply and a fork copies it with the item; `open_items0005` adds it and fills it from stored replies, skipping (not failing on) outcomes it cannot open, and records each person's past replies as reads without moving a read back.
 - A person's reply through `PATCH …/open-items` or `…/replies` records their read up to it, in the same write.
 - A session's count is its items whose last agent reply is newer than the person's read; items never seen nor replied to count for nothing, as in the header.
 - `GET /v1/open-items/unread` answers only sessions the caller can read, zeros included, at most 500.
@@ -34,7 +34,7 @@ SQL: `GET /v1/open-items/unread` and `open_items_unread` frames on
 
 ## Key code
 
-- `omnigent/stores/open_items_store.py`: `last_agent_reply_at`, `_see`, `unread_counts`
+- `omnigent/stores/open_items_store.py`: `last_agent_reply_at`, `_see`, `unread_counts`, `copy_open_items_for_fork`
 - `omnigent/stores/open_items_migrations/open_items0005_last_agent_reply.py`
 - `omnigent/server/open_items.py`: `count_unread_open_items`, `UnreadFrames`, `_readable`
 - `omnigent/server/routes/sessions/routes_core.py`: `unread_frames`

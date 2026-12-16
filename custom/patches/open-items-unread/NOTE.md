@@ -1,7 +1,7 @@
 # open-items-unread
 
 Needs: open-items-answers, open-items-filters
-Covers: c17c4451481401e0
+Covers: 14fbe4d5b88a9406
 
 Shows when the agent has answered in an item's thread and you have not read
 it yet. The server keeps, per person and item, when they last saw the thread
@@ -20,7 +20,7 @@ a **New** rule over its new replies until it folds or closes.
 
 ## Must hold
 
-- Read state is per person (`"local"` in single-user mode) and per item, kept in the `open_items` side store (`open_items_reads`); a time only moves forward, is capped at the server's clock, and labels the session lacks are skipped. Deleting a session deletes it; a fork starts with none.
+- Read state is per person (`"local"` in single-user mode) and per item, kept in the `open_items` side store (`open_items_reads`); a time only moves forward, is capped at the server's clock, and labels the session lacks are skipped. Deleting a session deletes it; a fork that copies an item copies its read state, so a copied thread is not new again.
 - `GET …/open-items/reads` counts the caller's own replies as seeing the thread up to them; reading and marking need only read access, and marking publishes no event.
 - An item is unread when the agent replied after the person last saw its thread; a thread the person never opened nor replied to is never unread, and the person's own replies never are.
 - The header button has one badge: the open count, blue while any item is unread (an empty blue dot in its place when none is open) and pulsing once when the number of new replies grows; no second dot. The button's name and tooltip say "N new replies".
@@ -32,7 +32,7 @@ a **New** rule over its new replies until it folds or closes.
 
 ## Key code
 
-- `omnigent/stores/open_items_store.py`: `SqlOpenItemRead`, `mark_seen`, `seen`, `delete_open_items_batch`
+- `omnigent/stores/open_items_store.py`: `SqlOpenItemRead`, `mark_seen`, `seen`, `delete_open_items_batch`, `copy_open_items_for_fork`
 - `omnigent/stores/open_items_migrations/open_items0004_reads.py`
 - `omnigent/entities/open_items.py`: `seen_with_own_replies`
 - `omnigent/server/open_items.py`: `list_open_item_reads`, `mark_open_items_read`, `OpenItemsSeenRequest`

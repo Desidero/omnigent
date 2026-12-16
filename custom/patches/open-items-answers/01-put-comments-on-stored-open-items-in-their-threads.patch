@@ -81,10 +81,10 @@ index 63a793ef25bc1ad2147de11c0b21611b1f349093..677b4811fba6a69a5f4e1806f566db5f
 +draft's ✓ in the tray) closes the item with the comment as it is sent; its
 +heading in the message then ends `(closed by me)`.
 diff --git a/docs/open-items.md b/docs/open-items.md
-index 4c34403a860fc4b32db7843abf54ee0169b41a38..389e19b48a4c25ff06187341195ef715bb97be6b 100644
+index bea07046363f7b1036e279f082c544c027e46461..2ef63408ac58182e8d403dd623633102d4573d7a 100644
 --- a/docs/open-items.md
 +++ b/docs/open-items.md
-@@ -121,6 +121,37 @@ stays current as the agent raises and closes them.
+@@ -126,6 +126,37 @@ stays current as the agent raises and closes them.
    as closed by a person with the resolution "Closed from the Open items panel";
    expanded, you can write the resolution yourself, **Reopen** a closed item, or
    **Set topic**. The agent sees every change in `sys_open_items_list`.
@@ -123,12 +123,12 @@ index 4c34403a860fc4b32db7843abf54ee0169b41a38..389e19b48a4c25ff06187341195ef715
    as the `omnigent.items_dismissed` session label, which is read for chat-only
    items and never written for stored ones.
 diff --git a/feature-map/open-items.md b/feature-map/open-items.md
-index ebf8da75efb2d4caff3cdaa6d3da19c69d550339..5863061f8bf4c914e33ebfaf53e9df6c555db9da 100644
+index 54a0f7f7cd56c751f784ab8477fa16532054ea2f..cfce09e60fba4bbae8419e9bad6ef1a57a31f510 100644
 --- a/feature-map/open-items.md
 +++ b/feature-map/open-items.md
-@@ -14,6 +14,9 @@ A session's agent creates the questions, risks, findings and follow-ups it raise
- - `items-panel`: on a server reporting `open_items`, the header panel, its badge and the chat's chips read the stored list (kept live by the event), with chat-only labels marked as such; without it, they read the chat alone.
+@@ -16,6 +16,9 @@ A session's agent creates the questions, risks, findings and follow-ups it raise
  - `items-import`: **Import N from chat** in the panel stores chat-only labels under their own labels (`POST …/open-items/import`, edit access), closed if the chat closed or dismissed them.
+ - `items-fork-panel`: in a fork, once it stores items, chat-only labels only its copied history mentions are left out of the panel, the badge and the import, and a stored item is anchored at the first message that mentions it after it was raised.
  - `items-user-change`: a person with edit access closes (one tap, or with a resolution), reopens and retopics stored items from the panel; the expanded row shows the stored thread.
 +- `items-comment-replies`: sending a "Comments on N items" message first records each stored item's comments in its thread (once per message), so it shows answered; a failed or slow record never holds or changes the message.
 +- `items-card`: a stored item's chip opens a card that leads with the stored item (raised time, title, a link item's URL as a link, detail, links), then the store's thread and resolution, each once, then the chat excerpt folded; a chat-only label's chip shows its chat block and offers **Record**.
@@ -136,9 +136,9 @@ index ebf8da75efb2d4caff3cdaa6d3da19c69d550339..5863061f8bf4c914e33ebfaf53e9df6c
  
  ## How to get to it (user POV)
  
-@@ -30,6 +33,7 @@ Preconditions: a local server and runner from this checkout; any harness.
+@@ -32,6 +35,7 @@ Preconditions: a local server and runner from this checkout; any harness.
  
- - Store (labels under concurrency, retries, imported labels, caps, close and reopen, reply threads, list filters, session delete, the migration that drops the retired chat notes table): `tests/stores/test_open_items_store.py`. Set `OMNIGENT_TEST_DB_URI` to run it on PostgreSQL or CockroachDB.
+ - Store (labels under concurrency, retries, imported labels, caps, close and reopen, reply threads, list filters, session delete, forks, the migration that drops the retired chat notes table): `tests/stores/test_open_items_store.py`. Set `OMNIGENT_TEST_DB_URI` to run it on PostgreSQL or CockroachDB.
  - Routes, permissions, the live event, `/v1/info` and the bundle header, and the runner's tool handlers through the real routes: `tests/server/routes/test_open_items_routes.py::test_the_agents_tools_raise_update_and_list_through_the_runner`.
 +- Answers from comments (web): `web/src/lib/openItemAnswers.test.ts`, `web/src/hooks/useItemCommentMode.test.tsx`. Human check: with an open stored item, choose **Comment** on its chip or in its expanded panel row, send the comment; the item moves to **Answered** with your text under it, and the badge drops by one. With **Comment and close** on, the row says **closes when sent** before sending and the item moves to **Closed** with your comment as its resolution after.
  - Registration, the native relay and an older server: `tests/runner/test_open_items_tool_dispatch.py`, `tests/runner/test_tool_groups_surface.py`, `tests/runner/test_runner_entry.py::test_runner_keeps_open_items_tools_only_when_the_server_stores_them`.
@@ -619,7 +619,7 @@ index 17af493dd4c85d66d36ed0770315a0aae4701b9e..8facc35862a2336c4c998058739129a2
      access.canEdit = false;
      renderPanel([ITEMS, "More on [Q2]."], [storedItem("Q1"), storedItem("Q2")]);
 diff --git a/web/src/components/chat/StoredOpenItemsPanel.tsx b/web/src/components/chat/StoredOpenItemsPanel.tsx
-index f5aa1c3a9c55d7d9abce0b4740752552ba144234..aa70b0f8420ce58d0b2346430d2e772b5a47e7ca 100644
+index 3373041a7640a5b340e8306628d49d16dad4fa54..8c7ead9aefc80cb6b3dc83c65e80e710eb64127a 100644
 --- a/web/src/components/chat/StoredOpenItemsPanel.tsx
 +++ b/web/src/components/chat/StoredOpenItemsPanel.tsx
 @@ -9,6 +9,8 @@ import { OpenItemsPanel, useDismissedItems } from "@/components/chat/OpenItemsPa
@@ -630,8 +630,8 @@ index f5aa1c3a9c55d7d9abce0b4740752552ba144234..aa70b0f8420ce58d0b2346430d2e772b
 +import { useItemCommentClosingLabels } from "@/lib/openItemAnswers";
  import {
    useImportChatItems,
-   useStoredOpenItems,
-@@ -143,6 +145,8 @@ function RowDetails({
+   useSessionStartS,
+@@ -144,6 +146,8 @@ function RowDetails({
    onUpdate: (update: OpenItemUpdate) => void;
  }) {
    const [, setSearchParams] = useSearchParams();
@@ -640,7 +640,7 @@ index f5aa1c3a9c55d7d9abce0b4740752552ba144234..aa70b0f8420ce58d0b2346430d2e772b
    const [resolution, setResolution] = useState("");
    const item = row.stored;
    const messageId = row.entry?.source.messageId;
-@@ -170,6 +174,28 @@ function RowDetails({
+@@ -171,6 +175,28 @@ function RowDetails({
              Show in conversation
            </button>
          )}
@@ -669,7 +669,7 @@ index f5aa1c3a9c55d7d9abce0b4740752552ba144234..aa70b0f8420ce58d0b2346430d2e772b
          {item && canEdit && item.status !== "closed" && (
            <form
              className="flex min-w-0 flex-1 items-center gap-1"
-@@ -223,12 +249,15 @@ function RowDetails({
+@@ -224,12 +250,15 @@ function RowDetails({
  function ItemRowView({
    row,
    expanded,
@@ -685,7 +685,7 @@ index f5aa1c3a9c55d7d9abce0b4740752552ba144234..aa70b0f8420ce58d0b2346430d2e772b
    onToggle: () => void;
    action?: ReactNode;
    children?: ReactNode;
-@@ -265,6 +294,11 @@ function ItemRowView({
+@@ -266,6 +295,11 @@ function ItemRowView({
              {row.title || row.label}
            </span>
            {row.status === "answered" && <span className={TAG_CLASS}>answered</span>}
@@ -697,15 +697,15 @@ index f5aa1c3a9c55d7d9abce0b4740752552ba144234..aa70b0f8420ce58d0b2346430d2e772b
            {!row.stored && <span className={TAG_CLASS}>chat only</span>}
            {row.topic && <span className={cn(TAG_CLASS, "ml-auto")}>{row.topic}</span>}
          </button>
-@@ -343,6 +377,7 @@ export function StoredOpenItemsPanel({
+@@ -344,6 +378,7 @@ export function StoredOpenItemsPanel({
    const index = useContext(ItemLabelIndexContext);
    const { dismissed, dismiss, restore } = useDismissedItems(sessionId);
    const canEdit = useCanEdit(sessionId ?? "");
 +  const closingLabels = useItemCommentClosingLabels(sessionId);
    const update = useUpdateStoredOpenItems(sessionId);
    const importItems = useImportChatItems(sessionId);
-   const [expanded, setExpanded] = useState<string | null>(null);
-@@ -394,6 +429,7 @@ export function StoredOpenItemsPanel({
+   const sessionStartS = useSessionStartS(sessionId);
+@@ -399,6 +434,7 @@ export function StoredOpenItemsPanel({
          key={row.label}
          row={row}
          expanded={expanded === row.label}
@@ -1328,10 +1328,10 @@ index 68b6d0e2e2edc972a2971bd6f607faeb1881f2c9..c366ac89a14cb4df3e6c63a803379741
      /** The send of the drafts being prepared, as it was when it started. */
      submitting,
 diff --git a/web/src/hooks/useStoredOpenItems.ts b/web/src/hooks/useStoredOpenItems.ts
-index a86cd457ac0d8b9926799c9ae5400d972356dea1..a79de7cd7fd9ac752fee1a23f1bfbb93ca4df572 100644
+index e480508c7cd95da39f5cf8b2c1bf5530de8612e0..6b160fdfac89cb96bb4477ad945cb3e867512263 100644
 --- a/web/src/hooks/useStoredOpenItems.ts
 +++ b/web/src/hooks/useStoredOpenItems.ts
-@@ -26,6 +26,7 @@ import {
+@@ -27,6 +27,7 @@ import {
    type OpenItemUpdate,
    type StoredOpenItem,
  } from "@/lib/openItems";
@@ -1339,7 +1339,7 @@ index a86cd457ac0d8b9926799c9ae5400d972356dea1..a79de7cd7fd9ac752fee1a23f1bfbb93
  import { isSessionStreamOpen, subscribeSessionStreams } from "@/lib/sessionStreamSignals";
  import { isTempConvId } from "@/lib/tempConversationId";
  
-@@ -65,7 +66,12 @@ export function useStoredOpenItems(
+@@ -66,7 +67,12 @@ export function useStoredOpenItems(
        }
      });
    }, [active, sessionId, queryClient]);
