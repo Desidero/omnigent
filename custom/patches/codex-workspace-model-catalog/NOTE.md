@@ -1,7 +1,7 @@
 # codex-workspace-model-catalog
 
 Needs: none
-Covers: f257e69252c0e732
+Covers: 214cc9e3fbe2fb86
 
 A native Codex session on a Databricks profile offers, in its in-session model
 picker, the models its workspace serves. Codex took its model list from the
@@ -29,6 +29,7 @@ minutes, so repeat launches skip about a second each.
 - The workspace listing is read once per launch, for both the model pick and the catalog.
 - A profile launch's two `codex debug models` probes are cached in `~/.omnigent/cache/codex-launch-catalog/` for 10 minutes, keyed by profile, workspace host, Codex version and binary, launch overrides and the gateway URL; another key or an expired entry probes again.
 - A failed probe is never cached as a success (it is kept 60 seconds as a failure), concurrent launches with one key share one probe, and the cache holds only catalog rows, never a credential.
+- The cache never stops a launch: an error while keying or locking probes uncached, and a launch that reuses another's recent failure logs a debug line. Entries and their locks untouched for a day are pruned.
 
 ## Key code
 
@@ -46,3 +47,6 @@ minutes, so repeat launches skip about a second each.
 - `tests/inner/test_codex_model_catalog.py::test_an_expired_launch_probe_runs_again`
 - `tests/inner/test_codex_model_catalog.py::test_a_failed_launch_probe_is_not_cached_as_a_success`
 - `tests/inner/test_codex_model_catalog.py::test_concurrent_profile_launches_share_one_probe`
+- `tests/inner/test_codex_model_catalog.py::test_a_cache_that_cannot_key_the_launch_still_probes`
+- `tests/inner/test_codex_model_catalog.py::test_a_config_date_does_not_stop_the_launch`
+- `tests/inner/test_codex_model_catalog.py::test_long_unused_entries_take_their_locks_with_them`

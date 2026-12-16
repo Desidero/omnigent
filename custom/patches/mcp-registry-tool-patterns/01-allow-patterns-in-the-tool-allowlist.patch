@@ -36,15 +36,15 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
  designs/MCP_REGISTRY_GATEWAY.md               |   6 +-
- examples/mcp-registry/README.md               |  47 ++++++-
- omnigent/server/mcp_policy_adapter.py         |   2 +-
- omnigent/server/mcp_registry.py               |  46 ++++++-
- omnigent/server/registry_gateway.py           |   4 +-
- tests/server/integration/test_mcp_registry.py |  61 +++++++++
- tests/server/test_mcp_registry.py             | 121 ++++++++++++++++++
+ examples/mcp-registry/README.md               |  47 +++++-
+ omnigent/server/mcp_policy_adapter.py         |   4 +-
+ omnigent/server/mcp_registry.py               |  70 +++++++--
+ omnigent/server/registry_gateway.py           |   6 +-
+ tests/server/integration/test_mcp_registry.py |  61 ++++++++
+ tests/server/test_mcp_registry.py             | 134 +++++++++++++++++-
  web/src/components/McpRegistry.test.tsx       |   9 ++
  web/src/components/McpRegistry.tsx            |   7 +-
- 9 files changed, 294 insertions(+), 9 deletions(-)
+ 9 files changed, 323 insertions(+), 21 deletions(-)
 
 diff --git a/designs/MCP_REGISTRY_GATEWAY.md b/designs/MCP_REGISTRY_GATEWAY.md
 index 7b1c801f5d21afa9716eeddb8a3db2580648b370..169544e789fc0df4be4e838fce4a297b9eab4e71 100644
@@ -129,23 +129,33 @@ index bd9b03bf2f395b5b4f3684d792cfd8ad82e82b98..0c3c5acfdeba669d58bfb292fc7a6c6a
  
  The registry and gateway are enabled only when `OMNIGENT_MCP_REGISTRY` is configured.
 diff --git a/omnigent/server/mcp_policy_adapter.py b/omnigent/server/mcp_policy_adapter.py
-index f9e02a1666732ff8d8408fb03c23758b7fe373bf..c304834df725be6b806bf042896cb778d3f4e106 100644
+index 61f45551b69006db5277d2962786757d5916479a..717fd46af1ad95430c7a5741c701868a5a7cbf39 100644
 --- a/omnigent/server/mcp_policy_adapter.py
 +++ b/omnigent/server/mcp_policy_adapter.py
-@@ -234,7 +234,7 @@ class McpPolicyAdapter:
-         return [
-             t.model_dump(by_alias=True, exclude_none=True)
-             for t in tools
--            if t.name in context.service.tools
-+            if context.service.allows_tool(t.name)
-             and (context.config.tools is None or t.name in context.config.tools)
-         ]
+@@ -231,8 +231,8 @@ class McpPolicyAdapter:
+             return request.app.state.factory.tool_schemas()
+         backend = gateway_backend(request.app.state.mcp_registry, request.app.state)
+         tools = await backend.list_tools(context.service, context.credential_user)
+-        allowed = context.service.allowed_tool_names(context.config.tools)
+-        return [t.model_dump(by_alias=True, exclude_none=True) for t in tools if t.name in allowed]
++        matches = context.service.tool_matcher(context.config.tools)
++        return [t.model_dump(by_alias=True, exclude_none=True) for t in tools if matches(t.name)]
  
+     async def call_tool(
+         self,
 diff --git a/omnigent/server/mcp_registry.py b/omnigent/server/mcp_registry.py
-index 511dad76996d85d7139cc034ea69955763225086..45abfb67dc6c2e50c546636bb7dd1b528f3904c5 100644
+index eff3844ead760c61e8be3910ec4204997b5ad1b7..9df8a16a8b858701e57c5bae2fd020bff4253e45 100644
 --- a/omnigent/server/mcp_registry.py
 +++ b/omnigent/server/mcp_registry.py
-@@ -88,6 +88,30 @@ def _upstream_error(exc: Exception) -> McpUpstreamError:
+@@ -13,6 +13,7 @@ import secrets
+ import ssl
+ import time
+ from builtins import ExceptionGroup
++from collections.abc import Callable
+ from pathlib import Path
+ from typing import Any, Literal
+ from urllib.parse import urlencode, urlsplit
+@@ -88,6 +89,30 @@ def _upstream_error(exc: Exception) -> McpUpstreamError:
      )
  
  
@@ -176,7 +186,7 @@ index 511dad76996d85d7139cc034ea69955763225086..45abfb67dc6c2e50c546636bb7dd1b52
  class OAuthConfig(BaseModel):
      """Explicit OAuth configuration for an approved MCP resource."""
  
-@@ -136,11 +160,26 @@ class McpService(BaseModel):
+@@ -136,17 +161,41 @@ class McpService(BaseModel):
                  raise ValueError(
                      "MCP/OAuth URLs require HTTPS (allow_http is for local development)"
                  )
@@ -192,18 +202,39 @@ index 511dad76996d85d7139cc034ea69955763225086..45abfb67dc6c2e50c546636bb7dd1b52
      def permits(self, user_id: str) -> bool:
          return self.allowed_users is None or user_id in self.allowed_users
  
+-    def allowed_tool_names(self, selected: list[str] | None = None) -> set[str]:
+-        """Index the current allowlist, optionally narrowed by the session's selection."""
+-        allowed = set(self.tools)
+-        if selected is not None:
+-            allowed.intersection_update(selected)
+-        return allowed
 +    @property
 +    def allows_every_tool(self) -> bool:
 +        return self.tools == [_TOOL_WILDCARD]
 +
++    def tool_matcher(self, selected: list[str] | None = None) -> Callable[[str], bool]:
++        """Match tool names against the allowlist, optionally narrowed by the session's selection.
++
++        Exact names are indexed once, so filtering a catalog stays linear in its size.
++        """
++        exact = {entry for entry in self.tools if _TOOL_WILDCARD not in entry}
++        patterns = [entry for entry in self.tools if _TOOL_WILDCARD in entry]
++        chosen = None if selected is None else set(selected)
++
++        def matches(tool: str) -> bool:
++            if chosen is not None and tool not in chosen:
++                return False
++            return tool in exact or any(_tool_pattern_matches(p, tool) for p in patterns)
++
++        return matches
++
 +    def allows_tool(self, tool: str) -> bool:
 +        """Whether the administrator's allowlist admits the upstream tool named *tool*."""
-+        return any(_tool_pattern_matches(pattern, tool) for pattern in self.tools)
-+
++        return self.tool_matcher()(tool)
+ 
  
  class McpRegistryConfig(BaseModel):
-     model_config = ConfigDict(extra="forbid")
-@@ -208,6 +247,9 @@ class McpRegistry:
+@@ -215,6 +264,9 @@ class McpRegistry:
              raise ValueError(
                  "Set OMNIGENT_MCP_OAUTH_STATE_SECRET to at least 32 random characters"
              )
@@ -213,7 +244,7 @@ index 511dad76996d85d7139cc034ea69955763225086..45abfb67dc6c2e50c546636bb7dd1b52
  
      def service(self, service_id: str, user_id: str) -> McpService:
          service = self.services.get(service_id)
-@@ -346,7 +388,7 @@ class McpRegistry:
+@@ -353,7 +405,7 @@ class McpRegistry:
          arguments: dict[str, Any] | None = None,
      ) -> Any:
          service = self.service(service_id, user_id)
@@ -222,29 +253,38 @@ index 511dad76996d85d7139cc034ea69955763225086..45abfb67dc6c2e50c546636bb7dd1b52
              raise ConnectionError("Tool is not allowed by the MCP registry")
          token = await self.token(service, user_id, app_state)
          headers = {"Authorization": f"Bearer {token}"} if token else {}
-@@ -374,7 +416,7 @@ class McpRegistry:
+@@ -377,12 +429,12 @@ class McpRegistry:
+                     await session.initialize()
+                     if tool is not None:
+                         return await session.call_tool(tool, arguments or {})
+-                    allowed = service.allowed_tool_names()
++                    allowed = service.tool_matcher()
+                     tools = []
                      cursor = None
                      for _ in range(100):
                          result = await session.list_tools(cursor=cursor)
--                        tools.extend(t for t in result.tools if t.name in service.tools)
-+                        tools.extend(t for t in result.tools if service.allows_tool(t.name))
+-                        tools.extend(t for t in result.tools if t.name in allowed)
++                        tools.extend(t for t in result.tools if allowed(t.name))
                          cursor = result.nextCursor
                          if not cursor:
                              return tools
 diff --git a/omnigent/server/registry_gateway.py b/omnigent/server/registry_gateway.py
-index 8b7ebd6300bef36d1af7f29f13e062f5624ffbf7..ead3d92c1b88e9e18bfb63ff3ba910473df4cf1f 100644
+index fdfc0b4349b5ebe0cd703cceaab5ec4d3995f93f..f1b2d4a0f173e43bae877e0a189ed2742b1f0a1f 100644
 --- a/omnigent/server/registry_gateway.py
 +++ b/omnigent/server/registry_gateway.py
-@@ -43,7 +43,7 @@ async def registry_tools(
+@@ -42,9 +42,9 @@ async def registry_tools(
+             definitions = await gateway_backend(registry, request.app.state).list_tools(
                  service, user
              )
+-            allowed = service.allowed_tool_names(config.tools)
++            allowed = service.tool_matcher(config.tools)
              for tool in definitions:
--                if tool.name in service.tools and (
-+                if service.allows_tool(tool.name) and (
-                     config.tools is None or tool.name in config.tools
-                 ):
+-                if tool.name in allowed:
++                if allowed(tool.name):
                      tools.append(
-@@ -76,7 +76,7 @@ async def execute_registry_tool(
+                         {
+                             **tool.model_dump(by_alias=True, exclude_none=True),
+@@ -75,7 +75,7 @@ async def execute_registry_tool(
              raise ConnectionError("Tool is not enabled for this session")
          user = registry_user({"run_as": credential_user} if credential_user else None)
          service = registry.service(config.name, user)
@@ -326,7 +366,7 @@ index 3dd23ce203cbdd2e7c16ecff0441cfa85f9d9afb..5e1f89153e82e749819e030d36c35976
  def launch_registry(app):
      app.state.mcp_registry = McpRegistry(
 diff --git a/tests/server/test_mcp_registry.py b/tests/server/test_mcp_registry.py
-index 5f7ed32ad6d0cba9cd739d5e58d4908440dc2a14..4ed9bcf77362a8334d4a8aeb297485338d78fc51 100644
+index 01698217c4025da6cb9575743cfea9ccf4b52587..1ecc3deea53073af49cd6ac77ac31c79b1178ce0 100644
 --- a/tests/server/test_mcp_registry.py
 +++ b/tests/server/test_mcp_registry.py
 @@ -116,6 +116,127 @@ async def test_tool_and_service_rules_are_checked_before_credential_resolution(
@@ -457,6 +497,29 @@ index 5f7ed32ad6d0cba9cd739d5e58d4908440dc2a14..4ed9bcf77362a8334d4a8aeb29748533
  @pytest.mark.asyncio
  @pytest.mark.parametrize(
      "refresh_response", [{}, {"refresh_token": None}, {"refresh_token": "rotated"}]
+@@ -387,12 +508,19 @@ async def test_catalog_allowlist_filtering_has_linear_comparison_cost(monkeypatc
+         (["READ_TICKET"], set()),
+     ],
+ )
+-def test_allowed_tool_names_preserves_session_restrictions(selected, expected):
++def test_tool_matcher_preserves_session_restrictions(selected, expected):
++    candidates = ["read_ticket", "delete_ticket", "unlisted", "READ_TICKET", "added"]
+     entry = service(tools=["read_ticket", "delete_ticket", "read_ticket"])
+-    assert entry.allowed_tool_names(selected) == expected
++    matches = entry.tool_matcher(selected)
++    assert {tool for tool in candidates if matches(tool)} == expected
+     assert entry.tools == ["read_ticket", "delete_ticket", "read_ticket"]
+     entry.tools.append("added")
+-    assert entry.allowed_tool_names() == {"read_ticket", "delete_ticket", "added"}
++    matches = entry.tool_matcher()
++    assert {tool for tool in candidates if matches(tool)} == {
++        "read_ticket",
++        "delete_ticket",
++        "added",
++    }
+ 
+ 
+ @pytest.mark.asyncio
 diff --git a/web/src/components/McpRegistry.test.tsx b/web/src/components/McpRegistry.test.tsx
 index 856cfc174760dcc8589eea8b397fe263d4f19b79..389f94ffc6b2bebfa1985c67e52f0fa70be3d6bb 100644
 --- a/web/src/components/McpRegistry.test.tsx

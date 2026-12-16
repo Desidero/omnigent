@@ -1,7 +1,7 @@
 # sqlite-planner-statistics
 
 Needs: none
-Covers: 06922d2ddb761354
+Covers: ec04d9173254880e
 
 The server keeps SQLite's query-planner statistics current. Omnigent never
 ran `ANALYZE` or `PRAGMA optimize`, so a SQLite database had no

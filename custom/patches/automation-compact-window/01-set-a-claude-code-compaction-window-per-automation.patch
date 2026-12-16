@@ -36,7 +36,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  omnigent/inner/open_responses_sdk.py          |  3 +
  omnigent/policies/builtins/safety.py          |  1 +
  omnigent/runner/app.py                        |  4 +
- omnigent/runner/native/orchestration.py       |  7 ++
+ omnigent/runner/native/orchestration.py       | 11 +++
  omnigent/runner/tool_dispatch.py              |  2 +
  .../runtime/harnesses/_executor_adapter.py    | 10 +++
  .../server/routes/_sessions/orchestration.py  | 16 ++++
@@ -55,6 +55,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  tests/inner/test_databricks_executor.py       |  3 +
  tests/inner/test_open_responses_sdk.py        |  5 +-
  .../test_app_claude_native_launch_args.py     | 39 ++++++++++
+ ...pp_sessions_native_terminals_autocreate.py | 23 ++++++
  ...t_app_sessions_native_workflow_messages.py | 45 ++++++++++++
  .../test_scheduled_task_tool_dispatch.py      | 10 ++-
  .../harnesses/test_executor_adapter.py        | 50 +++++++++++++
@@ -71,7 +72,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  web/src/lib/scheduledTasksApi.test.ts         | 33 +++++++++
  web/src/lib/scheduledTasksApi.ts              | 16 ++++
  web/src/pages/TaskDetailPage.tsx              |  7 ++
- 47 files changed, 1128 insertions(+), 25 deletions(-)
+ 48 files changed, 1155 insertions(+), 25 deletions(-)
  create mode 100644 omnigent/claude_compact_window.py
  create mode 100644 omnigent/db/migrations/versions/93ed3cb727b5_add_scheduled_task_compact_window.py
  create mode 100644 tests/test_claude_compact_window.py
@@ -239,11 +240,11 @@ index 0000000000000000000000000000000000000000..b130520f12ec966173119a952ab8e41b
 +            return valid_compact_window(entry.get("compact_threshold"))
 +    return None
 diff --git a/omnigent/db/db_models.py b/omnigent/db/db_models.py
-index e1e952afc6544c35e82cc80b4c21259760e1bf4a..e5fd6a7f44a1d68032fdc5d0abea6743cbf45935 100644
+index 49d43b11a678f2a56c6a75259d1c38d178a28349..0e6777c736ba817074095fa8ad4466b8f6a2a7a7 100644
 --- a/omnigent/db/db_models.py
 +++ b/omnigent/db/db_models.py
-@@ -2164,6 +2164,9 @@ class SqlScheduledTask(OmnigentBase):
-         a fixed model: on (1) or off (2). ``None`` until the owner chooses.
+@@ -2175,6 +2175,9 @@ class SqlScheduledTask(OmnigentBase):
+         creator. ``None`` when no team owns it.
      :param notifications: Whether the sessions the task's runs start notify its
          owner; ``False`` starts them muted. Defaults to ``True``.
 +    :param compact_window_tokens: The context size, in tokens, at which Claude
@@ -252,7 +253,7 @@ index e1e952afc6544c35e82cc80b4c21259760e1bf4a..e5fd6a7f44a1d68032fdc5d0abea6743
      :param max_retries: How many times a run whose startup failed is started
          again. Defaults to ``0``, which never retries.
      :param overlap_mode: What a due occurrence does while the task's previous
-@@ -2216,6 +2219,9 @@ class SqlScheduledTask(OmnigentBase):
+@@ -2229,6 +2232,9 @@ class SqlScheduledTask(OmnigentBase):
      # Per-firing cost budget in USD. When set, the fire path attaches a
      # cost_budget policy to each spawned session. NULL = no per-firing cap.
      max_cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -264,14 +265,14 @@ index e1e952afc6544c35e82cc80b4c21259760e1bf4a..e5fd6a7f44a1d68032fdc5d0abea6743
      # time (mirrors session-create's git.base_branch input). None when unset.
 diff --git a/omnigent/db/migrations/versions/93ed3cb727b5_add_scheduled_task_compact_window.py b/omnigent/db/migrations/versions/93ed3cb727b5_add_scheduled_task_compact_window.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..dbc5c4f7d05e86177949b060f1450143af6df595
+index 0000000000000000000000000000000000000000..60ca136d5da360c41985ccf7a0d64144be08e6e6
 --- /dev/null
 +++ b/omnigent/db/migrations/versions/93ed3cb727b5_add_scheduled_task_compact_window.py
 @@ -0,0 +1,39 @@
 +"""Add a Claude Code auto-compact window to scheduled tasks.
 +
 +Revision ID: 93ed3cb727b5
-+Revises: oe1a2b3c4d5f
++Revises: b06f7f99c355
 +
 +``scheduled_tasks.compact_window_tokens`` is the context size, in tokens, at
 +which Claude Code compacts automatically in the Claude sessions a task starts
@@ -281,7 +282,7 @@ index 0000000000000000000000000000000000000000..dbc5c4f7d05e86177949b060f1450143
 +Additive and unused by earlier releases, so this schema can ship before the
 +application code that reads it. An older server that starts after the
 +migration refuses the database revision it doesn't know. For rollback, stop
-+every server that has this migration, downgrade to ``oe1a2b3c4d5f`` with one
++every server that has this migration, downgrade to ``b06f7f99c355`` with one
 +of their builds, then start the older release. The downgrade drops the column
 +and every saved window with it.
 +"""
@@ -292,7 +293,7 @@ index 0000000000000000000000000000000000000000..dbc5c4f7d05e86177949b060f1450143
 +from alembic import op
 +
 +revision: str = "93ed3cb727b5"
-+down_revision: str | None = "oe1a2b3c4d5f"
++down_revision: str | None = "b06f7f99c355"
 +branch_labels: tuple[str, ...] | None = None
 +depends_on: tuple[str, ...] | None = None
 +
@@ -343,10 +344,10 @@ index e06c8a5d05f3546cc50e1f06e68584550a474c4d..536faf8042cba2f78c84265c65b76654
      max_retries: int = 0
      overlap_mode: str = "allow"
 diff --git a/omnigent/harnesses/claude_native/bridge.py b/omnigent/harnesses/claude_native/bridge.py
-index 6505fcf586b4f66d7f3c86e914136db7f6d3cc65..5efc3ffece1d061fdb529156bd0fa497169fc915 100644
+index 4bc08431389ec21774950078db805b2712136065..74aab54dd393dfec6f9a5d9d59ea9bd9a9013454 100644
 --- a/omnigent/harnesses/claude_native/bridge.py
 +++ b/omnigent/harnesses/claude_native/bridge.py
-@@ -2683,6 +2683,7 @@ def build_hook_settings(
+@@ -2693,6 +2693,7 @@ def build_hook_settings(
      launch_effort: str | None = None,
      subagent_router_dir: Path | None = None,
      turn_routing: bool = False,
@@ -354,7 +355,7 @@ index 6505fcf586b4f66d7f3c86e914136db7f6d3cc65..5efc3ffece1d061fdb529156bd0fa497
  ) -> _JsonObject:
      """
      Build invocation-local Claude Code hook settings.
-@@ -2739,6 +2740,9 @@ def build_hook_settings(
+@@ -2749,6 +2750,9 @@ def build_hook_settings(
          routing round trip (25s worst case on a degraded server) in front of
          every prompt of every native session, to be told every time that the
          session does not route.
@@ -364,7 +365,7 @@ index 6505fcf586b4f66d7f3c86e914136db7f6d3cc65..5efc3ffece1d061fdb529156bd0fa497
      :returns: JSON-serializable Claude settings fragment.
      """
      python = python_executable or sys.executable
-@@ -3080,6 +3084,9 @@ def build_hook_settings(
+@@ -3108,6 +3112,9 @@ def build_hook_settings(
      # types /compact, which an unattended run never does. This outranks the
      # user's setting; DISABLE_AUTO_COMPACT and managed policy still win.
      settings["autoCompactEnabled"] = True
@@ -374,7 +375,7 @@ index 6505fcf586b4f66d7f3c86e914136db7f6d3cc65..5efc3ffece1d061fdb529156bd0fa497
      if launch_effort and launch_effort in CLAUDE_EFFORTS:
          settings["effortLevel"] = launch_effort
      if api_key_helper:
-@@ -3224,6 +3231,7 @@ def augment_claude_args(
+@@ -3340,6 +3347,7 @@ def augment_claude_args(
      turn_routing: bool = False,
      active_harnesses: Collection[str] | None = None,
      defer_inherited_mcp_discovery: bool = False,
@@ -382,7 +383,7 @@ index 6505fcf586b4f66d7f3c86e914136db7f6d3cc65..5efc3ffece1d061fdb529156bd0fa497
  ) -> list[str]:
      """
      Return Claude CLI args with Omnigent MCP/hook/skill injection.
-@@ -3285,6 +3293,8 @@ def augment_claude_args(
+@@ -3401,6 +3409,8 @@ def augment_claude_args(
          launch cwd and environment later and then calls
          :func:`apply_claude_launch_mcp_policy`; otherwise settings discovery uses
          *workspace* and this process's environment.
@@ -391,7 +392,7 @@ index 6505fcf586b4f66d7f3c86e914136db7f6d3cc65..5efc3ffece1d061fdb529156bd0fa497
      :returns: Augmented argument list for the terminal resource.
      """
      hook_settings = build_hook_settings(
-@@ -3300,6 +3310,7 @@ def augment_claude_args(
+@@ -3416,6 +3426,7 @@ def augment_claude_args(
          launch_effort=_launch_effort_arg(claude_args),
          subagent_router_dir=subagent_router_dir,
          turn_routing=turn_routing,
@@ -400,7 +401,7 @@ index 6505fcf586b4f66d7f3c86e914136db7f6d3cc65..5efc3ffece1d061fdb529156bd0fa497
      hook_settings = _apply_native_mcp_settings(
          hook_settings,
 diff --git a/omnigent/inner/claude_sdk_executor.py b/omnigent/inner/claude_sdk_executor.py
-index fec35bd1554ff56c19632360f0b3e0dfb645535d..469b444be3a6cb4d20a4a0cedd11e9396766dfc8 100644
+index b73854e51c7c1242de349608ad16675b621ce9a3..222dc1ea24b2570ab2c063e7b9af885e28699cb9 100644
 --- a/omnigent/inner/claude_sdk_executor.py
 +++ b/omnigent/inner/claude_sdk_executor.py
 @@ -57,6 +57,7 @@ from typing import Any, NamedTuple, Protocol, TypeAlias, cast
@@ -411,7 +412,7 @@ index fec35bd1554ff56c19632360f0b3e0dfb645535d..469b444be3a6cb4d20a4a0cedd11e939
  from omnigent.cli_invocation import cli_invocation
  from omnigent.databricks_ai_gateway import (
      CLAUDE_CODE_AGENT,
-@@ -1348,6 +1349,8 @@ class _ClaudeClientState:
+@@ -1349,6 +1350,8 @@ class _ClaudeClientState:
      loop: asyncio.AbstractEventLoop | None = None
      task: asyncio.Task[None] | None = None
      effort: str | None = None
@@ -420,7 +421,7 @@ index fec35bd1554ff56c19632360f0b3e0dfb645535d..469b444be3a6cb4d20a4a0cedd11e939
      transcript: ClaudeCompactionTranscript = field(default_factory=ClaudeCompactionTranscript)
      # Host-reported account state of each Claude MCP server when last checked.
      mcp_auth: dict[str, str] = field(default_factory=dict)
-@@ -2015,6 +2018,21 @@ def _init_mcp_server_names(data: Mapping[str, object]) -> tuple[str, ...]:
+@@ -2016,6 +2019,21 @@ def _init_mcp_server_names(data: Mapping[str, object]) -> tuple[str, ...]:
      )
  
  
@@ -442,7 +443,7 @@ index fec35bd1554ff56c19632360f0b3e0dfb645535d..469b444be3a6cb4d20a4a0cedd11e939
  def _claude_settings_payload(
      api_key_helper: str | None,
      model_overrides: dict[str, str],
-@@ -3205,6 +3223,7 @@ class ClaudeSDKExecutor(Executor):
+@@ -3206,6 +3224,7 @@ class ClaudeSDKExecutor(Executor):
          options: SdkOptions,
          model: str | None,
          static_api_key: str | None = None,
@@ -450,7 +451,7 @@ index fec35bd1554ff56c19632360f0b3e0dfb645535d..469b444be3a6cb4d20a4a0cedd11e939
      ) -> _ClaudeClientState:
          state = self._clients.get(session_key)
          if state is None:
-@@ -3361,6 +3380,7 @@ class ClaudeSDKExecutor(Executor):
+@@ -3362,6 +3381,7 @@ class ClaudeSDKExecutor(Executor):
                  loop=asyncio.get_running_loop(),
                  task=current_task,
                  effort=getattr(options, "effort", None),
@@ -458,7 +459,7 @@ index fec35bd1554ff56c19632360f0b3e0dfb645535d..469b444be3a6cb4d20a4a0cedd11e939
                  transcript=transcript,
                  mcp_auth=mcp_auth,
              )
-@@ -4671,15 +4691,25 @@ class ClaudeSDKExecutor(Executor):
+@@ -4687,15 +4707,25 @@ class ClaudeSDKExecutor(Executor):
              return
  
          state = self._clients.get(session_key)
@@ -488,7 +489,7 @@ index fec35bd1554ff56c19632360f0b3e0dfb645535d..469b444be3a6cb4d20a4a0cedd11e939
              if not rebuild:
                  try:
                      rebuild = not await self._reconnect_signed_in_mcp_servers(state)
-@@ -4804,10 +4834,13 @@ class ClaudeSDKExecutor(Executor):
+@@ -4820,10 +4850,13 @@ class ClaudeSDKExecutor(Executor):
          from omnigent.mcp_disabled_servers import apply_claude_settings
  
          settings_payload = apply_claude_settings(
@@ -506,7 +507,7 @@ index fec35bd1554ff56c19632360f0b3e0dfb645535d..469b444be3a6cb4d20a4a0cedd11e939
              ),
              executor="claude-sdk",
              active_harnesses=self._mcp_active_harnesses,
-@@ -5040,13 +5073,19 @@ class ClaudeSDKExecutor(Executor):
+@@ -5060,13 +5093,19 @@ class ClaudeSDKExecutor(Executor):
              mcp_relay, cli_launcher = await self._prepare_managed_cli(
                  options, managed_relay_tools if managed_mcp else None, session_key
              )
@@ -570,10 +571,10 @@ index 7a4f36627f809469582f52bf26ce90a40a1e64ad..74ca69fc8eb6a11e4027a661424f7358
  
  
 diff --git a/omnigent/policies/builtins/safety.py b/omnigent/policies/builtins/safety.py
-index 4b2172fdd840a735ab418ff54c737f66300b891b..d1785b6e650ae5f82ac8611eb9e4dd96ec3acc9b 100644
+index 6f45c3a875423ff6542e54287ec96c8f44a567ca..bbc8d9bad52890e89d40b08481bbb60cf275ceb1 100644
 --- a/omnigent/policies/builtins/safety.py
 +++ b/omnigent/policies/builtins/safety.py
-@@ -423,6 +423,7 @@ _SCHEDULED_TASK_SETTINGS = (
+@@ -539,6 +539,7 @@ _SCHEDULED_TASK_SETTINGS = (
      "session_id",
      "permission_mode",
      "max_cost_usd",
@@ -582,10 +583,10 @@ index 4b2172fdd840a735ab418ff54c737f66300b891b..d1785b6e650ae5f82ac8611eb9e4dd96
      "overlap_mode",
      "model_override",
 diff --git a/omnigent/runner/app.py b/omnigent/runner/app.py
-index e56e5c835a027d611f9a72b1c4ff884b90873f54..673772a0e4fe2791da85f14836db5bad219a66a4 100644
+index d8377e6ce5f206cd98c3c6c6273bc603241be2b6..3e2f6dbdfebd4a4de3c95235043b7db4fa6708d9 100644
 --- a/omnigent/runner/app.py
 +++ b/omnigent/runner/app.py
-@@ -6925,6 +6925,10 @@ def create_runner_app(
+@@ -7002,6 +7002,10 @@ def create_runner_app(
          harness_body.update(input_attributes(msg_body))
          if msg_body.get("factory_capped_input") is True:
              harness_body["factory_capped_input"] = True
@@ -597,10 +598,10 @@ index e56e5c835a027d611f9a72b1c4ff884b90873f54..673772a0e4fe2791da85f14836db5bad
          # the session's remembered one — then deliver only what this harness can
          # accept. The persisted effort is validated at create against the union
 diff --git a/omnigent/runner/native/orchestration.py b/omnigent/runner/native/orchestration.py
-index 7f2a31518f821abd5aaaf3497bdd8d8795508f7d..325725bb348582cee62c28503f0e685a10184f11 100644
+index 036cf64240a43edaf2b964c2e4d866582518d202..d58612ac4a12aac98b84667d35293868fc814f9b 100644
 --- a/omnigent/runner/native/orchestration.py
 +++ b/omnigent/runner/native/orchestration.py
-@@ -9669,12 +9669,15 @@ class _ClaudeSessionLaunchMetadata:
+@@ -9740,12 +9740,15 @@ class _ClaudeSessionLaunchMetadata:
      has_parent: bool = False
      #: A side chat resumes its parent's transcript, which is reference context only.
      side_chat: bool = False
@@ -616,7 +617,7 @@ index 7f2a31518f821abd5aaaf3497bdd8d8795508f7d..325725bb348582cee62c28503f0e685a
      from omnigent.runner.subagent_routing import routing_class_from_snapshot
      from omnigent.stores.conversation_store import (
          FORK_CARRY_HISTORY_LABEL_KEY,
-@@ -9704,6 +9707,7 @@ def _claude_launch_metadata_from_envelope(
+@@ -9775,6 +9778,7 @@ def _claude_launch_metadata_from_envelope(
          resume_cost_usd=snapshot.own_cost_usd,
          has_parent=bool(snapshot.parent_session_id),
          side_chat=snapshot.labels.get(SIDE_CHAT_LABEL_KEY) == "1",
@@ -624,7 +625,7 @@ index 7f2a31518f821abd5aaaf3497bdd8d8795508f7d..325725bb348582cee62c28503f0e685a
      )
  
  
-@@ -9712,6 +9716,7 @@ async def _load_legacy_claude_launch_metadata(
+@@ -9783,6 +9787,7 @@ async def _load_legacy_claude_launch_metadata(
      session_id: str,
  ) -> _ClaudeSessionLaunchMetadata:
      """Fetch Claude launch metadata for servers predating the init envelope."""
@@ -632,7 +633,7 @@ index 7f2a31518f821abd5aaaf3497bdd8d8795508f7d..325725bb348582cee62c28503f0e685a
      from omnigent.harnesses.claude_native.main import _claude_resume_cost_from_snapshot
      from omnigent.runner.subagent_routing import routing_class_from_snapshot
      from omnigent.stores.conversation_store import (
-@@ -9775,6 +9780,7 @@ async def _load_legacy_claude_launch_metadata(
+@@ -9847,6 +9852,7 @@ async def _load_legacy_claude_launch_metadata(
          resume_cost_usd=_claude_resume_cost_from_snapshot(snapshot),
          has_parent=bool(snapshot.get("parent_session_id")),
          side_chat=labels.get(SIDE_CHAT_LABEL_KEY) == "1",
@@ -640,7 +641,18 @@ index 7f2a31518f821abd5aaaf3497bdd8d8795508f7d..325725bb348582cee62c28503f0e685a
      )
      from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
  
-@@ -10777,6 +10783,7 @@ async def _auto_create_claude_terminal(
+@@ -10862,6 +10868,10 @@ async def _auto_create_claude_terminal(
+         requested_window=auto_compact_window,
+         requested_off=auto_compact_disabled,
+     )
++    # An automation's window on a role session it continues wins over the role's, so
++    # Claude Code gets one window through both its settings and its environment.
++    if claude_window is not None and launch_metadata.compact_window is not None:
++        claude_window = launch_metadata.compact_window
+     claude_args = augment_claude_args(
+         base_claude_args,
+         active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
+@@ -10889,6 +10899,7 @@ async def _auto_create_claude_terminal(
          # The route-turn hook is registered only when this session can
          # actually route; otherwise every submit would pay its round trip.
          turn_routing=_claude_turn_router is not None,
@@ -649,7 +661,7 @@ index 7f2a31518f821abd5aaaf3497bdd8d8795508f7d..325725bb348582cee62c28503f0e685a
      skill_overlay = claude_agents_skill_overlay(bridge_dir)
      trusted_added_dirs = (skill_overlay,) if str(skill_overlay) in claude_args else ()
 diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
-index 66be53a674e8f649bee9dcbe7c0afe679d815193..589ae4b975ba9a1fbe53c0863cf48aec972a645a 100644
+index af9b44ebe3ec8f76c996bf62732e1cca6a086abf..14cdc09f78da5cef225ce669f4c0ee12eea63f54 100644
 --- a/omnigent/runner/tool_dispatch.py
 +++ b/omnigent/runner/tool_dispatch.py
 @@ -5685,6 +5685,7 @@ _SCHEDULED_TASK_CREATE_FIELDS = (
@@ -690,10 +702,10 @@ index f8b1546ae64a4c6580e0e5e2f68394e57b474153..d8df9d4d0931287aa89ce4897d9671d4
          config = ExecutorConfig(model=request.model_override, extra=extra)
          tools = _normalize_tool_schemas(request.tools or [])
 diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
-index 15acd051bbde1d7d854e7b673412304409f61a93..856dfad83df9c4885793154ef6fa42617c3ff051 100644
+index 4e35384e540fd7f056e1d41cc773ef7766177913..a046073bf97a32b6345b953265970b99450c0cb9 100644
 --- a/omnigent/server/routes/_sessions/orchestration.py
 +++ b/omnigent/server/routes/_sessions/orchestration.py
-@@ -505,6 +505,7 @@ from omnigent.spec.types import (
+@@ -506,6 +506,7 @@ from omnigent.spec.types import (
  from omnigent.stores import AgentStore, ConversationStore
  from omnigent.stores.artifact_store import ArtifactStore
  from omnigent.stores.conversation_store import (
@@ -701,7 +713,7 @@ index 15acd051bbde1d7d854e7b673412304409f61a93..856dfad83df9c4885793154ef6fa4261
      CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
      CREATED_BY_SESSION_LABEL_KEY,
      MUTED_LABEL_KEY,
-@@ -9658,6 +9659,16 @@ async def _forward_event_to_runner(
+@@ -9664,6 +9665,16 @@ async def _forward_event_to_runner(
      # raw dict (extra keys ignored) and the value never changes after create.
      if conv.reasoning_effort is not None:
          runner_body["reasoning"] = {"effort": conv.reasoning_effort}
@@ -718,7 +730,7 @@ index 15acd051bbde1d7d854e7b673412304409f61a93..856dfad83df9c4885793154ef6fa4261
      # Per-session brain-harness override — create-time only, so no
      # per-event value exists; the persisted column is the source.
      # _routed_harness is non-None when the child routing path resolved one
-@@ -14224,6 +14235,7 @@ async def _create_session_from_existing_agent(
+@@ -14250,6 +14261,7 @@ async def _create_session_from_existing_agent(
      created_by: Conversation | None = None,
      launched_by_scheduled_task_id: str | None = None,
      mute_launched_session: bool = False,
@@ -726,7 +738,7 @@ index 15acd051bbde1d7d854e7b673412304409f61a93..856dfad83df9c4885793154ef6fa4261
      on_persisted: (
          Callable[[str | None, Conversation | None, Callable[[], Awaitable[None]] | None], None]
          | None
-@@ -14272,6 +14284,8 @@ async def _create_session_from_existing_agent(
+@@ -14298,6 +14310,8 @@ async def _create_session_from_existing_agent(
          is in, if any, stamped as the worker's ``SCHEDULED_TASK_LAUNCH_LABEL_KEY``.
      :param mute_launched_session: Whether that automation's notifications are off, so
          the worker starts muted for ``user_id``.
@@ -735,7 +747,7 @@ index 15acd051bbde1d7d854e7b673412304409f61a93..856dfad83df9c4885793154ef6fa4261
      :param on_persisted: Told a coroutine function removing a worktree made for the
          session just before the insert (with no id or conversation yet), then the
          inserted session's id, its conversation and that function right after it.
-@@ -15292,6 +15306,8 @@ async def _create_session_from_existing_agent(
+@@ -15321,6 +15335,8 @@ async def _create_session_from_existing_agent(
          initial_labels[SCHEDULED_TASK_LAUNCH_LABEL_KEY] = launched_by_scheduled_task_id
      if mute_launched_session:
          initial_labels.update(muted_labels(user_id))
@@ -805,7 +817,7 @@ index 7dd92070cfad31784d59fb55b1ffd974f8fab0b9..2e9b900b9cb23cafd64953aaa15c3b5d
                          max_retries=max_retries,
                          overlap_mode=body.overlap_mode,
 diff --git a/omnigent/server/routes/sessions/routes_core.py b/omnigent/server/routes/sessions/routes_core.py
-index 3b1120ec0dbb8f2a509ef03afa790e7146a86116..0a4828bfd7c3bd163b552c1c5b494f529e339a8e 100644
+index 091b7a374f5c23c3e62003563f6ea9fbd6be48e2..2c71220574bcc4f39957a0786105504696b09fb6 100644
 --- a/omnigent/server/routes/sessions/routes_core.py
 +++ b/omnigent/server/routes/sessions/routes_core.py
 @@ -2393,6 +2393,11 @@ def register_core_routes(
@@ -931,7 +943,7 @@ index 15824c7c11565c1c47c92f1c21e9516cf3931c1d..af2b56babf67659145fdbfb313f65d57
      if agent_changed:
          dropped.update(key for key in source_labels if key.startswith(MCP_SELECTION_PREFIX))
 diff --git a/omnigent/stores/conversation_store/__init__.py b/omnigent/stores/conversation_store/__init__.py
-index e837b93bc9b08f65c024103bc28dfd75422c86ff..81ac90e851e7d65291952f10082edc0ff7307d5f 100644
+index 9ae87eed9d9e45633b82b122af8c574adde5222c..6afb46c7b2a2e12fed1f9ba8a238bf0f29a0dc32 100644
 --- a/omnigent/stores/conversation_store/__init__.py
 +++ b/omnigent/stores/conversation_store/__init__.py
 @@ -287,6 +287,10 @@ SCHEDULED_TASK_LAUNCH_LABEL_KEY = "omnigent.scheduled_task_launch"
@@ -987,10 +999,10 @@ index 85ccd0b6c3fced3d3ca8223f1c44a9df262a8419..7e448c193f1cda194920aa97c574263b
          default actually clears it (e.g. turning a set ``bypassPermissions`` back off), and
          clearing a host binding or nulling out a deleted last-run conversation.
 diff --git a/omnigent/stores/scheduled_task_store/sqlalchemy_store.py b/omnigent/stores/scheduled_task_store/sqlalchemy_store.py
-index e297c1f29c8b0e6a7d96cfee63623446a99e9882..147da7a7a0c6a66f8a4de4115e37f46e54a97b40 100644
+index a8041340c70dabdfb078589d0bf280fbf1f5475a..6c7c759eb1f5dd01abbc1e230993a898fe8fa517 100644
 --- a/omnigent/stores/scheduled_task_store/sqlalchemy_store.py
 +++ b/omnigent/stores/scheduled_task_store/sqlalchemy_store.py
-@@ -1198,6 +1198,7 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
+@@ -1206,6 +1206,7 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
          permission_mode=row.permission_mode,
          mcp_services=decode_mcp_services(row.mcp_services),
          max_cost_usd=row.max_cost_usd,
@@ -998,7 +1010,7 @@ index e297c1f29c8b0e6a7d96cfee63623446a99e9882..147da7a7a0c6a66f8a4de4115e37f46e
          notifications=row.notifications,
          max_retries=row.max_retries,
          overlap_mode=decode_scheduled_task_overlap_mode(row.overlap_mode),
-@@ -1328,6 +1329,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+@@ -1336,6 +1337,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
          permission_mode: str | None = None,
          mcp_services: tuple[str, ...] = (),
          max_cost_usd: float | None = None,
@@ -1006,7 +1018,7 @@ index e297c1f29c8b0e6a7d96cfee63623446a99e9882..147da7a7a0c6a66f8a4de4115e37f46e
          notifications: bool = True,
          max_retries: int = 0,
          overlap_mode: str = "allow",
-@@ -1392,6 +1394,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+@@ -1400,6 +1402,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                  permission_mode=permission_mode,
                  mcp_services=encode_mcp_services(mcp_services),
                  max_cost_usd=max_cost_usd,
@@ -1014,7 +1026,7 @@ index e297c1f29c8b0e6a7d96cfee63623446a99e9882..147da7a7a0c6a66f8a4de4115e37f46e
                  notifications=notifications,
                  max_retries=max_retries,
                  overlap_mode=encode_scheduled_task_overlap_mode(overlap_mode),
-@@ -1606,6 +1609,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+@@ -1614,6 +1617,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
          permission_mode: str | None = _UNSET,
          mcp_services: tuple[str, ...] | None = None,
          max_cost_usd: float | None = _UNSET,
@@ -1022,7 +1034,7 @@ index e297c1f29c8b0e6a7d96cfee63623446a99e9882..147da7a7a0c6a66f8a4de4115e37f46e
          notifications: bool | None = None,
          max_retries: int | None = None,
          overlap_mode: str | None = None,
-@@ -1629,7 +1633,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+@@ -1637,7 +1641,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
          ``None`` leaves most fields unchanged. For the per-task overrides
          (``model_override``, ``reasoning_effort``, ``permission_mode``),
          ``workspace``, ``base_branch``, ``host_id``, ``project_id``, ``max_cost_usd``,
@@ -1032,7 +1044,7 @@ index e297c1f29c8b0e6a7d96cfee63623446a99e9882..147da7a7a0c6a66f8a4de4115e37f46e
          sentinel default means "not provided / leave unchanged"; passing ``None``
          explicitly sets the column to NULL —
          so resetting an override to the agent default actually clears it (a set
-@@ -1740,6 +1745,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+@@ -1748,6 +1753,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
              if max_cost_usd is not _UNSET and row.max_cost_usd != max_cost_usd:
                  row.max_cost_usd = max_cost_usd
                  changed = True
@@ -1107,7 +1119,7 @@ index 3f1638acca711adc4529dee458885766de30dc50..74782cdf3c147ab732d9eda1d8bbcd07
                          "overlap_mode": _OVERLAP_MODE_PROPERTY,
                          "session_mode": {
 diff --git a/openapi.json b/openapi.json
-index c6c124c998432993e4c02ac7d67e6a9014d143ab..523b6b44c003c9e75fb6e2e73c75cc706e56b7c0 100644
+index 8ee4255f0a9e4d68cb2c82c6719ea8b1933e3b82..41692afccc1b17008fa9117e05ad26b34e437c2e 100644
 --- a/openapi.json
 +++ b/openapi.json
 @@ -2768,6 +2768,20 @@
@@ -1131,7 +1143,7 @@ index c6c124c998432993e4c02ac7d67e6a9014d143ab..523b6b44c003c9e75fb6e2e73c75cc70
            "execution_target": {
              "default": "connected_host",
              "title": "Execution Target",
-@@ -17041,6 +17055,20 @@
+@@ -17048,6 +17062,20 @@
              ],
              "title": "Base Branch"
            },
@@ -1153,19 +1165,19 @@ index c6c124c998432993e4c02ac7d67e6a9014d143ab..523b6b44c003c9e75fb6e2e73c75cc70
              "anyOf": [
                {
 diff --git a/tests/db/test_migration_scheduled_tasks.py b/tests/db/test_migration_scheduled_tasks.py
-index 835ec320ae936e792b22cc55ea0c3e6ffd557d06..3a29b1f43e0c976e49946f6955b89f9834ebe350 100644
+index 2521aadbf6ec7b23b77225b5b21e898ad95ee78a..d3a1594106941681c31ff080faa83fbc124550b2 100644
 --- a/tests/db/test_migration_scheduled_tasks.py
 +++ b/tests/db/test_migration_scheduled_tasks.py
-@@ -67,6 +67,8 @@ _RUN_SETTINGS_REVISION = "130b0e8d0e13"
- _TIMER_KIND_MIGRATION = "omnigent.db.migrations.versions.bf30d7cbda61_allow_scheduled_task_timers"
- _WORKFLOW_ID_REVISION = "47d3e8fc3e25"
+@@ -70,6 +70,8 @@ _WORKFLOW_ID_REVISION = "47d3e8fc3e25"
  _NOTIFICATIONS_REVISION = "8e1a06fad781"
-+_COMPACT_WINDOW_PREVIOUS = "oe1a2b3c4d5f"
+ _OWNER_TEAM_PREVIOUS = "oe1a2b3c4d5f"
+ _OWNER_TEAM_REVISION = "0bd57760efae"
++_COMPACT_WINDOW_PREVIOUS = "b06f7f99c355"
 +_COMPACT_WINDOW_REVISION = "93ed3cb727b5"
  _SCHEMA_PATHS = [
      "migration",
      "metadata",
-@@ -127,6 +129,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
+@@ -131,6 +133,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
      assert columns["notifications"]["nullable"] is False
      for name in ("max_retries", "overlap_mode"):
          assert columns[name]["nullable"] is False
@@ -1173,7 +1185,7 @@ index 835ec320ae936e792b22cc55ea0c3e6ffd557d06..3a29b1f43e0c976e49946f6955b89f98
      cols = set(columns)
      assert cols == {
          "workspace_id",
-@@ -142,6 +145,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
+@@ -146,6 +149,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
          "permission_mode",
          "mcp_services",
          "max_cost_usd",
@@ -1181,7 +1193,7 @@ index 835ec320ae936e792b22cc55ea0c3e6ffd557d06..3a29b1f43e0c976e49946f6955b89f98
          "workspace",
          "base_branch",
          "execution_target",
-@@ -1335,6 +1339,38 @@ def test_scheduled_task_shares_downgrade_and_reupgrade(tmp_path: Path) -> None:
+@@ -1364,6 +1368,38 @@ def test_scheduled_task_shares_downgrade_and_reupgrade(tmp_path: Path) -> None:
      clear_engine_cache()
  
  
@@ -1221,10 +1233,10 @@ index 835ec320ae936e792b22cc55ea0c3e6ffd557d06..3a29b1f43e0c976e49946f6955b89f98
      config = _build_alembic_config("postgresql://")
      config.output_buffer = StringIO()
 diff --git a/tests/harnesses/claude_native/test_claude_native_bridge.py b/tests/harnesses/claude_native/test_claude_native_bridge.py
-index a6a005d53b0712d41b969f5a4b47831755d48785..dba9a8f97b579f52af4411550821937002a5031a 100644
+index 5327a82ba697f5d9df9f6c3ce6f0643ca18e2021..892288149c9cfb55a9b232ef2ce6dc1cd5d94d05 100644
 --- a/tests/harnesses/claude_native/test_claude_native_bridge.py
 +++ b/tests/harnesses/claude_native/test_claude_native_bridge.py
-@@ -5092,6 +5092,26 @@ def test_augment_claude_args_keeps_auto_compaction_on(tmp_path: Path) -> None:
+@@ -5103,6 +5103,26 @@ def test_augment_claude_args_keeps_auto_compaction_on(tmp_path: Path) -> None:
      assert settings.get("autoCompactEnabled") is True
  
  
@@ -1252,7 +1264,7 @@ index a6a005d53b0712d41b969f5a4b47831755d48785..dba9a8f97b579f52af44115508219370
  # changes get Omnigent's human review, and the rest are called unattended or only read or
  # change the session's own work. Memory tools go through a hook instead.
 diff --git a/tests/inner/test_claude_sdk_executor.py b/tests/inner/test_claude_sdk_executor.py
-index 9e1b5403342869e4073f777abee5d0c618c99765..291909958458e91391bda2e7d1aca50a931f2d53 100644
+index 6b7662f01bb4d73b1ec1c6f095e6d60e49f2579a..9ba18d65ac4e97c1b6106a9081b5f285e2e721ed 100644
 --- a/tests/inner/test_claude_sdk_executor.py
 +++ b/tests/inner/test_claude_sdk_executor.py
 @@ -12,6 +12,7 @@ import threading
@@ -1373,10 +1385,10 @@ index c97670365d7b7f76b2a1cbfc4ed666663866c5ef..b1c122f6d81800eb82be52842bdf93bd
              self.assertEqual(events[0].text, "Hello ")
              self.assertIsInstance(events[1], TextChunk)
 diff --git a/tests/runner/test_app_claude_native_launch_args.py b/tests/runner/test_app_claude_native_launch_args.py
-index 49d62ab3f186e0a1a6265d1b7253f5d94dfb5507..053c9c60dd22cd8a79af4dc470f36012d962f900 100644
+index 81a2ec306aebbfe6608ca53681e60892a4d63c15..efaa8598fe7cbb0f006feffbcf4f8e74ceea6735 100644
 --- a/tests/runner/test_app_claude_native_launch_args.py
 +++ b/tests/runner/test_app_claude_native_launch_args.py
-@@ -1166,6 +1166,45 @@ async def test_legacy_claude_metadata_keeps_one_request_and_defaults(result: int
+@@ -1169,6 +1169,45 @@ async def test_legacy_claude_metadata_keeps_one_request_and_defaults(result: int
          assert metadata == orchestration._ClaudeSessionLaunchMetadata()
  
  
@@ -1422,6 +1434,40 @@ index 49d62ab3f186e0a1a6265d1b7253f5d94dfb5507..053c9c60dd22cd8a79af4dc470f36012
  @pytest.mark.parametrize("labels", [None, {}, {"ordinary": "1"}, "invalid"])
  def test_ordinary_launch_args_do_not_import_factory(
      monkeypatch: pytest.MonkeyPatch, labels: object
+diff --git a/tests/runner/test_app_sessions_native_terminals_autocreate.py b/tests/runner/test_app_sessions_native_terminals_autocreate.py
+index 21cc09be7078625332aa7ce9fa206ffdfdd96a36..9a9c272a8689fcd1837ca107d4518e4947f5f92f 100644
+--- a/tests/runner/test_app_sessions_native_terminals_autocreate.py
++++ b/tests/runner/test_app_sessions_native_terminals_autocreate.py
+@@ -8954,6 +8954,29 @@ async def test_a_window_request_wins_over_the_stored_window_from_one_read(
+     assert reads == 1
+ 
+ 
++@pytest.mark.asyncio
++async def test_an_automation_window_wins_over_the_role_window(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """A role session an automation continues gets the automation's window in its env too."""
++    from omnigent.stores.conversation_store import (
++        AUTO_COMPACT_WINDOW_LABEL_KEY,
++        CLAUDE_COMPACT_WINDOW_LABEL_KEY,
++        PROJECT_IDENTITY_LABEL_KEY,
++    )
++
++    env, _reads = await _claude_launch_with_request(
++        tmp_path,
++        monkeypatch,
++        labels={
++            PROJECT_IDENTITY_LABEL_KEY: "role-id",
++            AUTO_COMPACT_WINDOW_LABEL_KEY: "250000",
++            CLAUDE_COMPACT_WINDOW_LABEL_KEY: "300000",
++        },
++    )
++    assert env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "300000"
++
++
+ @pytest.mark.asyncio
+ async def test_a_failed_session_read_launches_without_a_window(
+     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 diff --git a/tests/runner/test_app_sessions_native_workflow_messages.py b/tests/runner/test_app_sessions_native_workflow_messages.py
 index 407a79d21b2b1e5e7f3dd7c97310dd8cc14b5aa7..46a40bddc97a68d702d4c458cca2084090a25dcf 100644
 --- a/tests/runner/test_app_sessions_native_workflow_messages.py
@@ -1819,7 +1865,7 @@ index 19fcbf82812020cb30663f39f773c923de867342..fb3561d34a51e363c1b61c3a148751f2
  async def test_continue_without_a_session_creates_one_and_keeps_it() -> None:
      conv_store = FakeConversationStore()
 diff --git a/tests/stores/test_scheduled_task_store.py b/tests/stores/test_scheduled_task_store.py
-index 9990d15b6666dcd677fcbee562ee6d590eff170c..804609c18d59cf9ee4eda1a3fa460eabf0122618 100644
+index 77c09e9d3ce8301db5850051097fe4096e11d599..4e9c496d7c36c9abdb487fbb288b90edb805d571 100644
 --- a/tests/stores/test_scheduled_task_store.py
 +++ b/tests/stores/test_scheduled_task_store.py
 @@ -380,6 +380,28 @@ def test_workflow_id_round_trips_and_clears(store: SqlAlchemyScheduledTaskStore)

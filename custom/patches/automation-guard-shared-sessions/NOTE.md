@@ -1,7 +1,7 @@
 # automation-guard-shared-sessions
 
 Needs: none
-Covers: fd8f62a7f53d213d
+Covers: 16bcb5568e13792e
 
 Automations run as their owner, so they follow the same rule as the owner's
 memory, spaces and workflows: a session shared with edit access can't change

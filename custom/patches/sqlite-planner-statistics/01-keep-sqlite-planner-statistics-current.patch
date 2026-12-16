@@ -31,33 +31,34 @@ Not upstream yet: proposed from fix/sqlite-planner-statistics; drop this copy on
 Signed-off-by: Desidero <desidero@gmail.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- docs/DATABASE_BEST_PRACTICES.md    |   7 ++
+ docs/DATABASE_BEST_PRACTICES.md    |   8 ++
  omnigent/db/sqlite_statistics.py   | 170 +++++++++++++++++++++++++++++
  omnigent/db/utils.py               |   8 ++
  omnigent/server/app.py             |  10 +-
  tests/db/test_sqlite_statistics.py | 143 ++++++++++++++++++++++++
- 5 files changed, 337 insertions(+), 1 deletion(-)
+ 5 files changed, 338 insertions(+), 1 deletion(-)
  create mode 100644 omnigent/db/sqlite_statistics.py
  create mode 100644 tests/db/test_sqlite_statistics.py
 
 diff --git a/docs/DATABASE_BEST_PRACTICES.md b/docs/DATABASE_BEST_PRACTICES.md
-index fdf74c8bfca4ea37b2c875bf0426ca30356ec3c7..c9b483820ab165826c6b74aea0e5a439c6986fca 100644
+index 33e3ae4dac7233c1b79001adab9542d46dfddef5..9c4ce7b38b8452475e6620abb68700d45a200810 100644
 --- a/docs/DATABASE_BEST_PRACTICES.md
 +++ b/docs/DATABASE_BEST_PRACTICES.md
-@@ -102,6 +102,13 @@ Returning few rows with `LIMIT` does not bound an otherwise unbounded scan.
-   supported and needed to preserve the bound. A covering index for the filters
-   and ordering is the starting point; verify the actual plan and residual
-   filters rather than assuming the index guarantees bounded work.
-+- SQLite orders joins from `sqlite_stat1`, which it never writes by itself,
-+  and a connection reads it only when it opens. The server refreshes it at
-+  startup and hourly (`omnigent/db/sqlite_statistics.py`): `PRAGMA
-+  optimize=0x10002`, or a sampled `ANALYZE` before SQLite 3.46; pooled
-+  connections reopen when the statistics change. A SQLite plan check should
-+  state whether it runs with statistics; to repair a database by hand, run
-+  `ANALYZE;` on it once and restart the processes that use it.
+@@ -238,6 +238,14 @@ longer reads too many rows; bound it instead.
+ does. **Required:** a hint names an index that exists and is visible.
+ **Recommended:** the filter binds the hinted index's leading columns.
  
- ## Deletion, normalization, and vertical splits
- 
++SQLite orders joins from `sqlite_stat1`, which it never writes by itself, and a
++connection reads it only when it opens. The server refreshes it at startup and
++hourly (`omnigent/db/sqlite_statistics.py`): `PRAGMA optimize=0x10002`, or a
++sampled `ANALYZE` before SQLite 3.46; pooled connections reopen when the
++statistics change. A SQLite plan check states whether it runs with statistics;
++to repair a database by hand, run `ANALYZE;` on it once and restart the
++processes that use it.
++
+ **Recommended:** Test every variant a query can send: each optional filter
+ present and absent, and the first page and a cursor page. The store suites run
+ on SQLite, PostgreSQL, CockroachDB, and MySQL in CI, so one store test covers
 diff --git a/omnigent/db/sqlite_statistics.py b/omnigent/db/sqlite_statistics.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..20d724f51aa48f4a9bbeeff35b123aec321a826a
@@ -268,7 +269,7 @@ index cdf0dbe3d2f010b293b7a8e75ef5b18ced2a0ccc..909cc66f0114479a1b0bdc6d09872ec0
      """
      Dispose of all cached engines and clear the engine cache.
 diff --git a/omnigent/server/app.py b/omnigent/server/app.py
-index f4008c269dcaf2cbc9c9e50aa004064db3be09ee..d51de5076ec490f6a7aab018c70e91a385f9e921 100644
+index f0220529caaa3f59251283a8f0278414a8eefb63..ab1605349096c1ca771a2c0152a9451f968ce3d5 100644
 --- a/omnigent/server/app.py
 +++ b/omnigent/server/app.py
 @@ -44,7 +44,8 @@ from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
@@ -281,7 +282,7 @@ index f4008c269dcaf2cbc9c9e50aa004064db3be09ee..d51de5076ec490f6a7aab018c70e91a3
  from omnigent.debug_logging import (
      add_audit_attrs,
      audit_event_logger,
-@@ -3378,6 +3379,10 @@ def create_app(
+@@ -3407,6 +3408,10 @@ def create_app(
              stuck_tool_calls.start()
          # Startup is done; uvicorn starts serving once this lifespan yields.
          froze_startup_heap = _freeze_startup_heap()
@@ -292,7 +293,7 @@ index f4008c269dcaf2cbc9c9e50aa004064db3be09ee..d51de5076ec490f6a7aab018c70e91a3
          try:
              with monitor_event_loop():
                  yield
-@@ -3427,6 +3432,9 @@ def create_app(
+@@ -3456,6 +3461,9 @@ def create_app(
              metrics_publish_task.cancel()
              with suppress(asyncio.CancelledError):
                  await metrics_publish_task
