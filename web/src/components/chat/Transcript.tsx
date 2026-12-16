@@ -561,7 +561,11 @@ function TranscriptImpl({
     );
   return (
     <TaskMarkersProvider value={taskMarkers}>
-      <ItemLabelScope index={itemLabelIndex} sessionId={display.conversationId ?? null}>
+      <ItemLabelScope
+        index={itemLabelIndex}
+        bubbles={display.bubbles}
+        sessionId={display.conversationId ?? null}
+      >
         {/* Task preview pinned above the thread, or in the chat card's own toolbar row when it
       has one. Sibling of the viewport (not an overlay) so it shrinks the scroll area rather than
       covering messages. Self-hides with no tasks. */}
@@ -856,16 +860,30 @@ function TranscriptTurnRailContent({
 /** Gives the transcript's item labels their index, and the session their drafts belong to. */
 function ItemLabelScope({
   index,
+  bubbles,
   sessionId,
   children,
 }: {
   index: ItemLabelIndex;
+  bubbles: readonly Bubble[];
   sessionId: string | null;
   children: React.ReactNode;
 }) {
   // Where the server stores open items, a stored label takes its state from the store.
   const stored = useStoredOpenItems(sessionId);
-  const merged = useMemo(() => mergeStoredOpenItems(index, stored), [index, stored]);
+  const merged = useMemo(
+    () =>
+      mergeStoredOpenItems(index, stored, (sinceS) =>
+        buildBubbleItemLabelIndex(
+          bubbles.filter(
+            (bubble) =>
+              (bubble.kind !== "user" && bubble.kind !== "assistant") ||
+              (bubble.createdAtS ?? sinceS) >= sinceS,
+          ),
+        ),
+      ),
+    [index, stored, bubbles],
+  );
   return (
     <ItemLabelIndexContext.Provider value={merged}>
       <ItemLabelSessionContext.Provider value={sessionId}>

@@ -136,6 +136,15 @@ stays current as the agent raises and closes them.
   dismissed it, so counting moves past them and an agent never reuses one.
   Pinned links (`[L1]`) are imported with their URL, and labels of other
   letters (such as `[A4]`) stay chat only.
+- **Forked sessions:** a fork's copied messages keep the times they had in
+  the source session, so they are older than the fork. Once the fork stores
+  items (it gets the source's, see above), a chat-only label that only those
+  copied messages mention is neither listed, counted nor offered for import.
+  A stored item's chips, preview and **Show in conversation** go to the first
+  message that mentions it after it was raised, so an older message that used
+  its label for something else does not stand for it; an item imported from
+  the chat keeps the message it came from, and an item no loaded message has
+  mentioned since it was raised shows without one.
 
 On a server without open items the panel reads the chat alone, exactly as
 [item labels](chat-item-labels.md) describe.
