@@ -41,6 +41,36 @@ function index(texts: string[]) {
 
 const ITEMS = "- [Q1] **Backfill window.** Batch it?\n- [Q2] **Soft-deleted rows.** Copy or drop?";
 
+// A fork made at FORKED_AT: its copied history keeps the source's older times.
+const COPIED_AT = 1_764_100_000;
+const FORKED_AT = 1_764_200_000;
+
+/** A transcript of `[epoch seconds, text]` messages, and the index of those written since a time. */
+function timedTranscript(messages: [number, string][]) {
+  const scans = messages.map(([createdAtS, text], position) => {
+    const source: ItemLabelSource = {
+      messageId: `m${position}`,
+      role: "assistant",
+      text,
+      createdAtS,
+    };
+    return { source, labels: itemLabelsIn(text), struck: struckItemLabelsIn(text) };
+  });
+  return {
+    index: buildItemLabelIndex(scans),
+    since: (sinceS: number) =>
+      buildItemLabelIndex(scans.filter(({ source }) => (source.createdAtS ?? sinceS) >= sinceS)),
+  };
+}
+
+/** A fork whose copied history used Q1, Q2 and T1, and whose own chat reuses Q2 and adds Q3. */
+const FORKED = timedTranscript([
+  [COPIED_AT + 10, "- [Q1] **Cache rows?** Old.\n- [Q2] **Shard it?** Old.\n- [T1] **Bench it.**"],
+  [COPIED_AT + 20, "~~[T1]~~ benched."],
+  [FORKED_AT + 10, "- [Q2] **New question.** Raised in the fork.\n- [Q3] **Another.**"],
+  [FORKED_AT + 20, "Still on [Q2]."],
+]);
+
 describe("mergeStoredOpenItems", () => {
   it("returns the chat's index itself while the store holds nothing", () => {
     const chat = index([ITEMS]);
@@ -68,6 +98,66 @@ describe("mergeStoredOpenItems", () => {
     });
     // The parsed entry's own fields are kept.
     expect(q2.source).toBe(chat.items.get("Q2")!.source);
+  });
+
+  it("anchors a stored item at its first mention once it existed, not an older use of its label", () => {
+    const merged = mergeStoredOpenItems(
+      FORKED.index,
+      [
+        // Copied from the source with its original time.
+        storedItem("Q1", { created_at: COPIED_AT }),
+        // Raised in the fork under a label the copied history used for something else.
+        storedItem("Q2", { created_at: FORKED_AT + 5 }),
+        // Raised later than any loaded message that mentions it.
+        storedItem("T1", { created_at: FORKED_AT + 100 }),
+      ],
+      FORKED.since,
+    );
+    expect(merged.items.get("Q1")?.source.messageId).toBe("m0");
+    const q2 = merged.items.get("Q2")!;
+    expect([q2.source.messageId, q2.lastMention.messageId, q2.messageCount]).toEqual([
+      "m2",
+      "m3",
+      2,
+    ]);
+    expect(storedItemOf(q2)?.created_at).toBe(FORKED_AT + 5);
+    // No mention since it was raised: it has no anchor, and the old chips no title.
+    expect(merged.items.has("T1")).toBe(false);
+    // Without the later messages, every stored label keeps its first definition.
+    expect(
+      mergeStoredOpenItems(FORKED.index, [storedItem("Q2", { created_at: FORKED_AT })]).items.get(
+        "Q2",
+      )?.source.messageId,
+    ).toBe("m0");
+  });
+
+  it("keeps a mention stamped slightly before the raise, and an imported item's chat origin", () => {
+    const merged = mergeStoredOpenItems(
+      FORKED.index,
+      [
+        // The browser's clock ran behind the server's.
+        storedItem("Q3", { created_at: FORKED_AT + 25 }),
+        // Imported from the copied chat, so it carries that item's text.
+        storedItem("Q1", {
+          created_at: FORKED_AT + 50,
+          title: "Cache rows?",
+          detail: "[Q1] **Cache rows?** Old.",
+        }),
+      ],
+      FORKED.since,
+    );
+    expect(merged.items.get("Q3")?.source.messageId).toBe("m2");
+    expect(merged.items.get("Q1")?.source.messageId).toBe("m0");
+    // Retitled since its import, it still keeps the detail the chat gave it.
+    const retitled = storedItem("Q1", {
+      created_at: FORKED_AT + 50,
+      title: "Cache the rows per shard?",
+      detail: "[Q1] **Cache rows?** Old.",
+    });
+    expect(
+      mergeStoredOpenItems(FORKED.index, [retitled], FORKED.since).items.get("Q1")?.source
+        .messageId,
+    ).toBe("m0");
   });
 
   it("turns chips on for a stored label the chat mentions only once", () => {
@@ -110,6 +200,23 @@ describe("openItemRows", () => {
     expect(all.find((row) => row.label === "A4")?.kind).toBeNull();
     // Answered items wait on the agent, and dismissed ones are out of the count.
     expect(countOpenRows(all)).toBe(3);
+  });
+
+  it("leaves out chat-only labels only a fork's copied history mentions, once it stores items", () => {
+    const stored = [storedItem("Q3", { created_at: FORKED_AT + 5 })];
+    const merged = mergeStoredOpenItems(FORKED.index, stored, FORKED.since);
+    const labels = (rows: { label: string }[]) => rows.map((row) => row.label);
+    // T1 was closed and Q1 left open in the copied chat; only Q2 is mentioned since the fork.
+    expect(labels(openItemRows(merged, stored, new Set(), FORKED_AT))).toEqual(["Q2", "Q3"]);
+    expect(countOpenRows(openItemRows(merged, stored, new Set(), FORKED_AT))).toBe(2);
+    // Without stored items, or without the session's start, the chat lists them all.
+    expect(labels(openItemRows(FORKED.index, [], new Set(), FORKED_AT))).toEqual([
+      "Q1",
+      "Q2",
+      "Q3",
+      "T1",
+    ]);
+    expect(labels(openItemRows(merged, stored, new Set(), null))).toEqual(["Q1", "Q2", "Q3", "T1"]);
   });
 
   it("lists every stored item even when no loaded message mentions it", () => {
@@ -209,6 +316,18 @@ describe("chatItemsToImport", () => {
       },
     ]);
     expect(chatItemsToImport(index(["[Q1] once"]), [], new Set())).toEqual([]);
+  });
+
+  it("leaves out labels only a fork's copied history mentions, once it stores items", () => {
+    const stored = [storedItem("Q3", { created_at: FORKED_AT + 5 })];
+    const imports = chatItemsToImport(FORKED.index, stored, new Set(), FORKED_AT);
+    expect(imports.map((item) => item.label)).toEqual(["Q2"]);
+    // Q2 is mentioned since the fork, so it imports, as its first definition wrote it.
+    expect(imports[0].title).toBe("Shard it?");
+    // A fork that stores nothing lists and imports every chat label, as any session does.
+    expect(
+      chatItemsToImport(FORKED.index, [], new Set(), FORKED_AT).map((item) => item.label),
+    ).toEqual(["Q1", "Q2", "T1", "Q3"]);
   });
 });
 
