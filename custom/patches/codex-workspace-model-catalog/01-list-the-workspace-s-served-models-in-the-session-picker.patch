@@ -1,0 +1,464 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mh-avant <87989871+mh-avant@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 16:03:22 -0600
+Subject: [PATCH] fix(codex-native): list the workspace's served models in the
+ session picker
+
+On the Databricks profile route, Codex reads its model catalog from the
+gateway's /models, which can list only some of the models the workspace
+serves. Omnigent validates a launch pick against the workspace listing, so
+a session could launch on a model its in-session picker then left out, and
+picking it again mid-session was impossible.
+
+The profile launch now keeps the workspace listing it already reads and
+adds each served model the gateway catalog lacks to the session's
+model_catalog_json. Each entry is cloned from the same model's entry in
+Codex's bundled catalog (codex debug models --bundled, which ignores the
+configured provider). Codex's model/list, the session picker and
+mid-session switches then see them with Codex's own metadata. A model Codex has no entry for is left out.
+A failed probe keeps today's catalog and logs one debug line, unless the
+launch also needs the Unity Catalog alias, whose failure still warns.
+
+Docs: feature-map/native-harnesses.md (model-and-effort)
+
+Not upstream yet: proposed from fix/codex-workspace-model-catalog; drop this copy once it merges.
+
+Signed-off-by: mh-avant <87989871+mh-avant@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ feature-map/native-harnesses.md               |   6 +-
+ omnigent/harnesses/codex_native/app_server.py |  21 +++-
+ omnigent/inner/codex_executor.py              | 105 +++++++++++++++---
+ .../app_server/test_launch_config.py          |  60 ++++++++++
+ tests/inner/test_codex_model_catalog.py       |  37 ++++++
+ 5 files changed, 212 insertions(+), 17 deletions(-)
+
+diff --git a/feature-map/native-harnesses.md b/feature-map/native-harnesses.md
+index 42371f45be8a96e2d5d56ac7dcb85f98188453a4..42270be0ced8fa9004f85230337b5cc5d2c13605 100644
+--- a/feature-map/native-harnesses.md
++++ b/feature-map/native-harnesses.md
+@@ -998,7 +998,11 @@ Cross-harness journeys:
+   the harness row and blocks launch; agent rows are never grayed out. The
+   connected-host picker catalog and bound (`inference_models`) targets are
+   unchanged. Databricks codex launch discovery skips models whose
+-  `supported_api_types` list omits `codex/v1/responses`.
++  `supported_api_types` list omits `codex/v1/responses`. A Databricks profile
++  launch adds the served models its gateway's `/models` omits to the session's
++  Codex catalog, with Codex's bundled metadata, so the in-session picker offers
++  them; a model Codex has no metadata for is left out
++  (`tests/harnesses/codex_native/app_server/test_launch_config.py::test_start_lists_served_models_the_gateway_catalog_omits`).
+ - **`model-and-effort`, Codex runtime settings:**
+   A model/effort update before message delivery has a 30-second RPC budget.
+   If its reply is rejected or lost, the message remains unsent even if the
+diff --git a/omnigent/harnesses/codex_native/app_server.py b/omnigent/harnesses/codex_native/app_server.py
+index 182d1cf13718fb52a62c8d8010aaab62e47ec3a7..e35eb72e07aeb3aa46a8d50ab8951cecf2690338 100644
+--- a/omnigent/harnesses/codex_native/app_server.py
++++ b/omnigent/harnesses/codex_native/app_server.py
+@@ -2670,6 +2670,7 @@ class CodexNativeAppServer:
+     pinned_model: str | None = None
+     pinned_effort: str | None = None
+     model_catalog_rows: list[_JsonObject] | None = None
++    served_models: tuple[str, ...] = ()
+     process_registry_tag: str | None = None
+     process_owner_lock: CodexNativeProcessOwnerLock | None = None
+     codex_cli_version: tuple[int, int, int] | None = None
+@@ -2938,6 +2939,7 @@ class CodexNativeAppServer:
+                 ],
+                 env=self.env,
+                 cwd=self.cwd,
++                served_models=self.served_models,
+             )
+             if launch_catalog is not None:
+                 self.config_overrides.append(
+@@ -4134,11 +4136,14 @@ class _DatabricksLaunchMaterialization:
+     :param model: The model the overrides pin, e.g. ``"databricks-gpt-5-4"``
+         — the explicit *model* when given, else the catalog default.
+     :param host: The profile's workspace origin for ``DATABRICKS_HOST``.
++    :param served_models: Codex-servable ids the workspace lists, e.g.
++        ``("system.ai.gpt-6-3-astra",)``; empty when no listing could be read.
+     """
+ 
+     config_overrides: list[str]
+     model: str
+     host: str
++    served_models: tuple[str, ...] = ()
+ 
+ 
+ class CodexDatabricksProfileMissingError(OmnigentError, OSError):
+@@ -4187,7 +4192,8 @@ def _databricks_launch_materialization(
+     if not host:
+         raise CodexDatabricksProfileMissingError(profile)
+     host = host.rstrip("/")
+-    resolved_model = _resolve_databricks_codex_model(host, profile, model)
++    served_models = _databricks_servable_codex_models(host, profile).ids
++    resolved_model = _resolve_databricks_codex_model(host, profile, model, served_models)
+     base_url, auth_command, auth_refresh_interval_ms, auth_config = _databricks_codex_gateway(
+         host, profile
+     )
+@@ -4201,6 +4207,7 @@ def _databricks_launch_materialization(
+         ),
+         model=resolved_model,
+         host=host,
++        served_models=served_models,
+     )
+ 
+ 
+@@ -4242,7 +4249,9 @@ def _databricks_codex_gateway(
+ 
+ 
+ # DATABRICKS-PATCH(codex-live-model-discovery)
+-def _resolve_databricks_codex_model(host: str, profile: str, requested: str | None) -> str:
++def _resolve_databricks_codex_model(
++    host: str, profile: str, requested: str | None, servable: tuple[str, ...] | None = None
++) -> str:
+     """Resolve the codex launch model against what the workspace serves.
+ 
+     Codex used to take its model from the bundled MLflow catalog — a
+@@ -4263,11 +4272,14 @@ def _resolve_databricks_codex_model(host: str, profile: str, requested: str | No
+     :param profile: Databricks CLI profile backing the launch.
+     :param requested: Explicit model id, or ``None`` to take the newest
+         servable one.
++    :param servable: The workspace's servable ids when already listed;
++        ``None`` lists them.
+     :returns: The model id to pin on the codex launch.
+     """
+     from omnigent.models.databricks_model_discovery import select_servable_model
+ 
+-    servable = _databricks_servable_codex_models(host, profile).ids
++    if servable is None:
++        servable = _databricks_servable_codex_models(host, profile).ids
+     if requested:
+         return select_servable_model(requested, servable) or requested
+     if servable:
+@@ -4478,10 +4490,12 @@ def build_codex_native_server(
+     env = _clean_codex_env()
+     config_overrides: list[str] = []
+     pinned_model = model
++    served_models: tuple[str, ...] = ()
+     if profile is not None:
+         databricks = _databricks_launch_materialization(model=model, profile=profile)
+         config_overrides.extend(databricks.config_overrides)
+         env["DATABRICKS_HOST"] = databricks.host
++        served_models = databricks.served_models
+         # A launch that names no model still routes through the profile's
+         # resolved model via ``-c model=``, which outranks the config.toml
+         # copied from the user's shared home. Pin that model in codex's own
+@@ -4533,6 +4547,7 @@ def build_codex_native_server(
+         pinned_model=pinned_model,
+         pinned_effort=reasoning_effort,
+         model_catalog_rows=model_catalog_rows,
++        served_models=served_models,
+         trust_project=trust_project,
+         trust_all_hooks=trust_all_hooks,
+         reconcile_process_registry=reconcile_process_registry,
+diff --git a/omnigent/inner/codex_executor.py b/omnigent/inner/codex_executor.py
+index 86f5b74cf17e9f18f4bf09f4297c4ed43630708f..1f9203e0ca1325745d7793cf233178c8c57da2d3 100644
+--- a/omnigent/inner/codex_executor.py
++++ b/omnigent/inner/codex_executor.py
+@@ -2210,6 +2210,54 @@ def model_catalog_with_alias(catalog: dict[str, Any], model: str) -> dict[str, A
+     return {**catalog, "models": [*models, alias]}
+ 
+ 
++def model_catalog_with_served_models(
++    catalog: dict[str, Any],
++    served_models: Sequence[str],
++    reference_models: Sequence[object],
++) -> dict[str, Any] | None:
++    """
++    List the served models a provider's catalog lacks, with Codex's metadata for each.
++
++    A gateway's ``/models`` can omit models the workspace serves. Each missing
++    id is cloned from the *reference_models* entry for the same model, e.g.
++    ``system.ai.gpt-6-3-astra`` from ``gpt-6.3-astra``; an id with no such
++    entry is left out.
++
++    :param catalog: ``codex debug models`` output for the launch's provider.
++    :param served_models: Ids the workspace serves, e.g. ``("system.ai.gpt-6-3-astra",)``.
++    :param reference_models: Codex's bundled catalog rows.
++    :returns: A new catalog including the added models, or ``None`` when none is added.
++    """
++    models = catalog.get("models")
++    if not isinstance(models, list):
++        return None
++    listed = {
++        comparable_model_id(entry["slug"])
++        for entry in models
++        if isinstance(entry, dict) and isinstance(entry.get("slug"), str)
++    }
++    sources = {
++        comparable_model_id(entry["slug"]): entry
++        for entry in reversed(reference_models)
++        if isinstance(entry, dict) and isinstance(entry.get("slug"), str)
++    }
++    added: list[dict[str, Any]] = []
++    for model in served_models:
++        key = comparable_model_id(model)
++        source = sources.get(key)
++        if key in listed or source is None:
++            continue
++        entry = copy.deepcopy(source)
++        entry.update(
++            {"slug": model, "visibility": "list", "availability_nux": None, "upgrade": None}
++        )
++        added.append(entry)
++        listed.add(key)
++    if not added:
++        return None
++    return {**catalog, "models": [*models, *added]}
++
++
+ # Cached ``codex debug models`` result, keyed by (binary, CODEX_HOME). The
+ # catalog is a property of the installed CLI, not of a session, so a successful
+ # probe is paid once per host process rather than once per session.
+@@ -2348,8 +2396,9 @@ def _run_codex_debug_models(
+     env: Mapping[str, str],
+     timeout: float,
+     cwd: Path | None = None,
++    log_level: int = logging.WARNING,
+ ) -> dict[str, Any] | None:
+-    """Run a ``codex debug models`` command, returning a valid catalog or ``None``."""
++    """Run a ``codex debug models`` command; a failure logs at *log_level* and returns ``None``."""
+     try:
+         completed = _proc.run_isolated(
+             list(argv),
+@@ -2360,21 +2409,25 @@ def _run_codex_debug_models(
+             cwd=cwd,
+         )
+     except (OSError, subprocess.SubprocessError) as exc:
+-        logger.warning("could not read the codex model catalog (%s)", exc)
++        logger.log(log_level, "could not read the codex model catalog (%s)", exc)
+         return None
+     if completed.returncode != 0:
+-        logger.warning(
+-            "codex debug models exited %s: %s", completed.returncode, completed.stderr[:200]
++        logger.log(
++            log_level,
++            "codex debug models exited %s: %s",
++            completed.returncode,
++            completed.stderr[:200],
+         )
+         return None
+     try:
+         catalog = json.loads(completed.stdout)
+     except ValueError as exc:
+-        logger.warning("could not parse the codex model catalog (%s)", exc)
++        logger.log(log_level, "could not parse the codex model catalog (%s)", exc)
+         return None
+     if not _valid_model_catalog(catalog):
+-        logger.warning(
+-            "codex debug models returned an unusable catalog; keeping codex's bundled one"
++        logger.log(
++            log_level,
++            "codex debug models returned an unusable catalog; keeping codex's bundled one",
+         )
+         return None
+     return cast(dict[str, Any], catalog)
+@@ -2428,13 +2481,16 @@ def write_launch_model_catalog(
+     env: Mapping[str, str],
+     cwd: Path,
+     timeout: float = 10.0,
++    served_models: Sequence[str] = (),
+ ) -> Path | None:
+     """
+     Write a catalog for one launch in which *model* has the metadata codex lists for it.
+ 
+     Reads the catalog codex would use for this launch, provider-listed models
+-    included, then adds the alias from :func:`model_catalog_with_alias`. Every
+-    failure returns ``None`` and leaves codex on its own catalog.
++    included, then adds the served models it lacks, with metadata from codex's
++    bundled catalog (:func:`model_catalog_with_served_models`), and the alias from
++    :func:`model_catalog_with_alias`. Every failure returns ``None`` and leaves
++    codex on its own catalog.
+ 
+     :param codex_home: The session's private ``CODEX_HOME``.
+     :param model: The model the session launches with.
+@@ -2443,22 +2499,45 @@ def write_launch_model_catalog(
+     :param env: The launch environment.
+     :param cwd: The launch working directory.
+     :param timeout: Seconds to wait for codex.
++    :param served_models: Ids the launch's Databricks workspace serves.
+     :returns: The written catalog path, or ``None`` when nothing was written.
+     """
+-    if _UNITY_CATALOG_MODEL_RE.fullmatch(model) is None:
++    aliasable = _UNITY_CATALOG_MODEL_RE.fullmatch(model) is not None
++    if not aliasable and not served_models:
+         return None
+     catalog = _run_codex_debug_models(
+         [*command, "debug", "models"],
+         env={**env, "CODEX_HOME": str(codex_home)},
+         timeout=timeout,
+         cwd=cwd,
++        # Without an alias to write, a failure only keeps today's catalog.
++        log_level=logging.WARNING if aliasable else logging.DEBUG,
++    )
++    if catalog is None:
++        return None
++    # A gateway's /models can omit models its workspace serves.
++    bundled = (
++        _run_codex_debug_models(
++            [*command, "debug", "models", "--bundled"],
++            env={**env, "CODEX_HOME": str(codex_home)},
++            timeout=timeout,
++            cwd=cwd,
++            log_level=logging.DEBUG,
++        )
++        if served_models
++        else None
++    )
++    extended = (
++        model_catalog_with_served_models(catalog, served_models, bundled["models"])
++        if bundled is not None
++        else None
+     )
+-    aliased = model_catalog_with_alias(catalog, model) if catalog is not None else None
+-    if aliased is None:
++    written = model_catalog_with_alias(extended or catalog, model) or extended
++    if written is None:
+         return None
+     path = codex_home / _CODEX_LAUNCH_MODEL_CATALOG_FILENAME
+     try:
+-        path.write_text(json.dumps(aliased), encoding="utf-8")
++        path.write_text(json.dumps(written), encoding="utf-8")
+     except OSError as exc:
+         logger.warning("could not write %s (%s)", path, exc)
+         return None
+diff --git a/tests/harnesses/codex_native/app_server/test_launch_config.py b/tests/harnesses/codex_native/app_server/test_launch_config.py
+index df0f1391392b9ba6380aa26c7038a85498600f4b..9355f97bbf7583b64d86856f0ed11c7491c3c980 100644
+--- a/tests/harnesses/codex_native/app_server/test_launch_config.py
++++ b/tests/harnesses/codex_native/app_server/test_launch_config.py
+@@ -584,6 +584,7 @@ def test_build_codex_native_server_pins_profile_resolved_model(
+             config_overrides=[f'model="{model or "databricks-gpt-5-4-mini"}"'],
+             model=model or "databricks-gpt-5-4-mini",
+             host="https://ws.example",
++            served_models=("databricks-gpt-5-4-mini",),
+         ),
+     )
+ 
+@@ -599,6 +600,7 @@ def test_build_codex_native_server_pins_profile_resolved_model(
+     )
+ 
+     assert app_server.pinned_model == expected_pin
++    assert app_server.served_models == ("databricks-gpt-5-4-mini",)
+ 
+ 
+ @pytest.mark.parametrize(
+@@ -811,6 +813,64 @@ async def test_start_launches_a_unity_catalog_pin_with_its_launch_catalog(
+     ]
+ 
+ 
++async def test_start_lists_served_models_the_gateway_catalog_omits(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """A profile launch's catalog lists every served model Codex has metadata for."""
++    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
++    from omnigent.inner import _proc
++
++    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "source"))
++    _disable_codex_startup_rpc(monkeypatch)
++    gateway_row = {"slug": "system.ai.kimi-k3", "visibility": "list"}
++    bundled_rows = [
++        {"slug": "gpt-6.1-sol", "visibility": "list", "context_window": 500_000},
++        {"slug": "gpt-5.6-luna", "visibility": "hide", "context_window": 272_000},
++    ]
++    probes: list[list[str]] = []
++    launched: list[list[str]] = []
++
++    def _run_isolated(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
++        del kwargs
++        probes.append(argv)
++        rows = bundled_rows if argv[-1] == "--bundled" else [gateway_row]
++        return subprocess.CompletedProcess(argv, 0, json.dumps({"models": rows}), "")
++
++    async def _spawn(server: object, listen: str) -> None:
++        del listen
++        launched.append(list(server.config_overrides))  # type: ignore[attr-defined]
++
++    monkeypatch.setattr(_proc, "run_isolated", _run_isolated)
++    monkeypatch.setattr(
++        codex_native_app_server.CodexNativeAppServer, "_spawn_app_server_process", _spawn
++    )
++    server = _test_app_server(tmp_path, tmp_path / "codex-home", tmp_path / "bridge", tmp_path)
++    # A profile launch pins Codex's spelling of the workspace's default.
++    server.pinned_model = "gpt-6.1-sol"
++    server.served_models = (
++        "system.ai.gpt-6-1-sol",
++        "system.ai.kimi-k3",
++        "system.ai.gpt-5-4",
++        "system.ai.gpt-5-6-luna",
++    )
++    server.config_overrides = ['model_provider="gateway"']
++
++    await server.start()
++    await server.close()
++
++    # The metadata comes from Codex's bundled catalog, whatever provider is configured.
++    assert [argv[3:] for argv in probes] == [["debug", "models"], ["debug", "models", "--bundled"]]
++    catalog_path = tmp_path / "codex-home" / "launch_model_catalog.json"
++    assert f"model_catalog_json={json.dumps(str(catalog_path))}" in launched[0]
++    # The listed Kimi row stays as is; gpt-5-4 has no bundled entry to clone.
++    cleared = {"visibility": "list", "availability_nux": None, "upgrade": None}
++    assert json.loads(catalog_path.read_text())["models"] == [
++        gateway_row,
++        {**bundled_rows[0], "slug": "system.ai.gpt-6-1-sol", **cleared},
++        {**bundled_rows[1], "slug": "system.ai.gpt-5-6-luna", **cleared},
++    ]
++
++
+ @pytest.mark.parametrize(
+     ("requested", "inherited", "expected"),
+     [
+diff --git a/tests/inner/test_codex_model_catalog.py b/tests/inner/test_codex_model_catalog.py
+index 81b901e558e31991e071b71f4c237a521e647b62..30ca875e400fa27e277ed7e608b9679456662d5f 100644
+--- a/tests/inner/test_codex_model_catalog.py
++++ b/tests/inner/test_codex_model_catalog.py
+@@ -10,6 +10,7 @@ from __future__ import annotations
+ 
+ import contextlib
+ import json
++import logging
+ import os
+ import time
+ from pathlib import Path
+@@ -265,6 +266,42 @@ def test_no_launch_catalog_is_written_without_an_alias(
+     assert len(calls) == (0 if model == "databricks-gpt-6-1-sol" else 1)
+ 
+ 
++@pytest.mark.parametrize("failing_probe", ["provider", "bundled"])
++def test_a_failed_served_model_probe_keeps_codex_on_its_own_catalog(
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    caplog: pytest.LogCaptureFixture,
++    failing_probe: str,
++) -> None:
++    class _Completed:
++        stderr = "boom"
++
++        def __init__(self, returncode: int) -> None:
++            self.returncode = returncode
++            self.stdout = json.dumps(_catalog())
++
++    def _run(argv: list[str], **kwargs: object) -> _Completed:
++        del kwargs
++        probe = "bundled" if argv[-1] == "--bundled" else "provider"
++        return _Completed(1 if probe == failing_probe else 0)
++
++    monkeypatch.setattr(codex_executor._proc, "run_isolated", _run)
++
++    with caplog.at_level(logging.DEBUG, logger=codex_executor.logger.name):
++        path = write_launch_model_catalog(
++            tmp_path,
++            "gpt-6.1-sol",
++            command=["/bin/codex"],
++            env={},
++            cwd=tmp_path,
++            served_models=("system.ai.gpt-5-6-luna",),
++        )
++
++    assert path is None
++    assert list(tmp_path.iterdir()) == []
++    assert [record.levelno for record in caplog.records] == [logging.DEBUG]
++
++
+ @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+ def test_a_timed_out_launch_probe_stops_the_codex_a_wrapper_started(tmp_path: Path) -> None:
+     codex_pid_path = tmp_path / "codex.pid"
