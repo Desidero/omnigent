@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import { useCanEdit } from "@/hooks/usePermissions";
 import {
   useImportChatItems,
+  useSessionStartS,
   useStoredOpenItems,
   useUpdateStoredOpenItems,
 } from "@/hooks/useStoredOpenItems";
@@ -345,15 +346,19 @@ export function StoredOpenItemsPanel({
   const canEdit = useCanEdit(sessionId ?? "");
   const update = useUpdateStoredOpenItems(sessionId);
   const importItems = useImportChatItems(sessionId);
+  const sessionStartS = useSessionStartS(sessionId);
   const [expanded, setExpanded] = useState<string | null>(null);
-  const rows = useMemo(() => openItemRows(index, stored, dismissed), [index, stored, dismissed]);
+  const rows = useMemo(
+    () => openItemRows(index, stored, dismissed, sessionStartS),
+    [index, stored, dismissed, sessionStartS],
+  );
   const topics = useMemo(
     () => [...new Set(stored.flatMap((item) => (item.topic ? [item.topic] : [])))].sort(),
     [stored],
   );
   const imports = useMemo(
-    () => (canEdit ? chatItemsToImport(index, stored, dismissed) : []),
-    [canEdit, index, stored, dismissed],
+    () => (canEdit ? chatItemsToImport(index, stored, dismissed, sessionStartS) : []),
+    [canEdit, index, stored, dismissed, sessionStartS],
   );
   if (rows.length === 0) return null;
 

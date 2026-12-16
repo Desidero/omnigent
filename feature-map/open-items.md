@@ -14,6 +14,7 @@ A session's agent creates the questions, risks, findings and follow-ups it raise
 - `items-fork`: a fork gets its source's items as they stand (cut at an earlier message, only those raised by then) and goes on counting from its source's labels; a side chat or an automation run only goes on counting.
 - `items-panel`: on a server reporting `open_items`, the header panel, its badge and the chat's chips read the stored list (kept live by the event), with chat-only labels marked as such; without it, they read the chat alone.
 - `items-import`: **Import N from chat** in the panel stores chat-only labels under their own labels (`POST …/open-items/import`, edit access), closed if the chat closed or dismissed them.
+- `items-fork-panel`: in a fork, once it stores items, chat-only labels only its copied history mentions are left out of the panel, the badge and the import, and a stored item is anchored at the first message that mentions it after it was raised.
 - `items-user-change`: a person with edit access closes (one tap, or with a resolution), reopens and retopics stored items from the panel; the expanded row shows the stored thread.
 
 ## How to get to it (user POV)
@@ -37,10 +38,12 @@ Preconditions: a local server and runner from this checkout; any harness.
 - Web merge and rows: `web/src/lib/openItems.test.ts`; panel, badge and user changes: `web/src/components/chat/StoredOpenItemsPanel.test.tsx`; the live event: `web/src/store/chatStore.openItems.test.ts`.
 - Human check (panel): with items raised as above, open the header's bookmark button. Expect the badge to count the open items, each row its stored title, and an answered or closed one under its group. Tap ✕ on one: it moves to **Closed (N)**, the badge drops, its chips in the chat strike through, and `sys_open_items_list` shows it `closed_by: user`. On a server without the store the panel looks as before.
 - Human check: in a new session, ask the agent to review a small change and list its open questions. Expect one `sys_open_items_raise` tool row and the items written as `[Q1] **Title** detail`. Then `curl -H 'X-Forwarded-Email: <you>' <server>/v1/sessions/<id>/open-items` lists them as `open`. Answer one in chat and ask the agent to close it: expect a `sys_open_items_update` row with a `reply`, and the item `closed` with `closed_by: agent` and the reply in its `replies` in the API. The agent does not strike labels.
+- Human check (fork): in a session with stored items, one of them closed, and an older chat-only label, fork it with its history. Expect the fork's panel to list the source's stored items in their states, the badge to count only the open ones, no row for the chat-only label, and the next item the fork's agent raises to take the number after the source's last (`Q4` after `Q3`), its chip and **Show in conversation** pointing at the fork's own message.
 
 ## Gotchas
 
 - A stored item closed only through the API shows struck chips; their popover's "Show" goes to the label's latest loaded mention, since no message closed it.
+- In a fork made before forks copied items, a stored item whose label the copied chat used for something else is anchored at its own later mention, but chips in the older messages still preview it.
 - The pinned Open items bar (a transcript without the session header) reads the merged chip state but keeps its old layout and lists only labels in loaded messages.
 - Hosts without the series do not know the `open_items` key in `tool_groups:`, and an agent spec naming it fails to load there.
 - A CLI-launched claude-native or codex-native session composes its startup instruction from the local wrapper spec, so it mentions the tools even when the server lacks them; the tools then answer `unavailable`.

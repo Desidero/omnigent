@@ -244,28 +244,57 @@ export function storedItemOf(entry: ItemLabelEntry): StoredOpenItem | undefined 
   return (entry as MergedItemLabelEntry).stored;
 }
 
+// A mention stamped by the browser's clock may run this far behind the server's.
+const MENTION_CLOCK_SLACK_S = 30;
+
 /**
  * The transcript's label index with stored state applied: a stored item is
  * closed exactly when the store says so, whatever the chat wrote; the label in
  * the chat is only its anchor. Its close is described from the store.
  *
+ * A stored item is anchored at the first mention written once it existed, so
+ * an older message that used its label for something else (copied from a fork
+ * source, or from before the session stored items) does not define it; one
+ * imported from the chat keeps the message it came from. A stored item with
+ * no such mention loaded has no anchor.
+ *
+ * @param indexSince - The label index of the messages written at or after an
+ *   epoch second, messages without a time included; without it every stored
+ *   item is anchored at its label's first definition.
  * @returns `index` itself without stored items, so a session the store knows
  *   nothing about renders as before.
  */
 export function mergeStoredOpenItems(
   index: ItemLabelIndex,
   stored: readonly StoredOpenItem[] | null,
+  indexSince?: (sinceS: number) => ItemLabelIndex,
 ): ItemLabelIndex {
   if (!stored || stored.length === 0) return index;
   const byLabel = new Map(stored.map((item) => [item.label, item]));
+  const indexes = new Map<number, ItemLabelIndex>();
+  const laterEntry = (label: string, sinceS: number) => {
+    let later = indexes.get(sinceS);
+    if (!later) {
+      later = indexSince!(sinceS);
+      indexes.set(sinceS, later);
+    }
+    return later.items.get(label);
+  };
   let storedInChat = false;
   const items = new Map<string, ItemLabelEntry>();
-  for (const [label, entry] of index.items) {
+  for (const [label, chatEntry] of index.items) {
     const item = byLabel.get(label);
     if (!item) {
-      items.set(label, entry);
+      items.set(label, chatEntry);
       continue;
     }
+    const sinceS = item.created_at - MENTION_CLOCK_SLACK_S;
+    const definedBefore = (chatEntry.source.createdAtS ?? sinceS) < sinceS;
+    const entry =
+      definedBefore && indexSince && !importedFrom(chatEntry, item)
+        ? laterEntry(label, sinceS)
+        : chatEntry;
+    if (!entry) continue;
     storedInChat = true;
     const merged: MergedItemLabelEntry = {
       ...entry,
@@ -275,6 +304,26 @@ export function mergeStoredOpenItems(
     items.set(label, merged);
   }
   return { ...index, enabled: index.enabled || storedInChat, items };
+}
+
+/** Whether `item` was imported from the chat item `entry` defines: it carries that item's text. */
+/** Whether `item` was imported from `entry`: it keeps the title or detail the chat gave it. */
+function importedFrom(entry: ItemLabelEntry, item: StoredOpenItem): boolean {
+  const imported = chatItemImport(entry, new Set());
+  return (
+    imported !== null &&
+    (imported.title.trim() === item.title ||
+      (item.detail !== "" && imported.detail.trim() === item.detail))
+  );
+}
+
+/**
+ * Whether every loaded mention of `entry` was written before the session
+ * began: history a fork copied from its source.
+ */
+function onlyInCopiedHistory(entry: ItemLabelEntry, sessionStartS: number | null): boolean {
+  const writtenAt = entry.lastMention.createdAtS;
+  return sessionStartS !== null && writtenAt !== undefined && writtenAt < sessionStartS;
 }
 
 /** Who closed a stored item and when; the resolution itself is the store's, shown from it. */
@@ -368,12 +417,17 @@ export interface OpenItemRow {
 /**
  * The panel's rows in label order: every stored item but pinned links, then
  * the chat's own labels the store does not hold. Chat labels count only once
- * the transcript uses labels, as the chips do.
+ * the transcript uses labels, as the chips do, and once the session stores
+ * items, not those only its copied history mentions.
+ *
+ * @param sessionStartS - When the session began (epoch seconds); a fork's
+ *   copied messages are older. Null when unknown.
  */
 export function openItemRows(
   index: ItemLabelIndex | null,
   stored: readonly StoredOpenItem[],
   dismissed: ReadonlySet<string>,
+  sessionStartS: number | null = null,
 ): OpenItemRow[] {
   const rows: OpenItemRow[] = [];
   const storedLabels = new Set<string>();
@@ -397,6 +451,7 @@ export function openItemRows(
   if (index?.enabled) {
     for (const entry of index.items.values()) {
       if (storedLabels.has(entry.label) || isLinkItemLabel(entry.label)) continue;
+      if (stored.length > 0 && onlyInCopiedHistory(entry, sessionStartS)) continue;
       const closed = entry.closedBy !== null;
       rows.push({
         label: entry.label,
@@ -459,16 +514,24 @@ export function chatItemImport(
   return item;
 }
 
-/** The chat's labels the store does not hold, as an import would store them. */
+/**
+ * The chat's labels the store does not hold, as an import would store them,
+ * leaving out those only a fork's copied history mentions.
+ *
+ * @param sessionStartS - When the session began (epoch seconds), as for
+ *   {@link openItemRows}.
+ */
 export function chatItemsToImport(
   index: ItemLabelIndex | null,
   stored: readonly StoredOpenItem[],
   dismissed: ReadonlySet<string>,
+  sessionStartS: number | null = null,
 ): ChatItemImport[] {
   if (!index?.enabled) return [];
   const storedLabels = new Set(stored.map((item) => item.label));
   return [...index.items.values()].flatMap((entry) => {
     if (storedLabels.has(entry.label)) return [];
+    if (stored.length > 0 && onlyInCopiedHistory(entry, sessionStartS)) return [];
     const item = chatItemImport(entry, dismissed);
     return item ? [item] : [];
   });
