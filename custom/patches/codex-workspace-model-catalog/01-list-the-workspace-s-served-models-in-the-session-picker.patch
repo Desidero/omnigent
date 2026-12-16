@@ -19,6 +19,13 @@ mid-session switches then see them with Codex's own metadata. A model Codex has 
 A failed probe keeps today's catalog and logs one debug line, unless the
 launch also needs the Unity Catalog alias, whose failure still warns.
 
+Both probes take about a second, and each session runs in its own
+process, so a profile launch caches their answers on disk
+(~/.omnigent/cache/codex-launch-catalog) for 10 minutes, keyed by the
+profile, workspace host, Codex version and binary, the launch overrides
+and the gateway URL. A failed probe is kept for 60 seconds, concurrent
+launches share one probe, and only catalog rows are stored.
+
 Docs: feature-map/native-harnesses.md (model-and-effort)
 
 Not upstream yet: proposed from fix/codex-workspace-model-catalog; drop this copy once it merges.
@@ -26,18 +33,18 @@ Not upstream yet: proposed from fix/codex-workspace-model-catalog; drop this cop
 Signed-off-by: mh-avant <87989871+mh-avant@users.noreply.github.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- feature-map/native-harnesses.md               |   6 +-
- omnigent/harnesses/codex_native/app_server.py |  21 +++-
- omnigent/inner/codex_executor.py              | 105 +++++++++++++++---
- .../app_server/test_launch_config.py          |  60 ++++++++++
- tests/inner/test_codex_model_catalog.py       |  37 ++++++
- 5 files changed, 212 insertions(+), 17 deletions(-)
+ feature-map/native-harnesses.md               |  12 +-
+ omnigent/harnesses/codex_native/app_server.py |  33 +-
+ omnigent/inner/codex_executor.py              | 318 +++++++++++++++++-
+ .../app_server/test_launch_config.py          |  62 ++++
+ tests/inner/test_codex_model_catalog.py       | 212 ++++++++++++
+ 5 files changed, 615 insertions(+), 22 deletions(-)
 
 diff --git a/feature-map/native-harnesses.md b/feature-map/native-harnesses.md
-index 42371f45be8a96e2d5d56ac7dcb85f98188453a4..42270be0ced8fa9004f85230337b5cc5d2c13605 100644
+index 42371f45be8a96e2d5d56ac7dcb85f98188453a4..a3c382da54ab64d2e53006452edfaf2214d8b367 100644
 --- a/feature-map/native-harnesses.md
 +++ b/feature-map/native-harnesses.md
-@@ -998,7 +998,11 @@ Cross-harness journeys:
+@@ -998,7 +998,17 @@ Cross-harness journeys:
    the harness row and blocks launch; agent rows are never grayed out. The
    connected-host picker catalog and bound (`inference_models`) targets are
    unchanged. Databricks codex launch discovery skips models whose
@@ -47,30 +54,45 @@ index 42371f45be8a96e2d5d56ac7dcb85f98188453a4..42270be0ced8fa9004f85230337b5cc5
 +  Codex catalog, with Codex's bundled metadata, so the in-session picker offers
 +  them; a model Codex has no metadata for is left out
 +  (`tests/harnesses/codex_native/app_server/test_launch_config.py::test_start_lists_served_models_the_gateway_catalog_omits`).
++  The two `codex debug models` probes this takes (the gateway's catalog and
++  `--bundled`) are cached in `~/.omnigent/cache/codex-launch-catalog/` for 10
++  minutes, keyed by the profile, workspace host, Codex version and binary,
++  launch overrides and gateway URL; a failed probe is kept for 60 seconds,
++  concurrent launches share one probe, and only catalog rows are stored
++  (`tests/inner/test_codex_model_catalog.py::test_a_second_profile_launch_reuses_the_cached_probes`).
  - **`model-and-effort`, Codex runtime settings:**
    A model/effort update before message delivery has a 30-second RPC budget.
    If its reply is rejected or lost, the message remains unsent even if the
 diff --git a/omnigent/harnesses/codex_native/app_server.py b/omnigent/harnesses/codex_native/app_server.py
-index 2880753a1464fcd67222d7be006fcccdad67bd50..43e5cda06583b1c96a268f357ffa04cf9eb7fb2b 100644
+index 182d1cf13718fb52a62c8d8010aaab62e47ec3a7..25579cdf92f050a3eae95bd3b6f365d8b2015e75 100644
 --- a/omnigent/harnesses/codex_native/app_server.py
 +++ b/omnigent/harnesses/codex_native/app_server.py
-@@ -2677,6 +2677,7 @@ class CodexNativeAppServer:
+@@ -2670,6 +2670,8 @@ class CodexNativeAppServer:
      pinned_model: str | None = None
      pinned_effort: str | None = None
      model_catalog_rows: list[_JsonObject] | None = None
 +    served_models: tuple[str, ...] = ()
++    launch_catalog_cache_scope: tuple[str, ...] = ()
      process_registry_tag: str | None = None
      process_owner_lock: CodexNativeProcessOwnerLock | None = None
      codex_cli_version: tuple[int, int, int] | None = None
-@@ -2948,6 +2949,7 @@ class CodexNativeAppServer:
+@@ -2938,6 +2940,15 @@ class CodexNativeAppServer:
                  ],
                  env=self.env,
                  cwd=self.cwd,
 +                served_models=self.served_models,
++                cache_scope=(
++                    (
++                        *self.launch_catalog_cache_scope,
++                        _format_codex_version(codex_version),
++                    )
++                    if self.launch_catalog_cache_scope
++                    else ()
++                ),
              )
              if launch_catalog is not None:
                  self.config_overrides.append(
-@@ -4228,11 +4230,14 @@ class _DatabricksLaunchMaterialization:
+@@ -4134,11 +4145,14 @@ class _DatabricksLaunchMaterialization:
      :param model: The model the overrides pin, e.g. ``"databricks-gpt-5-4"``
          — the explicit *model* when given, else the catalog default.
      :param host: The profile's workspace origin for ``DATABRICKS_HOST``.
@@ -85,7 +107,7 @@ index 2880753a1464fcd67222d7be006fcccdad67bd50..43e5cda06583b1c96a268f357ffa04cf
  
  
  class CodexDatabricksProfileMissingError(OmnigentError, OSError):
-@@ -4281,7 +4286,8 @@ def _databricks_launch_materialization(
+@@ -4187,7 +4201,8 @@ def _databricks_launch_materialization(
      if not host:
          raise CodexDatabricksProfileMissingError(profile)
      host = host.rstrip("/")
@@ -95,7 +117,7 @@ index 2880753a1464fcd67222d7be006fcccdad67bd50..43e5cda06583b1c96a268f357ffa04cf
      base_url, auth_command, auth_refresh_interval_ms, auth_config = _databricks_codex_gateway(
          host, profile
      )
-@@ -4295,6 +4301,7 @@ def _databricks_launch_materialization(
+@@ -4201,6 +4216,7 @@ def _databricks_launch_materialization(
          ),
          model=resolved_model,
          host=host,
@@ -103,7 +125,7 @@ index 2880753a1464fcd67222d7be006fcccdad67bd50..43e5cda06583b1c96a268f357ffa04cf
      )
  
  
-@@ -4336,7 +4343,9 @@ def _databricks_codex_gateway(
+@@ -4242,7 +4258,9 @@ def _databricks_codex_gateway(
  
  
  # DATABRICKS-PATCH(codex-live-model-discovery)
@@ -114,7 +136,7 @@ index 2880753a1464fcd67222d7be006fcccdad67bd50..43e5cda06583b1c96a268f357ffa04cf
      """Resolve the codex launch model against what the workspace serves.
  
      Codex used to take its model from the bundled MLflow catalog — a
-@@ -4357,11 +4366,14 @@ def _resolve_databricks_codex_model(host: str, profile: str, requested: str | No
+@@ -4263,11 +4281,14 @@ def _resolve_databricks_codex_model(host: str, profile: str, requested: str | No
      :param profile: Databricks CLI profile backing the launch.
      :param requested: Explicit model id, or ``None`` to take the newest
          servable one.
@@ -130,32 +152,60 @@ index 2880753a1464fcd67222d7be006fcccdad67bd50..43e5cda06583b1c96a268f357ffa04cf
      if requested:
          return select_servable_model(requested, servable) or requested
      if servable:
-@@ -4572,10 +4584,12 @@ def build_codex_native_server(
+@@ -4478,10 +4499,14 @@ def build_codex_native_server(
      env = _clean_codex_env()
      config_overrides: list[str] = []
      pinned_model = model
 +    served_models: tuple[str, ...] = ()
++    launch_catalog_cache_scope: tuple[str, ...] = ()
      if profile is not None:
          databricks = _databricks_launch_materialization(model=model, profile=profile)
          config_overrides.extend(databricks.config_overrides)
          env["DATABRICKS_HOST"] = databricks.host
 +        served_models = databricks.served_models
++        launch_catalog_cache_scope = (profile, databricks.host)
          # A launch that names no model still routes through the profile's
          # resolved model via ``-c model=``, which outranks the config.toml
          # copied from the user's shared home. Pin that model in codex's own
-@@ -4627,6 +4641,7 @@ def build_codex_native_server(
+@@ -4533,6 +4558,8 @@ def build_codex_native_server(
          pinned_model=pinned_model,
          pinned_effort=reasoning_effort,
          model_catalog_rows=model_catalog_rows,
 +        served_models=served_models,
++        launch_catalog_cache_scope=launch_catalog_cache_scope,
          trust_project=trust_project,
          trust_all_hooks=trust_all_hooks,
          reconcile_process_registry=reconcile_process_registry,
 diff --git a/omnigent/inner/codex_executor.py b/omnigent/inner/codex_executor.py
-index a540b066f4da68c068a5ff3037df6b21438b81bc..416713d69ea4ed439f0c6931c574a15124c715a5 100644
+index 86f5b74cf17e9f18f4bf09f4297c4ed43630708f..d82f6969acb97b271f952bf35346bba3241f173e 100644
 --- a/omnigent/inner/codex_executor.py
 +++ b/omnigent/inner/codex_executor.py
-@@ -2220,6 +2220,54 @@ def model_catalog_with_alias(catalog: dict[str, Any], model: str) -> dict[str, A
+@@ -10,6 +10,7 @@ from __future__ import annotations
+ import asyncio
+ import base64
+ import copy
++import hashlib
+ import json
+ import logging
+ import os
+@@ -23,6 +24,7 @@ import sys
+ import tempfile
+ import threading
+ import time
++import tomllib
+ from collections.abc import (
+     AsyncIterator,
+     Awaitable,
+@@ -39,6 +41,8 @@ from functools import partial
+ from pathlib import Path
+ from typing import Any, Protocol, TypeAlias, cast
+ 
++from filelock import FileLock
++from filelock import Timeout as FileLockTimeout
+ from packaging.version import InvalidVersion, Version
+ 
+ from omnigent._platform import resolve_cli_binary
+@@ -2210,6 +2214,54 @@ def model_catalog_with_alias(catalog: dict[str, Any], model: str) -> dict[str, A
      return {**catalog, "models": [*models, alias]}
  
  
@@ -210,7 +260,7 @@ index a540b066f4da68c068a5ff3037df6b21438b81bc..416713d69ea4ed439f0c6931c574a151
  # Cached ``codex debug models`` result, keyed by (binary, CODEX_HOME). The
  # catalog is a property of the installed CLI, not of a session, so a successful
  # probe is paid once per host process rather than once per session.
-@@ -2358,8 +2406,9 @@ def _run_codex_debug_models(
+@@ -2348,8 +2400,9 @@ def _run_codex_debug_models(
      env: Mapping[str, str],
      timeout: float,
      cwd: Path | None = None,
@@ -221,7 +271,7 @@ index a540b066f4da68c068a5ff3037df6b21438b81bc..416713d69ea4ed439f0c6931c574a151
      try:
          completed = _proc.run_isolated(
              list(argv),
-@@ -2370,21 +2419,25 @@ def _run_codex_debug_models(
+@@ -2360,26 +2413,218 @@ def _run_codex_debug_models(
              cwd=cwd,
          )
      except (OSError, subprocess.SubprocessError) as exc:
@@ -253,11 +303,205 @@ index a540b066f4da68c068a5ff3037df6b21438b81bc..416713d69ea4ed439f0c6931c574a151
          )
          return None
      return cast(dict[str, Any], catalog)
-@@ -2438,13 +2491,16 @@ def write_launch_model_catalog(
+ 
+ 
++# A Databricks profile launch probes ``codex debug models`` twice (the
++# gateway's catalog and the bundled one), about a second each. Each session
++# runs in its own process, so the answers are cached on disk; a failure is kept
++# only briefly so concurrent launches don't each wait out its timeout.
++_LAUNCH_PROBE_CACHE_TTL_S = 600.0
++_LAUNCH_PROBE_FAILURE_TTL_S = 60.0
++_LAUNCH_PROBE_PRUNE_AGE_S = 86400.0
++
++
++def _launch_probe_cache_dir() -> Path:
++    """Return the directory holding cached launch probe answers."""
++    return Path.home() / ".omnigent" / "cache" / "codex-launch-catalog"
++
++
++def _launch_probe_config_identity(codex_home: Path) -> dict[str, object]:
++    """
++    Return the non-secret ``config.toml`` settings a launch probe's answer depends on.
++
++    Provider tables are reduced to their ``base_url`` (the gateway): their auth
++    settings can carry credentials and never reach the cache key.
++
++    :param codex_home: The session's private ``CODEX_HOME``.
++    :returns: The settings, e.g. ``{"model_provider": "gateway", ...}``.
++    """
++    try:
++        config = tomllib.loads((codex_home / "config.toml").read_text(encoding="utf-8"))
++    except (OSError, ValueError):
++        return {}
++    providers = config.get("model_providers")
++    catalog = config.get("model_catalog_json")
++    catalog_digest: str | None = None
++    if isinstance(catalog, str):
++        try:
++            catalog_digest = hashlib.sha256((codex_home / catalog).read_bytes()).hexdigest()
++        except OSError:
++            catalog_digest = catalog
++    return {
++        "model_provider": config.get("model_provider"),
++        "profile": config.get("profile"),
++        "base_urls": {
++            name: table.get("base_url")
++            for name, table in providers.items()
++            if isinstance(table, dict)
++        }
++        if isinstance(providers, dict)
++        else None,
++        "model_catalog_json": catalog_digest,
++    }
++
++
++def _launch_probe_cache_key(
++    argv: Sequence[str],
++    scope: Sequence[str],
++    codex_home: Path,
++    *,
++    env: Mapping[str, str],
++    cwd: Path,
++) -> str:
++    """
++    Key a launch probe by everything that changes its answer.
++
++    :param argv: The probe command: binary or wrapper, ``-c`` overrides and subcommand.
++    :param scope: The caller's launch identity, e.g. ``("prod", "https://ws.example", "0.140.0")``.
++    :param codex_home: The session's private ``CODEX_HOME``.
++    :param env: The probe's environment, whose ``PATH`` finds the executable.
++    :param cwd: The probe's working directory, which a relative executable resolves against.
++    :returns: A hex digest.
++    """
++    # Resolve the executable the way the probe will run it, not from this process.
++    command = argv[0]
++    if os.sep in command or (os.altsep is not None and os.altsep in command):
++        executable = str(cwd / command)
++    else:
++        search_path = os.pathsep.join(
++            str(cwd / entry) for entry in (env.get("PATH") or os.defpath).split(os.pathsep)
++        )
++        executable = shutil.which(command, path=search_path) or command
++    try:
++        stat_result = os.stat(executable)
++        binary: list[object] = [executable, stat_result.st_mtime_ns, stat_result.st_size]
++    except OSError:
++        binary = [executable]
++    identity = {
++        "argv": list(argv),
++        "scope": list(scope),
++        "binary": binary,
++        "config": _launch_probe_config_identity(codex_home),
++    }
++    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
++
++
++def _read_launch_probe_cache(path: Path) -> tuple[bool, dict[str, Any] | None]:
++    """Return ``(hit, catalog)``; a fresh failure entry is a hit whose catalog is ``None``."""
++    try:
++        entry = json.loads(path.read_text(encoding="utf-8"))
++    except (OSError, ValueError):
++        return False, None
++    if not isinstance(entry, dict):
++        return False, None
++    expires_at = entry.get("expires_at")
++    now = time.time()
++    # An entry from a clock that has since jumped back is not trusted either.
++    if not isinstance(expires_at, int | float) or not (
++        now < expires_at <= now + _LAUNCH_PROBE_CACHE_TTL_S
++    ):
++        return False, None
++    catalog = entry.get("catalog")
++    if catalog is None:
++        return True, None
++    if not _valid_model_catalog(catalog):
++        return False, None
++    return True, cast(dict[str, Any], catalog)
++
++
++def _write_launch_probe_cache(path: Path, catalog: dict[str, Any] | None) -> None:
++    """Store a probe answer atomically and drop expired entries; failures to write are ignored."""
++    ttl = _LAUNCH_PROBE_CACHE_TTL_S if catalog is not None else _LAUNCH_PROBE_FAILURE_TTL_S
++    entry = {"expires_at": time.time() + ttl, "catalog": catalog}
++    temporary: str | None = None
++    try:
++        descriptor, temporary = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
++        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
++            json.dump(entry, handle)
++        os.replace(temporary, path)
++    except OSError as exc:
++        logger.debug("could not cache the codex launch catalog (%s)", exc)
++        if temporary is not None:
++            with suppress(OSError):
++                os.unlink(temporary)
++        return
++    # Only long-unused entries go; losing a race with a refresh costs one re-probe.
++    stale_before = time.time() - _LAUNCH_PROBE_PRUNE_AGE_S
++    for stale in (*path.parent.glob("*.json"), *path.parent.glob("*.tmp")):
++        with suppress(OSError):
++            if stale != path and stale.stat().st_mtime < stale_before:
++                stale.unlink()
++
++
++def _cached_launch_probe(
++    argv: Sequence[str],
++    *,
++    scope: Sequence[str],
++    codex_home: Path,
++    env: Mapping[str, str],
++    cwd: Path,
++    probe: Callable[[], dict[str, Any] | None],
++    timeout: float,
++) -> dict[str, Any] | None:
++    """
++    Run a launch's ``codex debug models`` *probe* through the on-disk cache.
++
++    Concurrent launches with the same key share one probe: the others wait on
++    the key's lock, then read its answer. Only the catalog is stored.
++
++    :param argv: The probe command, part of the key.
++    :param scope: The caller's launch identity, part of the key.
++    :param codex_home: The session's private ``CODEX_HOME``, whose provider
++        settings are part of the key.
++    :param env: The probe's environment, part of the key through ``PATH``.
++    :param cwd: The probe's working directory, part of the key for a relative executable.
++    :param probe: Runs the probe, returning the catalog or ``None``.
++    :param timeout: The probe's timeout, which bounds the wait for another launch's probe.
++    :returns: The catalog, or ``None`` when the probe failed.
++    """
++    directory = _launch_probe_cache_dir()
++    key = _launch_probe_cache_key(argv, scope, codex_home, env=env, cwd=cwd)
++    path = directory / f"{key}.json"
++    hit, catalog = _read_launch_probe_cache(path)
++    if hit:
++        return catalog
++    try:
++        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
++        lock = FileLock(str(directory / f"{key}.lock"), timeout=timeout + 5.0, mode=0o600)
++        lock.acquire()
++    except (OSError, FileLockTimeout) as exc:
++        logger.debug("probing the codex launch catalog uncached (%s)", exc)
++        return probe()
++    try:
++        hit, catalog = _read_launch_probe_cache(path)
++        if hit:
++            return catalog
++        catalog = probe()
++        _write_launch_probe_cache(path, catalog)
++        return catalog
++    finally:
++        lock.release()
++
++
+ def write_codex_model_catalog(
+     target_dir: Path,
+     *,
+@@ -2428,13 +2673,17 @@ def write_launch_model_catalog(
      env: Mapping[str, str],
      cwd: Path,
      timeout: float = 10.0,
 +    served_models: Sequence[str] = (),
++    cache_scope: Sequence[str] = (),
  ) -> Path | None:
      """
      Write a catalog for one launch in which *model* has the metadata codex lists for it.
@@ -272,39 +516,54 @@ index a540b066f4da68c068a5ff3037df6b21438b81bc..416713d69ea4ed439f0c6931c574a151
  
      :param codex_home: The session's private ``CODEX_HOME``.
      :param model: The model the session launches with.
-@@ -2453,22 +2509,45 @@ def write_launch_model_catalog(
+@@ -2443,22 +2692,55 @@ def write_launch_model_catalog(
      :param env: The launch environment.
      :param cwd: The launch working directory.
      :param timeout: Seconds to wait for codex.
 +    :param served_models: Ids the launch's Databricks workspace serves.
++    :param cache_scope: The launch's identity, e.g. its Databricks profile,
++        workspace host and Codex version. When given, both probes are cached on
++        disk for ``_LAUNCH_PROBE_CACHE_TTL_S`` under that scope.
      :returns: The written catalog path, or ``None`` when nothing was written.
      """
 -    if _UNITY_CATALOG_MODEL_RE.fullmatch(model) is None:
 +    aliasable = _UNITY_CATALOG_MODEL_RE.fullmatch(model) is not None
 +    if not aliasable and not served_models:
          return None
-     catalog = _run_codex_debug_models(
-         [*command, "debug", "models"],
-         env={**env, "CODEX_HOME": str(codex_home)},
-         timeout=timeout,
-         cwd=cwd,
-+        # Without an alias to write, a failure only keeps today's catalog.
-+        log_level=logging.WARNING if aliasable else logging.DEBUG,
-+    )
-+    if catalog is None:
-+        return None
-+    # A gateway's /models can omit models its workspace serves.
-+    bundled = (
-+        _run_codex_debug_models(
-+            [*command, "debug", "models", "--bundled"],
+-    catalog = _run_codex_debug_models(
+-        [*command, "debug", "models"],
+-        env={**env, "CODEX_HOME": str(codex_home)},
+-        timeout=timeout,
+-        cwd=cwd,
++
++    def _probe(subcommand: Sequence[str], log_level: int) -> dict[str, Any] | None:
++        argv = [*command, *subcommand]
++        run = partial(
++            _run_codex_debug_models,
++            argv,
 +            env={**env, "CODEX_HOME": str(codex_home)},
 +            timeout=timeout,
 +            cwd=cwd,
-+            log_level=logging.DEBUG,
++            log_level=log_level,
 +        )
-+        if served_models
-+        else None
-+    )
++        if not cache_scope:
++            return run()
++        return _cached_launch_probe(
++            argv,
++            scope=cache_scope,
++            codex_home=codex_home,
++            env=env,
++            cwd=cwd,
++            probe=run,
++            timeout=timeout,
++        )
++
++    # Without an alias to write, a failure only keeps today's catalog.
++    catalog = _probe(("debug", "models"), logging.WARNING if aliasable else logging.DEBUG)
++    if catalog is None:
++        return None
++    # A gateway's /models can omit models its workspace serves.
++    bundled = _probe(("debug", "models", "--bundled"), logging.DEBUG) if served_models else None
 +    extended = (
 +        model_catalog_with_served_models(catalog, served_models, bundled["models"])
 +        if bundled is not None
@@ -323,7 +582,7 @@ index a540b066f4da68c068a5ff3037df6b21438b81bc..416713d69ea4ed439f0c6931c574a151
          logger.warning("could not write %s (%s)", path, exc)
          return None
 diff --git a/tests/harnesses/codex_native/app_server/test_launch_config.py b/tests/harnesses/codex_native/app_server/test_launch_config.py
-index df0f1391392b9ba6380aa26c7038a85498600f4b..9355f97bbf7583b64d86856f0ed11c7491c3c980 100644
+index df0f1391392b9ba6380aa26c7038a85498600f4b..51eed710d6006abad467f7b9987018c2d92c2c77 100644
 --- a/tests/harnesses/codex_native/app_server/test_launch_config.py
 +++ b/tests/harnesses/codex_native/app_server/test_launch_config.py
 @@ -584,6 +584,7 @@ def test_build_codex_native_server_pins_profile_resolved_model(
@@ -334,15 +593,17 @@ index df0f1391392b9ba6380aa26c7038a85498600f4b..9355f97bbf7583b64d86856f0ed11c74
          ),
      )
  
-@@ -599,6 +600,7 @@ def test_build_codex_native_server_pins_profile_resolved_model(
+@@ -599,6 +600,9 @@ def test_build_codex_native_server_pins_profile_resolved_model(
      )
  
      assert app_server.pinned_model == expected_pin
 +    assert app_server.served_models == ("databricks-gpt-5-4-mini",)
++    # The launch probes are cached per profile and workspace.
++    assert app_server.launch_catalog_cache_scope == ("oss", "https://ws.example")
  
  
  @pytest.mark.parametrize(
-@@ -811,6 +813,64 @@ async def test_start_launches_a_unity_catalog_pin_with_its_launch_catalog(
+@@ -811,6 +815,64 @@ async def test_start_launches_a_unity_catalog_pin_with_its_launch_catalog(
      ]
  
  
@@ -408,7 +669,7 @@ index df0f1391392b9ba6380aa26c7038a85498600f4b..9355f97bbf7583b64d86856f0ed11c74
      ("requested", "inherited", "expected"),
      [
 diff --git a/tests/inner/test_codex_model_catalog.py b/tests/inner/test_codex_model_catalog.py
-index 81b901e558e31991e071b71f4c237a521e647b62..30ca875e400fa27e277ed7e608b9679456662d5f 100644
+index 81b901e558e31991e071b71f4c237a521e647b62..43bc13f621c3a433ab8d61fc194d50b52ac69492 100644
 --- a/tests/inner/test_codex_model_catalog.py
 +++ b/tests/inner/test_codex_model_catalog.py
 @@ -10,6 +10,7 @@ from __future__ import annotations
@@ -419,7 +680,7 @@ index 81b901e558e31991e071b71f4c237a521e647b62..30ca875e400fa27e277ed7e608b96794
  import os
  import time
  from pathlib import Path
-@@ -265,6 +266,42 @@ def test_no_launch_catalog_is_written_without_an_alias(
+@@ -265,6 +266,217 @@ def test_no_launch_catalog_is_written_without_an_alias(
      assert len(calls) == (0 if model == "databricks-gpt-6-1-sol" else 1)
  
  
@@ -457,6 +718,181 @@ index 81b901e558e31991e071b71f4c237a521e647b62..30ca875e400fa27e277ed7e608b96794
 +    assert path is None
 +    assert list(tmp_path.iterdir()) == []
 +    assert [record.levelno for record in caplog.records] == [logging.DEBUG]
++
++
++_SERVED = ("system.ai.gpt-5-6-luna",)
++
++
++def _cached_launch(
++    codex_home: Path, scope: tuple[str, ...] = ("prod", "https://ws.example", "0.140.0")
++) -> Path | None:
++    codex_home.mkdir(exist_ok=True)
++    return write_launch_model_catalog(
++        codex_home,
++        "gpt-5.6-sol",
++        command=["/bin/codex", "-c", 'model_provider="gateway"'],
++        env={},
++        cwd=codex_home,
++        served_models=_SERVED,
++        cache_scope=scope,
++    )
++
++
++class _ProbeResult:
++    """A launch probe's output: the gateway lists only Sol, the bundled catalog has Luna too."""
++
++    stderr = "boom"
++
++    def __init__(self, argv: list[str], returncode: int = 0) -> None:
++        self.returncode = returncode
++        bundled = argv[-1] == "--bundled"
++        self.stdout = json.dumps(
++            _catalog() if bundled else {"models": [{"slug": "gpt-5.6-sol", "visibility": "list"}]}
++        )
++
++
++@pytest.fixture
++def launch_probes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
++    """Record each ``codex debug models`` launch probe; the cache lives under *tmp_path*."""
++    probes: list[list[str]] = []
++
++    def _run(argv: list[str], **kwargs: object) -> _ProbeResult:
++        del kwargs
++        probes.append(argv[3:])
++        return _ProbeResult(argv)
++
++    monkeypatch.setattr(codex_executor._proc, "run_isolated", _run)
++    monkeypatch.setattr(codex_executor, "_launch_probe_cache_dir", lambda: tmp_path / "cache")
++    return probes
++
++
++_BOTH_PROBES = [["debug", "models"], ["debug", "models", "--bundled"]]
++
++
++def test_a_second_profile_launch_reuses_the_cached_probes(
++    tmp_path: Path, launch_probes: list[list[str]]
++) -> None:
++    (tmp_path / "first").mkdir()
++    # A provider credential in the session config never reaches the cache.
++    (tmp_path / "first" / "config.toml").write_text(
++        '[model_providers.gateway]\nbase_url = "https://gw.example"\n'
++        'experimental_bearer_token = "secret-token"\n'
++    )
++    (tmp_path / "second").mkdir()
++    (tmp_path / "second" / "config.toml").write_text(
++        '[model_providers.gateway]\nbase_url = "https://gw.example"\n'
++        'experimental_bearer_token = "another-token"\n'
++    )
++
++    first = _cached_launch(tmp_path / "first")
++    second = _cached_launch(tmp_path / "second")
++
++    assert launch_probes == _BOTH_PROBES
++    assert first is not None and second is not None
++    assert first.read_text() == second.read_text()
++    cached = list((tmp_path / "cache").glob("*.json"))
++    assert len(cached) == 2
++    assert not any("token" in path.read_text() for path in cached)
++
++
++@pytest.mark.parametrize(
++    "change",
++    ["scope", "gateway"],
++)
++def test_a_launch_with_another_key_probes_again(
++    tmp_path: Path, launch_probes: list[list[str]], change: str
++) -> None:
++    _cached_launch(tmp_path / "first")
++    second = tmp_path / "second"
++    second.mkdir()
++    if change == "gateway":
++        (second / "config.toml").write_text(
++            '[model_providers.gateway]\nbase_url = "https://other-gw.example"\n'
++        )
++        _cached_launch(second)
++    else:
++        _cached_launch(second, scope=("staging", "https://ws.example", "0.140.0"))
++
++    assert launch_probes == _BOTH_PROBES * 2
++
++
++def test_an_expired_launch_probe_runs_again(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launch_probes: list[list[str]]
++) -> None:
++    now = time.time()
++    monkeypatch.setattr(codex_executor.time, "time", lambda: now)
++    _cached_launch(tmp_path / "home")
++    monkeypatch.setattr(
++        codex_executor.time,
++        "time",
++        lambda: now + codex_executor._LAUNCH_PROBE_CACHE_TTL_S + 1,
++    )
++    _cached_launch(tmp_path / "home")
++
++    assert launch_probes == _BOTH_PROBES * 2
++
++
++def test_a_failed_launch_probe_is_not_cached_as_a_success(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    probes: list[int] = []
++    returncodes = iter([1, 0, 0])
++
++    def _run(argv: list[str], **kwargs: object) -> _ProbeResult:
++        del kwargs
++        probes.append(next(returncodes))
++        return _ProbeResult(argv, probes[-1])
++
++    monkeypatch.setattr(codex_executor._proc, "run_isolated", _run)
++    monkeypatch.setattr(codex_executor, "_launch_probe_cache_dir", lambda: tmp_path / "cache")
++    now = time.time()
++    monkeypatch.setattr(codex_executor.time, "time", lambda: now)
++
++    assert _cached_launch(tmp_path / "home") is None
++    # Within the short failure window the failure is reused, not re-probed.
++    assert _cached_launch(tmp_path / "home") is None
++    assert probes == [1]
++
++    monkeypatch.setattr(
++        codex_executor.time,
++        "time",
++        lambda: now + codex_executor._LAUNCH_PROBE_FAILURE_TTL_S + 1,
++    )
++    assert _cached_launch(tmp_path / "home") is not None
++    assert probes == [1, 0, 0]
++
++
++def test_concurrent_profile_launches_share_one_probe(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    import threading
++
++    probes: list[list[str]] = []
++    entered = threading.Event()
++    release = threading.Event()
++
++    def _run(argv: list[str], **kwargs: object) -> _ProbeResult:
++        del kwargs
++        probes.append(argv[3:])
++        entered.set()
++        release.wait(timeout=10)
++        return _ProbeResult(argv)
++
++    monkeypatch.setattr(codex_executor._proc, "run_isolated", _run)
++    monkeypatch.setattr(codex_executor, "_launch_probe_cache_dir", lambda: tmp_path / "cache")
++    results: list[Path | None] = []
++
++    first = threading.Thread(target=lambda: results.append(_cached_launch(tmp_path / "first")))
++    first.start()
++    assert entered.wait(timeout=10)
++    second = threading.Thread(target=lambda: results.append(_cached_launch(tmp_path / "second")))
++    second.start()
++    release.set()
++    first.join(timeout=10)
++    second.join(timeout=10)
++
++    assert probes == _BOTH_PROBES
++    assert len(results) == 2 and all(result is not None for result in results)
 +
 +
  @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")

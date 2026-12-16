@@ -1,7 +1,7 @@
 # codex-workspace-model-catalog
 
 Needs: none
-Covers: 6400ddf1854eb3cf
+Covers: f257e69252c0e732
 
 A native Codex session on a Databricks profile offers, in its in-session model
 picker, the models its workspace serves. Codex took its model list from the
@@ -11,6 +11,8 @@ workspace's own listing. A session could therefore launch on a GPT model that
 its picker then left out, and switching back to GPT mid-session was not
 possible. The profile launch now adds each served model the gateway's list
 lacks to the session's Codex catalog, with Codex's own metadata for it.
+The two `codex debug models` probes this takes are cached on disk for 10
+minutes, so repeat launches skip about a second each.
 
 - **Turn on:** on by default for `codex-native` on the Databricks profile route.
 - **Docs:** `model-and-effort` in
@@ -25,10 +27,12 @@ lacks to the session's Codex catalog, with Codex's own metadata for it.
 - A failed `codex debug models` probe or catalog write leaves Codex on its own catalog, and the launch goes ahead; a probe that only served this extension logs one debug line.
 - Launches without a Databricks profile write the same launch catalog as before (only the alias for a Unity Catalog pin).
 - The workspace listing is read once per launch, for both the model pick and the catalog.
+- A profile launch's two `codex debug models` probes are cached in `~/.omnigent/cache/codex-launch-catalog/` for 10 minutes, keyed by profile, workspace host, Codex version and binary, launch overrides and the gateway URL; another key or an expired entry probes again.
+- A failed probe is never cached as a success (it is kept 60 seconds as a failure), concurrent launches with one key share one probe, and the cache holds only catalog rows, never a credential.
 
 ## Key code
 
-- `omnigent/inner/codex_executor.py`: `model_catalog_with_served_models`, `write_launch_model_catalog`
+- `omnigent/inner/codex_executor.py`: `model_catalog_with_served_models`, `write_launch_model_catalog`, `_cached_launch_probe`, `_launch_probe_cache_key`
 - `omnigent/harnesses/codex_native/app_server.py`: `_databricks_launch_materialization`, `_resolve_databricks_codex_model`, `build_codex_native_server`, `CodexNativeAppServer`
 
 ## Tests
@@ -37,3 +41,8 @@ lacks to the session's Codex catalog, with Codex's own metadata for it.
 - `tests/harnesses/codex_native/app_server/test_launch_config.py::test_build_codex_native_server_pins_profile_resolved_model`
 - `tests/harnesses/codex_native/app_server/test_launch_config.py::test_start_launches_a_unity_catalog_pin_with_its_launch_catalog`
 - `tests/inner/test_codex_model_catalog.py::test_a_failed_served_model_probe_keeps_codex_on_its_own_catalog`
+- `tests/inner/test_codex_model_catalog.py::test_a_second_profile_launch_reuses_the_cached_probes`
+- `tests/inner/test_codex_model_catalog.py::test_a_launch_with_another_key_probes_again`
+- `tests/inner/test_codex_model_catalog.py::test_an_expired_launch_probe_runs_again`
+- `tests/inner/test_codex_model_catalog.py::test_a_failed_launch_probe_is_not_cached_as_a_success`
+- `tests/inner/test_codex_model_catalog.py::test_concurrent_profile_launches_share_one_probe`
