@@ -43,7 +43,8 @@ well (omnigent/server/child_status_relay.py): a forwarder's edges as they
 arrive, a terminal one with its outcome decided by the server's sub-agent
 return rule (the parent's runner does not host the pane and cannot tell a
 Claude lull from a turn end); from the child runner's stream, a busy edge
-once per turn (a Claude pane's start comes only from there) and the end
+once per message (a Claude pane's start comes only from there, and
+the pane need not report idle between messages) and the end
 of a turn the runner runs itself, with that turn's own output; and the
 outcomes the server settles, a confirmed stop and a boot failure. The
 parent's runner answers for delivery of a forwarded end, so the forwarder
@@ -94,8 +95,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  omnigent/runner/app.py                        |   8 +-
  omnigent/runner/child_account.py              | 130 ++++++
  omnigent/runner/tool_dispatch.py              | 204 ++++++++-
- omnigent/server/child_status_relay.py         | 402 ++++++++++++++++++
- .../server/routes/_sessions/orchestration.py  | 165 ++++++-
+ omnigent/server/child_status_relay.py         | 411 ++++++++++++++++++
+ .../server/routes/_sessions/orchestration.py  | 166 ++++++-
  .../server/routes/sessions/routes_events.py   |  30 ++
  omnigent/server/schemas.py                    |   3 +-
  omnigent/tools/builtins/list_models.py        |  41 +-
@@ -107,9 +108,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../integration/test_session_host_launch.py   | 130 ++++++
  .../test_native_smart_routing_create.py       |  84 ++++
  .../test_subagent_status_forward_recovery.py  |  33 ++
- tests/server/test_child_status_relay.py       | 325 ++++++++++++++
+ tests/server/test_child_status_relay.py       | 329 ++++++++++++++
  tests/tools/builtins/test_list_models.py      |  42 ++
- 21 files changed, 2276 insertions(+), 42 deletions(-)
+ 21 files changed, 2290 insertions(+), 42 deletions(-)
  create mode 100644 omnigent/runner/child_account.py
  create mode 100644 omnigent/server/child_status_relay.py
  create mode 100644 tests/server/test_child_status_relay.py
@@ -651,10 +652,10 @@ index 66be53a674e8f649bee9dcbe7c0afe679d815193..e426d37db78fa738b7bb9d6ca757f1f2
      *,
 diff --git a/omnigent/server/child_status_relay.py b/omnigent/server/child_status_relay.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..7f8f56b29a5371a7d05cfe7464b12c72503ed338
+index 0000000000000000000000000000000000000000..7cb47db283ee1e126860333e7d78cb06b7953122
 --- /dev/null
 +++ b/omnigent/server/child_status_relay.py
-@@ -0,0 +1,402 @@
+@@ -0,0 +1,411 @@
 +"""Relay the status of a child on another account to its parent's runner.
 +
 +A ``sys_session_create`` child started on another account runs in its own
@@ -968,6 +969,15 @@ index 0000000000000000000000000000000000000000..7f8f56b29a5371a7d05cfe7464b12c72
 +        # The busy status last relayed, so a pane's repeated busy edges post once.
 +        self._relayed_busy: str | None = None
 +
++    def on_turn_start(self) -> None:
++        """Note that the child's runner started a response for a new message.
++
++        Each message is a new dispatch in the parent's runner, which needs its own
++        start. A Claude pane need not report idle between turns (its turn end
++        comes from the forwarder), so the next busy edge is relayed again.
++        """
++        self._relayed_busy = None
++
 +    async def on_status(
 +        self,
 +        event: dict[str, Any],
@@ -1058,7 +1068,7 @@ index 0000000000000000000000000000000000000000..7f8f56b29a5371a7d05cfe7464b12c72
 +            data, data["status"], child.id, self._store
 +        )
 diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
-index ffbfff99843f1bff689f585bc97fb0c408eee59b..d9236aac85e512b227e8b4cd3b65f59b2df0fd30 100644
+index ffbfff99843f1bff689f585bc97fb0c408eee59b..a4f002efc99a2fc4deed32fa4bf43f099a2fff07 100644
 --- a/omnigent/server/routes/_sessions/orchestration.py
 +++ b/omnigent/server/routes/_sessions/orchestration.py
 @@ -181,6 +181,7 @@ from omnigent.server.bundles import (
@@ -1231,7 +1241,15 @@ index ffbfff99843f1bff689f585bc97fb0c408eee59b..d9236aac85e512b227e8b4cd3b65f59b
                          if status in {"idle", "failed"} and pending_subagent_return_id is not None:
                              await record_subagent_activity(
                                  session_id,
-@@ -13356,16 +13405,87 @@ def _ungatewayed_native_harnesses(host: Host | None, harnesses: Sequence[str]) -
+@@ -11921,6 +11970,7 @@ async def _relay_runner_stream_once(
+                     if evt_type == "response.in_progress":
+                         _turn_start_s = time.monotonic()
+                         pending_subagent_return_id = None
++                        status_relay.on_turn_start()
+                         resp_obj = event.get("response", {})
+                         _rid = resp_obj.get("id")
+                         if isinstance(_rid, str) and _rid:
+@@ -13356,16 +13406,87 @@ def _ungatewayed_native_harnesses(host: Host | None, harnesses: Sequence[str]) -
      return not_gateway_backed(reported_gateway_inference(host), harnesses)
  
  
@@ -1321,7 +1339,7 @@ index ffbfff99843f1bff689f585bc97fb0c408eee59b..d9236aac85e512b227e8b4cd3b65f59b
  def _oss_routing_available(caps: Any = None) -> bool:  # type: ignore[explicit-any]
      """Whether the built-in judge can answer for a harness off the gateway.
  
-@@ -13461,10 +13581,15 @@ async def _spawn_gateway_backed(
+@@ -13461,10 +13582,15 @@ async def _spawn_gateway_backed(
      :param request: Used to reach the app's host store.
      :param conv: The parent session row.
      :param harnesses: Every harness family the spawn may land on.
@@ -1339,7 +1357,7 @@ index ffbfff99843f1bff689f585bc97fb0c408eee59b..d9236aac85e512b227e8b4cd3b65f59b
  
  
  def _harness_labels(harnesses: Sequence[str]) -> str:
-@@ -13757,6 +13882,10 @@ def _fixed_native_routing_harness(
+@@ -13757,6 +13883,10 @@ def _fixed_native_routing_harness(
      # A client-pinned model wins over the router, exactly as it does per turn.
      if body.model_override is not None:
          return None
@@ -1350,7 +1368,7 @@ index ffbfff99843f1bff689f585bc97fb0c408eee59b..d9236aac85e512b227e8b4cd3b65f59b
      harness = _create_resolved_harness(agent, body.harness_override, agent_cache)
      return harness if harness in AUTO_NATIVE_ROUTING_HARNESSES else None
  
-@@ -14463,7 +14592,15 @@ async def _create_session_from_existing_agent(
+@@ -14463,7 +14593,15 @@ async def _create_session_from_existing_agent(
      _native_routed_model: str | None = None
      _native_routing_verdict: dict[str, Any] | None = None
      _native_routing_error: str | None = None
@@ -1367,7 +1385,7 @@ index ffbfff99843f1bff689f585bc97fb0c408eee59b..d9236aac85e512b227e8b4cd3b65f59b
          (
              _routed_agent_name,
              _native_routed_model,
-@@ -14869,7 +15006,9 @@ async def _create_session_from_existing_agent(
+@@ -14869,7 +15007,9 @@ async def _create_session_from_existing_agent(
          if continuation is not None and has_level_cap(continuation.labels)
          else None
      )
@@ -2556,10 +2574,10 @@ index b4b455ff3a98d45d7c8e2a98ca1abfa0e2cda13f..053d0080821316991702b0e7a83a373f
  ) -> None:
 diff --git a/tests/server/test_child_status_relay.py b/tests/server/test_child_status_relay.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..e7f9ee88e157acf0ad6fe55ff8b51da6aae13934
+index 0000000000000000000000000000000000000000..41356072fcb0dcefbc2164bf20cb47c0b1b2b5e5
 --- /dev/null
 +++ b/tests/server/test_child_status_relay.py
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,329 @@
 +"""Which status edges of a child on another account reach its parent's runner."""
 +
 +from __future__ import annotations
@@ -2775,7 +2793,7 @@ index 0000000000000000000000000000000000000000..e7f9ee88e157acf0ad6fe55ff8b51da6
 +
 +
 +async def test_a_pane_start_is_relayed_once_per_turn(monkeypatch: pytest.MonkeyPatch) -> None:
-+    """A Claude pane reports busy repeatedly; the parent needs one start per turn."""
++    """A Claude pane reports busy repeatedly; the parent needs one start per message."""
 +    parent = _row("conv_parent", runner_id="runner_parent")
 +    child = _row(
 +        "conv_child",
@@ -2808,8 +2826,12 @@ index 0000000000000000000000000000000000000000..e7f9ee88e157acf0ad6fe55ff8b51da6
 +
 +        for status in ("running", "running", "idle", "running"):
 +            await relay.on_status({"status": status}, turn_end=None, response_id=None)
++        # The next message's turn, with no idle edge from the pane in between.
++        relay.on_turn_start()
++        for status in ("running", "running"):
++            await relay.on_status({"status": status}, turn_end=None, response_id=None)
 +
-+    assert posted == [{"status": "running"}, {"status": "running"}]
++    assert posted == [{"status": "running"}] * 3
 +
 +
 +async def test_an_outcome_the_parent_did_not_take_is_retried(
