@@ -1,7 +1,7 @@
 # automation-compact-window
 
 Needs: side-schemas
-Covers: f229d099ed35f6e2
+Covers: 34c54aab896dc387
 
 An automation can cap the context at which Claude Code auto-compacts in the
 sessions it runs: `compact_window_tokens` (100,000 to 10,000,000; blank keeps
@@ -23,6 +23,7 @@ store, not in a main-chain column.
 - A task with a window gives every new run session, and every session a run starts, the label `omnigent.claude.compact_window_tokens`; a task without one gives none.
 - An automation run brings a continued session's label up to date (set, change or clear) before sending its prompt; reminders and timers leave it alone.
 - claude-native launches Claude Code with `autoCompactWindow` in its `--settings` when the session has the label.
+- On a Factory role session that also has the label, the automation's window replaces the role's in Claude Code's environment (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`), so both carry one value.
 - claude-sdk sets `autoCompactWindow` in the client's settings, relaunches with history when the window changes or clears, and keeps the client when a turn carries no window.
 - PATCH with `compact_window_tokens: null` clears it; values outside 100,000 to 10,000,000, strings, floats and booleans are refused with 422.
 - The main `scheduled_tasks` table and Alembic chain don't change; the window commits in the same transaction as the task write that sets it.
@@ -55,4 +56,5 @@ store, not in a main-chain column.
 - `tests/server/scheduled/test_fire.py::test_continue_gives_the_session_the_current_compaction_window`
 - `tests/inner/test_claude_sdk_executor.py::test_compact_window_changes_rebuild_client_with_the_setting`
 - `tests/runner/test_app_claude_native_launch_args.py::test_claude_launch_metadata_reads_the_compaction_window`
+- `tests/runner/test_app_sessions_native_terminals_autocreate.py::test_an_automation_window_wins_over_the_role_window`
 - `web/src/components/scheduled/AutomationCompactWindowField.test.tsx`

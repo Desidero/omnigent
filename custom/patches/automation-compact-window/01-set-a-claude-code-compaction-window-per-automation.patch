@@ -36,7 +36,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  omnigent/inner/open_responses_sdk.py          |  3 +
  omnigent/policies/builtins/safety.py          |  1 +
  omnigent/runner/app.py                        |  4 +
- omnigent/runner/native/orchestration.py       |  7 ++
+ omnigent/runner/native/orchestration.py       | 11 +++
  omnigent/runner/tool_dispatch.py              |  2 +
  .../runtime/harnesses/_executor_adapter.py    | 10 +++
  .../server/routes/_sessions/orchestration.py  | 16 ++++
@@ -55,6 +55,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  tests/inner/test_databricks_executor.py       |  3 +
  tests/inner/test_open_responses_sdk.py        |  5 +-
  .../test_app_claude_native_launch_args.py     | 39 ++++++++++
+ ...pp_sessions_native_terminals_autocreate.py | 23 ++++++
  ...t_app_sessions_native_workflow_messages.py | 45 ++++++++++++
  .../test_scheduled_task_tool_dispatch.py      | 10 ++-
  .../harnesses/test_executor_adapter.py        | 50 +++++++++++++
@@ -71,7 +72,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  web/src/lib/scheduledTasksApi.test.ts         | 33 +++++++++
  web/src/lib/scheduledTasksApi.ts              | 16 ++++
  web/src/pages/TaskDetailPage.tsx              |  7 ++
- 47 files changed, 1128 insertions(+), 25 deletions(-)
+ 48 files changed, 1155 insertions(+), 25 deletions(-)
  create mode 100644 omnigent/claude_compact_window.py
  create mode 100644 omnigent/db/migrations/versions/93ed3cb727b5_add_scheduled_task_compact_window.py
  create mode 100644 tests/test_claude_compact_window.py
@@ -597,7 +598,7 @@ index d8377e6ce5f206cd98c3c6c6273bc603241be2b6..3e2f6dbdfebd4a4de3c95235043b7db4
          # the session's remembered one — then deliver only what this harness can
          # accept. The persisted effort is validated at create against the union
 diff --git a/omnigent/runner/native/orchestration.py b/omnigent/runner/native/orchestration.py
-index 036cf64240a43edaf2b964c2e4d866582518d202..655668d8368c84cb65a562961b548a4d7fb15360 100644
+index 036cf64240a43edaf2b964c2e4d866582518d202..d58612ac4a12aac98b84667d35293868fc814f9b 100644
 --- a/omnigent/runner/native/orchestration.py
 +++ b/omnigent/runner/native/orchestration.py
 @@ -9740,12 +9740,15 @@ class _ClaudeSessionLaunchMetadata:
@@ -640,7 +641,18 @@ index 036cf64240a43edaf2b964c2e4d866582518d202..655668d8368c84cb65a562961b548a4d
      )
      from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
  
-@@ -10889,6 +10895,7 @@ async def _auto_create_claude_terminal(
+@@ -10862,6 +10868,10 @@ async def _auto_create_claude_terminal(
+         requested_window=auto_compact_window,
+         requested_off=auto_compact_disabled,
+     )
++    # An automation's window on a role session it continues wins over the role's, so
++    # Claude Code gets one window through both its settings and its environment.
++    if claude_window is not None and launch_metadata.compact_window is not None:
++        claude_window = launch_metadata.compact_window
+     claude_args = augment_claude_args(
+         base_claude_args,
+         active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
+@@ -10889,6 +10899,7 @@ async def _auto_create_claude_terminal(
          # The route-turn hook is registered only when this session can
          # actually route; otherwise every submit would pay its round trip.
          turn_routing=_claude_turn_router is not None,
@@ -1422,6 +1434,40 @@ index 81a2ec306aebbfe6608ca53681e60892a4d63c15..efaa8598fe7cbb0f006feffbcf4f8e74
  @pytest.mark.parametrize("labels", [None, {}, {"ordinary": "1"}, "invalid"])
  def test_ordinary_launch_args_do_not_import_factory(
      monkeypatch: pytest.MonkeyPatch, labels: object
+diff --git a/tests/runner/test_app_sessions_native_terminals_autocreate.py b/tests/runner/test_app_sessions_native_terminals_autocreate.py
+index 21cc09be7078625332aa7ce9fa206ffdfdd96a36..9a9c272a8689fcd1837ca107d4518e4947f5f92f 100644
+--- a/tests/runner/test_app_sessions_native_terminals_autocreate.py
++++ b/tests/runner/test_app_sessions_native_terminals_autocreate.py
+@@ -8954,6 +8954,29 @@ async def test_a_window_request_wins_over_the_stored_window_from_one_read(
+     assert reads == 1
+ 
+ 
++@pytest.mark.asyncio
++async def test_an_automation_window_wins_over_the_role_window(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """A role session an automation continues gets the automation's window in its env too."""
++    from omnigent.stores.conversation_store import (
++        AUTO_COMPACT_WINDOW_LABEL_KEY,
++        CLAUDE_COMPACT_WINDOW_LABEL_KEY,
++        PROJECT_IDENTITY_LABEL_KEY,
++    )
++
++    env, _reads = await _claude_launch_with_request(
++        tmp_path,
++        monkeypatch,
++        labels={
++            PROJECT_IDENTITY_LABEL_KEY: "role-id",
++            AUTO_COMPACT_WINDOW_LABEL_KEY: "250000",
++            CLAUDE_COMPACT_WINDOW_LABEL_KEY: "300000",
++        },
++    )
++    assert env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "300000"
++
++
+ @pytest.mark.asyncio
+ async def test_a_failed_session_read_launches_without_a_window(
+     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 diff --git a/tests/runner/test_app_sessions_native_workflow_messages.py b/tests/runner/test_app_sessions_native_workflow_messages.py
 index 407a79d21b2b1e5e7f3dd7c97310dd8cc14b5aa7..46a40bddc97a68d702d4c458cca2084090a25dcf 100644
 --- a/tests/runner/test_app_sessions_native_workflow_messages.py
