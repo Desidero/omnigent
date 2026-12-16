@@ -1,7 +1,7 @@
 # subscription-accounts
 
 Needs: claude-config-dir
-Covers: f9f983083a9a8e1b
+Covers: e66a7b15b7e319d1
 
 Several Claude or Codex subscription accounts on one host: pick the account a
 new session runs on, give a project a default account, switch a running Claude

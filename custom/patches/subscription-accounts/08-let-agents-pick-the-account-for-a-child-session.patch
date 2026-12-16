@@ -95,7 +95,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  omnigent/runner/app.py                        |   8 +-
  omnigent/runner/child_account.py              | 130 ++++++
  omnigent/runner/tool_dispatch.py              | 204 ++++++++-
- omnigent/server/child_status_relay.py         | 413 ++++++++++++++++++
+ omnigent/server/child_status_relay.py         | 414 ++++++++++++++++++
  .../server/routes/_sessions/orchestration.py  | 166 ++++++-
  .../server/routes/sessions/routes_events.py   |  30 ++
  omnigent/server/schemas.py                    |   3 +-
@@ -108,9 +108,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../integration/test_session_host_launch.py   | 130 ++++++
  .../test_native_smart_routing_create.py       |  84 ++++
  .../test_subagent_status_forward_recovery.py  |  33 ++
- tests/server/test_child_status_relay.py       | 332 ++++++++++++++
+ tests/server/test_child_status_relay.py       | 333 ++++++++++++++
  tests/tools/builtins/test_list_models.py      |  42 ++
- 21 files changed, 2295 insertions(+), 42 deletions(-)
+ 21 files changed, 2297 insertions(+), 42 deletions(-)
  create mode 100644 omnigent/runner/child_account.py
  create mode 100644 omnigent/server/child_status_relay.py
  create mode 100644 tests/server/test_child_status_relay.py
@@ -652,10 +652,10 @@ index af9b44ebe3ec8f76c996bf62732e1cca6a086abf..0566eaa3a19b71894879300cc9583d22
      *,
 diff --git a/omnigent/server/child_status_relay.py b/omnigent/server/child_status_relay.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..9ec40944bce0498947693211a6c803d0384c5873
+index 0000000000000000000000000000000000000000..d80a11984e7041243f099bfff32a5a065d81f488
 --- /dev/null
 +++ b/omnigent/server/child_status_relay.py
-@@ -0,0 +1,413 @@
+@@ -0,0 +1,414 @@
 +"""Relay the status of a child on another account to its parent's runner.
 +
 +A ``sys_session_create`` child started on another account runs in its own
@@ -872,7 +872,8 @@ index 0000000000000000000000000000000000000000..9ec40944bce0498947693211a6c803d0
 +
 +
 +def _delivered(result: _RunnerForwardResult | None) -> bool:
-+    return result is not None and result.status_code < 500
++    # Only a success counts: a refused edge (a 429 or another 4xx) is sent again.
++    return result is not None and result.status_code < 400
 +
 +
 +async def relay_outcome_to_parent(
@@ -2576,10 +2577,10 @@ index b4b455ff3a98d45d7c8e2a98ca1abfa0e2cda13f..053d0080821316991702b0e7a83a373f
  ) -> None:
 diff --git a/tests/server/test_child_status_relay.py b/tests/server/test_child_status_relay.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..fb9209cce79c7e31b45e32f369bd9c0a7340bd9f
+index 0000000000000000000000000000000000000000..e0119a9ff82ca760b278874b937cd235fde04ea6
 --- /dev/null
 +++ b/tests/server/test_child_status_relay.py
-@@ -0,0 +1,332 @@
+@@ -0,0 +1,333 @@
 +"""Which status edges of a child on another account reach its parent's runner."""
 +
 +from __future__ import annotations
@@ -2839,10 +2840,11 @@ index 0000000000000000000000000000000000000000..fb9209cce79c7e31b45e32f369bd9c0a
 +    assert posted == [{"status": "running"}] * 3
 +
 +
++@pytest.mark.parametrize("refusal", [503, 429])
 +async def test_an_outcome_the_parent_did_not_take_is_retried(
-+    monkeypatch: pytest.MonkeyPatch,
++    monkeypatch: pytest.MonkeyPatch, refusal: int
 +) -> None:
-+    """A parent's runner that is briefly away still gets the child's stop."""
++    """A parent's runner that is briefly away or busy still gets the child's stop."""
 +    parent = _row("conv_parent", runner_id="runner_parent")
 +    child = _row(
 +        "conv_child",
@@ -2850,7 +2852,7 @@ index 0000000000000000000000000000000000000000..fb9209cce79c7e31b45e32f369bd9c0a
 +        provider_override="claude-max2",
 +        runner_id="runner_child",
 +    )
-+    answers = [503, 204]
++    answers = [refusal, 204]
 +    posted: list[dict[str, Any]] = []
 +
 +    def _runner(request: httpx.Request) -> httpx.Response:
