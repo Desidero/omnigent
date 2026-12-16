@@ -28,13 +28,13 @@ take precedence over the profile.
 - `profile` is required for `databricks_profile` and rejected for every other `auth`.
 - The catalog reports the service `not_needed` and `connected: true` without reading the credential store or minting; a pasted token is refused.
 - Startup fails unless the server is single-user (header auth with `OMNIGENT_LOCAL_SINGLE_USER`), whatever `allowed_users` says; it also fails without the Databricks SDK.
-- Only the reserved `local` user (no identity header) sees or calls the service (`McpService.permits`), whatever `allowed_users` says.
+- Only the reserved `local` user (no identity header) sees or calls the service (`permits`), whatever `allowed_users` says.
 - `allowed_users` and the tool allowlist are checked before a token is minted.
 - A failed mint returns a fixed message naming `databricks auth login --profile <name>`; SDK error text is neither returned nor logged.
 
 ## Key code
 
-- `omnigent/server/mcp_registry.py`: `McpService`, `McpService.permits`, `_profile_token`, `account_status`, `_check_profile_services`
+- `omnigent/server/mcp_registry.py`: `McpService`, `permits`, `_profile_token`, `account_status`, `_check_profile_services`
 
 ## Tests
 
