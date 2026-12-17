@@ -26,8 +26,10 @@
 #        waits      it needs a stale series
 #      Glue follows its two series: its patches are moved, a join the pair no
 #      longer needs is taken off, and glue with nothing left is removed;
-#   3. when nothing is stale: check.sh, commit custom/ as "Refresh the series
-#      onto upstream <sha>", and check-tree.sh.
+#   3. when nothing is stale: check.sh on the whole build and on each set
+#      (custom/sets/*.txt), as CI does, so a join that only one set builds
+#      (or that stops a module compiling) fails here; commit custom/ as
+#      "Refresh the series onto upstream <sha>", and check-tree.sh.
 # A stale series does not hold up the others. Finish it by hand (the commands
 # are printed), or park it, then run --continue:
 #   --park S   move series S to custom/parked/S/ as it is, with "Base: <old
@@ -143,8 +145,12 @@ if ! "${lib[@]}" refresh --repo "$top" --from "$source_commit" "${checks[@]}"; t
   exit 1
 fi
 
-# 3. Check, commit, then confirm the branch is still upstream plus custom/ only.
+# 3. Check (the whole build, then each set), commit, then confirm the branch is still upstream plus custom/ only.
 "$here/scripts/check.sh" --repo "$top"
+for set_file in "$here"/sets/*.txt; do
+  [[ -e "$set_file" ]] || continue
+  "$here/scripts/check.sh" --repo "$top" --set "$(basename "$set_file" .txt)"
+done
 g add -A -- custom
 g commit --quiet --no-verify -m "Refresh the series onto upstream ${new_base:0:12}" \
   -m "Moved each series from ${old_base:0:12} onto its new foundation with custom/scripts/refresh.sh."

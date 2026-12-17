@@ -49,7 +49,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  omnigent/inner/codex_executor.py              |  22 +++-
  omnigent/inner/pi_executor.py                 |  26 +++-
  omnigent/runner/app.py                        |  61 ++++++++++
- omnigent/runner/native/orchestration.py       |  17 ++-
+ omnigent/runner/native/orchestration.py       |  13 +-
  tests/cli/test_host_daemon_env.py             |   1 +
  .../app_server/test_launch_config.py          |  28 +++++
  tests/inner/test_claude_sdk_executor.py       |  25 ++++
@@ -60,7 +60,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../runner/test_codex_native_launch_config.py |   2 +
  tests/runner/test_runner_dispatch.py          |  45 +++++++
  tests/test_databricks_ai_gateway.py           | 106 ++++++++++++++++
- 21 files changed, 629 insertions(+), 23 deletions(-)
+ 21 files changed, 625 insertions(+), 23 deletions(-)
 
 diff --git a/docs/databricks.md b/docs/databricks.md
 index d234a1a3beb85d48a13a787ec544202db04c68b4..8091d70713e96e789cd92e599a4e0f890ac62697 100644
@@ -639,7 +639,7 @@ index dbcd8d4f10b582e6aba740b2ef94fb4f4c4fac75..74a329a202a24a7352b2e0832e3ab20f
  
  
 diff --git a/omnigent/runner/native/orchestration.py b/omnigent/runner/native/orchestration.py
-index c4b06dd1eb4f660c107f2d9f07188605e8b257e9..e22bc26cd66565423df30e66f16cfc8dbc0437c5 100644
+index c4b06dd1eb4f660c107f2d9f07188605e8b257e9..3cb7fd436375306ef1aa6e01492bb162f601adfb 100644
 --- a/omnigent/runner/native/orchestration.py
 +++ b/omnigent/runner/native/orchestration.py
 @@ -834,6 +834,7 @@ class _CodexNativeLaunchConfig:
@@ -678,32 +678,7 @@ index c4b06dd1eb4f660c107f2d9f07188605e8b257e9..e22bc26cd66565423df30e66f16cfc8d
          # Codex can show project-trust and legacy-model migration prompts before
          # creating a thread. This TUI runs detached for the web UI, so persist
          # the runner-owned acknowledgements in the private session config.
-@@ -9874,6 +9882,8 @@ class _ClaudeSessionLaunchMetadata:
-     fork_carry_history: bool = False
-     #: The session's own recorded cost, which a cold resume restores into Claude.
-     resume_cost_usd: float | None = None
-+    #: The session's labels, for the Unity Gateway request tags.
-+    labels: Mapping[str, str] = dataclasses.field(default_factory=dict)
-     #: Both routing fields come from ``routing_class_from_snapshot``, so an
-     #: auto-harness session always reads as routing-enabled too. Deriving them
-     #: separately was the bug: a sub-agent child of a routed parent carries the
-@@ -9930,6 +9940,7 @@ def _claude_launch_metadata_from_envelope(
-         resume_cost_usd=snapshot.own_cost_usd,
-         has_parent=bool(snapshot.parent_session_id),
-         side_chat=snapshot.labels.get(SIDE_CHAT_LABEL_KEY) == "1",
-+        labels=dict(snapshot.labels),
-     )
- 
- 
-@@ -10002,6 +10013,7 @@ async def _load_legacy_claude_launch_metadata(
-         resume_cost_usd=_claude_resume_cost_from_snapshot(snapshot),
-         has_parent=bool(snapshot.get("parent_session_id")),
-         side_chat=labels.get(SIDE_CHAT_LABEL_KEY) == "1",
-+        labels={str(key): str(value) for key, value in labels.items()},
-     )
-     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
- 
-@@ -10318,6 +10330,7 @@ async def _auto_create_claude_terminal(
+@@ -10318,6 +10326,7 @@ async def _auto_create_claude_terminal(
      from omnigent.harnesses.claude_native.main import (
          _serves_canonical_anthropic_ids,
          build_native_claude_terminal_env,
@@ -711,13 +686,13 @@ index c4b06dd1eb4f660c107f2d9f07188605e8b257e9..e22bc26cd66565423df30e66f16cfc8d
          claude_config_with_launch_model_pinned,
          claude_config_with_routed_arms_pinned,
          resolve_claude_native_model_selection,
-@@ -11094,7 +11107,9 @@ async def _auto_create_claude_terminal(
+@@ -11094,7 +11103,9 @@ async def _auto_create_claude_terminal(
          # MCP schemas are loaded on demand.
          {
              **build_native_claude_terminal_env(
 -                claude_config,
 +                claude_config_with_gateway_request_tags(
-+                    claude_config, session_id=session_id, labels=launch_metadata.labels
++                    claude_config, session_id=session_id, labels=claude_labels
 +                ),
                  client_surface=resource_registry.client_surface(session_id),
                  auto_compact_window=claude_window,

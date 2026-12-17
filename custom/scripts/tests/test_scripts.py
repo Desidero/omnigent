@@ -435,6 +435,35 @@ class Notes(unittest.TestCase):
             self.assertNotEqual(self.lib.covers_hash([patch]), first)
 
 
+class CompileCheck(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, str(SCRIPTS))
+        import serieslib
+
+        self.lib = serieslib
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tree = Path(self.tmp.name)
+
+    def tearDown(self):
+        sys.path.remove(str(SCRIPTS))
+        self.tmp.cleanup()
+
+    def test_compile_needs_a_python_that_meets_the_tree_floor(self):
+        (self.tree / "ok.py").write_text("x = 1\n")
+        (self.tree / "pyproject.toml").write_text('[project]\nrequires-python = ">=99.0"\n')
+        [problem] = self.lib.compile_problems(self.tree, ["ok.py"])
+        self.assertIn("older than the tree's requires-python >=99.0", problem)
+        (self.tree / "pyproject.toml").write_text('[project]\nrequires-python = ">=3.0"\n')
+        self.assertEqual(self.lib.compile_problems(self.tree, ["ok.py"]), [])
+
+    def test_compile_names_each_broken_file(self):
+        (self.tree / "bad.py").write_text("def f():\n    pass\nreturn 1\n")
+        (self.tree / "nul.py").write_bytes(b"x = 1\0\n")
+        self.assertEqual(self.lib.compile_problems(self.tree, ["bad.py", "nul.py"])[0],
+                         "bad.py:3: 'return' outside function")
+        self.assertTrue(self.lib.compile_problems(self.tree, ["nul.py"])[0].startswith("nul.py:"))
+
+
 class BuildSets(unittest.TestCase):
     """The engine, build-custom.sh, export.sh, check.sh and select-tests.py on a small real series.
 
@@ -665,6 +694,20 @@ class BuildSets(unittest.TestCase):
         result = self.script("check.sh")
         self.assertEqual(result.returncode, 1)
         self.assertIn("c/01-gamma-change.patch is not cut from its foundation", result.stderr)
+
+    def test_check_compiles_the_changed_python(self):
+        # ast.parse takes both files; the compiler rejects the first, the second is the silent twin.
+        self.series("work/d", self.base, "delta change\n\nDocs: none (test)", {
+            "omnigent/delta.py": "def tag(**labels):\n    return labels\n\n\ntag(team=1, team=2)\n",
+            "omnigent/epsilon.py": "class Launch:\n    labels: dict\n    effort: str\n    labels: dict\n",
+        })
+        self.export("d", "work/d")
+        self.fill_notes()
+        result = self.script("check.sh")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Python does not compile: omnigent/delta.py:5: keyword argument repeated: team", result.stderr)
+        self.assertIn("Python does not compile: omnigent/epsilon.py:4: class Launch declares labels again "
+                      "(first at line 2)", result.stderr)
 
     def add_row_series(self, name: str, row: str) -> None:
         table = f"| name |\n| --- |\n| first |\n| {row} |\n| last |\n"

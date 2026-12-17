@@ -221,7 +221,10 @@ scripts default to the clone they are checked out in; `--repo` or
    (`serieslib.py lint`: layout, notes, the [docs rule](#docs-rule), needs,
    sets), applies every series exactly on its foundation, builds the whole in
    both tie orders, and runs a quick sanity check on the built tree (no
-   conflict markers, changed Python and JSON parse). `--custom
+   conflict markers, changed JSON parses, changed Python byte-compiles and
+   declares no class field twice; `ast.parse` alone let a keyword argument
+   given twice through, from a series and upstream adding the same one).
+   It needs a `python3` that meets the tree's `requires-python`. `--custom
    <ref>` also requires the build to have exactly `<ref>`'s tree, for a
    change that must not alter the result. After committing,
    `custom/scripts/check-tree.sh` confirms the [tree rule](#the-tree-rule).
@@ -279,7 +282,8 @@ every series onto its new foundation separately, in build order
 A stale series does not hold up the others. Glue follows its two series: its
 patches are moved, a join the pair no longer needs is taken off, and glue
 with nothing left is removed. When nothing is stale the script runs
-`check.sh`, commits `custom/`, and runs `check-tree.sh`; review the notes of
+`check.sh` on the whole build and on each set, commits `custom/`, and runs
+`check-tree.sh`; review the notes of
 the series that changed (a dropped patch moves `Covers:`). The pull request
 moves `BASE`, so CI runs the tests of every patch.
 
