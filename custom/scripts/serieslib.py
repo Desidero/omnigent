@@ -50,6 +50,8 @@ release notes, tracker) imports this module or runs it:
                                                   landed, conflict, waits (exit 1 on the last two)
   serieslib.py park [--from C] <series>...        move series to custom/parked/, out of the build
   serieslib.py covers [--write] [<series>...]     the hash a note's "Covers:" line holds
+  serieslib.py compile <tree> <path>...           byte-compile those Python files of a built tree
+                                                  and name a class that declares a field twice
   serieslib.py json [--names a,b]                 [{name, needs, patches: [{file, subject, patch_id}]}]
 
 --needs also takes every series a chosen one needs, recursively. --only (which
@@ -62,6 +64,7 @@ Stdlib only; runs with any python >= 3.11 and git >= 2.40 (merge-tree --merge-ba
 from __future__ import annotations
 
 import argparse
+import ast
 import email
 import email.policy
 import hashlib
@@ -1503,6 +1506,64 @@ def park(custom: Path, repo: Path, names: list[str], source: str) -> list[str]:
 # ---------------------------------------------------------------- command line
 
 
+def _requires_python(tree: Path) -> tuple[int, int] | None:
+    """The ``>=X.Y`` floor of the tree's pyproject.toml, or None when it names none."""
+    try:
+        text = (tree / "pyproject.toml").read_text()
+    except OSError:
+        return None
+    found = re.search(r'^requires-python\s*=\s*">=\s*(\d+)\.(\d+)', text, re.M)
+    return (int(found.group(1)), int(found.group(2))) if found else None
+
+
+def compile_problems(tree: Path, paths: list[str]) -> list[str]:
+    """Byte-compile Python files of a built tree, as an import would; nothing is written.
+
+    ast.parse accepts code the compiler rejects, such as a keyword argument
+    given twice: two series (or a series and upstream) that add the same
+    keyword to one call apply cleanly and still ship a module that cannot be
+    imported. A class that declares the same field twice is the silent form of
+    that join, so it is named too.
+
+    :param tree: The built tree, e.g. a build-custom.sh --worktree.
+    :param paths: Python files relative to *tree*, e.g. ["omnigent/cli.py"].
+    :returns: One line per problem, "<path>:<line>: <error>"; empty when all compile.
+    """
+    floor = _requires_python(tree)
+    if floor is not None and sys.version_info[:2] < floor:
+        return [
+            f"python {sys.version_info[0]}.{sys.version_info[1]} is older than the tree's "
+            f"requires-python >={floor[0]}.{floor[1]}; run the check with a newer python3"
+        ]
+    problems = []
+    for path in paths:
+        source = (tree / path).read_bytes()
+        try:
+            module = compile(source, path, "exec", flags=ast.PyCF_ONLY_AST, dont_inherit=True)
+            compile(module, path, "exec", dont_inherit=True)
+        except SyntaxError as error:
+            problems.append(f"{path}:{error.lineno or 0}: {error.msg}")
+            continue
+        except ValueError as error:  # e.g. a null byte in the source
+            problems.append(f"{path}:0: {error}")
+            continue
+        for node in ast.walk(module):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            declared: dict[str, int] = {}
+            for statement in node.body:
+                if isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name):
+                    name = statement.target.id
+                    if name in declared:
+                        problems.append(
+                            f"{path}:{statement.lineno}: class {node.name} declares {name} again "
+                            f"(first at line {declared[name]})"
+                        )
+                    else:
+                        declared[name] = statement.lineno
+    return problems
+
+
 def chosen_series(catalog: Catalog, args: argparse.Namespace) -> list[str]:
     """The series a command line picks; added ones go to stderr."""
     only: list[str] = []
@@ -1596,7 +1657,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("series", nargs="*")
     p = sub.add_parser("json")
     p.add_argument("--names", help="only these series, comma-separated (a build set)")
+    p = sub.add_parser("compile")
+    p.add_argument("tree", help="the built tree the paths are relative to")
+    p.add_argument("paths", nargs="*", help="its Python files to compile")
     args = parser.parse_args(argv)
+    if args.command == "compile":
+        problems = compile_problems(Path(args.tree), args.paths)
+        print("\n".join(problems), end="\n" if problems else "")
+        return 1 if problems else 0
 
     try:
         catalog = Catalog(Path(args.custom))

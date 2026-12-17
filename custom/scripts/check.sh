@@ -21,7 +21,10 @@
 # each path it joins really needs the join; and the whole build has the same
 # tree whether series that do not need each other are combined by name or by
 # name reversed.
-# On the built tree: no conflict markers, and changed Python and JSON parse.
+# On the built tree: no conflict markers, changed JSON parses, and changed
+# Python byte-compiles (ast.parse alone lets a keyword given twice through)
+# and declares no class field twice (serieslib.py compile); this needs a
+# python3 that meets the tree's requires-python.
 # The index, docs/custom/README.md, is the build's last commit, written from
 # the notes of the series built, so it needs no check of its own.
 #
@@ -117,19 +120,29 @@ else
     || fail "the series${set_name:+ in set $set_name} does not build on ${base:0:12}"
 fi
 
-# Quick sanity: no conflict markers, and changed Python and JSON files parse.
-mapfile -t changed < <(git -C "$work" diff --name-only --diff-filter=AM "$base" HEAD)
+# Quick sanity: no conflict markers, changed JSON parses, changed Python compiles.
+mapfile -t changed < <(git -C "$work" diff --no-renames --name-only --diff-filter=AM "$base" HEAD)
+python_files=()
 for path in "${changed[@]}"; do
   file="$work/$path"
   if grep -qE '^(<<<<<<<|>>>>>>>) ' "$file"; then
     problems+=("conflict marker in $path")
   fi
   case "$path" in
-    *.py) python3 -c 'import ast, sys; ast.parse(open(sys.argv[1], "rb").read(), sys.argv[1])' \
-            "$file" 2>/dev/null || problems+=("Python syntax error in $path") ;;
+    *.py) python_files+=("$path") ;;
     *.json) python3 -m json.tool "$file" >/dev/null 2>&1 || problems+=("invalid JSON in $path") ;;
   esac
 done
+if [[ ${#python_files[@]} -gt 0 ]]; then
+  status=0
+  compiled="$("${lib[@]}" compile "$work" "${python_files[@]}")" || status=$?
+  if [[ "$status" != 0 ]]; then
+    [[ -n "$compiled" ]] || compiled="the compile check itself failed (exit $status)"
+    while IFS= read -r line; do
+      problems+=("Python does not compile: $line")
+    done <<< "$compiled"
+  fi
+fi
 if [[ ${#problems[@]} -gt 0 ]]; then
   printf '%s\n' "${problems[@]}" >&2
   fail "sanity check failed: ${problems[0]}"
