@@ -34,17 +34,17 @@ Signed-off-by: mh-avant <87989871+mh-avant@users.noreply.github.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  feature-map/native-harnesses.md               |  12 +-
- omnigent/harnesses/codex_native/app_server.py |  33 +-
+ omnigent/harnesses/codex_native/app_server.py |  36 +-
  omnigent/inner/codex_executor.py              | 335 +++++++++++++++++-
  .../app_server/test_launch_config.py          |  62 ++++
  tests/inner/test_codex_model_catalog.py       | 253 +++++++++++++
- 5 files changed, 673 insertions(+), 22 deletions(-)
+ 5 files changed, 674 insertions(+), 24 deletions(-)
 
 diff --git a/feature-map/native-harnesses.md b/feature-map/native-harnesses.md
-index 42371f45be8a96e2d5d56ac7dcb85f98188453a4..a3c382da54ab64d2e53006452edfaf2214d8b367 100644
+index 6120b8f3e550ceaf782a73910590c312095bc40f..5a06b0f10b330ca244ed9e3abadeb88eef68e5c4 100644
 --- a/feature-map/native-harnesses.md
 +++ b/feature-map/native-harnesses.md
-@@ -998,7 +998,17 @@ Cross-harness journeys:
+@@ -1027,7 +1027,17 @@ Cross-harness journeys:
    the harness row and blocks launch; agent rows are never grayed out. The
    connected-host picker catalog and bound (`inference_models`) targets are
    unchanged. Databricks codex launch discovery skips models whose
@@ -64,7 +64,7 @@ index 42371f45be8a96e2d5d56ac7dcb85f98188453a4..a3c382da54ab64d2e53006452edfaf22
    A model/effort update before message delivery has a 30-second RPC budget.
    If its reply is rejected or lost, the message remains unsent even if the
 diff --git a/omnigent/harnesses/codex_native/app_server.py b/omnigent/harnesses/codex_native/app_server.py
-index 2880753a1464fcd67222d7be006fcccdad67bd50..f018044e7e2eb1b5a41ef4ffdc4cb771526ef8ad 100644
+index 43f47e968afa5280703dc723943bf4813dd7c73f..2af451b85ecbdabd53bb05db668365d52e629ec1 100644
 --- a/omnigent/harnesses/codex_native/app_server.py
 +++ b/omnigent/harnesses/codex_native/app_server.py
 @@ -2677,6 +2677,8 @@ class CodexNativeAppServer:
@@ -76,23 +76,40 @@ index 2880753a1464fcd67222d7be006fcccdad67bd50..f018044e7e2eb1b5a41ef4ffdc4cb771
      process_registry_tag: str | None = None
      process_owner_lock: CodexNativeProcessOwnerLock | None = None
      codex_cli_version: tuple[int, int, int] | None = None
-@@ -2948,6 +2950,15 @@ class CodexNativeAppServer:
-                 ],
-                 env=self.env,
-                 cwd=self.cwd,
-+                served_models=self.served_models,
-+                cache_scope=(
-+                    (
-+                        *self.launch_catalog_cache_scope,
-+                        _format_codex_version(codex_version),
-+                    )
-+                    if self.launch_catalog_cache_scope
-+                    else ()
-+                ),
+@@ -2937,7 +2939,7 @@ class CodexNativeAppServer:
+             client_surface=self.env.get(CLIENT_SURFACE_ENV_VAR),
+             app_server_command=self.app_server_command,
+         )
+-        await self._prepare_launch_model_catalog(effective_model)
++        await self._prepare_launch_model_catalog(effective_model, codex_version)
+         policy_hook_registered = False
+         if codex_version is not None and not policy_hooks_supported:
+             self._disable_policy_hook(
+@@ -3199,7 +3201,9 @@ class CodexNativeAppServer:
+                 extra=self._startup_snapshot_event("codex_app_server_start_failed", exc),
              )
-             if launch_catalog is not None:
-                 self.config_overrides.append(
-@@ -4228,11 +4239,14 @@ class _DatabricksLaunchMaterialization:
+ 
+-    async def _prepare_launch_model_catalog(self, model: str | None) -> None:
++    async def _prepare_launch_model_catalog(
++        self, model: str | None, codex_version: tuple[int, int, int] | None
++    ) -> None:
+         # Codex binary, not the launcher: a wrapper may be slow or lack `debug models`.
+         # But with a configured launcher, skip the probe entirely: a wrapper injects
+         # its own launch-only `model_catalog_json` with live models, and our later
+@@ -3217,6 +3221,12 @@ class CodexNativeAppServer:
+             ],
+             env=self.env,
+             cwd=self.cwd,
++            served_models=self.served_models,
++            cache_scope=(
++                (*self.launch_catalog_cache_scope, _format_codex_version(codex_version))
++                if self.launch_catalog_cache_scope
++                else ()
++            ),
+         )
+         if launch_catalog is not None:
+             self.config_overrides.append(f"model_catalog_json={json.dumps(str(launch_catalog))}")
+@@ -4235,11 +4245,14 @@ class _DatabricksLaunchMaterialization:
      :param model: The model the overrides pin, e.g. ``"databricks-gpt-5-4"``
          — the explicit *model* when given, else the catalog default.
      :param host: The profile's workspace origin for ``DATABRICKS_HOST``.
@@ -107,7 +124,7 @@ index 2880753a1464fcd67222d7be006fcccdad67bd50..f018044e7e2eb1b5a41ef4ffdc4cb771
  
  
  class CodexDatabricksProfileMissingError(OmnigentError, OSError):
-@@ -4281,7 +4295,8 @@ def _databricks_launch_materialization(
+@@ -4288,7 +4301,8 @@ def _databricks_launch_materialization(
      if not host:
          raise CodexDatabricksProfileMissingError(profile)
      host = host.rstrip("/")
@@ -117,7 +134,7 @@ index 2880753a1464fcd67222d7be006fcccdad67bd50..f018044e7e2eb1b5a41ef4ffdc4cb771
      base_url, auth_command, auth_refresh_interval_ms, auth_config = _databricks_codex_gateway(
          host, profile
      )
-@@ -4295,6 +4310,7 @@ def _databricks_launch_materialization(
+@@ -4302,6 +4316,7 @@ def _databricks_launch_materialization(
          ),
          model=resolved_model,
          host=host,
@@ -125,7 +142,7 @@ index 2880753a1464fcd67222d7be006fcccdad67bd50..f018044e7e2eb1b5a41ef4ffdc4cb771
      )
  
  
-@@ -4336,7 +4352,9 @@ def _databricks_codex_gateway(
+@@ -4343,7 +4358,9 @@ def _databricks_codex_gateway(
  
  
  # DATABRICKS-PATCH(codex-live-model-discovery)
@@ -136,7 +153,7 @@ index 2880753a1464fcd67222d7be006fcccdad67bd50..f018044e7e2eb1b5a41ef4ffdc4cb771
      """Resolve the codex launch model against what the workspace serves.
  
      Codex used to take its model from the bundled MLflow catalog — a
-@@ -4357,11 +4375,14 @@ def _resolve_databricks_codex_model(host: str, profile: str, requested: str | No
+@@ -4364,11 +4381,14 @@ def _resolve_databricks_codex_model(host: str, profile: str, requested: str | No
      :param profile: Databricks CLI profile backing the launch.
      :param requested: Explicit model id, or ``None`` to take the newest
          servable one.
@@ -152,7 +169,7 @@ index 2880753a1464fcd67222d7be006fcccdad67bd50..f018044e7e2eb1b5a41ef4ffdc4cb771
      if requested:
          return select_servable_model(requested, servable) or requested
      if servable:
-@@ -4572,10 +4593,14 @@ def build_codex_native_server(
+@@ -4579,10 +4599,14 @@ def build_codex_native_server(
      env = _clean_codex_env()
      config_overrides: list[str] = []
      pinned_model = model
@@ -167,7 +184,7 @@ index 2880753a1464fcd67222d7be006fcccdad67bd50..f018044e7e2eb1b5a41ef4ffdc4cb771
          # A launch that names no model still routes through the profile's
          # resolved model via ``-c model=``, which outranks the config.toml
          # copied from the user's shared home. Pin that model in codex's own
-@@ -4627,6 +4652,8 @@ def build_codex_native_server(
+@@ -4634,6 +4658,8 @@ def build_codex_native_server(
          pinned_model=pinned_model,
          pinned_effort=reasoning_effort,
          model_catalog_rows=model_catalog_rows,
@@ -599,7 +616,7 @@ index a540b066f4da68c068a5ff3037df6b21438b81bc..3b0182b97e9bf0508fbf47cae4160466
          logger.warning("could not write %s (%s)", path, exc)
          return None
 diff --git a/tests/harnesses/codex_native/app_server/test_launch_config.py b/tests/harnesses/codex_native/app_server/test_launch_config.py
-index df0f1391392b9ba6380aa26c7038a85498600f4b..51eed710d6006abad467f7b9987018c2d92c2c77 100644
+index d4a7669fde33875ae118628ca7ce0a6b5a5e5dd0..d2ee4ae089c7a564a5bad49f38f69529a3682d26 100644
 --- a/tests/harnesses/codex_native/app_server/test_launch_config.py
 +++ b/tests/harnesses/codex_native/app_server/test_launch_config.py
 @@ -584,6 +584,7 @@ def test_build_codex_native_server_pins_profile_resolved_model(
@@ -620,7 +637,7 @@ index df0f1391392b9ba6380aa26c7038a85498600f4b..51eed710d6006abad467f7b9987018c2
  
  
  @pytest.mark.parametrize(
-@@ -811,6 +815,64 @@ async def test_start_launches_a_unity_catalog_pin_with_its_launch_catalog(
+@@ -851,6 +855,64 @@ async def test_start_launches_a_unity_catalog_pin_with_its_launch_catalog(
      ]
  
  

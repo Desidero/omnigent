@@ -1,7 +1,7 @@
 # sidebar-updated-filter
 
 Needs: none
-Covers: 4ca00ab78824c82c
+Covers: d4218a41129a238c
 
 A sidebar filter for sessions updated recently (**Updated**: 24 hours, 3, 7
 or 30 days), with a chip beside the filter button while it is on.

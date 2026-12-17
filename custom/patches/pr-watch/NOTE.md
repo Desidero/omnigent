@@ -1,7 +1,7 @@
 # pr-watch
 
 Needs: none
-Covers: 97f1d3cebefe41ba
+Covers: 3a855d7b582977ca
 
 A session watches its pull requests: while it is idle, the server wakes it with
 one message about failed checks, comments and reviews from the repository's
