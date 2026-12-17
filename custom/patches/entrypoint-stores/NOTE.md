@@ -1,7 +1,7 @@
 # entrypoint-stores
 
 Needs: none
-Covers: 4dd77fcc80e5c5a8
+Covers: 38962526cd7c2571
 
 The Docker image and the Databricks Apps entrypoint build the Inbox, proactive
 agent and shared-preference stores the way `omnigent server` does. Without
