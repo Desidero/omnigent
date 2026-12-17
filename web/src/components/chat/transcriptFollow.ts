@@ -132,6 +132,24 @@ export interface FollowVirtualizer {
   setGate: (open: boolean) => void;
 }
 
+/** What the app asked the controller to do, as a probe hears it. */
+export type FollowRequest = "send" | "jumpToLatest" | "detach" | "suspend" | "release" | "pinNow";
+
+/** Hears the controller's decisions and their reasons (scroll diagnostics). */
+export interface FollowProbe {
+  /** Following or the gate changed, by `event`; `distance` from the end after it. */
+  transition: (
+    event: FollowEvent,
+    before: FollowState,
+    after: FollowState,
+    distance: number,
+  ) => void;
+  request: (request: FollowRequest) => void;
+  /** Its resize observer delivered. */
+  resized: () => void;
+  pinned: (via: "end-command" | "write") => void;
+}
+
 export interface FollowSnapshot {
   following: boolean;
   /** Not following, or not yet at the end: Jump to latest has somewhere to go. */
@@ -169,6 +187,28 @@ const KEY_INTENTS: Record<string, FollowIntent> = {
   Home: "up",
   Tab: "other",
 };
+
+/**
+ * How a key press scrolls the pane `el`, or null when it does not: keys scroll
+ * the pane when focus is in it, or on the page after a click in it.
+ */
+export function keyScrollIntent(
+  event: KeyboardEvent,
+  el: HTMLElement,
+  pointerInPane: boolean,
+): FollowIntent | null {
+  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return null;
+  if (isEditableTarget(event.target)) return null;
+  // Shift with anything but Space extends a selection instead of scrolling.
+  if (event.shiftKey && event.key !== " ") return null;
+  if (event.key === " " && event.target instanceof Element && event.target.closest(SPACE_TAKERS))
+    return null;
+  const target = event.target instanceof Node ? event.target : null;
+  const doc = el.ownerDocument;
+  const inPane = target !== null && el.contains(target);
+  if (!inPane && !(pointerInPane && (target === doc.body || target === doc))) return null;
+  return event.key === " " ? (event.shiftKey ? "up" : "down") : (KEY_INTENTS[event.key] ?? null);
+}
 
 function isEditableTarget(target: EventTarget | null): boolean {
   return (
@@ -235,6 +275,7 @@ export class TranscriptFollow {
   private shortHeld = false;
   /** The scroll range at the previous resize. */
   private resizedRange = 0;
+  private probe: FollowProbe | null = null;
 
   get following(): boolean {
     return this.state.following;
@@ -264,8 +305,17 @@ export class TranscriptFollow {
     };
   }
 
+  /** Report decisions to `probe` until the returned function runs. */
+  setProbe(probe: FollowProbe): () => void {
+    this.probe = probe;
+    return () => {
+      if (this.probe === probe) this.probe = null;
+    };
+  }
+
   /** Follow the end again and go there now: Jump to latest. */
   jumpToLatest = (): void => {
+    this.probe?.request("jumpToLatest");
     this.dispatch({ type: "follow" });
     // A fling still running is no longer the reader's direction.
     if (!this.touching) this.direct = false;
@@ -277,7 +327,10 @@ export class TranscriptFollow {
   };
 
   /** A message or command was sent: follow its reply, before its row renders. */
-  onSend = (): void => this.jumpToLatest();
+  onSend = (): void => {
+    this.probe?.request("send");
+    this.jumpToLatest();
+  };
 
   /**
    * The virtualizer wrote the pane's position: its scroll event is not the
@@ -306,6 +359,7 @@ export class TranscriptFollow {
 
   /** Stop following before the app moves the reader somewhere else. */
   detach = (): void => {
+    this.probe?.request("detach");
     this.dispatch({ type: "detach" });
     this.cancelScroll();
     this.publish();
@@ -313,6 +367,7 @@ export class TranscriptFollow {
 
   /** Pin now, in this task, when the gate is open and the pane is short of the end. */
   pinNow = (): void => {
+    this.probe?.request("pinNow");
     this.reconcile();
     this.publish();
   };
@@ -322,6 +377,7 @@ export class TranscriptFollow {
 
   /** The app pins the pane itself (a drawer drag): no pins, and its moves are not the reader's. */
   suspend = (): (() => void) => {
+    this.probe?.request("suspend");
     this.dispatch({ type: "hold", hold: "suspend", on: true });
     this.cancelScroll();
     this.publish();
@@ -329,6 +385,7 @@ export class TranscriptFollow {
     return () => {
       if (released) return;
       released = true;
+      this.probe?.request("release");
       this.dispatch({ type: "hold", hold: "suspend", on: false });
       if (this.el) this.dispatch({ type: "wrote", top: this.el.scrollTop });
       this.reconcile();
@@ -372,21 +429,7 @@ export class TranscriptFollow {
       this.onInput("other", event.target);
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
-      if (isEditableTarget(event.target)) return;
-      // Shift with anything but Space extends a selection instead of scrolling.
-      if (event.shiftKey && event.key !== " ") return;
-      if (
-        event.key === " " &&
-        event.target instanceof Element &&
-        event.target.closest(SPACE_TAKERS)
-      )
-        return;
-      const target = event.target instanceof Node ? event.target : null;
-      // Keys scroll the pane when focus is in it, or on the page after a click in it.
-      const inPane = target !== null && el.contains(target);
-      if (!inPane && !(this.pointerInPane && (target === doc.body || target === doc))) return;
-      const intent = event.key === " " ? (event.shiftKey ? "up" : "down") : KEY_INTENTS[event.key];
+      const intent = keyScrollIntent(event, el, this.pointerInPane);
       if (intent) this.onInput(intent, event.target);
     };
     const onPointerDown = (event: PointerEvent) => {
@@ -463,7 +506,15 @@ export class TranscriptFollow {
   }
 
   private dispatch(event: FollowEvent): void {
-    this.state = nextFollow(this.state, event);
+    const before = this.state;
+    this.state = nextFollow(before, event);
+    if (
+      this.probe &&
+      (before.following !== this.state.following ||
+        before.endPending !== this.state.endPending ||
+        gateOpen(before) !== gateOpen(this.state))
+    )
+      this.probe.transition(event, before, this.state, this.distance());
     // In the same task as the change, so no pin the virtualizer decides later reads a stale gate.
     const open = gateOpen(this.state);
     if (this.virtualizer && this.publishedGate !== open) {
@@ -582,6 +633,7 @@ export class TranscriptFollow {
   }
 
   private onResize(): void {
+    this.probe?.resized();
     const el = this.el;
     const range = this.range();
     // The content shrank under the pane at its end and took the end with it,
@@ -707,6 +759,7 @@ export class TranscriptFollow {
     const el = this.el;
     if (!el) return;
     const virtualizer = this.virtualizer;
+    this.probe?.pinned(virtualizer ? "end-command" : "write");
     if (!virtualizer) {
       el.scrollTop = this.range();
       this.dispatch({ type: "wrote", top: el.scrollTop });
