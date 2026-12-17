@@ -1,7 +1,7 @@
 # open-items-toggle
 
 Needs: open-items-panel, chat-item-comments
-Covers: c6f191364d5892a0
+Covers: 1db4e86630347611
 
 A server-wide switch for open items and the item labels under them: the
 `open_items` release feature, on by default. Turned off, agents get no item
@@ -28,6 +28,7 @@ items without these instructions in every prompt.
 - In the web, with `open_items_disabled`, the transcript's label index is empty (labels stay text: no chips, cards or reply boxes), the header button, bar and Links list are not rendered, comment mode and its drafts stay out of the composer and its sends, and a queued comment message is shown as text. A server that does not send the field keeps everything on.
 - With the flag on, nothing changes: same routes, header values `1`/`0`, instructions and UI as before.
 - Nothing stored is deleted or rewritten: items, threads, dismissals and the browser's comment drafts return with the flag.
+- With the flag off, startup never opens the open items store, so an upgrade runs none of its migrations or backfills.
 - `tool_groups.open_items: false` still gives an agent the text-label instruction (the proactive agent relies on that); only the server or host switch drops both.
 
 ## Key code
@@ -56,3 +57,4 @@ items without these instructions in every prompt.
 - `tests/harnesses/codex_native/app_server/test_session_profiles.py::test_open_items_off_pre_approves_none_of_their_tools`
 - `tests/server/test_feature_flags.py`
 - `web/src/hooks/useOpenItemsOff.test.tsx`
+- `tests/server/routes/test_open_items_routes.py::test_startup_opens_the_store_only_with_the_feature_on`

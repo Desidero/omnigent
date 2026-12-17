@@ -38,31 +38,32 @@ Signed-off-by: Desidero <desidero@gmail.com>
 ---
  docs/AGENT_YAML_SPEC.md                       |  4 +-
  docs/chat-item-labels.md                      |  5 +-
- docs/open-items.md                            | 33 ++++++++++-
+ docs/open-items.md                            | 33 +++++++-
  feature-map/open-items.md                     |  2 +
- omnigent/harnesses/codex_native/app_server.py |  8 ++-
- omnigent/open_items_availability.py           | 32 +++++++++++
- omnigent/runner/_entry.py                     | 13 ++++-
- omnigent/runner/native/orchestration.py       | 11 +++-
- omnigent/runtime/prompt.py                    | 23 ++++++--
+ omnigent/harnesses/codex_native/app_server.py |  8 +-
+ omnigent/open_items_availability.py           | 32 ++++++++
+ omnigent/runner/_entry.py                     | 13 +++-
+ omnigent/runner/native/orchestration.py       | 11 ++-
+ omnigent/runtime/prompt.py                    | 23 ++++--
  omnigent/server/API.md                        |  4 +-
- omnigent/server/app.py                        | 31 +++++++----
- omnigent/server/feature_flags.py              | 14 +++++
- .../server/routes/sessions/routes_agent.py    | 11 +++-
+ omnigent/server/app.py                        | 33 +++++---
+ omnigent/server/feature_flags.py              | 14 ++++
+ omnigent/server/routes/sessions/__init__.py   |  2 +
+ .../server/routes/sessions/routes_agent.py    | 21 +++--
  omnigent/spec/types.py                        |  5 ++
  openapi.json                                  |  5 ++
- .../app_server/test_session_profiles.py       | 12 ++++
- tests/runner/test_runner_entry.py             | 55 +++++++++++++++++++
- tests/runtime/test_prompt.py                  | 35 ++++++++++++
- tests/server/routes/test_open_items_routes.py | 50 +++++++++++++++++
+ .../app_server/test_session_profiles.py       | 12 +++
+ tests/runner/test_runner_entry.py             | 55 +++++++++++++
+ tests/runtime/test_prompt.py                  | 35 +++++++++
+ tests/server/routes/test_open_items_routes.py | 77 +++++++++++++++++++
  tests/server/test_feature_flags.py            |  6 ++
  web/src/components/chat/Transcript.tsx        |  9 ++-
- web/src/hooks/useOpenItemsOff.test.tsx        | 30 ++++++++++
- web/src/hooks/useOpenItemsOff.ts              | 18 ++++++
- web/src/lib/capabilities.ts                   |  7 +++
+ web/src/hooks/useOpenItemsOff.test.tsx        | 30 ++++++++
+ web/src/hooks/useOpenItemsOff.ts              | 18 +++++
+ web/src/lib/capabilities.ts                   |  7 ++
  web/src/pages/ChatPage.tsx                    |  5 +-
- web/src/pages/QueuedMessagesStrip.tsx         |  7 ++-
- 26 files changed, 401 insertions(+), 34 deletions(-)
+ web/src/pages/QueuedMessagesStrip.tsx         |  7 +-
+ 27 files changed, 440 insertions(+), 36 deletions(-)
  create mode 100644 web/src/hooks/useOpenItemsOff.test.tsx
  create mode 100644 web/src/hooks/useOpenItemsOff.ts
 
@@ -374,7 +375,7 @@ index 737319a12280a0a20a48d4f7852bbd0007065a39..a014269ac891de87dfcdbc321a8b6ceb
  
  ```
 diff --git a/omnigent/server/app.py b/omnigent/server/app.py
-index 4a0972aaec8631be974c62794a6ed7be0800b6b7..8eb67d5ec43396ddcf02179f5d579df46dd99fe9 100644
+index 4a0972aaec8631be974c62794a6ed7be0800b6b7..66611a588e3d31e6b0d97507e4d44d62652a9587 100644
 --- a/omnigent/server/app.py
 +++ b/omnigent/server/app.py
 @@ -507,6 +507,8 @@ class ServerInfoResponse(BaseModel):
@@ -406,7 +407,16 @@ index 4a0972aaec8631be974c62794a6ed7be0800b6b7..8eb67d5ec43396ddcf02179f5d579df4
                  "workflows": workflows_available,
                  "workflow_sharing": workflows_available
                  and stores_workflow_grants(permission_store),
-@@ -5711,17 +5717,18 @@ def create_app(
+@@ -5521,6 +5527,8 @@ def create_app(
+             project_store=project_store,
+             background_title_coordinator=background_title_coordinator,
+             pull_request_refresher=pull_request_refresher,
++            # Off, the agent routes leave the open items store unopened.
++            open_items_on=open_items_on,
+             register_startup_dispatch=lambda handler: (
+                 setattr(factory_inputs, "dispatch", handler)
+                 if factory_inputs is not None
+@@ -5711,17 +5719,18 @@ def create_app(
          prefix="/v1",
          tags=["session_journal"],
      )
@@ -468,8 +478,28 @@ index c189569efb7542f78639851f38fe877303a5da23..161ab03af0edc71947d144001424abc1
      FeatureDefinition(
          feature=Feature.QUICK_PICK_PALETTE,
          description="Run the ⌘K command palette on the fuzzy-matching QuickPick list",
+diff --git a/omnigent/server/routes/sessions/__init__.py b/omnigent/server/routes/sessions/__init__.py
+index 1a94d8596a00dd034b6ce3ff2772aadd9572e1b3..782caff2c9ed1bbe14a2ff4ba7399b6c38fd5e18 100644
+--- a/omnigent/server/routes/sessions/__init__.py
++++ b/omnigent/server/routes/sessions/__init__.py
+@@ -826,6 +826,7 @@ def create_sessions_router(
+     runner_tunnel_tokens: frozenset[str] | None = None,
+     runner_exit_reports: RunnerExitReports | None = None,
+     host_registry: HostRegistry | None = None,
++    open_items_on: bool = True,
+     project_store: ProjectStore | None = None,
+     background_title_coordinator: BackgroundSessionTitleCoordinator | None = None,
+     pull_request_refresher: PullRequestRefresher | None = None,
+@@ -1053,6 +1054,7 @@ def create_sessions_router(
+         permission_store=permission_store,
+         agent_cache=agent_cache,
+         host_registry=host_registry,
++        open_items_on=open_items_on,
+     )
+ 
+     register_context_routes(
 diff --git a/omnigent/server/routes/sessions/routes_agent.py b/omnigent/server/routes/sessions/routes_agent.py
-index d828accfe7e878c6d309fc4ec84a1cc6a988a6e8..f596f765e76738bd5e186a1f2f13f9fe81486c5e 100644
+index d828accfe7e878c6d309fc4ec84a1cc6a988a6e8..5f6ffd6e742de1cb446e4b1a3a2d71c1b882f572 100644
 --- a/omnigent/server/routes/sessions/routes_agent.py
 +++ b/omnigent/server/routes/sessions/routes_agent.py
 @@ -43,7 +43,7 @@ from omnigent.memory_availability import (
@@ -481,7 +511,31 @@ index d828accfe7e878c6d309fc4ec84a1cc6a988a6e8..f596f765e76738bd5e186a1f2f13f9fe
  from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER, POLICY_MODULES_HEADER
  from omnigent.runner.identity import (
      AGENT_DOWNLOAD_TOOL_HEADER,
-@@ -586,9 +586,14 @@ def register_agent_routes(
+@@ -230,15 +230,21 @@ def register_agent_routes(
+     permission_store: PermissionStore | None = None,
+     agent_cache: AgentCache | None = None,
+     host_registry: HostRegistry | None = None,
++    open_items_on: bool = True,
+ ) -> None:
+-    """Register the agent sub-resource routes on router."""
++    """Register the agent sub-resource routes on router.
++
++    :param open_items_on: The server's ``open_items`` feature; off, the open items
++        store is not opened (or migrated) here.
++    """
+     # ``AgentCache.replace`` swaps an agent's extracted directory and asks its
+     # callers to coordinate. It runs in a worker thread, so keep replacements
+     # one at a time, as they were on the event loop.
+     replace_lock = asyncio.Lock()
+     # Open (and migrate) the open items store at startup, so a bundle download's
+     # check below finds it open and takes no connection of its own.
+-    open_items_store(conversation_store)
++    if open_items_on:
++        open_items_store(conversation_store)
+ 
+     @router.get("/sessions/{session_id}/agent")
+     async def get_session_agent(
+@@ -586,9 +592,14 @@ def register_agent_routes(
              and memory_search_available()
              else "0"
          )
@@ -687,10 +741,10 @@ index b26f10be23fb1d7802e0321a8eeaf75f19c99577..9f55b45865e25ac84c5da3205476307a
      """The block names every tool, keeps user-closed items closed, and has no chat-only path."""
      for name in ("sys_open_items_raise", "sys_open_items_update", "sys_open_items_list"):
 diff --git a/tests/server/routes/test_open_items_routes.py b/tests/server/routes/test_open_items_routes.py
-index 314edf6125d8925416c1e660dc25c9790001df64..4d292686467ac68b46ba6c9aed786485b681a188 100644
+index 314edf6125d8925416c1e660dc25c9790001df64..4bf527e24f8f60645393056fdc369701ad98f3e5 100644
 --- a/tests/server/routes/test_open_items_routes.py
 +++ b/tests/server/routes/test_open_items_routes.py
-@@ -316,6 +316,56 @@ async def test_a_server_without_storage_hides_the_feature(
+@@ -316,6 +316,83 @@ async def test_a_server_without_storage_hides_the_feature(
      assert "not available" in missing.text
  
  
@@ -742,6 +796,33 @@ index 314edf6125d8925416c1e660dc25c9790001df64..4d292686467ac68b46ba6c9aed786485
 +    assert info["open_items"] is True and info["open_items_disabled"] is False
 +    listed = await client.get(url, headers=_user(ALICE))
 +    assert [item["label"] for item in listed.json()["data"]] == ["Q1"]
++
++
++def test_startup_opens_the_store_only_with_the_feature_on(
++    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """Off, startup leaves the store unopened, so an upgrade runs none of its migrations."""
++    from omnigent.server.feature_flags import resolve_feature_flags
++
++    opened: list[str] = []
++    monkeypatch.setattr(open_items_api, "open_items_store_for", opened.append)
++
++    def start(features: str) -> None:
++        create_app(
++            agent_store=stores.agents,
++            file_store=SqlAlchemyFileStore(stores.conversations.storage_location),
++            conversation_store=stores.conversations,
++            artifact_store=LocalArtifactStore(str(tmp_path / "artifacts")),
++            agent_cache=_AgentCacheStub(),  # type: ignore[arg-type]
++            auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
++            permission_store=stores.permissions,
++            feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
++        )
++
++    start("-open_items")
++    assert opened == []
++    start("")
++    assert opened and set(opened) == {stores.conversations.storage_location}
 +
 +
  def _unavailable(storage_location: str) -> Any:
