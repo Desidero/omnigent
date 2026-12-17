@@ -490,6 +490,7 @@ import {
 import { SettingsHarnessesSection } from "./settings/SettingsHarnessesSection";
 import { ChromeBrowserSettingsGroup } from "./settings/ChromeBrowserSettingsGroup";
 import { SettingsCustomAgentsSection } from "./settings/SettingsCustomAgentsSection";
+import { ScrollDiagnosticsControl } from "./settings/ScrollDiagnosticsControl";
 import { SearchableShortcutsList } from "./settings/SearchableShortcutsList";
 import { PickerVisibilitySetting } from "./settings/PickerVisibilitySetting";
 import { GlobalShortcutControl } from "./settings/GlobalShortcutControl";
@@ -2742,6 +2743,9 @@ function GeneralSection() {
           </SettingsGroup>
         )}
         <AdminViewControl />
+        <SettingsGroup title="Diagnostics" testId="settings-group-diagnostics">
+          <ScrollDiagnosticsControl />
+        </SettingsGroup>
       </div>
     </Section>
   );
