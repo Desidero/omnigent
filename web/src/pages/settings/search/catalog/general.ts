@@ -435,6 +435,28 @@ export const GLOBAL_SHORTCUT_ENTRIES = settingsEntryFamily({
     shortcut === "show" ? GLOBAL_SHORTCUT_ENTRY : FLOATING_COMPOSER_SHORTCUT_ENTRY,
 });
 
+export const TRANSCRIPT_SCROLL_DIAGNOSTICS_ENTRY = settingsEntry({
+  id: "transcript-scroll-diagnostics",
+  section: "general",
+  label: "Log transcript scroll jumps",
+  description:
+    "Quietly record what the transcript was doing when it jumps, stops following new output or shows a blank band, on this device, to attach to a bug report. Records hold positions and row ids, never message text.",
+  keywords: ["scroll", "scrolling", "diagnostics", "debug", "jump", "transcript", "bug report"],
+  parts: {
+    mark: "Save last 15 s of scroll diagnostics",
+    copy: "Copy scroll diagnostics",
+    download: "Download scroll diagnostics",
+    clear: "Clear scroll diagnostics",
+  },
+  // Saving shows while logging is on; the record actions also while records are kept.
+  presence: {
+    mark: { states: ["on"] },
+    copy: { states: ["on", "records"] },
+    download: { states: ["on", "records"] },
+    clear: { states: ["on", "records"] },
+  },
+});
+
 export const GENERAL_SETTINGS = [
   SUBMIT_WITH_MOD_ENTER_ENTRY,
   ALWAYS_STEER_ENTRY,
@@ -458,6 +480,7 @@ export const GENERAL_SETTINGS = [
   BROWSER_AGENT_TOOLS_ENTRY,
   TRUSTED_REMOTE_HOSTS_ENTRY,
   PROACTIVE_AGENT_ENTRY,
+  TRANSCRIPT_SCROLL_DIAGNOSTICS_ENTRY,
 
   GLOBAL_SHORTCUT_ENTRY,
   FLOATING_COMPOSER_SHORTCUT_ENTRY,

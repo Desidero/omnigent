@@ -27,6 +27,11 @@ import {
 } from "@/components/ai-elements/conversation";
 import { Message, MessageContent } from "@/components/ai-elements/message";
 import { ElicitationCard } from "@/components/blocks/ApprovalCard";
+import { useScrollDiagnostics } from "@/components/chat/scrollDiagnostics/useScrollDiagnostics";
+import {
+  type ScrollDiagnosticsRecorder,
+  describeListForDiagnostics,
+} from "@/components/chat/scrollDiagnostics/recorder";
 import { TaskMarkersProvider } from "@/components/blocks/TaskActivityMessage";
 import { readTaskActivity, taskMarkerId } from "@/lib/taskActivity";
 import { cn } from "@/lib/utils";
@@ -1335,9 +1340,14 @@ function VirtualBubbleListRows({
   );
 
   // Which re-measures move the scroll position (the reader's view stays put):
-  // rows above the reader's, never the row they read or rows below it.
-  const adjustForReader = useCallback(
-    (item: VirtualItem, delta: number, instance: Virtualizer<HTMLElement, Element>): boolean => {
+  // rows above the reader's, never the row they read or rows below it. The
+  // rule that decided is for scroll diagnostics.
+  const decideAdjustForReader = useCallback(
+    (
+      item: VirtualItem,
+      delta: number,
+      instance: Virtualizer<HTMLElement, Element>,
+    ): { adjust: boolean; rule: string } => {
       const offset = instance.scrollOffset ?? 0;
       const key = String(item.key);
       const remounted = measuringRemountRef.current;
@@ -1351,29 +1361,40 @@ function VirtualBubbleListRows({
         });
       }
       // 1. First measure: the estimate above the fold is corrected.
-      if (!instance.itemSizeCache.has(item.key)) return item.start < offset;
+      if (!instance.itemSizeCache.has(item.key))
+        return { adjust: item.start < offset, rule: "first-measure" };
       // 2. A remounted row answers from a stale cached size.
-      if (remounted && item.start < offset) return true;
+      if (remounted && item.start < offset) return { adjust: true, rule: "remount" };
       // 3. Entirely above the fold, in both scroll directions.
-      if (item.end <= offset) return true;
+      if (item.end <= offset) return { adjust: true, rule: "above" };
       // 4. The row a page just renamed grew at its top: hold its bottom edge,
       // unless the reader is in an undelivered copy before it.
       if (renamedRowKeysRef.current.has(key) && !readerInCopy(offset, instance, bubblesRef.current))
-        return true;
-      if (item.start >= offset) return false;
+        return { adjust: true, rule: "renamed" };
+      if (item.start >= offset) return { adjust: false, rule: "below" };
       // 5. Spans the fold, with a later row fully in view: hold that row.
-      if (laterRowFitsView(item, offset, instance)) return true;
+      if (laterRowFitsView(item, offset, instance)) return { adjust: true, rule: "later-row" };
       // 6. Spans the fold and fills the view: held when the change is above the
       // reading point inside it.
       const anchor = inRowAnchorRef.current;
-      return anchor !== null && anchor.key === key && changedAboveReader(anchor, delta);
+      return {
+        adjust: anchor !== null && anchor.key === key && changedAboveReader(anchor, delta),
+        rule: "in-row",
+      };
     },
     [],
+  );
+  const adjustForReader = useCallback(
+    (item: VirtualItem, delta: number, instance: Virtualizer<HTMLElement, Element>): boolean =>
+      decideAdjustForReader(item, delta, instance).adjust,
+    [decideAdjustForReader],
   );
 
   // What the reader of a row filling the view is reading (rule 6), captured on
   // scroll events and after each batch of measurements.
   const inRowAnchorRef = useRef<InnerAnchor | null>(null);
+  // Scroll diagnostics, for the virtualizer's writes (set below, once the hook has run).
+  const diagnosticsRef = useRef<ScrollDiagnosticsRecorder | null>(null);
   const captureQueuedRef = useRef(false);
   const captureInRowAnchorRef = useRef<(afterScroll: boolean) => void>(() => {});
   captureInRowAnchorRef.current = (afterScroll) => {
@@ -1426,7 +1447,14 @@ function VirtualBubbleListRows({
     scrollEndThreshold: endThreshold(follow ? gateOpen(follow.getState()) : false),
     // The library's own writes (end pins, size corrections) are not the reader's moves.
     scrollToFn: (offset, options, instance) => {
+      const from = scrollEl?.scrollTop ?? 0;
       elementScroll(offset, options, instance);
+      diagnosticsRef.current?.noteWrite(
+        from,
+        offset + (options.adjustments ?? 0),
+        options.adjustments ?? 0,
+        options.behavior === "smooth",
+      );
       followRef.current?.virtualizerWrote();
     },
     // Unrounded, unlike the library default: in-flow rows sit at their exact
@@ -1447,8 +1475,26 @@ function VirtualBubbleListRows({
         : element.getBoundingClientRect().height;
     },
   });
-  if (virtualizer.shouldAdjustScrollPositionOnItemSizeChange !== adjustForReader)
-    virtualizer.shouldAdjustScrollPositionOnItemSizeChange = adjustForReader;
+  // Scroll diagnostics, while the device's switch is on; off, nothing is attached.
+  const diagnostics = useScrollDiagnostics({
+    scrollEl,
+    follow,
+    conversationId,
+    sessionId: () => conversationId ?? null,
+    history: () => {
+      const state = useChatStore.getState();
+      return { more: state.hasMoreHistory, loading: state.loadingMoreHistory };
+    },
+    list: () => describeListForDiagnostics(virtualizer, headerRef.current, wrapperRef.current),
+    unvirtualized: () => disableVirtualization,
+  });
+  diagnosticsRef.current = diagnostics;
+  const shouldAdjust = useMemo(
+    () => diagnostics?.wrapAdjust(decideAdjustForReader) ?? adjustForReader,
+    [diagnostics, decideAdjustForReader, adjustForReader],
+  );
+  if (virtualizer.shouldAdjustScrollPositionOnItemSizeChange !== shouldAdjust)
+    virtualizer.shouldAdjustScrollPositionOnItemSizeChange = shouldAdjust;
 
   // Follow pins go through the virtualizer, so its scroll state stays in step
   // with them, and its own end pins open and close with the follow gate.
@@ -1704,6 +1750,8 @@ function VirtualBubbleListRows({
         virtualizer.resizeItem(Number(node.dataset.index), node.getBoundingClientRect().height);
       }
     }
+    if (prependCommitRef.current)
+      diagnostics?.note({ type: "prepend", count: bubbles.length, top: scrollEl?.scrollTop ?? 0 });
     prependCommitRef.current = false;
     renamedRowKeysRef.current.clear();
     // A row appended at the end: pin it in this commit if the reader still
@@ -1738,7 +1786,7 @@ function VirtualBubbleListRows({
         {headerBlock}
         <div className="flex w-full flex-col" style={{ rowGap: ROW_GAP_PX }}>
           {bubbles.map((bubble, index) => (
-            <div key={rowKey(bubble)} className="relative">
+            <div key={rowKey(bubble)} data-bubble-key={rowKey(bubble)} className="relative">
               <BubbleView
                 bubble={bubble}
                 isLastAssistant={index === lastAssistantIndex}
