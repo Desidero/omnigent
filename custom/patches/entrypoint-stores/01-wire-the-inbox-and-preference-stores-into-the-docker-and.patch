@@ -27,8 +27,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  omnigent/cli.py                               | 110 +++++++++++++-----
  ...test_databricks_app_lakebase_cold_start.py |   3 +
  .../test_databricks_app_sandbox_config.py     |  34 ++++++
- tests/deploy/test_docker_entrypoint_import.py |  61 +++++++++-
- 7 files changed, 200 insertions(+), 38 deletions(-)
+ tests/deploy/test_docker_entrypoint_import.py |  71 ++++++++++-
+ 7 files changed, 210 insertions(+), 38 deletions(-)
 
 diff --git a/deploy/databricks/src/app.py b/deploy/databricks/src/app.py
 index e13cfbfe6d6b639943057e2ecc772ba444b8e60f..5358db46a52a0756ba1d5f53bae1b423f093e555 100644
@@ -358,10 +358,18 @@ index 855b49d364bb2c7c79cbf9f5e1c2def0d8ca692f..d702bc92e273af9f28a26f35165efb8b
  def test_runtime_and_module_configuration_reaches_databricks_boot(
      request: pytest.FixtureRequest,
 diff --git a/tests/deploy/test_docker_entrypoint_import.py b/tests/deploy/test_docker_entrypoint_import.py
-index 64131e81ffb9c94f08627755bba3a41635cca85e..eee13147ebf00b8280998fd8e79878f82a625ee6 100644
+index 64131e81ffb9c94f08627755bba3a41635cca85e..d136ae34a43eba750ca0d1cfc076cf4e9e1ca234 100644
 --- a/tests/deploy/test_docker_entrypoint_import.py
 +++ b/tests/deploy/test_docker_entrypoint_import.py
-@@ -216,20 +216,29 @@ def _build_app_from_config(
+@@ -19,6 +19,7 @@ from unittest.mock import MagicMock
+ 
+ import pytest
+ from fastapi import FastAPI
++from fastapi.testclient import TestClient
+ from pydantic import ValidationError
+ 
+ from omnigent.errors import OmnigentError
+@@ -216,20 +217,29 @@ def _build_app_from_config(
      return build_app(resolved).app
  
  
@@ -397,7 +405,7 @@ index 64131e81ffb9c94f08627755bba3a41635cca85e..eee13147ebf00b8280998fd8e79878f8
  
      app = _build_app_from_config(
          monkeypatch,
-@@ -248,6 +257,46 @@ def test_build_app_passes_configured_policy_and_debug_router_modules(
+@@ -248,6 +258,55 @@ def test_build_app_passes_configured_policy_and_debug_router_modules(
      }
  
  
@@ -413,6 +421,10 @@ index 64131e81ffb9c94f08627755bba3a41635cca85e..eee13147ebf00b8280998fd8e79878f8
 +    from omnigent.stores.preference_store.sqlalchemy_store import SqlAlchemyPreferenceStore
 +    from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
 +
++    # Pin the default features and the no-login single-user posture the endpoint calls rely on.
++    monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
++    monkeypatch.delenv("OMNIGENT_AUTH_PROVIDER", raising=False)
++    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
 +    config = "{}\n"
 +    if authority_id is not None:
 +        config = f"shared_preferences_authority_id: {authority_id}\n"
@@ -422,16 +434,21 @@ index 64131e81ffb9c94f08627755bba3a41635cca85e..eee13147ebf00b8280998fd8e79878f8
 +    assert isinstance(
 +        create_app_kwargs["proactive_agent_settings_store"], ProactiveAgentSettingsStore
 +    )
-+    routes = {route.path for route in app.routes}
-+    assert "/v1/inbox/items" in routes
++    # Call the endpoints, so the check holds however FastAPI lays out included routers.
++    client = TestClient(app)
++    assert client.get("/v1/info").json()["inbox_items_available"] is True
++    inbox = client.get("/v1/inbox/items")
++    assert inbox.status_code == 200, inbox.text
++    assert inbox.json()["data"] == []
 +    preference_store = create_app_kwargs["preference_store"]
++    preferences = client.get("/v1/preferences/shared")
 +    if authority_id is None:
 +        assert preference_store is None
-+        assert "/v1/preferences/shared" not in routes
++        assert preferences.status_code == 404
 +    else:
 +        assert isinstance(preference_store, SqlAlchemyPreferenceStore)
 +        assert preference_store.identity(None).authority_id == authority_id
-+        assert "/v1/preferences/shared" in routes
++        assert preferences.status_code == 200, preferences.text
 +
 +
 +def test_build_app_rejects_invalid_preference_authority(
