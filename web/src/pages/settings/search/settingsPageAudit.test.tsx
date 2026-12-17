@@ -6,6 +6,15 @@
 import { writeRetentionDays } from "@/lib/retentionPreferences";
 import { EmbeddedProvider } from "@/lib/embedded";
 import { writeThemePalette } from "@/lib/themePalette";
+import {
+  forgetScrollDiagnosticsFlagForTests,
+  writeScrollDiagnosticsEnabled,
+} from "@/components/chat/scrollDiagnostics/flag";
+import {
+  type ScrollDiagnosticsRecord,
+  memoryStore,
+  setScrollDiagnosticsStoreForTests,
+} from "@/components/chat/scrollDiagnostics/store";
 import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -334,9 +343,26 @@ interface InlineAction {
   close: () => Promise<void>;
 }
 
+/** A scroll diagnostics record kept from before the switch was turned off. */
+const keptScrollRecord: ScrollDiagnosticsRecord = {
+  at: "2026-12-01T12:00:00.000Z",
+  kind: "escaped-shift",
+  details: {},
+  repeats: 0,
+  sessionId: "s",
+  appVersion: null,
+  platform: { app: "browser", ua: "Chrome 131 / macOS" },
+  display: { dpr: 1, zoom: 1, visualScale: 1, pane: { width: 800, height: 600 } },
+  events: [],
+  truncatedEvents: 0,
+  bytes: 0,
+};
+
 /** No Electron shell: the page's own starting state, before a scenario installs one. */
 function resetScenario() {
   localStorage.clear();
+  forgetScrollDiagnosticsFlagForTests();
+  setScrollDiagnosticsStoreForTests(memoryStore());
   setOmnigentHostConfig({});
 }
 
@@ -838,6 +864,34 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     ],
     ready: ["Search memories", "Use managed memory"],
     states: { "managed-memory": ["loaded", "preference-loaded", "search"] },
+  },
+  {
+    section: "general",
+    scenario: "web › scroll diagnostics on",
+    ready: [TITLES_LOADED, { label: "Copy scroll diagnostics" }],
+    hides: GENERAL_WEB_HIDES,
+    states: {
+      "session-title-instructions": ["loaded"],
+      "transcript-scroll-diagnostics": ["on"],
+    },
+    setup: () => {
+      writeScrollDiagnosticsEnabled(true);
+    },
+  },
+  {
+    section: "general",
+    scenario: "web › scroll diagnostics off, records kept",
+    ready: [TITLES_LOADED, { label: "Copy scroll diagnostics" }],
+    hides: GENERAL_WEB_HIDES,
+    states: {
+      "session-title-instructions": ["loaded"],
+      "transcript-scroll-diagnostics": ["records"],
+    },
+    setup: () => {
+      const store = memoryStore();
+      void store.add(keptScrollRecord);
+      setScrollDiagnosticsStoreForTests(store);
+    },
   },
   {
     section: "general",
