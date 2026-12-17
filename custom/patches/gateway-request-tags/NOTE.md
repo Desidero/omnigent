@@ -1,7 +1,7 @@
 # gateway-request-tags
 
 Needs: none
-Covers: 93d893c76cd23900
+Covers: ae47e5d8351c4eb2
 
 Requests to a Databricks Unity Gateway carry the session id and the session's
 labels in the `Databricks-Ai-Gateway-Request-Tags` header, next to upstream's
@@ -21,6 +21,7 @@ CI tags and within its 4 KiB budget.
 - `OMNIGENT_GATEWAY_REQUEST_TAGS=0` in the environment of the host daemon or the CLI turns the header off; the host forwards the variable to its runners.
 - Tags are read when the harness process or native CLI starts, so a label edit reaches the header after the next launch or respawn.
 - A codex-native app-server carries only its own session's tags, never tags inherited from the environment that launched it.
+- The runner's claude-native launch tags with the labels upstream already reads for the launch (`claude_labels`: the init envelope's, else `_ClaudeSessionLaunchMetadata.labels`); the series adds no labels field or keyword of its own there.
 
 ## Key code
 
