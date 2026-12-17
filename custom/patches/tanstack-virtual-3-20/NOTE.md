@@ -1,7 +1,7 @@
 # tanstack-virtual-3-20
 
 Needs: none
-Covers: a1e62dbd8d71f1dd
+Covers: 7d9b9cd7290ab748
 
 Moves `@tanstack/react-virtual` to 3.14.34 (virtual-core 3.20.0), the
 release with chat mode: `anchorTo: "end"` anchoring, end pins gated by
@@ -16,14 +16,13 @@ change on its own; the transcript series use it.
 ## Must hold
 
 - `web/package.json` and `pnpm-lock.yaml` change only `@tanstack/react-virtual` and `@tanstack/virtual-core`.
-- `pnpm-workspace.yaml` adds exactly `@tanstack/virtual-core@3.20.0` and `@tanstack/react-virtual@3.14.34` to `minimumReleaseAgeExclude`; both go once they are older than the cooldown (after 2026-12-17 11:32 UTC).
+- `pnpm-workspace.yaml` is not touched: both releases are past the `minimumReleaseAge` cooldown, so they need no `minimumReleaseAgeExclude` entries.
 - `pnpm install --frozen-lockfile` passes.
 
 ## Key code
 
 - `web/package.json`
 - `pnpm-lock.yaml`
-- `pnpm-workspace.yaml`
 
 ## Tests
 
