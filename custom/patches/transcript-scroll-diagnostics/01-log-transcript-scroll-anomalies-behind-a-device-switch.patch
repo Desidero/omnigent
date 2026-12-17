@@ -1,0 +1,4350 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Thu, 17 Dec 2026 14:26:25 +0000
+Subject: [PATCH] feat(web): log transcript scroll anomalies behind a device
+ switch
+
+Users reported small jumps in the transcript on desktop that nobody could
+reproduce on demand. The transcript's rule is that a reader away from the
+end is never moved, a reader at the end follows new output, and they
+leave or return only by their own input, by sending, or by Jump to
+latest. A break of that rule lasts a frame or two and leaves no trace, so
+it needs to be caught where it happens.
+
+With Settings > General > Diagnostics > "Log transcript scroll jumps" on
+(or the localStorage key omnigent.transcriptScrollDiagnostics.v1 = "on"),
+each transcript keeps the last 15 s of cheap events in memory. Frames are
+sampled after paint while the pane moves or its content changes: the
+reader's rows and their edges, or inside a reply taller than the view the
+content at its top; scrollTop and sizes; the follow state. Around them go
+reader input by type, the follow controller's requests, transitions,
+holds and pins, history prepends, each row size change with the rule of
+the transcript's predicate that answered it, and each scrollTop write by
+the virtualizer, so a jump names its writer.
+
+A pure detector (scrollDiagnostics/detector.ts) reports an unexplained
+shift, drift or flip while escaped (confirmed on the next sample, so a
+change the virtualizer corrects is not one), a scrollTop jump, a follower
+resting short of the end or painted short for a frame, an escape or
+re-lock with no input, a blank band and a false top. A held pointer, the
+select hold, find, and reflows (width, zoom) count as the reader's or the
+app's; rests under the loop hold are only counted. Each report saves one
+record a second later, with that second of post-roll: the anomaly, the
+buffer (older frames thinned), the session id, server version, coarse
+platform and display. "Save last 15 s" in Settings and
+__omnigentScrollDiagnostics.mark() save one by hand. Records go to
+IndexedDB: 250 KB each, 50 and about 2 MB in all, the newest three of each
+kind kept; eviction reads a size index, not the records. They hold row
+keys and positions, never message text. Settings shows the count and
+copies, downloads or clears them while any are kept.
+
+The follow controller gains an optional probe and shares its key
+attribution (keyScrollIntent); VirtualBubbleList names the rule of each
+size answer and reports the virtualizer's writes while the switch is on.
+Off, nothing is attached: no listener, observer, frame or probe, and the
+predicate is the original. Nothing here changes scrolling, and the
+recorder never throws into the list or the controller.
+
+The desktop feature-flag system is not used: this shell lists no remote
+flags and browsers only override flags a build registers, so it could not
+be turned on in any of the three apps without a shell change.
+
+Tests: detector.test.ts (each kind; reader input, flings, a held pointer
+or select hold, find, reflows, sends, Jump to latest, detaches, anchored
+prepends and one-edge growth do not fire; drift, flips, the in-row point,
+corrections between rows, the loop-hold count); recorder.test.tsx (on the
+real virtual core: a 10px write while escaped records one, a wheel does
+not; a row above re-measured and corrected records nothing, uncorrected
+records one naming the rule and the write; nothing attached or recorded
+while off); recorder.timing.test.ts (sampling past the input window at 60
+and 120 Hz, a touch lifted from a removed row, keys outside the
+transcript, a selection drag, the in-row point, records per conversation
+with post-roll, the record cap under 15 s of frames, saving by hand after
+the transcript closed); store.test.ts (caps, per-kind retention, the
+summary, a failed clear reported). With the switch forced on, the
+transcript suites record only the jumps their limit tests describe and
+the flips of the loop test before its hold.
+
+Not upstream yet: not proposed; it diagnoses the fork's transcript-follow
+series.
+
+Signed-off-by: Desidero <desidero@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/transcript-scroll-diagnostics.md         | 146 ++++
+ web/src/components/chat/Transcript.tsx        |  74 +-
+ .../chat/scrollDiagnostics/detector.test.ts   | 484 +++++++++++
+ .../chat/scrollDiagnostics/detector.ts        | 642 ++++++++++++++
+ .../components/chat/scrollDiagnostics/flag.ts |  58 ++
+ .../chat/scrollDiagnostics/recorder.test.tsx  | 263 ++++++
+ .../scrollDiagnostics/recorder.timing.test.ts | 398 +++++++++
+ .../chat/scrollDiagnostics/recorder.ts        | 782 ++++++++++++++++++
+ .../chat/scrollDiagnostics/store.test.ts      | 199 +++++
+ .../chat/scrollDiagnostics/store.ts           | 408 +++++++++
+ .../scrollDiagnostics/useScrollDiagnostics.ts |  57 ++
+ web/src/components/chat/transcriptFollow.ts   |  87 +-
+ web/src/pages/SettingsPage.tsx                |   4 +
+ .../ScrollDiagnosticsControl.test.tsx         | 100 +++
+ .../settings/ScrollDiagnosticsControl.tsx     | 164 ++++
+ .../pages/settings/search/catalog/general.ts  |  23 +
+ .../search/settingsPageAudit.test.tsx         |  54 ++
+ 17 files changed, 3913 insertions(+), 30 deletions(-)
+ create mode 100644 docs/transcript-scroll-diagnostics.md
+ create mode 100644 web/src/components/chat/scrollDiagnostics/detector.test.ts
+ create mode 100644 web/src/components/chat/scrollDiagnostics/detector.ts
+ create mode 100644 web/src/components/chat/scrollDiagnostics/flag.ts
+ create mode 100644 web/src/components/chat/scrollDiagnostics/recorder.test.tsx
+ create mode 100644 web/src/components/chat/scrollDiagnostics/recorder.timing.test.ts
+ create mode 100644 web/src/components/chat/scrollDiagnostics/recorder.ts
+ create mode 100644 web/src/components/chat/scrollDiagnostics/store.test.ts
+ create mode 100644 web/src/components/chat/scrollDiagnostics/store.ts
+ create mode 100644 web/src/components/chat/scrollDiagnostics/useScrollDiagnostics.ts
+ create mode 100644 web/src/pages/settings/ScrollDiagnosticsControl.test.tsx
+ create mode 100644 web/src/pages/settings/ScrollDiagnosticsControl.tsx
+
+diff --git a/docs/transcript-scroll-diagnostics.md b/docs/transcript-scroll-diagnostics.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..a2fff038d0cacc1f62bbf971decf8a18002ce977
+--- /dev/null
++++ b/docs/transcript-scroll-diagnostics.md
+@@ -0,0 +1,146 @@
++# Transcript scroll diagnostics
++
++A switch that quietly records what the chat transcript was doing when its
++scrolling breaks the rule it is built on:
++
++- while you are away from the newest message, nothing moves;
++- while you are at the end, new output follows you;
++- you leave or come back only by your own input, by sending, or by Jump to
++  latest.
++
++It is for bug reports about small jumps, a transcript that stops following, or
++blank space where messages should be. It records on the device where it is
++turned on, shows nothing while it runs, and sends nothing anywhere: you copy or
++download the records and attach them to a report yourself. When you see a jump
++it did not catch, save the last 15 seconds by hand.
++
++## Turn it on
++
++One switch per device and browser profile, for every session. Off by default.
++
++- **Desktop app, browser or phone:** Settings › General › Diagnostics ›
++  **Log transcript scroll jumps**.
++- **Console:** `localStorage.setItem("omnigent.transcriptScrollDiagnostics.v1", "on")`,
++  then reload. While it is on, `__omnigentScrollDiagnostics.disable()` turns it
++  off.
++
++Turning it on in Settings starts logging in this window at once. Other open
++windows start when they reload.
++
++While the switch is off nothing is attached: no listeners, observers or
++animation frames.
++
++## Get the records out
++
++Settings › General › Diagnostics shows how many records are kept and when the
++last was taken, and:
++
++- **Save last 15 s** (while the switch is on): saves what the transcript did in
++  the last 15 seconds as a `manual` record, whether or not anything was
++  detected. From Settings this is the 15 seconds before you left the
++  transcript.
++- **Copy** puts one JSON document on the clipboard; **Download** saves it as
++  `omnigent-scroll-diagnostics-<time>.json`; **Clear** deletes the records.
++  These stay while records are kept, even with the switch off.
++
++In the console, `window.__omnigentScrollDiagnostics` (installed while the
++switch is on) has `mark(note?)` (the same as Save last 15 s, with a note of
++up to 500 characters; it resolves to how many transcripts it saved once they
++are stored, and rejects if storing one failed), `list()` (one line per record),
++`export()` (the JSON document), `copy()`, `download()`, `clear()`,
++`enabled()`, `enable()` and `disable()`. The methods that read records return
++promises.
++
++## What counts as an anomaly
++
++| Kind                   | When                                                                                                                   | Threshold                                                                                                                                                                                                                |
++| ---------------------- | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
++| `escaped-shift`        | Away from the end, what the reader sees first moved with no reader input in the last 250 ms and no app move under way. | Both edges of every tracked point moved the same way by more than 2 px, and stayed there in the next sample; or drifted that far in smaller steps since the view was last still or explained; or flipped back and forth. |
++| `scroll-jump`          | Same conditions, but none of the previous sample's rows is still mounted to compare, and `scrollTop` jumped.           | A quarter of the view.                                                                                                                                                                                                   |
++| `lost-follow`          | Following, but the view rests short of the end.                                                                        | More than 2 px, for 3 samples, after 2 samples without a size change, with no end command in flight.                                                                                                                     |
++| `follow-flicker`       | Following with nothing holding pins, the view was painted short of the end and then came back.                         | More than 2 px; one sample with nothing growing, or two after growth.                                                                                                                                                    |
++| `escape-without-input` | Following stopped with no reader input in the last 250 ms (not by a restore, navigation or Jump to top).               | -                                                                                                                                                                                                                        |
++| `relock-away-from-end` | Following started again without send or Jump to latest, either more than 2 px from the end or with no reader input.    | -                                                                                                                                                                                                                        |
++| `blank-band`           | The mounted rows do not cover the part of the list in view.                                                            | More than 32 px uncovered, for 2 samples.                                                                                                                                                                                |
++| `false-top`            | After the reader scrolled the transcript, the first row's top is in view while older history exists.                   | 2 samples.                                                                                                                                                                                                               |
++| `manual`               | Saved by hand.                                                                                                         | -                                                                                                                                                                                                                        |
++
++The points tracked are the row at the top of the view and, when it starts
++above the view, the next row whose top is in view. Inside a row taller than the
++view (a long reply), it is the content at the top of the view inside that row.
++A row that changed size with one edge held (a reply growing below where you
++read, or a page extending a reply held by its bottom) did not move you, so it
++does not count.
++
++Reader input is a wheel, a finger on the transcript and the fling after it, a
++pointer held in the transcript (its scrollbar, a selection drag, a middle-click
++autoscroll), the app's scrollbar thumb, scroll keys while focus is in the
++transcript (or on the page after a click in it), find next (Cmd/Ctrl+G, F3),
++and focus moving into the transcript. While the find bar has focus, find moves
++the transcript too. An app move is a restore of your place, message
++navigation, a deep link, Jump to top, a drawer drag, or a new pane width or
++zoom: it lasts until the transcript has been still for 1 s.
++
++A shift is confirmed on the next sample, after the next paint: a change the
++virtualizer corrects in the frame after it was sampled is not recorded. Rests
++under the follow controller's loop hold are by design: they are not recorded,
++only counted (`loopHeldRests`) on the next record. Repeats of one kind within
++10 s are counted into its next record rather than saved again; opening
++another conversation starts that limit over.
++
++## What a record holds
++
++- `kind`, `details` (numbers such as the shift, the change in `scrollTop` and
++  scroll height, the distance from the end), and `repeats`.
++- The events of the 15 s before it and the 1 s after it, with `t` in
++  milliseconds relative to the anomaly; frames older than 3 s are thinned to ten
++  a second:
++  - frames, sampled after each paint while the transcript moves or its content
++    changes: `scrollTop`, scroll height, view height and width, the pixel ratio,
++    the tracked points' keys and edges, the mounted rows' extent, the
++    virtualizer's total size, range, count and iOS hold offset, the follow state
++    and its hold;
++  - reader input, by type only; the app's follow requests (send, Jump to
++    latest, detach, pin); follow and hold changes and what caused them; pins and
++    whether a resize led to them; history pages landing, with `scrollTop`;
++  - each row size change, with the transcript's answer to whether the view
++    should hold (`adjusted`), the rule that decided it (`rule`), and the row's
++    start relative to the scroll offset (`start`);
++  - each `scrollTop` write by the virtualizer (`write`: from, to, and the size
++    correction it carried), so a jump names its writer.
++- The time, the session id, the server version, the platform (desktop app,
++  phone app, phone browser or browser, with the browser family, its major
++  version and the OS), and the display: pixel ratio, an estimate of the page
++  zoom, pinch zoom and the transcript's size.
++
++Records hold row keys (a kind and an item id, such as `user:<id>`) and
++positions. They hold no message text or other content.
++
++## Storage
++
++Records are kept in this site's IndexedDB (`omnigent-scroll-diagnostics`): the
++newest 50 and at most about 2 MB, oldest dropped first, but the newest three of
++each kind stay while older records of other kinds can go. One record is at most
++250 KB of UTF-8 JSON; past that its oldest events are dropped and counted in
++`truncatedEvents`. IndexedDB writes are asynchronous, so saving a record does
++not hold up the frame it describes, and the records stay out of the
++localStorage quota that settings share. Where IndexedDB refuses to open, such
++as some private windows, records last until the page reloads: Settings says
++storage is unavailable, and Clear says that records saved before may still be
++on disk. Once it is open, a failed write or clear is reported as an error, not
++taken for done.
++
++## Limits
++
++- A change that fires no scroll or resize event (one that moves content inside
++  the row you read and leaves its height the same) is seen only if sampling is
++  already running.
++- A main-thread stall longer than 250 ms during a fling can end the reader's
++  input window early.
++- An IndexedDB open that never settles leaves saving waiting.
++- Records stay across sign-out on a shared browser profile; clear them there.
++- Shifts the reader causes (during a gesture or a fling) are not checked.
++- Find's open state is read from page focus: when the find bar holds focus,
++  find counts as the reader's.
++- An app move that writes `scrollTop` more than 1 s after the transcript went
++  quiet, without detaching first, is recorded as a shift.
+diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
+index d77dda186a2897d062d20a1f4db25e768d5f3d4e..a341dc237f67b33f3d33aea7b404ed2b97321dc1 100644
+--- a/web/src/components/chat/Transcript.tsx
++++ b/web/src/components/chat/Transcript.tsx
+@@ -25,6 +25,11 @@ import {
+ } from "@/components/ai-elements/conversation";
+ import { Message, MessageContent } from "@/components/ai-elements/message";
+ import { ElicitationCard } from "@/components/blocks/ApprovalCard";
++import { useScrollDiagnostics } from "@/components/chat/scrollDiagnostics/useScrollDiagnostics";
++import {
++  type ScrollDiagnosticsRecorder,
++  describeListForDiagnostics,
++} from "@/components/chat/scrollDiagnostics/recorder";
+ import { TaskMarkersProvider } from "@/components/blocks/TaskActivityMessage";
+ import { readTaskActivity, taskMarkerId } from "@/lib/taskActivity";
+ import { cn } from "@/lib/utils";
+@@ -1213,9 +1218,14 @@ export function VirtualBubbleList({
+   );
+ 
+   // Which re-measures move the scroll position (the reader's view stays put):
+-  // rows above the reader's, never the row they read or rows below it.
+-  const adjustForReader = useCallback(
+-    (item: VirtualItem, delta: number, instance: Virtualizer<HTMLElement, Element>): boolean => {
++  // rows above the reader's, never the row they read or rows below it. The
++  // rule that decided is for scroll diagnostics.
++  const decideAdjustForReader = useCallback(
++    (
++      item: VirtualItem,
++      delta: number,
++      instance: Virtualizer<HTMLElement, Element>,
++    ): { adjust: boolean; rule: string } => {
+       const offset = instance.scrollOffset ?? 0;
+       const key = String(item.key);
+       const remounted = measuringRemountRef.current;
+@@ -1229,29 +1239,40 @@ export function VirtualBubbleList({
+         });
+       }
+       // 1. First measure: the estimate above the fold is corrected.
+-      if (!instance.itemSizeCache.has(item.key)) return item.start < offset;
++      if (!instance.itemSizeCache.has(item.key))
++        return { adjust: item.start < offset, rule: "first-measure" };
+       // 2. A remounted row answers from a stale cached size.
+-      if (remounted && item.start < offset) return true;
++      if (remounted && item.start < offset) return { adjust: true, rule: "remount" };
+       // 3. Entirely above the fold, in both scroll directions.
+-      if (item.end <= offset) return true;
++      if (item.end <= offset) return { adjust: true, rule: "above" };
+       // 4. The row a page just renamed grew at its top: hold its bottom edge,
+       // unless the reader is in an undelivered copy before it.
+       if (renamedRowKeysRef.current.has(key) && !readerInCopy(offset, instance, bubblesRef.current))
+-        return true;
+-      if (item.start >= offset) return false;
++        return { adjust: true, rule: "renamed" };
++      if (item.start >= offset) return { adjust: false, rule: "below" };
+       // 5. Spans the fold, with a later row fully in view: hold that row.
+-      if (laterRowFitsView(item, offset, instance)) return true;
++      if (laterRowFitsView(item, offset, instance)) return { adjust: true, rule: "later-row" };
+       // 6. Spans the fold and fills the view: held when the change is above the
+       // reading point inside it.
+       const anchor = inRowAnchorRef.current;
+-      return anchor !== null && anchor.key === key && changedAboveReader(anchor, delta);
++      return {
++        adjust: anchor !== null && anchor.key === key && changedAboveReader(anchor, delta),
++        rule: "in-row",
++      };
+     },
+     [],
+   );
++  const adjustForReader = useCallback(
++    (item: VirtualItem, delta: number, instance: Virtualizer<HTMLElement, Element>): boolean =>
++      decideAdjustForReader(item, delta, instance).adjust,
++    [decideAdjustForReader],
++  );
+ 
+   // What the reader of a row filling the view is reading (rule 6), captured on
+   // scroll events and after each batch of measurements.
+   const inRowAnchorRef = useRef<InnerAnchor | null>(null);
++  // Scroll diagnostics, for the virtualizer's writes (set below, once the hook has run).
++  const diagnosticsRef = useRef<ScrollDiagnosticsRecorder | null>(null);
+   const captureQueuedRef = useRef(false);
+   const captureInRowAnchorRef = useRef<(afterScroll: boolean) => void>(() => {});
+   captureInRowAnchorRef.current = (afterScroll) => {
+@@ -1304,7 +1325,14 @@ export function VirtualBubbleList({
+     scrollEndThreshold: endThreshold(follow ? gateOpen(follow.getState()) : false),
+     // The library's own writes (end pins, size corrections) are not the reader's moves.
+     scrollToFn: (offset, options, instance) => {
++      const from = scrollEl?.scrollTop ?? 0;
+       elementScroll(offset, options, instance);
++      diagnosticsRef.current?.noteWrite(
++        from,
++        offset + (options.adjustments ?? 0),
++        options.adjustments ?? 0,
++        options.behavior === "smooth",
++      );
+       followRef.current?.virtualizerWrote();
+     },
+     // Unrounded, unlike the library default: in-flow rows sit at their exact
+@@ -1325,8 +1353,26 @@ export function VirtualBubbleList({
+         : element.getBoundingClientRect().height;
+     },
+   });
+-  if (virtualizer.shouldAdjustScrollPositionOnItemSizeChange !== adjustForReader)
+-    virtualizer.shouldAdjustScrollPositionOnItemSizeChange = adjustForReader;
++  // Scroll diagnostics, while the device's switch is on; off, nothing is attached.
++  const diagnostics = useScrollDiagnostics({
++    scrollEl,
++    follow,
++    conversationId,
++    sessionId: () => conversationId ?? null,
++    history: () => {
++      const state = useChatStore.getState();
++      return { more: state.hasMoreHistory, loading: state.loadingMoreHistory };
++    },
++    list: () => describeListForDiagnostics(virtualizer, headerRef.current, wrapperRef.current),
++    unvirtualized: () => disableVirtualization,
++  });
++  diagnosticsRef.current = diagnostics;
++  const shouldAdjust = useMemo(
++    () => diagnostics?.wrapAdjust(decideAdjustForReader) ?? adjustForReader,
++    [diagnostics, decideAdjustForReader, adjustForReader],
++  );
++  if (virtualizer.shouldAdjustScrollPositionOnItemSizeChange !== shouldAdjust)
++    virtualizer.shouldAdjustScrollPositionOnItemSizeChange = shouldAdjust;
+ 
+   // Follow pins go through the virtualizer, so its scroll state stays in step
+   // with them, and its own end pins open and close with the follow gate.
+@@ -1581,6 +1627,8 @@ export function VirtualBubbleList({
+         virtualizer.resizeItem(Number(node.dataset.index), node.getBoundingClientRect().height);
+       }
+     }
++    if (prependCommitRef.current)
++      diagnostics?.note({ type: "prepend", count: bubbles.length, top: scrollEl?.scrollTop ?? 0 });
+     prependCommitRef.current = false;
+     renamedRowKeysRef.current.clear();
+     // A row appended at the end: pin it in this commit if the reader still
+@@ -1615,7 +1663,7 @@ export function VirtualBubbleList({
+         {headerBlock}
+         <div className="flex w-full flex-col" style={{ rowGap: ROW_GAP_PX }}>
+           {bubbles.map((bubble, index) => (
+-            <div key={rowKey(bubble)} className="relative">
++            <div key={rowKey(bubble)} data-bubble-key={rowKey(bubble)} className="relative">
+               <BubbleView
+                 bubble={bubble}
+                 isLastAssistant={index === lastAssistantIndex}
+diff --git a/web/src/components/chat/scrollDiagnostics/detector.test.ts b/web/src/components/chat/scrollDiagnostics/detector.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..046b52cc55505f2e615f304b5e78c6eb8ff62aa4
+--- /dev/null
++++ b/web/src/components/chat/scrollDiagnostics/detector.test.ts
+@@ -0,0 +1,484 @@
++import { describe, expect, it } from "vitest";
++import {
++  type AnomalyKind,
++  DIAGNOSTIC_THRESHOLDS,
++  type DiagnosticEvent,
++  type DiagnosticFrame,
++  type DiagnosticInput,
++  INITIAL_DETECTOR_STATE,
++  detectorDeadline,
++  stepDetector,
++} from "./detector";
++
++const VIEW = 600;
++
++/** Row "a" (or `key`) at `offset` in the view, `height` tall. */
++const row = (offset: number, height = 200, key = "assistant:a") => ({
++  key,
++  offset,
++  bottom: offset + height,
++});
++
++/** An escaped reader mid-transcript: row "a" at the top of the view, rows covering it. */
++function frame(t: number, overrides: Partial<DiagnosticFrame> = {}): DiagnosticFrame {
++  return {
++    type: "frame",
++    t,
++    top: 2000,
++    height: 5000,
++    client: VIEW,
++    width: 400,
++    dpr: 1,
++    following: false,
++    hold: null,
++    endPending: false,
++    anchors: [row(-40)],
++    tracked: [row(-40)],
++    rows: { top: -300, bottom: 900, first: 10 },
++    list: { top: -1900, bottom: 3000 },
++    touching: false,
++    pointerHeld: false,
++    unvirtualized: false,
++    find: false,
++    moreHistory: false,
++    loadingHistory: false,
++    ...overrides,
++  };
++}
++
++/** Following at the end: distance 0. */
++function atEnd(t: number, overrides: Partial<DiagnosticFrame> = {}): DiagnosticFrame {
++  return frame(t, { following: true, top: 5000 - VIEW, ...overrides });
++}
++
++/** The anomalies `events` reveal, with one more frame like the last, which confirms a held shift. */
++function run(events: DiagnosticEvent[]): AnomalyKind[] {
++  let state = INITIAL_DETECTOR_STATE;
++  const kinds: AnomalyKind[] = [];
++  const last = events.at(-1);
++  const confirm: DiagnosticEvent[] =
++    last?.type === "frame" ? [{ ...last, t: last.t + 16, tracked: last.anchors }] : [];
++  for (const event of [...events, ...confirm]) {
++    const step = stepDetector(state, event);
++    state = step.state;
++    kinds.push(...step.anomalies.map((anomaly) => anomaly.kind));
++  }
++  return kinds;
++}
++
++/** `count` frames 16ms apart from `start`, each from `make`. */
++function frames(
++  start: number,
++  count: number,
++  make: (t: number) => DiagnosticFrame,
++): DiagnosticFrame[] {
++  return Array.from({ length: count }, (_, index) => make(start + index * 16));
++}
++
++/** The content at the top of the view inside a tall row "a". */
++const inner = (offset: number, bottom: number) => ({
++  key: "assistant:a#inner",
++  offset,
++  bottom,
++  inner: true,
++});
++
++const shifted = (t: number) => frame(t, { tracked: [row(-30)], anchors: [row(-30)] });
++
++describe("stepDetector", () => {
++  it.each<[string, DiagnosticEvent[], AnomalyKind[]]>([
++    ["a still frame", [frame(0), frame(16)], []],
++    ["the anchor shifts while escaped, with no input", [frame(0), shifted(16)], ["escaped-shift"]],
++    ["a shift within the 2px threshold", [frame(0), frame(16, { tracked: [row(-38.5)] })], []],
++    [
++      "a row held by its bottom edge grows at its top (a renamed row, the in-row anchor)",
++      [frame(0), frame(16, { tracked: [row(-340, 500)], anchors: [row(-340, 500)] })],
++      [],
++    ],
++    [
++      "a row grows below the reading point (streaming)",
++      [frame(0), frame(16, { tracked: [row(-40, 600)], anchors: [row(-40, 600)] })],
++      [],
++    ],
++    [
++      "both edges move: something above grew uncorrected",
++      [frame(0), frame(16, { tracked: [row(-20, 220)], anchors: [row(-20, 220)] })],
++      ["escaped-shift"],
++    ],
++    [
++      "a page lands between the top row and the next (the top row stays)",
++      [
++        frame(0, { anchors: [row(-60, 300), row(256, 200, "user:b")] }),
++        frame(16, {
++          anchors: [row(-60, 300), row(256, 180, "user:older")],
++          tracked: [row(-60, 300), row(452, 200, "user:b")],
++        }),
++      ],
++      [],
++    ],
++    [
++      "both rows in view move together",
++      [
++        frame(0, { anchors: [row(-60, 300), row(256, 200, "user:b")] }),
++        frame(16, { tracked: [row(-50, 300), row(266, 200, "user:b")] }),
++      ],
++      ["escaped-shift"],
++    ],
++    [
++      "a wheel scroll moves the anchor",
++      [frame(0), { type: "input", t: 10, input: "wheel" }, shifted(16)],
++      [],
++    ],
++    [
++      "a fling keeps moving after the finger lifts",
++      [
++        frame(0),
++        { type: "input", t: 10, input: "touch" },
++        frame(200, { top: 1900, tracked: [row(60)] }),
++        frame(400, { top: 1800, tracked: [row(160)] }),
++        frame(600, { top: 1700, tracked: [row(260)] }),
++      ],
++      [],
++    ],
++    ["a finger resting on the pane", [frame(0), { ...shifted(16), touching: true }], []],
++    [
++      "a selection drag autoscrolls (the select hold)",
++      [frame(0), { ...shifted(16), hold: "select" }],
++      [],
++    ],
++    ["a new pane width reflows the rows", [frame(0), { ...shifted(16), width: 320 }], []],
++    ["a zoom change (pixel ratio)", [frame(0), { ...shifted(16), dpr: 1.25 }], []],
++    [
++      "a slow drift, under the threshold each frame",
++      [
++        frame(0),
++        frame(16, { tracked: [row(-39)], anchors: [row(-39)] }),
++        frame(32, { tracked: [row(-38)], anchors: [row(-38)] }),
++        frame(48, { tracked: [row(-37)], anchors: [row(-37)] }),
++      ],
++      ["escaped-shift"],
++    ],
++    [
++      "inside a tall row, the content read moves and the row's top stays",
++      [
++        frame(0, { anchors: [row(-400, 2000), inner(-300, 1600)] }),
++        frame(16, {
++          anchors: [row(-400, 2060), inner(-240, 1660)],
++          tracked: [row(-400, 2060), inner(-240, 1660)],
++        }),
++      ],
++      ["escaped-shift"],
++    ],
++    [
++      "inside a tall row, streaming below the reading point",
++      [
++        frame(0, { anchors: [row(-400, 2000), inner(-300, 1600)] }),
++        frame(16, {
++          anchors: [row(-400, 2060), inner(-300, 1660)],
++          tracked: [row(-400, 2060), inner(-300, 1660)],
++        }),
++      ],
++      [],
++    ],
++    ["the scrollbar held", [frame(0), { ...shifted(16), pointerHeld: true }], []],
++    ["native find moves the pane", [frame(0), { ...shifted(16), find: true }], []],
++    [
++      "find next from the page (Cmd+G)",
++      [frame(0), { type: "input", t: 10, input: "find" }, shifted(16)],
++      [],
++    ],
++    [
++      "unvirtualized after find closed, the page focused again",
++      [frame(0, { unvirtualized: true }), { ...shifted(16), unvirtualized: true }],
++      ["escaped-shift"],
++    ],
++    [
++      "a restore or navigation (detach) moves the reader",
++      [frame(0), { type: "app", t: 5, request: "detach" }, shifted(16), frame(500, { top: 0 })],
++      [],
++    ],
++    [
++      "a jump long after the app's move settled",
++      [
++        frame(0),
++        { type: "app", t: 5, request: "detach" },
++        frame(16),
++        frame(16 + DIAGNOSTIC_THRESHOLDS.appSettleMs + 100),
++        shifted(16 + DIAGNOSTIC_THRESHOLDS.appSettleMs + 116),
++      ],
++      ["escaped-shift"],
++    ],
++    [
++      "a jump on the first frame sampled after an app move went quiet",
++      [
++        frame(0),
++        { type: "app", t: 5, request: "detach" },
++        frame(16, { top: 0 }),
++        frame(32, { top: 0 }),
++        // Sampling stopped; seconds later something moves the pane 10px.
++        frame(5032, { top: 10, tracked: [row(-30)], anchors: [row(-30)] }),
++      ],
++      ["escaped-shift"],
++    ],
++    [
++      "a prepend the virtualizer anchors (scrollTop grows, the row stays)",
++      [
++        frame(0),
++        { type: "prepend", t: 8, count: 400, top: 2000 },
++        frame(16, { top: 9000, height: 12000 }),
++      ],
++      [],
++    ],
++    [
++      "scrollTop jumps and the anchor row is gone",
++      [frame(0), frame(16, { top: 400, tracked: [], anchors: [row(0, 200, "user:z")] })],
++      ["scroll-jump"],
++    ],
++    [
++      "send while escaped: following again, then the pin",
++      [
++        frame(0),
++        { type: "app", t: 5, request: "send" },
++        { type: "follow", t: 5, following: true, cause: "follow", distance: 2400 },
++        atEnd(16, { tracked: [], anchors: [row(300, 200, "user:new")] }),
++      ],
++      [],
++    ],
++    [
++      "Jump to latest",
++      [
++        frame(0),
++        { type: "app", t: 5, request: "jumpToLatest" },
++        { type: "follow", t: 5, following: true, cause: "follow", distance: 2400 },
++        ...frames(16, 6, (t) => atEnd(t)),
++      ],
++      [],
++    ],
++  ])("%s", (_name, events, expected) => {
++    expect(run(events)).toEqual(expected);
++  });
++
++  it("reports a follower resting short of the end once the content settled", () => {
++    const short = (t: number) => atEnd(t, { top: 5000 - VIEW - 40 });
++    expect(run(frames(0, 6, short))).toEqual(["lost-follow"]);
++  });
++
++  it("takes a return to where the reader was for the correction of a change between rows", () => {
++    // A row above shrinks between the reader's rows: the next sample is the correction.
++    const rows = (t: number, offset: number) =>
++      frame(t, {
++        anchors: [row(offset - 156, 140, "user:a"), row(offset, 140, "user:b")],
++        tracked: [row(offset - 156, 140, "user:a"), row(offset, 140, "user:b")],
++      });
++    const between = frame(16, {
++      anchors: [row(-16, 140, "user:b"), row(140, 140, "user:c")],
++      tracked: [row(-132, 100, "user:a"), row(-16, 140, "user:b")],
++    });
++    const corrected = frame(32, {
++      anchors: [row(-92, 100, "user:a"), row(24, 140, "user:b")],
++      tracked: [row(24, 140, "user:b"), row(180, 140, "user:c")],
++    });
++    expect(run([rows(0, 24), between, corrected])).toEqual([]);
++  });
++
++  it("counts rests under the loop hold into the next record instead of reporting them", () => {
++    let state = INITIAL_DETECTOR_STATE;
++    const reports: { kind: AnomalyKind; details: Record<string, unknown> }[] = [];
++    const feed = (event: DiagnosticEvent) => {
++      const step = stepDetector(state, event);
++      state = step.state;
++      reports.push(...step.anomalies.map(({ kind, details }) => ({ kind, details })));
++    };
++    for (const each of frames(0, 6, (t) => atEnd(t, { top: 4360, hold: "loop" }))) feed(each);
++    expect(reports).toEqual([]);
++    feed({ type: "follow", t: 400, following: false, cause: "scroll", distance: 40 });
++    expect(reports).toEqual([
++      {
++        kind: "escape-without-input",
++        details: { cause: "scroll", distance: 40, loopHeldRests: 1 },
++      },
++    ]);
++  });
++
++  it.each<[string, DiagnosticEvent[], AnomalyKind[]]>([
++    [
++      "the view leaves the end for a frame with nothing growing",
++      [atEnd(0), atEnd(16, { top: 4360 }), atEnd(32)],
++      ["follow-flicker"],
++    ],
++    [
++      "growth pinned in the next frame (one frame short)",
++      [atEnd(0), atEnd(16, { height: 5040 }), atEnd(32, { height: 5040, top: 4440 })],
++      [],
++    ],
++    [
++      "growth left short for two frames, then pinned",
++      [
++        atEnd(0),
++        atEnd(16, { height: 5040 }),
++        atEnd(32, { height: 5080 }),
++        atEnd(48, { height: 5080, top: 4480 }),
++      ],
++      ["follow-flicker"],
++    ],
++    [
++      "the reader's wheel at the end",
++      [atEnd(0), { type: "input", t: 10, input: "wheel" }, atEnd(16, { top: 4360 }), atEnd(32)],
++      [],
++    ],
++  ])("follow flicker: %s", (_name, events, expected) => {
++    expect(run(events)).toEqual(expected);
++  });
++
++  it("waits for growth to settle and for an end command in flight", () => {
++    const growing = frames(0, 10, (t) => atEnd(t, { top: 4400, height: 5000 + t }));
++    expect(run(growing)).toEqual([]);
++    const pending = frames(0, 10, (t) => atEnd(t, { top: 4000, endPending: true }));
++    expect(run(pending)).toEqual([]);
++    const selecting = frames(0, 10, (t) => atEnd(t, { top: 4000, hold: "select" }));
++    expect(run(selecting)).toEqual([]);
++  });
++
++  it.each<[string, DiagnosticEvent[], AnomalyKind[]]>([
++    [
++      "an escape with no input",
++      [atEnd(0), { type: "follow", t: 400, following: false, cause: "scroll", distance: 120 }],
++      ["escape-without-input"],
++    ],
++    [
++      "an escape by the reader's wheel",
++      [
++        atEnd(0),
++        { type: "input", t: 390, input: "wheel" },
++        { type: "follow", t: 400, following: false, cause: "input", distance: 0 },
++      ],
++      [],
++    ],
++    [
++      "an escape by focus moving into the transcript",
++      [
++        atEnd(0),
++        { type: "input", t: 390, input: "focus" },
++        { type: "follow", t: 400, following: false, cause: "scroll", distance: 300 },
++      ],
++      [],
++    ],
++    [
++      "detach (restore, navigation)",
++      [atEnd(0), { type: "follow", t: 400, following: false, cause: "detach", distance: 0 }],
++      [],
++    ],
++    [
++      "a re-lock away from the end",
++      [
++        frame(0),
++        { type: "input", t: 390, input: "wheel" },
++        { type: "follow", t: 400, following: true, cause: "scroll", distance: 80 },
++      ],
++      ["relock-away-from-end"],
++    ],
++    [
++      "a re-lock with no input",
++      [frame(0), { type: "follow", t: 400, following: true, cause: "scroll", distance: 0 }],
++      ["relock-away-from-end"],
++    ],
++    [
++      "the reader scrolls back to the end",
++      [
++        frame(0),
++        { type: "input", t: 390, input: "wheel" },
++        { type: "follow", t: 400, following: true, cause: "scroll", distance: 0 },
++      ],
++      [],
++    ],
++    [
++      "Jump to latest re-locks from anywhere",
++      [frame(0), { type: "follow", t: 400, following: true, cause: "follow", distance: 3000 }],
++      [],
++    ],
++  ])("follow transitions: %s", (_name, events, expected) => {
++    expect(run(events)).toEqual(expected);
++  });
++
++  it("reports a blank band that lasts more than a frame", () => {
++    const blank = (t: number) => frame(t, { rows: { top: 250, bottom: 900, first: 12 } });
++    expect(run([frame(0), blank(16), frame(32)])).toEqual([]);
++    expect(run([frame(0), blank(16), blank(32)])).toEqual(["blank-band"]);
++    // No rows mounted where the list is in view.
++    expect(run([frame(0, { rows: null }), frame(16, { rows: null })])).toEqual(["blank-band"]);
++    // Rows ending above the list's end, in view.
++    const short = (t: number) => frame(t, { rows: { top: -300, bottom: 300, first: 10 } });
++    expect(run([short(0), short(16)])).toEqual(["blank-band"]);
++  });
++
++  it("reports the first row in view while older history exists, after the reader scrolled", () => {
++    const top = (t: number) =>
++      frame(t, {
++        top: 0,
++        moreHistory: true,
++        rows: { top: 80, bottom: 900, first: 0 },
++        list: { top: 80, bottom: 3000 },
++      });
++    expect(run([top(0), top(16), top(32)])).toEqual([]);
++    const scrolledUp = (input: DiagnosticInput, last = top) => [
++      frame(0),
++      { type: "input", t: 10, input } as const,
++      last(100),
++      last(116),
++      last(132),
++    ];
++    expect(run(scrolledUp("wheel"))).toEqual(["false-top"]);
++    // A click or focus, and the pane moved by something else: the reader did not scroll.
++    expect(run(scrolledUp("pointer"))).toEqual([]);
++    expect(run(scrolledUp("focus"))).toEqual([]);
++    // Input, but the pane never moved.
++    expect(run([{ type: "input", t: 0, input: "wheel" }, top(300), top(316)])).toEqual([]);
++    const noHistory = (t: number) => ({ ...top(t), moreHistory: false });
++    expect(run(scrolledUp("wheel", noHistory))).toEqual([]);
++  });
++
++  it("debounces repeats of a kind and counts them into the next report", () => {
++    let state = INITIAL_DETECTOR_STATE;
++    const reports: { kind: AnomalyKind; repeats: number }[] = [];
++    const feed = (event: DiagnosticEvent) => {
++      const step = stepDetector(state, event);
++      state = step.state;
++      reports.push(...step.anomalies.map(({ kind, repeats }) => ({ kind, repeats })));
++    };
++    // Shifts back and forth, every frame.
++    for (let index = 0; index < 20; index++) {
++      const offset = index % 2 === 0 ? -40 : -30;
++      feed(frame(index * 16, { tracked: [row(offset)], anchors: [row(offset)] }));
++    }
++    expect(reports).toEqual([{ kind: "escaped-shift", repeats: 0 }]);
++    const later = DIAGNOSTIC_THRESHOLDS.debounceMs + 400;
++    const moved = row(-20);
++    feed(frame(later, { tracked: [moved], anchors: [moved] }));
++    feed(frame(later + 16, { tracked: [moved], anchors: [moved] }));
++    expect(reports).toEqual([
++      { kind: "escaped-shift", repeats: 0 },
++      // Every frame from the third: the first return could have been a correction.
++      { kind: "escaped-shift", repeats: 16 },
++    ]);
++  });
++
++  it("keeps a deadline while input still explains the view", () => {
++    const { state } = stepDetector(INITIAL_DETECTOR_STATE, {
++      type: "input",
++      t: 100,
++      input: "wheel",
++    });
++    expect(detectorDeadline(state)).toBe(100 + DIAGNOSTIC_THRESHOLDS.inputQuietMs);
++    expect(detectorDeadline(INITIAL_DETECTOR_STATE)).toBe(Number.NEGATIVE_INFINITY);
++  });
++
++  it("starts over on a new conversation", () => {
++    expect(
++      run([
++        frame(0),
++        { type: "reset", t: 8, reason: "conversation" },
++        frame(16, { top: 0, tracked: [] }),
++      ]),
++    ).toEqual([]);
++  });
++});
+diff --git a/web/src/components/chat/scrollDiagnostics/detector.ts b/web/src/components/chat/scrollDiagnostics/detector.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..539aa09264d97cf12933942a08454a220fd12458
+--- /dev/null
++++ b/web/src/components/chat/scrollDiagnostics/detector.ts
+@@ -0,0 +1,642 @@
++// Scroll anomalies, from a stream of transcript events. Pure: the recorder
++// feeds it what it samples and hears, and persists what it reports.
++//
++// The rule it checks: away from the end nothing moves; at the end, output
++// follows; the reader leaves or returns only by their own input, by sending,
++// or by Jump to latest.
++
++/** Reader input, by type only. */
++export type DiagnosticInput =
++  "wheel" | "touch" | "key" | "pointer" | "scrollbar" | "focus" | "find";
++
++/** Input that scrolls the pane itself; a click or focus alone does not. */
++const SCROLLING_INPUTS: ReadonlySet<DiagnosticInput> = new Set([
++  "wheel",
++  "touch",
++  "key",
++  "scrollbar",
++  "find",
++]);
++
++/** What the app asked the follow controller to do. */
++export type DiagnosticRequest =
++  "send" | "jumpToLatest" | "detach" | "suspend" | "release" | "pinNow";
++
++/** A pin hold that closes the follow gate. */
++export type DiagnosticHold = "select" | "suspend" | "loop";
++
++/** A row's edges; with `inner`, the content at the top of the view inside a row taller than it. */
++export interface RowEdges {
++  key: string;
++  offset: number;
++  bottom: number;
++  inner?: boolean;
++}
++
++/** One sampled frame. Offsets are in viewport pixels from the pane's top. */
++export interface DiagnosticFrame {
++  type: "frame";
++  t: number;
++  top: number;
++  height: number;
++  client: number;
++  /** The pane's width and the device pixel ratio: a change reflows the rows (window, sidebar, zoom). */
++  width: number;
++  dpr: number;
++  following: boolean;
++  hold: DiagnosticHold | null;
++  endPending: boolean;
++  /** What the reader sees first: the row at the top of the view and the next whose top is in view, or inside a tall row its content at the top. */
++  anchors: RowEdges[];
++  /** The previous frame's anchors that are still mounted, measured in this frame. */
++  tracked: RowEdges[];
++  /** The mounted rows' extent, and the index of the first. */
++  rows: { top: number; bottom: number; first: number | null } | null;
++  /** Where rows belong: below the header, to the end of the row block. */
++  list: { top: number; bottom: number } | null;
++  /** The virtualizer: total size, rendered range, count and iOS hold offset. */
++  total?: number;
++  range?: [number, number];
++  count?: number;
++  holdOffset?: number;
++  touching: boolean;
++  /** A pointer pressed in the pane: a selection drag, the scrollbar, a middle-click autoscroll. */
++  pointerHeld: boolean;
++  /** Every row is mounted (native find was opened in this conversation). */
++  unvirtualized: boolean;
++  /** Native find has focus, and its matches move the pane. */
++  find: boolean;
++  moreHistory: boolean;
++  loadingHistory: boolean;
++}
++
++export type DiagnosticEvent =
++  | DiagnosticFrame
++  | { type: "input"; t: number; input: DiagnosticInput }
++  | { type: "app"; t: number; request: DiagnosticRequest }
++  /** The controller started or stopped following; `cause` is the controller event that did it. */
++  | { type: "follow"; t: number; following: boolean; cause: string; distance: number }
++  | { type: "hold"; t: number; hold: DiagnosticHold; on: boolean }
++  /** A pin, and what the controller handled just before it (a resize, a scroll). */
++  | { type: "pin"; t: number; via: "end-command" | "write"; after: string | null }
++  | { type: "resize"; t: number }
++  /** A history page landed above; `count` rows after it, the pane at `top`. */
++  | { type: "prepend"; t: number; count: number; top: number }
++  /**
++   * A row changed size. `adjusted`: the transcript's predicate asked the
++   * virtualizer to keep the view, by `rule`; `start`: the row's start relative
++   * to the scroll offset. Whether a write followed is a `write` event.
++   */
++  | {
++      type: "adjust";
++      t: number;
++      key: string;
++      delta: number;
++      adjusted: boolean;
++      rule: string;
++      start: number;
++    }
++  /** The virtualizer wrote scrollTop: an end pin, a size correction (`adjustments`), a scroll to a row. */
++  | { type: "write"; t: number; from: number; to: number; adjustments: number; smooth: boolean }
++  /** A new conversation in the pane: earlier frames say nothing about this one. */
++  | { type: "reset"; t: number; reason: string };
++
++export type AnomalyKind =
++  | "escaped-shift"
++  | "scroll-jump"
++  | "lost-follow"
++  | "follow-flicker"
++  | "escape-without-input"
++  | "relock-away-from-end"
++  | "blank-band"
++  | "false-top"
++  | "manual";
++
++export const ANOMALY_KINDS: readonly AnomalyKind[] = [
++  "escaped-shift",
++  "scroll-jump",
++  "lost-follow",
++  "follow-flicker",
++  "escape-without-input",
++  "relock-away-from-end",
++  "blank-band",
++  "false-top",
++  "manual",
++];
++
++export interface Anomaly {
++  kind: AnomalyKind;
++  t: number;
++  details: Record<string, number | string | boolean | null>;
++  /** Anomalies of this kind dropped by the debounce since the last one reported. */
++  repeats: number;
++}
++
++export const DIAGNOSTIC_THRESHOLDS = {
++  /** An anchor move larger than this, with nothing to explain it, is a jump. */
++  shiftPx: 2,
++  /** Input this recent explains a move (a scroll in a fling keeps it fresh). */
++  inputQuietMs: 250,
++  /** An app move (restore, navigation, Jump to top, a reflow) lasts until the pane is this quiet. */
++  appSettleMs: 1000,
++  /** And at most this long. */
++  appMoveMaxMs: 30_000,
++  /** A held shift waits this long at most for the frame that confirms it. */
++  confirmMs: 1000,
++  /** Following, the pane rests further than this from the end. */
++  lostFollowPx: 2,
++  /** Frames without a size change before a rest short of the end counts. */
++  settleFrames: 2,
++  /** Consecutive settled frames short of the end. */
++  lostFollowFrames: 3,
++  /** Uncovered list wider than this is a blank band (two row gaps). */
++  blankPx: 32,
++  /** Consecutive frames: one frame of blank is a render catching up. */
++  blankFrames: 2,
++  falseTopFrames: 2,
++  /** One record per kind per this long; repeats are counted into the next. */
++  debounceMs: 10_000,
++} as const;
++
++export type DiagnosticThresholds = typeof DIAGNOSTIC_THRESHOLDS;
++
++export interface DetectorState {
++  lastInputAt: number;
++  /** The last input that scrolls the pane (not a click or focus). */
++  lastScrollInputAt: number;
++  /** The reader moved the pane themselves since the conversation opened. */
++  readerScrolled: boolean;
++  appMove: { since: number; lastActivity: number } | null;
++  prev: DiagnosticFrame | null;
++  /** The reader's rows when the view was last explained (input, an app move, following). */
++  baseline: RowEdges[] | null;
++  /** The reader's points the frame before the previous one: a shift back to them is a correction. */
++  earlier: RowEdges[] | null;
++  /** A shift seen in one frame, reported unless the next frame shows the view back. */
++  pendingShift: { t: number; details: Anomaly["details"]; before: RowEdges[] } | null;
++  /** Shifts in a row that came straight back: a view flipping between two places. */
++  flips: number;
++  framesSinceSizeChange: number;
++  lostFrames: number;
++  /** A run of frames short of the end while following with the gate open, and how it started. */
++  shortRun: { frames: number; fromEnd: boolean; sizeStable: boolean; distance: number } | null;
++  /** Rests short of the end under the loop hold: by design, counted into the next record. */
++  loopRests: number;
++  blankFrames: number;
++  falseTopFrames: number;
++  lastReportAt: Partial<Record<AnomalyKind, number>>;
++  suppressed: Partial<Record<AnomalyKind, number>>;
++}
++
++export const INITIAL_DETECTOR_STATE: DetectorState = {
++  lastInputAt: Number.NEGATIVE_INFINITY,
++  lastScrollInputAt: Number.NEGATIVE_INFINITY,
++  readerScrolled: false,
++  appMove: null,
++  prev: null,
++  baseline: null,
++  earlier: null,
++  pendingShift: null,
++  flips: 0,
++  framesSinceSizeChange: 0,
++  lostFrames: 0,
++  shortRun: null,
++  loopRests: 0,
++  blankFrames: 0,
++  falseTopFrames: 0,
++  lastReportAt: {},
++  suppressed: {},
++};
++
++const round = (value: number) => Math.round(value * 10) / 10;
++
++/** The reader drives the pane now: a finger or pointer down, a selection drag, find, or recent input. */
++function readerActive(
++  state: DetectorState,
++  t: number,
++  frame: DiagnosticFrame | null,
++  thresholds: DiagnosticThresholds,
++): boolean {
++  if (frame && (frame.touching || frame.pointerHeld || frame.find || frame.hold === "select"))
++    return true;
++  return t - state.lastInputAt <= thresholds.inputQuietMs;
++}
++
++/**
++ * Until when a frame that looks settled can still change a verdict: input
++ * explains moves until then, lost-follow waits for it, and a held shift waits
++ * for its confirming frame. The recorder keeps sampling until this has passed.
++ */
++export function detectorDeadline(
++  state: DetectorState,
++  thresholds: DiagnosticThresholds = DIAGNOSTIC_THRESHOLDS,
++): number {
++  const input = state.lastInputAt + thresholds.inputQuietMs;
++  return state.pendingShift ? Math.max(input, state.pendingShift.t + thresholds.confirmMs) : input;
++}
++
++function appMoving(state: DetectorState, t: number, thresholds: DiagnosticThresholds): boolean {
++  const move = state.appMove;
++  if (!move) return false;
++  return (
++    t - move.lastActivity <= thresholds.appSettleMs && t - move.since <= thresholds.appMoveMaxMs
++  );
++}
++
++/**
++ * How far a row moved in view, or null. A row that changed size with one edge
++ * held (a renamed row held by its bottom, growth above the reading point
++ * inside a tall row, streaming below it) did not move the reader: both edges
++ * must move the same way, and the smaller move is the reader's.
++ */
++function rowShift(
++  before: RowEdges,
++  after: RowEdges,
++  thresholds: DiagnosticThresholds,
++): number | null {
++  const top = after.offset - before.offset;
++  const bottom = after.bottom - before.bottom;
++  if (Math.abs(top) <= thresholds.shiftPx || Math.abs(bottom) <= thresholds.shiftPx) return null;
++  if (Math.sign(top) !== Math.sign(bottom)) return null;
++  return Math.abs(top) <= Math.abs(bottom) ? top : bottom;
++}
++
++/**
++ * The reader's view moved: every point of `after` found in `before` moved the
++ * same way. Inside a tall row only the content at the top of the view counts,
++ * since the row's edges are off screen. Null when nothing matched or a point stayed.
++ */
++function viewShift(
++  before: readonly RowEdges[],
++  after: readonly RowEdges[],
++  thresholds: DiagnosticThresholds,
++): { key: string; shift: number; inner: boolean } | null {
++  const inner = after.some((point) => point.inner);
++  const moves = after.flatMap((point) => {
++    if (inner && !point.inner) return [];
++    const was = before.find((each) => each.key === point.key);
++    return was ? [{ key: point.key, shift: rowShift(was, point, thresholds) }] : [];
++  });
++  if (moves.length === 0 || moves.some((move) => move.shift === null)) return null;
++  const least = moves.reduce((a, b) => (Math.abs(b.shift!) < Math.abs(a.shift!) ? b : a));
++  return { key: least.key, shift: least.shift!, inner };
++}
++
++/**
++ * Whether the reader's points in `before` are back where they were, in
++ * `frame` (inside a tall row, only its content counts). With `some`, the
++ * points `frame` still has at their old size are enough, within `some` pixels.
++ */
++function viewCameBack(
++  before: readonly RowEdges[],
++  frame: DiagnosticFrame,
++  thresholds: DiagnosticThresholds,
++  some?: number,
++): boolean {
++  const inner = before.some((point) => point.inner);
++  const points = before.filter((point) => !inner || point.inner);
++  let matched = 0;
++  const back = points.every((was) => {
++    const now =
++      frame.tracked.find((point) => point.key === was.key) ??
++      frame.anchors.find((point) => point.key === was.key);
++    if (now === undefined) return some !== undefined;
++    // A row that changed size since is not where to look for the reader's place.
++    if (some !== undefined && Math.abs(now.bottom - now.offset - (was.bottom - was.offset)) > 0.5)
++      return true;
++    matched += 1;
++    return Math.abs(now.offset - was.offset) <= (some ?? thresholds.shiftPx);
++  });
++  return back && matched > 0;
++}
++
++/** A correction restores the position to the pixel; a drift moves by about that much per frame. */
++const RETURN_PX = 0.5;
++
++const rowsOnly = (points: readonly RowEdges[]) => points.filter((point) => !point.inner);
++
++/** Report `anomaly` unless one of its kind was reported within the debounce. */
++function report(
++  state: DetectorState,
++  out: Anomaly[],
++  kind: AnomalyKind,
++  t: number,
++  details: Anomaly["details"],
++  thresholds: DiagnosticThresholds,
++): DetectorState {
++  const last = state.lastReportAt[kind];
++  if (last !== undefined && t - last < thresholds.debounceMs) {
++    return {
++      ...state,
++      suppressed: { ...state.suppressed, [kind]: (state.suppressed[kind] ?? 0) + 1 },
++    };
++  }
++  const counted: Anomaly["details"] =
++    state.loopRests > 0 ? { ...details, loopHeldRests: state.loopRests } : details;
++  out.push({ kind, t, details: counted, repeats: state.suppressed[kind] ?? 0 });
++  return {
++    ...state,
++    loopRests: 0,
++    lastReportAt: { ...state.lastReportAt, [kind]: t },
++    suppressed: { ...state.suppressed, [kind]: 0 },
++  };
++}
++
++function onFrame(
++  state: DetectorState,
++  frame: DiagnosticFrame,
++  out: Anomaly[],
++  thresholds: DiagnosticThresholds,
++): DetectorState {
++  const t = frame.t;
++  const prev = state.prev;
++  let next: DetectorState = { ...state, prev: frame, earlier: prev?.anchors ?? null };
++  if (frame.client <= 0)
++    return { ...next, prev: null, baseline: null, pendingShift: null, shortRun: null };
++  const sizeChanged =
++    prev !== null &&
++    (Math.abs(frame.height - prev.height) > 0.5 || Math.abs(frame.client - prev.client) > 0.5);
++  const reflowed =
++    prev !== null && (Math.abs(frame.width - prev.width) > 0.5 || frame.dpr !== prev.dpr);
++  next.framesSinceSizeChange = sizeChanged ? 0 : state.framesSinceSizeChange + 1;
++  const moved = prev !== null && Math.abs(frame.top - prev.top) > 0.5;
++  const active = readerActive(state, t, frame, thresholds);
++  const scrolling =
++    frame.touching ||
++    frame.pointerHeld ||
++    frame.find ||
++    t - state.lastScrollInputAt <= thresholds.inputQuietMs;
++  if (moved && scrolling) next.readerScrolled = true;
++  // A fling: the pane keeps moving after the last input, and so stays the reader's.
++  if (active && moved && !frame.following) {
++    next.lastInputAt = Math.max(next.lastInputAt, t);
++    if (scrolling) next.lastScrollInputAt = Math.max(next.lastScrollInputAt, t);
++  }
++  // An app move that settled before this frame is over: a move now is not part of it.
++  if (next.appMove && !appMoving(next, t, thresholds)) next.appMove = null;
++  // A new width or zoom reflows every row: the app's move, not a jump.
++  if (reflowed) next.appMove = { since: next.appMove?.since ?? t, lastActivity: t };
++  if (next.appMove && (moved || sizeChanged)) {
++    next.appMove = { ...next.appMove, lastActivity: t };
++  }
++  if (frame.hold === "suspend") {
++    next.appMove = { since: next.appMove?.since ?? t, lastActivity: t };
++  }
++  const appMove = appMoving(next, t, thresholds);
++
++  // 1a. A shift held from the previous frame: reported unless the view came back
++  // (a size change sampled before the virtualizer corrected it).
++  const explained = active || appMove || frame.following || (prev?.following ?? true);
++  const pending = state.pendingShift;
++  const back = pending !== null && viewCameBack(pending.before, frame, thresholds);
++  if (pending) {
++    next.pendingShift = null;
++    if (!back) next = report(next, out, "escaped-shift", pending.t, pending.details, thresholds);
++  }
++  // Or back to where the reader was two samples ago: a change sampled between
++  // rows before its correction, and now the correction.
++  const viewMoved =
++    prev !== null && !back && !explained
++      ? viewShift(prev.anchors, frame.tracked, thresholds)
++      : null;
++  const returned =
++    viewMoved !== null &&
++    state.earlier !== null &&
++    viewCameBack(state.earlier, frame, thresholds, RETURN_PX);
++  // Back once is a correction sampled early; back and forth is a view seen flipping.
++  if (back || returned) {
++    next.flips = state.flips + 1;
++    if (next.flips >= 2 && prev)
++      next = report(
++        next,
++        out,
++        "escaped-shift",
++        t,
++        { ...pending?.details, flips: next.flips, dTop: round(frame.top - prev.top) },
++        thresholds,
++      );
++  }
++
++  // 1b. Escaped, and something other than the reader or the app moved the view.
++  if (prev && !explained && !back && !returned) {
++    const dTop = frame.top - prev.top;
++    const details = {
++      dTop: round(dTop),
++      dHeight: round(frame.height - prev.height),
++      top: round(frame.top),
++      holdOffset: frame.holdOffset ?? null,
++    };
++    const shift = viewMoved;
++    // A slow drift, under the threshold each frame, since the view was last
++    // explained or still: the same rows, all moved the same way.
++    const rows = rowsOnly(frame.anchors);
++    const sameRows =
++      state.baseline !== null &&
++      state.baseline.length === rows.length &&
++      state.baseline.every((point, index) => point.key === rows[index]!.key);
++    const drift = shift === null && sameRows ? viewShift(state.baseline!, rows, thresholds) : null;
++    const found = shift ?? drift;
++    if (found) {
++      next.pendingShift = {
++        t,
++        details: {
++          key: found.key,
++          shift: round(found.shift),
++          inner: found.inner,
++          drift: drift !== null,
++          ...details,
++        },
++        before: shift ? prev.anchors : state.baseline!,
++      };
++      next.baseline = rows;
++    } else if (frame.tracked.length === 0 && Math.abs(dTop) >= frame.client / 4) {
++      next = report(next, out, "scroll-jump", t, details, thresholds);
++    }
++    const still = frame.tracked.every((point) => {
++      const was = prev.anchors.find((each) => each.key === point.key);
++      return was !== undefined && Math.abs(point.offset - was.offset) <= 0.5;
++    });
++    if (!found && (still || !sameRows)) next.baseline = rows;
++  } else {
++    next.baseline = rowsOnly(frame.anchors);
++  }
++  if (!back && !returned && !next.pendingShift) next.flips = 0;
++
++  // 2. Following, but resting short of the end once the content has settled.
++  const distance = Math.max(0, frame.height - frame.client - frame.top);
++  const short =
++    frame.following &&
++    frame.hold !== "select" &&
++    frame.hold !== "suspend" &&
++    !frame.endPending &&
++    !active &&
++    distance > thresholds.lostFollowPx;
++  const lost = short && next.framesSinceSizeChange >= thresholds.settleFrames;
++  next.lostFrames = lost ? state.lostFrames + 1 : 0;
++  if (next.lostFrames === thresholds.lostFollowFrames) {
++    // A rest under the loop hold is the controller's designed safety valve.
++    if (frame.hold === "loop") next.loopRests += 1;
++    else
++      next = report(
++        next,
++        out,
++        "lost-follow",
++        t,
++        { distance: round(distance), hold: frame.hold, top: round(frame.top) },
++        thresholds,
++      );
++  }
++
++  // 2b. Following with the gate open, frames painted short of the end and then
++  // back at it: a pin that landed a frame late, or jitter at the end.
++  const prevDistance = prev ? Math.max(0, prev.height - prev.client - prev.top) : 0;
++  const run = state.shortRun;
++  if (short && frame.hold === null) {
++    next.shortRun = {
++      frames: (run?.frames ?? 0) + 1,
++      fromEnd: run
++        ? run.fromEnd
++        : prev !== null && prev.following && prevDistance <= thresholds.lostFollowPx,
++      sizeStable: (run?.sizeStable ?? true) && !sizeChanged,
++      distance: Math.max(run?.distance ?? 0, distance),
++    };
++  } else {
++    next.shortRun = null;
++    const backAtEnd = frame.following && distance <= thresholds.lostFollowPx;
++    // A single short frame right after growth can be a sample taken before the pin's own layout.
++    if (run && backAtEnd && run.fromEnd && (run.frames >= 2 || run.sizeStable))
++      next = report(
++        next,
++        out,
++        "follow-flicker",
++        t,
++        { frames: run.frames, distance: round(run.distance), sizeStable: run.sizeStable },
++        thresholds,
++      );
++  }
++
++  // 4a. Rows that do not cover the part of the list in view.
++  let blank = 0;
++  if (frame.list) {
++    const from = Math.max(0, frame.list.top);
++    const to = Math.min(frame.client, frame.list.bottom);
++    if (to - from > thresholds.blankPx) {
++      blank = frame.rows ? Math.max(0, frame.rows.top - from, to - frame.rows.bottom) : to - from;
++    }
++  }
++  next.blankFrames = blank > thresholds.blankPx ? state.blankFrames + 1 : 0;
++  if (next.blankFrames === thresholds.blankFrames) {
++    next = report(
++      next,
++      out,
++      "blank-band",
++      t,
++      {
++        blank: round(blank),
++        rowsTop: frame.rows ? round(frame.rows.top) : null,
++        rowsBottom: frame.rows ? round(frame.rows.bottom) : null,
++        listTop: frame.list ? round(frame.list.top) : null,
++        listBottom: frame.list ? round(frame.list.bottom) : null,
++        rangeStart: frame.range?.[0] ?? null,
++        rangeEnd: frame.range?.[1] ?? null,
++        count: frame.count ?? null,
++      },
++      thresholds,
++    );
++  }
++
++  // 4b. The first row's top in view while older history exists, after the reader scrolled.
++  const falseTop =
++    frame.moreHistory &&
++    next.readerScrolled &&
++    frame.rows !== null &&
++    frame.rows.first === 0 &&
++    frame.rows.top > 0 &&
++    frame.rows.top < frame.client;
++  next.falseTopFrames = falseTop ? state.falseTopFrames + 1 : 0;
++  if (next.falseTopFrames === thresholds.falseTopFrames) {
++    next = report(
++      next,
++      out,
++      "false-top",
++      t,
++      { rowsTop: round(frame.rows!.top), top: round(frame.top), loading: frame.loadingHistory },
++      thresholds,
++    );
++  }
++  return next;
++}
++
++/** Feed one event; returns the next state and any anomalies it reveals. */
++export function stepDetector(
++  state: DetectorState,
++  event: DiagnosticEvent,
++  thresholds: DiagnosticThresholds = DIAGNOSTIC_THRESHOLDS,
++): { state: DetectorState; anomalies: Anomaly[] } {
++  const anomalies: Anomaly[] = [];
++  switch (event.type) {
++    case "frame":
++      return { state: onFrame(state, event, anomalies, thresholds), anomalies };
++    case "input":
++      return {
++        state: {
++          ...state,
++          lastInputAt: event.t,
++          lastScrollInputAt: SCROLLING_INPUTS.has(event.input) ? event.t : state.lastScrollInputAt,
++          appMove: null,
++        },
++        anomalies,
++      };
++    case "app":
++      // The app moves the reader (restore, navigation, Jump to top) or holds the pane (a drawer).
++      if (event.request === "detach" || event.request === "suspend")
++        return {
++          state: { ...state, appMove: { since: event.t, lastActivity: event.t } },
++          anomalies,
++        };
++      if (event.request === "release" && state.appMove)
++        return {
++          state: { ...state, appMove: { ...state.appMove, lastActivity: event.t } },
++          anomalies,
++        };
++      return { state, anomalies };
++    case "follow": {
++      const active = readerActive(state, event.t, state.prev, thresholds);
++      let next = state;
++      if (!event.following && event.cause !== "detach" && !active) {
++        next = report(
++          next,
++          anomalies,
++          "escape-without-input",
++          event.t,
++          { cause: event.cause, distance: round(event.distance) },
++          thresholds,
++        );
++      } else if (
++        event.following &&
++        event.cause !== "follow" &&
++        (event.distance > thresholds.lostFollowPx || !active)
++      ) {
++        next = report(
++          next,
++          anomalies,
++          "relock-away-from-end",
++          event.t,
++          { cause: event.cause, distance: round(event.distance) },
++          thresholds,
++        );
++      }
++      return { state: next, anomalies };
++    }
++    case "prepend":
++      // The page is anchored by the virtualizer; its own size change is not a rest.
++      return { state: { ...state, framesSinceSizeChange: 0 }, anomalies };
++    case "resize":
++      return { state: { ...state, framesSinceSizeChange: 0 }, anomalies };
++    case "reset":
++      // The once-per-kind limit too: the old conversation's records are already written.
++      return { state: INITIAL_DETECTOR_STATE, anomalies };
++    default:
++      return { state, anomalies };
++  }
++}
+diff --git a/web/src/components/chat/scrollDiagnostics/flag.ts b/web/src/components/chat/scrollDiagnostics/flag.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..950b14d1f6629c8d8fdba668249cc6ca4aab0a1b
+--- /dev/null
++++ b/web/src/components/chat/scrollDiagnostics/flag.ts
+@@ -0,0 +1,58 @@
++// Whether this device logs transcript scroll anomalies. One switch for every
++// session, kept in this site's localStorage, off by default. Settings and the
++// console change it; a change reaches this page's transcripts at once and other
++// windows when they reload.
++
++import { useSyncExternalStore } from "react";
++
++export const SCROLL_DIAGNOSTICS_KEY = "omnigent.transcriptScrollDiagnostics.v1";
++
++const listeners = new Set<() => void>();
++/** Read once per page: every transcript render asks. */
++let cached: boolean | null = null;
++
++/** Whether the switch is on; off where storage is missing or refused. */
++export function readScrollDiagnosticsEnabled(): boolean {
++  if (cached === null) {
++    try {
++      cached = window.localStorage.getItem(SCROLL_DIAGNOSTICS_KEY) === "on";
++    } catch {
++      cached = false;
++    }
++  }
++  return cached;
++}
++
++/** Turn logging on or off on this device. False where storage refused it. */
++export function writeScrollDiagnosticsEnabled(enabled: boolean): boolean {
++  try {
++    if (enabled) window.localStorage.setItem(SCROLL_DIAGNOSTICS_KEY, "on");
++    else window.localStorage.removeItem(SCROLL_DIAGNOSTICS_KEY);
++  } catch {
++    return false;
++  }
++  cached = enabled;
++  for (const listener of [...listeners]) listener();
++  return true;
++}
++
++/** Read storage again on the next read, for tests that clear it. */
++export function forgetScrollDiagnosticsFlagForTests(): void {
++  cached = null;
++}
++
++/** Hear changes made on this page. No DOM listener: nothing runs while nobody changes it. */
++export function subscribeScrollDiagnosticsEnabled(listener: () => void): () => void {
++  listeners.add(listener);
++  return () => {
++    listeners.delete(listener);
++  };
++}
++
++export function useScrollDiagnosticsEnabled(): boolean {
++  return useSyncExternalStore(
++    subscribeScrollDiagnosticsEnabled,
++    readScrollDiagnosticsEnabled,
++    () => false,
++  );
++}
+diff --git a/web/src/components/chat/scrollDiagnostics/recorder.test.tsx b/web/src/components/chat/scrollDiagnostics/recorder.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f70426345068a205e2f450be821f73250d010d5
+--- /dev/null
++++ b/web/src/components/chat/scrollDiagnostics/recorder.test.tsx
+@@ -0,0 +1,263 @@
++// Scroll diagnostics on the real transcript list and TanStack Virtual core,
++// over the scroll harness; and the switch's cost while it is off.
++
++import { act, cleanup, render } from "@testing-library/react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import type { Bubble } from "@/lib/renderItems";
++import type * as ChatBubblePartsModule from "../chatBubbleParts";
++import {
++  type MountedTranscript,
++  mountTranscript,
++  resetTranscriptHarness,
++} from "../testing/transcriptHarness";
++import { TranscriptFollow } from "../transcriptFollow";
++import { writeScrollDiagnosticsEnabled } from "./flag";
++import { coarseUserAgent } from "./recorder";
++import {
++  SCROLL_DIAGNOSTICS_CONSOLE,
++  type ScrollDiagnosticsStore,
++  memoryStore,
++  scrollDiagnosticsConsole,
++  setScrollDiagnosticsStoreForTests,
++} from "./store";
++import { useScrollDiagnostics } from "./useScrollDiagnostics";
++
++// The real core: the test setup's pass-through renders every row.
++vi.mock("@tanstack/react-virtual", async (importOriginal) => importOriginal());
++vi.mock("../chatBubbleParts", async (importOriginal) => {
++  const original = await importOriginal<typeof ChatBubblePartsModule>();
++  return {
++    ...original,
++    BubbleView: ({ bubble }: { bubble: Bubble }) => (
++      <div data-testid={original.bubbleKey(bubble)} />
++    ),
++  };
++});
++
++const VIEWPORT = 600;
++let conversation = 0;
++let mounted: MountedTranscript | null = null;
++let store: ScrollDiagnosticsStore;
++
++beforeEach(() => {
++  store = memoryStore();
++  setScrollDiagnosticsStoreForTests(store);
++});
++
++afterEach(() => {
++  cleanup();
++  resetTranscriptHarness(mounted);
++  mounted = null;
++  writeScrollDiagnosticsEnabled(false);
++  setScrollDiagnosticsStoreForTests(null);
++  Reflect.deleteProperty(window, SCROLL_DIAGNOSTICS_CONSOLE);
++});
++
++const user = (index: number): Bubble => ({
++  kind: "user",
++  itemId: `m-${index}`,
++  content: [{ type: "input_text", text: `private text ${index}` }],
++});
++
++async function mount(count: number) {
++  conversation += 1;
++  mounted = await mountTranscript(
++    {
++      bubbles: Array.from({ length: count }, (_, index) => user(index)),
++      conversationId: `diagnostics-${conversation}`,
++    },
++    { viewport: VIEWPORT, heightOf: (key) => (key.startsWith("user:m-") ? 200 : undefined) },
++  );
++  await mounted.settle();
++  return mounted;
++}
++
++describe("on the transcript", () => {
++  it("records a shift of the reader's view while escaped, and not the reader's own wheel", async () => {
++    writeScrollDiagnosticsEnabled(true);
++    const { h, follow, frames, settle } = await mount(60);
++    expect(follow().following).toBe(true);
++    h.wheel(-1500);
++    await settle();
++    expect(follow().following).toBe(false);
++    await frames(30);
++    expect(await store.list()).toEqual([]);
++
++    // Something other than the reader moves the pane 10px.
++    act(() => {
++      h.pane().scrollTop = h.pane().scrollTop + 10;
++    });
++    // The record waits for a second of what follows.
++    await frames(80);
++    const records = await store.list();
++    expect(records.map((record) => record.kind)).toEqual(["escaped-shift"]);
++    expect(records[0]!.details.shift).toBe(-10);
++    expect(records[0]!.sessionId).toBe(`diagnostics-${conversation}`);
++    expect(records[0]!.events.some((event) => event.type === "input")).toBe(true);
++    // Row keys and kinds, never the content.
++    expect(JSON.stringify(records)).not.toContain("private text");
++    expect(scrollDiagnosticsConsole()?.enabled()).toBe(true);
++  });
++
++  it.each(["PageUp", "ArrowUp"])(
++    "takes %s after an idle stretch for the reader's escape",
++    async (key) => {
++      writeScrollDiagnosticsEnabled(true);
++      const { h, follow, frames, settle } = await mount(60);
++      expect(follow().following).toBe(true);
++      // Long enough that no earlier input or app move explains anything.
++      await frames(120);
++      // The controller hears the key before the recorder's listener does.
++      h.key(key, { scrollBy: key === "PageUp" ? -600 : -40 });
++      await settle();
++      expect(follow().following).toBe(false);
++      await frames(80);
++      expect(await store.list()).toEqual([]);
++    },
++  );
++
++  it("records a row above the reader that the core corrects as nothing, and one left uncorrected", async () => {
++    writeScrollDiagnosticsEnabled(true);
++    const { h, follow, frames, settle } = await mount(60);
++    h.wheel(-1500);
++    await settle();
++    expect(follow().following).toBe(false);
++    await frames(30);
++    const above = [...h.pane().querySelectorAll<HTMLElement>("[data-bubble-key]")]
++      .filter((row) => h.viewportTop(row) + 200 < -10)
++      .at(-1)!;
++    const key = above.dataset.bubbleKey!;
++
++    // The row re-measures 60px taller while sampling runs: the next sample sees
++    // the rows below it moved before the core's correction, which lands before paint.
++    act(() => {
++      h.pane().dispatchEvent(new Event("scroll"));
++    });
++    await frames(1);
++    h.setHeight(key, 260);
++    await frames(80);
++    expect(await store.list()).toEqual([]);
++
++    // The same change with no correction: something writes the old position back.
++    const before = h.pane().scrollTop;
++    h.setHeight(key, 320);
++    await frames(1);
++    act(() => {
++      h.pane().scrollTop = before;
++    });
++    await frames(80);
++    const records = await store.list();
++    expect(records.map((record) => record.kind)).toEqual(["escaped-shift"]);
++    // The buffer names the writer of the first correction and the rule that asked for it.
++    const events = records[0]!.events;
++    expect(events).toContainEqual(
++      expect.objectContaining({ type: "adjust", key, delta: 60, adjusted: true, rule: "above" }),
++    );
++    expect(events).toContainEqual(
++      expect.objectContaining({ type: "write", adjustments: expect.any(Number) }),
++    );
++  });
++
++  it("records nothing and installs nothing while off", async () => {
++    const { h, frames } = await mount(60);
++    h.wheel(-1500);
++    await frames(30);
++    act(() => {
++      h.pane().scrollTop = h.pane().scrollTop + 10;
++    });
++    await frames(80);
++    expect(await store.list()).toEqual([]);
++    expect(scrollDiagnosticsConsole()).toBeUndefined();
++  });
++});
++
++function Probe({ el, follow }: { el: HTMLElement; follow: TranscriptFollow }) {
++  useScrollDiagnostics({
++    scrollEl: el,
++    follow,
++    conversationId: "c",
++    sessionId: () => "c",
++    history: () => ({ more: false, loading: false }),
++    list: () => ({ header: null, rows: null }),
++    unvirtualized: () => false,
++  });
++  return null;
++}
++
++function Host({
++  el,
++  follow,
++  shown,
++}: {
++  el: HTMLElement;
++  follow: TranscriptFollow;
++  shown: boolean;
++}) {
++  return shown ? <Probe el={el} follow={follow} /> : null;
++}
++
++describe("while off", () => {
++  it("attaches no listener, observer, frame or probe", () => {
++    const el = document.createElement("div");
++    document.body.append(el);
++    const follow = new TranscriptFollow();
++    // React's own root listeners are added here, before the spies.
++    const view = render(<Host el={el} follow={follow} shown={false} />);
++    const added = vi.spyOn(EventTarget.prototype, "addEventListener");
++    const removed = vi.spyOn(EventTarget.prototype, "removeEventListener");
++    const frame = vi.spyOn(window, "requestAnimationFrame");
++    const observers = vi.fn();
++    vi.stubGlobal(
++      "ResizeObserver",
++      class {
++        constructor() {
++          observers();
++        }
++        observe() {}
++        disconnect() {}
++      },
++    );
++    const setProbe = vi.spyOn(follow, "setProbe");
++    try {
++      view.rerender(<Host el={el} follow={follow} shown />);
++      expect(added).not.toHaveBeenCalled();
++      expect(frame).not.toHaveBeenCalled();
++      expect(observers).not.toHaveBeenCalled();
++      expect(setProbe).not.toHaveBeenCalled();
++
++      // On: it attaches; off again: it takes all of it back.
++      act(() => {
++        writeScrollDiagnosticsEnabled(true);
++      });
++      expect(added).toHaveBeenCalled();
++      expect(observers).toHaveBeenCalled();
++      expect(setProbe).toHaveBeenCalledTimes(1);
++      act(() => {
++        writeScrollDiagnosticsEnabled(false);
++      });
++      expect(removed.mock.calls.length).toBe(added.mock.calls.length);
++      view.unmount();
++    } finally {
++      vi.unstubAllGlobals();
++      el.remove();
++    }
++  });
++});
++
++it.each([
++  [
++    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) omnigent/1.2.3 Chrome/138.0.7204.243 Electron/37.4.0 Safari/537.36",
++    "Electron 37 / macOS",
++  ],
++  [
++    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
++    "Safari 18 / iOS",
++  ],
++  ["Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", "WebKit / iOS"],
++  [
++    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
++    "Chrome 131 / Linux",
++  ],
++])("coarse user agent %#", (userAgent, expected) => {
++  expect(coarseUserAgent(userAgent)).toBe(expected);
++});
+diff --git a/web/src/components/chat/scrollDiagnostics/recorder.timing.test.ts b/web/src/components/chat/scrollDiagnostics/recorder.timing.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..185d6d46b568f0594664f39345e8192d8242bff6
+--- /dev/null
++++ b/web/src/components/chat/scrollDiagnostics/recorder.timing.test.ts
+@@ -0,0 +1,398 @@
++// The recorder over a fake pane, with frames and time under the test's
++// control: when it samples, what it hears as the reader's, and what a record
++// carries.
++
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import type { FollowProbe, FollowState, TranscriptFollow } from "../transcriptFollow";
++import {
++  MAX_NOTE_CHARS,
++  POST_ROLL_MS,
++  ScrollDiagnosticsRecorder,
++  markScrollDiagnostics,
++  resetScrollDiagnosticsRecordersForTests,
++} from "./recorder";
++import { RECORD_LIMITS, type ScrollDiagnosticsStore, memoryStore } from "./store";
++
++const ROW = 200;
++const ROWS = 40;
++const VIEW = 600;
++
++let clock = 0;
++let frameQueue: FrameRequestCallback[] = [];
++let detach: (() => void) | null = null;
++
++beforeEach(() => {
++  clock = 0;
++  frameQueue = [];
++  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
++  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
++    frameQueue.push(callback);
++    return frameQueue.length;
++  });
++  vi.stubGlobal("cancelAnimationFrame", () => {
++    frameQueue = [];
++  });
++});
++
++afterEach(() => {
++  detach?.();
++  detach = null;
++  resetScrollDiagnosticsRecordersForTests();
++  document.body.replaceChildren();
++  vi.unstubAllGlobals();
++  vi.useRealTimers();
++});
++
++const rect = (top: number, height: number) => new DOMRect(0, top, 400, height);
++
++/** A pane of fixed rows, laid out from its scrollTop; row `tall` (if any) is `tallHeight` and holds two blocks. */
++function fakePane({ tall = -1, tallHeight = 2000 } = {}) {
++  const el = document.createElement("div");
++  const block = document.createElement("div");
++  const sidebar = document.createElement("button");
++  el.append(block);
++  document.body.append(sidebar, el);
++  let top = 0;
++  let tail = 0;
++  /** Growth inside the tall row, above its second block. */
++  let innerGrowth = 0;
++  const heightOf = (index: number) => (index === tall ? tallHeight + innerGrowth : ROW);
++  const startOf = (index: number) => {
++    let offset = 0;
++    for (let each = 0; each < index; each++) offset += heightOf(each);
++    return offset;
++  };
++  const total = () => startOf(ROWS);
++  Object.defineProperties(el, {
++    scrollTop: { get: () => top, set: (value: number) => (top = value), configurable: true },
++    scrollHeight: { get: () => total() + tail, configurable: true },
++    clientHeight: { get: () => VIEW, configurable: true },
++    clientWidth: { get: () => 400, configurable: true },
++  });
++  el.getBoundingClientRect = () => rect(0, VIEW);
++  block.getBoundingClientRect = () => rect(-top, total());
++  const rows = Array.from({ length: ROWS }, (_, index) => {
++    const row = document.createElement("div");
++    row.dataset.bubbleKey = `assistant:m-${index}`;
++    row.dataset.index = String(index);
++    row.getBoundingClientRect = () => rect(startOf(index) - top, heightOf(index));
++    if (index === tall) {
++      // A fold that opens above the reading point, and the paragraph being read.
++      const fold = document.createElement("div");
++      fold.getBoundingClientRect = () => rect(startOf(index) - top, 100 + innerGrowth);
++      const paragraph = document.createElement("p");
++      paragraph.getBoundingClientRect = () =>
++        rect(startOf(index) + 100 + innerGrowth - top, tallHeight - 100);
++      row.append(fold, paragraph);
++    }
++    block.append(row);
++    return row;
++  });
++  return {
++    el,
++    block,
++    rows,
++    sidebar,
++    startOf,
++    end: () => total() + tail - VIEW,
++    /** Something other than the reader moves the pane. */
++    scrollTo: (value: number) => {
++      top = value;
++      el.dispatchEvent(new Event("scroll"));
++    },
++    /** Content below grows by `px`, with nothing pinning it. */
++    grow: (px: number) => {
++      tail += px;
++    },
++    /** The fold in the tall row opens by `px`, and nothing holds the reader's place. */
++    openFold: (px: number) => {
++      innerGrowth += px;
++    },
++  };
++}
++
++function fakeFollow(initial: Partial<FollowState>) {
++  const state: FollowState = {
++    following: false,
++    lastTop: 0,
++    intent: null,
++    selecting: false,
++    suspended: 0,
++    endPending: false,
++    looping: false,
++    ...initial,
++  };
++  let probe: FollowProbe | null = null;
++  const follow = {
++    setProbe: (next: FollowProbe) => {
++      probe = next;
++      return () => {
++        probe = null;
++      };
++    },
++    getState: () => state,
++  } as unknown as TranscriptFollow;
++  return { follow, state, probe: () => probe! };
++}
++
++function start(
++  pane: ReturnType<typeof fakePane>,
++  follow: TranscriptFollow,
++  session: { id: string } = { id: "s" },
++): { recorder: ScrollDiagnosticsRecorder; store: ScrollDiagnosticsStore } {
++  const store = memoryStore();
++  const recorder = new ScrollDiagnosticsRecorder(
++    {
++      sessionId: () => session.id,
++      appVersion: () => "1.2.3",
++      history: () => ({ more: false, loading: false }),
++      list: () => ({ header: null, rows: pane.block }),
++      unvirtualized: () => false,
++    },
++    store,
++    () => clock,
++  );
++  detach = recorder.attach(pane.el, follow);
++  return { recorder, store };
++}
++
++/** `ms` of frames, `period` apart: timers due, then animation frames. */
++function run(ms: number, period = 16) {
++  for (let elapsed = 0; elapsed < ms; elapsed += period) {
++    clock += period;
++    vi.advanceTimersByTime(period);
++    const due = frameQueue;
++    frameQueue = [];
++    for (const callback of due) callback(clock);
++  }
++}
++
++/** The kinds saved, once every record's post-roll has passed. */
++async function kinds(store: ScrollDiagnosticsStore) {
++  run(POST_ROLL_MS + 100);
++  return (await store.list()).map((record) => record.kind);
++}
++
++/** An escaped reader 40px into row 10. */
++function escaped(options?: Parameters<typeof fakePane>[0]) {
++  const pane = fakePane(options);
++  pane.scrollTo(2040);
++  const { follow, state } = fakeFollow({ following: false });
++  return { pane, follow, state };
++}
++
++describe("sampling", () => {
++  it.each([
++    ["60 Hz", 16],
++    ["120 Hz", 8],
++  ])("keeps sampling until input no longer explains the view (%s)", async (_name, period) => {
++    const pane = fakePane();
++    pane.scrollTo(pane.end());
++    const { follow, probe } = fakeFollow({ following: true });
++    const { store } = start(pane, follow);
++    run(200, period);
++    pane.el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 40 }));
++    // The content grows and nothing pins it: the follower rests 40px short.
++    pane.grow(40);
++    probe().resized();
++    run(1000, period);
++    expect(await kinds(store)).toEqual(["lost-follow"]);
++  });
++
++  it("holds a shift for a frame, and drops it when the view comes back", async () => {
++    const { pane, follow } = escaped();
++    const { store } = start(pane, follow);
++    run(100);
++    // Sampled between a change and its correction.
++    pane.scrollTo(2050);
++    run(16);
++    pane.scrollTo(2040);
++    run(100);
++    expect(await kinds(store)).toEqual([]);
++    pane.scrollTo(2050);
++    run(100);
++    expect(await kinds(store)).toEqual(["escaped-shift"]);
++  });
++});
++
++describe("reader input", () => {
++  it("hears a finger lift from a row a render removed", async () => {
++    const { pane, follow } = escaped();
++    const { store } = start(pane, follow);
++    run(100);
++    const row = pane.rows[11]!;
++    row.dispatchEvent(new TouchEvent("touchstart", { bubbles: true }));
++    row.remove();
++    row.dispatchEvent(new TouchEvent("touchend", { bubbles: true }));
++    run(500);
++    pane.scrollTo(2050);
++    run(100);
++    expect(await kinds(store)).toEqual(["escaped-shift"]);
++  });
++
++  it("does not take arrow keys outside the transcript for the reader's", async () => {
++    const { pane, follow } = escaped();
++    const { store } = start(pane, follow);
++    run(100);
++    pane.sidebar.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
++    pane.scrollTo(2050);
++    run(100);
++    expect(await kinds(store)).toEqual(["escaped-shift"]);
++  });
++
++  it("takes arrow keys in the transcript for the reader's", async () => {
++    const { pane, follow } = escaped();
++    const { store } = start(pane, follow);
++    run(100);
++    pane.rows[10]!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
++    pane.scrollTo(2080);
++    run(100);
++    expect(await kinds(store)).toEqual([]);
++  });
++
++  it("takes a selection drag's autoscroll for the reader's, until the pointer lifts", async () => {
++    const { pane, follow, state } = escaped();
++    const { store } = start(pane, follow);
++    run(100);
++    pane.rows[10]!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
++    state.selecting = true;
++    // The browser autoscrolls the pane while the drag rests past its edge.
++    for (let step = 1; step <= 20; step++) {
++      pane.scrollTo(2040 + step * 20);
++      run(50);
++    }
++    document.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
++    state.selecting = false;
++    run(500);
++    expect(await kinds(store)).toEqual([]);
++    pane.scrollTo(2450);
++    run(100);
++    expect(await kinds(store)).toEqual(["escaped-shift"]);
++  });
++});
++
++describe("inside a row taller than the view", () => {
++  it("sees the content being read move when its row's edges stay off screen", async () => {
++    const { pane, follow } = escaped({ tall: 10, tallHeight: 2000 });
++    // 300px into row 10's paragraph.
++    pane.scrollTo(pane.startOf(10) + 400);
++    const { store } = start(pane, follow);
++    run(100);
++    pane.openFold(60);
++    pane.el.dispatchEvent(new Event("scroll"));
++    run(100);
++    expect(await kinds(store)).toEqual(["escaped-shift"]);
++    const [record] = await store.list();
++    expect(record!.details.inner).toBe(true);
++    expect(record!.details.shift).toBe(60);
++  });
++});
++
++describe("records", () => {
++  it("carry only the conversation they happened in", async () => {
++    const { pane, follow } = escaped();
++    const session = { id: "A" };
++    const { recorder, store } = start(pane, follow, session);
++    pane.el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -40 }));
++    pane.scrollTo(2000);
++    run(300);
++    // Another conversation opens in the pane within the buffer's 15 seconds.
++    session.id = "B";
++    recorder.note({ type: "reset", reason: "conversation" });
++    pane.scrollTo(2040);
++    run(300);
++    pane.scrollTo(2050);
++    run(48);
++    // Read when the anomaly fired, not when the record is written.
++    session.id = "C";
++    pane.el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 40 }));
++    run(POST_ROLL_MS + 100);
++    const [record, ...rest] = await store.list();
++    expect(rest).toEqual([]);
++    expect(record!.kind).toBe("escaped-shift");
++    expect(record!.sessionId).toBe("B");
++    expect(record!.events[0]!.type).toBe("reset");
++    expect(record!.events.some((event) => event.type === "input" && event.t <= 0)).toBe(false);
++    // A second of what followed.
++    expect(record!.events.at(-1)!.t).toBeGreaterThan(0);
++    expect(record!.display.pane).toEqual({ width: 400, height: VIEW });
++  });
++
++  it("start the once-per-kind limit over in a new conversation", async () => {
++    const { pane, follow } = escaped();
++    const session = { id: "A" };
++    const { recorder, store } = start(pane, follow, session);
++    run(300);
++    pane.scrollTo(2050);
++    run(300);
++    // Within the ten seconds one kind is limited to, another conversation opens.
++    session.id = "B";
++    recorder.note({ type: "reset", reason: "conversation" });
++    pane.scrollTo(2040);
++    run(300);
++    pane.scrollTo(2050);
++    run(POST_ROLL_MS + 100);
++    const records = await store.list();
++    expect(records.map((record) => [record.sessionId, record.kind])).toEqual([
++      ["A", "escaped-shift"],
++      ["B", "escaped-shift"],
++    ]);
++    expect(records[1]!.repeats).toBe(0);
++  });
++
++  it("stay under the record cap after 15 seconds of continuous frames", async () => {
++    const { pane, follow } = escaped();
++    const { store } = start(pane, follow);
++    for (let frame = 0; frame < 15_000 / 16; frame++) {
++      pane.el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 3 }));
++      pane.scrollTo(2040 + (frame % 400) * 3);
++      run(16);
++    }
++    const saved = markScrollDiagnostics("jumped");
++    run(100);
++    expect(await saved).toBe(1);
++    const [record] = await store.list();
++    expect(record!.kind).toBe("manual");
++    expect(record!.details.note).toBe("jumped");
++    expect(record!.bytes).toBeLessThanOrEqual(RECORD_LIMITS.maxRecordBytes);
++    expect(JSON.stringify(record).length).toBeLessThanOrEqual(RECORD_LIMITS.maxRecordBytes);
++    // Frames older than three seconds are thinned to ten a second.
++    const old = record!.events.filter((event) => event.type === "frame" && event.t < -3000);
++    expect(old.length).toBeLessThanOrEqual(12 * 10 + 1);
++    const recent = record!.events.filter((event) => event.type === "frame" && event.t >= -3000);
++    expect(recent.length).toBeGreaterThan(150);
++  });
++
++  it("can be saved by hand after the transcript closed", async () => {
++    const { pane, follow } = escaped();
++    const { store } = start(pane, follow);
++    pane.el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -40 }));
++    pane.scrollTo(2000);
++    run(300);
++    detach?.();
++    detach = null;
++    const saved = markScrollDiagnostics();
++    run(100);
++    expect(await saved).toBe(1);
++    const [record] = await store.list();
++    expect(record!.kind).toBe("manual");
++    expect(record!.details.open).toBe(false);
++    expect(record!.events.some((event) => event.type === "input")).toBe(true);
++  });
++
++  it("keep a hand-saved note short, and report a save that was not stored", async () => {
++    const { pane, follow } = escaped();
++    const { store } = start(pane, follow);
++    run(100);
++    const saved = markScrollDiagnostics("x".repeat(100_000));
++    run(100);
++    expect(await saved).toBe(1);
++    const [record] = await store.list();
++    expect(record!.details.note).toHaveLength(MAX_NOTE_CHARS);
++
++    store.add = () => Promise.reject(new Error("quota"));
++    const failed = markScrollDiagnostics("again");
++    run(100);
++    await expect(failed).rejects.toThrow("quota");
++  });
++});
+diff --git a/web/src/components/chat/scrollDiagnostics/recorder.ts b/web/src/components/chat/scrollDiagnostics/recorder.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..faa4fa370ef839a93406506dd7f1783b1278fc53
+--- /dev/null
++++ b/web/src/components/chat/scrollDiagnostics/recorder.ts
+@@ -0,0 +1,782 @@
++// The DOM side of scroll diagnostics: listens to the pane and the follow
++// controller, samples a frame after each paint while the pane moves or its
++// content changes, keeps the last seconds of events, and saves a record when
++// the detector reports an anomaly or the reader marks one. Nothing here
++// changes the scroll, and nothing here may throw into the code that calls it.
++
++import { isElectronShell, isNativeShell } from "@/lib/nativeBridge";
++import { TRANSCRIPT_SCROLLBAR_DRAG_EVENT } from "@/pages/TranscriptScrollbar";
++import { innerAnchorAt } from "../transcriptInRowAnchor";
++import {
++  type FollowProbe,
++  type FollowState,
++  type TranscriptFollow,
++  keyScrollIntent,
++} from "../transcriptFollow";
++import {
++  type Anomaly,
++  type DetectorState,
++  type DiagnosticEvent,
++  type DiagnosticFrame,
++  type DiagnosticHold,
++  type DiagnosticInput,
++  INITIAL_DETECTOR_STATE,
++  type RowEdges,
++  detectorDeadline,
++  stepDetector,
++} from "./detector";
++import {
++  type ScrollDiagnosticsDisplay,
++  type ScrollDiagnosticsRecord,
++  type ScrollDiagnosticsStore,
++  scrollDiagnosticsStore,
++} from "./store";
++
++/** Events older than this are dropped from the buffer a record carries. */
++export const BUFFER_MS = 15_000;
++const BUFFER_MAX_EVENTS = 6000;
++/** A record also carries what happened this long after its anomaly. */
++export const POST_ROLL_MS = 1000;
++/** Frames older than this before the anomaly are thinned to one per `THIN_MS`. */
++const FULL_RATE_MS = 3000;
++const THIN_MS = 100;
++/** Unchanged frames sampled, after the detector's deadline, before the loop stops until the next change. */
++const IDLE_FRAMES = 12;
++/** A manual record's note is cut to this many characters. */
++export const MAX_NOTE_CHARS = 500;
++
++/** Find next or previous from the page (Cmd/Ctrl+G, F3), or opening find. */
++function isFindKey(event: KeyboardEvent): boolean {
++  if (event.key === "F3") return true;
++  return (event.metaKey || event.ctrlKey) && /^[fg]$/i.test(event.key);
++}
++
++/** What the transcript's list knows about itself, read once per sampled frame. */
++export interface RecorderList {
++  /** Everything above the rows; its bottom is where the first row belongs. */
++  header: HTMLElement | null;
++  /** The block whose children are the mounted rows (`data-bubble-key`, `data-index`). */
++  rows: HTMLElement | null;
++  total?: number;
++  range?: [number, number];
++  count?: number;
++  holdOffset?: number;
++}
++
++export interface RecorderContext {
++  sessionId: () => string | null;
++  appVersion: () => string | null;
++  history: () => { more: boolean; loading: boolean };
++  list: () => RecorderList;
++  /** Every row is mounted: native find was opened in this conversation. */
++  unvirtualized: () => boolean;
++}
++
++/** What a TanStack virtualizer and the list's elements tell a frame. */
++export function describeListForDiagnostics(
++  virtualizer: {
++    getTotalSize: () => number;
++    range: { startIndex: number; endIndex: number } | null;
++    options: { count: number };
++  },
++  header: HTMLElement | null,
++  wrapper: HTMLElement | null,
++): RecorderList {
++  const range = virtualizer.range;
++  // Private in the library: the correction it holds back while a finger owns the scroll (iOS).
++  const holdOffset: unknown = Reflect.get(virtualizer, "_holdOffset");
++  return {
++    header,
++    rows: (wrapper?.lastElementChild as HTMLElement | null) ?? null,
++    total: virtualizer.getTotalSize(),
++    range: range ? [range.startIndex, range.endIndex] : undefined,
++    count: virtualizer.options.count,
++    holdOffset: typeof holdOffset === "number" ? holdOffset : undefined,
++  };
++}
++
++type Untimed<E> = E extends unknown ? Omit<E, "t"> : never;
++export type DiagnosticNote = Untimed<DiagnosticEvent>;
++
++/** "desktop-app", "phone-app", "phone-browser" or "browser". */
++export function platformApp(userAgent: string): string {
++  if (isElectronShell()) return "desktop-app";
++  if (isNativeShell()) return "phone-app";
++  return /iPhone|iPad|iPod|Android|Mobile/.test(userAgent) ? "phone-browser" : "browser";
++}
++
++/** Browser family and major version, and the OS: nothing that tells one machine from another. */
++export function coarseUserAgent(userAgent: string): string {
++  const os = /iPhone|iPad|iPod/.test(userAgent)
++    ? "iOS"
++    : /Android/.test(userAgent)
++      ? "Android"
++      : /Mac OS X|Macintosh/.test(userAgent)
++        ? "macOS"
++        : /Windows/.test(userAgent)
++          ? "Windows"
++          : /Linux|X11/.test(userAgent)
++            ? "Linux"
++            : "other";
++  const families: [string, RegExp][] = [
++    ["Electron", /Electron\/(\d+)/],
++    ["Firefox", /Firefox\/(\d+)/],
++    ["Edge", /Edg\/(\d+)/],
++    ["Chrome", /Chrome\/(\d+)/],
++    ["Safari", /Version\/(\d+)[^ ]* .*Safari/],
++  ];
++  for (const [name, pattern] of families) {
++    const match = pattern.exec(userAgent);
++    if (match) return `${name} ${match[1]} / ${os}`;
++  }
++  return `${/AppleWebKit/.test(userAgent) ? "WebKit" : "other"} / ${os}`;
++}
++
++const round = (value: number) => Math.round(value * 10) / 10;
++
++/** The pixel ratio, an estimate of the page zoom, pinch zoom and the pane's size. */
++function displayOf(el: HTMLElement | null): ScrollDiagnosticsDisplay {
++  const view = el?.ownerDocument.defaultView ?? (typeof window === "undefined" ? null : window);
++  const zoom =
++    view && view.outerWidth > 0 && view.innerWidth > 0
++      ? Math.round((view.outerWidth / view.innerWidth) * 100) / 100
++      : null;
++  return {
++    dpr: view?.devicePixelRatio ?? 1,
++    zoom,
++    visualScale: view?.visualViewport?.scale ?? null,
++    pane: el ? { width: round(el.clientWidth), height: round(el.clientHeight) } : null,
++  };
++}
++
++function holdOf(state: FollowState): DiagnosticHold | null {
++  if (state.suspended > 0) return "suspend";
++  if (state.selecting) return "select";
++  if (state.looping) return "loop";
++  return null;
++}
++
++function sameEdges(a: readonly RowEdges[], b: readonly RowEdges[]): boolean {
++  return (
++    a.length === b.length &&
++    a.every(
++      (row, index) =>
++        row.key === b[index]!.key &&
++        row.offset === b[index]!.offset &&
++        row.bottom === b[index]!.bottom,
++    )
++  );
++}
++
++function sameFrame(a: DiagnosticFrame, b: DiagnosticFrame): boolean {
++  return (
++    a.top === b.top &&
++    a.height === b.height &&
++    a.client === b.client &&
++    a.width === b.width &&
++    a.dpr === b.dpr &&
++    a.following === b.following &&
++    a.hold === b.hold &&
++    a.endPending === b.endPending &&
++    sameEdges(a.anchors, b.anchors) &&
++    a.rows?.top === b.rows?.top &&
++    a.rows?.bottom === b.rows?.bottom &&
++    a.list?.top === b.list?.top &&
++    a.list?.bottom === b.list?.bottom &&
++    a.total === b.total &&
++    a.range?.[0] === b.range?.[0] &&
++    a.range?.[1] === b.range?.[1] &&
++    a.holdOffset === b.holdOffset &&
++    a.touching === b.touching &&
++    a.pointerHeld === b.pointerHeld
++  );
++}
++
++/** The first of `rows` whose bottom is below `paneTop`: rows are in order, so a binary search. */
++function firstVisibleRow(rows: HTMLCollection, paneTop: number): HTMLElement | null {
++  let low = 0;
++  let high = rows.length - 1;
++  let found: HTMLElement | null = null;
++  while (low <= high) {
++    const middle = (low + high) >> 1;
++    const row = rows[middle] as HTMLElement;
++    if (row.getBoundingClientRect().bottom - paneTop > 0.5) {
++      found = row;
++      high = middle - 1;
++    } else low = middle + 1;
++  }
++  return found;
++}
++
++/** The row at the top of the view and, when it starts above, the next one whose top is in view. */
++function readerRows(rows: HTMLCollection, paneTop: number, height: number): HTMLElement[] {
++  const first = firstVisibleRow(rows, paneTop);
++  if (!first || first.getBoundingClientRect().top - paneTop >= -0.5) return first ? [first] : [];
++  const next = first.nextElementSibling as HTMLElement | null;
++  return next && next.getBoundingClientRect().top - paneTop < height ? [first, next] : [first];
++}
++
++function edgesOf(row: HTMLElement | null, paneTop: number): RowEdges | null {
++  const key = row?.dataset.bubbleKey;
++  if (!row || key === undefined) return null;
++  const rect = row.getBoundingClientRect();
++  return { key, offset: round(rect.top - paneTop), bottom: round(rect.bottom - paneTop) };
++}
++
++function boxOf(node: Element | Text): DOMRect {
++  if (node instanceof Element) return node.getBoundingClientRect();
++  const range = node.ownerDocument.createRange();
++  range.selectNodeContents(node);
++  return range.getBoundingClientRect();
++}
++
++/** Run `call`; a failure in diagnostics never reaches the transcript. */
++function safely(call: () => void): void {
++  try {
++    call();
++  } catch {
++    // Diagnostics only: a missed event is better than a broken list.
++  }
++}
++
++interface PendingRecord {
++  anomaly: Anomaly;
++  before: DiagnosticEvent[];
++  after: DiagnosticEvent[];
++  meta: Pick<ScrollDiagnosticsRecord, "at" | "sessionId" | "appVersion" | "platform" | "display">;
++  timer: ReturnType<typeof setTimeout> | null;
++}
++
++/** The events a record carries: frames older than a few seconds thinned, the rest whole. */
++export function thinEvents(events: readonly DiagnosticEvent[], at: number): DiagnosticEvent[] {
++  const kept: DiagnosticEvent[] = [];
++  let lastFrame: DiagnosticFrame | null = null;
++  for (const event of events) {
++    if (event.type !== "frame" || event.t >= at - FULL_RATE_MS) {
++      kept.push(event);
++      continue;
++    }
++    const changedState =
++      lastFrame !== null &&
++      (lastFrame.following !== event.following || lastFrame.hold !== event.hold);
++    if (lastFrame === null || changedState || event.t - lastFrame.t >= THIN_MS) {
++      kept.push(event);
++      lastFrame = event;
++    }
++  }
++  return kept;
++}
++
++const recorders = new Set<ScrollDiagnosticsRecorder>();
++let lastRecorder: ScrollDiagnosticsRecorder | null = null;
++
++/**
++ * Save the last 15 seconds now, as a `manual` record: of every open
++ * transcript, or else of the last one open (its buffer up to when it closed).
++ * Resolves to how many records it saved once they are stored; rejects if
++ * storing one failed.
++ */
++export async function markScrollDiagnostics(note?: string): Promise<number> {
++  const targets = recorders.size > 0 ? [...recorders] : lastRecorder ? [lastRecorder] : [];
++  // Every buffer is taken now, before the first await.
++  await Promise.all(targets.map((recorder) => recorder.mark(note)));
++  return targets.length;
++}
++
++/** An open transcript's recorder, and the one a mark falls back to once none is open. */
++function remember(recorder: ScrollDiagnosticsRecorder): void {
++  recorders.add(recorder);
++  lastRecorder = recorder;
++}
++
++/** Forget the recorders, for tests. */
++export function resetScrollDiagnosticsRecordersForTests(): void {
++  recorders.clear();
++  lastRecorder = null;
++}
++
++export class ScrollDiagnosticsRecorder {
++  private el: HTMLElement | null = null;
++  private follow: TranscriptFollow | null = null;
++  private buffer: DiagnosticEvent[] = [];
++  private detector: DetectorState = INITIAL_DETECTOR_STATE;
++  private frameId: number | null = null;
++  private paintTimer: ReturnType<typeof setTimeout> | null = null;
++  private idle = 0;
++  private lastFrame: DiagnosticFrame | null = null;
++  private lastStored: DiagnosticFrame | null = null;
++  private touching = false;
++  private pointerHeld = false;
++  private pointerInPane = false;
++  /** The content at the top of the view inside a tall row, last frame. */
++  private innerNode: { key: string; node: Element | Text } | null = null;
++  /** The controller's resize observer delivered in this task. */
++  private inResize = false;
++  private pending: PendingRecord[] = [];
++
++  private readonly context: RecorderContext;
++  private readonly store: ScrollDiagnosticsStore;
++  private readonly now: () => number;
++
++  constructor(
++    context: RecorderContext,
++    store: ScrollDiagnosticsStore = scrollDiagnosticsStore(),
++    now: () => number = () => performance.now(),
++  ) {
++    this.context = context;
++    this.store = store;
++    this.now = now;
++  }
++
++  /** Hear `el` and `follow`, and sample while they change. Returns the teardown. */
++  attach(el: HTMLElement, follow: TranscriptFollow): () => void {
++    this.el = el;
++    this.follow = follow;
++    remember(this);
++    const doc = el.ownerDocument;
++    const view = doc.defaultView;
++    const inPane = (target: EventTarget | null) => target instanceof Node && el.contains(target);
++    const onScrollbar = (target: EventTarget | null) =>
++      target instanceof Element && target.closest("[data-transcript-scrollbar]") !== null;
++    const input = (kind: DiagnosticInput) => {
++      this.note({ type: "input", input: kind });
++    };
++    // Capture on the document: heard before the controller's own listeners act on it.
++    const onWheel = (event: Event) => {
++      if (inPane(event.target)) input("wheel");
++    };
++    // A finger lifting from a row a render removed reaches only that row.
++    const touchTargets = new Set<EventTarget>();
++    const releaseTouchTargets = () => {
++      for (const target of touchTargets)
++        for (const type of ["touchend", "touchcancel"])
++          target.removeEventListener(type, onTouchEnd);
++      touchTargets.clear();
++    };
++    const onTouchEnd = (event: Event) => {
++      if (!this.touching || (event as TouchEvent).touches.length > 0) return;
++      this.touching = false;
++      releaseTouchTargets();
++      input("touch");
++    };
++    const onTouchStart = (event: Event) => {
++      if (!inPane(event.target)) return;
++      this.touching = true;
++      const target = event.target;
++      if (target && !touchTargets.has(target)) {
++        touchTargets.add(target);
++        for (const type of ["touchend", "touchcancel"])
++          target.addEventListener(type, onTouchEnd, { passive: true });
++      }
++      input("touch");
++    };
++    // A pointer held in the pane drives it: a selection drag's autoscroll, a
++    // middle-click autoscroll, the scrollbar.
++    const onPointerDown = (event: Event) => {
++      const target = event.target;
++      this.pointerInPane = inPane(target);
++      const scrollbar = target === el || onScrollbar(target);
++      if (!scrollbar && !this.pointerInPane) return;
++      this.pointerHeld = true;
++      input(scrollbar ? "scrollbar" : "pointer");
++    };
++    const onPointerUp = () => {
++      if (!this.pointerHeld) return;
++      this.pointerHeld = false;
++      input("pointer");
++    };
++    // A release outside the window may never arrive.
++    const onBlur = () => {
++      this.pointerHeld = false;
++      this.kick();
++    };
++    // The controller's own attribution: keys in the sidebar or a text field do not count.
++    const onKeyDown = (event: Event) => {
++      const key = event as KeyboardEvent;
++      if (isFindKey(key)) input("find");
++      else if (keyScrollIntent(key, el, this.pointerInPane)) input("key");
++    };
++    const onFocusIn = (event: Event) => {
++      if (inPane(event.target)) input("focus");
++    };
++    const onThumbDrag = () => input("scrollbar");
++    const onChange = () => this.kick();
++    const listeners: [EventTarget, string, EventListener, AddEventListenerOptions][] = [
++      [doc, "wheel", onWheel, { capture: true, passive: true }],
++      [doc, "touchstart", onTouchStart, { capture: true, passive: true }],
++      [doc, "touchend", onTouchEnd, { capture: true, passive: true }],
++      [doc, "touchcancel", onTouchEnd, { capture: true, passive: true }],
++      [doc, "pointerdown", onPointerDown, { capture: true, passive: true }],
++      [doc, "pointerup", onPointerUp, { capture: true, passive: true }],
++      [doc, "pointercancel", onPointerUp, { capture: true, passive: true }],
++      // Capture, as for the rest: the controller acts on a key while it bubbles. A
++      // key a widget then takes still counts, which only excuses the next 250 ms.
++      [doc, "keydown", onKeyDown, { capture: true, passive: true }],
++      [doc, "focusin", onFocusIn, { capture: true, passive: true }],
++      [el, TRANSCRIPT_SCROLLBAR_DRAG_EVENT, onThumbDrag, { passive: true }],
++      [el, "scroll", onChange, { passive: true }],
++    ];
++    if (view) listeners.push([view, "blur", onBlur, { passive: true }]);
++    for (const [target, type, listener, options] of listeners)
++      target.addEventListener(type, listener, options);
++    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(onChange);
++    observer?.observe(el);
++    if (el.firstElementChild) observer?.observe(el.firstElementChild);
++    const probe: FollowProbe = {
++      transition: (event, before, after, distance) =>
++        safely(() => {
++          // An end command settling can leave the DOM as it was: sample the verdict.
++          this.kick();
++          if (before.following !== after.following) {
++            this.note({
++              type: "follow",
++              following: after.following,
++              cause: event.type,
++              distance: round(distance),
++            });
++          }
++          const was = holdOf(before);
++          const is = holdOf(after);
++          if (was !== is) {
++            if (was) this.note({ type: "hold", hold: was, on: false });
++            if (is) this.note({ type: "hold", hold: is, on: true });
++          }
++        }),
++      request: (request) => this.note({ type: "app", request }),
++      resized: () =>
++        safely(() => {
++          this.note({ type: "resize" });
++          if (this.inResize) return;
++          this.inResize = true;
++          queueMicrotask(() => {
++            this.inResize = false;
++          });
++        }),
++      pinned: (via) => this.note({ type: "pin", via, after: this.inResize ? "resize" : null }),
++    };
++    const unprobe = follow.setProbe(probe);
++    this.kick();
++    return () => {
++      unprobe();
++      for (const [target, type, listener, options] of listeners)
++        target.removeEventListener(type, listener, options);
++      observer?.disconnect();
++      releaseTouchTargets();
++      if (this.frameId !== null) cancelAnimationFrame(this.frameId);
++      if (this.paintTimer !== null) clearTimeout(this.paintTimer);
++      this.frameId = null;
++      this.paintTimer = null;
++      for (const record of [...this.pending]) this.finishQuietly(record);
++      recorders.delete(this);
++      this.el = null;
++      this.follow = null;
++    };
++  }
++
++  /** Record an event the list knows the reason for (a prepend, a size correction, a restore). */
++  note(event: DiagnosticNote): void {
++    safely(() => {
++      this.push({ ...event, t: this.now() } as DiagnosticEvent);
++      this.kick();
++    });
++  }
++
++  /** The virtualizer wrote scrollTop from `from` to `to` (`adjustments` for size corrections). */
++  noteWrite(from: number, to: number, adjustments: number, smooth: boolean): void {
++    this.note({
++      type: "write",
++      from: round(from),
++      to: round(to),
++      adjustments: round(adjustments),
++      smooth,
++    });
++  }
++
++  /** `decide` as the virtualizer's size-change predicate, reporting each answer and its rule. */
++  wrapAdjust<
++    Item extends { key: unknown; start: number },
++    Instance extends { scrollOffset: number | null },
++  >(
++    decide: (item: Item, delta: number, instance: Instance) => { adjust: boolean; rule: string },
++  ): (item: Item, delta: number, instance: Instance) => boolean {
++    return (item, delta, instance) => {
++      const verdict = decide(item, delta, instance);
++      safely(() =>
++        this.note({
++          type: "adjust",
++          key: String(item.key),
++          delta: round(delta),
++          adjusted: verdict.adjust,
++          rule: verdict.rule,
++          start: round(item.start - (instance.scrollOffset ?? 0)),
++        }),
++      );
++      return verdict.adjust;
++    };
++  }
++
++  /** Save the buffer now as a `manual` record, with `note`; settles once it is stored. */
++  mark(note?: string): Promise<void> {
++    try {
++      const t = this.now();
++      this.prune(t);
++      const anomaly: Anomaly = {
++        kind: "manual",
++        t,
++        details: { note: note?.slice(0, MAX_NOTE_CHARS) ?? null, open: this.el !== null },
++        repeats: 0,
++      };
++      return this.finish(this.begin(anomaly));
++    } catch (error) {
++      return Promise.reject(error);
++    }
++  }
++
++  /** The buffer as it stands, for tests. */
++  events(): readonly DiagnosticEvent[] {
++    return this.buffer;
++  }
++
++  private kick(): void {
++    this.idle = 0;
++    if (this.frameId !== null || this.paintTimer !== null || !this.el) return;
++    this.frameId = requestAnimationFrame(this.onFrame);
++  }
++
++  // Sampled after the frame painted: a size change the virtualizer corrects
++  // before paint (its resize observer) was never seen and is not a jump.
++  private onFrame = (): void => {
++    this.frameId = null;
++    this.paintTimer = setTimeout(this.afterPaint, 0);
++  };
++
++  private afterPaint = (): void => {
++    this.paintTimer = null;
++    if (!this.el) return;
++    safely(() => {
++      const frame = this.sample();
++      const changed = this.lastFrame === null || !sameFrame(frame, this.lastFrame);
++      this.lastFrame = frame;
++      this.idle = changed ? 0 : this.idle + 1;
++      this.push(frame);
++      // Input still explains the view, or a shift waits for its confirming frame: keep sampling.
++      if (frame.t <= detectorDeadline(this.detector)) this.idle = 0;
++    });
++    if (this.idle < IDLE_FRAMES && this.el) this.frameId = requestAnimationFrame(this.onFrame);
++  };
++
++  private push(event: DiagnosticEvent): void {
++    let kept = true;
++    if (event.type === "frame") {
++      // Unchanged frames still count for the detector, which counts settled frames.
++      kept = this.lastStored === null || !sameFrame(event, this.lastStored);
++      if (kept) {
++        this.buffer.push(event);
++        this.lastStored = event;
++      }
++    } else {
++      if (event.type === "reset") {
++        // A record from the new conversation carries nothing from the old one.
++        for (const record of [...this.pending]) this.finishQuietly(record);
++        this.buffer = [];
++        this.lastFrame = null;
++        this.lastStored = null;
++        this.innerNode = null;
++      }
++      this.buffer.push(event);
++    }
++    if (kept)
++      for (const record of this.pending)
++        if (event.t <= record.anomaly.t + POST_ROLL_MS) record.after.push(event);
++    this.prune(event.t);
++    const { state, anomalies } = stepDetector(this.detector, event);
++    this.detector = state;
++    for (const anomaly of anomalies) this.save(anomaly);
++  }
++
++  private prune(now: number): void {
++    const cutoff = now - BUFFER_MS;
++    let drop = 0;
++    while (drop < this.buffer.length && this.buffer[drop]!.t < cutoff) drop++;
++    drop = Math.max(drop, this.buffer.length - BUFFER_MAX_EVENTS);
++    if (drop > 0) this.buffer.splice(0, drop);
++  }
++
++  private sample(): DiagnosticFrame {
++    const el = this.el!;
++    const paneTop = el.getBoundingClientRect().top;
++    const client = el.clientHeight;
++    const list = this.context.list();
++    const history = this.context.history();
++    const state = this.follow?.getState();
++    const unvirtualized = this.context.unvirtualized();
++    const previousInner = this.innerNode;
++    this.innerNode = null;
++    let rows: DiagnosticFrame["rows"] = null;
++    let anchors: RowEdges[] = [];
++    const tracked: RowEdges[] = [];
++    let region: DiagnosticFrame["list"] = null;
++    const block = list.rows;
++    if (block) {
++      const children = block.children;
++      const first = children[0] as HTMLElement | undefined;
++      const last = children[children.length - 1] as HTMLElement | undefined;
++      if (first && last) {
++        const index = Number(first.dataset.index);
++        rows = {
++          top: round(first.getBoundingClientRect().top - paneTop),
++          bottom: round(last.getBoundingClientRect().bottom - paneTop),
++          first: Number.isFinite(index) ? index : null,
++        };
++        const readers = readerRows(children, paneTop, client);
++        anchors = readers.flatMap((row) => edgesOf(row, paneTop) ?? []);
++        const tall = readers.length === 1 ? readers[0]! : null;
++        const tallRect = tall?.getBoundingClientRect();
++        const tallKey = tall?.dataset.bubbleKey;
++        // Inside a row taller than the view, what the reader reads is its content at the top.
++        if (
++          tall &&
++          tallRect &&
++          tallKey !== undefined &&
++          tallRect.top < paneTop - 0.5 &&
++          tallRect.bottom > paneTop + client + 0.5
++        ) {
++          const key = `${tallKey}#inner`;
++          // The same content while it stays in view, so a frame compares like with like.
++          const kept = previousInner?.key === key && tall.contains(previousInner.node);
++          const keptBox = kept ? boxOf(previousInner.node) : null;
++          const node =
++            keptBox && keptBox.bottom > paneTop && keptBox.top < paneTop + client
++              ? previousInner!.node
++              : innerAnchorAt(tall, paneTop);
++          if (node) {
++            const box = boxOf(node);
++            anchors.push({
++              key,
++              offset: round(box.top - paneTop),
++              bottom: round(box.bottom - paneTop),
++              inner: true,
++            });
++            this.innerNode = { key, node };
++          }
++        }
++      }
++      for (const previous of this.lastFrame?.anchors ?? []) {
++        if (previous.inner) continue;
++        const edges =
++          anchors.find((anchor) => anchor.key === previous.key) ??
++          edgesOf(
++            block.querySelector<HTMLElement>(
++              `:scope > [data-bubble-key="${CSS.escape(previous.key)}"]`,
++            ),
++            paneTop,
++          );
++        if (edges) tracked.push(edges);
++      }
++      if (previousInner?.node.isConnected) {
++        const box = boxOf(previousInner.node);
++        tracked.push({
++          key: previousInner.key,
++          offset: round(box.top - paneTop),
++          bottom: round(box.bottom - paneTop),
++          inner: true,
++        });
++      }
++      const headerBottom = list.header
++        ? list.header.getBoundingClientRect().bottom - paneTop
++        : null;
++      region = {
++        top: round(headerBottom ?? rows?.top ?? 0),
++        bottom: round(block.getBoundingClientRect().bottom - paneTop),
++      };
++    }
++    return {
++      type: "frame",
++      t: this.now(),
++      top: round(el.scrollTop),
++      height: round(el.scrollHeight),
++      client: round(client),
++      width: round(el.clientWidth),
++      dpr: el.ownerDocument.defaultView?.devicePixelRatio ?? 1,
++      following: state?.following ?? false,
++      hold: state ? holdOf(state) : null,
++      endPending: state?.endPending ?? false,
++      anchors,
++      tracked,
++      rows,
++      list: region,
++      total: list.total === undefined ? undefined : round(list.total),
++      range: list.range,
++      count: list.count,
++      holdOffset: list.holdOffset === undefined ? undefined : round(list.holdOffset),
++      touching: this.touching,
++      pointerHeld: this.pointerHeld,
++      unvirtualized,
++      // Find's bar holds focus while it moves the pane between matches.
++      find: unvirtualized && !el.ownerDocument.hasFocus(),
++      moreHistory: history.more,
++      loadingHistory: history.loading,
++    };
++  }
++
++  /** A record of `anomaly`: what describes the moment is read now. */
++  private begin(anomaly: Anomaly): PendingRecord {
++    const userAgent = typeof navigator === "undefined" ? "" : navigator.userAgent;
++    const record: PendingRecord = {
++      anomaly,
++      before: this.buffer.slice(),
++      after: [],
++      meta: {
++        at: new Date().toISOString(),
++        sessionId: this.context.sessionId(),
++        appVersion: this.context.appVersion(),
++        platform: { app: platformApp(userAgent), ua: coarseUserAgent(userAgent) },
++        display: displayOf(this.el),
++      },
++      timer: null,
++    };
++    this.pending.push(record);
++    return record;
++  }
++
++  /** Save `anomaly` once its post-roll has passed. */
++  private save(anomaly: Anomaly): void {
++    const record = this.begin(anomaly);
++    record.timer = setTimeout(() => this.finishQuietly(record), POST_ROLL_MS);
++  }
++
++  /** Store `record`; only a manual save reports a failure. */
++  private finishQuietly(record: PendingRecord): void {
++    this.finish(record).catch(() => {});
++  }
++
++  private finish(record: PendingRecord): Promise<void> {
++    if (record.timer !== null) clearTimeout(record.timer);
++    this.pending = this.pending.filter((each) => each !== record);
++    const store = this.store;
++    // Off the frame: serializing the buffer can take a few milliseconds.
++    return new Promise((resolve, reject) => {
++      setTimeout(() => {
++        try {
++          const { anomaly } = record;
++          const events = [...thinEvents(record.before, anomaly.t), ...record.after].map(
++            (event) => ({ ...event, t: Math.round(event.t - anomaly.t) }),
++          );
++          store
++            .add({
++              ...record.meta,
++              kind: anomaly.kind,
++              details: anomaly.details,
++              repeats: anomaly.repeats,
++              events,
++              truncatedEvents: 0,
++              bytes: 0,
++            })
++            .then(resolve, reject);
++        } catch (error) {
++          reject(error);
++        }
++      }, 0);
++    });
++  }
++}
+diff --git a/web/src/components/chat/scrollDiagnostics/store.test.ts b/web/src/components/chat/scrollDiagnostics/store.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e16f5de6cf1441545e1b592f4314e56ebf6c068
+--- /dev/null
++++ b/web/src/components/chat/scrollDiagnostics/store.test.ts
+@@ -0,0 +1,199 @@
++import { IDBFactory } from "fake-indexeddb";
++import { describe, expect, it } from "vitest";
++import type { DiagnosticEvent } from "./detector";
++import {
++  RECORD_LIMITS,
++  type RecordLimits,
++  type ScrollDiagnosticsRecord,
++  fitRecord,
++  indexedDbStore,
++  memoryStore,
++  pageStore,
++  recordsToDrop,
++} from "./store";
++
++/** A record with `events` events of about 100 bytes each. */
++function record(index: number, events = 0): ScrollDiagnosticsRecord {
++  return {
++    at: new Date(index * 1000).toISOString(),
++    kind: "escaped-shift",
++    details: { index },
++    repeats: 0,
++    sessionId: "s",
++    appVersion: null,
++    platform: { app: "browser", ua: "Chrome 131 / macOS" },
++    display: { dpr: 1, zoom: 1, visualScale: 1, pane: { width: 800, height: 600 } },
++    events: Array.from({ length: events }, (_, at): DiagnosticEvent => ({
++      type: "adjust",
++      t: at,
++      key: "user:m-".padEnd(48, "x"),
++      delta: 1,
++      adjusted: false,
++      rule: "below",
++      start: 0,
++    })),
++    truncatedEvents: 0,
++    bytes: 0,
++  };
++}
++
++describe("recordsToDrop", () => {
++  it("drops the oldest past the record count", () => {
++    const records = Array.from({ length: 53 }, (_, index) => ({
++      id: index + 1,
++      bytes: 10,
++      kind: "escaped-shift",
++    }));
++    expect(recordsToDrop(records)).toEqual([1, 2, 3]);
++  });
++
++  it("drops the oldest past the byte cap", () => {
++    const limits = { ...RECORD_LIMITS, maxBytes: 1000, maxRecordBytes: 500 };
++    const records = [1, 2, 3].map((id) => ({ id, bytes: 400, kind: "escaped-shift" }));
++    expect(recordsToDrop(records, limits)).toEqual([1]);
++  });
++
++  it("keeps the newest few of each kind while a noisy kind can give way", () => {
++    const limits = { ...RECORD_LIMITS, maxRecords: 6, minPerKind: 2 };
++    const records = [
++      { id: 1, bytes: 10, kind: "lost-follow" },
++      { id: 2, bytes: 10, kind: "lost-follow" },
++      ...[3, 4, 5, 6, 7, 8].map((id) => ({ id, bytes: 10, kind: "follow-flicker" })),
++    ];
++    expect(recordsToDrop(records, limits)).toEqual([3, 4]);
++    // Past the caps with every kind at its minimum, the oldest go anyway.
++    const tight = { ...limits, maxRecords: 3 };
++    expect(recordsToDrop(records.slice(0, 4), tight)).toEqual([1]);
++  });
++});
++
++describe("fitRecord", () => {
++  it("measures a record that fits, and keeps its events", () => {
++    const fitted = fitRecord(record(1, 10));
++    expect(fitted.events).toHaveLength(10);
++    expect(fitted.truncatedEvents).toBe(0);
++    expect(fitted.bytes).toBeGreaterThanOrEqual(JSON.stringify(fitted).length);
++    expect(fitted.bytes).toBeLessThan(JSON.stringify(fitted).length + 40);
++  });
++
++  it("drops the oldest events past the record cap, and counts them", () => {
++    const limits = { ...RECORD_LIMITS, maxRecordBytes: 5000 };
++    const fitted = fitRecord(record(1, 200), limits);
++    expect(fitted.truncatedEvents).toBeGreaterThan(0);
++    expect(fitted.events.length + fitted.truncatedEvents).toBe(200);
++    expect(fitted.events.at(-1)!.t).toBe(199);
++    expect(fitted.bytes).toBeLessThanOrEqual(5000);
++    expect(JSON.stringify(fitted).length).toBeLessThanOrEqual(5000);
++  });
++
++  it("counts the cap in UTF-8 bytes, not characters", () => {
++    const limits = { ...RECORD_LIMITS, maxRecordBytes: 5000 };
++    const wide = record(1, 200);
++    // Three bytes a character: a key under 5000 characters can be over 5000 bytes.
++    wide.events = wide.events.map((event) => ({ ...event, key: "user:".padEnd(48, "\u20ac") }));
++    const fitted = fitRecord(wide, limits);
++    const bytes = new TextEncoder().encode(JSON.stringify(fitted)).length;
++    expect(bytes).toBeLessThanOrEqual(5000);
++    expect(fitted.bytes).toBeGreaterThanOrEqual(bytes);
++    expect(fitted.events.length).toBeGreaterThan(0);
++  });
++});
++
++describe.each([
++  ["IndexedDB", (limits: RecordLimits = RECORD_LIMITS) => indexedDbStore(new IDBFactory(), limits)],
++  ["memory", (limits: RecordLimits = RECORD_LIMITS) => memoryStore(limits)],
++])("%s store", (_name, create) => {
++  it("keeps the newest 50 records", async () => {
++    const store = create();
++    for (let index = 0; index < 60; index++) {
++      // oxlint-disable-next-line no-await-in-loop -- in order, as anomalies arrive
++      await store.add(record(index));
++    }
++    const kept = await store.list();
++    expect(kept).toHaveLength(RECORD_LIMITS.maxRecords);
++    expect(kept[0]!.details.index).toBe(10);
++    expect(kept.at(-1)!.details.index).toBe(59);
++  });
++
++  it("keeps every record and all of them together under their caps", async () => {
++    const limits = { ...RECORD_LIMITS, maxBytes: 60_000, maxRecordBytes: 20_000 };
++    const store = create(limits);
++    for (let index = 0; index < 10; index++) {
++      // oxlint-disable-next-line no-await-in-loop -- in order, as anomalies arrive
++      await store.add(record(index, 400));
++    }
++    const kept = await store.list();
++    expect(kept.length).toBeGreaterThan(1);
++    expect(kept.at(-1)!.details.index).toBe(9);
++    expect(kept.every((each) => JSON.stringify(each).length <= limits.maxRecordBytes)).toBe(true);
++    expect(kept.reduce((sum, each) => sum + each.bytes, 0)).toBeLessThanOrEqual(limits.maxBytes);
++    await store.clear();
++    expect(await store.list()).toEqual([]);
++  });
++
++  it("summarizes without the records", async () => {
++    const store = create();
++    expect(await store.stats()).toEqual({ count: 0, lastAt: null });
++    await store.add(record(1));
++    await store.add(record(2));
++    expect(await store.stats()).toEqual({ count: 2, lastAt: record(2).at });
++  });
++});
++
++/** IndexedDB whose transactions fail while `failing.on`. */
++function flakyFactory(failing: { on: boolean }): IDBFactory {
++  const real = new IDBFactory();
++  return {
++    open: (name: string, version?: number) => {
++      const req = real.open(name, version);
++      req.addEventListener("success", () => {
++        const db = req.result;
++        const transaction = db.transaction.bind(db);
++        db.transaction = ((...args: Parameters<IDBDatabase["transaction"]>) => {
++          if (failing.on) throw new DOMException("disk full", "QuotaExceededError");
++          return transaction(...args);
++        }) as IDBDatabase["transaction"];
++      });
++      return req;
++    },
++  } as unknown as IDBFactory;
++}
++
++describe("the page's store", () => {
++  it("reports a failed clear, and keeps the records it could not clear", async () => {
++    const failing = { on: false };
++    const store = pageStore(flakyFactory(failing));
++    await store.add(record(1));
++    failing.on = true;
++    await expect(store.clear()).rejects.toThrow("disk full");
++    failing.on = false;
++    expect(await store.list()).toHaveLength(1);
++  });
++
++  it("does not create the database to say it holds nothing", async () => {
++    const factory = new IDBFactory();
++    const store = pageStore(factory);
++    expect(await store.stats()).toEqual({ count: 0, lastAt: null });
++    expect(await factory.databases()).toEqual([]);
++    await store.add(record(1));
++    expect((await store.stats()).count).toBe(1);
++  });
++
++  it("keeps records in memory where IndexedDB will not open, and says so", async () => {
++    const refusing = {
++      open: () => {
++        const req = {} as IDBOpenDBRequest;
++        queueMicrotask(() => req.onerror?.(new Event("error")));
++        return req;
++      },
++    } as unknown as IDBFactory;
++    const store = pageStore(refusing);
++    expect(await store.stats()).toEqual({ count: 0, lastAt: null, unavailable: true });
++    await store.add(record(1));
++    expect(await store.list()).toHaveLength(1);
++    expect(await store.stats()).toMatchObject({ count: 1, unavailable: true });
++    await store.clear();
++    expect(await store.list()).toEqual([]);
++    expect((await store.stats()).unavailable).toBe(true);
++  });
++});
+diff --git a/web/src/components/chat/scrollDiagnostics/store.ts b/web/src/components/chat/scrollDiagnostics/store.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..71a5d246c6d10e6508e6a7d509502c7329dfd13d
+--- /dev/null
++++ b/web/src/components/chat/scrollDiagnostics/store.ts
+@@ -0,0 +1,408 @@
++// Persisted scroll-anomaly records, and the ways to get them out (copy,
++// download, the console). IndexedDB: a write is asynchronous, so saving a
++// record never blocks the frame the anomaly happened in, and a megabyte of
++// records stays out of the localStorage quota the app's settings share.
++// Where IndexedDB is unavailable, records last as long as the page.
++
++import { copyText } from "@/lib/clipboard";
++import type { Anomaly, DiagnosticEvent } from "./detector";
++import { readScrollDiagnosticsEnabled, writeScrollDiagnosticsEnabled } from "./flag";
++
++export interface ScrollDiagnosticsRecord {
++  id?: number;
++  /** ISO time of the anomaly. */
++  at: string;
++  kind: Anomaly["kind"];
++  details: Anomaly["details"];
++  repeats: number;
++  sessionId: string | null;
++  appVersion: string | null;
++  /** "desktop-app", "phone-app", "phone-browser" or "browser", and a coarse browser and OS. */
++  platform: { app: string; ua: string };
++  display: ScrollDiagnosticsDisplay;
++  /** The events before it, oldest first; `t` is ms relative to the anomaly. */
++  events: DiagnosticEvent[];
++  /** The oldest events dropped so the record fits its cap. */
++  truncatedEvents: number;
++  /** Its size as JSON, for the storage cap. */
++  bytes: number;
++}
++
++/** The screen as the page saw it: fractional ratios and zoom are suspects for sub-pixel jumps. */
++export interface ScrollDiagnosticsDisplay {
++  dpr: number;
++  /** Window width over the page's, an estimate of the browser zoom. */
++  zoom: number | null;
++  /** Pinch zoom. */
++  visualScale: number | null;
++  pane: { width: number; height: number } | null;
++}
++
++export interface RecordLimits {
++  maxRecords: number;
++  /** All records together. */
++  maxBytes: number;
++  /** One record: its oldest events are dropped past this. */
++  maxRecordBytes: number;
++  /** The newest records of each kind kept while older ones of other kinds can go. */
++  minPerKind: number;
++}
++
++export const RECORD_LIMITS: RecordLimits = {
++  maxRecords: 50,
++  maxBytes: 2_000_000,
++  maxRecordBytes: 250_000,
++  minPerKind: 3,
++};
++
++const utf8 = new TextEncoder();
++
++/** The UTF-8 size of `value` as JSON. */
++function jsonBytes(value: unknown): number {
++  return utf8.encode(JSON.stringify(value)).length;
++}
++
++/** `record` with its size measured, its oldest events dropped until it fits `maxRecordBytes`. */
++export function fitRecord(
++  record: ScrollDiagnosticsRecord,
++  limits: RecordLimits = RECORD_LIMITS,
++): ScrollDiagnosticsRecord {
++  const { id: _id, ...fields } = record;
++  const sizes = fields.events.map(jsonBytes);
++  // The size field and the drop count, at their widest.
++  const base = jsonBytes({ ...fields, events: [], truncatedEvents: 0, bytes: 0 }) + 2 * 8;
++  let total = base + sizes.reduce((sum, size) => sum + size + 1, 0);
++  let drop = 0;
++  while (drop < sizes.length && total > limits.maxRecordBytes) total -= sizes[drop++]! + 1;
++  return {
++    ...fields,
++    events: drop > 0 ? fields.events.slice(drop) : fields.events,
++    truncatedEvents: fields.truncatedEvents + drop,
++    bytes: total,
++  };
++}
++
++/** What eviction and the summary read of a record, kept beside it. */
++export interface RecordSize {
++  id: number;
++  bytes: number;
++  kind: string;
++  at: string;
++}
++
++/**
++ * Ids to delete so the rest fit the limits: the oldest first, sparing the
++ * newest `minPerKind` of each kind while others can go, so one noisy kind
++ * cannot push out the rest.
++ */
++export function recordsToDrop(
++  records: readonly Pick<RecordSize, "id" | "bytes" | "kind">[],
++  limits: RecordLimits = RECORD_LIMITS,
++): number[] {
++  const byAge = [...records].sort((a, b) => a.id - b.id);
++  let total = byAge.reduce((sum, record) => sum + record.bytes, 0);
++  let remaining = byAge.length;
++  const fits = () => remaining <= limits.maxRecords && total <= limits.maxBytes;
++  const perKind = new Map<string, number>();
++  for (const record of byAge) perKind.set(record.kind, (perKind.get(record.kind) ?? 0) + 1);
++  const drop = new Set<number>();
++  const take = (record: (typeof byAge)[number]) => {
++    drop.add(record.id);
++    total -= record.bytes;
++    remaining -= 1;
++    perKind.set(record.kind, perKind.get(record.kind)! - 1);
++  };
++  for (const record of byAge) {
++    if (fits()) break;
++    if (perKind.get(record.kind)! > limits.minPerKind) take(record);
++  }
++  for (const record of byAge) {
++    if (fits()) break;
++    if (!drop.has(record.id)) take(record);
++  }
++  return [...drop];
++}
++
++/** How many records are kept, and when the newest was taken. */
++export interface ScrollDiagnosticsStats {
++  count: number;
++  lastAt: string | null;
++  /** IndexedDB refused to open: these are the page's records, and earlier ones may be on disk. */
++  unavailable?: boolean;
++}
++
++function statsOf(sizes: readonly Pick<RecordSize, "id" | "at">[]): ScrollDiagnosticsStats {
++  const newest = sizes.reduce<Pick<RecordSize, "id" | "at"> | null>(
++    (a, b) => (a === null || b.id > a.id ? b : a),
++    null,
++  );
++  return { count: sizes.length, lastAt: newest?.at ?? null };
++}
++
++export interface ScrollDiagnosticsStore {
++  add: (record: ScrollDiagnosticsRecord) => Promise<void>;
++  /** Oldest first. */
++  list: () => Promise<ScrollDiagnosticsRecord[]>;
++  /** Without reading the records themselves. */
++  stats: () => Promise<ScrollDiagnosticsStats>;
++  clear: () => Promise<void>;
++}
++
++/** Records in memory, under the same limits. */
++export function memoryStore(limits: RecordLimits = RECORD_LIMITS): ScrollDiagnosticsStore {
++  let records: (ScrollDiagnosticsRecord & { id: number })[] = [];
++  let nextId = 1;
++  return {
++    add: async (record) => {
++      records.push({ ...fitRecord(record, limits), id: nextId++ });
++      const drop = new Set(recordsToDrop(records, limits));
++      records = records.filter((each) => !drop.has(each.id));
++    },
++    list: async () => [...records],
++    stats: async () => statsOf(records),
++    clear: async () => {
++      records = [];
++    },
++  };
++}
++
++const DB_NAME = "omnigent-scroll-diagnostics";
++const DB_VERSION = 2;
++const STORE = "records";
++/** A `RecordSize` per record: eviction and the summary read these, not the records. */
++const SIZES = "sizes";
++
++function request<T>(req: IDBRequest<T>): Promise<T> {
++  return new Promise((resolve, reject) => {
++    req.onsuccess = () => resolve(req.result);
++    req.onerror = () => reject(req.error);
++  });
++}
++
++function done(tx: IDBTransaction): Promise<void> {
++  return new Promise((resolve, reject) => {
++    tx.oncomplete = () => resolve();
++    tx.onerror = () => reject(tx.error);
++    tx.onabort = () => reject(tx.error);
++  });
++}
++
++/** Records in IndexedDB `factory`, under `limits`. `ready` settles once the database opens or fails to. */
++export function indexedDbStore(
++  factory: IDBFactory,
++  limits: RecordLimits = RECORD_LIMITS,
++): ScrollDiagnosticsStore & { ready: () => Promise<void> } {
++  let opened: Promise<IDBDatabase> | null = null;
++  const open = () => {
++    opened ??= new Promise((resolve, reject) => {
++      const req = factory.open(DB_NAME, DB_VERSION);
++      req.onupgradeneeded = () => {
++        const db = req.result;
++        for (const name of [STORE, SIZES])
++          if (db.objectStoreNames.contains(name)) db.deleteObjectStore(name);
++        db.createObjectStore(STORE, { keyPath: "id", autoIncrement: true });
++        db.createObjectStore(SIZES, { keyPath: "id" });
++      };
++      req.onsuccess = () => resolve(req.result);
++      req.onerror = () => reject(req.error);
++    });
++    return opened;
++  };
++  return {
++    ready: async () => {
++      await open();
++    },
++    add: async (record) => {
++      const fitted = fitRecord(record, limits);
++      const { id: _id, ...fresh } = fitted;
++      const db = await open();
++      // One transaction: the record, its size, and the eviction it makes necessary.
++      const tx = db.transaction([STORE, SIZES], "readwrite");
++      const records = tx.objectStore(STORE);
++      const sizes = tx.objectStore(SIZES);
++      const known = sizes.getAll();
++      known.onsuccess = () => {
++        const added = records.add(fresh);
++        added.onsuccess = () => {
++          const entry: RecordSize = {
++            id: added.result as number,
++            bytes: fitted.bytes,
++            kind: fitted.kind,
++            at: fitted.at,
++          };
++          sizes.put(entry);
++          const all = [...(known.result as RecordSize[]), entry];
++          for (const id of recordsToDrop(all, limits)) {
++            records.delete(id);
++            sizes.delete(id);
++          }
++        };
++      };
++      await done(tx);
++    },
++    list: async () => {
++      const db = await open();
++      const tx = db.transaction(STORE, "readonly");
++      return (await request(tx.objectStore(STORE).getAll())) as ScrollDiagnosticsRecord[];
++    },
++    stats: async () => {
++      const db = await open();
++      const tx = db.transaction(SIZES, "readonly");
++      return statsOf((await request(tx.objectStore(SIZES).getAll())) as RecordSize[]);
++    },
++    clear: async () => {
++      const db = await open();
++      const tx = db.transaction([STORE, SIZES], "readwrite");
++      tx.objectStore(STORE).clear();
++      tx.objectStore(SIZES).clear();
++      await done(tx);
++    },
++  };
++}
++
++/**
++ * IndexedDB `factory`, or memory where there is none or it refuses to open
++ * (some private windows), which `stats` reports as `unavailable`. Once the
++ * database is open, its failures are errors: a clear that failed must not look
++ * like one that worked.
++ */
++export function pageStore(factory: IDBFactory | undefined): ScrollDiagnosticsStore {
++  const memory = memoryStore();
++  const fallback: ScrollDiagnosticsStore = {
++    ...memory,
++    stats: async () => ({ ...(await memory.stats()), unavailable: true }),
++  };
++  if (!factory) return fallback;
++  const idb = indexedDbStore(factory);
++  let available: Promise<boolean> | null = null;
++  // Settings asks for the summary on every visit: do not create the database just to say it is empty.
++  const exists = async () => {
++    if (available || typeof factory.databases !== "function") return true;
++    try {
++      return (await factory.databases()).some((db) => db.name === DB_NAME);
++    } catch {
++      return true;
++    }
++  };
++  const pick = async () => {
++    available ??= idb.ready().then(
++      () => true,
++      () => false,
++    );
++    return (await available) ? idb : fallback;
++  };
++  return {
++    add: async (record) => (await pick()).add(record),
++    list: async () => (await pick()).list(),
++    stats: async () => ((await exists()) ? (await pick()).stats() : memory.stats()),
++    clear: async () => (await pick()).clear(),
++  };
++}
++
++let shared: ScrollDiagnosticsStore | null = null;
++
++/** The page's store. */
++export function scrollDiagnosticsStore(): ScrollDiagnosticsStore {
++  shared ??= pageStore(typeof indexedDB === "undefined" ? undefined : indexedDB);
++  return shared;
++}
++
++/** Use `store` as the page's store, for tests. */
++export function setScrollDiagnosticsStoreForTests(store: ScrollDiagnosticsStore | null): void {
++  shared = store;
++}
++
++export const EXPORT_FORMAT = "omnigent-scroll-diagnostics";
++
++/** Every record as one JSON document. */
++export async function exportScrollDiagnostics(): Promise<string> {
++  const records = await scrollDiagnosticsStore().list();
++  return JSON.stringify(
++    { format: EXPORT_FORMAT, version: 1, exportedAt: new Date().toISOString(), records },
++    null,
++    1,
++  );
++}
++
++export async function copyScrollDiagnostics(): Promise<void> {
++  await copyText(await exportScrollDiagnostics());
++}
++
++export async function downloadScrollDiagnostics(): Promise<void> {
++  const json = await exportScrollDiagnostics();
++  const url = URL.createObjectURL(new Blob([json], { type: "application/json" }));
++  try {
++    const link = document.createElement("a");
++    link.href = url;
++    link.download = `omnigent-scroll-diagnostics-${new Date().toISOString().slice(0, 19)}.json`;
++    link.click();
++  } finally {
++    URL.revokeObjectURL(url);
++  }
++}
++
++export function scrollDiagnosticsStats(): Promise<ScrollDiagnosticsStats> {
++  return scrollDiagnosticsStore().stats();
++}
++
++export function clearScrollDiagnostics(): Promise<void> {
++  return scrollDiagnosticsStore().clear();
++}
++
++/** One line per record, for the console. */
++export interface ScrollDiagnosticsSummary {
++  id: number | undefined;
++  at: string;
++  kind: string;
++  repeats: number;
++  sessionId: string | null;
++  events: number;
++}
++
++export interface ScrollDiagnosticsConsole {
++  /** Save the last 15 seconds now, with a note; resolves to how many transcripts it saved, once stored. */
++  mark: (note?: string) => Promise<number>;
++  enabled: () => boolean;
++  enable: () => boolean;
++  disable: () => boolean;
++  list: () => Promise<ScrollDiagnosticsSummary[]>;
++  export: () => Promise<string>;
++  copy: () => Promise<void>;
++  download: () => Promise<void>;
++  clear: () => Promise<void>;
++}
++
++/** The console accessor's name on `window`. */
++export const SCROLL_DIAGNOSTICS_CONSOLE = "__omnigentScrollDiagnostics";
++
++const windowGlobals = () =>
++  window as unknown as Record<string, ScrollDiagnosticsConsole | undefined>;
++
++/** The console accessor, once a transcript installed it. */
++export function scrollDiagnosticsConsole(): ScrollDiagnosticsConsole | undefined {
++  return windowGlobals()[SCROLL_DIAGNOSTICS_CONSOLE];
++}
++
++/** `window.__omnigentScrollDiagnostics`, installed by a transcript while logging is on. */
++export function installScrollDiagnosticsConsole(mark: (note?: string) => Promise<number>): void {
++  if (scrollDiagnosticsConsole()) return;
++  windowGlobals()[SCROLL_DIAGNOSTICS_CONSOLE] = {
++    mark,
++    enabled: readScrollDiagnosticsEnabled,
++    enable: () => writeScrollDiagnosticsEnabled(true),
++    disable: () => writeScrollDiagnosticsEnabled(false),
++    list: async () =>
++      (await scrollDiagnosticsStore().list()).map((record) => ({
++        id: record.id,
++        at: record.at,
++        kind: record.kind,
++        repeats: record.repeats,
++        sessionId: record.sessionId,
++        events: record.events.length,
++      })),
++    export: exportScrollDiagnostics,
++    copy: copyScrollDiagnostics,
++    download: downloadScrollDiagnostics,
++    clear: clearScrollDiagnostics,
++  };
++}
+diff --git a/web/src/components/chat/scrollDiagnostics/useScrollDiagnostics.ts b/web/src/components/chat/scrollDiagnostics/useScrollDiagnostics.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..10785bf21ef6aaf93f6363be33ddd3f4989eda8d
+--- /dev/null
++++ b/web/src/components/chat/scrollDiagnostics/useScrollDiagnostics.ts
+@@ -0,0 +1,57 @@
++// Scroll diagnostics for one transcript, while the device's switch is on.
++// Off, it attaches nothing: no listeners, no observers, no animation frames.
++
++import { useEffect, useLayoutEffect, useRef, useState } from "react";
++import { useServerInfo } from "@/lib/CapabilitiesContext";
++import type { TranscriptFollow } from "../transcriptFollow";
++import { useScrollDiagnosticsEnabled } from "./flag";
++import { type RecorderContext, ScrollDiagnosticsRecorder, markScrollDiagnostics } from "./recorder";
++import { installScrollDiagnosticsConsole } from "./store";
++
++export interface ScrollDiagnosticsOptions extends Omit<RecorderContext, "appVersion"> {
++  scrollEl: HTMLElement | null;
++  follow: TranscriptFollow | null;
++  conversationId: string | null | undefined;
++}
++
++/** The recorder while logging is on and the pane exists; null otherwise. */
++export function useScrollDiagnostics(
++  options: ScrollDiagnosticsOptions,
++): ScrollDiagnosticsRecorder | null {
++  const enabled = useScrollDiagnosticsEnabled();
++  const { scrollEl, follow, conversationId } = options;
++  const info = useServerInfo();
++  const appVersion = info === "loading" ? null : info.server_version;
++  const appVersionRef = useRef(appVersion);
++  appVersionRef.current = appVersion;
++  // The context is read live, so the recorder outlives renders.
++  const optionsRef = useRef(options);
++  optionsRef.current = options;
++  const [recorder, setRecorder] = useState<ScrollDiagnosticsRecorder | null>(null);
++  useEffect(() => {
++    if (!enabled || !scrollEl || !follow) return;
++    installScrollDiagnosticsConsole(markScrollDiagnostics);
++    const context: RecorderContext = {
++      sessionId: () => optionsRef.current.sessionId(),
++      appVersion: () => appVersionRef.current,
++      history: () => optionsRef.current.history(),
++      list: () => optionsRef.current.list(),
++      unvirtualized: () => optionsRef.current.unvirtualized(),
++    };
++    const next = new ScrollDiagnosticsRecorder(context);
++    const detach = next.attach(scrollEl, follow);
++    setRecorder(next);
++    return () => {
++      detach();
++      setRecorder(null);
++    };
++  }, [enabled, scrollEl, follow]);
++  const seenConversationRef = useRef(conversationId);
++  // In the commit that switches, before a frame samples the new conversation.
++  useLayoutEffect(() => {
++    if (seenConversationRef.current === conversationId) return;
++    seenConversationRef.current = conversationId;
++    recorder?.note({ type: "reset", reason: "conversation" });
++  }, [conversationId, recorder]);
++  return recorder;
++}
+diff --git a/web/src/components/chat/transcriptFollow.ts b/web/src/components/chat/transcriptFollow.ts
+index d5643cdaa57db601bf738801ba85cb8f7e28ee3f..b5113f22b3b5ec75abf3573a7fbaafc2904fb9fb 100644
+--- a/web/src/components/chat/transcriptFollow.ts
++++ b/web/src/components/chat/transcriptFollow.ts
+@@ -132,6 +132,24 @@ export interface FollowVirtualizer {
+   setGate: (open: boolean) => void;
+ }
+ 
++/** What the app asked the controller to do, as a probe hears it. */
++export type FollowRequest = "send" | "jumpToLatest" | "detach" | "suspend" | "release" | "pinNow";
++
++/** Hears the controller's decisions and their reasons (scroll diagnostics). */
++export interface FollowProbe {
++  /** Following or the gate changed, by `event`; `distance` from the end after it. */
++  transition: (
++    event: FollowEvent,
++    before: FollowState,
++    after: FollowState,
++    distance: number,
++  ) => void;
++  request: (request: FollowRequest) => void;
++  /** Its resize observer delivered. */
++  resized: () => void;
++  pinned: (via: "end-command" | "write") => void;
++}
++
+ export interface FollowSnapshot {
+   following: boolean;
+   /** Not following, or not yet at the end: Jump to latest has somewhere to go. */
+@@ -170,6 +188,28 @@ const KEY_INTENTS: Record<string, FollowIntent> = {
+   Tab: "other",
+ };
+ 
++/**
++ * How a key press scrolls the pane `el`, or null when it does not: keys scroll
++ * the pane when focus is in it, or on the page after a click in it.
++ */
++export function keyScrollIntent(
++  event: KeyboardEvent,
++  el: HTMLElement,
++  pointerInPane: boolean,
++): FollowIntent | null {
++  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return null;
++  if (isEditableTarget(event.target)) return null;
++  // Shift with anything but Space extends a selection instead of scrolling.
++  if (event.shiftKey && event.key !== " ") return null;
++  if (event.key === " " && event.target instanceof Element && event.target.closest(SPACE_TAKERS))
++    return null;
++  const target = event.target instanceof Node ? event.target : null;
++  const doc = el.ownerDocument;
++  const inPane = target !== null && el.contains(target);
++  if (!inPane && !(pointerInPane && (target === doc.body || target === doc))) return null;
++  return event.key === " " ? (event.shiftKey ? "up" : "down") : (KEY_INTENTS[event.key] ?? null);
++}
++
+ function isEditableTarget(target: EventTarget | null): boolean {
+   return (
+     target instanceof HTMLElement &&
+@@ -235,6 +275,7 @@ export class TranscriptFollow {
+   private shortHeld = false;
+   /** The scroll range at the previous resize. */
+   private resizedRange = 0;
++  private probe: FollowProbe | null = null;
+ 
+   get following(): boolean {
+     return this.state.following;
+@@ -264,8 +305,17 @@ export class TranscriptFollow {
+     };
+   }
+ 
++  /** Report decisions to `probe` until the returned function runs. */
++  setProbe(probe: FollowProbe): () => void {
++    this.probe = probe;
++    return () => {
++      if (this.probe === probe) this.probe = null;
++    };
++  }
++
+   /** Follow the end again and go there now: Jump to latest. */
+   jumpToLatest = (): void => {
++    this.probe?.request("jumpToLatest");
+     this.dispatch({ type: "follow" });
+     // A fling still running is no longer the reader's direction.
+     if (!this.touching) this.direct = false;
+@@ -277,7 +327,10 @@ export class TranscriptFollow {
+   };
+ 
+   /** A message or command was sent: follow its reply, before its row renders. */
+-  onSend = (): void => this.jumpToLatest();
++  onSend = (): void => {
++    this.probe?.request("send");
++    this.jumpToLatest();
++  };
+ 
+   /**
+    * The virtualizer wrote the pane's position: its scroll event is not the
+@@ -306,6 +359,7 @@ export class TranscriptFollow {
+ 
+   /** Stop following before the app moves the reader somewhere else. */
+   detach = (): void => {
++    this.probe?.request("detach");
+     this.dispatch({ type: "detach" });
+     this.cancelScroll();
+     this.publish();
+@@ -313,6 +367,7 @@ export class TranscriptFollow {
+ 
+   /** Pin now, in this task, when the gate is open and the pane is short of the end. */
+   pinNow = (): void => {
++    this.probe?.request("pinNow");
+     this.reconcile();
+     this.publish();
+   };
+@@ -322,6 +377,7 @@ export class TranscriptFollow {
+ 
+   /** The app pins the pane itself (a drawer drag): no pins, and its moves are not the reader's. */
+   suspend = (): (() => void) => {
++    this.probe?.request("suspend");
+     this.dispatch({ type: "hold", hold: "suspend", on: true });
+     this.cancelScroll();
+     this.publish();
+@@ -329,6 +385,7 @@ export class TranscriptFollow {
+     return () => {
+       if (released) return;
+       released = true;
++      this.probe?.request("release");
+       this.dispatch({ type: "hold", hold: "suspend", on: false });
+       if (this.el) this.dispatch({ type: "wrote", top: this.el.scrollTop });
+       this.reconcile();
+@@ -372,21 +429,7 @@ export class TranscriptFollow {
+       this.onInput("other", event.target);
+     };
+     const onKeyDown = (event: KeyboardEvent) => {
+-      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+-      if (isEditableTarget(event.target)) return;
+-      // Shift with anything but Space extends a selection instead of scrolling.
+-      if (event.shiftKey && event.key !== " ") return;
+-      if (
+-        event.key === " " &&
+-        event.target instanceof Element &&
+-        event.target.closest(SPACE_TAKERS)
+-      )
+-        return;
+-      const target = event.target instanceof Node ? event.target : null;
+-      // Keys scroll the pane when focus is in it, or on the page after a click in it.
+-      const inPane = target !== null && el.contains(target);
+-      if (!inPane && !(this.pointerInPane && (target === doc.body || target === doc))) return;
+-      const intent = event.key === " " ? (event.shiftKey ? "up" : "down") : KEY_INTENTS[event.key];
++      const intent = keyScrollIntent(event, el, this.pointerInPane);
+       if (intent) this.onInput(intent, event.target);
+     };
+     const onPointerDown = (event: PointerEvent) => {
+@@ -463,7 +506,15 @@ export class TranscriptFollow {
+   }
+ 
+   private dispatch(event: FollowEvent): void {
+-    this.state = nextFollow(this.state, event);
++    const before = this.state;
++    this.state = nextFollow(before, event);
++    if (
++      this.probe &&
++      (before.following !== this.state.following ||
++        before.endPending !== this.state.endPending ||
++        gateOpen(before) !== gateOpen(this.state))
++    )
++      this.probe.transition(event, before, this.state, this.distance());
+     // In the same task as the change, so no pin the virtualizer decides later reads a stale gate.
+     const open = gateOpen(this.state);
+     if (this.virtualizer && this.publishedGate !== open) {
+@@ -582,6 +633,7 @@ export class TranscriptFollow {
+   }
+ 
+   private onResize(): void {
++    this.probe?.resized();
+     const el = this.el;
+     const range = this.range();
+     // The content shrank under the pane at its end and took the end with it,
+@@ -707,6 +759,7 @@ export class TranscriptFollow {
+     const el = this.el;
+     if (!el) return;
+     const virtualizer = this.virtualizer;
++    this.probe?.pinned(virtualizer ? "end-command" : "write");
+     if (!virtualizer) {
+       el.scrollTop = this.range();
+       this.dispatch({ type: "wrote", top: el.scrollTop });
+diff --git a/web/src/pages/SettingsPage.tsx b/web/src/pages/SettingsPage.tsx
+index 1635040506fdc55068d599b82357e60b2ac94194..27ac8ba8803434a50d642965c677ac6c6337a335 100644
+--- a/web/src/pages/SettingsPage.tsx
++++ b/web/src/pages/SettingsPage.tsx
+@@ -456,6 +456,7 @@ import {
+ import { SettingsHarnessesSection } from "./settings/SettingsHarnessesSection";
+ import { ChromeBrowserSettingsGroup } from "./settings/ChromeBrowserSettingsGroup";
+ import { SettingsCustomAgentsSection } from "./settings/SettingsCustomAgentsSection";
++import { ScrollDiagnosticsControl } from "./settings/ScrollDiagnosticsControl";
+ import { SearchableShortcutsList } from "./settings/SearchableShortcutsList";
+ import { PickerVisibilitySetting } from "./settings/PickerVisibilitySetting";
+ import { GlobalShortcutControl } from "./settings/GlobalShortcutControl";
+@@ -2569,6 +2570,9 @@ function GeneralSection() {
+           </SettingsGroup>
+         )}
+         <AdminViewControl />
++        <SettingsGroup title="Diagnostics" testId="settings-group-diagnostics">
++          <ScrollDiagnosticsControl />
++        </SettingsGroup>
+       </div>
+     </Section>
+   );
+diff --git a/web/src/pages/settings/ScrollDiagnosticsControl.test.tsx b/web/src/pages/settings/ScrollDiagnosticsControl.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..9320a4577cbd3852f9f008375a266ba20b622205
+--- /dev/null
++++ b/web/src/pages/settings/ScrollDiagnosticsControl.test.tsx
+@@ -0,0 +1,100 @@
++import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
++import { MemoryRouter } from "react-router-dom";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import {
++  forgetScrollDiagnosticsFlagForTests,
++  writeScrollDiagnosticsEnabled,
++} from "@/components/chat/scrollDiagnostics/flag";
++import {
++  type ScrollDiagnosticsRecord,
++  memoryStore,
++  pageStore,
++  setScrollDiagnosticsStoreForTests,
++} from "@/components/chat/scrollDiagnostics/store";
++
++import { ScrollDiagnosticsControl } from "./ScrollDiagnosticsControl";
++
++const toasts = vi.hoisted(() => ({
++  success: vi.fn(),
++  error: vi.fn(),
++  info: vi.fn(),
++  warning: vi.fn(),
++}));
++vi.mock("sonner", () => ({ toast: toasts }));
++
++const markScrollDiagnostics = vi.hoisted(() => vi.fn<(note?: string) => Promise<number>>());
++vi.mock("@/components/chat/scrollDiagnostics/recorder", () => ({ markScrollDiagnostics }));
++
++const record: ScrollDiagnosticsRecord = {
++  at: "2026-01-02T03:04:05.000Z",
++  kind: "escaped-shift",
++  details: {},
++  repeats: 0,
++  sessionId: null,
++  appVersion: null,
++  platform: { app: "browser", ua: "Chrome 131 / macOS" },
++  display: { dpr: 1, zoom: 1, visualScale: 1, pane: null },
++  events: [],
++  truncatedEvents: 0,
++  bytes: 0,
++};
++
++/** An IndexedDB that refuses to open, as in some private windows. */
++const refusing = {
++  open: () => {
++    const req = {} as IDBOpenDBRequest;
++    queueMicrotask(() => req.onerror?.(new Event("error")));
++    return req;
++  },
++} as unknown as IDBFactory;
++
++async function renderControl() {
++  render(<ScrollDiagnosticsControl />, { wrapper: MemoryRouter });
++  // The summary loads after the first render.
++  await act(async () => {});
++}
++
++beforeEach(() => {
++  forgetScrollDiagnosticsFlagForTests();
++  writeScrollDiagnosticsEnabled(true);
++});
++
++afterEach(() => {
++  cleanup();
++  writeScrollDiagnosticsEnabled(false);
++  setScrollDiagnosticsStoreForTests(null);
++  markScrollDiagnostics.mockReset();
++  for (const toast of Object.values(toasts)) toast.mockReset();
++});
++
++describe("ScrollDiagnosticsControl", () => {
++  it("reports a manual save once it is stored, and one that failed as a failure", async () => {
++    setScrollDiagnosticsStoreForTests(memoryStore());
++    await renderControl();
++    const save = screen.getByRole("button", { name: "Save last 15 s of scroll diagnostics" });
++
++    markScrollDiagnostics.mockResolvedValueOnce(1);
++    await act(async () => fireEvent.click(save));
++    expect(toasts.success).toHaveBeenCalledWith("Saved the last 15 seconds of scrolling");
++
++    markScrollDiagnostics.mockRejectedValueOnce(new Error("quota"));
++    await act(async () => fireEvent.click(save));
++    expect(toasts.error).toHaveBeenCalledWith("Couldn't save scroll diagnostics");
++    expect(toasts.success).toHaveBeenCalledTimes(1);
++  });
++
++  it("says when storage is unavailable, and that Clear left earlier records on disk", async () => {
++    const store = pageStore(refusing);
++    await store.add(record);
++    setScrollDiagnosticsStoreForTests(store);
++    await renderControl();
++    expect(screen.getByText(/^1 record, .*Storage is unavailable in this browser/)).toBeTruthy();
++
++    await act(async () =>
++      fireEvent.click(screen.getByRole("button", { name: "Clear scroll diagnostics" })),
++    );
++    expect(toasts.success).not.toHaveBeenCalled();
++    expect(toasts.warning).toHaveBeenCalledWith(expect.stringMatching(/may still be on disk/));
++    expect(screen.getByText(/^Nothing recorded yet\. Storage is unavailable/)).toBeTruthy();
++  });
++});
+diff --git a/web/src/pages/settings/ScrollDiagnosticsControl.tsx b/web/src/pages/settings/ScrollDiagnosticsControl.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..7793f3ecec3251516796a6412afd0220d4966690
+--- /dev/null
++++ b/web/src/pages/settings/ScrollDiagnosticsControl.tsx
+@@ -0,0 +1,164 @@
++import { CopyIcon, DownloadIcon, SaveIcon, Trash2Icon } from "lucide-react";
++import { useCallback, useEffect, useState } from "react";
++import { toast } from "sonner";
++import {
++  useScrollDiagnosticsEnabled,
++  writeScrollDiagnosticsEnabled,
++} from "@/components/chat/scrollDiagnostics/flag";
++import { markScrollDiagnostics } from "@/components/chat/scrollDiagnostics/recorder";
++import {
++  type ScrollDiagnosticsStats,
++  clearScrollDiagnostics,
++  copyScrollDiagnostics,
++  downloadScrollDiagnostics,
++  scrollDiagnosticsStats,
++} from "@/components/chat/scrollDiagnostics/store";
++import { Button } from "@/components/ui/button";
++import { Switch } from "@/components/ui/switch";
++import { TRANSCRIPT_SCROLL_DIAGNOSTICS_ENTRY } from "@/pages/settings/search/catalog/general";
++import { SettingsEntryLabel, SettingsItem } from "@/pages/settings/search/SettingsItem";
++import { settingsControlProps } from "@/pages/settings/search/settingsControl";
++
++const NOTHING: ScrollDiagnosticsStats = { count: 0, lastAt: null };
++
++const UNAVAILABLE =
++  "Storage is unavailable in this browser: records last until the page reloads, and any saved earlier may still be on disk.";
++
++function summary({ count, lastAt, unavailable }: ScrollDiagnosticsStats): string {
++  const records = count === 1 ? "1 record" : `${count} records`;
++  const kept =
++    count === 0
++      ? "Nothing recorded yet."
++      : lastAt
++        ? `${records}, the last ${new Date(lastAt).toLocaleString()}.`
++        : `${records}.`;
++  return unavailable ? `${kept} ${UNAVAILABLE}` : kept;
++}
++
++/** This device's switch for transcript scroll diagnostics, and its records' save, copy, download and clear. */
++export function ScrollDiagnosticsControl() {
++  const enabled = useScrollDiagnosticsEnabled();
++  const [stats, setStats] = useState<ScrollDiagnosticsStats>(NOTHING);
++  const refresh = useCallback(() => {
++    scrollDiagnosticsStats().then(setStats, () => setStats(NOTHING));
++  }, []);
++  useEffect(refresh, [refresh, enabled]);
++  const toggle = useCallback((next: boolean) => {
++    if (!writeScrollDiagnosticsEnabled(next)) {
++      toast.error("Couldn't save this setting. Check that your browser allows site storage.");
++    }
++  }, []);
++  const mark = useCallback(() => {
++    markScrollDiagnostics("settings").then(
++      (saved) => {
++        if (saved === 0) toast.info("Nothing to save: open a session first");
++        else toast.success("Saved the last 15 seconds of scrolling");
++        refresh();
++      },
++      () => {
++        toast.error("Couldn't save scroll diagnostics");
++        refresh();
++      },
++    );
++  }, [refresh]);
++  const copy = useCallback(() => {
++    if (stats.count === 0) {
++      toast.info("Nothing recorded yet");
++      return;
++    }
++    copyScrollDiagnostics().then(
++      () => toast.success("Copied scroll diagnostics"),
++      () => toast.error("Couldn't copy scroll diagnostics"),
++    );
++  }, [stats.count]);
++  const download = useCallback(() => {
++    if (stats.count === 0) {
++      toast.info("Nothing recorded yet");
++      return;
++    }
++    downloadScrollDiagnostics().catch(() => toast.error("Couldn't download scroll diagnostics"));
++  }, [stats.count]);
++  const clear = useCallback(() => {
++    clearScrollDiagnostics().then(
++      async () => {
++        const next = await scrollDiagnosticsStats().catch(() => NOTHING);
++        setStats(next);
++        if (next.unavailable)
++          toast.warning(
++            "Cleared this page's scroll diagnostics. Storage is unavailable, so records saved earlier may still be on disk.",
++          );
++        else toast.success("Cleared scroll diagnostics");
++      },
++      () => {
++        toast.error("Couldn't clear scroll diagnostics");
++        refresh();
++      },
++    );
++  }, [refresh]);
++  const showRecords = enabled || stats.count > 0;
++
++  return (
++    <SettingsItem entry={TRANSCRIPT_SCROLL_DIAGNOSTICS_ENTRY} className="flex flex-col gap-3">
++      <div className="flex items-start justify-between gap-6">
++        <SettingsEntryLabel entry={TRANSCRIPT_SCROLL_DIAGNOSTICS_ENTRY} className="flex-1" />
++        <Switch
++          {...settingsControlProps(TRANSCRIPT_SCROLL_DIAGNOSTICS_ENTRY)}
++          checked={enabled}
++          onCheckedChange={toggle}
++          data-testid="transcript-scroll-diagnostics-toggle"
++          className="mt-0.5 shrink-0"
++          componentId="settings.general.transcript_scroll_diagnostics"
++        />
++      </div>
++      {showRecords && (
++        <div className="flex flex-col gap-2">
++          <p className="text-muted-foreground text-xs">{summary(stats)}</p>
++          <div className="flex flex-wrap gap-2">
++            {enabled && (
++              <Button
++                variant="outline"
++                size="sm"
++                {...settingsControlProps(TRANSCRIPT_SCROLL_DIAGNOSTICS_ENTRY, "mark")}
++                onClick={mark}
++                componentId="settings.general.transcript_scroll_diagnostics.mark"
++              >
++                <SaveIcon className="size-4" />
++                Save last 15 s
++              </Button>
++            )}
++            <Button
++              variant="outline"
++              size="sm"
++              {...settingsControlProps(TRANSCRIPT_SCROLL_DIAGNOSTICS_ENTRY, "copy")}
++              onClick={copy}
++              componentId="settings.general.transcript_scroll_diagnostics.copy"
++            >
++              <CopyIcon className="size-4" />
++              Copy
++            </Button>
++            <Button
++              variant="outline"
++              size="sm"
++              {...settingsControlProps(TRANSCRIPT_SCROLL_DIAGNOSTICS_ENTRY, "download")}
++              onClick={download}
++              componentId="settings.general.transcript_scroll_diagnostics.download"
++            >
++              <DownloadIcon className="size-4" />
++              Download
++            </Button>
++            <Button
++              variant="ghost"
++              size="sm"
++              {...settingsControlProps(TRANSCRIPT_SCROLL_DIAGNOSTICS_ENTRY, "clear")}
++              onClick={clear}
++              componentId="settings.general.transcript_scroll_diagnostics.clear"
++            >
++              <Trash2Icon className="size-4" />
++              Clear
++            </Button>
++          </div>
++        </div>
++      )}
++    </SettingsItem>
++  );
++}
+diff --git a/web/src/pages/settings/search/catalog/general.ts b/web/src/pages/settings/search/catalog/general.ts
+index 7c11637e837093b43b9f84b4964edc1a2883cd80..2d1431305b94c8c1a1566c5eef750dccb482d1c8 100644
+--- a/web/src/pages/settings/search/catalog/general.ts
++++ b/web/src/pages/settings/search/catalog/general.ts
+@@ -375,6 +375,28 @@ export const GLOBAL_SHORTCUT_ENTRIES = settingsEntryFamily({
+     shortcut === "show" ? GLOBAL_SHORTCUT_ENTRY : FLOATING_COMPOSER_SHORTCUT_ENTRY,
+ });
+ 
++export const TRANSCRIPT_SCROLL_DIAGNOSTICS_ENTRY = settingsEntry({
++  id: "transcript-scroll-diagnostics",
++  section: "general",
++  label: "Log transcript scroll jumps",
++  description:
++    "Quietly record what the transcript was doing when it jumps, stops following new output or shows a blank band, on this device, to attach to a bug report. Records hold positions and row ids, never message text.",
++  keywords: ["scroll", "scrolling", "diagnostics", "debug", "jump", "transcript", "bug report"],
++  parts: {
++    mark: "Save last 15 s of scroll diagnostics",
++    copy: "Copy scroll diagnostics",
++    download: "Download scroll diagnostics",
++    clear: "Clear scroll diagnostics",
++  },
++  // Saving shows while logging is on; the record actions also while records are kept.
++  presence: {
++    mark: { states: ["on"] },
++    copy: { states: ["on", "records"] },
++    download: { states: ["on", "records"] },
++    clear: { states: ["on", "records"] },
++  },
++});
++
+ export const GENERAL_SETTINGS = [
+   SUBMIT_WITH_MOD_ENTER_ENTRY,
+   ALWAYS_STEER_ENTRY,
+@@ -396,6 +418,7 @@ export const GENERAL_SETTINGS = [
+   BROWSER_AGENT_TOOLS_ENTRY,
+   TRUSTED_REMOTE_HOSTS_ENTRY,
+   PROACTIVE_AGENT_ENTRY,
++  TRANSCRIPT_SCROLL_DIAGNOSTICS_ENTRY,
+ 
+   GLOBAL_SHORTCUT_ENTRY,
+   FLOATING_COMPOSER_SHORTCUT_ENTRY,
+diff --git a/web/src/pages/settings/search/settingsPageAudit.test.tsx b/web/src/pages/settings/search/settingsPageAudit.test.tsx
+index ea302ab18f0402d2cfc5e58a05d84d327f5d493d..311ac1cee11c835188d866ed9440b271cb184c91 100644
+--- a/web/src/pages/settings/search/settingsPageAudit.test.tsx
++++ b/web/src/pages/settings/search/settingsPageAudit.test.tsx
+@@ -6,6 +6,15 @@
+ import { writeRetentionDays } from "@/lib/retentionPreferences";
+ import { EmbeddedProvider } from "@/lib/embedded";
+ import { writeThemePalette } from "@/lib/themePalette";
++import {
++  forgetScrollDiagnosticsFlagForTests,
++  writeScrollDiagnosticsEnabled,
++} from "@/components/chat/scrollDiagnostics/flag";
++import {
++  type ScrollDiagnosticsRecord,
++  memoryStore,
++  setScrollDiagnosticsStoreForTests,
++} from "@/components/chat/scrollDiagnostics/store";
+ import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
+ import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+ import userEvent from "@testing-library/user-event";
+@@ -312,9 +321,26 @@ interface InlineAction {
+   close: () => Promise<void>;
+ }
+ 
++/** A scroll diagnostics record kept from before the switch was turned off. */
++const keptScrollRecord: ScrollDiagnosticsRecord = {
++  at: "2026-12-01T12:00:00.000Z",
++  kind: "escaped-shift",
++  details: {},
++  repeats: 0,
++  sessionId: "s",
++  appVersion: null,
++  platform: { app: "browser", ua: "Chrome 131 / macOS" },
++  display: { dpr: 1, zoom: 1, visualScale: 1, pane: { width: 800, height: 600 } },
++  events: [],
++  truncatedEvents: 0,
++  bytes: 0,
++};
++
+ /** No Electron shell: the page's own starting state, before a scenario installs one. */
+ function resetScenario() {
+   localStorage.clear();
++  forgetScrollDiagnosticsFlagForTests();
++  setScrollDiagnosticsStoreForTests(memoryStore());
+   setOmnigentHostConfig({});
+ }
+ 
+@@ -791,6 +817,34 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
+     ready: ["Search memories", "Use managed memory"],
+     states: { "managed-memory": ["loaded", "preference-loaded", "search"] },
+   },
++  {
++    section: "general",
++    scenario: "web › scroll diagnostics on",
++    ready: [TITLES_LOADED, { label: "Copy scroll diagnostics" }],
++    hides: GENERAL_WEB_HIDES,
++    states: {
++      "session-title-instructions": ["loaded"],
++      "transcript-scroll-diagnostics": ["on"],
++    },
++    setup: () => {
++      writeScrollDiagnosticsEnabled(true);
++    },
++  },
++  {
++    section: "general",
++    scenario: "web › scroll diagnostics off, records kept",
++    ready: [TITLES_LOADED, { label: "Copy scroll diagnostics" }],
++    hides: GENERAL_WEB_HIDES,
++    states: {
++      "session-title-instructions": ["loaded"],
++      "transcript-scroll-diagnostics": ["records"],
++    },
++    setup: () => {
++      const store = memoryStore();
++      void store.add(keptScrollRecord);
++      setScrollDiagnosticsStoreForTests(store);
++    },
++  },
+   {
+     section: "general",
+     scenario: "web › pull requests v2",
