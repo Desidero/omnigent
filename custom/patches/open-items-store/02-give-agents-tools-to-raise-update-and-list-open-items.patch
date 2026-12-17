@@ -42,7 +42,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  omnigent/runner/_entry.py                     |   3 +
  omnigent/runner/open_items_tools.py           | 259 ++++++++++++++++++
  omnigent/runner/tool_dispatch.py              |  15 +
- .../server/routes/sessions/routes_agent.py    |   6 +
+ .../server/routes/sessions/routes_agent.py    |   9 +
  omnigent/tools/builtins/open_items.py         | 217 +++++++++++++++
  omnigent/tools/builtins/web_fetch.py          |   5 +-
  omnigent/tools/manager.py                     |  16 ++
@@ -53,7 +53,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  tests/server/test_proactive_agent.py          |   3 +-
  tests/tools/builtins/test_web_fetch.py        |   1 +
  tests/tools/test_manager.py                   |   5 +
- 20 files changed, 868 insertions(+), 6 deletions(-)
+ 20 files changed, 871 insertions(+), 6 deletions(-)
  create mode 100644 feature-map/open-items.md
  create mode 100644 omnigent/open_items_availability.py
  create mode 100644 omnigent/runner/open_items_tools.py
@@ -230,10 +230,10 @@ index a03a19b80022c81d5042a723567ebc0bd2591d65..bfb9e0f4d6f2416bebc642fda5a3c4b5
  async: false
  
 diff --git a/omnigent/runner/_entry.py b/omnigent/runner/_entry.py
-index 596eca4a1a2ecdfb67cd6d174e1f843beabae8e3..220d37b6f8a9ff639dd540037e39f5bf0b832f24 100644
+index 0a54dcbdb7588788a8567dc7956406fbe8ee3ed3..2ac4289abd5517fcac1d68bb5ca7dd8a1ce0d568 100644
 --- a/omnigent/runner/_entry.py
 +++ b/omnigent/runner/_entry.py
-@@ -1782,6 +1782,7 @@ def _load_agent_spec_bundle(
+@@ -1785,6 +1785,7 @@ def _load_agent_spec_bundle(
          without_memory_search,
          without_memory_tools,
      )
@@ -241,15 +241,15 @@ index 596eca4a1a2ecdfb67cd6d174e1f843beabae8e3..220d37b6f8a9ff639dd540037e39f5bf
      from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER
      from omnigent.runner.native import ResolvedSpec
      from omnigent.spec import load
-@@ -1820,6 +1821,8 @@ def _load_agent_spec_bundle(
+@@ -1823,6 +1824,8 @@ def _load_agent_spec_bundle(
          # Only a server with spaces on sends "1"; older ones send nothing.
          if resp.headers.get(SPACES_HEADER) != "1":
              spec = without_space_tools(spec)
 +        if resp.headers.get(OPEN_ITEMS_HEADER) != "1":
 +            spec = without_open_items_tools(spec)
          if resp.headers.get(MEMORY_HEADER) != "1":
-             spec = without_memory_tools(spec)
-         elif resp.headers.get(MEMORY_SEARCH_HEADER) != "1":
+             spec = without_memory_tools(
+                 spec, opted_out=resp.headers.get(MEMORY_OPT_OUT_HEADER) == "1"
 diff --git a/omnigent/runner/open_items_tools.py b/omnigent/runner/open_items_tools.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..ea03a0f0cf7ce0137ae4cd6fba6be7d826a06a7d
@@ -516,7 +516,7 @@ index 0000000000000000000000000000000000000000..ea03a0f0cf7ce0137ae4cd6fba6be7d8
 +    except (httpx.HTTPError, ValueError, KeyError) as exc:
 +        return _error(f"{tool_name} failed: {exc}")
 diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
-index af9b44ebe3ec8f76c996bf62732e1cca6a086abf..dcf20eab1c89b817102a42d1c2f0000920e0d21f 100644
+index fc81b5d137b43bef3bdaf4c0304c3f35a128a849..83ecf4af0c8a16e6716f29081ffa4b6bc5f16c98 100644
 --- a/omnigent/runner/tool_dispatch.py
 +++ b/omnigent/runner/tool_dispatch.py
 @@ -86,6 +86,7 @@ from omnigent.runner.journal_tools import (
@@ -554,7 +554,7 @@ index af9b44ebe3ec8f76c996bf62732e1cca6a086abf..dcf20eab1c89b817102a42d1c2f00009
      | _JOURNAL_TOOLS
      | _SPACE_TOOLS
      | _USER_INBOX_TOOLS
-@@ -9248,6 +9255,14 @@ async def execute_tool(
+@@ -9258,6 +9265,14 @@ async def execute_tool(
                  server_client=server_client,
                  conversation_id=conversation_id,
              )
@@ -570,28 +570,38 @@ index af9b44ebe3ec8f76c996bf62732e1cca6a086abf..dcf20eab1c89b817102a42d1c2f00009
              output = await execute_journal_tool(
                  tool_name,
 diff --git a/omnigent/server/routes/sessions/routes_agent.py b/omnigent/server/routes/sessions/routes_agent.py
-index 6cab50aad0dacab9cee5e2f1f9281ea50608656d..ea3ddcb713b1bf3997de30cec8eecfc87c561779 100644
+index 265c81514166f8cc0cd3095d09e38dca4cc647fe..d828accfe7e878c6d309fc4ec84a1cc6a988a6e8 100644
 --- a/omnigent/server/routes/sessions/routes_agent.py
 +++ b/omnigent/server/routes/sessions/routes_agent.py
-@@ -38,6 +38,7 @@ from omnigent.mcp_selection import (
+@@ -43,6 +43,7 @@ from omnigent.memory_availability import (
+     MEMORY_SEARCH_HEADER,
  )
- from omnigent.memory_availability import MEMORY_HEADER, MEMORY_SEARCH_HEADER
  from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
 +from omnigent.open_items_availability import OPEN_ITEMS_HEADER
  from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER, POLICY_MODULES_HEADER
  from omnigent.runner.identity import (
      AGENT_DOWNLOAD_TOOL_HEADER,
-@@ -71,6 +72,7 @@ from omnigent.server.bundles import (
+@@ -76,6 +77,7 @@ from omnigent.server.bundles import (
  )
  from omnigent.server.feature_flags import Feature, FeatureFlags
  from omnigent.server.host_registry import HostRegistry
 +from omnigent.server.open_items import open_store as open_items_store
- from omnigent.server.permissions import check_session_access, session_owner_id
- from omnigent.server.routes._auth_helpers import (
-     can_mutate_session_agent as _can_mutate_session_agent,
-@@ -506,6 +508,10 @@ def register_agent_routes(
-         selection_headers[MEMORY_SEARCH_HEADER] = (
-             "1" if memory_search_available is not None and memory_search_available() else "0"
+ from omnigent.server.permissions import (
+     check_session_access,
+     session_memory_owner_id,
+@@ -234,6 +236,9 @@ def register_agent_routes(
+     # callers to coordinate. It runs in a worker thread, so keep replacements
+     # one at a time, as they were on the event loop.
+     replace_lock = asyncio.Lock()
++    # Open (and migrate) the open items store at startup, so a bundle download's
++    # check below finds it open and takes no connection of its own.
++    open_items_store(conversation_store)
+ 
+     @router.get("/sessions/{session_id}/agent")
+     async def get_session_agent(
+@@ -581,6 +586,10 @@ def register_agent_routes(
+             and memory_search_available()
+             else "0"
          )
 +        # The runner keeps the open items tools only when this server stores them.
 +        selection_headers[OPEN_ITEMS_HEADER] = (
@@ -975,7 +985,7 @@ index 0000000000000000000000000000000000000000..7c24dbe470206b972e93ef67c2003509
 +    assert json.loads(bad) == {"error": "sys_open_items_update: arguments must be an object"}
 +    assert json.loads(empty)["error"].startswith("invalid_input")
 diff --git a/tests/runner/test_runner_entry.py b/tests/runner/test_runner_entry.py
-index 11b10345c0746a1f0851c49b303b19d19314c225..66b12d00b26ae1508a8be63297b60ec239075c59 100644
+index 6dcd9ce515f3e4bbf3f7a223f15e3a542b79e276..1fb8df1301715ef9bbf9b9b2570a7eb9abc42190 100644
 --- a/tests/runner/test_runner_entry.py
 +++ b/tests/runner/test_runner_entry.py
 @@ -4936,6 +4936,44 @@ async def test_runner_keeps_user_inbox_tools_only_when_the_server_turns_them_on(
@@ -1174,10 +1184,10 @@ index e791dc2e8a0af66a827f1ed41502237aa3417c15..8f9c148b9ba5f294d634b51240a911b0
 +    refused = await run("sys_open_items_raise", {"items": [{"kind": "question"}]})
 +    assert refused == {"error": "invalid_input: title is required"}
 diff --git a/tests/server/test_proactive_agent.py b/tests/server/test_proactive_agent.py
-index 76abab6c50f3014d18dcd1cf913e458a7e066290..29b22be995c4c9c6733dbe1a6b32fb1dc2d5b4af 100644
+index 879913e095c67a2a2c9fbc3e08437a4733866639..85f5d17d75539ab2f7a932f9ea5c690e1ec4ed27 100644
 --- a/tests/server/test_proactive_agent.py
 +++ b/tests/server/test_proactive_agent.py
-@@ -106,7 +106,8 @@ def test_bundle_opts_into_the_inbox_tools_only() -> None:
+@@ -107,7 +107,8 @@ def test_bundle_opts_into_the_inbox_tools_only() -> None:
      assert groups.pop("spaces") is True
      assert not any(groups.values()), groups
      raw = yaml.safe_load(_BUNDLE.joinpath("config.yaml").read_text())

@@ -1,7 +1,7 @@
 # transcript-follow
 
 Needs: tanstack-virtual-3-20
-Covers: 6bfbcaa5abfd2dbf
+Covers: 70ce33a974b57ee7
 
 The transcript follows new output at its end, and a reader who scrolls away
 stays where they went: nothing moves them until they reach the end

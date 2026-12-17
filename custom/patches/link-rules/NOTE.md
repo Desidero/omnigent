@@ -1,7 +1,7 @@
 # link-rules
 
 Needs: chat-item-labels
-Covers: 30b13ccfb545cfa4
+Covers: 89e220759cffd4b7
 
 Short references in chat messages (`BST-2135`, `PR #123`, `!123`,
 `owner/repo#123`, `session:<id>`) render as links, from rules each user sets in

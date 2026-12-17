@@ -1,7 +1,7 @@
 # codex-workspace-model-catalog
 
 Needs: none
-Covers: 214cc9e3fbe2fb86
+Covers: bd9cb0df212bbc22
 
 A native Codex session on a Databricks profile offers, in its in-session model
 picker, the models its workspace serves. Codex took its model list from the
@@ -26,6 +26,7 @@ minutes, so repeat launches skip about a second each.
 - Models the gateway's `/models` already lists keep their gateway entries; a served model with no bundled entry is left out.
 - A failed `codex debug models` probe or catalog write leaves Codex on its own catalog, and the launch goes ahead; a probe that only served this extension logs one debug line.
 - Launches without a Databricks profile write the same launch catalog as before (only the alias for a Unity Catalog pin).
+- The probes run on the Codex binary, not a configured app-server launcher, and a launch with a configured launcher writes no launch catalog at all (upstream keeps the launcher's own catalog authoritative), so served models are added only without one.
 - The workspace listing is read once per launch, for both the model pick and the catalog.
 - A profile launch's two `codex debug models` probes are cached in `~/.omnigent/cache/codex-launch-catalog/` for 10 minutes, keyed by profile, workspace host, Codex version and binary, launch overrides and the gateway URL; another key or an expired entry probes again.
 - A failed probe is never cached as a success (it is kept 60 seconds as a failure), concurrent launches with one key share one probe, and the cache holds only catalog rows, never a credential.
@@ -34,7 +35,7 @@ minutes, so repeat launches skip about a second each.
 ## Key code
 
 - `omnigent/inner/codex_executor.py`: `model_catalog_with_served_models`, `write_launch_model_catalog`, `_cached_launch_probe`, `_launch_probe_cache_key`
-- `omnigent/harnesses/codex_native/app_server.py`: `_databricks_launch_materialization`, `_resolve_databricks_codex_model`, `build_codex_native_server`, `CodexNativeAppServer`
+- `omnigent/harnesses/codex_native/app_server.py`: `_databricks_launch_materialization`, `_resolve_databricks_codex_model`, `build_codex_native_server`, `CodexNativeAppServer`, `_prepare_launch_model_catalog`
 
 ## Tests
 

@@ -1,7 +1,7 @@
 # transcript-chat-mode
 
 Needs: transcript-follow
-Covers: 52adfef2208d0eb8
+Covers: ee04dbc5d9016f91
 
 Scrolled up in a transcript, you keep your place while history pages land
 above you, the header above the rows changes (the history indicator, the
@@ -23,6 +23,7 @@ manual prepend hold and the list-offset compensation are gone.
 - The library retries an end pin the browser clamped once the range grows, also after the reader took over, and its `cancelScroll()` keeps that retry: the adapter drops it (a private field) when the gate closes and on cancel, until the library does.
 - A remounted row is marked through the `measureElement` option; the mark is consumed by that row's next real measure, not a read of its cached size.
 - The header is observed by border box, so its padding changes count.
+- With rows, the session identity (`FactorySessionIdentity`, no children) renders in that header block, not above the list; with no rows it stays outside the list and wraps the empty state as upstream does (a Lead's first-run greeting can replace it).
 
 ## Key code
 

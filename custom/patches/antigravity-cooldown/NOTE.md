@@ -1,7 +1,7 @@
 # antigravity-cooldown
 
 Needs: none
-Covers: cf653d6a2dcd3762
+Covers: 857cbf9885f6351f
 
 The `antigravity` extra locks `google-antigravity` 0.1.23 instead of 0.1.2:
 `uv.toml` no longer holds the SDK at a fixed `exclude-newer-package` date,
