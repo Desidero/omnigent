@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Fri, 18 Dec 2026 01:45:56 +0000
+Subject: [PATCH] test(server): register the offline-host probe ahead of the
+ web UI mount
+
+test_offline_host_send_refusal_logs_warning_and_keeps_response added its
+probe route with app.add_api_route after create_app returned. When a web
+UI build is present (omnigent/server/static/web-ui, or
+OMNIGENT_WEB_UI_DIST), create_app ends by mounting the SPA at "/", and
+that mount matches every path, so the late probe sat behind it and the
+POST got the SPA's 404 for an unmatched /v1 path instead of the 503 under
+test. CI builds with OMNIGENT_SKIP_WEB_UI=true and never saw it; any
+checkout that has built the web UI fails it.
+
+The test now builds its app with the probe in extra_routers, which
+create_app registers before the SPA mount, and drives it with a plain
+in-process client. Server routing is unchanged: create_app registers
+every route before the mount, and no entry point adds routes after it.
+
+Not upstream yet: not proposed, and there is no contribution branch for
+it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+Docs: none (test-only change)
+---
+ tests/server/test_audit_logging_middleware.py | 33 ++++++++++++++++---
+ 1 file changed, 29 insertions(+), 4 deletions(-)
+
+diff --git a/tests/server/test_audit_logging_middleware.py b/tests/server/test_audit_logging_middleware.py
+index bef111c351e5051f81a2e681620426e0a89a1d85..8a05e031234044106f85dd6d830bee9aee4dda83 100644
+--- a/tests/server/test_audit_logging_middleware.py
++++ b/tests/server/test_audit_logging_middleware.py
+@@ -9,6 +9,7 @@ from __future__ import annotations
+ 
+ import logging
+ import threading
++from pathlib import Path
+ 
+ import httpx
+ import pytest
+@@ -588,16 +589,40 @@ async def test_rejected_runner_id_audit_is_bounded(
+ 
+ @pytest.mark.asyncio
+ async def test_offline_host_send_refusal_logs_warning_and_keeps_response(
+-    app: FastAPI, client: httpx.AsyncClient, caplog: pytest.LogCaptureFixture
++    runtime_init: None, db_uri: str, tmp_path: Path, caplog: pytest.LogCaptureFixture
+ ) -> None:
++    from fastapi import APIRouter
++
+     from omnigent.errors import ErrorCode, OmnigentError
++    from omnigent.runtime.agent_cache import AgentCache
++    from omnigent.server.app import create_app
++    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
++    from omnigent.stores.artifact_store.local import LocalArtifactStore
++    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
++    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
++
++    probe = APIRouter()
+ 
++    @probe.post("/v1/_probe/offline-host-send")
+     async def refuse_send() -> None:
+         raise OmnigentError("The host for this session is offline.", code=ErrorCode.HOST_OFFLINE)
+ 
+-    app.add_api_route("/v1/_probe/offline-host-send", refuse_send, methods=["POST"])
+-    with caplog.at_level(logging.WARNING, logger="omnigent.server.app"):
+-        response = await client.post("/v1/_probe/offline-host-send")
++    # A route added after create_app sits behind a built web UI's "/" mount and
++    # 404s; extra_routers are registered ahead of it.
++    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
++    app = create_app(
++        agent_store=SqlAlchemyAgentStore(db_uri),
++        file_store=SqlAlchemyFileStore(db_uri),
++        conversation_store=SqlAlchemyConversationStore(db_uri),
++        artifact_store=artifact_store,
++        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
++        extra_routers=[(probe, "", ["probe"])],
++    )
++    async with httpx.AsyncClient(
++        transport=httpx.ASGITransport(app=app), base_url="http://test"
++    ) as client:
++        with caplog.at_level(logging.WARNING, logger="omnigent.server.app"):
++            response = await client.post("/v1/_probe/offline-host-send")
+     assert response.status_code == 503
+     assert response.json()["error"]["code"] == "host_offline"
+     assert response.json()["error"]["message"] == "The host for this session is offline."
