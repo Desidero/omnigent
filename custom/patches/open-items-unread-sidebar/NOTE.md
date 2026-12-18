@@ -1,7 +1,7 @@
 # open-items-unread-sidebar
 
 Needs: open-items-unread
-Covers: bc0b169061bb8e76
+Covers: 32a03a5bf55b6c1c
 
 Shows, from the session list, which sessions have agent replies on open
 items you have not read. A sidebar row with such items carries a small blue
@@ -55,4 +55,5 @@ SQL: `GET /v1/open-items/unread` and `open_items_unread` frames on
 - `web/src/lib/openItemsUnread.test.ts`
 - `web/src/shell/Sidebar.openItemsUnread.test.tsx`
 - `web/src/shell/SidebarOpenButton.test.tsx`
+- `web/src/canvas/CanvasWorkspace.test.tsx`: renders the sidebar button inside a query client, as the app does
 - `web/src/components/chat/StoredOpenItemsPanel.test.tsx`

@@ -1,7 +1,7 @@
 # tanstack-virtual-3-20
 
 Needs: none
-Covers: 7d9b9cd7290ab748
+Covers: 1129c99b5df72820
 
 Moves `@tanstack/react-virtual` to 3.14.34 (virtual-core 3.20.0), the
 release with chat mode: `anchorTo: "end"` anchoring, end pins gated by
@@ -15,6 +15,7 @@ change on its own; the transcript series use it.
 
 ## Must hold
 
+- A test that runs the real virtualizer in jsdom stubs the scroller's `clientHeight`: 3.20 sizes the viewport by it, not by `offsetHeight`.
 - `web/package.json` and `pnpm-lock.yaml` change only `@tanstack/react-virtual` and `@tanstack/virtual-core`.
 - `pnpm-workspace.yaml` is not touched: both releases are past the `minimumReleaseAge` cooldown, so they need no `minimumReleaseAgeExclude` entries.
 - `pnpm install --frozen-lockfile` passes.
@@ -26,4 +27,5 @@ change on its own; the transcript series use it.
 
 ## Tests
 
-- The existing virtualizer tests pass unchanged: `web/src/components/chat/Transcript.windowing.test.tsx`
+- The existing virtualizer tests pass: `web/src/components/chat/Transcript.windowing.test.tsx`
+- `web/src/shell/FlatFileList.virtual.test.tsx`, which now stubs `clientHeight`
