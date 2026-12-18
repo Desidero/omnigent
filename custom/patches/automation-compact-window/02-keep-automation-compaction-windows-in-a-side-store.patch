@@ -10,7 +10,9 @@ could not locate it. So here the window lives in the `task_compact` side
 store (one row per automation that has a window), read and written in the
 scheduled-task store's own session so it commits with the task change.
 Windows are read by task id: a lookup reads those of the tasks its session
-has loaded, in batches, never the whole table.
+has loaded, in batches, never the whole table. That costs one read per store
+call that loads a task, which the column did not: three more statements in a
+bound connected watcher's poll.
 Deleting a task deletes its window, and creating a task clears any window
 left under its id, so a reused id never inherits one.
 A store that can't be set up reads as no window and refuses to save one.
@@ -30,8 +32,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../scheduled_task_store/sqlalchemy_store.py  |  35 ++-
  tests/db/test_migration_scheduled_tasks.py    |  36 ---
  .../test_scheduled_tasks_routes.py            |  24 ++
+ tests/server/test_factory_beta_slack_link.py  |   5 +-
  tests/stores/test_scheduled_task_store.py     | 211 +++++++++++++++++-
- 9 files changed, 480 insertions(+), 94 deletions(-)
+ 10 files changed, 483 insertions(+), 96 deletions(-)
  delete mode 100644 omnigent/db/migrations/versions/93ed3cb727b5_add_scheduled_task_compact_window.py
  create mode 100644 omnigent/stores/scheduled_task_store/compact_window_migrations/task_compact0001_create_windows.py
  create mode 100644 omnigent/stores/scheduled_task_store/compact_windows.py
@@ -559,6 +562,22 @@ index d822d774f4953618c8e12eb614340f38f109e661..c6114a25e77cd899fb3e663b87cf0a1d
  async def test_update_switches_the_bound_agent(
      auth_client: httpx.AsyncClient, db_uri: str
  ) -> None:
+diff --git a/tests/server/test_factory_beta_slack_link.py b/tests/server/test_factory_beta_slack_link.py
+index 0a85ca0e4d48384185502a798bd65379b7090195..1dbf45a38e32e9cfc90c8a6e79c1a2a0f741e824 100644
+--- a/tests/server/test_factory_beta_slack_link.py
++++ b/tests/server/test_factory_beta_slack_link.py
+@@ -1536,8 +1536,9 @@ async def test_a_connected_repair_carries_the_checkpoint_into_the_first_prompt(
+     assert stored() == checked
+ 
+ 
+-# Queries one bound connected poll runs, excluding connection PRAGMAs.
+-BOUND_CONNECTED_POLL_STATEMENTS = 47
++# Queries one bound connected poll runs, excluding connection PRAGMAs. Three read the
++# task's compaction window from its side store, one per store call that loads the task.
++BOUND_CONNECTED_POLL_STATEMENTS = 50
+ 
+ 
+ # Guards the connected-host poll's cost; a reviewer would miss an added per-poll read because
 diff --git a/tests/stores/test_scheduled_task_store.py b/tests/stores/test_scheduled_task_store.py
 index 4e9c496d7c36c9abdb487fbb288b90edb805d571..3ea1cc4cd9b4abea9021d7bfec1942527509ec34 100644
 --- a/tests/stores/test_scheduled_task_store.py
