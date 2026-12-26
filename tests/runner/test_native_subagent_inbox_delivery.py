@@ -62,7 +62,7 @@ def _clean_subagent_registry() -> Iterator[None]:
         dict(subagent_work._children_reporting_start),
         dict(subagent_work._children_accepted_turns),
         {k: set(v) for k, v in subagent_work._pending_child_acceptances.items()},
-        dict(subagent_work._drained_completed_subagent_work),
+        dict(subagent_work._child_turns),
     )
     subagent_work._subagent_work_by_child.clear()
     subagent_work._subagent_work_by_parent.clear()
@@ -73,7 +73,7 @@ def _clean_subagent_registry() -> Iterator[None]:
     subagent_work._children_reporting_start.clear()
     subagent_work._children_accepted_turns.clear()
     subagent_work._pending_child_acceptances.clear()
-    subagent_work._drained_completed_subagent_work.clear()
+    subagent_work._child_turns.clear()
     try:
         yield
     finally:
@@ -95,8 +95,8 @@ def _clean_subagent_registry() -> Iterator[None]:
         subagent_work._children_accepted_turns.update(saved[7])
         subagent_work._pending_child_acceptances.clear()
         subagent_work._pending_child_acceptances.update(saved[8])
-        subagent_work._drained_completed_subagent_work.clear()
-        subagent_work._drained_completed_subagent_work.update(saved[9])
+        subagent_work._child_turns.clear()
+        subagent_work._child_turns.update(saved[9])
 
 
 class _SnapshotServerClient(NullServerClient):
@@ -839,8 +839,36 @@ async def test_unprompted_turn_after_drain_wakes_parent_with_new_identity(
             [],
             id="forwarder-without-prompt-signal",
         ),
-        pytest.param([_ROUND_TWO], True, None, [], id="unresolved-harness"),
-        pytest.param([_ROUND_TWO], True, "qwen-native", [], id="non-claude-harness"),
+        pytest.param([_ROUND_TWO], True, None, ["TWO"], id="child-hosted-by-another-runner"),
+        pytest.param(
+            [{**_ROUND_TWO, "turn_outcome": "completed"}],
+            True,
+            None,
+            ["TWO"],
+            id="relayed-from-another-runner",
+        ),
+        pytest.param(
+            [{**_ROUND_TWO, "status": "failed", "turn_completed": None, "output": "API error"}],
+            True,
+            "claude-native",
+            ["API error"],
+            id="self-resumed-turn-fails",
+        ),
+        pytest.param(
+            [
+                {
+                    "status": "failed",
+                    "turn_completed": None,
+                    "completion_id": "hook:3:300",
+                    "output": "API error",
+                    "turn_prompted": True,
+                }
+            ],
+            True,
+            "claude-native",
+            [],
+            id="someone-elses-turn-fails",
+        ),
         pytest.param([_ROUND_TWO], False, "claude-native", ["ONE", "TWO"], id="undrained-result"),
     ],
 )
