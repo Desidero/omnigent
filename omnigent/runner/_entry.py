@@ -2357,6 +2357,7 @@ def create_app(
             run_subagent_launch_reaper(
                 mark_terminal=app.state.mark_subagent_terminal_and_wake,
                 reconcile_pending=app.state.reconcile_pending_subagent_results,
+                working_dispatches=app.state.working_subagent_dispatches,
                 tend_results=app.state.tend_subagent_results,
             ),
             name="runner-subagent-launch-reaper",
