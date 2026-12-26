@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from unittest.mock import ANY
 
 import httpx
 import pytest
@@ -317,7 +318,7 @@ async def test_forwarder_does_not_post_compaction_on_non_compact_session_start(
     assert context["native_hook_event"] == "StopFailure"
     assert request["body"] == {
         "type": "external_session_status",
-        "data": {"status": "failed"},
+        "data": {"status": "failed", "completion_id": ANY},
     }
 
 
