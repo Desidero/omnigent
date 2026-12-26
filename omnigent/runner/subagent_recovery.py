@@ -27,6 +27,7 @@ from omnigent.runner.subagent_work import (
     get_subagent_work,
     list_subagent_work,
     register_subagent_work,
+    restore_read_dispatch,
 )
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -35,6 +36,10 @@ _logger = logging.getLogger("omnigent.runner.app")
 
 class _ScheduleSubagentWakeFn(Protocol):
     def __call__(self, entry: _SubagentWorkEntry, *, is_rewake: bool = False) -> None: ...
+
+
+class _SessionSnapshotFn(Protocol):
+    async def __call__(self, session_id: str, *, fresh: bool = False) -> _SessionSnapshot: ...
 
 
 @dataclasses.dataclass(frozen=True)
@@ -56,7 +61,7 @@ def build_subagent_recovery(
     _background_tasks: set[asyncio.Task[Any]],
     _schedule_subagent_wake: _ScheduleSubagentWakeFn,
     _session_inboxes: dict[str, asyncio.Queue[_JsonObject]],
-    _session_snapshot: Callable[[str], Coroutine[Any, Any, _SessionSnapshot]],
+    _session_snapshot: _SessionSnapshotFn,
     _session_sub_agent_names: dict[str, str],
     _subagent_recovery_tasks: dict[str, asyncio.Task[None]],
     server_client: httpx.AsyncClient,
@@ -92,13 +97,31 @@ def build_subagent_recovery(
         parent_id = snapshot.parent_session_id
         if not parent_id or parent_id == conv_id:
             return None
+        # The dispatch may be newer than the cached snapshot.
+        latest = await _session_snapshot(conv_id, fresh=True)
+        if (existing := get_subagent_work(conv_id)) is not None:
+            return existing
+        snapshot = latest if latest.ok else snapshot
         agent = snapshot.sub_agent_name or snapshot.agent_name or "sub-agent"
+        if snapshot.dispatch_id is not None and snapshot.dispatch_read:
+            restore_read_dispatch(
+                _SubagentWorkEntry(
+                    parent_session_id=parent_id,
+                    child_session_id=conv_id,
+                    work_id=snapshot.dispatch_id,
+                    agent=agent,
+                    title=snapshot.sub_agent_name or "",
+                    wrapper_label=snapshot.wrapper_label,
+                )
+            )
+            return None
         return register_subagent_work(
             parent_session_id=parent_id,
             child_session_id=conv_id,
             agent=agent,
             title=snapshot.sub_agent_name or "",
             wrapper_label=snapshot.wrapper_label,
+            work_id=snapshot.dispatch_id,
         )
 
     async def _parent_is_nested_subagent(entry: _SubagentWorkEntry) -> bool:

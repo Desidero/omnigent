@@ -329,7 +329,7 @@ async def test_forwarder_posts_external_session_status_on_stop_failure_hook(
     assert context["native_session_id"] == "claude-session"
     assert request["body"] == {
         "type": "external_session_status",
-        "data": {"status": "failed"},
+        "data": {"status": "failed", "completion_id": ANY},
     }
 
 
@@ -421,7 +421,10 @@ async def test_forwarder_attaches_stop_failure_reason_to_failed_edge(
         else "missing"
     )
     assert "native_api_error_message" not in context
-    expected_data: dict[str, object] = {"status": "failed"}
+    expected_data: dict[str, object] = {
+        "status": "failed",
+        "completion_id": ANY,
+    }
     if expected_detail is not None:
         expected_data["failure_detail"] = expected_detail
     assert request["body"] == {
@@ -551,7 +554,6 @@ async def test_forwarder_posts_idle_with_count_when_stop_has_background_tasks(
         "data": {
             "status": "idle",
             "turn_completed": True,
-            "turn_prompted": True,
             "completion_id": ANY,
             "background_task_count": 1,
             # Per-shell detail rides alongside the count so the UI can name the
@@ -666,7 +668,6 @@ async def test_forward_status_events_stamps_response_id_on_idle(tmp_path: Path) 
             "data": {
                 "status": "idle",
                 "turn_completed": True,
-                "turn_prompted": True,
                 "completion_id": ANY,
                 "background_task_count": 0,
                 "response_id": "resp_turn_1",
@@ -679,51 +680,127 @@ async def test_forward_status_events_stamps_response_id_on_idle(tmp_path: Path) 
 async def test_forward_status_events_reports_whether_input_started_each_turn(
     tmp_path: Path,
 ) -> None:
-    """Each Stop reports whether input started its turn and its own completion id."""
+    """Each turn end says whether someone else's input started the turn, and has its own id."""
     bridge_dir = tmp_path / "bridge"
     notification = (
         "<task-notification>\n<task-id>bg-agent</task-id>\n"
         "<status>completed</status>\n</task-notification>"
     )
-    for prompt in [
-        "Review the branch.",
-        None,
-        notification,
-        "[Message from session conv_peer]\nAre you done?",
-    ]:
-        if prompt is not None:
-            record_hook_event(
-                bridge_dir,
-                {"hook_event_name": "UserPromptSubmit", "session_id": "claude", "prompt": prompt},
-            )
-        record_hook_event(bridge_dir, {"hook_event_name": "Stop", "session_id": "claude"})
     bodies: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         bodies.append(json.loads(request.content.decode("utf-8")))
         return httpx.Response(200, json={})
 
+    dedupe = forwarder._ForwardDedupeState()
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handler), base_url="http://ap"
     ) as client:
-        await forwarder._forward_available_status_events(
-            client=client,
-            session_id="conv_abc",
-            bridge_dir=bridge_dir,
-            state=await forwarder._ensure_hook_state(
-                bridge_dir, start_at_end=False, session_id="conv_abc"
+        for prompt, end in [
+            ("Review the branch.", "Stop"),
+            (None, "Stop"),
+            (notification, "Stop"),
+            (
+                "[System: sub-agent worker/tests finished (completed) — results waiting in inbox. "
+                "Call sys_read_inbox to collect.]",
+                "Stop",
             ),
-            retry_tracker=forwarder._PostRetryTracker(),
-            dedupe=forwarder._ForwardDedupeState(),
-            task_subjects={},
-            task_statuses={},
-            task_order=[],
-            response_id="resp_turn",
-        )
+            ("[System: timer timer_1 fired]", "StopFailure"),
+            ("[Message from session conv_peer]\nAre you done?", "Stop"),
+            (None, "StopFailure"),
+            ("Try again.", "StopFailure"),
+            (None, "Stop"),
+            # A prompt that joins a turn of its own only steers it.
+            ("[System: timer timer_2 fired]", None),
+            ("Check the docs too.", "Stop"),
+            ("What did you find?", "Stop"),
+        ]:
+            if prompt is not None:
+                record_hook_event(
+                    bridge_dir,
+                    {
+                        "hook_event_name": "UserPromptSubmit",
+                        "session_id": "claude",
+                        "prompt": prompt,
+                    },
+                )
+            if end is None:
+                continue
+            record_hook_event(bridge_dir, {"hook_event_name": end, "session_id": "claude"})
+            # Forwarded turn by turn: a failure read along with a later Stop is not posted.
+            await forwarder._forward_available_status_events(
+                client=client,
+                session_id="conv_abc",
+                bridge_dir=bridge_dir,
+                state=await forwarder._ensure_hook_state(
+                    bridge_dir, start_at_end=False, session_id="conv_abc"
+                ),
+                retry_tracker=forwarder._PostRetryTracker(),
+                dedupe=dedupe,
+                task_subjects={},
+                task_statuses={},
+                task_order=[],
+                response_id="resp_turn",
+            )
 
-    assert [body["data"]["turn_prompted"] for body in bodies] == [True, False, False, True]
+    assert [body["data"]["turn_prompted"] for body in bodies] == [
+        True,
+        *[False] * 4,
+        True,
+        False,
+        True,
+        False,
+        False,
+        True,
+    ]
+    assert [n for n, body in enumerate(bodies) if body["data"].get("turn_took_input")] == [9]
     assert {body["data"]["response_id"] for body in bodies} == {"resp_turn"}
-    assert len({body["data"]["completion_id"] for body in bodies}) == 4
+    assert len({body["data"]["completion_id"] for body in bodies}) == 11
+
+
+@pytest.mark.parametrize("restarted", [False, True], ids=["same-forwarder", "restarted"])
+async def test_prompt_during_a_turn_claude_started_itself_joins_it(
+    tmp_path: Path, restarted: bool
+) -> None:
+    bridge_dir = tmp_path / "bridge"
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content)["data"])
+        return httpx.Response(200, json={})
+
+    dedupe = forwarder._ForwardDedupeState()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://ap"
+    ) as client:
+        for event, prompt in [
+            ("UserPromptSubmit", "Review the branch."),
+            ("Stop", None),
+            ("UserPromptSubmit", "[System: timer timer_1 fired]"),
+            ("UserPromptSubmit", "What did you find?"),
+            ("Stop", None),
+        ]:
+            hook = {"hook_event_name": event, "session_id": "claude", "prompt": prompt}
+            record_hook_event(bridge_dir, hook)
+            if restarted:
+                dedupe = forwarder._ForwardDedupeState()
+            await forwarder._forward_available_status_events(
+                client=client,
+                session_id="conv_abc",
+                bridge_dir=bridge_dir,
+                state=await forwarder._ensure_hook_state(
+                    bridge_dir, start_at_end=False, session_id="conv_abc"
+                ),
+                retry_tracker=forwarder._PostRetryTracker(),
+                dedupe=dedupe,
+                task_subjects={},
+                task_statuses={},
+                task_order=[],
+                response_id="resp_turn",
+            )
+
+    end = bodies[-1]
+    assert (end["turn_prompted"], end.get("turn_took_input")) == (False, True)
 
 
 @pytest.mark.asyncio
