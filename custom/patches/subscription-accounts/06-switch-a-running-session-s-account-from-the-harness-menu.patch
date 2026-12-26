@@ -22,18 +22,20 @@ show the server's message.
 
 Signed-off-by: Desidero <desidero@gmail.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Docs: none (documented with its series in docs/providers.md)
 ---
- .../composer/SessionHarnessPicker.test.tsx    |   9 ++
- .../composer/SessionHarnessPicker.tsx         |  89 ++++++++---
- web/src/lib/sessionsApi.ts                    |  27 ++++
+ .../composer/SessionHarnessPicker.test.tsx    |   9 +
+ .../composer/SessionHarnessPicker.tsx         | 104 ++++++++---
+ .../components/composer/accountSection.tsx    |  11 ++
+ web/src/lib/sessionsApi.ts                    |  38 ++++
  web/src/lib/types.ts                          |   5 +
- web/src/pages/ChatPage.composer.test.tsx      | 138 ++++++++++++++++++
+ web/src/pages/ChatPage.composer.test.tsx      | 169 ++++++++++++++++++
  web/src/pages/ChatPage.mention.test.tsx       |   1 +
  web/src/pages/ChatPage.statusLine.test.tsx    |   1 +
- web/src/store/chatStore.test.ts               |  47 ++++++
- web/src/store/chatStore.ts                    |  19 +++
- 9 files changed, 316 insertions(+), 20 deletions(-)
+ web/src/store/chatStore.test.ts               |  56 ++++++
+ web/src/store/chatStore.ts                    |  19 ++
+ 10 files changed, 393 insertions(+), 20 deletions(-)
 
 diff --git a/web/src/components/composer/SessionHarnessPicker.test.tsx b/web/src/components/composer/SessionHarnessPicker.test.tsx
 index 928376499eb00692583c8571e8714f7f564dd2d1..fd47b0a9687cf3142ef036abd4096d4ed2b6ec33 100644
@@ -59,16 +61,17 @@ index 928376499eb00692583c8571e8714f7f564dd2d1..fd47b0a9687cf3142ef036abd4096d4e
  const settingsRenders = vi.hoisted(() => ({ count: 0 }));
  vi.mock("./composerSectionSettings", async (importOriginal) => {
 diff --git a/web/src/components/composer/SessionHarnessPicker.tsx b/web/src/components/composer/SessionHarnessPicker.tsx
-index 20fbc886d21c5c27e8de6e6590a0903939875297..4a909100ca4c1587bf5b0746e87a3515461a1cc8 100644
+index 20fbc886d21c5c27e8de6e6590a0903939875297..95d5cea823678e1cbe0951cafdf3cf33a5600ff6 100644
 --- a/web/src/components/composer/SessionHarnessPicker.tsx
 +++ b/web/src/components/composer/SessionHarnessPicker.tsx
-@@ -41,6 +41,14 @@ import {
+@@ -41,6 +41,15 @@ import {
  } from "@/lib/composerCapabilities";
  import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
  import { useSessionField } from "@/components/composer/sessionPickerInputs";
 +import { toast } from "sonner";
 +import { useSession } from "@/hooks/useSession";
 +import { type HostProvider, useHostProviders } from "@/hooks/useHostProviders";
++import { isSupersededWrite } from "@/lib/supersededWrite";
 +import {
 +  buildAccountSection,
 +  currentProvider,
@@ -77,17 +80,29 @@ index 20fbc886d21c5c27e8de6e6590a0903939875297..4a909100ca4c1587bf5b0746e87a3515
  
  /** The conversation a picker targets: *sessionId*, else whichever is active now. */
  function useTargetConversationId(sessionId: string | undefined): string | null {
-@@ -48,6 +56,9 @@ function useTargetConversationId(sessionId: string | undefined): string | null {
+@@ -48,6 +57,13 @@ function useTargetConversationId(sessionId: string | undefined): string | null {
    return sessionId ?? active;
  }
  
 +const CLAUDE_ACCOUNT_HARNESSES = new Set(["claude-native", "claude-sdk"]);
 +const EMPTY_HOST_PROVIDERS: HostProvider[] = [];
 +
++function backgroundTasksLabel(count: number): string {
++  return `${count} background task${count === 1 ? "" : "s"}`;
++}
++
  /**
   * Whether the session surfaces any run-config the gear modal can edit. Shared
   * render guard for the config gear and click-to-open gate for the model/effort
-@@ -193,10 +204,63 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
+@@ -149,6 +165,7 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
+   const target: [] | [string] = sessionId === undefined ? [] : [sessionId];
+   const sessionHarness = useSessionField(sessionId, (state) => state.sessionHarness);
+   const subAgentName = useSessionField(sessionId, (state) => state.subAgentName);
++  const backgroundTaskCount = useSessionField(sessionId, (state) => state.backgroundTaskCount);
+   const pendingModelChange = useSessionField(sessionId, (state) => state.pendingModelChange);
+   const sessionModelSeeded = useSessionField(sessionId, (state) => state.sessionModelSeeded);
+   const selectedEffort = useSessionEffort(sessionId);
+@@ -193,10 +210,72 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
      modelLabel: modelSummary,
      costRoutingEligible,
    });
@@ -127,13 +142,19 @@ index 20fbc886d21c5c27e8de6e6590a0903939875297..4a909100ca4c1587bf5b0746e87a3515
 +      const accountName =
 +        name ?? hostProviders.find((p) => p.default)?.name ?? "the default account";
 +      try {
-+        const applied = await useChatStore.getState().setProvider(name, ...target);
++        const { applied, stopsBackgroundTasks } = await useChatStore
++          .getState()
++          .setProvider(name, ...target);
++        const stopped = stopsBackgroundTasks
++          ? `. This stops ${backgroundTasksLabel(stopsBackgroundTasks)}.`
++          : "";
 +        toast.success(
-+          applied === "now"
++          (applied === "now"
 +            ? `Switched to ${accountName} — Claude is restarting`
-+            : `Switches to ${accountName} after this turn`,
++            : `Switches to ${accountName} once its current work is done`) + stopped,
 +        );
 +      } catch (err) {
++        if (isSupersededWrite(err)) return;
 +        toast.error(err instanceof Error ? err.message : `Couldn't switch to ${accountName}.`);
 +      }
 +    });
@@ -145,6 +166,9 @@ index 20fbc886d21c5c27e8de6e6590a0903939875297..4a909100ca4c1587bf5b0746e87a3515
 +        onSelect: selectAccount,
 +        disabled: busy || pendingModelChange !== null,
 +        blockedReason: (provider) => inPlaceSwitchBlocked(provider, runningProvider),
++        notice: backgroundTaskCount
++          ? `Switching stops ${backgroundTasksLabel(backgroundTaskCount)}`
++          : undefined,
 +      })
 +    : undefined;
 +  const configurable =
@@ -155,7 +179,7 @@ index 20fbc886d21c5c27e8de6e6590a0903939875297..4a909100ca4c1587bf5b0746e87a3515
    const effortLabel = showEffort && !routingOn ? formatStatusEffortLabel(selectedEffort) : null;
    const label = routingOn
      ? SMART_ROUTING_LABEL
-@@ -223,21 +287,6 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
+@@ -223,21 +302,6 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
      setMenuOpen(false);
      setConfigOpen(false);
    }, [conversationId, cancelCycle]);
@@ -177,7 +201,7 @@ index 20fbc886d21c5c27e8de6e6590a0903939875297..4a909100ca4c1587bf5b0746e87a3515
    const changeModel = async (modelId: string | null, nextEffort?: string) => {
      const store = useChatStore.getState();
      const sourceSessionId = currentConversationId();
-@@ -513,7 +562,7 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
+@@ -513,7 +577,7 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
        <ComposerConfigSections
          models={modelSection}
          efforts={effortSection}
@@ -186,8 +210,44 @@ index 20fbc886d21c5c27e8de6e6590a0903939875297..4a909100ca4c1587bf5b0746e87a3515
        />
      </>
    );
+diff --git a/web/src/components/composer/accountSection.tsx b/web/src/components/composer/accountSection.tsx
+index 5d1380ae494abd89e4eb3fb46017992f39d31f6e..5967aacf7af09b6edcac681d223d524e31bb7f39 100644
+--- a/web/src/components/composer/accountSection.tsx
++++ b/web/src/components/composer/accountSection.tsx
+@@ -42,6 +42,7 @@ export function buildAccountSection({
+   onSelect,
+   disabled = false,
+   blockedReason,
++  notice,
+ }: {
+   /** `undefined` until the host lists them; a chosen one is shown meanwhile. */
+   providers: readonly HostProvider[] | undefined;
+@@ -54,6 +55,8 @@ export function buildAccountSection({
+   disabled?: boolean;
+   /** Extra reason a ready row can't be picked (shown as its hint). */
+   blockedReason?: (provider: HostProvider) => string | undefined;
++  /** Shown above the accounts, e.g. what a switch stops. */
++  notice?: string;
+ }): ComposerConfigSection | undefined {
+   if (providers === undefined) {
+     if (value === null) return undefined;
+@@ -78,6 +81,14 @@ export function buildAccountSection({
+   return {
+     testId: `${testIdPrefix}-accounts`,
+     header: "Account",
++    leading: notice ? (
++      <div
++        className="px-2 py-1 text-xs text-muted-foreground"
++        data-testid={`${testIdPrefix}-account-notice`}
++      >
++        {notice}
++      </div>
++    ) : undefined,
+     choices: ordered.map((provider) => {
+       const checked = provider === selected;
+       const blocked = provider.ready ? blockedReason?.(provider) : undefined;
 diff --git a/web/src/lib/sessionsApi.ts b/web/src/lib/sessionsApi.ts
-index e0425239ef17da6f28e2072fff931f61619289a3..41d615600fbb0472ae4dfaba959202cea3d5c858 100644
+index 9581e0235038dbed986cb555318da30601454e91..967be6003f539403ec7c46c78bdc1ffb0d9f40b4 100644
 --- a/web/src/lib/sessionsApi.ts
 +++ b/web/src/lib/sessionsApi.ts
 @@ -211,6 +211,8 @@ interface SessionResponseWire {
@@ -207,12 +267,16 @@ index e0425239ef17da6f28e2072fff931f61619289a3..41d615600fbb0472ae4dfaba959202ce
      costControlModeOverride: wire.cost_control_mode_override,
      subagentRoutingOverride: wire.subagent_routing_override,
      shareWorkspaceFiles: wire.share_workspace_files ?? false,
-@@ -1795,6 +1798,30 @@ export async function updateSession(
+@@ -1796,6 +1799,41 @@ export async function updateSession(
    return sessionFromWire(await readJsonOrThrow<SessionResponseWire>(res));
  }
  
-+/** When a provider switch takes effect: now (runner restarts) or after the current turn. */
-+export type ProviderSwitchApplied = "now" | "after_turn";
++export interface ProviderSwitchResult {
++  /** When the switch takes effect: now (runner restarts) or once the current work ends. */
++  applied: "now" | "after_turn";
++  /** Background tasks (e.g. a dev server) the runner's restart stops. */
++  stopsBackgroundTasks: number;
++}
 +
 +/**
 + * Move a session to another of its host's providers (accounts). `null` goes
@@ -222,17 +286,24 @@ index e0425239ef17da6f28e2072fff931f61619289a3..41d615600fbb0472ae4dfaba959202ce
 +export async function switchSessionProvider(
 +  sessionId: string,
 +  provider: string | null,
-+): Promise<{ providerOverride: string | null; applied: ProviderSwitchApplied }> {
++): Promise<ProviderSwitchResult & { providerOverride: string | null }> {
 +  const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sessionId)}/provider`, {
 +    method: "POST",
 +    headers: { "Content-Type": "application/json" },
 +    body: JSON.stringify({ provider }),
++    retryRateLimited: true,
++    replaces: `session:${sessionId}:provider`,
 +  });
 +  const wire = await readJsonOrThrow<{
 +    provider_override: string | null;
-+    applied: ProviderSwitchApplied;
++    applied: ProviderSwitchResult["applied"];
++    stops_background_tasks?: number;
 +  }>(res);
-+  return { providerOverride: wire.provider_override ?? null, applied: wire.applied };
++  return {
++    providerOverride: wire.provider_override ?? null,
++    applied: wire.applied,
++    stopsBackgroundTasks: wire.stops_background_tasks ?? 0,
++  };
 +}
 +
  interface RunnerSummaryWire {
@@ -255,7 +326,7 @@ index 07c527d463227237b426da88b06a4a3639f3d67a..f5076c450d4f069616df61b48834eec4
     * Per-session cost-control switch: `"on"` activates the spec's
     * configured cost-control mode, `"off"` disables cost control for
 diff --git a/web/src/pages/ChatPage.composer.test.tsx b/web/src/pages/ChatPage.composer.test.tsx
-index cd7e46b5c9369e960a4febc5f1af319f11afc0b3..b7c07bbf16cb9e2def9bf3198a4cd2ea03653fcc 100644
+index cd7e46b5c9369e960a4febc5f1af319f11afc0b3..a02797a84fdc0a3703de3c6600500ff458e06f90 100644
 --- a/web/src/pages/ChatPage.composer.test.tsx
 +++ b/web/src/pages/ChatPage.composer.test.tsx
 @@ -32,6 +32,7 @@ import type * as AgentLabelsModule from "@/lib/agentLabels";
@@ -287,7 +358,7 @@ index cd7e46b5c9369e960a4febc5f1af319f11afc0b3..b7c07bbf16cb9e2def9bf3198a4cd2ea
  vi.mock("@/hooks/useHosts", async (importOriginal) => ({
    ...(await importOriginal<typeof UseHostsModule>()),
    useHosts: () => ({ data: [] }),
-@@ -13673,3 +13681,133 @@ describe("Composer reply quotes in the CodeMirror editor", () => {
+@@ -13673,3 +13681,164 @@ describe("Composer reply quotes in the CodeMirror editor", () => {
      expect(editor().selectionStart).toBe(2);
    });
  });
@@ -383,26 +454,57 @@ index cd7e46b5c9369e960a4febc5f1af319f11afc0b3..b7c07bbf16cb9e2def9bf3198a4cd2ea
 +  });
 +
 +  it.each([
-+    ["now", "Switched to claude-max2 — Claude is restarting"],
-+    ["after_turn", "Switches to claude-max2 after this turn"],
-+  ] as const)("POSTs the switch and reports when it applies (%s)", async (applied, notice) => {
-+    const fetchSpy = vi.spyOn(identity, "authenticatedFetch").mockResolvedValue(
-+      new Response(JSON.stringify({ provider_override: "claude-max2", applied }), {
-+        status: 200,
-+        headers: { "Content-Type": "application/json" },
-+      }),
-+    );
-+    const success = vi.spyOn(toast, "success");
-+    render(<Composer {...composerProps()} />);
++    ["now", 0, "Switched to claude-max2 — Claude is restarting"],
++    ["now", 1, "Switched to claude-max2 — Claude is restarting. This stops 1 background task."],
++    ["after_turn", 0, "Switches to claude-max2 once its current work is done"],
++    [
++      "after_turn",
++      2,
++      "Switches to claude-max2 once its current work is done. This stops 2 background tasks.",
++    ],
++  ] as const)(
++    "POSTs the switch and reports its effect (%s, %i)",
++    async (applied, stops, notice) => {
++      const fetchSpy = vi.spyOn(identity, "authenticatedFetch").mockResolvedValue(
++        new Response(
++          JSON.stringify({
++            provider_override: "claude-max2",
++            applied,
++            stops_background_tasks: stops,
++          }),
++          { status: 200, headers: { "Content-Type": "application/json" } },
++        ),
++      );
++      const success = vi.spyOn(toast, "success");
++      render(<Composer {...composerProps()} />);
++      await openAccounts();
++
++      fireEvent.click(screen.getByTestId("composer-agent-account-claude-max2"));
++
++      await waitFor(() => expect(success).toHaveBeenCalledWith(notice));
++      const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
++      expect(url).toBe(`/v1/sessions/${sessionId}/provider`);
++      expect(init.method).toBe("POST");
++      expect(JSON.parse(init.body as string)).toEqual({ provider: "claude-max2" });
++    },
++  );
++
++  it("warns before a pick that background tasks end with the switch", async () => {
++    const view = render(<Composer {...composerProps()} />);
 +    await openAccounts();
++    expect(screen.queryByTestId("composer-agent-account-notice")).toBeNull();
++    view.unmount();
 +
-+    fireEvent.click(screen.getByTestId("composer-agent-account-claude-max2"));
-+
-+    await waitFor(() => expect(success).toHaveBeenCalledWith(notice));
-+    const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
-+    expect(url).toBe(`/v1/sessions/${sessionId}/provider`);
-+    expect(init.method).toBe("POST");
-+    expect(JSON.parse(init.body as string)).toEqual({ provider: "claude-max2" });
++    useChatStore.setState({ backgroundTaskCount: 2 });
++    try {
++      render(<Composer {...composerProps()} />);
++      await openAccounts();
++      expect(screen.getByTestId("composer-agent-account-notice")).toHaveTextContent(
++        "Switching stops 2 background tasks",
++      );
++    } finally {
++      useChatStore.setState({ backgroundTaskCount: 0 });
++    }
 +  });
 +
 +  it("shows the server's error when the switch is refused", async () => {
@@ -446,10 +548,10 @@ index 4339b7ba8ac3b620262bec0f7a99d0b937041c2e..95a9fdd917d74e0967ccf2335acd1cdc
    ...(await importOriginal<typeof RunnerHealthProviderModule>()),
    useSessionHostOnline: (id: string | undefined) => useSessionHostOnlineMock(id),
 diff --git a/web/src/store/chatStore.test.ts b/web/src/store/chatStore.test.ts
-index 84570ad2784885038ef1434df3b761ad0cd054d4..0665bb2a1e82e9136e9259a1ce8487dd053c6f7e 100644
+index 84570ad2784885038ef1434df3b761ad0cd054d4..4c5dc73b79e1428c4f89dd65f7a89aed70a9af2b 100644
 --- a/web/src/store/chatStore.test.ts
 +++ b/web/src/store/chatStore.test.ts
-@@ -13548,6 +13548,53 @@ describe("chatStore — setSubagentRouting", () => {
+@@ -13548,6 +13548,62 @@ describe("chatStore — setSubagentRouting", () => {
    });
  });
  
@@ -470,9 +572,18 @@ index 84570ad2784885038ef1434df3b761ad0cd054d4..0665bb2a1e82e9136e9259a1ce8487dd
 +  it("POSTs the account and records it on the session snapshot", async () => {
 +    seedSession("conv_acct", []);
 +    await useChatStore.getState().switchTo("conv_acct");
-+    routeProviderPost(mockResponse({ provider_override: "claude-max2", applied: "after_turn" }));
++    routeProviderPost(
++      mockResponse({
++        provider_override: "claude-max2",
++        applied: "after_turn",
++        stops_background_tasks: 2,
++      }),
++    );
 +
-+    await expect(useChatStore.getState().setProvider("claude-max2")).resolves.toBe("after_turn");
++    await expect(useChatStore.getState().setProvider("claude-max2")).resolves.toEqual({
++      applied: "after_turn",
++      stopsBackgroundTasks: 2,
++    });
 +
 +    const post = fetchMock.mock.calls.find(
 +      ([u, init]) => String(u).endsWith("/provider") && (init as RequestInit)?.method === "POST",
@@ -504,14 +615,14 @@ index 84570ad2784885038ef1434df3b761ad0cd054d4..0665bb2a1e82e9136e9259a1ce8487dd
  // ever read the bind-time snapshot would keep showing a stale value (the
  // "Default shown while 'on' is stored" mismatch). These pin the re-read.
 diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
-index def301214c920f3ce5bb273d46b49f9301556ccf..d3ca19ddc3bc8c2fc224a50724b7a05c5c268c4a 100644
+index def301214c920f3ce5bb273d46b49f9301556ccf..96f8c7365a7234f7b20e9d553f83282b5b5ad6dd 100644
 --- a/web/src/store/chatStore.ts
 +++ b/web/src/store/chatStore.ts
 @@ -103,7 +103,9 @@ import {
    rewindSession,
    type RewindAttachment,
    SIGN_IN_EXPIRED_CODE,
-+  type ProviderSwitchApplied,
++  type ProviderSwitchResult,
    type SessionItemsPage,
 +  switchSessionProvider,
    updateSession,
@@ -524,10 +635,10 @@ index def301214c920f3ce5bb273d46b49f9301556ccf..d3ca19ddc3bc8c2fc224a50724b7a05c
 +  /**
 +   * Move the active session (or *sessionId*) onto another of its host's
 +   * providers (``null`` = the host default) and record it on the
-+   * ``["session", id]`` snapshot. Resolves with when the switch applies;
++   * ``["session", id]`` snapshot. Resolves with when it applies and what it stops;
 +   * rejects with the server's error.
 +   */
-+  setProvider: (provider: string | null, sessionId?: string) => Promise<ProviderSwitchApplied>;
++  setProvider: (provider: string | null, sessionId?: string) => Promise<ProviderSwitchResult>;
    /**
     * Set the active session's cost-control switch — optimistic local
     * flip, then PATCH; the server's canonical value (or a rollback on
@@ -538,11 +649,11 @@ index def301214c920f3ce5bb273d46b49f9301556ccf..d3ca19ddc3bc8c2fc224a50724b7a05c
 +  setProvider: async (provider, sessionId) => {
 +    const conversationId = sessionId ?? get().conversationId;
 +    if (!conversationId) throw new Error("No active session to switch.");
-+    const result = await switchSessionProvider(conversationId, provider);
++    const { providerOverride, ...result } = await switchSessionProvider(conversationId, provider);
 +    queryClient?.setQueryData<Session>(["session", conversationId], (session) =>
-+      session ? { ...session, providerOverride: result.providerOverride } : session,
++      session ? { ...session, providerOverride } : session,
 +    );
-+    return result.applied;
++    return result;
 +  },
 +
    setCostControlMode: async (mode, sessionId) => {

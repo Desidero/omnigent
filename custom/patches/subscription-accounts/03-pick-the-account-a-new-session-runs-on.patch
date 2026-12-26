@@ -24,26 +24,35 @@ account and the user can still pick another. Where the host can't run the
 harness on it, or it isn't signed in, the session uses the host default
 and the composer shows why instead of switching accounts silently.
 
+The pick is kept with the draft and belongs to the host and harness family it was
+made for. A project's account is not sent for an agent that names its own
+credential, which the server would refuse. Each time another account is used than
+the one chosen, the composer says so.
+
 Signed-off-by: Desidero <desidero@gmail.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Docs: none (documented with its series in docs/providers.md)
 ---
- .../composer/accountSection.test.tsx          | 123 ++++++++++++++++++
- .../components/composer/accountSection.tsx    |  89 +++++++++++++
- web/src/hooks/useHostProviders.ts             |  36 +++++
+ .../composer/accountSection.test.tsx          | 123 +++++++++++
+ .../components/composer/accountSection.tsx    | 107 +++++++++
+ web/src/hooks/useAgents.ts                    |   4 +
+ web/src/hooks/useAvailableAgents.ts           |   5 +
+ web/src/hooks/useHostProviders.ts             |  36 +++
  web/src/lib/projectsApi.ts                    |   6 +
- web/src/lib/sessionProvider.test.ts           |  83 ++++++++++++
- web/src/lib/sessionProvider.ts                |  61 +++++++++
+ web/src/lib/sessionProvider.test.ts           | 133 +++++++++++
+ web/src/lib/sessionProvider.ts                |  67 ++++++
+ web/src/lib/sessionsApi.ts                    |   1 +
  .../projectHome/FactorySmokeJourneys.test.tsx |   2 +
- web/src/shell/NewChatDialog.flow.test.tsx     |  35 +++++
- .../NewChatDialog.projectCreate.test.tsx      |   3 +
- .../NewChatDialog.projectPrefill.test.tsx     | 112 ++++++++++++++++
+ web/src/shell/NewChatDialog.flow.test.tsx     |  35 +++
+ .../NewChatDialog.projectCreate.test.tsx      |  35 +++
+ .../NewChatDialog.projectPrefill.test.tsx     | 208 ++++++++++++++++++
  web/src/shell/NewChatDialog.test.tsx          |   3 +
- web/src/shell/NewChatDialog.tsx               |  63 +++++++--
- web/src/shell/ProjectSettingsDialog.test.tsx  |  99 ++++++++++++++
- web/src/shell/ProjectSettingsDialog.tsx       |  67 +++++++++-
+ web/src/shell/NewChatDialog.tsx               | 104 ++++++++-
+ web/src/shell/ProjectSettingsDialog.test.tsx  |  99 +++++++++
+ web/src/shell/ProjectSettingsDialog.tsx       |  67 +++++-
  web/src/shell/projectPrefill.ts               |   3 +
- 15 files changed, 775 insertions(+), 10 deletions(-)
+ 18 files changed, 1025 insertions(+), 13 deletions(-)
  create mode 100644 web/src/components/composer/accountSection.test.tsx
  create mode 100644 web/src/components/composer/accountSection.tsx
  create mode 100644 web/src/hooks/useHostProviders.ts
@@ -181,10 +190,10 @@ index 0000000000000000000000000000000000000000..ac58bf91a9037666bedc25f21aaecebd
 +});
 diff --git a/web/src/components/composer/accountSection.tsx b/web/src/components/composer/accountSection.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..4643ed7b0bcc8ee8699163e01ea6eb3af6304586
+index 0000000000000000000000000000000000000000..5d1380ae494abd89e4eb3fb46017992f39d31f6e
 --- /dev/null
 +++ b/web/src/components/composer/accountSection.tsx
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,107 @@
 +/**
 + * Build the "Account" section of the harness menu: which of the host's
 + * providers (e.g. one of several Claude subscriptions) a session runs on.
@@ -230,7 +239,8 @@ index 0000000000000000000000000000000000000000..4643ed7b0bcc8ee8699163e01ea6eb3a
 +  disabled = false,
 +  blockedReason,
 +}: {
-+  providers: readonly HostProvider[];
++  /** `undefined` until the host lists them; a chosen one is shown meanwhile. */
++  providers: readonly HostProvider[] | undefined;
 +  /** The chosen provider name; `null` = the host default. */
 +  value: string | null;
 +  /** e.g. `new-chat-landing-agent` or `composer-agent`. */
@@ -241,6 +251,23 @@ index 0000000000000000000000000000000000000000..4643ed7b0bcc8ee8699163e01ea6eb3a
 +  /** Extra reason a ready row can't be picked (shown as its hint). */
 +  blockedReason?: (provider: HostProvider) => string | undefined;
 +}): ComposerConfigSection | undefined {
++  if (providers === undefined) {
++    if (value === null) return undefined;
++    return {
++      testId: `${testIdPrefix}-accounts`,
++      header: "Account",
++      choices: [
++        {
++          key: value,
++          label: value,
++          checked: true,
++          disabled: true,
++          testId: `${testIdPrefix}-account-${value}`,
++          title: "The host hasn't listed its accounts yet",
++        },
++      ],
++    };
++  }
 +  if (providers.length < 2) return undefined;
 +  const selected = currentProvider(providers, value);
 +  const ordered = [...providers.filter((p) => p.default), ...providers.filter((p) => !p.default)];
@@ -251,7 +278,7 @@ index 0000000000000000000000000000000000000000..4643ed7b0bcc8ee8699163e01ea6eb3a
 +      const checked = provider === selected;
 +      const blocked = provider.ready ? blockedReason?.(provider) : undefined;
 +      const hint = !provider.ready
-+        ? `${provider.label} · not signed in`
++        ? `${provider.label} · not signed in, or replaced by the host's settings`
 +        : (blocked ?? provider.label);
 +      return {
 +        key: provider.name,
@@ -274,6 +301,65 @@ index 0000000000000000000000000000000000000000..4643ed7b0bcc8ee8699163e01ea6eb3a
 +    }),
 +  };
 +}
+diff --git a/web/src/hooks/useAgents.ts b/web/src/hooks/useAgents.ts
+index 4562599537be611ebadc84aeb8da784022895314..7baeb5f3b86040c8aeaab3fdee3ca56b8f1b69b7 100644
+--- a/web/src/hooks/useAgents.ts
++++ b/web/src/hooks/useAgents.ts
+@@ -50,6 +50,8 @@ export interface Agent {
+    * servers; false when the spec's `skills: none` runs the CLI with no setting sources.
+    * Absent on older servers, which the web reads as true. */
+   loads_user_settings?: boolean;
++  /** Whether the spec names its own credential, so no account can be chosen for it. */
++  pins_credential?: boolean;
+   /** Whether the active session's agent bundle can be edited through the UI. */
+   mcp_servers_editable?: boolean;
+   /** Whether managed MCP services can be selected for the active session. */
+@@ -82,6 +84,7 @@ interface AgentObjectWire {
+   harness?: string | null;
+   mcp_servers?: McpServerSummary[];
+   loads_user_settings?: boolean;
++  pins_credential?: boolean;
+   mcp_servers_editable?: boolean;
+   mcp_registry_editable?: boolean;
+   policies?: PolicySummary[];
+@@ -105,6 +108,7 @@ async function fetchSessionAgent(sessionId: string): Promise<Agent> {
+     harness: json.harness ?? null,
+     mcp_servers: json.mcp_servers,
+     loads_user_settings: json.loads_user_settings,
++    pins_credential: json.pins_credential,
+     mcp_servers_editable: json.mcp_servers_editable,
+     mcp_registry_editable: json.mcp_registry_editable,
+     policies: json.policies,
+diff --git a/web/src/hooks/useAvailableAgents.ts b/web/src/hooks/useAvailableAgents.ts
+index 845f06b5dbf3ff9228febaee9ae4b099a2545496..6a303f5399689b1168b4fb0b756ff3b7a5eaa49f 100644
+--- a/web/src/hooks/useAvailableAgents.ts
++++ b/web/src/hooks/useAvailableAgents.ts
+@@ -34,6 +34,9 @@ export interface AvailableAgent {
+   // same-named `omnigent run` upload, but lets a newer upload supersede a
+   // user-registered template (builtin === false).
+   builtin?: boolean;
++  // Its spec names its own credential, so no account can be chosen for it.
++  // Omitted on session-derived agents and on older servers.
++  pins_credential?: boolean;
+   // True when the server declares this agent's harness generic-ACP (harness
+   // catalog ``integration_mode === "acp-subprocess"``) — a builtin ACP CLI row
+   // (devin / grok) or a user-configured ``acp:<slug>`` agent. Stamped on by
+@@ -136,6 +139,7 @@ interface BuiltinAgentWire {
+   // True only for server-seeded built-ins (deterministic id). Absent on
+   // older servers, where every catalog row degrades to a protected entry.
+   builtin?: boolean;
++  pins_credential?: boolean;
+   created_at?: number | null;
+   updated_at?: number | null;
+ }
+@@ -199,6 +203,7 @@ function agentFromWire(a: BuiltinAgentWire): AvailableAgent {
+     // undefined as "protected" (same as true), so omission is safe.
+     ...(a.builtin !== undefined ? { builtin: a.builtin } : {}),
+     ...(a.created_at !== undefined ? { created_at: a.created_at } : {}),
++    ...(a.pins_credential ? { pins_credential: true } : {}),
+   };
+ }
+ 
 diff --git a/web/src/hooks/useHostProviders.ts b/web/src/hooks/useHostProviders.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..846aa5ce339828f2141756f2ce92f0623e0870af
@@ -335,10 +421,10 @@ index 87e81110cade037316ef6334845d05b88d1addd3..05df1331a155977c82ff659c345803c5
  /** A first-class project. Mirrors the `ProjectObject` response shape. */
 diff --git a/web/src/lib/sessionProvider.test.ts b/web/src/lib/sessionProvider.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..55b23fc49ed8525eca1cf9d133c54984e538e203
+index 0000000000000000000000000000000000000000..e9e7ec0e680399c1c5e376bc25e8b47a4013ec56
 --- /dev/null
 +++ b/web/src/lib/sessionProvider.test.ts
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,133 @@
 +import { describe, expect, it } from "vitest";
 +import type { HostProvider } from "@/hooks/useHostProviders";
 +import { resolveSessionProvider } from "./sessionProvider";
@@ -358,20 +444,40 @@ index 0000000000000000000000000000000000000000..55b23fc49ed8525eca1cf9d133c54984
 +  it("runs on the host default with no pick and no project account", () => {
 +    expect(resolveSessionProvider({ ...base, providers: [MAX1, MAX2] })).toEqual({
 +      override: null,
-+      projectFallback: null,
++      fallback: null,
 +    });
 +  });
 +
 +  it("uses the project's account when the host lists it", () => {
 +    expect(
 +      resolveSessionProvider({ ...base, projectProvider: "max2", providers: [MAX1, MAX2] }),
-+    ).toEqual({ override: "max2", projectFallback: null });
++    ).toEqual({ override: "max2", fallback: null });
 +  });
 +
-+  it("sends no override when the project's account is the host default", () => {
++  it.each([{ projectProvider: "max1" }, { userPick: "max1" }])(
++    "keeps a named account that is the host default today: %o",
++    (choice) => {
++      expect(resolveSessionProvider({ ...base, ...choice, providers: [MAX1, MAX2] })).toEqual({
++        override: "max1",
++        fallback: null,
++      });
++    },
++  );
++
++  it("keeps the user's pick when the host lists it as unusable, for the host to refuse", () => {
 +    expect(
-+      resolveSessionProvider({ ...base, projectProvider: "max1", providers: [MAX1, MAX2] }),
-+    ).toEqual({ override: null, projectFallback: null });
++      resolveSessionProvider({
++        ...base,
++        userPick: "max2",
++        providers: [MAX1, { ...MAX2, ready: false }],
++      }),
++    ).toEqual({ override: "max2", fallback: null });
++  });
++
++  it("says so when the user's pick isn't offered by the host or harness chosen since", () => {
++    const choice = resolveSessionProvider({ ...base, userPick: "max2", providers: [MAX1] });
++    expect(choice.override).toBeNull();
++    expect(choice.fallback).toMatch(/^Account "max2" isn't available for this harness/);
 +  });
 +
 +  it("lets the user's pick win over the project's account", () => {
@@ -382,7 +488,7 @@ index 0000000000000000000000000000000000000000..55b23fc49ed8525eca1cf9d133c54984
 +        projectProvider: "max2",
 +        providers: [MAX1, MAX2],
 +      }),
-+    ).toEqual({ override: null, projectFallback: null });
++    ).toEqual({ override: null, fallback: null });
 +  });
 +
 +  it("falls back with a reason when the host can't run the harness on it", () => {
@@ -392,7 +498,7 @@ index 0000000000000000000000000000000000000000..55b23fc49ed8525eca1cf9d133c54984
 +      providers: [MAX1, MAX2],
 +    });
 +    expect(choice.override).toBeNull();
-+    expect(choice.projectFallback).toMatch(/"codex-alt" isn't available for this harness/);
++    expect(choice.fallback).toMatch(/"codex-alt" isn't available for this harness/);
 +  });
 +
 +  it("falls back with a reason when the account is not signed in", () => {
@@ -402,13 +508,43 @@ index 0000000000000000000000000000000000000000..55b23fc49ed8525eca1cf9d133c54984
 +      providers: [MAX1, { ...MAX2, ready: false }],
 +    });
 +    expect(choice.override).toBeNull();
-+    expect(choice.projectFallback).toMatch(/isn't signed in/);
++    expect(choice.fallback).toMatch(/isn't signed in/);
 +  });
 +
-+  it("sends the project's account while the list loads, for the host to check", () => {
++  it.each([{ projectProvider: "max2" }, { userPick: "max2" }])(
++    "sends the chosen account while the list loads or is unavailable: %o",
++    (choice) => {
++      expect(resolveSessionProvider({ ...base, ...choice, providers: undefined })).toEqual({
++        override: "max2",
++        fallback: null,
++      });
++    },
++  );
++
++  it.each([
++    { projectProvider: undefined, override: null, runsOn: "the default account" },
++    { projectProvider: "max2", override: "max2", runsOn: `the project's account "max2"` },
++  ])("says so when the pick was for another host or harness: $runsOn", (choice) => {
 +    expect(
-+      resolveSessionProvider({ ...base, projectProvider: "max2", providers: undefined }),
-+    ).toEqual({ override: "max2", projectFallback: null });
++      resolveSessionProvider({
++        ...base,
++        projectProvider: choice.projectProvider,
++        pickedElsewhere: true,
++        providers: [MAX1, MAX2],
++      }),
++    ).toEqual({
++      override: choice.override,
++      fallback: `The account you picked was for another host or harness; using ${choice.runsOn}.`,
++    });
++  });
++
++  it("ignores the project's account for an agent with its own credential, but not a pick", () => {
++    const pinned = { ...base, agentPinsCredential: true, providers: [MAX1, MAX2] };
++    const choice = resolveSessionProvider({ ...pinned, projectProvider: "max1" });
++    expect(choice.override).toBeNull();
++    expect(choice.fallback).toMatch(/"max1" isn't used: this agent has its own credential/);
++    // The server refuses it, and says why.
++    expect(resolveSessionProvider({ ...pinned, userPick: "max2" }).override).toBe("max2");
 +  });
 +
 +  it("says so when accounts don't apply to the session", () => {
@@ -419,76 +555,94 @@ index 0000000000000000000000000000000000000000..55b23fc49ed8525eca1cf9d133c54984
 +      accountsApply: false,
 +    });
 +    expect(choice.override).toBeNull();
-+    expect(choice.projectFallback).toMatch(/doesn't apply to sandbox or routed sessions/);
++    expect(choice.fallback).toMatch(/doesn't apply to sandbox or routed sessions/);
 +  });
 +});
 diff --git a/web/src/lib/sessionProvider.ts b/web/src/lib/sessionProvider.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..aa77a81add58d561bad0df8e369c7d7c1899b8a9
+index 0000000000000000000000000000000000000000..cec0107a1eceec7f017568a9854b0f5b82252edc
 --- /dev/null
 +++ b/web/src/lib/sessionProvider.ts
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,67 @@
 +import type { HostProvider } from "@/hooks/useHostProviders";
 +
 +export interface SessionProviderChoice {
 +  /** `provider_override` to send; `null` runs on the host's default. */
 +  override: string | null;
-+  /** Why the project's default account is not used, shown under the composer. */
-+  projectFallback: string | null;
++  /** Why the session runs on another account than the user or project chose, shown under
++   * the composer. */
++  fallback: string | null;
 +}
 +
 +/**
-+ * Resolve the account a new session runs on. The user's pick wins; otherwise a
-+ * project's default account applies where the host can run the harness on it,
-+ * and falls back to the host default with a visible reason where it can't.
++ * Resolve the account a new session runs on. The user's pick wins over the
++ * project's account. Either stays a named choice, even when it is the host
++ * default today, and gives way to the host default only with a visible reason.
 + */
 +export function resolveSessionProvider({
 +  userPick,
++  pickedElsewhere = false,
 +  projectProvider,
++  agentPinsCredential = false,
 +  providers,
 +  accountsApply,
 +}: {
 +  /** `undefined` = no pick yet; `null` = the user picked the host default. */
 +  userPick: string | null | undefined;
++  /** The user picked an account, but for a host or harness family left since. */
++  pickedElsewhere?: boolean;
 +  /** The project's stored `provider`, if any. */
 +  projectProvider: string | undefined;
++  /** The agent brings its own credential, so the server refuses any named account. */
++  agentPinsCredential?: boolean;
 +  /** The host's providers for the harness; `undefined` until listed. */
 +  providers: HostProvider[] | undefined;
 +  /** False for a sandbox or a routed harness, where host accounts don't apply. */
 +  accountsApply: boolean;
 +}): SessionProviderChoice {
-+  const project = userPick === undefined ? projectProvider?.trim() || null : null;
-+  if (!accountsApply) {
++  const picked = userPick !== undefined;
++  const name = picked ? userPick : projectProvider?.trim() || null;
++  const runOn = (override: string | null): SessionProviderChoice => ({
++    override,
++    fallback: pickedElsewhere
++      ? `The account you picked was for another host or harness; using ${
++          override === null ? "the default account" : `the project's account "${override}"`
++        }.`
++      : null,
++  });
++  if (name === null) return runOn(null);
++  const fallBack = (reason: string): SessionProviderChoice => ({
++    override: null,
++    fallback: `${picked ? "Account" : "Project account"} "${name}" ${reason}; using the default account.`,
++  });
++  if (!accountsApply) return fallBack("doesn't apply to sandbox or routed sessions");
++  if (agentPinsCredential && !picked) {
 +    return {
 +      override: null,
-+      projectFallback: project
-+        ? `Project account "${project}" doesn't apply to sandbox or routed sessions; using the default account.`
-+        : null,
++      fallback: `Project account "${name}" isn't used: this agent has its own credential.`,
 +    };
 +  }
-+  if (userPick !== undefined) {
-+    // A pick from another host or harness family no longer applies.
-+    const valid = providers?.some((p) => p.name === userPick && !p.default) ?? false;
-+    return { override: valid ? userPick : null, projectFallback: null };
++  // Loading or unavailable: send the name and let the host reject it loudly.
++  if (providers === undefined) return runOn(name);
++  const match = providers.find((p) => p.name === name);
++  if (!match) return fallBack("isn't available for this harness on this host");
++  if (!match.ready && !picked) {
++    return fallBack("isn't signed in on this host, or the host's settings replace it");
 +  }
-+  if (project === null) return { override: null, projectFallback: null };
-+  // Not listed yet: send the project's account and let the host reject it loudly.
-+  if (providers === undefined) return { override: project, projectFallback: null };
-+  const match = providers.find((p) => p.name === project);
-+  if (!match) {
-+    return {
-+      override: null,
-+      projectFallback: `Project account "${project}" isn't available for this harness on this host; using the default account.`,
-+    };
-+  }
-+  if (!match.ready) {
-+    return {
-+      override: null,
-+      projectFallback: `Project account "${project}" isn't signed in on this host; using the default account.`,
-+    };
-+  }
-+  return { override: match.default ? null : match.name, projectFallback: null };
++  return runOn(name);
 +}
+diff --git a/web/src/lib/sessionsApi.ts b/web/src/lib/sessionsApi.ts
+index e0425239ef17da6f28e2072fff931f61619289a3..9581e0235038dbed986cb555318da30601454e91 100644
+--- a/web/src/lib/sessionsApi.ts
++++ b/web/src/lib/sessionsApi.ts
+@@ -1199,6 +1199,7 @@ export async function createBundledSession(
+     terminal_launch_args?: string[];
+     git?: { branch_name: string; base_branch?: string; existing_worktree?: boolean } | null;
+     mcp_registry_services?: string[];
++    provider_override?: string;
+   } = {},
+   initialFiles: File[] = [],
+ ): Promise<{ id: string; agentId?: string }> {
 diff --git a/web/src/projectHome/FactorySmokeJourneys.test.tsx b/web/src/projectHome/FactorySmokeJourneys.test.tsx
 index 218f66940734e1c17913226338a3689b3e93d4bb..16aedbc68885d64cac1b4105ea1d0ba553cc48b8 100644
 --- a/web/src/projectHome/FactorySmokeJourneys.test.tsx
@@ -563,10 +717,18 @@ index 1b4703f849a609a54b6870d4ff0fe7849fc87367..5fb7a22f001cbbcdd8c1a78e0276948a
      let resolveCreate!: (response: Response) => void;
      vi.mocked(authenticatedFetch).mockReturnValueOnce(
 diff --git a/web/src/shell/NewChatDialog.projectCreate.test.tsx b/web/src/shell/NewChatDialog.projectCreate.test.tsx
-index bfb0f82524b499bdd3d0102494210a1a68f0fe2d..b7520f29f0568b60a1ac8c5135bdc0941ab6f2db 100644
+index bfb0f82524b499bdd3d0102494210a1a68f0fe2d..1fe0b0c5c4e5b0c46bfac1946f02a34a4c78a0cf 100644
 --- a/web/src/shell/NewChatDialog.projectCreate.test.tsx
 +++ b/web/src/shell/NewChatDialog.projectCreate.test.tsx
-@@ -129,6 +129,9 @@ vi.mock("@/components/ui/toast", async (importOriginal) => ({
+@@ -54,6 +54,7 @@ import type { ReactNode } from "react";
+ 
+ import { authenticatedFetch } from "@/lib/identity";
+ import { composerContextToLabels } from "@/lib/composerContextAdapters";
++import { useHostProviders } from "@/hooks/useHostProviders";
+ import { createBundledSession, getSessionSlim, launchRunner } from "@/lib/sessionsApi";
+ import { setSessionHost } from "@/lib/sessionHost";
+ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+@@ -129,6 +130,9 @@ vi.mock("@/components/ui/toast", async (importOriginal) => ({
    ...(await importOriginal<typeof ToastModule>()),
    showToast: vi.fn(),
  }));
@@ -576,8 +738,46 @@ index bfb0f82524b499bdd3d0102494210a1a68f0fe2d..b7520f29f0568b60a1ac8c5135bdc094
  vi.mock("@/hooks/useHosts", () => ({
    useHostFileMentions: () => null,
    useHosts: vi.fn(),
+@@ -780,6 +784,37 @@ describe("NewChatLandingScreen project-aware create (first-class project_id)", (
+     });
+   });
+ 
++  it("creates a custom agent's session on its host when an account is chosen", async () => {
++    // The host has not answered with its accounts yet.
++    vi.mocked(useHostProviders).mockReturnValue({ data: undefined } as ReturnType<
++      typeof useHostProviders
++    >);
++    setProjectConfig({ host_id: "host_1", workspace: REPO, provider: "max2" });
++    vi.mocked(createBundledSession).mockResolvedValue({ id: "conv_new", agentId: "ag_pending" });
++    renderLanding({ session_bundle_workspaces: true });
++    await waitFor(() =>
++      expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("alpha"),
++    );
++    fireEvent.click(screen.getByTestId("test-create-pending"));
++    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
++      target: { value: "hello" },
++    });
++    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
++    await waitFor(() => expect(navigateMock).toHaveBeenCalled());
++
++    const [, metadata] = vi.mocked(createBundledSession).mock.calls[0];
++    expect(metadata).toMatchObject({
++      provider_override: "max2",
++      host_id: "host_1",
++      workspace: REPO,
++    });
++    // The create launched it: a second launch would start another runner.
++    expect(vi.mocked(launchRunner)).not.toHaveBeenCalled();
++    vi.mocked(useHostProviders).mockReturnValue({ data: [] } as unknown as ReturnType<
++      typeof useHostProviders
++    >);
++  });
++
+   it("sends a client-chosen host_id and routes the session by it on a managed bundled create", async () => {
+     vi.mocked(setSessionHost).mockClear();
+     vi.mocked(createBundledSession).mockResolvedValue({ id: "conv_new", agentId: "ag_pending" });
 diff --git a/web/src/shell/NewChatDialog.projectPrefill.test.tsx b/web/src/shell/NewChatDialog.projectPrefill.test.tsx
-index 547a67bade3f9b8956de7d4b013620311b4afca1..6e7a3f2d4880bd163abe7d5f0380bf70f18f6c0f 100644
+index 547a67bade3f9b8956de7d4b013620311b4afca1..56036a8d4bf52ca2ad7d04b56f8b8bd9ab3a70cf 100644
 --- a/web/src/shell/NewChatDialog.projectPrefill.test.tsx
 +++ b/web/src/shell/NewChatDialog.projectPrefill.test.tsx
 @@ -46,6 +46,7 @@ import type * as SandboxProfilesModule from "@/lib/sandboxProfilesApi";
@@ -598,7 +798,7 @@ index 547a67bade3f9b8956de7d4b013620311b4afca1..6e7a3f2d4880bd163abe7d5f0380bf70
  vi.mock("@/hooks/useHosts", () => ({
    useHostFileMentions: () => null,
    useHosts: vi.fn(),
-@@ -1817,3 +1821,111 @@ describe("NewChatLandingScreen project repository prefill", () => {
+@@ -1817,3 +1821,207 @@ describe("NewChatLandingScreen project repository prefill", () => {
      expect(body.workspaces).toEqual([]);
    });
  });
@@ -681,6 +881,102 @@ index 547a67bade3f9b8956de7d4b013620311b4afca1..6e7a3f2d4880bd163abe7d5f0380bf70
 +    expect("provider_override" in body).toBe(false);
 +  });
 +
++  it("keeps the user's pick when the host stops listing its accounts", async () => {
++    setHostProviders([MAX1, MAX2]);
++    setProjectConfig({ host_id: "host_1", workspace: REPO });
++    renderLanding();
++
++    await waitFor(() => expect(screen.getByTestId("new-chat-landing-agent-select")).toBeEnabled());
++    openAccounts();
++    fireEvent.click(screen.getByTestId("new-chat-landing-agent-account-max2"));
++    closeAccounts();
++    setHostProviders(undefined);
++    const body = await submitAndReadBody();
++    expect(body.provider_override).toBe("max2");
++  });
++
++  it("keeps the project's account in view until the host lists its accounts", async () => {
++    setHostProviders(undefined);
++    setProjectConfig({ host_id: "host_1", workspace: REPO, provider: "max2" });
++    renderLanding();
++
++    await waitFor(() => expect(screen.getByTestId("new-chat-landing-agent-select")).toBeEnabled());
++    openAccounts();
++    expectCheckedAccount("max2");
++  });
++
++  it.each([
++    { picked: "max2", project: undefined, sent: "max2" },
++    { picked: "max1", project: "max2", sent: undefined },
++  ])("restores the picked account $picked with the draft", async ({ picked, project, sent }) => {
++    setHostProviders([MAX1, MAX2]);
++    setProjectConfig({ host_id: "host_1", workspace: REPO, provider: project });
++    const { unmount } = renderLanding();
++    await waitFor(() => expect(screen.getByTestId("new-chat-landing-agent-select")).toBeEnabled());
++    openAccounts();
++    fireEvent.click(screen.getByTestId(`new-chat-landing-agent-account-${picked}`));
++    closeAccounts();
++    unmount();
++
++    renderLanding();
++    await waitFor(() => expect(screen.getByTestId("new-chat-landing-agent-select")).toBeEnabled());
++    openAccounts();
++    expectCheckedAccount(picked);
++    closeAccounts();
++    const body = await submitAndReadBody();
++    expect(body.provider_override).toBe(sent);
++  });
++
++  it("drops the pick on another host, and says which account runs instead", async () => {
++    vi.mocked(useHosts).mockReturnValue({
++      data: [host(), host({ host_id: "host_2", name: "desk" })],
++    } as ReturnType<typeof useHosts>);
++    setHostProviders([MAX1, MAX2]);
++    setProjectConfig({ host_id: "host_1", workspace: REPO });
++    renderLanding();
++    await waitFor(() => expect(screen.getByTestId("new-chat-landing-agent-select")).toBeEnabled());
++    openAccounts();
++    fireEvent.click(screen.getByTestId("new-chat-landing-agent-account-max2"));
++    closeAccounts();
++
++    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
++    fireEvent.click(await screen.findByTestId("new-chat-landing-host-host_2"));
++
++    expect(
++      await screen.findByTestId("new-chat-landing-project-account-fallback"),
++    ).toHaveTextContent("picked was for another host or harness; using the default account.");
++    openAccounts();
++    expectCheckedAccount("max1");
++  });
++
++  it.each([
++    { from: "the catalog", row: { pins_credential: true } },
++    { from: "a recent session", row: { sessionId: "conv_source" } },
++  ])(
++    "starts an agent from $from with its own credential despite the project's account",
++    async ({ row }) => {
++      vi.mocked(useAvailableAgents).mockReturnValue({
++        data: [agent({ id: "ag_claude", name: "pinned", ...row })],
++      } as ReturnType<typeof useAvailableAgents>);
++      vi.mocked(authenticatedFetch).mockResolvedValue({
++        ok: true,
++        json: async () => ({ id: "ag_claude", name: "pinned", pins_credential: true }),
++      } as Response);
++      setHostProviders([MAX1, MAX2]);
++      setProjectConfig({ host_id: "host_1", workspace: REPO, provider: "max1" });
++      renderLanding();
++
++      await waitFor(() =>
++        expect(screen.getByTestId("new-chat-landing-project-account-fallback")).toHaveTextContent(
++          'Project account "max1" isn\'t used: this agent has its own credential.',
++        ),
++      );
++      vi.mocked(authenticatedFetch).mockClear();
++      const body = await submitAndReadBody();
++      expect("provider_override" in body).toBe(false);
++    },
++  );
++
 +  it("falls back to the default with a visible hint when the host doesn't list it", async () => {
 +    setHostProviders([MAX1, MAX2]);
 +    setProjectConfig({ host_id: "host_1", workspace: REPO, provider: "codex-alt" });
@@ -725,20 +1021,53 @@ index 5a5fd59b251a7dba13f0dc80700efae4b33b6492..93035c03a7de400c5db77987509534af
    const actual = await importOriginal<typeof UseHostsModule>();
    const fetchHostsMock = vi.fn(async (_includeSandbox?: boolean): Promise<Host[]> => []);
 diff --git a/web/src/shell/NewChatDialog.tsx b/web/src/shell/NewChatDialog.tsx
-index dd6077d474d296860a763dc0e745b1552626f991..c9e778c1efe3ade277a69b9c60735e63f6f68f73 100644
+index dd6077d474d296860a763dc0e745b1552626f991..38c7f30665939f6ae110554908c5d21ce324092d 100644
 --- a/web/src/shell/NewChatDialog.tsx
 +++ b/web/src/shell/NewChatDialog.tsx
-@@ -398,6 +398,9 @@ import {
+@@ -398,6 +398,10 @@ import {
    useNewSandboxModelCatalog,
  } from "@/hooks/useNewSandboxModelCatalog";
  import { markSandboxLaunch } from "@/hooks/useSandboxLaunchSelectionCheck";
 +import { useHostProviders } from "@/hooks/useHostProviders";
 +import { buildAccountSection } from "@/components/composer/accountSection";
++import { harnessFamily } from "@/lib/forkHarness";
 +import { resolveSessionProvider } from "@/lib/sessionProvider";
  import { useSkills } from "@/hooks/useSkills";
  import { useOnboardingRunnerHost } from "@/hooks/useOnboardingRunnerHost";
  import { findConnectedArcaHost, readArcaHostId, writeArcaHostId } from "@/lib/arcaHost";
-@@ -2735,6 +2738,7 @@ function NewChatLandingContent({
+@@ -418,6 +422,7 @@ import {
+   prefetchAvailableAgentDetails,
+   type AvailableAgent,
+ } from "@/hooks/useAvailableAgents";
++import { useSessionAgent } from "@/hooks/useAgents";
+ import { useAutoGrowTextarea } from "@/hooks/useAutoGrowTextarea";
+ import { useComposerAttachments } from "@/hooks/useComposerAttachments";
+ import { useFileDropTarget } from "@/hooks/useFileDropTarget";
+@@ -2246,9 +2251,23 @@ export function AgentHarnessPicker({
+   );
+ }
+ 
++/**
++ * The account the user picked, and what it was picked for. Another project, host or
++ * harness family has its own accounts, so the pick doesn't carry over to them.
++ */
++interface ProviderPick {
++  project: string;
++  hostId: string | null;
++  family: ReturnType<typeof harnessFamily>;
++  /** `null` = the host's default, picked as such. */
++  name: string | null;
++}
++
+ // Drafts survive navigation within this page load, with one slot per source; a
+ // refresh keeps only the text and its tags. Successful creation clears only its slot.
+ export interface LandingDraft {
++  /** The account picked for the session, if any. */
++  providerPick: ProviderPick | null;
+   /** Parked when a link or idea fills the composer; kept in step with edits. */
+   fromLink?: boolean;
+   /**
+@@ -2735,6 +2754,7 @@ function NewChatLandingContent({
            effort: c.effort,
            sandboxProvider: c.sandbox_provider,
            repository: projectRepository(c.repository),
@@ -746,7 +1075,25 @@ index dd6077d474d296860a763dc0e745b1552626f991..c9e778c1efe3ade277a69b9c60735e63
          }
        : {};
      return withProjectLaunchDefaults(stored, projectLaunch);
-@@ -4481,10 +4485,6 @@ function NewChatLandingContent({
+@@ -3206,6 +3226,9 @@ function NewChatLandingContent({
+   const [pickedAgentId, setPickedAgentId] = useState<string | null>(
+     () => restoredDraft?.pickedAgentId ?? (projectParam !== "" ? null : rememberedAgentId),
+   );
++  const [providerPick, setProviderPick] = useState<ProviderPick | null>(
++    () => restoredDraft?.providerPick ?? null,
++  );
+   const agentExplicitlySelectedRef = useRef(false);
+   const [selectedHostId, setSelectedHostId] = useState<string | null>(
+     () => restoredDraft?.selectedHostId ?? siblingSource?.hostId ?? null,
+@@ -3529,6 +3552,7 @@ function NewChatLandingContent({
+   const onScreenRef = useRef(true);
+   const draftRef = useRef<LandingDraft>(null as unknown as LandingDraft);
+   draftRef.current = {
++    providerPick,
+     mcpRegistryServices,
+     project: projectParam,
+     message,
+@@ -4481,10 +4505,6 @@ function NewChatLandingContent({
      const { [AUTO_HARNESS_ID]: _dropped, ...rest } = brainHarnessLabelsAll;
      return rest;
    }, [brainHarnessLabelsAll, brainRoutable]);
@@ -757,7 +1104,7 @@ index dd6077d474d296860a763dc0e745b1552626f991..c9e778c1efe3ade277a69b9c60735e63
    // Only an eligible harness can display active per-turn Smart Routing.
    const routingOn = smartRoutingEligible && costControlMode === "on";
    // Both fully-auto flavors own harness and model, but only top-level Smart
-@@ -4995,6 +4995,43 @@ function NewChatLandingContent({
+@@ -4995,6 +5015,53 @@ function NewChatLandingContent({
    // Smart Routing owns the model while it is on, so the menu keeps
    // "Models unavailable" and offers no harness Default row.
    const sandboxOffersHarnessDefault = sandboxUsesHarnessDefault && !routingOn;
@@ -773,25 +1120,35 @@ index dd6077d474d296860a763dc0e745b1552626f991..c9e778c1efe3ade277a69b9c60735e63
 +    homeProjectDraft === null;
 +  const accountHarness = accountsApply ? skillsHarness : null;
 +  const { data: listedHostProviders } = useHostProviders(selectedHostId, accountHarness);
-+  const hostProviders = listedHostProviders ?? [];
-+  // The user's pick is scoped to the project it was made in, so another
-+  // project's default account takes over after an in-place switch.
-+  const [providerPick, setProviderPick] = useState<{
-+    project: string;
-+    name: string | null;
-+  } | null>(null);
-+  const { override: effectiveProviderOverride, projectFallback: projectAccountFallback } =
-+    resolveSessionProvider({
-+      userPick: providerPick?.project === projectParam ? providerPick.name : undefined,
++  const pickScope = {
++    project: projectParam,
++    hostId: selectedHostId,
++    family: harnessFamily(accountHarness),
++  };
++  const pickInProject = providerPick?.project === projectParam ? providerPick : null;
++  const pickApplies =
++    accountHarness === null ||
++    (pickInProject?.hostId === pickScope.hostId && pickInProject.family === pickScope.family);
++  // A session-derived agent's row doesn't say whether it pins a credential.
++  const accountAgent: AvailableAgent | undefined = selectedAgent;
++  const { data: sourceAgent } = useSessionAgent(
++    prefillConfig?.provider ? (accountAgent?.sessionId ?? null) : null,
++  );
++  const { override: effectiveProviderOverride, fallback: accountFallback } = resolveSessionProvider(
++    {
++      userPick: pickApplies ? pickInProject?.name : undefined,
++      pickedElsewhere: pickInProject !== null && !pickApplies,
 +      projectProvider: prefillConfig?.provider,
++      agentPinsCredential: accountAgent?.pins_credential ?? sourceAgent?.pins_credential,
 +      providers: accountHarness !== null ? listedHostProviders : undefined,
 +      accountsApply,
-+    });
++    },
++  );
 +  const accountSection = buildAccountSection({
-+    providers: hostProviders,
++    providers: accountHarness !== null ? listedHostProviders : [],
 +    value: effectiveProviderOverride,
 +    testIdPrefix: "new-chat-landing-agent",
-+    onSelect: (name) => setProviderPick({ project: projectParam, name }),
++    onSelect: (name) => setProviderPick({ ...pickScope, name }),
 +    disabled: creating,
 +  });
 +  const isEntryConfigurable = (agent: AvailableAgent) =>
@@ -801,7 +1158,7 @@ index dd6077d474d296860a763dc0e745b1552626f991..c9e778c1efe3ade277a69b9c60735e63
    const modelSection: ComposerConfigSection | undefined =
      sandboxHasModelCatalog ||
      supportsModelPicker ||
-@@ -5189,7 +5226,7 @@ function NewChatLandingContent({
+@@ -5189,7 +5256,7 @@ function NewChatLandingContent({
            }
            models={modelSection}
            efforts={effortSection}
@@ -810,7 +1167,7 @@ index dd6077d474d296860a763dc0e745b1552626f991..c9e778c1efe3ade277a69b9c60735e63
          />
        </>
      ) : null;
-@@ -6161,9 +6198,6 @@ function NewChatLandingContent({
+@@ -6161,9 +6228,6 @@ function NewChatLandingContent({
      !sandboxRepoOverCap &&
      !sandboxRepoPending;
  
@@ -820,7 +1177,7 @@ index dd6077d474d296860a763dc0e745b1552626f991..c9e778c1efe3ade277a69b9c60735e63
    // Native prompts stay plain text; SDK skill invocations require the sandbox's catalog.
    const arcletSkills =
      sandboxSelected && effectiveSandboxProvider === "arclet" && isNativeTerminalAgent;
-@@ -6849,6 +6883,8 @@ function NewChatLandingContent({
+@@ -6849,6 +6913,8 @@ function NewChatLandingContent({
      { label: selectedAgentHasAdvancedSettings ? "Agent" : "Harness", value: agentLabel },
      ...harnessTriggerDetails,
      ...configSummary.filter((detail) => detail.label === "Connection"),
@@ -829,7 +1186,46 @@ index dd6077d474d296860a763dc0e745b1552626f991..c9e778c1efe3ade277a69b9c60735e63
    ];
  
    // Pick top-level Smart Routing. The create call needs a concrete agent_id, so
-@@ -7614,6 +7650,7 @@ function NewChatLandingContent({
+@@ -7394,6 +7460,11 @@ function NewChatLandingContent({
+         }
+         const metadata: Parameters<typeof createBundledSession>[1] = { labels: createLabels };
+         if (siblingSourceId) metadata.sibling_source_id = siblingSourceId;
++        // A chosen account is checked against the host the create names.
++        if (effectiveProviderOverride !== null) {
++          metadata.provider_override = effectiveProviderOverride;
++        }
++        const launchesWithCreate = Boolean(siblingSourceId) || effectiveProviderOverride !== null;
+         // The new sandbox's host id, minted client-side as the JSON create does.
+         const managedBundleHostId = sandboxSelected ? await managedSandboxHostId(info) : undefined;
+         if (sandboxSelected) {
+@@ -7410,7 +7481,7 @@ function NewChatLandingContent({
+             metadata.git = null;
+           }
+           if (serverOwnsInitialInput) metadata.initial_input = initialInput;
+-        } else if (siblingSourceId && selectedHostId) {
++        } else if (launchesWithCreate && selectedHostId) {
+           metadata.host_id = selectedHostId;
+           if (bundledGitOptions) {
+             metadata.git = {
+@@ -7428,7 +7499,7 @@ function NewChatLandingContent({
+         if (
+           !sandboxSelected &&
+           workspaceTrimmed &&
+-          (siblingSourceId || !workspaceFromProjectConfig)
++          (launchesWithCreate || !workspaceFromProjectConfig)
+         ) {
+           metadata.workspace = workspaceTrimmed;
+         }
+@@ -7452,7 +7523,7 @@ function NewChatLandingContent({
+         // otherwise both sandbox and computer bundled creates emit nothing. Split
+         // by the picked host; interactionTelemetry completes/settles the span.
+         markSessionCreated(data.id, sandboxSelected ? "sandbox" : "computer");
+-        if (!siblingSourceId && !sandboxSelected && selectedHostId && workspaceTrimmed) {
++        if (!launchesWithCreate && !sandboxSelected && selectedHostId && workspaceTrimmed) {
+           await launchRunner(selectedHostId, data.id, workspaceTrimmed, bundledGitOptions);
+         }
+         // Only now does the session exist for this create: a runner that failed to launch
+@@ -7614,6 +7685,7 @@ function NewChatLandingContent({
            harness_override: smartRoutingHarnessSelected
              ? AUTO_HARNESS_ID
              : (pickedHarness ?? undefined),
@@ -837,17 +1233,17 @@ index dd6077d474d296860a763dc0e745b1552626f991..c9e778c1efe3ade277a69b9c60735e63
            smart_routing_message:
              smartRoutingHarnessSelected || pinnedNativeRoutes ? initialPrompt : undefined,
          });
-@@ -9530,6 +9567,16 @@ function NewChatLandingContent({
+@@ -9530,6 +9602,16 @@ function NewChatLandingContent({
                />
              )}
  
-+            {projectAccountFallback && (
++            {accountFallback && (
 +              <p
 +                className="flex items-center gap-2 pl-2 text-xs text-amber-600 dark:text-amber-500"
 +                data-testid="new-chat-landing-project-account-fallback"
 +              >
 +                <TriangleAlertIcon className="size-3.5 shrink-0" />
-+                <span>{projectAccountFallback}</span>
++                <span>{accountFallback}</span>
 +              </p>
 +            )}
 +

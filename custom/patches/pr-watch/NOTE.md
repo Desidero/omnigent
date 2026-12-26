@@ -1,7 +1,7 @@
 # pr-watch
 
 Needs: none
-Covers: ee67c853c2c5af42
+Covers: 6bb8ecc59cac3e35
 
 A session watches its pull requests: while it is idle, the server wakes it with
 one message about failed checks, comments and reviews from the repository's
@@ -18,7 +18,7 @@ panel. Upstream's new pull request page (`pull_requests_v2`) has no
 ## Must hold
 
 - A wake-up is sent only while the session is idle: not during a turn and not while it waits on an approval or a question. Events found meanwhile wait and are coalesced, across PRs, into one message.
-- It is sent as the session's owner through the normal message path, so input policies apply; a refused or failed delivery is retried, and five in a row end the watch.
+- It is sent as the session's owner through the normal message path, so input policies apply; a refused or failed delivery is retried, and five in a row end the watch. A conflict (the session can't start a turn yet, as while its runner waits to change accounts) is retried without counting.
 - Each failed check (per head commit), comment, review and conflict is reported once. Text from anyone who is not an owner, member or collaborator of the repository never reaches the agent.
 - Each PR has a wake-up budget; green, merged, closed, budget spent, unreadable checks or undeliverable wake-ups end its watch with a transcript note that starts no turn, and "all" mode does not pick it up again.
 - The session's PRs come from the server's stored list: an unlink ends the watch, a PR stored as merged or closed is never read, and "all" mode enrols nothing until the list is imported. The watcher asks the upstream refresher for a read instead of listing PRs itself.
