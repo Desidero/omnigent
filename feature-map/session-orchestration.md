@@ -453,6 +453,10 @@ tests/server/integration/test_session_orchestration.py --reruns 0` checks the
   prompts the sub-agent, when it asks a question or is stopped, or five minutes
   after the first was held. Only Claude reports the commands still running, so
   other harnesses, Codex included, never hold a result.
+- A sub-agent that reports no start within the launch limit has failed, unless
+  the server still sees it working. Then it is asked again after each further
+  limit, for at most an hour. A Codex turn that was accepted but never started
+  gets no extension.
 
 - Same host also means the same workspace, inherited together from the host-bound
   ancestor for child managers. Separate sessions do not isolate filesystem edits.
