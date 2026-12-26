@@ -27,6 +27,8 @@ export const SPACE_LIMITS = {
   /** Malformed or out-of-budget messages tolerated before the host closes the port. */
   maxProtocolViolations: 20,
   defaultDeadlineMs: 15_000,
+  /** Default for an action request, which may wait for the viewer's tap on Send. */
+  actionDeadlineMs: 60_000,
   maxDeadlineMs: 60_000,
   minDeadlineMs: 100,
   /** Ready handshake budget for `connect()`. */

@@ -284,12 +284,38 @@ the SDK at any time, so the web app (`spaceGestureGate.ts`) reads only host-side
 - The frame is the focused element. A click or Tab into the frame focuses it, a click elsewhere
   moves focus away, and a cross-origin frame cannot take focus by script without a gesture.
 - No gesture reached Omnigent's own document since the frame took focus, because some host
-  controls keep focus where it was on mousedown.
+  controls keep focus where it was on mousedown, and so does a swipe. Such a gesture also moves
+  focus from the frame to its container, so the next click inside is one the host can see.
 - The call falls in a rate-limited activation window, not a single-use gesture. The host can't see
   clicks inside the frame, so after each decision it moves focus to the frame's container (Tab
   goes back in), and the next gesture inside focuses the frame again. A frame that refocuses
   itself needs its own activation, and calls are spaced at least a second apart, which bounds
   what one click can start; a later call after the frame is activated again is allowed.
+
+The call reaches the host as a message, after the click, so the browser may refuse the new tab a
+link needs. The phone apps' web views may drop it or load the link over the app, and never say
+which, so Omnigent doesn't try there. In both cases it shows the link in a bar of its own above
+the space (`SpaceLinkBar.tsx`), where the viewer's tap opens it. The bar names the destination,
+holds one link at a time and takes a gesture like any navigation, so a space can neither hide
+where a link goes nor stack bars over the page.
+
+These checks infer a click from focus, so they can still miss a real one. A web link refused for
+that would leave the viewer no way to open it, so it goes to the bar too: the tap there is a
+gesture the host does see. An action asks the same way, in a bar with **Send** and **Don't send**
+(`SpaceActionBar.tsx`) that shows its name and params in full, for viewers who can run it. The
+space's call waits for the answer up to its own deadline (60 seconds unless it sets one), and then
+the bar goes away unsent. What comes this way never opens or sends by itself and takes no focus.
+There is one bar at a time: a missed click can't replace it, nor bring one back for three seconds
+after it goes away for whatever reason, so a space can't swap a request under the viewer's finger;
+**Send** also waits half a second and answers only the request it shows. A click Omnigent does see in
+the space takes the bar's place. Meanwhile, and for everything else a space asks for without a
+gesture, the call is refused.
+
+After a click Omnigent saw, focus moves to the bar's link. Once either bar is closed it moves to
+the frame's container, unless the viewer has moved on to another field, so the space's next call
+still needs a new gesture. The Android app
+loads its server's own addresses, and its Databricks workspace's, over itself even from a tap, so
+for those the bar only offers to copy the address.
 
 A gesture lets space code open a page or queue one of its declared actions. A queued action
 is sent to the viewer's own space session as a message saying which space asked and with what

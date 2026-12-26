@@ -15,7 +15,10 @@ export interface SpaceGestureGate {
 }
 
 export interface SpaceGestureGateOptions {
-  /** Holds the space's frame element and nothing else. Focus moves here after each decision. */
+  /**
+   * Holds the space's frame element and nothing else. Focus moves here from the frame after each
+   * decision and on each gesture in Omnigent's own page.
+   */
   frameHost: HTMLElement;
   /** Whether the page has transient activation; `null` when the browser can't tell. */
   hasActivation?: () => boolean | null;
@@ -64,9 +67,14 @@ export function createSpaceGestureGate({
   };
   // Untrusted events count too: only Omnigent's own scripts can dispatch them in its document,
   // and counting them only makes the gate stricter.
-  const onHostGesture = () => {
+  const onHostGesture = (event: Event) => {
     sequence += 1;
     lastHostGesture = sequence;
+    // A swipe, or a control that keeps focus where it was, would leave focus in the frame, and the
+    // next click there would move nothing the host can see.
+    if (frameFocused() && !frameHost.contains(event.target as Node | null)) {
+      frameHost.focus({ preventScroll: true });
+    }
   };
 
   frameHost.addEventListener("focusin", onFocusIn);

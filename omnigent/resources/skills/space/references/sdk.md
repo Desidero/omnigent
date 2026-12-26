@@ -401,7 +401,10 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   (`DEADLINE_EXCEEDED`, or `UNAVAILABLE`), pass `idempotencyKey: error.operationId`: the server returns the
   original result instead of applying the change twice. A fresh key is used per call by default.
 - **Requesting an action.** `agent.request(action, params)` asks the viewer's space session to carry out an action
-  the revision declares. It needs a click inside the app and Can edit access (`PERMISSION_DENIED` otherwise). It
+  the revision declares. It needs a click inside the app and Can edit access (`PERMISSION_DENIED` otherwise). When
+  Omnigent can't tell that the viewer clicked, it shows them the request above the space with **Send** and
+  **Don't send**, and the call waits for their answer until its `timeoutMs` (60 s by default): show it as being sent
+  meanwhile. If they don't send it, the call fails; offer to try again. It
   resolves with a receipt: `delivery` is `sent`, `starting` (the viewer is starting their space session), or
   `merged` (the same action with the same params was still open, and `actionId` is that one). Retry an unknown
   outcome with `idempotencyKey: error.operationId`; the first receipt comes back even after the action finished.
@@ -485,9 +488,13 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   otherwise keep a retry timer.
 - **Navigation.** Each navigation call must follow a click inside the app. `display` is `tab` (the default), `page`
   (this tab, with Back returning to the app), or `panel` (beside this app, for `newSession` and `openSession` only).
+  The phone apps have no tabs, so `tab` opens Omnigent's own pages as `page` does there.
   `newSession`'s prompt is a draft the viewer reads before sending. `newAutomation` always opens the create dialog.
   `openUrl(url)` opens any external `https:` URL (without embedded credentials) in a new browser tab with
-  `noopener,noreferrer`; non-`https:` schemes and relative URLs are refused.
+  `noopener,noreferrer`; non-`https:` schemes and relative URLs are refused. In the phone apps, in a browser
+  that blocks the new tab, and when Omnigent can't tell that the viewer clicked, it shows the address above the space
+  with **Open** and **Copy address** instead (in the Android app, for its own server's addresses, only **Copy address**), for the viewer to tap. The call resolves in all these cases, so it doesn't tell the page whether the link opened; add no
+  fallback of your own.
 - **Errors.** `error.code` is one of `SpaceWireErrorCode`: `CONFLICT`, `NOT_FOUND`, `PERMISSION_DENIED`,
   `INVALID_ARGUMENT`, `UNSUPPORTED`, `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `REVISION_CHANGED` and others. Treat an
   unknown code as a generic failure. `REVISION_CHANGED` means a new version was published: reload the page. Keep

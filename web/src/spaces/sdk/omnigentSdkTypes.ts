@@ -48,7 +48,7 @@ export interface OmnigentListPage<T extends JsonValue = JsonValue> {
 
 export interface OmnigentCallOptions {
   signal?: AbortSignal;
-  /** Per-call deadline. Defaults to 15 s; clamped to 0.1–60 s. */
+  /** Per-call deadline. Defaults to 15 s, or 60 s for `agent.request`; clamped to 0.1–60 s. */
   timeoutMs?: number;
 }
 
@@ -315,6 +315,9 @@ export interface OmnigentNavigation {
   /**
    * Opens an external `https:` URL in a new browser tab (`noopener,noreferrer`) after a click
    * inside the app. Non-`https:` schemes, relative URLs, and URLs with credentials are refused.
+   * In the phone apps, when the browser blocks the tab, or when Omnigent can't tell that the
+   * viewer clicked, it shows them the address with a link to tap instead, and the call still
+   * resolves.
    */
   openUrl: (url: string, options?: OmnigentCallOptions) => Promise<{ opened: true }>;
 }
