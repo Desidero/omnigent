@@ -1,10 +1,10 @@
 # automation-guard-shared-sessions
 
 Needs: none
-Covers: 16bcb5568e13792e
+Covers: 4a1d7a9c6160ef77
 
 Automations run as their owner, so they follow the same rule as the owner's
-memory, spaces and workflows: a session shared with edit access can't change
+memory, spaces and workflows: a session shared with edit or comment access can't change
 its owner's automations. An agent in such a session (shared directly, through
 its parent session, through the session a side chat was opened from, or
 through its project) can no longer create, clone, update, run or delete an
@@ -18,21 +18,22 @@ UI and direct REST calls are unchanged.
 
 - **Turn on:** on by default; there is no setting. `sys_reminder_set` is
   refused from such a session too, since it uses the same create route.
-- **Docs:** "Sessions shared with edit access" in
+- **Docs:** "Sessions shared with edit or comment access" in
   [Automations](../AUTOMATIONS.md); `sys_workflow_save` in
   [Session journal](../session-journal.md).
 - **Upstream:** not proposed upstream yet.
 
 ## Must hold
 
-- An agent's create, clone, update, run-now or delete of an automation (event-triggered ones and a switch to events included), and its `PATCH /v1/scheduled-tasks/{id}/trigger-subscription`, get a 403 when its source session is shared with edit access, directly, through its parent session, the session a side chat was opened from, or its project; read-only sharing does not count, so an automation's own run session can still manage automations. A refused run-now starts no run.
+- An agent's create, clone, update, run-now or delete of an automation (event-triggered ones and a switch to events included), and its `PATCH /v1/scheduled-tasks/{id}/trigger-subscription`, get a 403 when its source session is shared with edit or comment access, directly, through its parent session, the session a side chat was opened from, or its project; read-only sharing does not count, so an automation's own run session can still manage automations. A refused run-now starts no run.
+- The rule holds for Factory roles too: upstream lets the Lead and roles manage their own automations without a prompt, but not from a session shared this way, a shared project's included. The refusal comes before the request's own checks and costs one more project read.
 - Requests that carry neither the source-session header nor a runner tunnel token (the web UI, direct REST calls) keep their existing rules.
 - The runner names the calling session on `sys_scheduled_task_delete`, a reminder's clean-up delete, `sys_timer_set` and `sys_timer_cancel`, as create and update already do.
-- A runner that sends its tunnel token without the header is checked against every open session it serves: refused when one is shared with edit access, when it serves none, when it serves more than the origin resolver reads, or when the server uses a tunnel-token allow-list; an archived or closed ancestor in a chain does not refuse the call by itself.
+- A runner that sends its tunnel token without the header is checked against every open session it serves: refused when one is shared with edit or comment access, when it serves none, when it serves more than the origin resolver reads, or when the server uses a tunnel-token allow-list; an archived or closed ancestor in a chain does not refuse the call by itself.
 - Setting, stopping or cancelling another session's timer or loop needs a private calling session; a session's own timers work whatever its sharing. For a runner that names no session, the target's own sharing does not count.
 - Workflow create, update and delete from a runner that names no session follow the runner check above; named sessions keep upstream's check.
 - The proactive agent's settings, prompt and run-now routes return 403 to any request a runner sends for an agent, from private sessions and administrators too.
-- Known limit: `sys_reminder_set` uses the create route, so it is refused from a session shared with edit access; `sys_scheduled_task_list` is not affected.
+- Known limit: `sys_reminder_set` uses the create route, so it is refused from a session shared with edit or comment access; `sys_scheduled_task_list` is not affected.
 
 ## Key code
 

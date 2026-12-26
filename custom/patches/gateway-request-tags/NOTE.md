@@ -1,7 +1,7 @@
 # gateway-request-tags
 
 Needs: none
-Covers: ae47e5d8351c4eb2
+Covers: e20c88662e9bd71d
 
 Requests to a Databricks Unity Gateway carry the session id and the session's
 labels in the `Databricks-Ai-Gateway-Request-Tags` header, next to upstream's

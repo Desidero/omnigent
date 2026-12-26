@@ -41,9 +41,9 @@ Signed-off-by: Desidero <desidero@gmail.com>
  omnigent/stores/open_items_store.py           | 105 +++++++++++++-----
  omnigent/tools/builtins/open_items.py         |  36 +++---
  openapi.json                                  |  64 ++++++-----
- tests/server/routes/test_open_items_routes.py |  32 ++++--
+ tests/server/routes/test_open_items_routes.py |  45 +++++---
  tests/stores/test_open_items_store.py         |  89 ++++++++++++---
- 11 files changed, 343 insertions(+), 182 deletions(-)
+ 11 files changed, 353 insertions(+), 185 deletions(-)
 
 diff --git a/docs/open-items.md b/docs/open-items.md
 index 054347dfb3f426de4d283d6c119f6f31e7d882df..d2c987245a07624f7f8e81c07b899f276e65eb1b 100644
@@ -343,10 +343,10 @@ index ea03a0f0cf7ce0137ae4cd6fba6be7d826a06a7d..4e62d92b6cd4432b64ddc84588c0117d
          row["closed_by"] = item["closed_by"]
      return row
 diff --git a/omnigent/server/API.md b/omnigent/server/API.md
-index 8036483eec1025c4920f32d574cdcc1832c1f738..2c27044387a830ce7b73591f8ac35df725147588 100644
+index 0240618825a633441404d541044b341926259e24..c38727c8cf16c7a26b8e4531b8c45798ed6d6445 100644
 --- a/omnigent/server/API.md
 +++ b/omnigent/server/API.md
-@@ -1580,7 +1580,8 @@ GET /v1/sessions/{session_id}/open-items?status=open&kind=question&q=cache&limit
+@@ -1643,7 +1643,8 @@ GET /v1/sessions/{session_id}/open-items?status=open&kind=question&q=cache&limit
    "links": [{"url": "https://...", "label": "PR"}], "url": null,
    "raised_by": null, "created_at": 1764100000, "updated_at": 1764100000,
    "closed_at": null, "resolution": null, "closed_by": null,
@@ -356,7 +356,7 @@ index 8036483eec1025c4920f32d574cdcc1832c1f738..2c27044387a830ce7b73591f8ac35df7
    "has_more": false, "next_after": null,
    "counts": {"status": {"open": 3, "answered": 1, "closed": 2},
               "kind": {"question": 4, "risk": 1, "finding": 0, "follow_up": 1, "link": 0}},
-@@ -1590,7 +1591,7 @@ GET /v1/sessions/{session_id}/open-items?status=open&kind=question&q=cache&limit
+@@ -1653,7 +1654,7 @@ GET /v1/sessions/{session_id}/open-items?status=open&kind=question&q=cache&limit
  Read access. Items come in label order (by kind, then number). `status` and
  `kind` repeat; `status` defaults to `open` and `answered`, and `all` means
  every status. `topic`, `raised_by`, `has_links` and `q` (case-insensitive text
@@ -365,7 +365,7 @@ index 8036483eec1025c4920f32d574cdcc1832c1f738..2c27044387a830ce7b73591f8ac35df7
  page; `limit` is 1 to 200 (default 100) and `after` takes a label, the previous
  page's `next_after`. `counts` and `topics` cover all of the session's items.
  
-@@ -1599,7 +1600,7 @@ POST /v1/sessions/{session_id}/open-items
+@@ -1662,7 +1663,7 @@ POST /v1/sessions/{session_id}/open-items
  X-Omnigent-Orchestration-Source: <session_id>
  
  {"items": [{"kind": "question", "title": "Cache rows?", "detail": "...",
@@ -374,7 +374,7 @@ index 8036483eec1025c4920f32d574cdcc1832c1f738..2c27044387a830ce7b73591f8ac35df7
   "idempotency_key": "tool:toolu_01"}
  
  200 OK — {"items": [{"item": {...}, "duplicate": false} | {"error": {"code", "message"}}],
-@@ -1614,14 +1615,15 @@ Only the session's runner raises items, for its agent. One to ten items; item
+@@ -1677,14 +1678,15 @@ Only the session's runner raises items, for its agent. One to ten items; item
  `i` is written under `<idempotency_key>:<i>`, so a retry returns the items the
  first attempt wrote. `kind` is `question`, `risk`, `finding`, `follow_up` or
  `link` (which needs `url`; pinning a URL the session already pinned returns that
@@ -394,7 +394,7 @@ index 8036483eec1025c4920f32d574cdcc1832c1f738..2c27044387a830ce7b73591f8ac35df7
               {"label": "R2", "topic": "release", "add_links": ["https://..."],
                "remove_links": ["https://..."]}],
   "ref": "tool:toolu_02"}
-@@ -1630,23 +1632,27 @@ PATCH /v1/sessions/{session_id}/open-items
+@@ -1693,23 +1695,27 @@ PATCH /v1/sessions/{session_id}/open-items
  ```
  
  From the session's runner (with the source header, as above) or from a person
@@ -855,10 +855,10 @@ index 04a763687972f5a1c350d02b69aaf922126ec430..860a2ca8b13ef1e2f886031c6fa982a2
  
      def get_schema(self) -> dict[str, Any]:
 diff --git a/openapi.json b/openapi.json
-index b4689ec70e0f9b6642bf4c1a75387e45915143dc..f2793ceda9ec221edc86f85a3dcd05321ba523ca 100644
+index 66669638c152e76f270d7ca768fc69b9ab966a9d..a363ab65546fec15a5e4f46d664fb1bae1732f34 100644
 --- a/openapi.json
 +++ b/openapi.json
-@@ -6556,7 +6556,7 @@
+@@ -6741,7 +6741,7 @@
          "title": "OpenFileResponse",
          "type": "object"
        },
@@ -867,7 +867,7 @@ index b4689ec70e0f9b6642bf4c1a75387e45915143dc..f2793ceda9ec221edc86f85a3dcd0532
          "description": "A person's reply to one item.",
          "properties": {
            "label": {
-@@ -6576,26 +6576,7 @@
+@@ -6761,26 +6761,7 @@
            "label",
            "text"
          ],
@@ -895,7 +895,7 @@ index b4689ec70e0f9b6642bf4c1a75387e45915143dc..f2793ceda9ec221edc86f85a3dcd0532
          "type": "object"
        },
        "OpenItemsRaiseRequest": {
-@@ -6625,6 +6606,37 @@
+@@ -6810,6 +6791,37 @@
          "title": "OpenItemsRaiseRequest",
          "type": "object"
        },
@@ -933,7 +933,7 @@ index b4689ec70e0f9b6642bf4c1a75387e45915143dc..f2793ceda9ec221edc86f85a3dcd0532
        "OpenItemsUpdateRequest": {
          "description": "Changes to items; see `sys_open_items_update`.",
          "properties": {
-@@ -27459,10 +27471,10 @@
+@@ -28081,10 +28093,10 @@
          ]
        }
      },
@@ -946,7 +946,7 @@ index b4689ec70e0f9b6642bf4c1a75387e45915143dc..f2793ceda9ec221edc86f85a3dcd0532
          "parameters": [
            {
              "in": "path",
-@@ -27478,7 +27490,7 @@
+@@ -28100,7 +28112,7 @@
            "content": {
              "application/json": {
                "schema": {
@@ -955,7 +955,7 @@ index b4689ec70e0f9b6642bf4c1a75387e45915143dc..f2793ceda9ec221edc86f85a3dcd0532
                }
              }
            },
-@@ -27490,7 +27502,7 @@
+@@ -28112,7 +28124,7 @@
                "application/json": {
                  "schema": {
                    "additionalProperties": true,
@@ -964,7 +964,7 @@ index b4689ec70e0f9b6642bf4c1a75387e45915143dc..f2793ceda9ec221edc86f85a3dcd0532
                    "type": "object"
                  }
                }
-@@ -27508,7 +27520,7 @@
+@@ -28130,7 +28142,7 @@
              "description": "Validation Error"
            }
          },
@@ -974,19 +974,38 @@ index b4689ec70e0f9b6642bf4c1a75387e45915143dc..f2793ceda9ec221edc86f85a3dcd0532
            "open_items"
          ]
 diff --git a/tests/server/routes/test_open_items_routes.py b/tests/server/routes/test_open_items_routes.py
-index 8f9c148b9ba5f294d634b51240a911b06b4050b2..1face6cd65afd9d3131ac9928acc0137e7a9abbe 100644
+index 8f9c148b9ba5f294d634b51240a911b06b4050b2..6649e0b08fc6f2d027fa8a70ea54bc1bf674457b 100644
 --- a/tests/server/routes/test_open_items_routes.py
 +++ b/tests/server/routes/test_open_items_routes.py
-@@ -187,7 +187,7 @@ async def test_the_runner_raises_people_read_and_every_write_is_announced(
+@@ -20,7 +20,13 @@ from omnigent.runner.identity import (
+ )
+ from omnigent.server import open_items as open_items_api
+ from omnigent.server.app import create_app
+-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
++from omnigent.server.auth import (
++    LEVEL_COMMENT,
++    LEVEL_EDIT,
++    LEVEL_OWNER,
++    LEVEL_READ,
++    UnifiedAuthProvider,
++)
+ from omnigent.spec.types import ToolGroupsConfig
+ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+ from omnigent.stores.artifact_store.local import LocalArtifactStore
+@@ -187,21 +193,22 @@ async def test_the_runner_raises_people_read_and_every_write_is_announced(
      assert [item["label"] for item in rest.json()["data"]] == ["R1"]
  
  
 -async def test_viewers_read_editors_close_and_answer_and_others_are_refused(
+-    client: httpx.AsyncClient, stores: SimpleNamespace, events: list[Any]
++@pytest.mark.parametrize("reader_level", [LEVEL_READ, LEVEL_COMMENT])
 +async def test_viewers_read_editors_close_and_reply_and_others_are_refused(
-     client: httpx.AsyncClient, stores: SimpleNamespace, events: list[Any]
++    client: httpx.AsyncClient, stores: SimpleNamespace, events: list[Any], reader_level: int
  ) -> None:
      session_id = _session(stores)
-@@ -196,12 +196,12 @@ async def test_viewers_read_editors_close_and_answer_and_others_are_refused(
+-    stores.permissions.grant(BOB, session_id, LEVEL_READ)
++    stores.permissions.grant(BOB, session_id, reader_level)
+     stores.permissions.grant(CAROL, session_id, LEVEL_EDIT)
      url = f"/v1/sessions/{session_id}/open-items"
      await client.post(url, json=_raise_body(_QUESTION, _QUESTION), headers=_runner(session_id))
      close = {"updates": [{"label": "Q1", "status": "closed", "resolution": "Not needed"}]}
@@ -1001,7 +1020,7 @@ index 8f9c148b9ba5f294d634b51240a911b06b4050b2..1face6cd65afd9d3131ac9928acc0137
      ).status_code == 403
      for refused in (
          await client.get(url, headers=_user(DAVE)),
-@@ -212,15 +212,16 @@ async def test_viewers_read_editors_close_and_answer_and_others_are_refused(
+@@ -212,15 +219,16 @@ async def test_viewers_read_editors_close_and_answer_and_others_are_refused(
      by_carol = await client.patch(url, json=close, headers=_user(CAROL))
      assert by_carol.status_code == 200, by_carol.text
      assert by_carol.json()["items"][0]["item"]["closed_by"] == "user"
@@ -1023,7 +1042,7 @@ index 8f9c148b9ba5f294d634b51240a911b06b4050b2..1face6cd65afd9d3131ac9928acc0137
  
  
  async def test_only_the_sessions_own_runner_raises(
-@@ -276,10 +277,11 @@ async def test_invalid_input_and_per_item_errors(
+@@ -276,10 +284,11 @@ async def test_invalid_input_and_per_item_errors(
          assert bad.status_code == 400 and "invalid_input" in bad.text, bad.text
      assert events == []
      await client.post(url, json=_raise_body(_QUESTION), headers=headers)
@@ -1038,7 +1057,7 @@ index 8f9c148b9ba5f294d634b51240a911b06b4050b2..1face6cd65afd9d3131ac9928acc0137
      missing = await client.patch(
          url, json={"updates": [{"label": "T4", "topic": "x"}]}, headers=headers
      )
-@@ -371,7 +373,12 @@ async def test_the_agents_tools_raise_update_and_list_through_the_runner(
+@@ -371,7 +380,12 @@ async def test_the_agents_tools_raise_update_and_list_through_the_runner(
          "sys_open_items_update",
          {
              "updates": [
@@ -1052,7 +1071,7 @@ index 8f9c148b9ba5f294d634b51240a911b06b4050b2..1face6cd65afd9d3131ac9928acc0137
                  {"label": "R9", "status": "open"},
              ]
          },
-@@ -399,6 +406,7 @@ async def test_the_agents_tools_raise_update_and_list_through_the_runner(
+@@ -399,6 +413,7 @@ async def test_the_agents_tools_raise_update_and_list_through_the_runner(
              "resolution": "Copied as is",
              "kind": "question",
              "detail": "Copy or link?",

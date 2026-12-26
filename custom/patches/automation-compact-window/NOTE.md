@@ -1,7 +1,7 @@
 # automation-compact-window
 
 Needs: side-schemas
-Covers: 71ada327b434f6f9
+Covers: 00c8fc8d2bd6fcd3
 
 An automation can cap the context at which Claude Code auto-compacts in the
 sessions it runs: `compact_window_tokens` (100,000 to 10,000,000; blank keeps
@@ -26,7 +26,7 @@ store, not in a main-chain column.
 - On a Factory role session that also has the label, the automation's window replaces the role's in Claude Code's environment (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`), so both carry one value.
 - claude-sdk sets `autoCompactWindow` in the client's settings, relaunches with history when the window changes or clears, and keeps the client when a turn carries no window.
 - PATCH with `compact_window_tokens: null` clears it; values outside 100,000 to 10,000,000, strings, floats and booleans are refused with 422.
-- The main `scheduled_tasks` table and Alembic chain don't change; the window commits in the same transaction as the task write that sets it.
+- The main `scheduled_tasks` table and Alembic chain don't change; the window commits in the same transaction as the task write that sets it. An agent's change of a window still asks for approval, since upstream's list of routine updates doesn't name it; a Factory Lead or role managing its own automations isn't asked.
 - If the side store can't be set up, tasks read as having no window, other updates still work, and setting or clearing a window fails with `storage_unavailable`.
 - Reading a task's window looks up that task's id, and a list reads its page's windows in a few batched reads, never every window in the workspace; a list and a get of the same task agree.
 - Deleting a task deletes its window; a task created under a reused id starts without one.

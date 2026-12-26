@@ -1,7 +1,7 @@
 # history-prefetch
 
 Needs: transcript-in-row-anchor
-Covers: 65d66e86a0cda2c0
+Covers: b5de5f55bf1793d0
 
 History is read 300 items at a time, and older pages are fetched well
 before a scroll-up reaches the top, so paging back through a long

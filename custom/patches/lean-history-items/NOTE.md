@@ -1,7 +1,7 @@
 # lean-history-items
 
 Needs: history-prefetch
-Covers: dd471193dba9d581
+Covers: 10f2ccf5397a606b
 
 History pages carry only the head of long tool outputs, and expanding a tool
 row fetches the full result. Needs `history-prefetch`.
@@ -13,7 +13,7 @@ row fetches the full result. Needs `history-prefetch`.
 
 ## Must hold
 
-- `GET /v1/sessions/{id}/items?tool_output=preview` returns each `function_call_output` longer than 400 characters as its first 400 characters plus `output_length` and `output_truncated: true`; shorter outputs and every other item are unchanged, so an item without `output_truncated` is complete.
+- `GET /v1/sessions/{id}/items?tool_output=preview` returns each `function_call_output` longer than 400 characters as its first 400 characters plus `output_length` and `output_truncated: true`; shorter outputs and every other item are unchanged, so an item without `output_truncated` is complete. A shortened output keeps its other fields (`cancelled`).
 - The default stays `tool_output=full`: a caller that does not send the parameter (the export, the inbox readers, other API clients) gets full items as before.
 - `GET /v1/sessions/{id}/items/{item_id}` returns one committed item in full, in the list's flat shape, and 404 for an unknown session, an unknown item, an item of another session or a queued input.
 - Both reads are gzipped for clients that send `Accept-Encoding: gzip`.

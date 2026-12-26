@@ -1,7 +1,7 @@
 # mobile-landing-project-chip
 
 Needs: none
-Covers: 829e340091b205e5
+Covers: 3a827d6a3c6e6c0b
 
 On phones the new-session landing leads its controls with a chip naming the
 project (or "No project"); its menu lists No project and every project with no

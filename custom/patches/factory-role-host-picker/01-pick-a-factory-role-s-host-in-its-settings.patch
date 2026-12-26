@@ -27,17 +27,17 @@ Signed-off-by: Desidero <desidero@gmail.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  feature-map/sessions.md                       |   6 +
- .../projectHome/FactoryIdentitySettings.tsx   | 148 ++++++++++++-
- .../projectHome/FactoryTeamDialog.test.tsx    | 199 +++++++++++++++++-
+ .../projectHome/FactoryIdentitySettings.tsx   | 149 +++++++++++++-
+ .../projectHome/FactoryTeamDialog.test.tsx    | 194 ++++++++++++++++++
  web/src/projectHome/FactoryTeamDialog.tsx     |  28 ++-
- 4 files changed, 371 insertions(+), 10 deletions(-)
+ 4 files changed, 367 insertions(+), 10 deletions(-)
 
 diff --git a/feature-map/sessions.md b/feature-map/sessions.md
-index 47b17ae9ac09375f407af0e353ec29ce7c8b5e16..1ec2b4490e310a47faa05c0ed57b2203efd4851e 100644
+index 47c8f88335034f5066c6bcf4332483dc33c93dfe..4ded3c9d7b89681fb6cf2458c43dd00e72021f5d 100644
 --- a/feature-map/sessions.md
 +++ b/feature-map/sessions.md
-@@ -267,6 +267,12 @@ the header menu), and each place is a separate entry point.
-   Managers can also use that section for owner-authorized placement and
+@@ -329,6 +329,12 @@ the header menu), and each place is a separate entry point.
+   Human Managers can also use that section for owner-authorized placement and
    agent repair; see [Factory rules](factory-rules.md#sub-features). The same path
    is available from the phone's project tool picker → Team → Edit team or No session.
 +  In **Agent & model**, the project owner also picks a role's **Host**: **Project default**, the
@@ -46,11 +46,11 @@ index 47b17ae9ac09375f407af0e353ec29ce7c8b5e16..1ec2b4490e310a47faa05c0ed57b2203
 +  picked with **Browse…**, before the role saves; changing the host clears the
 +  folder, and the two refresh together. This lets the Lead run on a connected host while
 +  the other roles run in sandboxes. The choice applies from the role's next session.
-   With beta available, a selected role other than the Lead also shows its own KPI
-   values over the last seven completed days, or says it has none yet.
    Under **Routing**, **Receives routed events** picks the router, and under
+   one **Reviewer** section, the project owner or a Manager can use **Add reviewer**
+   and each role's **Remove** button to keep an ordered list of up to five reviewers.
 diff --git a/web/src/projectHome/FactoryIdentitySettings.tsx b/web/src/projectHome/FactoryIdentitySettings.tsx
-index 3f0dc28b11765c47686e28ba3fe7c921c1c1ebb2..aecb28a81dce7e33dbb26213d3ab03ffec0d19e1 100644
+index 581a74eee391b239cedb7ed8e75250524654802c..a82e0fe2fe2d30c50f88bbed22ade78588238e59 100644
 --- a/web/src/projectHome/FactoryIdentitySettings.tsx
 +++ b/web/src/projectHome/FactoryIdentitySettings.tsx
 @@ -2,7 +2,7 @@
@@ -62,10 +62,10 @@ index 3f0dc28b11765c47686e28ba3fe7c921c1c1ebb2..aecb28a81dce7e33dbb26213d3ab03ff
  import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
  import { Button } from "@/components/ui/button";
  import { Input } from "@/components/ui/input";
-@@ -15,7 +15,11 @@ import {
- } from "@/components/ui/select";
+@@ -16,7 +16,11 @@ import {
  import { useProjectConfig } from "@/hooks/useConversations";
  import { useAvailableAgents } from "@/hooks/useAvailableAgents";
+ import type { ProjectIdentity } from "@/lib/factoryApi";
 +import { isAbsoluteHostPath } from "@/hooks/useHostWorktrees";
 +import { useHosts } from "@/hooks/useHosts";
  import { selectableSessionAgents } from "@/lib/agentGrouping";
@@ -74,18 +74,23 @@ index 3f0dc28b11765c47686e28ba3fe7c921c1c1ebb2..aecb28a81dce7e33dbb26213d3ab03ff
  import { CLAUDE_NATIVE_PERMISSION_MODES } from "@/lib/claudePermissionMode";
  import {
    AGY_NATIVE_SKIP_MODES,
-@@ -25,8 +29,10 @@ import {
-   DEVIN_NATIVE_PERMISSION_MODES,
-   canonicalNativeHarness,
+@@ -29,13 +33,14 @@ import {
+   nativePermissionOptions,
  } from "@/lib/nativeHarnessModes";
+ import { BRAIN_HARNESS_LABELS, useFactoryRoleModes } from "@/lib/agentLabels";
+-import { useServerInfo } from "@/lib/CapabilitiesContext";
+ import { isSubagentRoutingSession } from "@/components/CostRoutingControl";
+ import {
+   nativeCodingAgentForHarness,
+   nativeCodingAgentForAvailableAgent,
+ } from "@/lib/nativeCodingAgents";
 +import { SANDBOX_HOST_CHOICE } from "@/lib/hostPreferences";
- import { nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
  import { cn } from "@/lib/utils";
 +import { WorkspacePickerDialog } from "@/shell/WorkspacePickerDialog";
  
  export type SessionOverrides = Record<string, unknown>;
  
-@@ -106,13 +112,36 @@ function withOverride(overrides: SessionOverrides, key: string, value: unknown):
+@@ -126,13 +131,36 @@ function withOverride(overrides: SessionOverrides, key: string, value: unknown):
  /** Normalize free-text settings at submission, including keyboard submission without blur. */
  export function normalizedOverrides(overrides: SessionOverrides): SessionOverrides {
    let normalized = overrides;
@@ -123,7 +128,7 @@ index 3f0dc28b11765c47686e28ba3fe7c921c1c1ebb2..aecb28a81dce7e33dbb26213d3ab03ff
  /** Whether two overlays hold the same settings, whatever their key order. */
  export function sameOverrides(first: SessionOverrides, second: SessionOverrides): boolean {
    const canonical = (overrides: SessionOverrides) =>
-@@ -144,6 +173,7 @@ export function IdentitySessionSettings({
+@@ -192,6 +220,7 @@ export function IdentitySessionSettings({
    owner,
    canEdit,
    className,
@@ -131,59 +136,59 @@ index 3f0dc28b11765c47686e28ba3fe7c921c1c1ebb2..aecb28a81dce7e33dbb26213d3ab03ff
  }: {
    projectId: string;
    overrides: SessionOverrides;
-@@ -156,6 +186,8 @@ export function IdentitySessionSettings({
+@@ -205,6 +234,8 @@ export function IdentitySessionSettings({
    owner: boolean;
    canEdit: boolean;
    className?: string;
 +  /** The role's stored overlay, or none for a role not created yet. */
 +  savedOverrides?: SessionOverrides;
  }) {
-   const configuredByOwner = ownerSet ?? [
-     ...(agentId !== null ? ["agent_id"] : []),
-@@ -233,6 +265,7 @@ export function IdentitySessionSettings({
-           agentSelectionSupported={agentSelectionSupported}
-           onChange={onChange}
+   const info = useServerInfo();
+   const project = useProjectConfig(owner ? projectId : null);
+@@ -345,6 +376,7 @@ export function IdentitySessionSettings({
            canEdit={canEdit}
+           modelFields={modelFields}
+           routingFields={routingFields}
 +          savedOverrides={savedOverrides ?? {}}
          />
        )}
      </fieldset>
-@@ -351,6 +384,7 @@ function OwnerSettings({
-   onAgentChange,
-   agentSelectionSupported,
+@@ -493,6 +525,7 @@ function OwnerSettings({
    canEdit,
+   modelFields,
+   routingFields,
 +  savedOverrides,
  }: {
-   projectId: string;
-   overrides: SessionOverrides;
-@@ -359,6 +393,7 @@ function OwnerSettings({
-   onAgentChange: (next: string | null) => void;
-   agentSelectionSupported: boolean;
+   permission?: IdentityPermissionView;
+   ownerSet: string[];
+@@ -505,6 +538,7 @@ function OwnerSettings({
    canEdit: boolean;
+   modelFields: ReactNode;
+   routingFields: (harness: string) => ReactNode;
 +  savedOverrides: SessionOverrides;
  }) {
-   const project = useProjectConfig(projectId);
    const projectConfig = project.data;
-@@ -406,8 +441,14 @@ function OwnerSettings({
-       icon: <ComposerAgentIcon agent={{ name: ownAgent, harness: null }} />,
-     });
+   const roleModes = useFactoryRoleModes();
+@@ -598,8 +632,14 @@ function OwnerSettings({
    }
+   const canRemoveMode =
+     APPROVAL_SKIPPING_MODES.has(mode) || unsupportedMode || (resolved && modes.length === 0);
 +  // Host and its folder have their own controls; a folder without a host stays listed.
 +  const placed = ownHost(overrides) !== null;
    const others = OWNER_ONLY_OVERRIDE_KEYS.filter(
--    (key) => (key !== "permission_mode" || APPROVAL_SKIPPING_MODES.has(mode)) && key in overrides,
+-    (key) => (key !== "permission_mode" || canRemoveMode) && key in overrides,
 +    (key) =>
-+      (key !== "permission_mode" || APPROVAL_SKIPPING_MODES.has(mode)) &&
++      (key !== "permission_mode" || canRemoveMode) &&
 +      key !== "host_id" &&
 +      (key !== "workspace" || !placed) &&
 +      key in overrides,
    );
    function chooseAgent(next: string) {
      if (!resolved || !agentSelectionSupported) return;
-@@ -445,6 +486,12 @@ function OwnerSettings({
-           options={modeOptions}
-         />
-       </div>
+@@ -655,6 +695,12 @@ function OwnerSettings({
+             harness}
+         </p>
+       )}
 +      <HostSetting
 +        overrides={overrides}
 +        savedOverrides={savedOverrides}
@@ -193,7 +198,7 @@ index 3f0dc28b11765c47686e28ba3fe7c921c1c1ebb2..aecb28a81dce7e33dbb26213d3ab03ff
        {!agentSelectionSupported && (
          <p className="text-muted-foreground">Agent selection is unavailable on this server.</p>
        )}
-@@ -492,3 +539,98 @@ function OwnerSettings({
+@@ -702,3 +748,98 @@ function OwnerSettings({
      </div>
    );
  }
@@ -293,18 +298,18 @@ index 3f0dc28b11765c47686e28ba3fe7c921c1c1ebb2..aecb28a81dce7e33dbb26213d3ab03ff
 +  );
 +}
 diff --git a/web/src/projectHome/FactoryTeamDialog.test.tsx b/web/src/projectHome/FactoryTeamDialog.test.tsx
-index df28a8fb6a61fe135b82e6c0bdccb5aac52f3c39..505d8f720524e851f71c6568a1b4b18b794dd2bc 100644
+index 6e61c343fbc59e4c1ff654cdbecc120da90bc062..55392ed8cf8d008d76e88f74bfdc08d115d0d4f7 100644
 --- a/web/src/projectHome/FactoryTeamDialog.test.tsx
 +++ b/web/src/projectHome/FactoryTeamDialog.test.tsx
-@@ -1,6 +1,7 @@
- // Guards Factory Team editing, permissions and role-session navigation.
+@@ -3,6 +3,7 @@ import { toast } from "sonner";
+ import type * as SidebarData from "@/hooks/useSidebarData";
  import type * as NewChatModule from "@/shell/NewChatDialog";
  import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 +import { useState } from "react";
  import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+ import { useState } from "react";
  import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
- import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-@@ -15,6 +16,8 @@ import {
+@@ -23,6 +24,8 @@ import {
    OWNER_ONLY_OVERRIDE_KEYS,
    identityPermissionModes,
    IdentitySessionSettings,
@@ -313,20 +318,15 @@ index df28a8fb6a61fe135b82e6c0bdccb5aac52f3c39..505d8f720524e851f71c6568a1b4b18b
  } from "./FactoryIdentitySettings";
  import { useFactoryProject } from "./useFactoryProject";
  import { FactoryOptInField } from "./FactoryOptInField";
-@@ -539,7 +542,11 @@ describe("a role's session settings", () => {
+@@ -567,6 +570,7 @@ describe("a role's session settings", () => {
      const custom = screen.getByRole("option", { name: "Custom agent" });
      expect(custom.querySelector("svg.lucide-bot")).toHaveAttribute("aria-hidden", "true");
      expect(screen.getAllByRole("option")).toHaveLength(8);
--    expect(recorded.map((call) => [call.method, call.path])).toEqual([["GET", PROJECT]]);
-+    // Icons add no requests: the owner's settings read only the project and the Host choices.
-+    expect(recorded.map((call) => [call.method, call.path]).sort()).toEqual([
-+      ["GET", "/v1/hosts"],
-+      ["GET", PROJECT],
-+    ]);
++    // Icons add no requests of their own beyond the one agent list.
+     expect(recorded.filter((call) => call.path === "/v1/agents")).toHaveLength(1);
    });
  
-   it.each([{}, { agent_id: "ag_missing" }])(
-@@ -803,6 +810,196 @@ describe("a role's session settings", () => {
+@@ -1173,6 +1177,196 @@ describe("a role's session settings", () => {
      });
    });
  
@@ -524,10 +524,10 @@ index df28a8fb6a61fe135b82e6c0bdccb5aac52f3c39..505d8f720524e851f71c6568a1b4b18b
      const stored = { permission_mode: "bypassPermissions" };
      const recorded = serve({
 diff --git a/web/src/projectHome/FactoryTeamDialog.tsx b/web/src/projectHome/FactoryTeamDialog.tsx
-index 216e73ff21fac3e83c5b8ad25a5f0b113180737c..203ef434a81cf5c33d231c102260b104fedd9134 100644
+index 45604617db0222c3b42ccdf39c532dd488ea99a7..ecc1938ceee7bc68f1f318d9edc736e356985f0a 100644
 --- a/web/src/projectHome/FactoryTeamDialog.tsx
 +++ b/web/src/projectHome/FactoryTeamDialog.tsx
-@@ -54,6 +54,8 @@ import {
+@@ -60,6 +60,8 @@ import {
    IdentitySessionSettings,
    sameOverrides,
    normalizedOverrides,
@@ -536,7 +536,7 @@ index 216e73ff21fac3e83c5b8ad25a5f0b113180737c..203ef434a81cf5c33d231c102260b104
    type SessionOverrides,
  } from "./FactoryIdentitySettings";
  import { FactoryIdentityPlacement } from "./FactoryIdentityPlacement";
-@@ -659,6 +661,7 @@ function NewMemberForm({
+@@ -738,6 +740,7 @@ function NewMemberForm({
    const [agentId, setAgentId] = useState<string | null>(null);
    const submittedOverrides = normalizedOverrides(overrides);
    const tooLarge = instructionsTooLong(instructions);
@@ -544,7 +544,7 @@ index 216e73ff21fac3e83c5b8ad25a5f0b113180737c..203ef434a81cf5c33d231c102260b104
    const create = useMutation({
      mutationFn: () =>
        createIdentity(projectId, {
-@@ -677,7 +680,7 @@ function NewMemberForm({
+@@ -756,7 +759,7 @@ function NewMemberForm({
    });
    function submit(event: FormEvent) {
      event.preventDefault();
@@ -553,7 +553,7 @@ index 216e73ff21fac3e83c5b8ad25a5f0b113180737c..203ef434a81cf5c33d231c102260b104
    }
    return (
      <form onSubmit={submit} className="flex flex-col gap-3">
-@@ -724,7 +727,7 @@ function NewMemberForm({
+@@ -797,7 +800,7 @@ function NewMemberForm({
            type="submit"
            size="sm"
            loading={create.isPending}
@@ -562,7 +562,7 @@ index 216e73ff21fac3e83c5b8ad25a5f0b113180737c..203ef434a81cf5c33d231c102260b104
          >
            Add member
          </Button>
-@@ -932,13 +935,15 @@ function refreshedOverrides(
+@@ -1005,13 +1008,15 @@ function refreshedOverrides(
  ): SessionOverrides {
    const comparableDraft = normalizedOverrides(draft);
    const comparableBaseline = normalizedOverrides(baseline);
@@ -582,7 +582,7 @@ index 216e73ff21fac3e83c5b8ad25a5f0b113180737c..203ef434a81cf5c33d231c102260b104
        return key in source ? [[key, source[key]]] : [];
      }),
    );
-@@ -996,6 +1001,9 @@ function IdentityPane({
+@@ -1068,6 +1073,9 @@ function IdentityPane({
      edit.session_overrides !== undefined &&
      typeof overrides.permission_mode === "string" &&
      APPROVAL_SKIPPING_MODES.has(overrides.permission_mode);
@@ -590,9 +590,9 @@ index 216e73ff21fac3e83c5b8ad25a5f0b113180737c..203ef434a81cf5c33d231c102260b104
 +    edit.session_overrides !== undefined &&
 +    placementIncomplete(overrides, identity.session_overrides);
    const tooLarge = instructionsTooLong(instructions);
-   const customSettings =
-     agentId !== null ||
-@@ -1022,6 +1030,7 @@ function IdentityPane({
+   // The agent the role itself was given — the copy of the project's default,
+   // whose id the role derives — is no choice at all, so it reads as the
+@@ -1104,6 +1112,7 @@ function IdentityPane({
      if (
        canStartWrite() &&
        !blockedSettings &&
@@ -600,15 +600,15 @@ index 216e73ff21fac3e83c5b8ad25a5f0b113180737c..203ef434a81cf5c33d231c102260b104
        !tooLarge &&
        Object.keys(edit).length > 0 &&
        name.trim()
-@@ -1119,6 +1128,7 @@ function IdentityPane({
+@@ -1175,6 +1184,7 @@ function IdentityPane({
              owner={access.owner}
              canEdit={canEdit && !busy}
              className="border-0 p-0"
 +            savedOverrides={identity.session_overrides}
            />
          </AgentAndModel>
-         {identity.created_by_session_id && (
-@@ -1126,6 +1136,11 @@ function IdentityPane({
+         {identity.retired && (
+@@ -1218,6 +1228,11 @@ function IdentityPane({
              An agent created this role, so agents can edit it too.
            </p>
          )}
@@ -620,7 +620,7 @@ index 216e73ff21fac3e83c5b8ad25a5f0b113180737c..203ef434a81cf5c33d231c102260b104
          {blockedSettings && !settingsOpen && (
            <p className="text-sm text-muted-foreground">
              {access.owner
-@@ -1142,6 +1157,7 @@ function IdentityPane({
+@@ -1234,6 +1249,7 @@ function IdentityPane({
                disabled={
                  busy ||
                  blockedSettings ||

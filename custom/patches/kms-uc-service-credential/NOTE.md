@@ -1,7 +1,7 @@
 # kms-uc-service-credential
 
 Needs: none
-Covers: 6ecfe53496d0cdd7
+Covers: fdca1f07e25f5dcd
 
 The credential store's AWS KMS backend can sign with the short-lived AWS
 credentials of a Unity Catalog service credential, so a server with no AWS

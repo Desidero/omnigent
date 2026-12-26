@@ -1,7 +1,7 @@
 # transcript-anchor-fix
 
 Needs: transcript-chat-mode
-Covers: 6f6912f1ac815eee
+Covers: d23c16d52f502415
 
 On an iPhone, Jump to latest (or any pin to the end) no longer leaves the
 transcript flipping between two positions about 30 times a second. The row

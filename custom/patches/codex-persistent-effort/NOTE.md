@@ -1,7 +1,7 @@
 # codex-persistent-effort
 
 Needs: none
-Covers: 9220f8828f2c97a3
+Covers: 46a9e8921e88ed0f
 
 Codex's Persistent mode (the reasoning effort `persistent`, for long-running
 tasks) works in Omnigent on Codex models whose catalog lists it

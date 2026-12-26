@@ -1,7 +1,7 @@
 # project-default-mcp-servers
 
 Needs: none
-Covers: 83b3e6574934cc61
+Covers: 6b1a4fcad4852571
 
 Projects store the MCP registry services their new sessions start with, next
 to their default agent, model and effort. New Chat in the project starts its

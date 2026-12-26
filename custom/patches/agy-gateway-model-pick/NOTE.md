@@ -1,7 +1,7 @@
 # agy-gateway-model-pick
 
 Needs: agy-databricks-gateway-mode
-Covers: ee075fb8f56b0c49
+Covers: 5e2498af14d6b904
 
 Native agy on a Databricks profile starts on a model that can run an agent turn,
 and runs the model a session asks for. agy takes the first name in

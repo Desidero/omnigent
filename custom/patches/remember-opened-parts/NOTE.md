@@ -1,7 +1,7 @@
 # remember-opened-parts
 
 Needs: lean-history-items, transcript-in-row-anchor
-Covers: aa1fb2fafcb35b70
+Covers: 97bd2a5ee3e5f8da
 
 What you open in a reply (a tool card or tool group, the "Worked for" fold,
 reasoning, a long prompt) stays open when the reply scrolls far out of view

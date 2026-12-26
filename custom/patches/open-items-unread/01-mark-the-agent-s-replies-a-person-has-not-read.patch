@@ -33,32 +33,33 @@ drop this copy once it merges.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- docs/open-items.md                            |  39 +++--
+ docs/open-items.md                            |  39 ++++-
  feature-map/open-items.md                     |   2 +
- omnigent/entities/open_items.py               |  25 ++++
- omnigent/server/API.md                        |  27 +++-
- omnigent/server/open_items.py                 |  52 +++++++
- .../open_items0004_reads.py                   |  60 ++++++++
- omnigent/stores/open_items_store.py           | 137 ++++++++++++++++-
- tests/server/routes/test_open_items_routes.py |  35 +++++
- tests/stores/test_open_items_store.py         |  93 +++++++++++-
- .../blocks/ChatMarkdown.storedItems.test.tsx  |  52 ++++++-
+ omnigent/entities/open_items.py               |  25 +++
+ omnigent/server/API.md                        |  27 ++-
+ omnigent/server/open_items.py                 |  52 ++++++
+ .../open_items0004_reads.py                   |  60 +++++++
+ omnigent/stores/open_items_store.py           | 137 ++++++++++++++-
+ openapi.json                                  | 164 ++++++++++++++++--
+ tests/server/routes/test_open_items_routes.py |  35 ++++
+ tests/stores/test_open_items_store.py         |  93 +++++++++-
+ .../blocks/ChatMarkdown.storedItems.test.tsx  |  52 +++++-
  web/src/components/blocks/ChatMarkdown.tsx    |  30 +++-
- .../components/chat/OpenItemsFilterBar.tsx    |  17 ++-
- .../components/chat/OpenItemsUnread.test.tsx  |  37 +++++
- web/src/components/chat/OpenItemsUnread.tsx   | 139 ++++++++++++++++++
- .../components/chat/SessionItemsButton.tsx    |  36 +++--
+ .../components/chat/OpenItemsFilterBar.tsx    |  17 +-
+ .../components/chat/OpenItemsUnread.test.tsx  |  37 ++++
+ web/src/components/chat/OpenItemsUnread.tsx   | 139 +++++++++++++++
+ .../components/chat/SessionItemsButton.tsx    |  36 ++--
  web/src/components/chat/StoredItemThread.tsx  |  49 ++++--
- .../chat/StoredOpenItemsPanel.test.tsx        |  99 +++++++++++++
- .../components/chat/StoredOpenItemsPanel.tsx  |  97 ++++++++++--
- web/src/hooks/useOpenItemReads.test.tsx       |  61 ++++++++
- web/src/hooks/useOpenItemReads.ts             | 110 ++++++++++++++
+ .../chat/StoredOpenItemsPanel.test.tsx        |  99 +++++++++++
+ .../components/chat/StoredOpenItemsPanel.tsx  |  97 +++++++++--
+ web/src/hooks/useOpenItemReads.test.tsx       |  61 +++++++
+ web/src/hooks/useOpenItemReads.ts             | 110 ++++++++++++
  web/src/lib/openItemFilters.test.ts           |  29 ++++
- web/src/lib/openItemFilters.ts                |  44 +++++-
- web/src/lib/openItemReads.test.ts             |  76 ++++++++++
- web/src/lib/openItemReads.ts                  |  99 +++++++++++++
+ web/src/lib/openItemFilters.ts                |  44 ++++-
+ web/src/lib/openItemReads.test.ts             |  76 ++++++++
+ web/src/lib/openItemReads.ts                  |  99 +++++++++++
  web/src/lib/openItems.ts                      |   3 +
- 25 files changed, 1376 insertions(+), 72 deletions(-)
+ 26 files changed, 1528 insertions(+), 84 deletions(-)
  create mode 100644 omnigent/stores/open_items_migrations/open_items0004_reads.py
  create mode 100644 web/src/components/chat/OpenItemsUnread.test.tsx
  create mode 100644 web/src/components/chat/OpenItemsUnread.tsx
@@ -187,10 +188,10 @@ index 5d01882b1a66c9b0d8d9449afc13451814d77170..600d0d5bc8f23c6b804f4553750296c1
 +            merged[item.label] = max(merged.get(item.label, 0), *own)
 +    return merged
 diff --git a/omnigent/server/API.md b/omnigent/server/API.md
-index 737319a12280a0a20a48d4f7852bbd0007065a39..73d2e11ac24d6fd7ff4c9192b455aa70ef90befc 100644
+index 9362f9491f3ac7ce1ac964f2e864d7e58b8781b1..ee748c97780244e2e68562ef7a71fb9a363ae9d7 100644
 --- a/omnigent/server/API.md
 +++ b/omnigent/server/API.md
-@@ -1671,8 +1671,31 @@ its `label`; `resolution` stores an item closed (by a person), for one the
+@@ -1734,8 +1734,31 @@ its `label`; `resolution` stores an item closed (by a person), for one the
  chat closed. A label already stored gets `label_taken`; a retry with the same
  `idempotency_key` returns the items its first attempt stored.
  
@@ -578,11 +579,249 @@ index 1fa4d127a423e97d9ca9bf74e089aadb2228f2ea..e9c5876d10c10a17c837c164fae21b94
      def list_items(self, conversation_id: str) -> list[OpenItem]:
          """Every item of the session in label order; the session cap bounds them."""
          with self._reads("list_open_items") as session:
+diff --git a/openapi.json b/openapi.json
+index 7d7271c1aa42c99c14aa9381622b64cadb4d6c6d..198308bdcc1f7c9cb7b422c4a0e03e37ab12f6e7 100644
+--- a/openapi.json
++++ b/openapi.json
+@@ -6764,6 +6764,29 @@
+         "title": "OpenItemReply",
+         "type": "object"
+       },
++      "OpenItemSeen": {
++        "description": "The latest reply of one item's thread a person was shown.",
++        "properties": {
++          "at": {
++            "format": "int64",
++            "minimum": 0.0,
++            "title": "At",
++            "type": "integer"
++          },
++          "label": {
++            "maxLength": 4,
++            "minLength": 2,
++            "title": "Label",
++            "type": "string"
++          }
++        },
++        "required": [
++          "label",
++          "at"
++        ],
++        "title": "OpenItemSeen",
++        "type": "object"
++      },
+       "OpenItemsImportRequest": {
+         "description": "Chat items a person stores under their chat labels.\n\nEach item is shaped as for a raise and must carry its `label`; an\noptional `resolution` stores it closed, for an item the chat closed.",
+         "properties": {
+@@ -6849,6 +6872,25 @@
+         "title": "OpenItemsReplyRequest",
+         "type": "object"
+       },
++      "OpenItemsSeenRequest": {
++        "description": "Threads a person has seen, e.g. by expanding an item or \"Mark all read\".",
++        "properties": {
++          "seen": {
++            "items": {
++              "$ref": "#/components/schemas/OpenItemSeen"
++            },
++            "maxItems": 500,
++            "minItems": 1,
++            "title": "Seen",
++            "type": "array"
++          }
++        },
++        "required": [
++          "seen"
++        ],
++        "title": "OpenItemsSeenRequest",
++        "type": "object"
++      },
+       "OpenItemsUpdateRequest": {
+         "description": "Changes to items; see `sys_open_items_update`.",
+         "properties": {
+@@ -28120,10 +28162,10 @@
+         ]
+       }
+     },
+-    "/v1/sessions/{session_id}/open-items/replies": {
++    "/v1/sessions/{session_id}/open-items/import": {
+       "post": {
+-        "description": "Record a person's replies; needs edit access.",
+-        "operationId": "reply_to_open_items_v1_sessions__session_id__open_items_replies_post",
++        "description": "Store chat items under their own labels; needs edit access.",
++        "operationId": "import_open_items_v1_sessions__session_id__open_items_import_post",
+         "parameters": [
+           {
+             "in": "path",
+@@ -28139,7 +28181,7 @@
+           "content": {
+             "application/json": {
+               "schema": {
+-                "$ref": "#/components/schemas/OpenItemsReplyRequest"
++                "$ref": "#/components/schemas/OpenItemsImportRequest"
+               }
+             }
+           },
+@@ -28151,7 +28193,7 @@
+               "application/json": {
+                 "schema": {
+                   "additionalProperties": true,
+-                  "title": "Response Reply To Open Items V1 Sessions  Session Id  Open Items Replies Post",
++                  "title": "Response Import Open Items V1 Sessions  Session Id  Open Items Import Post",
+                   "type": "object"
+                 }
+               }
+@@ -28169,16 +28211,59 @@
+             "description": "Validation Error"
+           }
+         },
+-        "summary": "Reply To Open Items",
++        "summary": "Import Open Items",
+         "tags": [
+           "open_items"
+         ]
+       }
+     },
+-    "/v1/sessions/{session_id}/open-items/import": {
++    "/v1/sessions/{session_id}/open-items/reads": {
++      "get": {
++        "description": "When the caller last saw each item's thread; their own replies count.",
++        "operationId": "list_open_item_reads_v1_sessions__session_id__open_items_reads_get",
++        "parameters": [
++          {
++            "in": "path",
++            "name": "session_id",
++            "required": true,
++            "schema": {
++              "title": "Session Id",
++              "type": "string"
++            }
++          }
++        ],
++        "responses": {
++          "200": {
++            "content": {
++              "application/json": {
++                "schema": {
++                  "additionalProperties": true,
++                  "title": "Response List Open Item Reads V1 Sessions  Session Id  Open Items Reads Get",
++                  "type": "object"
++                }
++              }
++            },
++            "description": "Successful Response"
++          },
++          "422": {
++            "content": {
++              "application/json": {
++                "schema": {
++                  "$ref": "#/components/schemas/HTTPValidationError"
++                }
++              }
++            },
++            "description": "Validation Error"
++          }
++        },
++        "summary": "List Open Item Reads",
++        "tags": [
++          "open_items"
++        ]
++      },
+       "post": {
+-        "description": "Store chat items under their own labels; needs edit access.",
+-        "operationId": "import_open_items_v1_sessions__session_id__open_items_import_post",
++        "description": "Record threads the caller has seen; read access, and no event.",
++        "operationId": "mark_open_items_read_v1_sessions__session_id__open_items_reads_post",
+         "parameters": [
+           {
+             "in": "path",
+@@ -28194,7 +28279,7 @@
+           "content": {
+             "application/json": {
+               "schema": {
+-                "$ref": "#/components/schemas/OpenItemsImportRequest"
++                "$ref": "#/components/schemas/OpenItemsSeenRequest"
+               }
+             }
+           },
+@@ -28206,7 +28291,7 @@
+               "application/json": {
+                 "schema": {
+                   "additionalProperties": true,
+-                  "title": "Response Import Open Items V1 Sessions  Session Id  Open Items Import Post",
++                  "title": "Response Mark Open Items Read V1 Sessions  Session Id  Open Items Reads Post",
+                   "type": "object"
+                 }
+               }
+@@ -28224,7 +28309,62 @@
+             "description": "Validation Error"
+           }
+         },
+-        "summary": "Import Open Items",
++        "summary": "Mark Open Items Read",
++        "tags": [
++          "open_items"
++        ]
++      }
++    },
++    "/v1/sessions/{session_id}/open-items/replies": {
++      "post": {
++        "description": "Record a person's replies; needs edit access.",
++        "operationId": "reply_to_open_items_v1_sessions__session_id__open_items_replies_post",
++        "parameters": [
++          {
++            "in": "path",
++            "name": "session_id",
++            "required": true,
++            "schema": {
++              "title": "Session Id",
++              "type": "string"
++            }
++          }
++        ],
++        "requestBody": {
++          "content": {
++            "application/json": {
++              "schema": {
++                "$ref": "#/components/schemas/OpenItemsReplyRequest"
++              }
++            }
++          },
++          "required": true
++        },
++        "responses": {
++          "200": {
++            "content": {
++              "application/json": {
++                "schema": {
++                  "additionalProperties": true,
++                  "title": "Response Reply To Open Items V1 Sessions  Session Id  Open Items Replies Post",
++                  "type": "object"
++                }
++              }
++            },
++            "description": "Successful Response"
++          },
++          "422": {
++            "content": {
++              "application/json": {
++                "schema": {
++                  "$ref": "#/components/schemas/HTTPValidationError"
++                }
++              }
++            },
++            "description": "Validation Error"
++          }
++        },
++        "summary": "Reply To Open Items",
+         "tags": [
+           "open_items"
+         ]
 diff --git a/tests/server/routes/test_open_items_routes.py b/tests/server/routes/test_open_items_routes.py
-index 314edf6125d8925416c1e660dc25c9790001df64..a828f490a5cfe225557358f45cbd8dd7b90d3537 100644
+index fcd2d8b5caf5dca36ede9ec1cdf37d3957d3a9ce..a5b4642e04a34ba105d90d4190cb42f28f21a251 100644
 --- a/tests/server/routes/test_open_items_routes.py
 +++ b/tests/server/routes/test_open_items_routes.py
-@@ -224,6 +224,41 @@ async def test_viewers_read_editors_close_and_reply_and_others_are_refused(
+@@ -231,6 +231,41 @@ async def test_viewers_read_editors_close_and_reply_and_others_are_refused(
      assert [event[1]["labels"] for event in events[-3:]] == [["Q1"], ["Q2"], ["Q2"]]
  
  
@@ -820,10 +1059,10 @@ index 785373a4dea022f20553dad62de5145719a9f37e..d7c2d5489b9ee251337446f22e3ebf76
      const mention: ItemLabelSource = {
        messageId: "resp_drafts",
 diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
-index a1ffdcb1cafc6de7d133a709f77dd5781f95491c..a98f76121d23236b3b218feae54b9d0e2e6cb7c2 100644
+index 60c4245fa815328b93d103e4691445e2fa56ee39..25fdc5633c487e7fe8441f94100ced3c17f1572b 100644
 --- a/web/src/components/blocks/ChatMarkdown.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.tsx
-@@ -71,6 +71,8 @@ import {
+@@ -69,6 +69,8 @@ import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
  import { VideoPlayer, type VideoPlayerProps } from "@/components/VideoPlayer";
  import { isRemoteVideoUrl, isVideoFile } from "@/lib/video";
  import { canHoverPreview, useHoverPopover } from "@/hooks/useHoverPopover";
@@ -832,7 +1071,7 @@ index a1ffdcb1cafc6de7d133a709f77dd5781f95491c..a98f76121d23236b3b218feae54b9d0e
  import { usePopoverAboveKeyboard } from "@/hooks/usePopoverAboveKeyboard";
  import { useThrottledValue } from "@/hooks/useThrottledValue";
  import { withBasePath } from "@/lib/basePath";
-@@ -114,6 +116,7 @@ import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
+@@ -118,6 +120,7 @@ import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
  import { relativeTime } from "@/lib/relativeTime";
  import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
  import { keyedAttachments } from "@/lib/blocks";
@@ -840,7 +1079,7 @@ index a1ffdcb1cafc6de7d133a709f77dd5781f95491c..a98f76121d23236b3b218feae54b9d0e
  import { StoredItemThread } from "@/components/chat/StoredItemThread";
  import { getCachedServerInfo } from "@/lib/capabilities";
  import {
-@@ -1333,10 +1336,13 @@ function RecordChatItem({ item, sessionId }: { item: ItemLabelEntry; sessionId:
+@@ -1323,10 +1326,13 @@ function RecordChatItem({ item, sessionId }: { item: ItemLabelEntry; sessionId:
  function ItemLabelPreview({
    item,
    onClose,
@@ -854,7 +1093,7 @@ index a1ffdcb1cafc6de7d133a709f77dd5781f95491c..a98f76121d23236b3b218feae54b9d0e
    /** Move to the reply box, for a card opened by a click where no on-screen keyboard rises. */
    focusReply?: boolean;
  }) {
-@@ -1346,6 +1352,8 @@ function ItemLabelPreview({
+@@ -1336,6 +1342,8 @@ function ItemLabelPreview({
    const [, setSearchParams] = useSearchParams();
    const sessionId = useContext(ItemLabelSessionContext);
    const canComment = useCanCommentOnItems(sessionId);
@@ -863,7 +1102,7 @@ index a1ffdcb1cafc6de7d133a709f77dd5781f95491c..a98f76121d23236b3b218feae54b9d0e
    const { drafts } = useItemCommentState(sessionId);
    const itemDrafts = drafts.filter((draft) => draft.label === label);
    const closing = useMemo(
-@@ -1412,7 +1420,12 @@ function ItemLabelPreview({
+@@ -1402,7 +1410,12 @@ function ItemLabelPreview({
        )}
        {stored && (stored.replies.length > 0 || stored.status === "closed") && (
          <section aria-label="Thread" className={POPOVER_SECTION_CLASS}>
@@ -877,7 +1116,7 @@ index a1ffdcb1cafc6de7d133a709f77dd5781f95491c..a98f76121d23236b3b218feae54b9d0e
          </section>
        )}
        {stored && (
-@@ -1546,6 +1559,7 @@ export function ItemLabelPopover({
+@@ -1536,6 +1549,7 @@ export function ItemLabelPopover({
          <span ref={aboveKeyboard.markerRef} hidden />
          <ItemLabelPreview
            item={item}
@@ -885,7 +1124,7 @@ index a1ffdcb1cafc6de7d133a709f77dd5781f95491c..a98f76121d23236b3b218feae54b9d0e
            focusReply={pinned && replyOnClick}
            onClose={() => onOpenChange(false)}
          />
-@@ -1567,9 +1581,13 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
+@@ -1557,9 +1571,13 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
    const messageId = useContext(ItemLabelMessageContext);
    const sessionId = useContext(ItemLabelSessionContext);
    const draftCounts = useItemCommentDraftCounts(sessionId);
@@ -899,7 +1138,7 @@ index a1ffdcb1cafc6de7d133a709f77dd5781f95491c..a98f76121d23236b3b218feae54b9d0e
    const closed = item.closedBy !== null;
    const draftCount = draftCounts.get(label) ?? 0;
    const commentCount = item.comments.length;
-@@ -1578,17 +1596,19 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
+@@ -1568,17 +1586,19 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
      <ItemLabelPopover item={item} openOnHover>
        <button
          type="button"

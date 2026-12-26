@@ -1,13 +1,13 @@
 # agy-launch-workspace-trust
 
 Needs: none
-Covers: df620a535fb80e80
+Covers: cfc396228151720f
 
-Native agy (`omni agy`, antigravity-native) runs each session with its own
-`--gemini_dir`, so answering agy's "Do you trust the contents of this
-project?" prompt saves the answer in that session's copy only. Sessions in new
-folders, worktrees and managed sandboxes ask again, and messages sent from the
-web UI fail until someone answers in the Terminal tab. A host can now opt in to
+Native agy (`omni agy`, antigravity-native) asks "Do you trust the contents of
+this project?" for each new folder. Omnigent remembers a yes per folder and host
+([upstream #17743](https://github.com/omnigent-ai/omnigent/pull/17743)), but
+sessions in new folders, worktrees and managed sandboxes still ask, and web
+messages wait or fail until someone answers in the Terminal tab. A host can opt in to
 trusting each session's launch folder in the isolated settings. Separately, a
 copied onboarding marker that is not complete for every login type (for
 example consumer-only) now gets every completion flag set, so the setup wizard
@@ -25,7 +25,7 @@ no longer reopens for enterprise, GCP and gateway logins.
 
 ## Must hold
 
-- With the setting unset or false, the isolated `trustedWorkspaces` holds only what the user's own `settings.json` lists.
+- With the setting unset or false, the isolated `trustedWorkspaces` holds only what the user's own `settings.json` and the host's trust record list.
 - With the setting true, the resolved launch folder is in the isolated `trustedWorkspaces` once, however many times the session is seeded; the user's own `settings.json` is never written.
 - A non-boolean setting fails the launch with a message naming `runner.antigravity_trust_launch_workspace`.
 - Both launch paths (the `omnigent antigravity` CLI wrapper and runner-orchestrated sessions) pass the launch folder.
@@ -43,6 +43,6 @@ no longer reopens for enterprise, GCP and gateway logins.
 - `tests/harnesses/antigravity_native/test_antigravity_native_bridge.py::test_seed_isolated_agy_home_trusts_launch_workspace_when_host_opts_in`
 - `tests/harnesses/antigravity_native/test_antigravity_native_bridge.py::test_seed_isolated_agy_home_rejects_non_boolean_trust_setting`
 - `tests/harnesses/antigravity_native/test_antigravity_native_bridge.py::test_workspace_trust_leaves_malformed_settings_untouched`
-- `tests/harnesses/antigravity_native/test_antigravity_native_bridge.py::test_settings_writers_leave_settings_outside_the_bridge_unchanged`
+- `tests/harnesses/antigravity_native/test_antigravity_native_bridge.py::test_settings_seeders_leave_settings_outside_the_bridge_unchanged`
 - `tests/harnesses/antigravity_native/test_antigravity_native_bridge.py::test_seed_isolated_agy_home_completes_unfinished_real_onboarding_marker`
 - `tests/harnesses/antigravity_native/test_antigravity_native_bridge.py::test_seed_isolated_agy_home_prefers_real_onboarding_marker`

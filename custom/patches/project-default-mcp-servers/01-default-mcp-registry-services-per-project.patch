@@ -35,22 +35,22 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  omnigent/tools/builtins/spawn.py              |   5 +-
  .../routes/test_factory_identity_sessions.py  |  61 +++++++++++
  ...test_session_create_project_consistency.py |  85 +++++++++++++++
- web/src/hooks/useMcpRegistry.test.tsx         |  76 ++++++++++++-
+ web/src/hooks/useMcpRegistry.test.tsx         |  78 +++++++++++++-
  web/src/hooks/useMcpRegistry.ts               |  61 +++++++++--
  web/src/lib/projectsApi.ts                    |   7 ++
  .../projectHome/FactorySmokeJourneys.test.tsx |   2 +
  web/src/shell/NewChatDialog.flow.test.tsx     |  40 ++++++-
  web/src/shell/NewChatDialog.tsx               |  17 ++-
  web/src/shell/ProjectSettingsDialog.test.tsx  |  81 ++++++++++++++
- web/src/shell/ProjectSettingsDialog.tsx       |  77 ++++++++++++-
+ web/src/shell/ProjectSettingsDialog.tsx       |  78 +++++++++++++-
  web/src/shell/projectPrefill.ts               |  15 +++
- 18 files changed, 667 insertions(+), 24 deletions(-)
+ 18 files changed, 671 insertions(+), 23 deletions(-)
 
 diff --git a/designs/MCP_REGISTRY_API.md b/designs/MCP_REGISTRY_API.md
-index 63d623792ac0130bd24f5c5fbf84a003b40e2567..8c9445af7d6744c142b482dcf5c69fbba3cc2717 100644
+index 120ad032abf6f2630ce473efea63f4aa7d8b68ea..4134d53541d8fc724ed6d6b16621a11bd11ed0b3 100644
 --- a/designs/MCP_REGISTRY_API.md
 +++ b/designs/MCP_REGISTRY_API.md
-@@ -201,6 +201,24 @@ OAuth connection failures return to the UI as sign-in errors, with the storage-l
+@@ -206,6 +206,24 @@ OAuth connection failures return to the UI as sign-in errors, with the storage-l
  diagnosis in the server log. A refresh response that omits a refresh token or returns
  null keeps the existing refresh token.
  
@@ -76,10 +76,10 @@ index 63d623792ac0130bd24f5c5fbf84a003b40e2567..8c9445af7d6744c142b482dcf5c69fbb
  
  Two kinds of session are created for an owner rather than from the composer,
 diff --git a/feature-map/composer.md b/feature-map/composer.md
-index 0924904f66e5fd989127982e72bbd4738442edc9..d08b290668f521b9b6e39670ca4786f1fa54b1b8 100644
+index 16e2c2bb072ced99192e9a633b27a3e1d990485c..935c591a2fdb13eb49b1c44fa3a50d1169476a64 100644
 --- a/feature-map/composer.md
 +++ b/feature-map/composer.md
-@@ -125,7 +125,15 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
+@@ -130,7 +130,15 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
    agent chosen, and a configured agent that picker curation
    (`restrict_to_agent_names`, see `native-harnesses.md`) does not offer, which
    New Chat reports as unavailable until the user picks an offered agent while
@@ -94,9 +94,9 @@ index 0924904f66e5fd989127982e72bbd4738442edc9..d08b290668f521b9b6e39670ca4786f1
 +  projects (or saving the project's settings) replaces the seeded selection;
 +  after a toggle the user's selection stays.
  - `project-factory-slack-links`: Connections → **Manage channel links** shows
-   **Slack channels · Beta** only to the project owner when Factory and beta storage
+   **Slack channels** only to the project owner when Factory and beta storage
    are available. The owner can page through linked channels and link or unlink
-@@ -177,7 +185,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
+@@ -186,7 +194,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
    agents, and a connected host too old to start Codex in Plan mode (create refused).
  - `managed-mcp-picker`: choose administrator-configured services before launch
    on a host or sandbox. States: loading, empty, error/retry, selected, unavailable,
@@ -106,7 +106,7 @@ index 0924904f66e5fd989127982e72bbd4738442edc9..d08b290668f521b9b6e39670ca4786f1
  - `managed-mcp-sign-in`: selecting an unconnected service opens inline sign-in;
    selection and launch wait for success. States: connected, pending, cancelled,
    failed, popup blocked, Databricks workspace prompt, bearer token needed.
-@@ -831,6 +840,12 @@ and opens the composer with its prompt`).
+@@ -913,6 +922,12 @@ and opens the composer with its prompt`).
    Reload to verify both remembered selections and choosing none.
    If the catalog fails, retry or turn off saved services by ID to launch without
    MCPs. The error itself leaves preferences intact.
@@ -120,10 +120,10 @@ index 0924904f66e5fd989127982e72bbd4738442edc9..d08b290668f521b9b6e39670ca4786f1
    to select it; for Databricks, first enter the workspace URL and choose
    **Connect workspace**. Bearer-token services require **Manage MCP accounts**
 diff --git a/omnigent/server/API.md b/omnigent/server/API.md
-index b281c039153a11e5a9bbeeb852c20b8ab7ce9bc5..4db68b5cdc307c8957075820d8519d4b42623d87 100644
+index 1a95dd5eb9b927405d0d5ef67dcdc6888fa70a7c..0ff1a52d24e3ac41f360df41e33585f669da6c55 100644
 --- a/omnigent/server/API.md
 +++ b/omnigent/server/API.md
-@@ -656,6 +656,18 @@ already uploaded or registered an agent. The response is the full
+@@ -662,6 +662,18 @@ already uploaded or registered an agent. The response is the full
      Bundled managed creates can also include `initial_input` in their metadata
      and `initial_files` alongside the agent bundle.
  
@@ -143,7 +143,7 @@ index b281c039153a11e5a9bbeeb852c20b8ab7ce9bc5..4db68b5cdc307c8957075820d8519d4b
      How the session's host is obtained. `"external"` (the default,
      and the pre-existing behavior): the session runs on
 diff --git a/omnigent/server/routes/_session_create_validation.py b/omnigent/server/routes/_session_create_validation.py
-index acf2dc8014224dc546843aa1611e99fc64b5e0d3..60ee43f22bdc77eab67bea3723070b8eef71677d 100644
+index 92e34125b33c276774b5349d6830beb597bffa15..524880c73b32557e6be5843f497784d514e635f9 100644
 --- a/omnigent/server/routes/_session_create_validation.py
 +++ b/omnigent/server/routes/_session_create_validation.py
 @@ -10,6 +10,7 @@ from __future__ import annotations
@@ -183,7 +183,7 @@ index acf2dc8014224dc546843aa1611e99fc64b5e0d3..60ee43f22bdc77eab67bea3723070b8e
      """
      fields_set = set(body.model_fields_set)
      project_id = getattr(body, "project_id", None)
-@@ -173,6 +182,16 @@ async def resolve_project_session_create(
+@@ -178,6 +187,16 @@ async def resolve_project_session_create(
              updates[field] = config[field]
      if repository is not None and not {"workspace", "workspaces"} & fields_set:
          updates["workspaces"] = [repository]
@@ -200,7 +200,7 @@ index acf2dc8014224dc546843aa1611e99fc64b5e0d3..60ee43f22bdc77eab67bea3723070b8e
      saved_provider = config.get("sandbox_provider")
      if (
          managed
-@@ -220,6 +239,88 @@ async def resolve_project_session_create(
+@@ -225,6 +244,88 @@ async def resolve_project_session_create(
      )
  
  
@@ -290,10 +290,10 @@ index acf2dc8014224dc546843aa1611e99fc64b5e0d3..60ee43f22bdc77eab67bea3723070b8e
      request: Any,
      body: Any,
 diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
-index 4581ede83200d00373bf276befa99ae3ba599de9..63012ba7b085d12a68f4fecc655d896cf56bed43 100644
+index 923ee20d4f53e4507f0b1ac8472a312292b88b37..ae957097cd399b7c5877e7ce9a5a348c985a3254 100644
 --- a/omnigent/server/routes/_sessions/orchestration.py
 +++ b/omnigent/server/routes/_sessions/orchestration.py
-@@ -14405,12 +14405,21 @@ async def _create_session_from_existing_agent(
+@@ -15487,12 +15487,21 @@ async def _create_session_from_existing_agent(
              # Only the start route's caller: an agent creating sessions itself is refused.
              source_session_id=identity_source_session_id,
              from_agent=request_from_agent(request),
@@ -316,12 +316,12 @@ index 4581ede83200d00373bf276befa99ae3ba599de9..63012ba7b085d12a68f4fecc655d896c
 +            ),
              project_id=role_session.project_id,
              project_identity_id=role_session.identity_id,
-             project=getattr(request.state, "role_project", None),
+             # identity_session_settings checked project_active for this start.
 diff --git a/omnigent/server/routes/sessions/routes_core.py b/omnigent/server/routes/sessions/routes_core.py
-index 0810534091f552a5776ffcddc0cc9704d983ed4b..e173ce18a706b4c024e0eb2c404717bb2b098f31 100644
+index 4eb9958571af512f8cde3c7729804e28b083a150..60492cd1e3eafd7c7e4e13773f5246a7928d989a 100644
 --- a/omnigent/server/routes/sessions/routes_core.py
 +++ b/omnigent/server/routes/sessions/routes_core.py
-@@ -2787,6 +2787,7 @@ def register_core_routes(
+@@ -3067,6 +3067,7 @@ def register_core_routes(
              user_id=user_id,
              project_store=project_store,
              launchable_sandbox_providers=server_sandbox_providers(request),
@@ -330,12 +330,12 @@ index 0810534091f552a5776ffcddc0cc9704d983ed4b..e173ce18a706b4c024e0eb2c404717bb
          parsed_metadata = project_resolution.body
          await _check_initial_input(request, parsed_metadata.initial_input)
 diff --git a/omnigent/tools/builtins/spawn.py b/omnigent/tools/builtins/spawn.py
-index 5885c392c1ba58527284ffd85f97e9c65089513c..f5a132fbd3a91c5845d67c5ac170c017c84da401 100644
+index b69edf7281e42d85b4c30de67ec11c7cc0ea00df..3711f34db9174f1f7c8136624841e1bfaae44cd2 100644
 --- a/omnigent/tools/builtins/spawn.py
 +++ b/omnigent/tools/builtins/spawn.py
-@@ -1005,7 +1005,8 @@ class SysSessionCreateTool(Tool):
-             "and a sending session that is private or shared read-only, including its "
-             "side-chat source chain. "
+@@ -1010,7 +1010,8 @@ class SysSessionCreateTool(Tool):
+             "and a sending session you own, including its side-chat source chain; "
+             "sharing it does not block them. "
              "project_name files an independent session in your project with that name, "
 -            "or in a new one; the project's agent, workspace and git defaults don't apply. "
 +            "or in a new one; the project's agent, workspace and git defaults don't apply, "
@@ -343,7 +343,7 @@ index 5885c392c1ba58527284ffd85f97e9c65089513c..f5a132fbd3a91c5845d67c5ac170c017
              "A project_name other than this session's project makes a standalone "
              "session there, not a nested agent. "
              "An independent worker's optional "
-@@ -1074,7 +1075,7 @@ class SysSessionCreateTool(Tool):
+@@ -1079,7 +1080,7 @@ class SysSessionCreateTool(Tool):
                              "description": (
                                  "Existing owned project ID for an independent session. "
                                  "Use project_id or project_name, not both. "
@@ -353,27 +353,27 @@ index 5885c392c1ba58527284ffd85f97e9c65089513c..f5a132fbd3a91c5845d67c5ac170c017
                          },
                          "sandbox_provider": {
 diff --git a/tests/server/routes/test_factory_identity_sessions.py b/tests/server/routes/test_factory_identity_sessions.py
-index 7887481ee6ac7f03a3afa483cd85d241b433529e..fc77d019744863ada36ec514fcb64b6764e7fdbb 100644
+index 2c97662337cca25c8de59fc0c5c7f59608a7599e..686774758f947e5f45a9489b3a565a73ece3e36a 100644
 --- a/tests/server/routes/test_factory_identity_sessions.py
 +++ b/tests/server/routes/test_factory_identity_sessions.py
-@@ -31,6 +31,7 @@ from omnigent.factory.session_overlay import (
-     identity_launch_label_updates,
+@@ -40,6 +40,7 @@ from omnigent.factory.session_overlay import (
      identity_session_launch_window,
  )
+ from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 +from omnigent.mcp_selection import MCP_SELECTION_PREFIX
  from omnigent.native.native_coding_agents import (
      CLAUDE_NATIVE_AGENT_NAME,
-     CODEX_NATIVE_AGENT_NAME,
-@@ -87,6 +88,7 @@ from tests._helpers.statements import is_write_statement, recorded_statements
- from tests.budgets import budget
+     CLAUDE_NATIVE_CODING_AGENT,
+@@ -105,6 +106,7 @@ from tests.budgets import budget
  from tests.factory.test_session_ids import DECIMAL, OWNER, _project
+ from tests.server.helpers import observe_activity
  from tests.server.routes.test_factory_routes import AS_BOB, BOB, _from_agent, _share, _token_only
 +from tests.server.routes.test_session_create_project_consistency import _registry
  from tests.server.test_runner_session_init import _Agents, _Client, _conversation, _Registry
  
  pytestmark = pytest.mark.asyncio
-@@ -2526,6 +2528,65 @@ async def test_the_owner_starts_an_identity_session_in_person_and_later_starts_r
-     assert (await _start(client, project_id, "0" * 31 + "2")).status_code == 404
+@@ -3405,6 +3407,65 @@ async def test_factory_stop_telemetry(
+         assert all(private_prompt not in str(value) for value in record.attributes.values())
  
  
 +@pytest.mark.parametrize("path", ["inprocess", "http", "session-create"])
@@ -439,10 +439,10 @@ index 7887481ee6ac7f03a3afa483cd85d241b433529e..fc77d019744863ada36ec514fcb64b67
  @pytest.mark.parametrize(
      "actor",
 diff --git a/tests/server/routes/test_session_create_project_consistency.py b/tests/server/routes/test_session_create_project_consistency.py
-index ce988dd45186b2cef21980e09c40ac33c88d000a..7a6976121ae5760b9af1bb2743c269c454be87fe 100644
+index 382f061a1c13f2cc1530b1afeee3a563d79af9a9..5586da7c143f80efd481b5c87369981749c08f8d 100644
 --- a/tests/server/routes/test_session_create_project_consistency.py
 +++ b/tests/server/routes/test_session_create_project_consistency.py
-@@ -19,6 +19,7 @@ from omnigent.runtime.agent_cache import AgentCache
+@@ -21,6 +21,7 @@ from omnigent.runtime.agent_cache import AgentCache
  from omnigent.server.app import create_app
  from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
  from omnigent.server.managed_hosts import parse_sandbox_config
@@ -450,7 +450,7 @@ index ce988dd45186b2cef21980e09c40ac33c88d000a..7a6976121ae5760b9af1bb2743c269c4
  from omnigent.server.routes._session_create_validation import (
      resolve_project_session_create,
  )
-@@ -1177,3 +1178,87 @@ async def test_legacy_string_repository_is_ignored_without_failing_the_create(db
+@@ -1207,3 +1208,87 @@ async def test_legacy_string_repository_is_ignored_without_failing_the_create(db
          )
          assert resolved.body.workspaces is None
          assert resolved.body.sandbox_provider == "modal"
@@ -539,22 +539,25 @@ index ce988dd45186b2cef21980e09c40ac33c88d000a..7a6976121ae5760b9af1bb2743c269c4
 +    )
 +    assert resolved.body.mcp_registry_services == []
 diff --git a/web/src/hooks/useMcpRegistry.test.tsx b/web/src/hooks/useMcpRegistry.test.tsx
-index 884153ab7a4ea4e962689df9009ec5cc29cc3047..245c515619e7a47c85de17cacabf0090d5a81285 100644
+index 61d1a7c96454897afb26870475cc2f3a03f109a6..916421a11ba0c5400442e8d56557f224b20e1c3f 100644
 --- a/web/src/hooks/useMcpRegistry.test.tsx
 +++ b/web/src/hooks/useMcpRegistry.test.tsx
-@@ -1,7 +1,8 @@
- import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+@@ -2,7 +2,12 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
  import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
--import { authorizeRegistryService, type RegistryService } from "@/lib/mcpRegistry";
--import { useRegistrySignIn } from "./useMcpRegistry";
-+import { authorizeRegistryService, registryRequest, type RegistryService } from "@/lib/mcpRegistry";
+ import * as host from "@/lib/host";
+ import { authorizeRegistryService, registryRequest, type RegistryService } from "@/lib/mcpRegistry";
+-import { useMcpRegistryCatalog, useRegistrySignIn } from "./useMcpRegistry";
 +import { writeLastMcpServices } from "@/lib/mcpPreferences";
-+import { useMcpRegistrySelection, useRegistrySignIn } from "./useMcpRegistry";
++import {
++  useMcpRegistryCatalog,
++  useMcpRegistrySelection,
++  useRegistrySignIn,
++} from "./useMcpRegistry";
  
  vi.mock("@/lib/mcpRegistry", () => ({
    registryRequest: vi.fn(),
-@@ -139,3 +140,74 @@ describe("useRegistrySignIn", () => {
-     expect(result.current.error).toBeNull();
+@@ -169,3 +174,74 @@ describe("useMcpRegistryCatalog focus refresh", () => {
+     expect(kinds).toEqual(["focus_refresh"]);
    });
  });
 +
@@ -629,10 +632,10 @@ index 884153ab7a4ea4e962689df9009ec5cc29cc3047..245c515619e7a47c85de17cacabf0090
 +  });
 +});
 diff --git a/web/src/hooks/useMcpRegistry.ts b/web/src/hooks/useMcpRegistry.ts
-index c34dc117af71dbec94cc881955ce310b30cddec6..fa1d3fca3b3671fcf833089aecf133ac10307959 100644
+index 9ac04d9ced161fa926821d4adc1d040798f65a20..225eaf54b5190e9ab6aa398a1ea9ab8d5d95f62e 100644
 --- a/web/src/hooks/useMcpRegistry.ts
 +++ b/web/src/hooks/useMcpRegistry.ts
-@@ -51,25 +51,64 @@ export function useMcpRegistryCatalog(enabled = true) {
+@@ -52,25 +52,64 @@ export function useMcpRegistryCatalog(enabled = true) {
    return { services, error, loading, refresh };
  }
  
@@ -709,10 +712,10 @@ index c34dc117af71dbec94cc881955ce310b30cddec6..fa1d3fca3b3671fcf833089aecf133ac
      selected,
      toggle,
 diff --git a/web/src/lib/projectsApi.ts b/web/src/lib/projectsApi.ts
-index c49fb1508f612b8754515f40e175845c11ca8f68..b5f2f8a7f39633cd2138a0777f2bcf91dfc0b4d6 100644
+index 87e81110cade037316ef6334845d05b88d1addd3..328f7585944a79a3d3fa41f1d9a20239c57b5c4a 100644
 --- a/web/src/lib/projectsApi.ts
 +++ b/web/src/lib/projectsApi.ts
-@@ -59,6 +59,13 @@ export interface ProjectConfig {
+@@ -63,6 +63,13 @@ export interface ProjectConfig {
     * is never stored (treated the same as unset).
     */
    base_branch?: string;
@@ -727,20 +730,20 @@ index c49fb1508f612b8754515f40e175845c11ca8f68..b5f2f8a7f39633cd2138a0777f2bcf91
     * Default model for new sessions when the default agent is a native coding
     * harness with a model choice (e.g. Claude Code's version-agnostic "opus"
 diff --git a/web/src/projectHome/FactorySmokeJourneys.test.tsx b/web/src/projectHome/FactorySmokeJourneys.test.tsx
-index 5b7407b2f4b0d92ed0b41debe101fe3a49ff80d6..fd639841c529589330c192d6cb681e3dc8edef0e 100644
+index 218f66940734e1c17913226338a3689b3e93d4bb..1db2f63db29c4ddc7309a5110b5134abfaeda971 100644
 --- a/web/src/projectHome/FactorySmokeJourneys.test.tsx
 +++ b/web/src/projectHome/FactorySmokeJourneys.test.tsx
-@@ -267,6 +267,8 @@ function serve({
-         hosts: [{ host_id: "intake-host", name: "Synthetic host", status: "online" }],
+@@ -303,6 +303,8 @@ function serve({
        });
+     if (path === "/v1/hosts/intake-host/worktrees") return json({ data: [] });
      if (path === "/v1/harnesses") return json({ data: [] });
 +    // Project settings list the registry's services when INFO enables `mcp`.
 +    if (path === "/v1/mcp-registry/services" && method === "GET") return json({ data: [] });
      if (path === "/v1/sessions") return json({ data: [], has_more: false, last_id: null });
-     if (path === "/v1/projects")
-       return json({ data: [{ id: PROJECT_ID, name: "Payments" }], has_more: false });
+     if (path === "/v1/projects") return json({ data: state.ownedProjects, has_more: false });
+     if (path === "/v1/sessions/projects") return json(state.ownedProjects);
 diff --git a/web/src/shell/NewChatDialog.flow.test.tsx b/web/src/shell/NewChatDialog.flow.test.tsx
-index 0c5c96c57e5daf0e01db9fbee3b72e1d9f9e7a3c..f9bb2d742fb1f8722a5d1f6d07b7c85e47a1dd92 100644
+index 1b4703f849a609a54b6870d4ff0fe7849fc87367..3d07e291d09bc58a22351420eee1401246416f2d 100644
 --- a/web/src/shell/NewChatDialog.flow.test.tsx
 +++ b/web/src/shell/NewChatDialog.flow.test.tsx
 @@ -105,6 +105,7 @@ const hydrateLocalConversationMock = vi.fn();
@@ -760,7 +763,7 @@ index 0c5c96c57e5daf0e01db9fbee3b72e1d9f9e7a3c..f9bb2d742fb1f8722a5d1f6d07b7c85e
    // Same reason as useProjects above: the landing reads useConversations for
    // hasNoSessions, so stub it to avoid an authenticatedFetch skewing calls[0].
    useConversations: () => ({ data: undefined }),
-@@ -470,6 +471,7 @@ beforeEach(() => {
+@@ -472,6 +473,7 @@ beforeEach(() => {
    sessionStorage.clear();
    searchParams = new URLSearchParams();
    projects = [];
@@ -768,7 +771,7 @@ index 0c5c96c57e5daf0e01db9fbee3b72e1d9f9e7a3c..f9bb2d742fb1f8722a5d1f6d07b7c85e
    vi.mocked(useHostModelOptions).mockReturnValue({
      data: [
        { id: "opus", displayName: "Opus" },
-@@ -1854,6 +1856,42 @@ describe("NewChatLandingScreen create flow", () => {
+@@ -1856,6 +1858,42 @@ describe("NewChatLandingScreen create flow", () => {
      },
    );
  
@@ -812,10 +815,10 @@ index 0c5c96c57e5daf0e01db9fbee3b72e1d9f9e7a3c..f9bb2d742fb1f8722a5d1f6d07b7c85e
      searchParams = new URLSearchParams("project=Alpha");
      projects = [{ id: "proj_alpha", name: "Alpha" }];
 diff --git a/web/src/shell/NewChatDialog.tsx b/web/src/shell/NewChatDialog.tsx
-index add8bae039a31a2a0be27885639c261336ee4377..08de7d4b4c9a137b9192f7273935a66b2b6d690e 100644
+index dd6077d474d296860a763dc0e745b1552626f991..d1162153132f328eea7a958ae66838e06e491a63 100644
 --- a/web/src/shell/NewChatDialog.tsx
 +++ b/web/src/shell/NewChatDialog.tsx
-@@ -238,6 +238,7 @@ import {
+@@ -253,6 +253,7 @@ import {
    initialPrefillState,
    prefillDone,
    projectPrefillStep,
@@ -823,7 +826,7 @@ index add8bae039a31a2a0be27885639c261336ee4377..08de7d4b4c9a137b9192f7273935a66b
    projectRepository,
    withProjectLaunchDefaults,
    type ProjectPrefillConfig,
-@@ -2654,6 +2655,7 @@ function NewChatLandingContent({
+@@ -2735,6 +2736,7 @@ function NewChatLandingContent({
            effort: c.effort,
            sandboxProvider: c.sandbox_provider,
            repository: projectRepository(c.repository),
@@ -831,7 +834,7 @@ index add8bae039a31a2a0be27885639c261336ee4377..08de7d4b4c9a137b9192f7273935a66b
          }
        : {};
      return withProjectLaunchDefaults(stored, projectLaunch);
-@@ -3067,7 +3069,13 @@ function NewChatLandingContent({
+@@ -3148,7 +3150,13 @@ function NewChatLandingContent({
      catalog: mcpRegistryCatalog,
      selectionError: mcpSelectionError,
      servicesForLaunch: mcpServicesForLaunch,
@@ -846,7 +849,7 @@ index add8bae039a31a2a0be27885639c261336ee4377..08de7d4b4c9a137b9192f7273935a66b
    const smartRoutingEnabled = info !== "loading" && info.smart_routing_enabled;
    // Which router can answer a pick. The external AI-Gateway router only covers
    // a family the host runs through the gateway; the built-in judge covers any
-@@ -6910,7 +6918,7 @@ function NewChatLandingContent({
+@@ -7420,7 +7428,7 @@ function NewChatLandingContent({
              };
            }
          }
@@ -855,7 +858,7 @@ index add8bae039a31a2a0be27885639c261336ee4377..08de7d4b4c9a137b9192f7273935a66b
            metadata.mcp_registry_services = mcpServicesForLaunch;
          }
          // A config-seeded workspace is omitted on a `project_id` create so the
-@@ -7001,7 +7009,10 @@ function NewChatLandingContent({
+@@ -7509,7 +7517,10 @@ function NewChatLandingContent({
            // Config-seeded agent on a `project_id` create: omitted so the
            // server default-fills it from the project config.
            ...(agentFromProjectConfig ? {} : { agent_id: effectiveAgentId }),
@@ -868,10 +871,10 @@ index add8bae039a31a2a0be27885639c261336ee4377..08de7d4b4c9a137b9192f7273935a66b
            ...(sandboxSelected
              ? {
 diff --git a/web/src/shell/ProjectSettingsDialog.test.tsx b/web/src/shell/ProjectSettingsDialog.test.tsx
-index b0c85ba0581defc8e98adb060843928e2f68d5a9..39c249fe8a6961a439c472b9616e58ad7d2912b6 100644
+index 6622caa1cfc06bef628b9d5b7c6955233a925b33..5c4ae493e83ece11d9ad9a3875b959c70fbfdfcb 100644
 --- a/web/src/shell/ProjectSettingsDialog.test.tsx
 +++ b/web/src/shell/ProjectSettingsDialog.test.tsx
-@@ -14,6 +14,8 @@ import {
+@@ -13,6 +13,8 @@ import {
    writeProjectLaunchDefaults,
  } from "@/lib/projectLaunchPreferences";
  import { TooltipProvider } from "@/components/ui/tooltip";
@@ -880,7 +883,7 @@ index b0c85ba0581defc8e98adb060843928e2f68d5a9..39c249fe8a6961a439c472b9616e58ad
  
  const { factoryEnabledMock, serverInfoMock } = vi.hoisted(() => ({
    factoryEnabledMock: {
-@@ -107,6 +109,11 @@ vi.mock("./WorkspacePicker", () => ({
+@@ -124,6 +126,11 @@ vi.mock("./WorkspacePicker", () => ({
    ),
  }));
  
@@ -889,10 +892,10 @@ index b0c85ba0581defc8e98adb060843928e2f68d5a9..39c249fe8a6961a439c472b9616e58ad
 +  registryRequest: vi.fn(),
 +}));
 +
- const getProjectMock = vi.mocked(getProject);
- const updateMock = vi.mocked(updateProjectConfig);
- const createMock = vi.mocked(createProject);
-@@ -1063,3 +1070,77 @@ describe("ProjectSettingsDialog", () => {
+ // Response handlers run only when the corresponding request reaches fetch.
+ const projectGet = vi.fn<() => Promise<Project>>();
+ const projectPatch = vi.fn<(id: string, config: ProjectConfig) => Promise<Project>>();
+@@ -2220,3 +2227,77 @@ describe("ProjectSettingsDialog", () => {
      expect(readProjectLaunchDefaults("p_1", {})).toEqual(launch);
    });
  });
@@ -922,7 +925,7 @@ index b0c85ba0581defc8e98adb060843928e2f68d5a9..39c249fe8a6961a439c472b9616e58ad
 +    );
 +
 +  it("is hidden, and keeps a saved list, without an MCP registry", async () => {
-+    getProjectMock.mockResolvedValue({
++    projectGet.mockResolvedValue({
 +      id: "p_1",
 +      name: "Work",
 +      config: { mcp_services: ["docs"] },
@@ -931,13 +934,13 @@ index b0c85ba0581defc8e98adb060843928e2f68d5a9..39c249fe8a6961a439c472b9616e58ad
 +    await saveEnabled();
 +    expect(screen.queryByTestId("project-settings-mcp-services")).toBeNull();
 +    fireEvent.click(screen.getByTestId("project-settings-save"));
-+    await waitFor(() => expect(updateMock).toHaveBeenCalled());
-+    expect(updateMock.mock.calls[0]![1]).toMatchObject({ mcp_services: ["docs"] });
++    await waitFor(() => expect(projectPatch).toHaveBeenCalled());
++    expect(projectPatch.mock.calls[0]![1]).toMatchObject({ mcp_services: ["docs"] });
 +  });
 +
 +  it("seeds the saved services and saves the picker's choice", async () => {
 +    withRegistry();
-+    getProjectMock.mockResolvedValue({
++    projectGet.mockResolvedValue({
 +      id: "p_1",
 +      name: "Work",
 +      config: { mcp_services: ["docs"] },
@@ -950,13 +953,13 @@ index b0c85ba0581defc8e98adb060843928e2f68d5a9..39c249fe8a6961a439c472b9616e58ad
 +    fireEvent.click(await screen.findByRole("switch", { name: "tracker" }));
 +    expect(trigger).toHaveTextContent("2 selected");
 +    fireEvent.click(screen.getByTestId("project-settings-save"));
-+    await waitFor(() => expect(updateMock).toHaveBeenCalled());
-+    expect(updateMock.mock.calls[0]![1]).toMatchObject({ mcp_services: ["docs", "tracker"] });
++    await waitFor(() => expect(projectPatch).toHaveBeenCalled());
++    expect(projectPatch.mock.calls[0]![1]).toMatchObject({ mcp_services: ["docs", "tracker"] });
 +  });
 +
 +  it("clears the default when every service is turned off", async () => {
 +    withRegistry();
-+    getProjectMock.mockResolvedValue({
++    projectGet.mockResolvedValue({
 +      id: "p_1",
 +      name: "Work",
 +      config: { mcp_services: ["docs"] },
@@ -966,24 +969,24 @@ index b0c85ba0581defc8e98adb060843928e2f68d5a9..39c249fe8a6961a439c472b9616e58ad
 +    fireEvent.click(screen.getByTestId("project-settings-mcp-services"));
 +    fireEvent.click(await screen.findByRole("switch", { name: "docs" }));
 +    fireEvent.click(screen.getByTestId("project-settings-save"));
-+    await waitFor(() => expect(updateMock).toHaveBeenCalled());
-+    expect(updateMock.mock.calls[0]![1]).not.toHaveProperty("mcp_services");
++    await waitFor(() => expect(projectPatch).toHaveBeenCalled());
++    expect(projectPatch.mock.calls[0]![1]).not.toHaveProperty("mcp_services");
 +  });
 +});
 diff --git a/web/src/shell/ProjectSettingsDialog.tsx b/web/src/shell/ProjectSettingsDialog.tsx
-index 7cb27cbefd270f4687077482efa41b08e5c2e701..a338db3b754f29d41856831bec913a7d1bd95025 100644
+index 1b32eca665685359ec46a0c7cb298ecb11a84b53..3065d37d1d0e9c2f8ddea1674ad74743096db9b9 100644
 --- a/web/src/shell/ProjectSettingsDialog.tsx
 +++ b/web/src/shell/ProjectSettingsDialog.tsx
-@@ -2,7 +2,7 @@
- // composer prefills (host, workspace, agent, worktree and base branch, and a model
+@@ -3,7 +3,7 @@
  // and effort for native harnesses), shown with the project's last start applied.
  
+ import { replaceEqualDeep, useQueryClient } from "@tanstack/react-query";
 -import { ChevronDownIcon } from "lucide-react";
 +import { ChevronDownIcon, PlugIcon } from "lucide-react";
  import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
  import { Button } from "@/components/ui/button";
- import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
-@@ -23,6 +23,9 @@ import {
+ import {
+@@ -24,6 +24,9 @@ import {
  } from "@/components/ui/select";
  import { FactoryOptInField } from "@/projectHome/FactoryOptInField";
  import { Switch } from "@/components/ui/switch";
@@ -993,15 +996,15 @@ index 7cb27cbefd270f4687077482efa41b08e5c2e701..a338db3b754f29d41856831bec913a7d
  import { useProjectConfig, useUpdateProjectConfig } from "@/hooks/useConversations";
  import { useAvailableAgents } from "@/hooks/useAvailableAgents";
  import { useAgentModelChoices } from "@/hooks/useAgentModelChoices";
-@@ -48,6 +51,7 @@ import {
+@@ -57,6 +60,7 @@ import {
  } from "@/lib/projectLaunchPreferences";
  import { shouldGuardDialogDismiss } from "@/lib/dialogDismissGuard";
- import { AgentHarnessPicker } from "./NewChatDialog";
+ import { ConnectHostDialog } from "./NewChatDialog";
 +import { projectMcpServices } from "./projectPrefill";
+ import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
  import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
  
- /** Select sentinel for "no default" — Radix Select can't hold an empty value. */
-@@ -128,6 +132,9 @@ export function ProjectSettingsDialog({
+@@ -126,6 +130,9 @@ export function ProjectSettingsDialog({
    // can only fail on create.
    const managedSandboxesEnabled = info !== "loading" && info.managed_sandboxes_enabled;
    const sandboxProvider = info !== "loading" ? info.sandbox_provider : null;
@@ -1011,10 +1014,10 @@ index 7cb27cbefd270f4687077482efa41b08e5c2e701..a338db3b754f29d41856831bec913a7d
  
    // Draft fields. Seeded from the stored config each time the dialog opens (or
    // the fetched config arrives); local until saved.
-@@ -159,6 +166,10 @@ export function ProjectSettingsDialog({
-   const [runtimeIssue, setRuntimeIssue] = useState<FactoryRuntimeConfigIssue | null>(null);
-   const [factoryPending, setFactoryPending] = useState(false);
-   const [placementChanged, setPlacementChanged] = useState(false);
+@@ -167,6 +174,10 @@ export function ProjectSettingsDialog({
+   const [pendingRepoUrl, setPendingRepoUrl] = useState("");
+   const [repositoryChanged, setRepositoryChanged] = useState(false);
+   const [repositoryProblem, setRepositoryProblem] = useState<string | null>(null);
 +  // Default MCP registry services; empty stores no default (the user's last picks).
 +  const [mcpServices, setMcpServices] = useState<string[]>([]);
 +  const [mcpOpen, setMcpOpen] = useState(false);
@@ -1022,15 +1025,23 @@ index 7cb27cbefd270f4687077482efa41b08e5c2e701..a338db3b754f29d41856831bec913a7d
    const reportFactoryEnabled = useCallback(
      (enabled: boolean) => {
        if (projectId !== null) setFactoryStatus({ projectId, enabled });
-@@ -219,6 +230,7 @@ export function ProjectSettingsDialog({
+@@ -236,6 +247,7 @@ export function ProjectSettingsDialog({
      setWorkspaceHostId(c.workspace ? (c.host_id ?? null) : null);
      setUseWorktree(c.use_worktree ?? readAlwaysUseWorktree());
      setBaseBranch(c.base_branch ?? "");
 +    setMcpServices(projectMcpServices(c.mcp_services) ?? []);
      setAgentId(c.agent_id ?? null);
-     setModel(c.model ?? NONE);
-     // The server stores config untyped, so ignore a malformed effort.
-@@ -292,6 +304,11 @@ export function ProjectSettingsDialog({
+     setPermissionHarness(c.harness ?? null);
+     setPermissionMode(c.permission_mode ?? NONE);
+@@ -266,6 +278,7 @@ export function ProjectSettingsDialog({
+       placementChanged ||
+       modeEdited ||
+       (repositoryVisible && repositoryChanged) ||
++      mcpServices.join() !== (projectMcpServices(seeded.mcp_services) ?? []).join() ||
+       useWorktree !== (seeded.use_worktree ?? readAlwaysUseWorktree()) ||
+       baseBranch !== (seeded.base_branch ?? "") ||
+       agentId !== (seeded.agent_id ?? null) ||
+@@ -323,6 +336,11 @@ export function ProjectSettingsDialog({
      const base = useWorktree ? trimOrUndef(baseBranch) : undefined;
      if (base) config.base_branch = base;
      else delete config.base_branch;
@@ -1042,9 +1053,9 @@ index 7cb27cbefd270f4687077482efa41b08e5c2e701..a338db3b754f29d41856831bec913a7d
      // A model default is only meaningful for an agent whose harness takes a
      // model override — drop it otherwise so a stale alias can't linger after
      // the default agent changes to one without a model choice. While the
-@@ -727,6 +744,64 @@ export function ProjectSettingsDialog({
-             </Field>
-           )}
+@@ -819,6 +837,64 @@ export function ProjectSettingsDialog({
+             onDropdownOpenChange={onDropdownOpenChange}
+           />
  
 +          {mcpEnabled && (
 +            <Field label="MCP services" hint="Turned on for new sessions in this project">
@@ -1059,7 +1070,7 @@ index 7cb27cbefd270f4687077482efa41b08e5c2e701..a338db3b754f29d41856831bec913a7d
 +                <PopoverTrigger asChild>
 +                  <button
 +                    type="button"
-+                    disabled={isLoading}
++                    disabled={inputsDisabled}
 +                    data-testid="project-settings-mcp-services"
 +                    className="flex h-8 w-full items-center justify-between gap-2 rounded-md border border-input bg-transparent px-3 text-ui outline-none disabled:cursor-not-allowed disabled:opacity-50"
 +                  >
@@ -1108,7 +1119,7 @@ index 7cb27cbefd270f4687077482efa41b08e5c2e701..a338db3b754f29d41856831bec913a7d
              <FactoryOptInField
                projectId={projectId}
 diff --git a/web/src/shell/projectPrefill.ts b/web/src/shell/projectPrefill.ts
-index 58a1ebcae58a6d6aa0c14383394b4bcc782d3aa0..71cb70809b3f238b1b8ab526021e54645d6150e2 100644
+index 4d9d8aafd927af845a212d2edcb53ca9d07511b3..e1e73fb8f03739b65beea2e3c39c361dbe0fb868 100644
 --- a/web/src/shell/projectPrefill.ts
 +++ b/web/src/shell/projectPrefill.ts
 @@ -33,6 +33,18 @@ export function projectRepository(value: unknown): ProjectRepository | undefined
@@ -1130,7 +1141,7 @@ index 58a1ebcae58a6d6aa0c14383394b4bcc782d3aa0..71cb70809b3f238b1b8ab526021e5464
  /**
   * A project's session defaults, as the composer consumes them: its stored
   * config overlaid with how its last session started (withProjectLaunchDefaults).
-@@ -66,6 +78,9 @@ export interface ProjectPrefillConfig {
+@@ -65,6 +77,9 @@ export interface ProjectPrefillConfig {
    sandboxProvider?: string;
    /** Repository a project was created with; seeded into a sandbox pick. */
    repository?: ProjectRepository;

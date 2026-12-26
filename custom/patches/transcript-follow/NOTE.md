@@ -1,7 +1,7 @@
 # transcript-follow
 
 Needs: tanstack-virtual-3-20
-Covers: 70ce33a974b57ee7
+Covers: aa7d7627c8ba4b4a
 
 The transcript follows new output at its end, and a reader who scrolls away
 stays where they went: nothing moves them until they reach the end
@@ -24,6 +24,7 @@ terms.
 - Pins run only while following with no hold (a selection drag in the transcript, an app freeze such as the drawer drag, a pin loop). The gate is published to the virtualizer (`scrollEndThreshold` 1 or -1) in the same task as any change.
 - One end command is outstanding at a time; reader input or the app cancels it, and a cancelled command is never issued again. One the library retires short of the end with no reader input since is issued again, at most three times. When the pane goes quiet while following, a pin a gesture cancelled is finished.
 - Writes are bounded: the same shrink at the end (the range falling from E to A after the pin to E) three times in a row, each within 500 ms of the last, holds the gate (a pin loop, [#12509](https://github.com/omnigent-ai/omnigent/issues/12509)). Once the content has been still for 500 ms the hold lifts for one more pin; if that pin is undone the same way within 500 ms it holds again for good, and if it holds, a later shrink starts counting afresh. Any other range, reader input or Jump to latest releases it.
+- `TranscriptScrollbar` works on a pane with no follow controller (`follow` unset), as upstream's diff review uses it: its thumb then only scrolls.
 - A ResizeObserver on the pane and its content pins growth the virtualizer cannot see (content after the list, the viewport); with no virtualizer registered (native find) the controller writes the end itself. There is no mutation observer, timing guard or touch slop.
 
 ## Key code

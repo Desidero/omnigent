@@ -123,10 +123,10 @@ index 5e12808411bb42058ffa6c294a6f12c7642cf3f6..d3a5fb468ba22fe0a0e03f8584affb69
 +telemetry is off. No user attribute is stamped here: the acting user belongs
 +to the semconv `enduser.id`, proposed separately.
 diff --git a/omnigent/runner/app.py b/omnigent/runner/app.py
-index dbcd8d4f10b582e6aba740b2ef94fb4f4c4fac75..3b657a8a63e87e04480ab431d708c714f8cba6e2 100644
+index e9d3aa11fb51aeb9bb83db8b9fd1267e1cac6194..1196db2839e351c4e410f7ebdee7d5978ee018b9 100644
 --- a/omnigent/runner/app.py
 +++ b/omnigent/runner/app.py
-@@ -1706,6 +1706,9 @@ def create_runner_app(
+@@ -2036,6 +2036,9 @@ def create_runner_app(
      _session_agent_revisions: dict[str, str] = {}
      _session_snapshot_cache: dict[str, _SessionSnapshot] = {}  # session_id → snapshot
      _session_snapshot_locks: dict[str, asyncio.Lock] = {}  # session_id → snapshot fetch lock
@@ -136,7 +136,7 @@ index dbcd8d4f10b582e6aba740b2ef94fb4f4c4fac75..3b657a8a63e87e04480ab431d708c714
      _session_spec_locks: dict[str, asyncio.Lock] = {}  # session_id → spec resolution lock
      _session_init_tasks: dict[
          tuple[str, str, str | None, str | None], asyncio.Task[JSONResponse]
-@@ -3098,6 +3101,31 @@ def create_runner_app(
+@@ -3617,6 +3620,31 @@ def create_runner_app(
              return explicit
          return runner_workspace.resolve() if runner_workspace is not None else None
  
@@ -168,15 +168,15 @@ index dbcd8d4f10b582e6aba740b2ef94fb4f4c4fac75..3b657a8a63e87e04480ab431d708c714
      async def _load_legacy_session_init_context() -> _SessionInitContext:
          await _get_server_version(server_client)
          return _SessionInitContext(envelope=None)
-@@ -4702,6 +4730,7 @@ def create_runner_app(
-         _session_workspace_cache.pop(session_id, None)
+@@ -5313,6 +5341,7 @@ def create_runner_app(
          _session_snapshot_cache.pop(session_id, None)
+         _turn_automation_delegation.pop(session_id, None)
          _session_snapshot_locks.pop(session_id, None)
 +        _session_telemetry_local_attributes.pop(session_id, None)
          _session_init_envelopes.pop(session_id, None)
          _session_reasoning_effort.pop(session_id, None)
          _session_spec_locks.pop(session_id, None)
-@@ -7014,6 +7043,8 @@ def create_runner_app(
+@@ -7998,6 +8027,8 @@ def create_runner_app(
          _authorized_shell = msg_body.get("authorized_native_shell_command")
          if isinstance(_authorized_shell, str):
              harness_body["authorized_native_shell_command"] = _authorized_shell
@@ -392,10 +392,10 @@ index 0000000000000000000000000000000000000000..d37407d32bb090281df31cae76fc82fd
 +        branch = await asyncio.to_thread(git_branch, workspace)
 +    return session_metadata_attributes(session, project_name=project_name, git_branch=branch)
 diff --git a/omnigent/runtime/harnesses/_executor_adapter.py b/omnigent/runtime/harnesses/_executor_adapter.py
-index 30581e5696356116a1e9276a9b759e5c50e737cb..e29b88129e99a951c041139b0e1946f10aa93056 100644
+index 141c0233c227ae8c4dfd4a9c610c8552001674a1..b9896d506fb18f7d754d73bdf06bea35c3ad6c93 100644
 --- a/omnigent/runtime/harnesses/_executor_adapter.py
 +++ b/omnigent/runtime/harnesses/_executor_adapter.py
-@@ -358,6 +358,7 @@ class ExecutorAdapter(HarnessApp):
+@@ -371,6 +371,7 @@ class ExecutorAdapter(HarnessApp):
          from omnigent.runtime.telemetry import (
              current_session_id,
              reset_active_skill,
@@ -403,7 +403,7 @@ index 30581e5696356116a1e9276a9b759e5c50e737cb..e29b88129e99a951c041139b0e1946f1
              session_scope,
              set_active_skill,
          )
-@@ -395,6 +396,7 @@ class ExecutorAdapter(HarnessApp):
+@@ -408,6 +409,7 @@ class ExecutorAdapter(HarnessApp):
                      _logger.debug("trace_context_for_response unavailable", exc_info=True)
              with (
                  session_scope(turn_session_id),
@@ -412,7 +412,7 @@ index 30581e5696356116a1e9276a9b759e5c50e737cb..e29b88129e99a951c041139b0e1946f1
                  trace_cm,
                  input_delivery_scope(input_identity, response_id=ctx.response_id),
 diff --git a/omnigent/runtime/telemetry.py b/omnigent/runtime/telemetry.py
-index c7339fbd9068e218fad7942949d53085826ca724..a78794f0e433f980e1874d610dfb9e0a9a7d9633 100644
+index 3b4faa45bd1cdbabdafd94f4b513ba3422d039f2..eaa49493dc60fab2aaebb08907129ce40ac88cb5 100644
 --- a/omnigent/runtime/telemetry.py
 +++ b/omnigent/runtime/telemetry.py
 @@ -70,6 +70,12 @@ _session_id_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -428,7 +428,7 @@ index c7339fbd9068e218fad7942949d53085826ca724..a78794f0e433f980e1874d610dfb9e0a
  # Skill active in the current turn; stamped on every span as `omnigent.skill.active`.
  _active_skill_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
      "omnigent_active_skill", default=None
-@@ -355,6 +361,27 @@ def session_scope(session_id: str | None) -> Iterator[None]:
+@@ -399,6 +405,27 @@ def session_scope(session_id: str | None) -> Iterator[None]:
          _session_id_var.reset(token)
  
  
@@ -456,7 +456,7 @@ index c7339fbd9068e218fad7942949d53085826ca724..a78794f0e433f980e1874d610dfb9e0a
  def set_active_skill(skill_name: str) -> contextvars.Token[str | None]:
      """
      Bind *skill_name* as the active skill; spans started until reset carry
-@@ -371,13 +398,12 @@ def reset_active_skill(token: contextvars.Token[str | None]) -> None:
+@@ -415,13 +442,12 @@ def reset_active_skill(token: contextvars.Token[str | None]) -> None:
      _active_skill_var.reset(token)
  
  
@@ -474,7 +474,7 @@ index c7339fbd9068e218fad7942949d53085826ca724..a78794f0e433f980e1874d610dfb9e0a
      :returns: A ``SpanProcessor`` instance.
      """
      from opentelemetry.sdk.trace import SpanProcessor
-@@ -385,15 +411,32 @@ def make_span_attribute_processor(attribute_key: str, get_value: Callable[[], st
+@@ -429,15 +455,32 @@ def make_span_attribute_processor(attribute_key: str, get_value: Callable[[], st
      class _AttributeSpanProcessor(SpanProcessor):
          def on_start(self, span: Any, parent_context: Any = None) -> None:
              try:
@@ -510,7 +510,7 @@ index c7339fbd9068e218fad7942949d53085826ca724..a78794f0e433f980e1874d610dfb9e0a
  def _make_session_id_processor() -> Any:
      """Span processor stamping ``session.id`` from :data:`_session_id_var`."""
      return make_span_attribute_processor("session.id", _session_id_var.get)
-@@ -421,6 +464,11 @@ def _make_runner_id_processor() -> Any:
+@@ -465,6 +508,11 @@ def _make_runner_id_processor() -> Any:
      return make_span_attribute_processor("omnigent.runner.id", current_runner_id)
  
  
@@ -522,7 +522,7 @@ index c7339fbd9068e218fad7942949d53085826ca724..a78794f0e433f980e1874d610dfb9e0a
  def _make_active_skill_processor() -> Any:
      """Span processor stamping ``omnigent.skill.active`` from :data:`_active_skill_var`."""
      return make_span_attribute_processor("omnigent.skill.active", _active_skill_var.get)
-@@ -1146,6 +1194,7 @@ def _init_otel_traces(endpoint: str) -> None:
+@@ -1190,6 +1238,7 @@ def _init_otel_traces(endpoint: str) -> None:
              # Enrich every span with session.id from the active context (set via
              # session_scope at the request hook / executor turn / forwarder).
              provider.add_span_processor(_make_session_id_processor())
@@ -531,10 +531,10 @@ index c7339fbd9068e218fad7942949d53085826ca724..a78794f0e433f980e1874d610dfb9e0a
              provider.add_span_processor(_make_active_skill_processor())
              # Attribute every span to its runner, and to the acting user when
 diff --git a/omnigent/server/schemas.py b/omnigent/server/schemas.py
-index deb136b746ec6af60999e265bad23815f40938dc..c6fc08bdc936e4b57ced975c0788017a222b9cfd 100644
+index 3d7daaaef362f79ec5a03e233c01ad468b629e41..26365294fccf87607bd0ed19cb547b1464e2a350 100644
 --- a/omnigent/server/schemas.py
 +++ b/omnigent/server/schemas.py
-@@ -1327,6 +1327,9 @@ class CreateResponseRequest(BaseModel):
+@@ -1363,6 +1363,9 @@ class CreateResponseRequest(BaseModel):
      model_override: str | None = None
      # Compaction strategy objects, e.g. [{"type": "compaction", ...}]
      context_management: list[dict[str, Any]] | None = None
@@ -545,10 +545,10 @@ index deb136b746ec6af60999e265bad23815f40938dc..c6fc08bdc936e4b57ced975c0788017a
      # Typed loosely because we only need to accept and discard them.
      temperature: float | None = None
 diff --git a/tests/runner/test_app_sessions_native_workflow_messages.py b/tests/runner/test_app_sessions_native_workflow_messages.py
-index 407a79d21b2b1e5e7f3dd7c97310dd8cc14b5aa7..3cde2304765206d3be4667464ae796318ad4fbf1 100644
+index 79312d3ce745573b998f4a70be52ce87a2f7009b..ef372acc6c5f92fbf68e474c492dc173916f9ad7 100644
 --- a/tests/runner/test_app_sessions_native_workflow_messages.py
 +++ b/tests/runner/test_app_sessions_native_workflow_messages.py
-@@ -1249,6 +1249,67 @@ async def test_forwarded_model_override_reaches_the_harness() -> None:
+@@ -1354,6 +1354,67 @@ async def test_forwarded_model_override_reaches_the_harness() -> None:
      )
  
  
@@ -870,7 +870,7 @@ index e72b095eb053e57e93385ea6ee90d9dfc9fe7b0b..9da25e062fc00a16242845442cbe498f
  
  
 diff --git a/tests/runtime/test_telemetry.py b/tests/runtime/test_telemetry.py
-index 3d8fc7e40ac91c51b56b41fbec471e19aee8ef5d..b0ba93fe0ea5d59cfcd5a23ef9027e0bca042139 100644
+index 4049c5a6ddc63b09e677b505447c840169944521..e4daf13ffb79c97d531296f4e0e45428ddfffec9 100644
 --- a/tests/runtime/test_telemetry.py
 +++ b/tests/runtime/test_telemetry.py
 @@ -1127,6 +1127,44 @@ def test_fastapi_server_span_carries_enduser_id_when_opted_in(

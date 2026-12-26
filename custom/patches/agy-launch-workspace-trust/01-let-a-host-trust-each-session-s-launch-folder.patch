@@ -27,19 +27,19 @@ Not upstream yet: proposed from fix/agy-launch-workspace-trust; drop this copy o
 
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- docs/native-agy-gateways.md                   |  27 +++
- .../harnesses/antigravity_native/bridge.py    | 206 ++++++++++++------
+ docs/native-agy-gateways.md                   |  27 ++++
+ .../harnesses/antigravity_native/bridge.py    |  86 +++++++++--
  omnigent/harnesses/antigravity_native/main.py |   1 +
  omnigent/runner/native/orchestration.py       |   1 +
  ...t_antigravity_native_isolated_hooks_e2e.py |   2 +-
- .../test_antigravity_native_bridge.py         | 153 +++++++++++--
- 6 files changed, 307 insertions(+), 83 deletions(-)
+ .../test_antigravity_native_bridge.py         | 144 +++++++++++++++---
+ 6 files changed, 227 insertions(+), 34 deletions(-)
 
 diff --git a/docs/native-agy-gateways.md b/docs/native-agy-gateways.md
-index fa90043d8eed36479ba86a0431a35977d5d490f8..4ec33f67ced4372f6cf5be4cdd4b3f31b805b85b 100644
+index 124bf28e9102d5688749d441877b9dc98d3d0c93..36541069f167f85ede4c23d31dcf4e736014e101 100644
 --- a/docs/native-agy-gateways.md
 +++ b/docs/native-agy-gateways.md
-@@ -216,6 +216,33 @@ switching to an ambient gateway. Otherwise the `GEMINI_API_KEY` /
+@@ -223,6 +223,33 @@ switching to an ambient gateway. Otherwise the `GEMINI_API_KEY` /
  `GOOGLE_GEMINI_BASE_URL` environment pair is used. Without an API key, agy keeps
  its existing OAuth/ADC behavior. Claude, Codex, and Pi defaults remain separate.
  
@@ -49,12 +49,12 @@ index fa90043d8eed36479ba86a0431a35977d5d490f8..4ec33f67ced4372f6cf5be4cdd4b3f31
 +seeded from `~/.gemini/antigravity-cli/`. Omnigent marks agy's first-run setup
 +complete in that folder, so the setup wizard does not open.
 +
-+agy also asks whether to trust the folder a session starts in. The answer is
-+saved in that session's config folder only, so a session in a new folder, worktree
-+or sandbox asks again. The prompt shows in the session's Terminal tab, and
-+messages sent from the web UI fail until it is answered. Folders listed in
-+`trustedWorkspaces` in your own `~/.gemini/antigravity-cli/settings.json` are
-+trusted in every session.
++agy also asks whether to trust the folder a session starts in. Omnigent remembers
++a yes for later sessions in that folder on this host, but a session in a new
++folder, worktree or sandbox asks again. The prompt shows in the session's Terminal
++tab, and messages sent from the web UI wait or fail until it is answered. Folders
++listed in `trustedWorkspaces` in your own `~/.gemini/antigravity-cli/settings.json`
++are trusted in every session.
 +
 +A host whose sessions start in folders nobody has approved, such as fresh
 +worktrees or managed sandboxes, can trust each session's launch folder instead.
@@ -74,10 +74,10 @@ index fa90043d8eed36479ba86a0431a35977d5d490f8..4ec33f67ced4372f6cf5be4cdd4b3f31
  
  OpenAI Responses support is a separate feature, not another URL spelling for
 diff --git a/omnigent/harnesses/antigravity_native/bridge.py b/omnigent/harnesses/antigravity_native/bridge.py
-index 69be61e9c413bee44aceb4cc9ceca5e098fafff9..e7ab498388dafb3a63aee0ed80cf992a70c3ccfd 100644
+index 0704e88e8b00a0141d130ac78f2ac9429d0e4226..8b8e9ed5f667112c42c7b40b3b139169243edb11 100644
 --- a/omnigent/harnesses/antigravity_native/bridge.py
 +++ b/omnigent/harnesses/antigravity_native/bridge.py
-@@ -637,6 +637,8 @@ def _load_user_mcp_servers(real_home: Path) -> dict[str, object]:
+@@ -653,6 +653,8 @@ def _load_user_mcp_servers(real_home: Path) -> dict[str, object]:
  
  def seed_isolated_agy_home(
      bridge_dir: Path,
@@ -86,7 +86,7 @@ index 69be61e9c413bee44aceb4cc9ceca5e098fafff9..e7ab498388dafb3a63aee0ed80cf992a
  ) -> dict[str, str]:
      """Seed the per-session isolated agy Gemini dir and return env overrides.
  
-@@ -653,8 +655,13 @@ def seed_isolated_agy_home(
+@@ -671,8 +673,13 @@ def seed_isolated_agy_home(
      the user's real ``~/.gemini`` (the footgun this whole design avoids).
  
      :param bridge_dir: Native Antigravity bridge directory.
@@ -100,7 +100,7 @@ index 69be61e9c413bee44aceb4cc9ceca5e098fafff9..e7ab498388dafb3a63aee0ed80cf992a
      """
      real_home = Path.home()
      iso_gemini = agy_gemini_dir(bridge_dir)
-@@ -687,9 +694,65 @@ def seed_isolated_agy_home(
+@@ -707,9 +714,64 @@ def seed_isolated_agy_home(
      _seed_isolated_agy_rules(real_home, iso_gemini)
      _seed_isolated_agy_hooks(real_home, iso_gemini)
  
@@ -143,170 +143,29 @@ index 69be61e9c413bee44aceb4cc9ceca5e098fafff9..e7ab498388dafb3a63aee0ed80cf992a
 +    :param bridge_dir: The session-owned bridge directory.
 +    :param workspace: The folder the session launches in.
 +    """
-+    loaded = _load_isolated_agy_settings(bridge_dir, "trusted workspaces")
++    loaded = _load_isolated_agy_settings(bridge_dir)
 +    if loaded is None:
 +        return
 +    settings_path, data = loaded
-+    existing = data.get("trustedWorkspaces")
-+    if existing is not None and not isinstance(existing, list):
-+        _logger.warning(
-+            "agy settings.json trustedWorkspaces at %s is not a list; leaving untouched",
-+            settings_path,
-+        )
-+        return
-+    trusted = list(existing or [])
++    trusted = _trusted_workspaces_of(data, settings_path)
 +    workspace_key = str(workspace.resolve())
-+    if workspace_key in trusted:
++    if trusted is None or workspace_key in trusted:
 +        return
-+    trusted.append(workspace_key)
-+    data["trustedWorkspaces"] = trusted
-+    _write_isolated_agy_settings(settings_path, data, "trust the launch folder")
++    data[_TRUSTED_WORKSPACES_KEY] = [*trusted, workspace_key]
++    try:
++        _write_private_json(settings_path, data)
++    except OSError:
++        _logger.warning(
++            "Could not write agy settings.json at %s to trust the launch folder",
++            settings_path,
++            exc_info=True,
++        )
 +
 +
  def _seed_isolated_agy_settings(real_home: Path, iso_gemini: Path) -> None:
      """Seed the user's real ``settings.json`` as the base of the isolated one.
  
-@@ -719,43 +782,10 @@ def _seed_isolated_agy_mcp_permissions(bridge_dir: Path) -> None:
- 
-     :param bridge_dir: The session-owned bridge directory.
-     """
--    iso_gemini = agy_gemini_dir(bridge_dir)
--    settings_path = iso_gemini / "antigravity-cli" / "settings.json"
--    try:
--        contained = iso_gemini.resolve().is_relative_to(bridge_dir.resolve()) and (
--            settings_path.parent.resolve().is_relative_to(iso_gemini.resolve())
--        )
--    except (OSError, RuntimeError):
--        contained = False
--    if not contained:
--        _logger.warning("Skipping agy relay permissions outside the isolated session")
-+    loaded = _load_isolated_agy_settings(bridge_dir, "permissions")
-+    if loaded is None:
-         return
--    data: dict[str, object] = {}
--    if settings_path.is_file():
--        try:
--            raw = settings_path.read_text(encoding="utf-8")
--        except (OSError, ValueError):
--            _logger.warning(
--                "Could not read agy settings.json at %s; leaving permissions untouched",
--                settings_path,
--            )
--            return
--        if raw.strip():
--            try:
--                loaded = json.loads(raw)
--            except ValueError:
--                _logger.warning(
--                    "Could not parse agy settings.json at %s; leaving permissions untouched",
--                    settings_path,
--                )
--                return
--            if not isinstance(loaded, dict):
--                _logger.warning(
--                    "agy settings.json at %s is not a JSON object; leaving permissions untouched",
--                    settings_path,
--                )
--                return
--            data = loaded
-+    settings_path, data = loaded
- 
-     raw_perms = data.get("permissions")
-     if raw_perms is None:
-@@ -787,6 +817,75 @@ def _seed_isolated_agy_mcp_permissions(bridge_dir: Path) -> None:
-     perms["allow"] = allow
-     data["permissions"] = perms
- 
-+    _write_isolated_agy_settings(settings_path, data, "allow Omnigent MCP tools")
-+
-+
-+_AGY_ONBOARDING_COMPLETION_FLAGS = (
-+    "consumerOnboardingComplete",
-+    "enterpriseOnboardingComplete",
-+    "onboardingComplete",
-+)
-+
-+
-+def _load_isolated_agy_settings(
-+    bridge_dir: Path, subject: str
-+) -> tuple[Path, dict[str, object]] | None:
-+    """Read the isolated ``settings.json`` for a merge, refusing unsafe targets.
-+
-+    :param bridge_dir: The session-owned bridge directory.
-+    :param subject: What the caller merges, for log messages, e.g. ``"permissions"``.
-+    :returns: The settings path and its object (empty when absent or blank), or
-+        ``None`` when the path escapes the session or the file is unreadable,
-+        malformed or not an object, so the caller leaves it untouched.
-+    """
-+    iso_gemini = agy_gemini_dir(bridge_dir)
-+    settings_path = iso_gemini / "antigravity-cli" / "settings.json"
-+    try:
-+        contained = iso_gemini.resolve().is_relative_to(bridge_dir.resolve()) and (
-+            settings_path.parent.resolve().is_relative_to(iso_gemini.resolve())
-+        )
-+    except (OSError, RuntimeError):
-+        contained = False
-+    if not contained:
-+        _logger.warning("Skipping agy %s outside the isolated session", subject)
-+        return None
-+    if not settings_path.is_file():
-+        return settings_path, {}
-+    try:
-+        raw = settings_path.read_text(encoding="utf-8")
-+    except (OSError, ValueError):
-+        _logger.warning(
-+            "Could not read agy settings.json at %s; leaving %s untouched", settings_path, subject
-+        )
-+        return None
-+    if not raw.strip():
-+        return settings_path, {}
-+    try:
-+        loaded = json.loads(raw)
-+    except ValueError:
-+        _logger.warning(
-+            "Could not parse agy settings.json at %s; leaving %s untouched", settings_path, subject
-+        )
-+        return None
-+    if not isinstance(loaded, dict):
-+        _logger.warning(
-+            "agy settings.json at %s is not a JSON object; leaving %s untouched",
-+            settings_path,
-+            subject,
-+        )
-+        return None
-+    return settings_path, loaded
-+
-+
-+def _write_isolated_agy_settings(
-+    settings_path: Path, data: dict[str, object], action: str
-+) -> None:
-+    """Atomically write the isolated ``settings.json`` with owner-only permissions.
-+
-+    :param settings_path: The isolated settings file.
-+    :param data: The full settings object to write.
-+    :param action: What the write does, for the failure log, e.g. ``"allow Omnigent MCP tools"``.
-+    """
-     try:
-         settings_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-         fd, tmp_name = tempfile.mkstemp(prefix="settings.json.", dir=str(settings_path.parent))
-@@ -804,36 +903,21 @@ def _seed_isolated_agy_mcp_permissions(bridge_dir: Path) -> None:
-                     os.unlink(tmp_name)
-     except OSError:
-         _logger.warning(
--            "Could not write agy settings.json at %s to allow Omnigent MCP tools",
--            settings_path,
--            exc_info=True,
-+            "Could not write agy settings.json at %s to %s", settings_path, action, exc_info=True
-         )
- 
- 
--_AGY_ONBOARDING_COMPLETION_FLAGS = (
--    "consumerOnboardingComplete",
--    "enterpriseOnboardingComplete",
--    "onboardingComplete",
--)
--
--
+@@ -1292,20 +1354,14 @@ _AGY_ONBOARDING_COMPLETION_FLAGS = (
  def _seed_isolated_agy_onboarding_marker(real_home: Path, iso_gemini: Path) -> None:
      """Seed the onboarding-complete marker so the first-run wizard never blocks.
  
@@ -335,7 +194,7 @@ index 69be61e9c413bee44aceb4cc9ceca5e098fafff9..e7ab498388dafb3a63aee0ed80cf992a
  
      :param real_home: The user's real home directory.
      :param iso_gemini: The bridge-owned ``--gemini_dir`` being seeded.
-@@ -846,7 +930,7 @@ def _seed_isolated_agy_onboarding_marker(real_home: Path, iso_gemini: Path) -> N
+@@ -1318,7 +1374,7 @@ def _seed_isolated_agy_onboarding_marker(real_home: Path, iso_gemini: Path) -> N
      except (OSError, ValueError, RecursionError):
          raw, loaded = b"", None
      existing = loaded if isinstance(loaded, dict) else {}
@@ -345,10 +204,10 @@ index 69be61e9c413bee44aceb4cc9ceca5e098fafff9..e7ab498388dafb3a63aee0ed80cf992a
          raw = (json.dumps(completed, sort_keys=True) + "\n").encode()
      with contextlib.suppress(OSError):
 diff --git a/omnigent/harnesses/antigravity_native/main.py b/omnigent/harnesses/antigravity_native/main.py
-index d02dd5420307974ca6db937da38c2b843320c46c..3316d2d97878be19b56a03db945fc520456f05bd 100644
+index 171537376af9ae994b3ee1e65569ddcbe334ae73..2745b9b99a6716a67f60855c905742df0dbd4643 100644
 --- a/omnigent/harnesses/antigravity_native/main.py
 +++ b/omnigent/harnesses/antigravity_native/main.py
-@@ -1191,6 +1191,7 @@ async def _launch_and_record(
+@@ -1199,6 +1199,7 @@ async def _launch_and_record(
          **await asyncio.to_thread(
              seed_isolated_agy_home,
              bridge_dir,
@@ -357,10 +216,10 @@ index d02dd5420307974ca6db937da38c2b843320c46c..3316d2d97878be19b56a03db945fc520
      }
      await _write_cli_startup_instructions(client, session_id, bridge_dir)
 diff --git a/omnigent/runner/native/orchestration.py b/omnigent/runner/native/orchestration.py
-index c4b06dd1eb4f660c107f2d9f07188605e8b257e9..ad625e6abde0beebf130f95ac1e887cae7d76555 100644
+index ff79c6808d91817f6a6d3f964f968ca210a0a265..8227dbe6c6ff1d71fb9c004dfd14be4fb992f81c 100644
 --- a/omnigent/runner/native/orchestration.py
 +++ b/omnigent/runner/native/orchestration.py
-@@ -7690,6 +7690,7 @@ async def _auto_create_antigravity_terminal(
+@@ -8010,6 +8010,7 @@ async def _auto_create_antigravity_terminal(
          **await asyncio.to_thread(
              seed_isolated_agy_home,
              bridge_dir,
@@ -382,10 +241,10 @@ index 32b05667529880d24e058064d4789221e556c1d4..5abaac2c771c0ce9716bb501fe5d998c
  
      assert (iso_gemini / "config" / "mcp_config.json").is_file(), (
 diff --git a/tests/harnesses/antigravity_native/test_antigravity_native_bridge.py b/tests/harnesses/antigravity_native/test_antigravity_native_bridge.py
-index cf795f4caf6aa0246a6746c5045508c11b2a59ee..d346082af190419dc9bed788e6f5e9d00fb47b9f 100644
+index 48358f9bda6ad9dd35645b7ed16facaa59b2cdb3..d090e2955d2188bc8ac5457ca4d3a35917dab9b2 100644
 --- a/tests/harnesses/antigravity_native/test_antigravity_native_bridge.py
 +++ b/tests/harnesses/antigravity_native/test_antigravity_native_bridge.py
-@@ -1949,6 +1949,108 @@ def test_seed_isolated_agy_home_preserves_existing_isolated_trust(
+@@ -3614,6 +3614,108 @@ def test_seed_isolated_agy_home_preserves_existing_isolated_trust(
      }
  
  
@@ -494,32 +353,15 @@ index cf795f4caf6aa0246a6746c5045508c11b2a59ee..d346082af190419dc9bed788e6f5e9d0
  def test_seed_isolated_agy_home_copies_real_settings_as_base(
      tmp_path: Path, monkeypatch: pytest.MonkeyPatch
  ) -> None:
-@@ -2081,9 +2183,10 @@ def test_relay_permissions_preserve_settings_and_remove_temporary_files_after_io
-     assert list(settings.parent.iterdir()) == [settings]
+@@ -4180,6 +4282,7 @@ def test_settings_seeders_leave_settings_outside_the_bridge_unchanged(
  
- 
-+@pytest.mark.parametrize("writer", ["relay-permissions", "workspace-trust"])
- @pytest.mark.parametrize("escaped_parent", ["gemini", "cli"])
--def test_relay_permissions_leave_settings_outside_the_bridge_unchanged(
--    tmp_path: Path, escaped_parent: str
-+def test_settings_writers_leave_settings_outside_the_bridge_unchanged(
-+    tmp_path: Path, escaped_parent: str, writer: str
- ) -> None:
-     bridge_dir = tmp_path / "bridge"
-     gemini_dir = agy_gemini_dir(bridge_dir)
-@@ -2098,7 +2201,10 @@ def test_relay_permissions_leave_settings_outside_the_bridge_unchanged(
-     linked.parent.mkdir(parents=True)
-     linked.symlink_to(outside, target_is_directory=True)
- 
--    _mod._seed_isolated_agy_mcp_permissions(bridge_dir)
-+    if writer == "relay-permissions":
-+        _mod._seed_isolated_agy_mcp_permissions(bridge_dir)
-+    else:
-+        _mod._seed_isolated_agy_workspace_trust(bridge_dir, tmp_path)
+     _mod._seed_isolated_agy_mcp_permissions(bridge_dir)
+     _mod._seed_isolated_agy_trusted_workspaces(bridge_dir, real_home)
++    _mod._seed_isolated_agy_workspace_trust(bridge_dir, tmp_path)
  
      assert settings.read_bytes() == original
      assert list(settings.parent.iterdir()) == [settings]
-@@ -2165,28 +2271,12 @@ def test_seed_isolated_agy_home_leaves_malformed_settings_untouched(
+@@ -4246,28 +4349,12 @@ def test_seed_isolated_agy_home_leaves_malformed_settings_untouched(
              },
              id="enterprise",
          ),
@@ -549,7 +391,7 @@ index cf795f4caf6aa0246a6746c5045508c11b2a59ee..d346082af190419dc9bed788e6f5e9d0
  
      The real marker carries auth-flow state the synthetic one lacks
      (``enterpriseOnboardingComplete``, ``previousAuthMethod``); without it an
-@@ -2224,6 +2314,27 @@ def test_seed_isolated_agy_home_prefers_real_onboarding_marker(
+@@ -4305,6 +4392,27 @@ def test_seed_isolated_agy_home_prefers_real_onboarding_marker(
              True,
              id="all-flags-false",
          ),
@@ -577,7 +419,7 @@ index cf795f4caf6aa0246a6746c5045508c11b2a59ee..d346082af190419dc9bed788e6f5e9d0
          pytest.param("{}", {}, True, id="empty-object"),
          pytest.param("[]", {}, True, id="non-object"),
          pytest.param("[" * 10_000, {}, True, id="excessive-nesting"),
-@@ -2243,7 +2354,7 @@ def test_seed_isolated_agy_home_completes_unfinished_real_onboarding_marker(
+@@ -4324,7 +4432,7 @@ def test_seed_isolated_agy_home_completes_unfinished_real_onboarding_marker(
      preserved: dict[str, object],
      readable: bool,
  ) -> None:

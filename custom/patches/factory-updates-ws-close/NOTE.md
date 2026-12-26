@@ -1,7 +1,7 @@
 # factory-updates-ws-close
 
 Needs: none
-Covers: 7c6dcc93097818c3
+Covers: be7cc8750267fd98
 
 When a client drops the Factory updates websocket, the server closes it
 without logging a `WebSocketDisconnect` traceback.

@@ -48,18 +48,18 @@ Docs: none (fix)
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- .../chat/Transcript.follow.test.tsx           | 270 ++++++---
- .../chat/Transcript.position.test.tsx         | 436 ++++++++++++++
- web/src/components/chat/Transcript.tsx        | 532 +++++++++---------
+ .../chat/Transcript.follow.test.tsx           | 274 ++++++---
+ .../chat/Transcript.position.test.tsx         | 449 +++++++++++++++
+ web/src/components/chat/Transcript.tsx        | 536 +++++++++---------
  .../chat/Transcript.virtualList.test.tsx      | 389 +------------
  .../chat/Transcript.windowing.test.tsx        |   8 +-
  .../chat/testing/transcriptHarness.tsx        | 128 +++++
- 6 files changed, 1042 insertions(+), 721 deletions(-)
+ 6 files changed, 1060 insertions(+), 724 deletions(-)
  create mode 100644 web/src/components/chat/Transcript.position.test.tsx
  create mode 100644 web/src/components/chat/testing/transcriptHarness.tsx
 
 diff --git a/web/src/components/chat/Transcript.follow.test.tsx b/web/src/components/chat/Transcript.follow.test.tsx
-index b85fc359d9712945eb07f528e3db0b020ac5cb01..7a09fc1b413021d9738e8b4007a8aec244df1996 100644
+index b85fc359d9712945eb07f528e3db0b020ac5cb01..d1866de21b26cb915ee2b5ada7783dfe1e68e253 100644
 --- a/web/src/components/chat/Transcript.follow.test.tsx
 +++ b/web/src/components/chat/Transcript.follow.test.tsx
 @@ -2,17 +2,17 @@
@@ -200,7 +200,18 @@ index b85fc359d9712945eb07f528e3db0b020ac5cb01..7a09fc1b413021d9738e8b4007a8aec2
  
  /** Momentum frames after the finger lifted: the pane moves up by each step, with no input. */
  async function momentum(h: ScrollHarness, steps: number[]) {
-@@ -272,3 +227,178 @@ it("follows a row whose height alternates at the end with at most one write a fr
+@@ -230,7 +185,9 @@ it("keeps a reader who escaped during a jump where they went", async () => {
+   await frames(h, 2);
+   // The reader takes over mid-jump.
+   h.wheel(-2_000);
+-  await frames(h);
++  // The rows it lands on measure over two frames: with two rows of overscan, the
++  // first frame's sizes bring one more row in above, which is observed in the next.
++  await frames(h, 2);
+   const top = h.pane().scrollTop;
+   await settle(h);
+   expect(follow().following).toBe(false);
+@@ -272,3 +229,178 @@ it("follows a row whose height alternates at the end with at most one write a fr
    await frames(h, 60);
    expect(h.writes()).toHaveLength(settled);
  });
@@ -381,10 +392,10 @@ index b85fc359d9712945eb07f528e3db0b020ac5cb01..7a09fc1b413021d9738e8b4007a8aec2
 +});
 diff --git a/web/src/components/chat/Transcript.position.test.tsx b/web/src/components/chat/Transcript.position.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..eb0db7004b54506e2da8f54fd43b7f3cd7a641af
+index 0000000000000000000000000000000000000000..c5cca8e05eb83415b88c7900ec210820b39228cc
 --- /dev/null
 +++ b/web/src/components/chat/Transcript.position.test.tsx
-@@ -0,0 +1,436 @@
+@@ -0,0 +1,449 @@
 +// The reader's place in the transcript on real TanStack Virtual core, over the
 +// scroll harness: history pages, the header above the rows, renames, restores
 +// and re-measures keep the row the reader is reading within a pixel.
@@ -460,6 +471,15 @@ index 0000000000000000000000000000000000000000..eb0db7004b54506e2da8f54fd43b7f3c
 +async function readerAt(m: MountedTranscript, top: number) {
 +  m.h.wheel(top - m.h.pane().scrollTop);
 +  await m.settle();
++}
++
++/** Scroll through every row once, so offsets are real heights rather than estimates. */
++async function measureEveryRow(m: MountedTranscript) {
++  while (m.h.pane().scrollTop > 0) {
++    m.h.wheel(-VIEWPORT);
++    // oxlint-disable-next-line no-await-in-loop -- one step after another
++    await m.settle();
++  }
 +}
 +
 +const many = (prefix: string, count: number) =>
@@ -655,6 +675,7 @@ index 0000000000000000000000000000000000000000..eb0db7004b54506e2da8f54fd43b7f3c
 +    for (let index = 0; index < 2; index++) heights[`user:older-${index}`] = rowHeight;
 +    const m = await mount({ bubbles: rows }, heights);
 +    const home = m.view();
++    await measureEveryRow(m);
 +    // The reader leaves the conversation 10px into the second row.
 +    await readerAt(m, 94 + 16 + 200 + 16 + 10);
 +    const before = m.h.viewportTop("user:row-0");
@@ -689,12 +710,13 @@ index 0000000000000000000000000000000000000000..eb0db7004b54506e2da8f54fd43b7f3c
 +it("corrects a re-measure above the reader with one exact write", async () => {
 +  const rows = many("row", 20);
 +  const m = await mount({ bubbles: rows }, { header: 40, ...heightsOf(rows, 140) });
++  await measureEveryRow(m);
 +  await readerAt(m, 1_200);
 +  const key = "user:row-10";
 +  const before = m.h.viewportTop(key);
 +  m.h.clearWrites();
 +  // A row above the reader is re-measured 40px shorter.
-+  m.sizes.set("user:row-3", 100);
++  m.sizes.set("user:row-6", 100);
 +  await m.settle();
 +  expect(m.h.writes()).toHaveLength(1);
 +  expect(Math.abs(m.h.viewportTop(key) - before)).toBeLessThanOrEqual(1);
@@ -703,10 +725,11 @@ index 0000000000000000000000000000000000000000..eb0db7004b54506e2da8f54fd43b7f3c
 +it("leaves the reader's view alone when a row below it changes height", async () => {
 +  const rows = many("row", 20);
 +  const m = await mount({ bubbles: rows }, { header: 40, ...heightsOf(rows, 140) });
++  await measureEveryRow(m);
 +  await readerAt(m, 1_200);
 +  const before = m.h.viewportTop("user:row-8");
 +  m.h.clearWrites();
-+  m.sizes.set("user:row-15", 400);
++  m.sizes.set("user:row-12", 400);
 +  await m.settle();
 +  expect(m.h.writes()).toEqual([]);
 +  expect(m.h.viewportTop("user:row-8")).toBe(before);
@@ -720,6 +743,7 @@ index 0000000000000000000000000000000000000000..eb0db7004b54506e2da8f54fd43b7f3c
 +    heights[bubbleKey(bubble)] = [40, 900, 120, 0, 600][index % 5]!;
 +  });
 +  const m = await mount({ bubbles: rows }, heights);
++  await measureEveryRow(m);
 +  await readerAt(m, 4_000);
 +  const before = m.h.viewportTop("user:row-19");
 +  m.show({ ...m.view(), bubbles: [...older, ...rows] });
@@ -810,23 +834,23 @@ index 0000000000000000000000000000000000000000..eb0db7004b54506e2da8f54fd43b7f3c
 +});
 +
 +it.each([
-+  ["a mixed batch (above shrinks, below grows)", { "user:row-2": 230, "user:row-14": 400 }],
++  ["a mixed batch (above shrinks, below grows)", { "user:row-2": 230, "user:row-7": 400 }],
 +  ["a zero-net change above", { "user:row-2": 330, "user:row-3": 230 }],
 +])("keeps the reader's row through %s in one frame", async (_name, changes) => {
 +  const rows = many("row", 20);
 +  const m = await mount({ bubbles: rows }, { header: 40, ...heightsOf(rows, 280) });
 +  await readerAt(m, 1_200);
-+  const before = m.h.viewportTop("user:row-9");
++  const before = m.h.viewportTop("user:row-5");
 +  for (const [key, height] of Object.entries(changes)) m.sizes.set(key, height);
 +  await m.settle();
-+  expect(Math.abs(m.h.viewportTop("user:row-9") - before)).toBeLessThanOrEqual(1);
++  expect(Math.abs(m.h.viewportTop("user:row-5") - before)).toBeLessThanOrEqual(1);
 +});
 diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
-index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9efadf95e 100644
+index 2d715a4a26767ff6ac5592f6f8a6b5e1bb9a50bf..3a7c5cdc22e872bf33ddd2aed085332df6242a5a 100644
 --- a/web/src/components/chat/Transcript.tsx
 +++ b/web/src/components/chat/Transcript.tsx
-@@ -7,9 +7,15 @@ import {
-   useMemo,
+@@ -9,9 +9,15 @@ import {
+   useReducer,
    useRef,
    useState,
 +  type ReactNode,
@@ -842,7 +866,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
  import {
    Conversation,
    ConversationContent,
-@@ -34,7 +40,7 @@ import {
+@@ -36,7 +42,7 @@ import {
  } from "@/lib/renderItems";
  import { launchNoteBubble, sendableQueuedHead, useChatStore } from "@/store/chatStore";
  import { hasCommittedUserMessage, shownLaunchNote, useLaunchNoteFor } from "@/store/launchNotes";
@@ -851,7 +875,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
  import { TurnRail, type Turn } from "@/pages/TurnRail";
  import { FloatingBannerStack, StreamBudgetBanner } from "@/components/StreamBudgetBanner";
  import { useSessionTasks } from "@/hooks/useSessionTasks";
-@@ -510,6 +516,16 @@ function TranscriptImpl({
+@@ -521,6 +527,16 @@ function TranscriptImpl({
          </div>
        </ConversationEmptyState>
      ) : null;
@@ -868,7 +892,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
    return (
      <TaskMarkersProvider value={taskMarkers}>
        {/* Task preview pinned above the thread, or in the chat card's own toolbar row when it
-@@ -556,22 +572,25 @@ function TranscriptImpl({
+@@ -567,24 +583,27 @@ function TranscriptImpl({
                scrollElement={scroller?.el ?? null}
                rowCount={display.streamBubbles.length}
              />
@@ -894,18 +918,20 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
                <>
 -                {/* Older pages prepend here while their request is in flight. */}
 -                {display.loadingMoreHistory && <HistoryLoadingIndicator />}
-                 <VirtualBubbleList
-+                  header={
-+                    <>
-+                      {withSessionIdentity(null)}
-+                      {/* Older pages prepend here while their request is in flight. */}
-+                      {display.loadingMoreHistory && <HistoryLoadingIndicator />}
-+                    </>
-+                  }
-                   bubbles={display.streamBubbles}
-                   scrollEl={scroller?.el ?? null}
-                   lastAssistantIndex={lastAssistantIndex}
-@@ -884,7 +903,35 @@ const ROW_GAP_PX = 16;
+                 <FactoryTicketLinksProvider sessionId={display.conversationId}>
+                   <FactoryCardPinsProvider pins={factoryPins}>
+                     <VirtualBubbleList
++                      header={
++                        <>
++                          {withSessionIdentity(null)}
++                          {/* Older pages prepend here while their request is in flight. */}
++                          {display.loadingMoreHistory && <HistoryLoadingIndicator />}
++                        </>
++                      }
+                       bubbles={display.streamBubbles}
+                       scrollEl={scroller?.el ?? null}
+                       lastAssistantIndex={lastAssistantIndex}
+@@ -902,7 +921,35 @@ const ROW_GAP_PX = 16;
   * negative, so -1 turns its end pins off while the reader is away.
   */
  const endThreshold = (open: boolean) => (open ? 1 : -1);
@@ -942,20 +968,21 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
  function bubbleIndexForItem(bubbles: readonly Bubble[], itemId: string): number {
    const index = bubbles.findIndex(
      (bubble) =>
-@@ -937,11 +984,10 @@ export function VirtualBubbleList({
+@@ -955,12 +1002,11 @@ export function VirtualBubbleList({
    showsWorking,
    sessionIdle,
    conversationId,
 -  hasTasks,
 -  loadingMoreHistory,
    disableVirtualization,
+   recoveryDisabled = false,
    messageId,
    onGeometryChange,
 +  header,
  }: {
    bubbles: Bubble[];
    scrollEl: HTMLElement | null;
-@@ -955,6 +1001,8 @@ export function VirtualBubbleList({
+@@ -976,6 +1022,8 @@ export function VirtualBubbleList({
    messageId?: string | null;
    /** Publishes virtualizer-derived geometry up to the rail/spacer. */
    onGeometryChange: (geometry: TranscriptGeometry) => void;
@@ -964,7 +991,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
  }) {
    // Null outside a conversation (tests, previews): nothing follows the end there.
    const follow = useTranscriptScroll()?.follow ?? null;
-@@ -968,6 +1016,8 @@ export function VirtualBubbleList({
+@@ -989,6 +1037,8 @@ export function VirtualBubbleList({
    );
    const actionsPersist = sessionIdle && !followUpQueued;
    const restoringRef = useRef<string | null>(null);
@@ -973,7 +1000,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
    const latestSnapshotRef = useRef<{
      conversationId: string;
      snapshot: TranscriptViewSnapshot;
-@@ -982,72 +1032,29 @@ export function VirtualBubbleList({
+@@ -1003,72 +1053,29 @@ export function VirtualBubbleList({
    );
  
    const wrapperRef = useRef<HTMLDivElement>(null);
@@ -1063,7 +1090,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
      let viewportHeight = scrollEl.clientHeight;
      const observer = new ResizeObserver(() => {
        const nextViewportHeight = scrollEl.clientHeight;
-@@ -1058,18 +1065,18 @@ export function VirtualBubbleList({
+@@ -1079,18 +1086,18 @@ export function VirtualBubbleList({
        viewportHeight = nextViewportHeight;
        measure(true);
      });
@@ -1092,7 +1119,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
    useLayoutEffect(() => {
      if (!scrollEl || disableVirtualization) return;
      scrollEl.setAttribute("data-virtualized-transcript", "");
-@@ -1077,47 +1084,33 @@ export function VirtualBubbleList({
+@@ -1098,47 +1105,33 @@ export function VirtualBubbleList({
    }, [scrollEl, disableVirtualization]);
  
    // True from the render that lands a history prepend until its layout effect
@@ -1150,7 +1177,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
  
    // An assistant bubble is keyed by its first item, so a history page that
    // continues the top turn renames it. Keep rendering it under the key its row
-@@ -1130,25 +1123,12 @@ export function VirtualBubbleList({
+@@ -1151,25 +1144,12 @@ export function VirtualBubbleList({
    );
    const firstBubbleKey =
      firstHistoricalIndex < 0 ? undefined : bubbleKey(bubbles[firstHistoricalIndex]!);
@@ -1177,7 +1204,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
      prependCommitRef.current = true;
      const aliases = rowKeyAliasRef.current;
      const renamed = renamedRowKeysRef.current;
-@@ -1211,6 +1191,40 @@ export function VirtualBubbleList({
+@@ -1232,6 +1212,40 @@ export function VirtualBubbleList({
      [keyTopology],
    );
  
@@ -1218,10 +1245,10 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
    const virtualizer = useVirtualizer({
      enabled: !disableVirtualization,
      count: bubbles.length,
-@@ -1221,21 +1235,37 @@ export function VirtualBubbleList({
-     getItemKey,
-     gap: ROW_GAP_PX,
-     overscan: 6,
+@@ -1244,21 +1258,37 @@ export function VirtualBubbleList({
+     // Each row mounted beyond the viewport is a full markdown render on every session open,
+     // and assistant rows often outgrow the viewport, so two rows each side cover a scroll.
+     overscan: 2,
 -    scrollMargin,
 +    // Chat mode: a change at the top (a history page, the header) keeps the
 +    // row at the reader's offset in place.
@@ -1259,7 +1286,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
  
    // Follow pins go through the virtualizer, so its scroll state stays in step
    // with them, and its own end pins open and close with the follow gate.
-@@ -1243,9 +1273,14 @@ export function VirtualBubbleList({
+@@ -1266,9 +1296,14 @@ export function VirtualBubbleList({
      if (!follow || !scrollEl || disableVirtualization) return;
      return follow.registerVirtualizer({
        scrollToEnd: (onSettled) => virtualizer.scrollToEnd({ onSettled }),
@@ -1277,7 +1304,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
      });
    }, [follow, scrollEl, disableVirtualization, virtualizer]);
  
-@@ -1268,7 +1303,7 @@ export function VirtualBubbleList({
+@@ -1291,7 +1326,7 @@ export function VirtualBubbleList({
      const saved = transcriptViewCache.get(conversationId);
      const targetIndex = messageId ? bubbleIndexForItem(bubbles, messageId) : -1;
      const target = targetIndex < 0 ? undefined : virtualizer.measurementsCache[targetIndex];
@@ -1286,7 +1313,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
      if (target) {
        handoffHasTarget = true;
        handoffOffset = Math.max(
-@@ -1286,16 +1321,11 @@ export function VirtualBubbleList({
+@@ -1309,16 +1344,11 @@ export function VirtualBubbleList({
      virtualizer.scrollOffset = handoffOffset;
    }
  
@@ -1303,7 +1330,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
      if (handoffHasTarget) {
        followRef.current?.detach();
        scrollEl.scrollTop = handoffOffset;
-@@ -1305,21 +1335,21 @@ export function VirtualBubbleList({
+@@ -1328,21 +1358,21 @@ export function VirtualBubbleList({
      }
    }, [conversationId, handoffOffset, handoffHasTarget, messageId, scrollEl, virtualizer]);
  
@@ -1337,7 +1364,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
      },
      [virtualizer],
    );
-@@ -1340,6 +1370,7 @@ export function VirtualBubbleList({
+@@ -1363,6 +1393,7 @@ export function VirtualBubbleList({
    // Virtual row estimates can change while a conversation is hidden; the key
    // lets restoration follow the same bubble as those estimates settle.
    const hasBubbles = bubbles.length > 0;
@@ -1345,7 +1372,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
    useEffect(() => {
      if (!scrollEl || !conversationId || !hasBubbles) return;
      const save = () => {
-@@ -1347,25 +1378,31 @@ export function VirtualBubbleList({
+@@ -1370,25 +1401,31 @@ export function VirtualBubbleList({
        const top = scrollEl.scrollTop;
        const bottom = scrollEl.scrollHeight - scrollEl.clientHeight;
        if (restoringRef.current === conversationId) return;
@@ -1380,7 +1407,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
        const latest = latestSnapshotRef.current;
        if (latest?.conversationId === conversationId) {
          rememberTranscriptView(conversationId, latest.snapshot);
-@@ -1393,12 +1430,14 @@ export function VirtualBubbleList({
+@@ -1416,12 +1453,14 @@ export function VirtualBubbleList({
      };
  
      if (!saved || saved.atBottom) {
@@ -1397,7 +1424,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
        // Runs after sibling layout effects (notably LatestTurnSpacer) but before
        // the browser's next paint.
        queueMicrotask(() => {
-@@ -1406,7 +1445,11 @@ export function VirtualBubbleList({
+@@ -1429,7 +1468,11 @@ export function VirtualBubbleList({
        });
        frame = requestAnimationFrame(() => {
          pinBottom();
@@ -1410,7 +1437,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
        });
        return finish;
      }
-@@ -1421,13 +1464,16 @@ export function VirtualBubbleList({
+@@ -1444,13 +1487,16 @@ export function VirtualBubbleList({
        () => restoringRef.current === conversationId,
        finish,
      );
@@ -1428,7 +1455,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
      };
    }, [conversationId, scrollEl, storeConvId, hasBubbles, messageId, anchorStart]);
  
-@@ -1435,6 +1481,7 @@ export function VirtualBubbleList({
+@@ -1458,6 +1504,7 @@ export function VirtualBubbleList({
      // A task marker can appear twice, so its newest occurrence wins.
      const index = bubbleIndexForItem(bubblesRef.current, itemId);
      if (index < 0) return false;
@@ -1436,7 +1463,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
      followRef.current?.detach();
      virtualizerRef.current.scrollToIndex(index, { align: "center" });
      return true;
-@@ -1461,79 +1508,29 @@ export function VirtualBubbleList({
+@@ -1497,79 +1544,29 @@ export function VirtualBubbleList({
      // eslint-disable-next-line react-hooks/exhaustive-deps
    }, [bubbles, scrollEl, range, totalSize, virtualizer]);
  
@@ -1530,7 +1557,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
  
    // Publish geometry (scroll handle, active turn, range nonce) up to the rail
    // and spacer. rangeNonce bumps on any mounted-range change so a windowed-out
-@@ -1543,63 +1540,76 @@ export function VirtualBubbleList({
+@@ -1579,65 +1576,78 @@ export function VirtualBubbleList({
      onGeometryChange({ scrollToItem, activeTurnId, rangeNonce });
    }, [onGeometryChange, scrollToItem, activeTurnId, rangeNonce]);
  
@@ -1554,6 +1581,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
 -              actionsPersistent={
 -                index === lastMessageIndex && bubble.kind === "assistant" && actionsPersist
 -              }
+-              recoveryDisabled={recoveryDisabled}
 -            />
 -          </div>
 -        ))}
@@ -1569,6 +1597,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
 +                actionsPersistent={
 +                  index === lastMessageIndex && bubble.kind === "assistant" && actionsPersist
 +                }
++                recoveryDisabled={recoveryDisabled}
 +              />
 +            </div>
 +          ))}
@@ -1614,6 +1643,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
 -              actionsPersistent={
 -                item.index === lastMessageIndex && bubble.kind === "assistant" && actionsPersist
 -              }
+-              recoveryDisabled={recoveryDisabled}
 -            />
 -          </div>
 -        );
@@ -1641,6 +1671,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
 +                actionsPersistent={
 +                  item.index === lastMessageIndex && bubble.kind === "assistant" && actionsPersist
 +                }
++                recoveryDisabled={recoveryDisabled}
 +              />
 +            </div>
 +          );
@@ -1650,7 +1681,7 @@ index 32d0008c868b8a0f7ab1463baf58a8a7ead9d0b7..643295fb4dcbccb58f7f21aa56b50bf9
    );
  }
 diff --git a/web/src/components/chat/Transcript.virtualList.test.tsx b/web/src/components/chat/Transcript.virtualList.test.tsx
-index 388633dcf233726022ffa093c6bb316f00887313..27e4b66083b265df0c443dc3159df77d44ef47ee 100644
+index 83c442d4a99029af5a60567147e8ee833be31cb6..52c07fcd35e571cecc631f2144e8a862570e4037 100644
 --- a/web/src/components/chat/Transcript.virtualList.test.tsx
 +++ b/web/src/components/chat/Transcript.virtualList.test.tsx
 @@ -1,17 +1,12 @@
@@ -1673,7 +1704,7 @@ index 388633dcf233726022ffa093c6bb316f00887313..27e4b66083b265df0c443dc3159df77d
  import {
    isNativeFindShortcut,
    type TranscriptGeometry,
-@@ -196,52 +191,6 @@ function actionFooter(button: HTMLElement): HTMLElement {
+@@ -235,52 +230,6 @@ function actionFooter(button: HTMLElement): HTMLElement {
    return button.parentElement!.parentElement!;
  }
  
@@ -1726,7 +1757,7 @@ index 388633dcf233726022ffa093c6bb316f00887313..27e4b66083b265df0c443dc3159df77d
  it("measures rows at their unrounded border-box height", () => {
    const view = render(list(false, document.createElement("div")));
    const row = view.container.querySelector<HTMLElement>('[data-index="0"]')!;
-@@ -475,87 +424,6 @@ it("toggles mobile message actions on tap and shows the latest assistant's actio
+@@ -531,87 +480,6 @@ it("toggles mobile message actions on tap and shows the latest assistant's actio
    }
  });
  
@@ -1814,7 +1845,7 @@ index 388633dcf233726022ffa093c6bb316f00887313..27e4b66083b265df0c443dc3159df77d
  it("keeps a renamed top bubble's row across a history prepend", () => {
    // An assistant bubble is keyed by its first item, so a page that continues
    // the top turn renames it. The row must keep its node: a remount replays the
-@@ -625,256 +493,3 @@ it("keeps a renamed top bubble's row across a history prepend", () => {
+@@ -681,256 +549,3 @@ it("keeps a renamed top bubble's row across a history prepend", () => {
    expect(switchedGetItemKey).not.toBe(prependedGetItemKey);
    expect(switchedGetItemKey(1)).toBe("assistant:assistant-0");
  });
@@ -2072,10 +2103,10 @@ index 388633dcf233726022ffa093c6bb316f00887313..27e4b66083b265df0c443dc3159df77d
 -  }
 -});
 diff --git a/web/src/components/chat/Transcript.windowing.test.tsx b/web/src/components/chat/Transcript.windowing.test.tsx
-index 38e6d42fd583359d5ec0c09e0933f9612db1e228..d78688a40685cbb0738b969142d07d7f93b9f687 100644
+index be7a2b591e639d9e7bdf0062e04a68e07c31b246..0a78e617b5a856be85922bcd0d5e804e882c35d3 100644
 --- a/web/src/components/chat/Transcript.windowing.test.tsx
 +++ b/web/src/components/chat/Transcript.windowing.test.tsx
-@@ -54,11 +54,13 @@ function makeScroller() {
+@@ -54,11 +54,13 @@ function makeScroller(height = rowHeight) {
        get: () => {
          const wrapper = scrollEl.firstElementChild as HTMLElement | null;
          if (!wrapper) return viewport;
@@ -2088,7 +2119,7 @@ index 38e6d42fd583359d5ec0c09e0933f9612db1e228..d78688a40685cbb0738b969142d07d7f
 -            parseFloat(wrapper.style.paddingBottom) +
 +          parseFloat(rows?.style.marginTop || "0") +
 +            parseFloat(wrapper.style.paddingBottom || "0") +
-             count * rowHeight +
+             count * height +
              Math.max(0, count - 1) * gap,
          );
 @@ -158,7 +160,7 @@ function deliverRowSizes() {

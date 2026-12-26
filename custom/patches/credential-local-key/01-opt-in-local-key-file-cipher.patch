@@ -55,10 +55,10 @@ Signed-off-by: Desidero <desidero@gmail.com>
  create mode 100644 tests/server/test_local_cipher.py
 
 diff --git a/designs/CREDENTIAL_STORE.md b/designs/CREDENTIAL_STORE.md
-index 05816fd6993fc2646974158edc5e4c166585ef4f..355c8b3b949b9c1f9d4fa2ec63743108f5a8aba3 100644
+index b8f5f56e0d14d0df93d3818880fe86b253f403fc..a0f9b7be603827ec6ade3ef2b0bbf7fb6bc2cb15 100644
 --- a/designs/CREDENTIAL_STORE.md
 +++ b/designs/CREDENTIAL_STORE.md
-@@ -88,7 +88,9 @@ backend; it reads the **store-level** key `OMNIGENT_CREDENTIAL_KMS_KEY_ID` (id,
+@@ -106,7 +106,9 @@ backend; it reads the **store-level** key `OMNIGENT_CREDENTIAL_KMS_KEY_ID` (id,
  ARN, or `alias/…`) and returns the cipher, or `None` when unset — the store, and
  every integration on it, is then disabled. **There is no non-KMS fallback:** no
  key configured means the feature is off, not that it silently encrypts with a
@@ -69,7 +69,7 @@ index 05816fd6993fc2646974158edc5e4c166585ef4f..355c8b3b949b9c1f9d4fa2ec63743108
  
  The key belongs to the **credential store**, not to any one provider: every
  provider façade shares the one cipher, so connecting an MCP server or Datadog
-@@ -226,6 +228,70 @@ server; the chosen backend's key env var is then required. Leave it unset to
+@@ -242,6 +244,70 @@ server; the chosen backend's key env var is then required. Leave it unset to
  auto-detect the single configured backend — configuring more than one without the
  selector is an error (no silent precedence), and configuring none disables the store.
  
@@ -141,7 +141,7 @@ index 05816fd6993fc2646974158edc5e4c166585ef4f..355c8b3b949b9c1f9d4fa2ec63743108
  
  The store is the base for two credential needs; the encryption above is shared,
 diff --git a/examples/mcp-registry/README.md b/examples/mcp-registry/README.md
-index bd9b03bf2f395b5b4f3684d792cfd8ad82e82b98..0b966acedafca6057525e165efc17bc5b918cef0 100644
+index 5098597a0d4ad7f878642e665e0a5a13f4e80ab3..b1899d120288cc6934fd446d10b7dcfd7e465f25 100644
 --- a/examples/mcp-registry/README.md
 +++ b/examples/mcp-registry/README.md
 @@ -311,6 +311,13 @@ before opening the existing Databricks OAuth flow.
@@ -156,8 +156,8 @@ index bd9b03bf2f395b5b4f3684d792cfd8ad82e82b98..0b966acedafca6057525e165efc17bc5
 +[Local key file](../../designs/CREDENTIAL_STORE.md#local-key-file-explicit-opt-in).
 +
  KMS-backed connections must fit within 4096 bytes after JSON serialization and
- UTF-8 encoding, including both access and refresh tokens. Oversized credentials
- are rejected before encryption with an operator-facing message; use the existing
+ UTF-8 encoding, including both access and refresh tokens, unless the
+ `kms_envelope_writes` feature is on (`OMNIGENT_FEATURES=kms_envelope_writes`).
 diff --git a/omnigent/stores/credential_store/local_cipher.py b/omnigent/stores/credential_store/local_cipher.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..da9ebe127e94a69611aaf1d62ae95a3b7e300284
@@ -355,13 +355,13 @@ index 0000000000000000000000000000000000000000..da9ebe127e94a69611aaf1d62ae95a3b
 +            return None
 +        return opened.decode("utf-8")
 diff --git a/omnigent/stores/credential_store/secret_cipher.py b/omnigent/stores/credential_store/secret_cipher.py
-index 8ca71a08c9e987f444b8e55d42e43a8d023f784c..c66876bfe493ff5be0875ab604f58b98f49aa61a 100644
+index 23ecaff5b1a21ee2f5865e7a6f68c21d6c538430..50f257615299cfbf525d86b1baa71e28b1a2acae 100644
 --- a/omnigent/stores/credential_store/secret_cipher.py
 +++ b/omnigent/stores/credential_store/secret_cipher.py
-@@ -97,24 +97,43 @@ def build_secret_cipher() -> SecretCipher | None:
-     error (no silent precedence), and configuring none disables the store
-     (``None`` — the caller decides how to surface that). Adding a backend is a new
+@@ -120,24 +120,43 @@ def build_secret_cipher() -> SecretCipher | None:
      registry entry, not a new branch. See ``designs/CREDENTIAL_STORE.md``.
+ 
+     KMS envelope writes follow the serving process's live feature gate.
 +
 +    The local key file backend (``local``) is the exception to auto-detection: it
 +    is used only when the selector names it, and never beside a KMS or Vault key,
@@ -404,7 +404,7 @@ index 8ca71a08c9e987f444b8e55d42e43a8d023f784c..c66876bfe493ff5be0875ab604f58b98
          cipher = builder()
          if cipher is None:
              raise ValueError(
-@@ -123,6 +142,13 @@ def build_secret_cipher() -> SecretCipher | None:
+@@ -146,6 +165,13 @@ def build_secret_cipher() -> SecretCipher | None:
              )
          return cipher
  
