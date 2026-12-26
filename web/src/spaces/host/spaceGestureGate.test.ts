@@ -75,15 +75,19 @@ describe.each<FrameFocusReport>(["focusin", "window blur"])("space gesture gate 
     gate.dispose();
   });
 
-  it("refuses a click elsewhere that kept focus in the space", () => {
-    const { gate, gestureInFrame, hostButton, frame } = setUp();
+  it("refuses a click elsewhere that kept focus in the space, and sees the next one inside", () => {
+    const { gate, gestureInFrame, hostButton, frameHost } = setUp();
     gestureInFrame();
 
     // A host control that prevents focus changes on mousedown leaves focus in the frame.
     hostButton.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
 
-    expect(document.activeElement).toBe(frame);
+    // Focus leaves the frame then, or the next click inside would move nothing the host can see.
+    expect(document.activeElement).toBe(frameHost);
     expect(gate.claim()).toBe(false);
+
+    gestureInFrame();
+    expect(gate.claim()).toBe(true);
     gate.dispose();
   });
 

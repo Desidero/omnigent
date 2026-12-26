@@ -7,7 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -148,11 +148,16 @@ function queriedProject(path: string): string | null {
   return new URL(path, "https://omnigent.example.com").searchParams.get("project_id");
 }
 
+function ShownPath() {
+  return <output data-testid="location">{useLocation().pathname}</output>;
+}
+
 function renderFrame(info: ServerInfo | "loading" = "loading") {
   const view = render(
     <CapabilitiesProvider info={info}>
       <MemoryRouter>
         <SpaceFrame app={APP} content={CONTENT} onRevisionChanged={() => {}} />
+        <ShownPath />
       </MemoryRouter>
     </CapabilitiesProvider>,
   );
@@ -755,6 +760,7 @@ describe("SpaceFrame", () => {
       function startFrameAction(
         ticketsProject?: { id: string; name: string },
         withHostedComposer = false,
+        { clickSeen = true, deadlineMs = 5_000 } = {},
       ) {
         const view = render(
           <MemoryRouter>
@@ -773,30 +779,32 @@ describe("SpaceFrame", () => {
         greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
         const port = FakeMessageChannel.created.at(-1)?.port1 as FakeMessageChannel["port1"];
         const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
-        act(() => frame.focus());
-        act(() => {
-          onMessage(
-            new MessageEvent("message", {
-              data: {
-                v: 1,
-                kind: "request",
-                id: "r1",
-                method: "agent.v1.request",
-                params: { action: "run_card", params: {} },
-                deadlineMs: 5_000,
-              },
-            }),
-          );
-        });
-        return { port, view, frame, onMessage };
+        const request = (id: string, card: string) =>
+          act(() => {
+            onMessage(
+              new MessageEvent("message", {
+                data: {
+                  v: 1,
+                  kind: "request",
+                  id,
+                  method: "agent.v1.request",
+                  params: { action: "run_card", params: { card } },
+                  deadlineMs,
+                },
+              }),
+            );
+          });
+        if (clickSeen) act(() => frame.focus());
+        request("r1", "first card");
+        return { port, view, frame, onMessage, request };
       }
 
       // The bridge's answer to the action's own request.
-      async function receiptOf(port: FakeMessageChannel["port1"]) {
+      async function receiptOf(port: FakeMessageChannel["port1"], id = "r1") {
         return waitFor(() => {
           const found = port.postMessage.mock.calls
             .map(([message]) => message as { kind: string; id: string; result?: unknown })
-            .find((message) => message.kind === "response" && message.id === "r1");
+            .find((message) => message.kind === "response" && message.id === id);
           expect(found).toBeDefined();
           return found;
         });
@@ -832,6 +840,135 @@ describe("SpaceFrame", () => {
         expect(posted.map(({ path }) => path)).toEqual(["/v1/sessions/s_router/events"]);
         // Only the Home action named its project.
         expect(lookups).toEqual(["project-1"]);
+      });
+
+      describe("when it missed the click", () => {
+        afterEach(() => vi.restoreAllMocks());
+        const missed = (deadlineMs?: number) =>
+          startFrameAction(undefined, false, { clickSeen: false, deadlineMs });
+        const sendButton = () => screen.queryByRole("button", { name: "Send" });
+        const readySendButton = async () => {
+          await waitFor(() => expect(sendButton()).toBeEnabled());
+          return sendButton() as HTMLElement;
+        };
+        const cancel = (onMessage: (event: MessageEvent) => void, id: string) =>
+          act(() => onMessage(new MessageEvent("message", { data: { v: 1, kind: "cancel", id } })));
+
+        it("shows the request and sends it once the viewer taps Send", async () => {
+          const { port, frame } = missed();
+          expect(screen.getByText(/"card": "first card"/)).toBeInTheDocument();
+          expect(sendButton()).not.toHaveFocus();
+          // A tap already on its way as the bar appears sends nothing.
+          fireEvent.click(sendButton()!);
+          expect(posted).toEqual([]);
+
+          fireEvent.click(await readySendButton());
+          expect(await receiptOf(port)).toMatchObject({
+            ok: true,
+            result: { actionId: "a1", delivery: "sent" },
+          });
+          expect(posted.map(({ path }) => path)).toEqual(["/v1/sessions/s_1/events"]);
+          expect(sendButton()).toBeNull();
+          expect(frame.parentElement).toHaveFocus();
+        });
+
+        it("sends nothing the viewer declines, and doesn't ask again right away", async () => {
+          const { port, request } = missed();
+          fireEvent.click(screen.getByRole("button", { name: "Don’t send" }));
+          expect(await receiptOf(port)).toMatchObject({
+            error: { code: "PERMISSION_DENIED", message: "You chose not to send it." },
+          });
+
+          request("r2", "second card");
+          expect(await receiptOf(port, "r2")).toMatchObject({
+            error: { message: expect.stringContaining("only right after a click in the space") },
+          });
+          expect(sendButton()).toBeNull();
+          expect(posted).toEqual([]);
+        });
+
+        it("keeps the request it shows, until a click it sees in the space sends another", async () => {
+          const { port, frame, request } = missed();
+          request("r2", "second card");
+          expect(await receiptOf(port, "r2")).toMatchObject({ ok: false });
+          expect(screen.getByText(/"card": "first card"/)).toBeInTheDocument();
+
+          act(() => frame.focus());
+          request("r3", "third card");
+          expect(await receiptOf(port)).toMatchObject({ error: { code: "CANCELLED" } });
+          expect(await receiptOf(port, "r3")).toMatchObject({ ok: true });
+          expect(sendButton()).toBeNull();
+          expect(posted).toHaveLength(1);
+        });
+
+        it("never sends a request the space put in place of the one being tapped", async () => {
+          const { port, onMessage, request } = missed();
+          const now = vi.spyOn(Date, "now");
+          const shown = await readySendButton();
+          fireEvent.pointerDown(shown);
+          cancel(onMessage, "r1");
+          request("r2", "second card");
+          fireEvent.pointerUp(shown);
+          fireEvent.click(shown);
+          expect(await receiptOf(port, "r2")).toMatchObject({ ok: false });
+          expect(sendButton()).toBeNull();
+
+          // Later it may ask, on a button of its own that waits before it sends.
+          now.mockReturnValue(Date.now() + 3_000);
+          request("r3", "third card");
+          expect(sendButton()).not.toBe(shown);
+          expect(sendButton()).toBeDisabled();
+          fireEvent.click(shown);
+          expect(posted).toEqual([]);
+        });
+
+        it("sends nothing once the request has expired, even before its timer has run", async () => {
+          const { port } = missed();
+          const button = await readySendButton();
+          vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5_000);
+          fireEvent.click(button);
+          expect(await receiptOf(port)).toMatchObject({ error: { code: "CANCELLED" } });
+          expect(posted).toEqual([]);
+        });
+
+        it("doesn't ask while the page is out of sight", async () => {
+          vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+          const { port } = missed();
+          expect(sendButton()).toBeNull();
+          expect(await receiptOf(port)).toMatchObject({ error: { code: "PERMISSION_DENIED" } });
+        });
+
+        it("takes the question away once the space stops waiting", async () => {
+          const { request } = missed(100);
+          expect(sendButton()).toBeInTheDocument();
+          await waitFor(() => expect(sendButton()).toBeNull());
+          request("r2", "second card");
+          expect(sendButton()).toBeNull();
+          expect(posted).toEqual([]);
+        });
+
+        it("gives way to a link the viewer clicked, so only one bar shows", async () => {
+          vi.spyOn(window, "open").mockImplementation(() => null);
+          const { port, frame, onMessage } = missed();
+          act(() => frame.focus());
+          act(() =>
+            onMessage(
+              new MessageEvent("message", {
+                data: {
+                  v: 1,
+                  kind: "request",
+                  id: "link-1",
+                  method: "navigation.v1.openUrl",
+                  params: { url: "https://example.com/docs" },
+                  deadlineMs: 5_000,
+                },
+              }),
+            ),
+          );
+          expect(screen.getByRole("link", { name: "Open example.com" })).toBeInTheDocument();
+          expect(sendButton()).toBeNull();
+          expect(await receiptOf(port)).toMatchObject({ error: { code: "CANCELLED" } });
+        });
       });
 
       it("keeps Home Reply in place after routing an action to the router", async () => {
@@ -953,7 +1090,25 @@ describe("SpaceFrame", () => {
     afterEach(() => {
       Reflect.deleteProperty(navigator, "userActivation");
       delete window.__OMNIGENT_BASE_PATH__;
+      vi.restoreAllMocks();
     });
+
+    /** Lets new tabs open, and lists where each is led. */
+    function allowTabs() {
+      const led: { href: string; rel: string }[] = [];
+      vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+        this: HTMLAnchorElement,
+      ) {
+        led.push({ href: this.href, rel: this.rel });
+      });
+      const opened = vi
+        .spyOn(window, "open")
+        .mockImplementation(
+          () =>
+            ({ opener: window, document: document.implementation.createHTMLDocument("") }) as never,
+        );
+      return { opened, led };
+    }
 
     function connectAndClick(info?: ServerInfo) {
       const view = renderFrame(info);
@@ -1071,42 +1226,214 @@ describe("SpaceFrame", () => {
 
     it("opens a page in a new tab under the deployment's base path", () => {
       window.__OMNIGENT_BASE_PATH__ = "/app";
-      const opened = vi.spyOn(window, "open").mockImplementation(() => null);
+      const { led } = allowTabs();
       const { call } = connectAndClick();
 
       call("navigation.v1.openSession", { sessionId: "s2", display: "tab" });
 
-      expect(opened).toHaveBeenCalledWith(
-        `${window.location.origin}/app/c/s2`,
-        "_blank",
-        "noopener,noreferrer",
-      );
+      expect(led).toEqual([
+        { href: `${window.location.origin}/app/c/s2`, rel: "noopener noreferrer" },
+      ]);
+      expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
     });
 
-    it("opens an external https URL in a new tab on a click inside the space, and refuses without a gesture or in preview", () => {
-      const opened = vi.spyOn(window, "open").mockImplementation(() => null);
+    it("offers a link to tap when the browser blocks the new tab, for one request at a time", () => {
+      vi.spyOn(window, "open").mockImplementation(() => null);
+      const now = vi.spyOn(Date, "now").mockReturnValue(10_000);
+      const { call, port, frame } = connectAndClick();
+      const answer = () => port.postMessage.mock.calls.at(-1)?.[0];
+
+      call("navigation.v1.openUrl", { url: "https://example.com/docs?page=2" });
+      expect(answer()).toMatchObject({ ok: true, result: { opened: true } });
+      const link = screen.getByRole("link", { name: "Open example.com" });
+      expect(link).toHaveAttribute("href", "https://example.com/docs?page=2");
+      expect(link).toHaveAttribute("target", "_blank");
+      expect(link).toHaveAttribute("rel", "noopener noreferrer");
+
+      // Without another click in the space, it can't change the bar.
+      now.mockReturnValue(12_000);
+      call("navigation.v1.openUrl", { url: "https://example.com/second" });
+      expect(answer()).toMatchObject({ ok: false, error: { code: "PERMISSION_DENIED" } });
+      expect(screen.getByRole("link", { name: "Open example.com" })).toBe(link);
+
+      act(() => frame().focus());
+      call("navigation.v1.openUrl", { url: "https://example.com/second" });
+      expect(screen.getByRole("link", { name: "Open example.com" })).toHaveAttribute(
+        "href",
+        "https://example.com/second",
+      );
+
+      // The next request that opens takes the bar with it.
+      allowTabs();
+      now.mockReturnValue(14_000);
+      act(() => frame().focus());
+      call("navigation.v1.openUrl", { url: "https://example.com/third" });
+      expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
+    });
+
+    it("moves focus to the link, and to the frame's container once it is dismissed", () => {
+      vi.spyOn(window, "open").mockImplementation(() => null);
+      const now = vi.spyOn(Date, "now").mockReturnValue(10_000);
+      const { call, port, frame } = connectAndClick();
+      const answer = () => port.postMessage.mock.calls.at(-1)?.[0];
+      const refused = { ok: false, error: { code: "PERMISSION_DENIED" } };
+
+      call("navigation.v1.openUrl", { url: "https://example.com/docs" });
+      expect(screen.getByRole("link", { name: "Open example.com" })).toHaveFocus();
+      now.mockReturnValue(12_000);
+      call("navigation.v1.openUrl", { url: "https://example.com/second" });
+      expect(answer()).toMatchObject(refused);
+
+      const dismiss = screen.getByRole("button", { name: "Dismiss link" });
+      fireEvent.pointerDown(dismiss);
+      fireEvent.click(dismiss);
+      expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
+      expect(frame().parentElement).toHaveFocus();
+
+      // Dismissing it is no click in the space; the next one is.
+      now.mockReturnValue(14_000);
+      call("navigation.v1.openUrl", { url: "https://example.com/second" });
+      expect(answer()).toMatchObject(refused);
+      act(() => frame().focus());
+      call("navigation.v1.openUrl", { url: "https://example.com/second" });
+      expect(answer()).toMatchObject({ ok: true });
+    });
+
+    it("leaves focus in a field the viewer moved on to when a tapped link goes away", () => {
+      vi.spyOn(window, "open").mockImplementation(() => null);
+      const { call } = connectAndClick();
+      render(<textarea aria-label="Composer" />);
+      call("navigation.v1.openUrl", { url: "https://example.com/docs" });
+      fireEvent.click(screen.getByRole("link", { name: "Open example.com" }));
+      screen.getByLabelText("Composer").focus();
+
+      vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      act(() => void document.dispatchEvent(new Event("visibilitychange")));
+
+      expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
+      expect(screen.getByLabelText("Composer")).toHaveFocus();
+    });
+
+    it("takes the link away when the space is parked", () => {
+      vi.spyOn(window, "open").mockImplementation(() => null);
+      const { call, rerender } = connectAndClick();
+      call("navigation.v1.openUrl", { url: "https://example.com/docs" });
+      expect(screen.getByRole("link", { name: "Open example.com" })).toBeInTheDocument();
+
+      for (const parked of [true, false]) {
+        rerender(
+          <CapabilitiesProvider info="loading">
+            <MemoryRouter>
+              <SpaceFrame
+                app={APP}
+                content={CONTENT}
+                parked={parked}
+                onRevisionChanged={() => {}}
+              />
+            </MemoryRouter>
+          </CapabilitiesProvider>,
+        );
+        expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
+      }
+    });
+
+    describe.each(["ios", "android"])("in the %s app", (kind) => {
+      beforeEach(() => vi.stubGlobal("omnigentNative", { kind }));
+
+      it("leaves a web link for the viewer to tap", () => {
+        const { opened } = allowTabs();
+        const { call } = connectAndClick();
+
+        call("navigation.v1.openUrl", { url: "https://example.com/docs" });
+
+        expect(opened).not.toHaveBeenCalled();
+        expect(screen.getByRole("link", { name: "Open example.com" })).toHaveAttribute(
+          "href",
+          "https://example.com/docs",
+        );
+      });
+
+      it("opens a session in place, since the app has no tabs", () => {
+        const { opened } = allowTabs();
+        const { call } = connectAndClick();
+
+        call("navigation.v1.openSession", { sessionId: "s2", display: "tab" });
+
+        expect(opened).not.toHaveBeenCalled();
+        expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
+        expect(screen.getByTestId("location")).toHaveTextContent("/c/s2");
+      });
+    });
+
+    it("opens an external https URL in a new tab on a click inside the space, and leaves it to tap without one", () => {
+      const { opened, led } = allowTabs();
       const { call, port } = connectAndClick();
 
       // With a fresh gesture: opens in a new tab with noopener,noreferrer.
       call("navigation.v1.openUrl", { url: "https://example.com/docs?page=2" });
-      expect(opened).toHaveBeenCalledWith(
-        "https://example.com/docs?page=2",
-        "_blank",
-        "noopener,noreferrer",
-      );
+      expect(led).toEqual([
+        { href: "https://example.com/docs?page=2", rel: "noopener noreferrer" },
+      ]);
       expect(port.postMessage.mock.calls.at(-1)?.[0]).toMatchObject({
         ok: true,
         result: { opened: true },
       });
 
-      // Without a fresh gesture: refused and nothing opens.
+      // Without a fresh gesture nothing opens by itself: the link waits for the viewer's tap.
       opened.mockClear();
       call("navigation.v1.openUrl", { url: "https://example.com/second" });
       expect(opened).not.toHaveBeenCalled();
+      expect(led).toHaveLength(1);
+      expect(screen.getByRole("link", { name: "Open example.com" })).toHaveAttribute(
+        "href",
+        "https://example.com/second",
+      );
+    });
+
+    it("offers a link whose click it missed without taking focus, and not again right after it is closed", () => {
+      const { opened } = allowTabs();
+      const now = vi.spyOn(Date, "now").mockReturnValue(10_000);
+      const { call, port, frame } = connectAndClick();
+      const answer = () => port.postMessage.mock.calls.at(-1)?.[0];
+      const refused = { ok: false, error: { code: "PERMISSION_DENIED" } };
+      const link = () => screen.queryByRole("link", { name: "Open example.com" });
+      // The last gesture was on Omnigent's own page.
+      fireEvent.touchStart(document.body);
+      expect(document.activeElement).toBe(frame().parentElement);
+
+      call("navigation.v1.openUrl", { url: "https://example.com/docs" });
+      expect(answer()).toMatchObject({ ok: true, result: { opened: true } });
+      expect(opened).not.toHaveBeenCalled();
+      expect(link()).toHaveAttribute("href", "https://example.com/docs");
+      expect(link()).not.toHaveFocus();
+
+      // It can't swap the address while the viewer reaches for it.
+      now.mockReturnValue(20_000);
+      call("navigation.v1.openUrl", { url: "https://example.com/other" });
+      expect(answer()).toMatchObject(refused);
+      expect(link()).toHaveAttribute("href", "https://example.com/docs");
+
+      fireEvent.click(screen.getByRole("button", { name: "Dismiss link" }));
+      now.mockReturnValue(22_000);
+      call("navigation.v1.openUrl", { url: "https://example.com/other" });
+      expect(answer()).toMatchObject(refused);
+      expect(link()).toBeNull();
+      now.mockReturnValue(23_000);
+      call("navigation.v1.openUrl", { url: "https://example.com/other" });
+      expect(link()).toHaveAttribute("href", "https://example.com/other");
+    });
+
+    it("still refuses Omnigent's own pages when it saw no click", () => {
+      const { call, port } = connectAndClick();
+      fireEvent.touchStart(document.body);
+
+      call("navigation.v1.openSession", { sessionId: "s2", display: "page" });
+
       expect(port.postMessage.mock.calls.at(-1)?.[0]).toMatchObject({
         ok: false,
         error: { code: "PERMISSION_DENIED" },
       });
+      expect(screen.getByTestId("location")).not.toHaveTextContent("/c/s2");
     });
 
     it("refuses navigation.v1.openUrl in template preview mode", () => {
@@ -1140,6 +1467,7 @@ describe("SpaceFrame", () => {
         );
       });
       expect(opened).not.toHaveBeenCalled();
+      expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
       expect(port.postMessage.mock.calls.at(-1)?.[0]).toMatchObject({
         id: "r-preview",
         ok: false,
