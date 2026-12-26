@@ -18,6 +18,7 @@ from omnigent.runner.subagent_work import (
     _SUBAGENT_TERMINAL_STATUSES,
     _deliver_subagent_completion,
     _drained_delivered_subagent_children,
+    _list_child_sessions,
     _recover_subagent_results_from_server,
     _subagent_recovery_done,
     _subagent_recovery_locks,
@@ -28,6 +29,7 @@ from omnigent.runner.subagent_work import (
     list_subagent_work,
     register_subagent_work,
     restore_read_dispatch,
+    undelivered_subagent_dispatch_id,
 )
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -267,6 +269,20 @@ def build_subagent_recovery(
             await _recover_undrained_subagent_results(parent_id)
 
     app.state.reconcile_pending_subagent_results = _reconcile_pending_subagent_results
+
+    async def _working_subagent_dispatches(parent_id: str) -> dict[str, str | None]:
+        """Return the unread dispatch of each child the server sees at work.
+
+        An idle child is left out: it shows how its previous dispatch ended.
+        """
+        working: dict[str, str | None] = {}
+        for child in await _list_child_sessions(server_client, parent_id):
+            labels = child.get("labels")
+            if child.get("current_task_status") == "in_progress" and isinstance(labels, dict):
+                working[str(child.get("id"))] = undelivered_subagent_dispatch_id(labels)
+        return working
+
+    app.state.working_subagent_dispatches = _working_subagent_dispatches
 
     return SubagentRecovery(
         cancel_subagent_recovery=_cancel_subagent_recovery,
