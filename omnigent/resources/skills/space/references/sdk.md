@@ -485,9 +485,13 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   otherwise keep a retry timer.
 - **Navigation.** Each navigation call must follow a click inside the app. `display` is `tab` (the default), `page`
   (this tab, with Back returning to the app), or `panel` (beside this app, for `newSession` and `openSession` only).
+  The phone apps have no tabs, so `tab` opens Omnigent's own pages as `page` does there.
   `newSession`'s prompt is a draft the viewer reads before sending. `newAutomation` always opens the create dialog.
   `openUrl(url)` opens any external `https:` URL (without embedded credentials) in a new browser tab with
-  `noopener,noreferrer`; non-`https:` schemes and relative URLs are refused.
+  `noopener,noreferrer`; non-`https:` schemes and relative URLs are refused. In the phone apps, and in a browser
+  that blocks the new tab, Omnigent shows the address above the space with **Open** and **Copy address** instead, for
+  the viewer to tap. The call resolves in both cases, so it doesn't tell the page whether the link opened; add no
+  fallback of your own.
 - **Errors.** `error.code` is one of `SpaceWireErrorCode`: `CONFLICT`, `NOT_FOUND`, `PERMISSION_DENIED`,
   `INVALID_ARGUMENT`, `UNSUPPORTED`, `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `REVISION_CHANGED` and others. Treat an
   unknown code as a generic failure. `REVISION_CHANGED` means a new version was published: reload the page. Keep

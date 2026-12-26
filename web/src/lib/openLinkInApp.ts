@@ -7,7 +7,13 @@ import type { MouseEvent } from "react";
 import { showToast } from "@/components/ui/toast";
 import { AGENT_BROWSER_TAB_ID, browserViewId } from "./browserTabs";
 import { effectiveDefaultBrowser, openLinkInChromeBrowser } from "./chromeBrowserLinks";
-import { isNativeShell, supportsBrowser, type BrowserHostOptions } from "./nativeBridge";
+import {
+  isAndroidShell,
+  isIOSShell,
+  isNativeShell,
+  supportsBrowser,
+  type BrowserHostOptions,
+} from "./nativeBridge";
 import { fetchSessionHostId } from "./fetchSessionHostId";
 import { previewHostOptions, withPreviewHostRetry } from "./previewHostOptions";
 import { randomUUID } from "./randomUUID";
@@ -169,6 +175,17 @@ export function openLinkWithOutcome(
     tab.close();
     return "blocked";
   }
+}
+
+/**
+ * Open `href` in a new tab for a request that reaches the page after its click, as a space's does
+ * from its frame. False when the browser refused it, and always in the phone apps, whose web views
+ * may drop a script's new window, or load it over the app, and never say which. The caller must
+ * then show a link to tap.
+ */
+export function openLinkAfterClick(href: string): boolean {
+  if (isIOSShell() || isAndroidShell()) return false;
+  return openLinkWithOutcome(undefined, href) !== "blocked";
 }
 
 /**

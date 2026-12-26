@@ -7,7 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -148,11 +148,16 @@ function queriedProject(path: string): string | null {
   return new URL(path, "https://omnigent.example.com").searchParams.get("project_id");
 }
 
+function ShownPath() {
+  return <output data-testid="location">{useLocation().pathname}</output>;
+}
+
 function renderFrame(info: ServerInfo | "loading" = "loading") {
   const view = render(
     <CapabilitiesProvider info={info}>
       <MemoryRouter>
         <SpaceFrame app={APP} content={CONTENT} onRevisionChanged={() => {}} />
+        <ShownPath />
       </MemoryRouter>
     </CapabilitiesProvider>,
   );
@@ -953,7 +958,25 @@ describe("SpaceFrame", () => {
     afterEach(() => {
       Reflect.deleteProperty(navigator, "userActivation");
       delete window.__OMNIGENT_BASE_PATH__;
+      vi.restoreAllMocks();
     });
+
+    /** Lets new tabs open, and lists where each is led. */
+    function allowTabs() {
+      const led: { href: string; rel: string }[] = [];
+      vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+        this: HTMLAnchorElement,
+      ) {
+        led.push({ href: this.href, rel: this.rel });
+      });
+      const opened = vi
+        .spyOn(window, "open")
+        .mockImplementation(
+          () =>
+            ({ opener: window, document: document.implementation.createHTMLDocument("") }) as never,
+        );
+      return { opened, led };
+    }
 
     function connectAndClick(info?: ServerInfo) {
       const view = renderFrame(info);
@@ -1071,29 +1094,139 @@ describe("SpaceFrame", () => {
 
     it("opens a page in a new tab under the deployment's base path", () => {
       window.__OMNIGENT_BASE_PATH__ = "/app";
-      const opened = vi.spyOn(window, "open").mockImplementation(() => null);
+      const { led } = allowTabs();
       const { call } = connectAndClick();
 
       call("navigation.v1.openSession", { sessionId: "s2", display: "tab" });
 
-      expect(opened).toHaveBeenCalledWith(
-        `${window.location.origin}/app/c/s2`,
-        "_blank",
-        "noopener,noreferrer",
+      expect(led).toEqual([
+        { href: `${window.location.origin}/app/c/s2`, rel: "noopener noreferrer" },
+      ]);
+      expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
+    });
+
+    it("offers a link to tap when the browser blocks the new tab, for one request at a time", () => {
+      vi.spyOn(window, "open").mockImplementation(() => null);
+      const now = vi.spyOn(Date, "now").mockReturnValue(10_000);
+      const { call, port, frame } = connectAndClick();
+      const answer = () => port.postMessage.mock.calls.at(-1)?.[0];
+
+      call("navigation.v1.openUrl", { url: "https://example.com/docs?page=2" });
+      expect(answer()).toMatchObject({ ok: true, result: { opened: true } });
+      const link = screen.getByRole("link", { name: "Open example.com" });
+      expect(link).toHaveAttribute("href", "https://example.com/docs?page=2");
+      expect(link).toHaveAttribute("target", "_blank");
+      expect(link).toHaveAttribute("rel", "noopener noreferrer");
+
+      // Without another click in the space, it can't change the bar.
+      now.mockReturnValue(12_000);
+      call("navigation.v1.openUrl", { url: "https://example.com/second" });
+      expect(answer()).toMatchObject({ ok: false, error: { code: "PERMISSION_DENIED" } });
+      expect(screen.getByRole("link", { name: "Open example.com" })).toBe(link);
+
+      act(() => frame().focus());
+      call("navigation.v1.openUrl", { url: "https://example.com/second" });
+      expect(screen.getByRole("link", { name: "Open example.com" })).toHaveAttribute(
+        "href",
+        "https://example.com/second",
       );
+
+      // The next request that opens takes the bar with it.
+      allowTabs();
+      now.mockReturnValue(14_000);
+      act(() => frame().focus());
+      call("navigation.v1.openUrl", { url: "https://example.com/third" });
+      expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
+    });
+
+    it("moves focus to the link, and to the frame's container once it is dismissed", () => {
+      vi.spyOn(window, "open").mockImplementation(() => null);
+      const now = vi.spyOn(Date, "now").mockReturnValue(10_000);
+      const { call, port, frame } = connectAndClick();
+      const answer = () => port.postMessage.mock.calls.at(-1)?.[0];
+      const refused = { ok: false, error: { code: "PERMISSION_DENIED" } };
+
+      call("navigation.v1.openUrl", { url: "https://example.com/docs" });
+      expect(screen.getByRole("link", { name: "Open example.com" })).toHaveFocus();
+      now.mockReturnValue(12_000);
+      call("navigation.v1.openUrl", { url: "https://example.com/second" });
+      expect(answer()).toMatchObject(refused);
+
+      const dismiss = screen.getByRole("button", { name: "Dismiss link" });
+      fireEvent.pointerDown(dismiss);
+      fireEvent.click(dismiss);
+      expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
+      expect(frame().parentElement).toHaveFocus();
+
+      // Dismissing it is no click in the space; the next one is.
+      now.mockReturnValue(14_000);
+      call("navigation.v1.openUrl", { url: "https://example.com/second" });
+      expect(answer()).toMatchObject(refused);
+      act(() => frame().focus());
+      call("navigation.v1.openUrl", { url: "https://example.com/second" });
+      expect(answer()).toMatchObject({ ok: true });
+    });
+
+    it("takes the link away when the space is parked", () => {
+      vi.spyOn(window, "open").mockImplementation(() => null);
+      const { call, rerender } = connectAndClick();
+      call("navigation.v1.openUrl", { url: "https://example.com/docs" });
+      expect(screen.getByRole("link", { name: "Open example.com" })).toBeInTheDocument();
+
+      for (const parked of [true, false]) {
+        rerender(
+          <CapabilitiesProvider info="loading">
+            <MemoryRouter>
+              <SpaceFrame
+                app={APP}
+                content={CONTENT}
+                parked={parked}
+                onRevisionChanged={() => {}}
+              />
+            </MemoryRouter>
+          </CapabilitiesProvider>,
+        );
+        expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
+      }
+    });
+
+    describe.each(["ios", "android"])("in the %s app", (kind) => {
+      beforeEach(() => vi.stubGlobal("omnigentNative", { kind }));
+
+      it("leaves a web link for the viewer to tap", () => {
+        const { opened } = allowTabs();
+        const { call } = connectAndClick();
+
+        call("navigation.v1.openUrl", { url: "https://example.com/docs" });
+
+        expect(opened).not.toHaveBeenCalled();
+        expect(screen.getByRole("link", { name: "Open example.com" })).toHaveAttribute(
+          "href",
+          "https://example.com/docs",
+        );
+      });
+
+      it("opens a session in place, since the app has no tabs", () => {
+        const { opened } = allowTabs();
+        const { call } = connectAndClick();
+
+        call("navigation.v1.openSession", { sessionId: "s2", display: "tab" });
+
+        expect(opened).not.toHaveBeenCalled();
+        expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
+        expect(screen.getByTestId("location")).toHaveTextContent("/c/s2");
+      });
     });
 
     it("opens an external https URL in a new tab on a click inside the space, and refuses without a gesture or in preview", () => {
-      const opened = vi.spyOn(window, "open").mockImplementation(() => null);
+      const { opened, led } = allowTabs();
       const { call, port } = connectAndClick();
 
       // With a fresh gesture: opens in a new tab with noopener,noreferrer.
       call("navigation.v1.openUrl", { url: "https://example.com/docs?page=2" });
-      expect(opened).toHaveBeenCalledWith(
-        "https://example.com/docs?page=2",
-        "_blank",
-        "noopener,noreferrer",
-      );
+      expect(led).toEqual([
+        { href: "https://example.com/docs?page=2", rel: "noopener noreferrer" },
+      ]);
       expect(port.postMessage.mock.calls.at(-1)?.[0]).toMatchObject({
         ok: true,
         result: { opened: true },
@@ -1140,6 +1273,7 @@ describe("SpaceFrame", () => {
         );
       });
       expect(opened).not.toHaveBeenCalled();
+      expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
       expect(port.postMessage.mock.calls.at(-1)?.[0]).toMatchObject({
         id: "r-preview",
         ok: false,

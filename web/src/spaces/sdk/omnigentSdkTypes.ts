@@ -315,6 +315,8 @@ export interface OmnigentNavigation {
   /**
    * Opens an external `https:` URL in a new browser tab (`noopener,noreferrer`) after a click
    * inside the app. Non-`https:` schemes, relative URLs, and URLs with credentials are refused.
+   * In the phone apps, or when the browser blocks the tab, Omnigent shows the viewer the address
+   * with a link to tap instead, and the call still resolves.
    */
   openUrl: (url: string, options?: OmnigentCallOptions) => Promise<{ opened: true }>;
 }
