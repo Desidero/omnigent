@@ -29,6 +29,8 @@ import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { cn } from "@/lib/utils";
 import { withBasePath } from "@/lib/basePath";
 import { getOmnigentSpaceFrame, getThemeRoots } from "@/lib/host";
+import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
+import { openLinkAfterClick } from "@/lib/openLinkInApp";
 import { UI_FONT_SIZE_MOBILE_QUERY } from "@/lib/uiFontPreferences";
 import { collectInboxItems, type InboxItem } from "@/lib/inbox";
 import { randomUUID } from "@/lib/randomUUID";
@@ -88,6 +90,8 @@ import {
 } from "../ui/CreateSpaceAutomationDialog";
 import type { SpaceGestureGate } from "./spaceGestureGate";
 import { createSpaceGestureGate } from "./spaceGestureGate";
+import { SpaceActionBar } from "./SpaceActionBar";
+import { SpaceLinkBar } from "./SpaceLinkBar";
 import {
   spaceSessionStarting,
   onSpaceSessionStarting,
@@ -334,6 +338,28 @@ export function selectionPopupPosition(
     y: clamp(area.top + rect.y, area.top + POPUP_HEIGHT, area.bottom),
   };
 }
+
+// How long after the bar closes a click Omnigent missed can't bring it back.
+const TAP_BAR_REST_MS = 3000;
+
+/** What the bar above the space waits for: a link to open, or an action to send. */
+type TapBar =
+  | {
+      kind: "link";
+      href: string;
+      /** Whether Omnigent saw the click that asked. */
+      clicked: boolean;
+    }
+  | {
+      kind: "action";
+      /** Tells one request's bar from the next one's. */
+      id: string;
+      request: SpaceActionRequest;
+      settle: (answer: SendAnswer) => void;
+    };
+
+/** The viewer's answer to an action's bar; `dropped` when it went away without one. */
+type SendAnswer = "send" | "declined" | "dropped";
 
 export interface SpaceFrameProps {
   app: Space;
@@ -680,6 +706,72 @@ export function SpaceFrame({
   navigationRef.current = { navigate, rebasePath, automationsEnabled };
   const goTo = useCallback((path: string) => navigationRef.current.navigate(path), []);
 
+  // The one bar above the space, for what needs a tap on Omnigent's own page. The ref is what
+  // requests in the same tick go by.
+  const [tapBar, setTapBar] = useState<TapBar | null>(null);
+  const tapBarRef = useRef<TapBar | null>(null);
+  const tapBarBoxRef = useRef<HTMLDivElement>(null);
+  const tapBarClosedAtRef = useRef(Number.NEGATIVE_INFINITY);
+  const showTapBar = useCallback((next: TapBar | null) => {
+    const previous = tapBarRef.current;
+    tapBarRef.current = next;
+    setTapBar(next);
+    if (previous === null) return;
+    // However it closed, or a space could swap what the viewer is about to tap.
+    tapBarClosedAtRef.current = Date.now();
+    if (previous.kind === "action") previous.settle("dropped");
+  }, []);
+  /** Closes `bar` on the viewer's answer, unless it is no longer the one shown. */
+  const answerTapBar = useCallback(
+    (bar: TapBar, answer: SendAnswer = "dropped") => {
+      if (tapBarRef.current !== bar) return;
+      if (bar.kind === "action") bar.settle(answer);
+      showTapBar(null);
+      // Back to where the gesture gate left it, so the space's next request needs a new click.
+      // A field the viewer has moved on to keeps its focus.
+      const focused = document.activeElement;
+      if (
+        focused === null ||
+        focused === document.body ||
+        tapBarBoxRef.current?.contains(focused)
+      ) {
+        frameHostRef.current?.focus({ preventScroll: true });
+      }
+    },
+    [showTapBar],
+  );
+  // The gate can miss a real click. A request it refused may then wait for a tap on Omnigent's own
+  // page, a click it does see: one at a time, and only where the viewer is looking.
+  const canAskForTap = useCallback(
+    () =>
+      tapBarRef.current === null &&
+      Date.now() - tapBarClosedAtRef.current >= TAP_BAR_REST_MS &&
+      !documentHidden() &&
+      !frameOffScreen(parkedRef.current, latestRef.current.ticketsActive),
+    [],
+  );
+  /** The viewer's answer to sending `request`. The space's call gave up once `signal` aborts. */
+  const askToSend = useCallback(
+    (request: SpaceActionRequest, signal: AbortSignal) =>
+      new Promise<SendAnswer>((resolve) => {
+        const drop = () => {
+          if (tapBarRef.current === bar) showTapBar(null);
+        };
+        const bar: TapBar = {
+          kind: "action",
+          id: randomUUID(),
+          request,
+          settle: (answer) => {
+            signal.removeEventListener("abort", drop);
+            resolve(answer);
+          },
+        };
+        signal.addEventListener("abort", drop, { once: true });
+        showTapBar(bar);
+      }),
+    [showTapBar],
+  );
+
   const openPage = useCallback(
     (request: SpacePageRequest) => {
       // Where automations are off, New automation could never save.
@@ -688,8 +780,14 @@ export function SpaceFrame({
       }
       // Without a click inside the space, the frame cannot open or replace pages.
       if (!claimGesture()) {
-        return false;
+        if (request.kind !== "openUrl" || !canAskForTap()) return false;
+        showTapBar({ kind: "link", href: request.url, clicked: false });
+        return true;
       }
+      showTapBar(null);
+      const openTab = (href: string) => {
+        if (!openLinkAfterClick(href)) showTapBar({ kind: "link", href, clicked: true });
+      };
       const current = { id: latestRef.current.app.id, name: latestRef.current.app.name };
       let path: string;
       let createSessionMenu = false;
@@ -721,7 +819,7 @@ export function SpaceFrame({
           });
           return true;
         case "openUrl":
-          window.open(request.url, "_blank", "noopener,noreferrer");
+          openTab(request.url);
           return true;
         case "openSession":
           if (request.display === "panel") {
@@ -736,26 +834,41 @@ export function SpaceFrame({
           path = spaceSessionUrl(request.sessionId);
           break;
       }
-      if (request.display === "tab") {
+      // The phone apps have no tabs: Omnigent's own pages open in place, with Back to the space.
+      if (request.display === "tab" && !isIOSShell() && !isAndroidShell()) {
         // Under the deployment's base path too, which a new tab does not get from the router.
         const href = withBasePath(navigationRef.current.rebasePath(path));
-        window.open(new URL(href, window.location.origin).href, "_blank", "noopener,noreferrer");
+        openTab(new URL(href, window.location.origin).href);
       } else {
         navigationRef.current.navigate(path);
         if (createSessionMenu) requestSpaceCreateSessionMenu(review);
       }
       return true;
     },
-    [claimGesture],
+    [canAskForTap, claimGesture, showTapBar],
   );
 
   const requestAction = useCallback(
-    async (request: SpaceActionRequest, signal: AbortSignal) => {
-      if (!claimGesture()) {
-        throw new BridgeError(
-          "PERMISSION_DENIED",
-          "Omnigent runs an action only right after a click in the space.",
-        );
+    async (request: SpaceActionRequest, signal: AbortSignal, expiresAt: number) => {
+      if (claimGesture()) {
+        // The viewer clicked in the space again instead of answering the bar.
+        showTapBar(null);
+      } else {
+        // Someone who can't run actions is refused here, not asked first.
+        if (!latestRef.current.app.permissions.publish || signal.aborted || !canAskForTap()) {
+          throw new BridgeError(
+            "PERMISSION_DENIED",
+            "Omnigent runs an action only right after a click in the space.",
+          );
+        }
+        const answer = await askToSend(request, signal);
+        if (answer === "declined") {
+          throw new BridgeError("PERMISSION_DENIED", "You chose not to send it.");
+        }
+        // A page that was in the background may run its timers late, so the clock decides too.
+        if (answer === "dropped" || signal.aborted || Date.now() >= expiresAt) {
+          throw new BridgeError("CANCELLED", "It wasn't sent: nobody confirmed it.");
+        }
       }
       // Parking ends what the request would do next on screen (open New session and its menu),
       // as leaving the space always did. The request itself stays queued for its session.
@@ -779,7 +892,7 @@ export function SpaceFrame({
         leaving.signal.removeEventListener("abort", stop);
       }
     },
-    [claimGesture, goTo],
+    [askToSend, canAskForTap, claimGesture, goTo, showTapBar],
   );
 
   const [selection, setSelection] = useState<SpaceSelection | null>(null);
@@ -1505,8 +1618,9 @@ export function SpaceFrame({
     setTicketsAccess(null);
     consentWaitsRef.current.clear();
     closePendingInput();
+    showTapBar(null);
     setClosedReason("navigated");
-  }, [closePendingInput]);
+  }, [closePendingInput, showTapBar]);
 
   const handleFrameMessage = useCallback(
     (data: unknown) => {
@@ -1645,11 +1759,12 @@ export function SpaceFrame({
       leavingRef.current = new AbortController();
       setSelection(null);
       setAutomationDraft(null);
+      showTapBar(null);
       closePendingInput();
     } else if (wasParked && !preview && bridgeRef.current !== null) {
       noteSpaceFrameConnected(latestRef.current.app.id);
     }
-  }, [parked, preview, closePendingInput]);
+  }, [parked, preview, closePendingInput, showTapBar]);
   useEffect(() => {
     if (closedReason !== null) onStoppedRef.current?.();
   }, [closedReason]);
@@ -1735,6 +1850,25 @@ export function SpaceFrame({
             </Button>
           </AlertDescription>
         </Alert>
+      )}
+      {tapBar !== null && (
+        <div ref={tapBarBoxRef} className="contents">
+          {tapBar.kind === "link" ? (
+            <SpaceLinkBar
+              key={tapBar.href}
+              href={tapBar.href}
+              takeFocus={tapBar.clicked}
+              onClose={() => answerTapBar(tapBar)}
+            />
+          ) : (
+            <SpaceActionBar
+              key={tapBar.id}
+              request={tapBar.request}
+              onSend={() => answerTapBar(tapBar, "send")}
+              onDismiss={() => answerTapBar(tapBar, "declined")}
+            />
+          )}
+        </div>
       )}
       {/* Focus moves here after an action or navigation, so the next one needs a new click. */}
       <div ref={frameHostRef} tabIndex={-1} className="flex min-h-0 flex-1 flex-col outline-none">

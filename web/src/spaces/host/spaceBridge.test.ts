@@ -879,6 +879,7 @@ describe("startSpaceBridge", () => {
       expect(requestAction).toHaveBeenCalledWith(
         { action: "run_card", params: { cardId: "c1" } },
         expect.any(AbortSignal),
+        expect.any(Number),
       );
       expect(port.responseFor("r1")).toEqual({
         v: 1,

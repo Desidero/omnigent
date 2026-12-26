@@ -1025,6 +1025,9 @@ the header menu), and each place is a separate entry point.
   on a phone); answering there updates the session, the Inbox and the space at once, and an
   answer given elsewhere closes the popover. Where was I shows **Awaiting response** and
   **Answer** on its session cards, and on sessions in task rows and among the other sessions, while live status is on.
+  A web link in a space (`navigation.openUrl`) opens in a new tab. In the phone apps, when the browser blocks
+  the tab, or when Omnigent didn't recognize the click, a bar above the space shows the address with **Open** and **Copy address**; it goes away once the
+  link opened, or with its ×. An action whose click Omnigent didn't recognize shows above the space too, with **Send** and **Don't send**.
   The Spaces page lists the viewer's spaces and, with sharing, a **Shared with you** section
   (where the server can't list shares, the shared spaces the viewer has opened); each
   row's **⋯** menu has **Rename**, **Pin to sidebar** / **Unpin from sidebar** and

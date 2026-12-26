@@ -575,7 +575,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     }
     requestCounter += 1;
     var id = 'r' + requestCounter + '_' + randomKey().slice(0, 8);
-    var deadlineMs = clamp(options.timeoutMs, LIMITS.defaultDeadlineMs, LIMITS.minDeadlineMs, LIMITS.maxDeadlineMs);
+    var defaultDeadlineMs = method === 'agent.v1.request' ? LIMITS.actionDeadlineMs : LIMITS.defaultDeadlineMs;
+    var deadlineMs = clamp(options.timeoutMs, defaultDeadlineMs, LIMITS.minDeadlineMs, LIMITS.maxDeadlineMs);
     var message = { v: PROTOCOL, kind: 'request', id: id, method: method, params: params, deadlineMs: deadlineMs };
     if (watchRead === true) {
       // Tells the host this read belongs to a watch, whose result it may keep for a later frame.
