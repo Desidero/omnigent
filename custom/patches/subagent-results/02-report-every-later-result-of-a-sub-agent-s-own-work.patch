@@ -1,0 +1,3401 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Sat, 26 Dec 2026 22:42:06 +0000
+Subject: [PATCH] fix(runner): report every later result of a sub-agent's own
+ work
+
+A sub-agent often ends its turn to wait for something it started, reports that,
+and then carries on by itself. Its parent got only the first result, and could
+wait for hours for the real one. The previous patch covers background commands
+in Claude; this covers the rest, and decides in one place (ChildTurns) what the
+end of a turn means for the parent: deliver, hold, ignore or replay.
+
+- A turn started by the runtime's notice about the sub-agent's own sub-agent,
+  timer or background task counts as its own, for Claude, Codex and SDK
+  sub-agents. Notices are recognized by their shape, not their wording.
+- A turn someone else prompted, one typed into Codex's own terminal, and a
+  replay neither reach the parent nor replace a result it has yet to read. A
+  message sent while the sub-agent's own turn runs only steers it.
+- A dispatch is answered by the turn that took its prompt, not by the first one
+  that ends. Codex names that turn; Claude's forwarder says whether a prompt
+  joined a turn the sub-agent had started itself, also after it restarts.
+- A later result that leaves a background command running is held, so a lasting
+  dev server does not wake the parent at every turn. The newest one is sent when
+  nothing runs any more, on a failure, a question or a stop, or after five
+  minutes. The first result of a dispatch is never held.
+- The parent's read receipt is withdrawn while a newer result is unread, by one
+  writer per sub-agent, so a restarted runner recovers that result. Later
+  results still arrive after a restart; one may arrive twice.
+- A turn end is no longer acknowledged as unknown when the session can't be
+  read to find out whose it is.
+- After a cancel, someone else's next turn no longer passes for the cancelled
+  one's late result.
+- The notice about a blocked sub-agent stays on one line.
+
+Also fixes a regression of the previous patch: a turn end the parent did not
+ask for cleared the delivered result's id, so a full inbox that dropped that
+result left its dispatch registered for good.
+
+Not upstream yet: not proposed, it builds on the previous patch and there is no
+pushed contribution branch; drop this copy once upstream delivers these results.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ feature-map/session-orchestration.md          |  19 +
+ omnigent/harnesses/claude_native/bridge.py    |  14 +-
+ omnigent/harnesses/claude_native/forwarder.py | 104 ++-
+ omnigent/native/_native_post_delivery.py      |   5 +
+ omnigent/runner/_entry.py                     |   1 +
+ omnigent/runner/app.py                        | 199 ++++-
+ omnigent/runner/subagent_recovery.py          |  25 +-
+ omnigent/runner/subagent_turns.py             | 185 ++++
+ omnigent/runner/subagent_work.py              | 361 +++++---
+ omnigent/runner/tool_dispatch.py              |  73 +-
+ omnigent/runtime/subagent_block_notifier.py   |   2 +-
+ omnigent/wake_notices.py                      |  41 +
+ .../forwarder/test_compaction_hooks.py        |   3 +-
+ .../forwarder/test_failure_telemetry.py       |   7 +-
+ .../claude_native/forwarder/test_status.py    | 141 ++-
+ .../forwarder/test_subagent_status.py         |   6 +-
+ .../forwarder/test_transcript_cursors.py      |   3 +-
+ .../test_native_subagent_inbox_delivery.py    |  40 +-
+ tests/runner/test_runner_queue_caps.py        |  57 +-
+ tests/runner/test_subagent_later_results.py   | 801 ++++++++++++++++++
+ tests/runner/test_subagent_turns.py           | 155 ++++
+ tests/test_wake_notices.py                    |  92 ++
+ 22 files changed, 2059 insertions(+), 275 deletions(-)
+ create mode 100644 omnigent/runner/subagent_turns.py
+ create mode 100644 omnigent/wake_notices.py
+ create mode 100644 tests/runner/test_subagent_later_results.py
+ create mode 100644 tests/runner/test_subagent_turns.py
+ create mode 100644 tests/test_wake_notices.py
+
+diff --git a/feature-map/session-orchestration.md b/feature-map/session-orchestration.md
+index 5abfc9b987e83b7ff51bf0ff9d3bb0560ddac1d1..a1f7329bfe7a731c7117a5c535a75cd1d9dbf086 100644
+--- a/feature-map/session-orchestration.md
++++ b/feature-map/session-orchestration.md
+@@ -430,6 +430,25 @@ tests/server/integration/test_session_orchestration.py --reruns 0` checks the
+   the opaque creator ID remains in worker metadata, never the creator's title.
+   Forks drop the creator label. Older workers have no label; there is no
+   backfill or automatic completion reply.
++- A sub-agent that carries on by itself after reporting, because its own
++  sub-agent, timer or background command finished, reports each later result to
++  its parent too, under the same dispatch. A turn a person or another session
++  prompts is not the parent's; it also ends that, until the parent's next
++  message. A message sent while such a turn runs only steers it. A turn typed
++  into Codex's own terminal is not the parent's either. This covers Claude
++  sub-agents, and Codex and SDK ones in the parent's own runner.
++- The parent's read receipt is withdrawn while a later result is unread, so a
++  runner restart recovers it. A failed write is repeated within 30 seconds; a
++  runner that dies in between can lose that result. After a restart the parent
++  may get a result twice.
++- After a cancel, only the cancelled turn itself can still deliver its result,
++  and no longer once someone else prompted the sub-agent.
++- The first result of a dispatch is always sent at once. A later one that leaves
++  a background command running is held, and the next one replaces it. The newest
++  is sent when a turn ends with nothing running or fails, when someone else
++  prompts the sub-agent, when it asks a question or is stopped, or five minutes
++  after the first was held. Only Claude reports the commands still running, so
++  other harnesses, Codex included, never hold a result.
+ 
+ - Same host also means the same workspace, inherited together from the host-bound
+   ancestor for child managers. Separate sessions do not isolate filesystem edits.
+diff --git a/omnigent/harnesses/claude_native/bridge.py b/omnigent/harnesses/claude_native/bridge.py
+index 08ab33a621aee18cc167f27a6d57c0e920fc929b..9312ad218a1d95a44e5427aa0274eec86349b7c0 100644
+--- a/omnigent/harnesses/claude_native/bridge.py
++++ b/omnigent/harnesses/claude_native/bridge.py
+@@ -112,6 +112,7 @@ from omnigent.util.json_serialization import (
+     json_value_transport_safe,
+ )
+ from omnigent.util.json_types import JsonObject as _JsonObject
++from omnigent.wake_notices import is_own_wake_text
+ 
+ if TYPE_CHECKING:
+     import httpx
+@@ -1286,8 +1287,9 @@ class ClaudeHookRecord:
+     :param failure_context: Structured evidence supplied by this hook record.
+     :param completion_output: Authoritative ``Stop`` reply, including an empty
+         reply. ``None`` when absent or malformed; never truncated here.
+-    :param prompt_is_task_notification: Whether a ``UserPromptSubmit`` prompt is
+-        Claude's own background-task notification rather than input sent to it.
++    :param prompt_is_own_wake: Whether a ``UserPromptSubmit`` prompt only tells the
++        session about its own work: Claude's background-task notification, or a
++        runtime notice such as a finished sub-agent's.
+     """
+ 
+     event_cursor: int
+@@ -1316,7 +1318,7 @@ class ClaudeHookRecord:
+     failure_context: FailureContext | None = None
+     completion_output: str | None = None
+     completion_anchor: int | None = None
+-    prompt_is_task_notification: bool = False
++    prompt_is_own_wake: bool = False
+ 
+ 
+ @dataclass(frozen=True)
+@@ -6992,11 +6994,11 @@ def _hook_record_from_jsonl_record(record: _JsonlRecord) -> ClaudeHookRecord:
+         failure_message=failure_message,
+         failure_context=failure_context,
+         completion_output=completion_output,
+-        prompt_is_task_notification=(
++        prompt_is_own_wake=(
+             event_name == "UserPromptSubmit"
+             and isinstance(payload, dict)
+-            and isinstance(payload.get("prompt"), str)
+-            and _is_trusted_agent_notification_text(payload["prompt"])
++            and isinstance(prompt := payload.get("prompt"), str)
++            and (_is_trusted_agent_notification_text(prompt) or is_own_wake_text(prompt))
+         ),
+     )
+ 
+diff --git a/omnigent/harnesses/claude_native/forwarder.py b/omnigent/harnesses/claude_native/forwarder.py
+index 14fb1a3c91992a803aae3972e7fbc420aaa34b91..97c67d5c19d93c92687ce28a8c743d30e11ffb9a 100644
+--- a/omnigent/harnesses/claude_native/forwarder.py
++++ b/omnigent/harnesses/claude_native/forwarder.py
+@@ -675,12 +675,19 @@ class HookForwardState:
+         seeking into a stale offset.
+     :param posted_compaction_status_key: Identity of a successfully posted
+         compaction status whose hook cursor is still held for snapshot retries.
++    :param turn_prompted: Whether input was sent since the last Stop, for a restarted
++        forwarder; ``None`` when unknown.
++    :param own_turn_open: Whether a notice about the session's own work opened the turn.
++    :param turn_took_input: Whether someone else's input joined such a turn.
+     """
+ 
+     event_cursor: int
+     byte_offset: int | None = None
+     cursor_fingerprint: str | None = None
+     posted_compaction_status_key: str | None = None
++    turn_prompted: bool | None = None
++    own_turn_open: bool = False
++    turn_took_input: bool = False
+ 
+ 
+ @dataclass(frozen=True)
+@@ -1150,9 +1157,12 @@ class _ForwardDedupeState:
+     old_session_release: _PendingRelease | None = None
+     # Hook cursor of the latest parent prompt; it identifies a turn before any output.
+     prompt_submit_cursor: int | None = None
+-    # Whether input was sent since the last Stop. Unknown history after a restart
+-    # counts as prompted, so only a turn seen starting on its own reports False.
+-    turn_prompted: bool = True
++    # Whether input was sent since the last Stop; ``None`` until this forwarder knows.
++    turn_prompted: bool | None = None
++    # Whether a notice about the session's own work opened the current turn. A prompt
++    # sent during it only steers that turn.
++    own_turn_open: bool = False
++    turn_took_input: bool = False
+     # The visible API retry already reported as failed / interrupted, and its prompt;
+     # they clear once the retry row leaves the pane or a newer prompt is submitted.
+     api_retry_reported: bool = False
+@@ -5626,6 +5636,9 @@ async def _forward_available_status_events(
+     """
+     if compaction_retry_tracker is None:
+         compaction_retry_tracker = retry_tracker
++    if dedupe.turn_prompted is None:
++        dedupe.turn_prompted, dedupe.own_turn_open = state.turn_prompted, state.own_turn_open
++        dedupe.turn_took_input = state.turn_took_input
+     result = await asyncio.to_thread(_read_hook_events_for_state, bridge_dir, state)
+     # Read all session ids ever pinned to this bridge so a rotation race
+     # (batch spans the old id's StopFailure and the new SessionStart)
+@@ -5643,12 +5656,15 @@ async def _forward_available_status_events(
+             state.byte_offset or 0
+         ):
+             return state
+-        durable = HookForwardState(
+-            event_cursor=result.event_cursor,
+-            byte_offset=result.byte_offset,
+-            cursor_fingerprint=_jsonl_cursor_fingerprint(
+-                bridge_dir / _HOOKS_FILE, result.byte_offset
++        durable = _with_turn_origin(
++            HookForwardState(
++                event_cursor=result.event_cursor,
++                byte_offset=result.byte_offset,
++                cursor_fingerprint=_jsonl_cursor_fingerprint(
++                    bridge_dir / _HOOKS_FILE, result.byte_offset
++                ),
+             ),
++            dedupe,
+         )
+         await _write_hook_state_async(bridge_dir, durable)
+         return durable
+@@ -5656,12 +5672,15 @@ async def _forward_available_status_events(
+     durable = state
+     for record in result.records:
+         status = _HOOK_EVENT_TO_STATUS.get(record.event_name or "")
+-        next_durable = HookForwardState(
+-            event_cursor=record.event_cursor,
+-            byte_offset=record.byte_offset,
+-            cursor_fingerprint=_jsonl_cursor_fingerprint(
+-                bridge_dir / _HOOKS_FILE, record.byte_offset
++        next_durable = _with_turn_origin(
++            HookForwardState(
++                event_cursor=record.event_cursor,
++                byte_offset=record.byte_offset,
++                cursor_fingerprint=_jsonl_cursor_fingerprint(
++                    bridge_dir / _HOOKS_FILE, record.byte_offset
++                ),
+             ),
++            dedupe,
+         )
+         # Subagent lifecycle hooks land in the same hooks.jsonl as parent
+         # events because subagent processes inherit the parent's hook
+@@ -5732,6 +5751,8 @@ async def _forward_available_status_events(
+             except Exception as exc:  # noqa: BLE001 - telemetry cannot block status forwarding
+                 _logger.debug("Claude historical failure telemetry failed: %s", type(exc).__name__)
+             retry_tracker.discard(retry_key)
++            dedupe.own_turn_open = False
++            next_durable = _with_turn_origin(next_durable, dedupe)
+             durable = next_durable
+             await _write_hook_state_async(bridge_dir, durable)
+             continue
+@@ -5740,8 +5761,14 @@ async def _forward_available_status_events(
+                 record, parent_claude_session_ids=parent_claude_session_ids
+             ):
+                 dedupe.prompt_submit_cursor = record.event_cursor
+-                if not record.prompt_is_task_notification:
++                if record.prompt_is_own_wake:
++                    dedupe.own_turn_open = True
++                    dedupe.turn_prompted = bool(dedupe.turn_prompted)
++                elif dedupe.own_turn_open:
++                    dedupe.turn_took_input = True
++                else:
+                     dedupe.turn_prompted = True
++                next_durable = _with_turn_origin(next_durable, dedupe)
+                 with contextlib.suppress(Exception):
+                     # This proves Claude saw a submit; later hooks can still block the turn.
+                     _logger.info(
+@@ -6038,6 +6065,7 @@ async def _forward_available_status_events(
+             continue
+         if retry_tracker.retry_delay_s(retry_key) is not None:
+             return durable
++        ends_turn = status in ("idle", "failed")
+         failure_context: FailureContext | None = None
+         transcript_context: FailureContext | None = None
+         status_response_id = response_id
+@@ -6119,12 +6147,11 @@ async def _forward_available_status_events(
+                 # never on an interrupt, so its ``idle`` edge is a confirmed
+                 # turn completion, unlike quiescence-derived idles.
+                 turn_completed=True if status == "idle" else None,
+-                turn_prompted=dedupe.turn_prompted if status == "idle" else None,
++                turn_prompted=dedupe.turn_prompted if ends_turn else None,
++                turn_took_input=True if ends_turn and dedupe.turn_took_input else None,
+                 # Stops forwarded in one pass share ``response_id``; the record does not.
+                 completion_id=(
+-                    f"hook:{record.event_cursor}:{record.byte_offset}"
+-                    if status == "idle"
+-                    else None
++                    f"hook:{record.event_cursor}:{record.byte_offset}" if ends_turn else None
+                 ),
+                 # Only the ``Stop`` (idle) edge carries an authoritative
+                 # background-shell count — ``0`` clears the tally, ``N`` sets it.
+@@ -6176,8 +6203,9 @@ async def _forward_available_status_events(
+                         http_error=exc,
+                         response_id=status_response_id,
+                     )
+-                if status == "idle":
+-                    dedupe.turn_prompted = False
++                if ends_turn:
++                    dedupe.turn_prompted = dedupe.own_turn_open = dedupe.turn_took_input = False
++                    next_durable = _with_turn_origin(next_durable, dedupe)
+                 durable = next_durable
+                 await _write_hook_state_async(bridge_dir, durable)
+                 continue
+@@ -6207,8 +6235,9 @@ async def _forward_available_status_events(
+                 extra={"session_id": session_id},
+             )
+         retry_tracker.clear(retry_key)
+-        if status == "idle":
+-            dedupe.turn_prompted = False
++        if ends_turn:
++            dedupe.turn_prompted = dedupe.own_turn_open = dedupe.turn_took_input = False
++            next_durable = _with_turn_origin(next_durable, dedupe)
+         if status_response_id is not None and not _is_blocked_stop_edge(record, dedupe):
+             # The turn ended — record its id as a pending settle so a later
+             # assistant entry still inheriting it is marked as a scheduled
+@@ -6222,10 +6251,15 @@ async def _forward_available_status_events(
+             pending_settled_response_id=dedupe.pending_settled_response_id,
+             pending_settled_at=dedupe.pending_settled_at,
+         )
+-    durable = HookForwardState(
+-        event_cursor=result.event_cursor,
+-        byte_offset=result.byte_offset,
+-        cursor_fingerprint=_jsonl_cursor_fingerprint(bridge_dir / _HOOKS_FILE, result.byte_offset),
++    durable = _with_turn_origin(
++        HookForwardState(
++            event_cursor=result.event_cursor,
++            byte_offset=result.byte_offset,
++            cursor_fingerprint=_jsonl_cursor_fingerprint(
++                bridge_dir / _HOOKS_FILE, result.byte_offset
++            ),
++        ),
++        dedupe,
+     )
+     await _write_hook_state_async(bridge_dir, durable)
+     return durable
+@@ -9099,6 +9133,7 @@ def _read_hook_state(bridge_dir: Path) -> HookForwardState | None:
+     byte_offset = raw.get("byte_offset")
+     cursor_fingerprint = raw.get("cursor_fingerprint")
+     posted_compaction_status_key = raw.get("posted_compaction_status_key")
++    turn_prompted = raw.get("turn_prompted")
+     if not isinstance(event_cursor, int) or event_cursor < 0:
+         return None
+     if byte_offset is not None and (not isinstance(byte_offset, int) or byte_offset < 0):
+@@ -9114,6 +9149,19 @@ def _read_hook_state(bridge_dir: Path) -> HookForwardState | None:
+         byte_offset=byte_offset,
+         cursor_fingerprint=cursor_fingerprint,
+         posted_compaction_status_key=posted_compaction_status_key,
++        turn_prompted=turn_prompted if isinstance(turn_prompted, bool) else None,
++        own_turn_open=raw.get("own_turn_open") is True,
++        turn_took_input=raw.get("turn_took_input") is True,
++    )
++
++
++def _with_turn_origin(state: HookForwardState, dedupe: _ForwardDedupeState) -> HookForwardState:
++    """Save who started the current turn along with the hook cursor it belongs to."""
++    return replace(
++        state,
++        turn_prompted=dedupe.turn_prompted,
++        own_turn_open=dedupe.own_turn_open,
++        turn_took_input=dedupe.turn_took_input,
+     )
+ 
+ 
+@@ -9136,6 +9184,10 @@ def _write_hook_state(bridge_dir: Path, state: HookForwardState) -> None:
+         payload["cursor_fingerprint"] = state.cursor_fingerprint
+     if state.posted_compaction_status_key is not None:
+         payload["posted_compaction_status_key"] = state.posted_compaction_status_key
++    if state.turn_prompted is not None:
++        payload["turn_prompted"] = state.turn_prompted
++        payload["own_turn_open"] = state.own_turn_open
++        payload["turn_took_input"] = state.turn_took_input
+     _write_json_atomic(bridge_dir / _HOOK_STATE_FILE, payload)
+ 
+ 
+diff --git a/omnigent/native/_native_post_delivery.py b/omnigent/native/_native_post_delivery.py
+index 27c8d9cc5507c67e0315aae72ed39f9769e2723a..b13e7dd2573891ce48c845267d5b55c81a0e415d 100644
+--- a/omnigent/native/_native_post_delivery.py
++++ b/omnigent/native/_native_post_delivery.py
+@@ -181,6 +181,7 @@ async def post_external_session_status(
+     failure_context: object = None,
+     turn_completed: bool | None = None,
+     turn_prompted: bool | None = None,
++    turn_took_input: bool | None = None,
+     completion_id: str | None = None,
+ ) -> None:
+     """Post one ``external_session_status`` event to the Sessions API.
+@@ -224,6 +225,8 @@ async def post_external_session_status(
+         of display text. Older servers ignore this additive field.
+     :param turn_prompted: Whether the finished turn began with input sent to the
+         harness, as opposed to a turn it resumed on its own. ``None`` omits it.
++    :param turn_took_input: ``True`` when input sent to the harness joined a turn it had
++        resumed on its own. ``None`` omits it.
+     :param completion_id: Stable id of the record that ended the turn, e.g.
+         ``"hook:12:3456"``; it differs per finished turn even when ``response_id``
+         does not. ``None`` omits it.
+@@ -246,6 +249,8 @@ async def post_external_session_status(
+         data["turn_completed"] = turn_completed
+     if turn_prompted is not None:
+         data["turn_prompted"] = turn_prompted
++    if turn_took_input is not None:
++        data["turn_took_input"] = turn_took_input
+     if completion_id is not None:
+         data["completion_id"] = completion_id
+     resp = await client.post(
+diff --git a/omnigent/runner/_entry.py b/omnigent/runner/_entry.py
+index 6f018e7c6ff358ce41b1e2f46752a8d85386cf06..a12a4b31e7010ebe421616882590583a311e05c2 100644
+--- a/omnigent/runner/_entry.py
++++ b/omnigent/runner/_entry.py
+@@ -2357,6 +2357,7 @@ def create_app(
+             run_subagent_launch_reaper(
+                 mark_terminal=app.state.mark_subagent_terminal_and_wake,
+                 reconcile_pending=app.state.reconcile_pending_subagent_results,
++                tend_results=app.state.tend_subagent_results,
+             ),
+             name="runner-subagent-launch-reaper",
+         )
+diff --git a/omnigent/runner/app.py b/omnigent/runner/app.py
+index 6682a5d62a1c6909e226fe3c02c33e0704e8dca8..611764da4622c46f0bb752451a2cbe173f337abd 100644
+--- a/omnigent/runner/app.py
++++ b/omnigent/runner/app.py
+@@ -230,11 +230,16 @@ from omnigent.runner.subagent_routing import (
+     routing_class_from_snapshot,
+     session_routing_class,
+ )
++from omnigent.runner.subagent_turns import ChildTurns
+ from omnigent.runner.subagent_work import (
+     _CODEX_NATIVE_HARNESS,
++    _SUBAGENT_DELIVERY_DELIVERED,
++    _SUBAGENT_DELIVERY_HELD,
+     _SUBAGENT_DELIVERY_MISSING_PARENT_INBOX,
+     _SUBAGENT_TERMINAL_STATUSES,
+     _WAKE_POST_MAX_ATTEMPTS,
++    RESULT_HOLD_S,
++    SUBAGENT_DISPATCH_ID_LABEL_KEY,
+     WakeOutcome,
+     _child_session_parents,
+     _ChildParentMeta,
+@@ -253,6 +258,7 @@ from omnigent.runner.subagent_work import (
+     _SubagentWorkEntry,
+     _truncate_child_preview,
+     arm_subagent_child_start_timeout,
++    child_turns,
+     get_subagent_work,
+     latest_wake_eligible_subagent_work,
+     list_subagent_work,
+@@ -260,7 +266,11 @@ from omnigent.runner.subagent_work import (
+     mark_subagent_work_terminal,
+     note_subagent_child_start_reported,
+     note_subagent_child_turn_settled,
++    note_subagent_prompted,
++    release_held_result,
+     subagent_needs_inbox_wake,
++    tracked_child_turns,
++    undelivered_subagent_dispatch_id,
+     unregister_child_session,
+     unregister_subagent_work_for_session,
+     wrapper_label_from_labels,
+@@ -291,6 +301,7 @@ from omnigent.spec.types import AgentSpec, LocalToolInfo, SkillSpec
+ from omnigent.util.dedicated_executor import DedicatedExecutor
+ from omnigent.util.http_retry import clearly_unaccepted, retry_unaccepted
+ from omnigent.util.json_types import JsonObject as _JsonObject
++from omnigent.wake_notices import is_own_wake_message
+ 
+ _logger = logging.getLogger(__name__)
+ _CATCH_UP_ACCEPTED_RERUNS = itertools.count(1)
+@@ -1089,6 +1100,8 @@ class _SessionSnapshot:
+         envelope's override, for resource launches after reconnect.
+     :param parent_owned: ``True`` for a native/ACP transcript mirror, whose
+         ``sub_agent_name`` is a display name rather than a declared child.
++    :param dispatch_id: The parent's latest dispatch to a sub-agent, if it has one.
++    :param dispatch_read: Whether the parent has read all that dispatch produced.
+     """
+ 
+     ok: bool
+@@ -1102,6 +1115,8 @@ class _SessionSnapshot:
+     wrapper_label: str | None = None
+     harness: str | None = None
+     parent_owned: bool = False
++    dispatch_id: str | None = None
++    dispatch_read: bool = False
+     factory_role_automation: bool = False
+ 
+ 
+@@ -2210,6 +2225,9 @@ def create_runner_app(
+     # Sessions whose forwarder reported a running edge it has not closed yet. A web turn
+     # can steer into a turn agy's reader already holds open, so a new turn keeps the mark.
+     _forwarder_turn_open: set[str] = set()
++    # Sessions whose current turn was started by a notice about their own work.
++    # With whether someone else's input joined the turn.
++    _own_wake_turns: dict[str, bool] = {}
+     # Detached watchers answering a /model confirm dialog that pops after
+     # the active turn settles (a mid-turn switch queues in the composer).
+     _model_dialog_watchers: set[asyncio.Task[None]] = set()
+@@ -2442,6 +2460,7 @@ def create_runner_app(
+         """Drop a native session's status record and any dialog wait."""
+         _native_pane_status.pop(session_id, None)
+         _forwarder_turn_open.discard(session_id)
++        _own_wake_turns.pop(session_id, None)
+         _forget_dialog_wait(session_id)
+ 
+     def _forget_dialog_wait(session_id: str) -> None:
+@@ -3350,6 +3369,8 @@ def create_runner_app(
+             wrapper_label: str | None = None
+             harness: str | None = None
+             parent_owned = False
++            dispatch_id: str | None = None
++            dispatch_read = False
+             try:
+                 resp = await server_client.get(
+                     f"/v1/sessions/{session_id}", params=_SESSION_METADATA_PARAMS
+@@ -3375,6 +3396,11 @@ def create_runner_app(
+                         agent_name = raw_agent_name
+                     wrapper_label = wrapper_label_from_labels(body.get("labels"))
+                     parent_owned = is_parent_owned_subagent_labels(body.get("labels"))
++                    labels = body.get("labels")
++                    dispatch = labels.get(SUBAGENT_DISPATCH_ID_LABEL_KEY) if labels else None
++                    if isinstance(dispatch, str) and dispatch:
++                        dispatch_id = dispatch
++                        dispatch_read = undelivered_subagent_dispatch_id(labels) is None
+                     raw_harness = body.get("harness")
+                     if isinstance(raw_harness, str) and raw_harness != "auto":
+                         harness = raw_harness
+@@ -3392,6 +3418,8 @@ def create_runner_app(
+                 wrapper_label=wrapper_label,
+                 harness=harness,
+                 parent_owned=parent_owned,
++                dispatch_id=dispatch_id,
++                dispatch_read=dispatch_read,
+                 factory_role_automation=_factory_role_automation(session_id),
+             )
+             if snapshot.ok and snapshot.agent_id is not None:
+@@ -5348,6 +5376,8 @@ def create_runner_app(
+         _deferred_async_result_wakes.discard(session_id)
+         _session_sub_agent_names.pop(session_id, None)
+         unregister_child_session(session_id)
++        if (released := release_held_result(session_id)) is not None:
++            _wake_parent_for_result(released)
+         unregister_subagent_work_for_session(session_id)
+         if filesystem_registry is not None:
+             filesystem_registry.unregister_conversation(session_id)
+@@ -5490,6 +5520,27 @@ def create_runner_app(
+         agent = native_coding_agent_for_harness(_session_harness_name(conv_id))
+         return agent is not None and agent.key in _TURN_OUTCOME_CONFIRMING_NATIVE_AGENTS
+ 
++    def _reported_turn(
++        conv_id: str, edge: Mapping[str, object]
++    ) -> tuple[str | None, bool | None, bool]:
++        """
++        The id, ``turn_prompted`` and ``turn_took_input`` of the turn a status edge ends.
++
++        Claude's forwarder sees every prompt and says both. Codex names its turns; only
++        this runner knows that its own notice started one.
++        """
++        completion_id, prompted = edge.get("completion_id"), edge.get("turn_prompted")
++        if isinstance(completion_id, str):
++            took_input = edge.get("turn_took_input") is True
++            return completion_id, prompted if isinstance(prompted, bool) else None, took_input
++        response_id = edge.get("response_id")
++        if _session_harness_name(conv_id) != _CODEX_NATIVE_HARNESS or not isinstance(
++            response_id, str
++        ):
++            return None, None, False
++        own = _own_wake_turns.get(conv_id)
++        return response_id, None if own is None else False, own is True
++
+     def _publish_turn_status(
+         conv_id: str,
+         status: str,
+@@ -5790,6 +5841,8 @@ def create_runner_app(
+             taken.remember(identity, accepted)
+             if active:
+                 taken[identity] = accepted
++        if active and conv_id in _own_wake_turns and not is_own_wake_message(body):
++            _own_wake_turns[conv_id] = True
+ 
+     def _forget_refused_input(conv_id: str, body: Mapping[str, Any]) -> None:
+         taken = _turn_pending_ids.get(conv_id)
+@@ -5823,6 +5876,18 @@ def create_runner_app(
+         _active_turns[conv_id] = None
+         _compaction_stopped_turns.discard(conv_id)
+         turn_inputs = inputs if inputs is not None else [body] if body is not None else []
++        if turn_inputs and all(is_own_wake_message(turn_input) for turn_input in turn_inputs):
++            # A notice typed into a turn already under way does not make it the session's own.
++            if conv_id not in _forwarder_turn_open:
++                _own_wake_turns[conv_id] = False
++        elif turn_inputs and not (
++            conv_id in _forwarder_turn_open or (inputs and conv_id in _own_wake_turns)
++        ):
++            # Otherwise the message steers an open turn, or was queued during one whose
++            # result waits for this follow-up; either way the turn stays whose it was.
++            _own_wake_turns.pop(conv_id, None)
++            if (released := note_subagent_prompted(conv_id)) is not None:
++                _wake_parent_for_result(released)
+         _turn_occurrences[conv_id] = _shared_scheduled_run(turn_inputs)
+         _turn_bind_epoch[conv_id] = next(_turn_epoch_seq)
+         _turn_handoff_state[conv_id] = (_turn_bind_epoch[conv_id], False)
+@@ -6052,6 +6117,11 @@ def create_runner_app(
+                 )
+                 waiting = has_running_children or conv_id in _subagent_wake_pending
+                 _publish_turn_status(conv_id, "waiting" if waiting else "idle")
++        # A native turn's end comes from its forwarder instead.
++        own_turn = not _is_native_harness(conv_id)
++        turn_id = f"response:{owner_response_id}" if own_turn and owner_response_id else None
++        turn_prompted = False if own_turn and conv_id in _own_wake_turns else None
++        turn_took_input = own_turn and _own_wake_turns.get(conv_id) is True
+         if was_interrupted or cancelled:
+             if conv_id in _desynced_sessions and not has_buffered:
+                 # This turn was torn down by desync recovery (which sets the
+@@ -6075,12 +6145,18 @@ def create_runner_app(
+                 conv_id,
+                 status="failed",
+                 output=f"Error: sub-agent turn failed: {error.get('message', 'unknown')}",
++                turn_id=turn_id,
++                turn_prompted=turn_prompted,
++                turn_took_input=turn_took_input,
+             )
+         elif not _is_native_harness(conv_id) and not has_buffered:
+             _mark_subagent_terminal_and_wake(
+                 conv_id,
+                 status="completed",
+                 output=_extract_last_assistant_text(conv_id),
++                turn_id=turn_id,
++                turn_prompted=turn_prompted,
++                turn_took_input=turn_took_input,
+             )
+         elif _is_native_harness(conv_id):
+             # A clean native turn end acknowledges prompt submission, so the
+@@ -6951,6 +7027,7 @@ def create_runner_app(
+             return
+         if not subagent_needs_inbox_wake(entry):
+             return
++        turns = child_turns(entry.child_session_id)
+         _schedule_inbox_wake(
+             entry.parent_session_id,
+             lambda _pending: _format_subagent_wake_notice(
+@@ -6961,11 +7038,7 @@ def create_runner_app(
+             ),
+             source_id=entry.child_session_id,
+             trigger_id=f"subagent:{entry.work_id}:{entry.status}"
+-            + (
+-                f":{entry.completed_turn_ids[-1]}"
+-                if entry.resumed_turn and entry.completed_turn_ids
+-                else ""
+-            ),
++            + (f":{turns.result_turn}" if turns is not None and turns.results > 1 else ""),
+             created_by=entry.created_by,
+             is_rewake=is_rewake,
+         )
+@@ -7189,7 +7262,9 @@ def create_runner_app(
+         confirmed_completion: bool = False,
+         confirmed_cancellation: bool = False,
+         turn_id: str | None = None,
+-        unprompted_turn: bool = False,
++        turn_prompted: bool | None = None,
++        turn_took_input: bool = False,
++        background_work: bool = False,
+     ) -> _SubagentDeliveryAck:
+         ack = mark_subagent_work_terminal(
+             child_session_id,
+@@ -7199,23 +7274,63 @@ def create_runner_app(
+             confirmed_completion=confirmed_completion,
+             confirmed_cancellation=confirmed_cancellation,
+             turn_id=turn_id,
+-            unprompted_turn=unprompted_turn,
++            turn_prompted=turn_prompted,
++            turn_took_input=turn_took_input,
++            background_work=background_work,
+         )
++        if ack.reason in (_SUBAGENT_DELIVERY_DELIVERED, _SUBAGENT_DELIVERY_HELD):
++            _own_wake_turns.pop(child_session_id, None)
+         if ack.entry is not None and ack.delivered_now:
+-            parent_id = ack.entry.parent_session_id
+-            inbox = _session_inboxes.get(parent_id)
+-            if (
+-                ack.entry.resumed_turn
+-                and parent_id not in _active_turns
+-                and inbox is not None
+-                and inbox.qsize() == 1
+-            ):
+-                # The parent already read everything before this result, so an
+-                # earlier wake still marked pending cannot cover it.
+-                _subagent_wake_pending.discard(parent_id)
+-            _schedule_subagent_wake(ack.entry)
++            _wake_parent_for_result(ack.entry)
++        if (turns := child_turns(child_session_id)) is not None:
++            _start_receipt_write(child_session_id, turns)
+         return ack
+ 
++    def _start_receipt_write(child_session_id: str, turns: ChildTurns) -> None:
++        """Correct the server's read receipt if it is wrong; the sweep repeats a failed write."""
++        from omnigent.runner.tool_dispatch import sync_subagent_receipt
++
++        if turns.wanted_receipt() is None or turns.receipt.lock.locked():
++            return  # A writer under way checks again before it ends.
++        task = asyncio.get_running_loop().create_task(
++            sync_subagent_receipt(server_client, child_session_id)
++        )
++        task.add_done_callback(_background_tasks.discard)
++        _background_tasks.add(task)
++
++    def _wake_parent_for_result(entry: _SubagentWorkEntry) -> None:
++        parent_id = entry.parent_session_id
++        inbox = _session_inboxes.get(parent_id)
++        turns = child_turns(entry.child_session_id)
++        if (
++            turns is not None
++            and turns.results > 1
++            and parent_id not in _active_turns
++            and inbox is not None
++            and inbox.qsize() == 1
++            and parent_id not in _stranded_wake_kinds
++        ):
++            # The parent already read everything before this result, so an earlier wake
++            # still marked pending cannot cover it. One whose POST is still out can: it
++            # sends the parent to its inbox, where this result waits.
++            _subagent_wake_pending.discard(parent_id)
++        _schedule_subagent_wake(entry)
++
++    async def _tend_subagent_results() -> None:
++        """Send held results that waited long enough or whose child asks something."""
++        from omnigent.harnesses.claude_native import bridge
++
++        for child_id, turns in tracked_child_turns():
++            _start_receipt_write(child_id, turns)
++            if turns.held_since is not None and (
++                time.time() - turns.held_since >= RESULT_HOLD_S
++                or bridge.fresh_approval_wait_markers(child_id)
++            ):
++                if (released := release_held_result(child_id)) is not None:
++                    _wake_parent_for_result(released)
++
++    app.state.tend_subagent_results = _tend_subagent_results
++
+     # Seam for the entrypoint's launch reaper (and tests): terminal delivery
+     # that also schedules the parent wake POST, not just the inbox insert.
+     app.state.mark_subagent_terminal_and_wake = _mark_subagent_terminal_and_wake
+@@ -8740,6 +8855,8 @@ def create_runner_app(
+                 should_dispatch_locally,
+             )
+ 
++            # The parent's dispatch as this message was sent: one sent later has its own turn.
++            stream_turns = child_turns(conv_id)
+             turn_input_identity = _input_identity(body)
+             if (
+                 harness_name == "claude-native"
+@@ -9173,6 +9290,15 @@ def create_runner_app(
+                                             ).validate_python(raw_native_acceptance)
+                                         except ValidationError:
+                                             _native_acceptance = None
++                                        if (
++                                            harness_name == _CODEX_NATIVE_HARNESS
++                                            and _native_acceptance is not None
++                                            and stream_turns is not None
++                                            and not is_own_wake_message(body)
++                                        ):
++                                            stream_turns.note_accepted(
++                                                _native_acceptance.response_id
++                                            )
+                                         if (
+                                             harness_name == "codex-native"
+                                             and body.get("factory_capped_input") is True
+@@ -9879,6 +10005,9 @@ def create_runner_app(
+             if delivery == "queued":
+                 _latest_child_questions[conversation_id] = body
+                 _schedule_question_wake(conversation_id, body)
++                released = release_held_result(str(body.get("conversation_id")))
++                if released is not None:
++                    _wake_parent_for_result(released)
+             return JSONResponse(
+                 {"child_question": body["generation"], "parent_answerable_questions": True}
+             )
+@@ -10381,6 +10510,10 @@ def create_runner_app(
+             delivery_ack: _SubagentDeliveryAck | None = None
+             recovered_entry: _SubagentWorkEntry | None = None
+             terminal_status = None
++            edge = data if isinstance(data, dict) else {}
++            turn_id, turn_prompted, turn_took_input = _reported_turn(conversation_id, edge)
++            background_count = edge.get("background_task_count")
++            background_work = isinstance(background_count, int) and background_count > 0
+             if status in ("idle", "failed"):
+                 recovered_entry = get_subagent_work(conversation_id)
+                 turn_outcome = data.get("turn_outcome") if isinstance(data, dict) else None
+@@ -10489,6 +10622,10 @@ def create_runner_app(
+                     output=output if output is not None else "",
+                     confirmed_completion=terminal_status == "completed",
+                     confirmed_cancellation=terminal_status == "cancelled",
++                    turn_id=turn_id,
++                    turn_prompted=turn_prompted,
++                    turn_took_input=turn_took_input,
++                    background_work=background_work,
+                 )
+             elif ambiguous_idle:
+                 # This harness's forwarder marks genuine turn completions
+@@ -10523,17 +10660,6 @@ def create_runner_app(
+                     )
+                 elif status == "idle":
+                     _native_interrupt_runner.clear_pending_interrupt(conversation_id)
+-                    completion_id = data.get("completion_id") if isinstance(data, dict) else None
+-                    if not isinstance(completion_id, str):
+-                        completion_id = None
+-                    # Only Claude's forwarder reports ``turn_prompted``; a turn it saw
+-                    # Claude resume on its own reports the dispatch's newer result.
+-                    unprompted_turn = (
+-                        turn_completed is True
+-                        and isinstance(data, dict)
+-                        and data.get("turn_prompted") is False
+-                        and _session_harness_name(conversation_id) == "claude-native"
+-                    )
+                     # Only a confirmed turn-end (``turn_completed``) may correct an
+                     # optimistic grace-timer cancellation; a legacy harness's bare
+                     # idle is unconfirmed and must not overturn it.
+@@ -10542,8 +10668,10 @@ def create_runner_app(
+                         status="completed",
+                         output=output if output is not None else "",
+                         confirmed_completion=turn_completed is True,
+-                        turn_id=completion_id,
+-                        unprompted_turn=unprompted_turn,
++                        turn_id=turn_id,
++                        turn_prompted=turn_prompted,
++                        turn_took_input=turn_took_input,
++                        background_work=background_work,
+                     )
+                 elif status == "failed":
+                     _native_interrupt_runner.clear_pending_interrupt(conversation_id)
+@@ -10551,6 +10679,9 @@ def create_runner_app(
+                         conversation_id,
+                         status="failed",
+                         output=output or "Error: native sub-agent turn failed",
++                        turn_id=turn_id,
++                        turn_prompted=turn_prompted,
++                        turn_took_input=turn_took_input,
+                     )
+             if delivery_ack is not None:
+                 if (
+@@ -10565,6 +10696,10 @@ def create_runner_app(
+                 is_known = (
+                     conversation_id in _session_sub_agent_names or recovered_entry is not None
+                 )
++                if not (is_known or delivery_ack.delivered):
++                    # Whose turn ended is unknown while the session can't be read.
++                    snapshot = await _session_snapshot(conversation_id)
++                    is_known = not snapshot.ok or snapshot.parent_session_id is not None
+                 not_confirmed = _subagent_delivery_not_confirmed_response(
+                     delivery_ack,
+                     is_runner_known_subagent=is_known,
+diff --git a/omnigent/runner/subagent_recovery.py b/omnigent/runner/subagent_recovery.py
+index ca5c8a89c9ab429b8fd4e93ac71d0578faa62d02..c1be2905ea73e00cbf5f4c26e7a92ee66bf3f272 100644
+--- a/omnigent/runner/subagent_recovery.py
++++ b/omnigent/runner/subagent_recovery.py
+@@ -27,6 +27,7 @@ from omnigent.runner.subagent_work import (
+     get_subagent_work,
+     list_subagent_work,
+     register_subagent_work,
++    restore_read_dispatch,
+ )
+ from omnigent.util.json_types import JsonObject as _JsonObject
+ 
+@@ -37,6 +38,10 @@ class _ScheduleSubagentWakeFn(Protocol):
+     def __call__(self, entry: _SubagentWorkEntry, *, is_rewake: bool = False) -> None: ...
+ 
+ 
++class _SessionSnapshotFn(Protocol):
++    async def __call__(self, session_id: str, *, fresh: bool = False) -> _SessionSnapshot: ...
++
++
+ @dataclasses.dataclass(frozen=True)
+ class SubagentRecovery:
+     """Sub-agent recovery helpers the rest of the runner app calls."""
+@@ -56,7 +61,7 @@ def build_subagent_recovery(
+     _background_tasks: set[asyncio.Task[Any]],
+     _schedule_subagent_wake: _ScheduleSubagentWakeFn,
+     _session_inboxes: dict[str, asyncio.Queue[_JsonObject]],
+-    _session_snapshot: Callable[[str], Coroutine[Any, Any, _SessionSnapshot]],
++    _session_snapshot: _SessionSnapshotFn,
+     _session_sub_agent_names: dict[str, str],
+     _subagent_recovery_tasks: dict[str, asyncio.Task[None]],
+     server_client: httpx.AsyncClient,
+@@ -92,13 +97,31 @@ def build_subagent_recovery(
+         parent_id = snapshot.parent_session_id
+         if not parent_id or parent_id == conv_id:
+             return None
++        # The dispatch may be newer than the cached snapshot.
++        latest = await _session_snapshot(conv_id, fresh=True)
++        if (existing := get_subagent_work(conv_id)) is not None:
++            return existing
++        snapshot = latest if latest.ok else snapshot
+         agent = snapshot.sub_agent_name or snapshot.agent_name or "sub-agent"
++        if snapshot.dispatch_id is not None and snapshot.dispatch_read:
++            restore_read_dispatch(
++                _SubagentWorkEntry(
++                    parent_session_id=parent_id,
++                    child_session_id=conv_id,
++                    work_id=snapshot.dispatch_id,
++                    agent=agent,
++                    title=snapshot.sub_agent_name or "",
++                    wrapper_label=snapshot.wrapper_label,
++                )
++            )
++            return None
+         return register_subagent_work(
+             parent_session_id=parent_id,
+             child_session_id=conv_id,
+             agent=agent,
+             title=snapshot.sub_agent_name or "",
+             wrapper_label=snapshot.wrapper_label,
++            work_id=snapshot.dispatch_id,
+         )
+ 
+     async def _parent_is_nested_subagent(entry: _SubagentWorkEntry) -> bool:
+diff --git a/omnigent/runner/subagent_turns.py b/omnigent/runner/subagent_turns.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a1deac6aa3c5bd663c40ff2a99982176aa3b553
+--- /dev/null
++++ b/omnigent/runner/subagent_turns.py
+@@ -0,0 +1,185 @@
++"""Whose a sub-agent's turns are, and which of their ends its parent still has to get.
++
++A parent sends a child a dispatch. The child answers it, and may then go on by itself when
++its own sub-agent, timer or command finishes; those later results belong to the dispatch
++too. A turn a person or another session prompts does not, nor does what it leads to.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import dataclasses
++import enum
++
++# Enough turn ends to recognize a delayed replay of one.
++_MAX_SEEN_TURNS = 64
++# A receipt whose write may or may not have reached the server.
++_UNKNOWN_RECEIPT = "?"
++
++
++class TurnVerdict(enum.Enum):
++    """What the end of a turn means for the parent."""
++
++    DELIVER = "deliver"
++    # The child has something running that may start another turn; a newer result replaces it.
++    HOLD = "hold"
++    # Someone else's turn, or an interrupted one after a result.
++    IGNORE = "ignore"
++    REPLAY = "replay"
++
++
++@dataclasses.dataclass
++class _Receipt:
++    """What the server holds as the parent's read receipt; one writer at a time.
++
++    :param stored: The last value written, or ``None`` before the first write.
++    """
++
++    stored: str | None = None
++    lock: asyncio.Lock = dataclasses.field(default_factory=asyncio.Lock)
++
++    def start_write(self) -> None:
++        """Whether a write reaches the server is unknown until it answers."""
++        self.stored = _UNKNOWN_RECEIPT
++
++
++@dataclasses.dataclass
++class ChildTurns:
++    """One child's turns, as its parent's current dispatch sees them.
++
++    :param work_id: The current dispatch, e.g. ``"subagent_a1b2c3d4e5f6"``.
++    :param seen: Outcome of every turn end reported for the child, by turn id, including
++        those that were not the parent's and those of earlier dispatches.
++    :param receipt: The parent's read receipt, shared by the child's dispatches.
++    :param owed: The turn the dispatch itself prompted has not ended yet.
++    :param answer_turn: The turn that took the dispatch's prompt, if the harness names it.
++    :param resumes: Turns the child starts by itself still belong to the dispatch.
++    :param taken_over: Someone else prompted the child since the dispatch's last result,
++        so a cancelled dispatch can't be corrected any more.
++    :param results: How many results the dispatch has had.
++    :param result_turn: The turn whose result the parent gets, if it has an id.
++    :param held_since: Unix time since when a result is held, or ``None``.
++    :param read: The parent has read the newest result.
++    """
++
++    work_id: str
++    seen: dict[str, str] = dataclasses.field(default_factory=dict)
++    receipt: _Receipt = dataclasses.field(default_factory=_Receipt)
++    owed: bool = True
++    answer_turn: str | None = None
++    resumes: bool = True
++    taken_over: bool = False
++    results: int = 0
++    result_turn: str | None = None
++    held_since: float | None = None
++    read: bool = False
++
++    def next_dispatch(self, work_id: str) -> ChildTurns:
++        """The record of a newer dispatch, which still recognizes this one's turn ends."""
++        return ChildTurns(work_id=work_id, seen=self.seen, receipt=self.receipt)
++
++    def take(
++        self,
++        turn_id: str,
++        status: str,
++        *,
++        now: float,
++        prompted: bool | None = None,
++        took_input: bool = False,
++        background_work: bool = False,
++    ) -> TurnVerdict:
++        """
++        Take the end of a turn and decide what the parent gets of it.
++
++        :param turn_id: The same for every report of this end, e.g. ``"hook:12:3456"``.
++        :param status: ``"completed"``, ``"failed"`` or ``"cancelled"``.
++        :param now: Unix time, e.g. ``1700000000.0``.
++        :param prompted: Whether input sent to the child started the turn; ``None`` when
++            the harness can't tell.
++        :param took_input: Whether input sent to the child joined a turn it had started
++            by itself.
++        :param background_work: Whether a command the child started still runs.
++        """
++        if (known := self.seen.get(turn_id)) is not None:
++            # A turn first taken for finished may turn out to have failed.
++            if (known, status) == ("completed", "failed") and self._has_unread(turn_id):
++                self.seen[turn_id] = status
++                self.held_since = None
++                return TurnVerdict.DELIVER
++            return TurnVerdict.REPLAY
++        self.note_seen(turn_id, status)
++        if prompted and self.results and self.result_turn is None:
++            # Recovery found the result in the history; this is most likely the turn it is from.
++            self.result_turn = turn_id
++            return TurnVerdict.REPLAY
++        answers = self.owed and (
++            turn_id == self.answer_turn
++            if self.answer_turn is not None
++            else prompted is not False or took_input
++        )
++        if status == "cancelled" and self.results:
++            self.held_since = None
++            self.owed = self.owed and not answers
++            return TurnVerdict.IGNORE
++        if not answers and not (prompted is False and self.resumes):
++            if prompted:
++                self.note_prompted()
++            return TurnVerdict.IGNORE
++        self.owed = self.owed and not answers
++        self.resumes, self.taken_over = status != "cancelled", False
++        holds = background_work and prompted is False and status == "completed" and self.results
++        self.held_since = (self.held_since or now) if holds else None
++        self.results += 1
++        self.result_turn = turn_id
++        self.read = False
++        return TurnVerdict.HOLD if holds else TurnVerdict.DELIVER
++
++    def note_seen(self, turn_id: str, status: str) -> None:
++        """Recognize *turn_id* from now on, whatever becomes of its result."""
++        self.seen[turn_id] = status
++        while len(self.seen) > _MAX_SEEN_TURNS:
++            del self.seen[next(iter(self.seen))]
++
++    def take_unnamed(self, status: str, *, turn_id: str | None = None) -> None:
++        """
++        Take a result that is the dispatch's whoever prompted it.
++
++        :param turn_id: Its turn, if known. A harness without turn ids and recovery from
++            the child's history don't know it.
++        """
++        self.owed = False
++        self.resumes, self.taken_over = status != "cancelled", False
++        self.results += 1
++        self.result_turn = turn_id
++        self.held_since = None
++        self.read = False
++
++    def note_accepted(self, turn_id: str) -> None:
++        """The child took the dispatch's prompt into *turn_id*; later input is not it."""
++        if self.owed and self.answer_turn is None:
++            self.answer_turn = turn_id
++
++    def abandon(self) -> None:
++        """The dispatch never reached the child, so nothing of it is left to read."""
++        self.owed = False
++        self.read = True
++
++    def note_prompted(self) -> None:
++        """Someone else prompts the child: what it does from now on is not the parent's."""
++        if not self.owed:
++            self.resumes, self.taken_over = False, True
++            self.held_since = None
++
++    def wanted_receipt(self) -> str | None:
++        """
++        The receipt to write, or ``None`` if the server's is right.
++
++        The receipt names the dispatch once the parent has read all of it. It is empty while
++        a newer result waits, so that a runner that restarts then recovers that one.
++        """
++        if self.read:
++            return self.work_id if self.receipt.stored != self.work_id else None
++        return "" if self.receipt.stored in (self.work_id, _UNKNOWN_RECEIPT) else None
++
++    def _has_unread(self, turn_id: str) -> bool:
++        return self.result_turn == turn_id and not self.read
+diff --git a/omnigent/runner/subagent_work.py b/omnigent/runner/subagent_work.py
+index 10eaaa9348102a229c5af00684706c20ccb29884..f520de5e6271fe11a2fce756f7cfc0967191858c 100644
+--- a/omnigent/runner/subagent_work.py
++++ b/omnigent/runner/subagent_work.py
+@@ -33,6 +33,7 @@ from omnigent.native.native_coding_agents import native_coding_agent_for_harness
+ from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
+ from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
+ from omnigent.runner.policy_proxy import _ASK_GATE_DELIVERY_TIMEOUT
++from omnigent.runner.subagent_turns import ChildTurns, TurnVerdict
+ from omnigent.server.schemas import ChildQuestionWake
+ from omnigent.util.json_types import JsonObject as _JsonObject
+ 
+@@ -89,6 +90,9 @@ _SUBAGENT_LAUNCH_TIMEOUT_S_ENV = "OMNIGENT_SUBAGENT_LAUNCH_TIMEOUT_S"
+ _DEFAULT_SUBAGENT_LAUNCH_TIMEOUT_S = 180.0
+ # Interval for the background sweep in the runner entrypoint.
+ SUBAGENT_LAUNCH_REAP_INTERVAL_S = 30.0
++# How long a later result waits for the child's background work before it is sent anyway.
++# With the sweep's interval, five minutes at most.
++RESULT_HOLD_S = 270.0
+ 
+ 
+ def resolve_subagent_launch_timeout_s() -> float:
+@@ -129,6 +133,7 @@ _SUBAGENT_DELIVERY_MISSING_PARENT_INBOX = "missing_parent_inbox"
+ # dispatch has since been replaced by a newer send on the reused child session.
+ # Dropped without touching the newer dispatch so an old timer never cancels it.
+ _SUBAGENT_DELIVERY_SUPERSEDED_DISPATCH = "superseded_dispatch"
++_SUBAGENT_DELIVERY_HELD = "held"
+ # Runner-owned labels on a child session that make sub-agent result delivery
+ # durable across a runner restart. The dispatch id is stamped when a turn is
+ # sent to the child; the delivered id is the receipt the parent's
+@@ -232,11 +237,6 @@ class _SubagentWorkEntry:
+     :param awaiting_child_start_since: Unix timestamp when runner delivery
+         finalization first recorded a validated native receipt, or ``None``
+         when no turn-start report is awaited.
+-    :param completed_turn_ids: Ids of the confirmed turn ends delivered for this
+-        ``completed`` result, newest last, e.g. ``("hook:12:3456",)``. Empty when the
+-        report carried none or a prompted turn ended the dispatch.
+-    :param resumed_turn: Whether this result came from a turn the child started
+-        on its own after an earlier result of the dispatch was delivered.
+     """
+ 
+     parent_session_id: str
+@@ -258,8 +258,6 @@ class _SubagentWorkEntry:
+     child_start_response_id: str | None = None
+     awaiting_child_start_since: float | None = None
+     native_acceptance: NativeTurnAcceptance | None = None
+-    completed_turn_ids: tuple[str, ...] = ()
+-    resumed_turn: bool = False
+ 
+ 
+ @dataclasses.dataclass(frozen=True)
+@@ -317,11 +315,18 @@ _drained_delivered_subagent_children: set[str] = set()
+ # surviving child's confirmed completion can still correct the parent under the
+ # same dispatch. Confirmed aborts are not kept; a new send or teardown clears it.
+ _provisional_cancelled_subagent_work: dict[str, _SubagentWorkEntry] = {}
+-# Drained completions with a known turn id, kept without their output so a later
+-# turn the child starts on its own still reaches the parent under the same dispatch.
+-_drained_completed_subagent_work: dict[str, _SubagentWorkEntry] = {}
+-# Enough recent turn ids per dispatch to recognize a delayed replay of one.
+-_MAX_COMPLETED_TURN_IDS = 16
++
++
++@dataclasses.dataclass
++class _TrackedTurns:
++    """A child's turns, with the dispatch to report their results under after a drain."""
++
++    turns: ChildTurns
++    work: _SubagentWorkEntry
++
++
++# Kept until the child or its parent is deleted.
++_child_turns: dict[str, _TrackedTurns] = {}
+ # Parents whose restart-recovery scan completed in this process, plus a
+ # per-parent lock so an init racing a sys_read_inbox drain cannot run two
+ # scans that both pass the registry check and queue one result twice.
+@@ -426,6 +431,8 @@ def register_subagent_work(
+     """
+     prior = _subagent_work_by_child.get(child_session_id)
+     if prior is not None:
++        # The parent sends this dispatch, so it is awake to read what was held.
++        release_held_result(child_session_id)
+         children = _subagent_work_by_parent.get(prior.parent_session_id)
+         if children is not None:
+             children.discard(child_session_id)
+@@ -441,12 +448,38 @@ def register_subagent_work(
+         wrapper_label=wrapper_label,
+         created_by=created_by,
+     )
++    earlier = _child_turns.get(child_session_id)
++    _child_turns[child_session_id] = _TrackedTurns(
++        turns=earlier.turns.next_dispatch(entry.work_id)
++        if earlier is not None
++        else ChildTurns(entry.work_id),
++        work=entry,
++    )
++    _track_work(entry)
++    return entry
++
++
++def _track_work(entry: _SubagentWorkEntry) -> None:
++    """Make *entry* its child's live work."""
++    child_session_id = entry.child_session_id
+     _drained_delivered_subagent_children.discard(child_session_id)
+     _provisional_cancelled_subagent_work.pop(child_session_id, None)
+-    _drained_completed_subagent_work.pop(child_session_id, None)
+     _subagent_work_by_child[child_session_id] = entry
+-    _subagent_work_by_parent.setdefault(parent_session_id, set()).add(child_session_id)
+-    return entry
++    _subagent_work_by_parent.setdefault(entry.parent_session_id, set()).add(child_session_id)
++
++
++def child_turns(child_session_id: str) -> ChildTurns | None:
++    """Return a child's turns, or ``None`` if its parent never dispatched it here."""
++    tracked = _child_turns.get(child_session_id)
++    return tracked.turns if tracked is not None else None
++
++
++def restore_read_dispatch(work: _SubagentWorkEntry) -> None:
++    """Track a dispatch whose result the parent read before this runner started."""
++    turns = ChildTurns(work.work_id, owed=False, results=1, read=True)
++    turns.receipt.stored = work.work_id
++    _child_turns.setdefault(work.child_session_id, _TrackedTurns(turns=turns, work=work))
++    _drained_delivered_subagent_children.add(work.child_session_id)
+ 
+ 
+ def get_subagent_work(child_session_id: str) -> _SubagentWorkEntry | None:
+@@ -459,6 +492,24 @@ def get_subagent_work(child_session_id: str) -> _SubagentWorkEntry | None:
+     return _subagent_work_by_child.get(child_session_id)
+ 
+ 
++def note_subagent_prompted(child_session_id: str) -> _SubagentWorkEntry | None:
++    """
++    Record that input other than a runtime notice started a turn of the child.
++
++    The dispatch that already has its result did not ask for that turn, so neither
++    the turn nor any the child resumes from it is reported as the dispatch's.
++
++    :param child_session_id: Child session id, e.g. ``"conv_child456"``.
++    :returns: The work whose held result this sent, so the parent needs a wake.
++    """
++    turns = child_turns(child_session_id)
++    if turns is None or turns.owed:
++        return None
++    released = release_held_result(child_session_id)
++    turns.note_prompted()
++    return released
++
++
+ def mark_subagent_work_started(child_session_id: str) -> _SubagentWorkEntry | None:
+     """
+     Promote a sub-agent dispatch from launch bookkeeping to real execution.
+@@ -710,12 +761,9 @@ def unregister_subagent_work(
+             _provisional_cancelled_subagent_work[child_session_id] = entry
+         else:
+             _provisional_cancelled_subagent_work.pop(child_session_id, None)
+-        if entry.status == "completed" and entry.completed_turn_ids:
+-            _drained_completed_subagent_work[child_session_id] = dataclasses.replace(
+-                entry, output=None
+-            )
+-        else:
+-            _drained_completed_subagent_work.pop(child_session_id, None)
++        if (tracked := _child_turns.get(child_session_id)) is not None:
++            tracked.turns.read = True
++            tracked.work = dataclasses.replace(entry, output=None)
+     _subagent_work_by_child.pop(child_session_id, None)
+     _in_flight_send_locks.pop(child_session_id, None)
+     children = _subagent_work_by_parent.get(entry.parent_session_id)
+@@ -756,7 +804,6 @@ def unregister_subagent_work_for_session(session_id: str) -> None:
+         note_subagent_child_turn_settled(child_id)
+     _drained_delivered_subagent_children.discard(session_id)
+     _provisional_cancelled_subagent_work.pop(session_id, None)
+-    _drained_completed_subagent_work.pop(session_id, None)
+     _in_flight_send_locks.pop(session_id, None)
+     for child_id in list(_subagent_work_by_parent.get(session_id, set())):
+         _subagent_work_by_child.pop(child_id, None)
+@@ -766,10 +813,12 @@ def unregister_subagent_work_for_session(session_id: str) -> None:
+     # Drained records are retained keyed by child id, outside the parent-child
+     # index, so clear this parent's retained records too: a late completion then
+     # acknowledges as delivered instead of re-registering work.
+-    for retained in (_provisional_cancelled_subagent_work, _drained_completed_subagent_work):
+-        for child_id, drained in list(retained.items()):
+-            if drained.parent_session_id == session_id:
+-                retained.pop(child_id, None)
++    for child_id, provisional in list(_provisional_cancelled_subagent_work.items()):
++        if provisional.parent_session_id == session_id:
++            _provisional_cancelled_subagent_work.pop(child_id, None)
++    for child_id, tracked in list(_child_turns.items()):
++        if session_id in (child_id, tracked.work.parent_session_id):
++            _child_turns.pop(child_id, None)
+     _subagent_work_by_parent.pop(session_id, None)
+ 
+ 
+@@ -1039,7 +1088,9 @@ def mark_subagent_work_terminal(
+     confirmed_completion: bool = False,
+     confirmed_cancellation: bool = False,
+     turn_id: str | None = None,
+-    unprompted_turn: bool = False,
++    turn_prompted: bool | None = None,
++    turn_took_input: bool = False,
++    background_work: bool = False,
+ ) -> _SubagentDeliveryAck:
+     """
+     Mark a sub-agent dispatch terminal and notify the parent inbox.
+@@ -1071,28 +1122,53 @@ def mark_subagent_work_terminal(
+         confirmed kill. It marks the dispatch's cancellation final (including
+         a delivered or drained provisional entry) so a late survivor
+         completion can no longer correct it.
+-    :param turn_id: Stable id of the turn end a confirmed completion reports,
+-        e.g. ``"hook:12:3456"``. Recorded so a replay of that turn is not redelivered.
+-    :param unprompted_turn: Whether the confirmed completion ended a turn the
+-        child started on its own, without a new prompt. Such a turn after an
+-        already-delivered completion is the dispatch's newer result and is
+-        delivered under the same ``work_id``. A later prompted turn ends that,
+-        since the turns it resumes belong to whoever prompted it.
++    :param turn_id: The turn that ended, e.g. ``"hook:12:3456"``. With it,
++        :meth:`ChildTurns.take` decides what the parent gets; see there for this and
++        *turn_prompted*, *turn_took_input* and *background_work*.
+     :returns: Delivery acknowledgement for this terminal report.
+     :raises ValueError: If ``status`` is not terminal.
+     """
+     # A confirmed completion is the only edge that corrects an optimistic
+     # cancellation: a surviving child that genuinely fails keeps the cancelled
+     # outcome, and a confirmed kill makes the abort final.
+-    corrects_cancellation = confirmed_completion and status == "completed"
++    # So does someone else's prompt: what completes after it is theirs.
++    tracked = _child_turns.get(child_session_id)
++    taken_over = tracked is not None and tracked.turns.taken_over
++    corrects_cancellation = confirmed_completion and status == "completed" and not taken_over
+     confirms_cancellation = confirmed_cancellation and status == "cancelled"
+-    confirmed_turn_id = turn_id if corrects_cancellation else None
+     if status not in _SUBAGENT_TERMINAL_STATUSES:
+         raise ValueError(
+             f"sub-agent terminal status must be one of "
+             f"{sorted(_SUBAGENT_TERMINAL_STATUSES)}; got {status!r}"
+         )
+     entry = _subagent_work_by_child.get(child_session_id)
++    if tracked is not None and only_if_work_id not in (None, tracked.work.work_id):
++        tracked = None
++    cancelled = entry or _provisional_cancelled_subagent_work.get(child_session_id)
++    if (
++        tracked is not None
++        and turn_id is not None
++        # An optimistic cancellation is judged below: only a confirmed completion corrects it.
++        and not (
++            cancelled is not None
++            and cancelled.status == "cancelled"
++            and not taken_over
++            and turn_id not in tracked.turns.seen
++        )
++    ):
++        return _take_named_turn_end(
++            tracked,
++            entry,
++            turn_id,
++            status,
++            output,
++            prompted=turn_prompted,
++            took_input=turn_took_input,
++            background_work=background_work,
++            confirmed_cancellation=confirmed_cancellation,
++        )
++    if tracked is not None and turn_id is not None:
++        tracked.turns.note_seen(turn_id, status)
+     if entry is None:
+         provisional = _provisional_cancelled_subagent_work.get(child_session_id)
+         # Only act on a retained record that belongs to the reporting dispatch,
+@@ -1105,18 +1181,7 @@ def mark_subagent_work_terminal(
+                 # alone blocks a late survivor correction, so drop the retained entry.
+                 _provisional_cancelled_subagent_work.pop(child_session_id, None)
+             elif corrects_cancellation:
+-                return _deliver_corrected_completion(provisional, output, confirmed_turn_id)
+-        drained = _drained_completed_subagent_work.get(child_session_id)
+-        if (
+-            drained is not None
+-            and (only_if_work_id is None or drained.work_id == only_if_work_id)
+-            and corrects_cancellation
+-            and _ends_later_turn(drained, turn_id)
+-        ):
+-            if unprompted_turn and turn_id is not None:
+-                return _redeliver_completion(drained, output, turn_id, resumed_turn=True)
+-            # Turns another prompt started, and the turns they resume, are not this dispatch's.
+-            _drained_completed_subagent_work.pop(child_session_id, None)
++                return _deliver_corrected_completion(provisional, output, turn_id)
+         if child_session_id in _drained_delivered_subagent_children:
+             return _SubagentDeliveryAck(
+                 entry=None,
+@@ -1153,7 +1218,15 @@ def mark_subagent_work_terminal(
+         ):
+             # The child survived an optimistic cancellation and finished; its
+             # confirmed completion corrects the already-delivered record.
+-            return _deliver_corrected_completion(entry, output, confirmed_turn_id)
++            return _deliver_corrected_completion(entry, output, turn_id)
++        if status != "completed" and release_held_result(child_session_id) is not None:
++            # The child is gone or was stopped; its last result is what the parent gets.
++            return _SubagentDeliveryAck(
++                entry=entry,
++                delivered=True,
++                delivered_now=True,
++                reason=_SUBAGENT_DELIVERY_DELIVERED,
++            )
+         # ``failed`` outranks ``completed``: a quiescence-derived ``completed``
+         # (the watcher's ``idle`` edge) can be recorded — and delivered — before
+         # the turn's real ``failed`` edge lands. The failure must replace it and
+@@ -1162,33 +1235,16 @@ def mark_subagent_work_terminal(
+         # success before the re-delivery arrives — that window is inherent to
+         # the edge race; re-delivery is the mitigation, not a prevention.
+         if status == "failed" and entry.status == "completed":
+-            entry.status = status
+-            entry.output = output
+-            entry.completed_at = time.time()
+-            entry.completed_turn_ids = ()
++            _record_unnamed_result(tracked, entry, status, output)
+             entry.delivered = False
+             return _deliver_subagent_completion(entry)
+         # A child-reported terminal state supersedes the reaper's provisional failure.
+         if entry.launch_timed_out and status in ("completed", "failed"):
+-            entry.status = status
+-            entry.output = output
+-            entry.completed_at = time.time()
+-            entry.completed_turn_ids = _with_turn_id(entry.completed_turn_ids, confirmed_turn_id)
+-            entry.delivered = False
+             entry.launch_timed_out = False
++            _record_unnamed_result(tracked, entry, status, output)
++            entry.delivered = False
+             return _deliver_subagent_completion(entry)
+         if entry.delivered:
+-            if corrects_cancellation and _ends_later_turn(entry, turn_id):
+-                if not unprompted_turn or turn_id is None:
+-                    entry.completed_turn_ids = ()
+-                else:
+-                    entry.output = output
+-                    entry.completed_at = time.time()
+-                    entry.corrected_status = None
+-                    entry.completed_turn_ids = _with_turn_id(entry.completed_turn_ids, turn_id)
+-                    entry.resumed_turn = True
+-                    entry.delivered = False
+-                    return _deliver_subagent_completion(entry)
+             return _SubagentDeliveryAck(
+                 entry=entry,
+                 delivered=True,
+@@ -1208,39 +1264,77 @@ def mark_subagent_work_terminal(
+             )
+         )
+         if not keep_recorded:
+-            entry.status = status
+-            entry.output = output
+-            entry.completed_at = time.time()
+-            entry.completed_turn_ids = _with_turn_id(entry.completed_turn_ids, confirmed_turn_id)
++            _record_unnamed_result(tracked, entry, status, output)
+         return _deliver_subagent_completion(entry)
+-    entry.status = status
+-    entry.output = output
+-    entry.completed_at = time.time()
+-    entry.completed_turn_ids = _with_turn_id(entry.completed_turn_ids, confirmed_turn_id)
++    _record_unnamed_result(tracked, entry, status, output)
+     if confirms_cancellation:
+         entry.cancellation_confirmed = True
+     return _deliver_subagent_completion(entry)
+ 
+ 
+-def _ends_later_turn(entry: _SubagentWorkEntry, turn_id: str | None) -> bool:
+-    """Whether a confirmed completion ended a turn other than those already delivered."""
+-    return (
+-        entry.status == "completed"
+-        and bool(entry.completed_turn_ids)
+-        and turn_id not in entry.completed_turn_ids
+-    )
+-
+-
+-def _latest_turn_id(entry: _SubagentWorkEntry) -> str | None:
+-    """Id of the turn end whose result this entry last delivered, if known."""
+-    return entry.completed_turn_ids[-1] if entry.completed_turn_ids else None
++def _record_unnamed_result(
++    tracked: _TrackedTurns | None, entry: _SubagentWorkEntry, status: str, output: str | None
++) -> None:
++    """Record an outcome reported without a turn id."""
++    entry.status = status
++    entry.output = output
++    entry.completed_at = time.time()
++    # A launch timeout is no turn's end, and an optimistic cancellation may yet be corrected.
++    if tracked is not None and not entry.launch_timed_out:
++        tracked.turns.take_unnamed(status)
+ 
+ 
+-def _with_turn_id(turn_ids: tuple[str, ...], turn_id: str | None) -> tuple[str, ...]:
+-    """Append a delivered turn id, keeping the newest few; ``None`` clears the history."""
+-    if turn_id is None:
+-        return ()
+-    return (*turn_ids, turn_id)[-_MAX_COMPLETED_TURN_IDS:]
++def _take_named_turn_end(
++    tracked: _TrackedTurns,
++    entry: _SubagentWorkEntry | None,
++    turn_id: str,
++    status: str,
++    output: str | None,
++    *,
++    prompted: bool | None,
++    took_input: bool,
++    background_work: bool,
++    confirmed_cancellation: bool,
++) -> _SubagentDeliveryAck:
++    """Take the end of a turn that has an id; *entry* is ``None`` once the parent read all."""
++    verdict = tracked.turns.take(
++        turn_id,
++        status,
++        now=time.time(),
++        prompted=prompted,
++        took_input=took_input,
++        background_work=background_work,
++    )
++    if verdict in (TurnVerdict.DELIVER, TurnVerdict.HOLD):
++        if entry is None:
++            entry = dataclasses.replace(tracked.work)
++            _track_work(entry)
++            tracked.work = entry
++        entry.status = status
++        entry.output = output
++        entry.completed_at = time.time()
++        entry.corrected_status = None
++        entry.cancellation_confirmed = confirmed_cancellation and status == "cancelled"
++        entry.launch_timed_out = False
++        entry.delivered = False
++        return _deliver_subagent_completion(entry)
++    if entry is None:
++        return _SubagentDeliveryAck(
++            entry=None,
++            delivered=True,
++            delivered_now=False,
++            reason=_SUBAGENT_DELIVERY_ALREADY_DELIVERED,
++        )
++    if entry.status not in _SUBAGENT_TERMINAL_STATUSES:
++        # Not about this dispatch, which is still at work.
++        return _SubagentDeliveryAck(
++            entry=entry,
++            delivered=False,
++            delivered_now=False,
++            reason=_SUBAGENT_DELIVERY_SUPERSEDED_DISPATCH,
++        )
++    # What the parent still has to get, such as a result no longer held or refused earlier.
++    return _deliver_subagent_completion(entry)
+ 
+ 
+ def _deliver_corrected_completion(
+@@ -1258,51 +1352,37 @@ def _deliver_corrected_completion(
+     :param turn_id: Stable id of the turn end the completion reports.
+     :returns: Delivery acknowledgement for the corrected completion.
+     """
+-    return _redeliver_completion(
+-        cancelled_entry, output, turn_id, corrected_status=cancelled_entry.status
+-    )
+-
+-
+-def _redeliver_completion(
+-    previous: _SubagentWorkEntry,
+-    output: str | None,
+-    turn_id: str | None,
+-    *,
+-    corrected_status: str | None = None,
+-    resumed_turn: bool = False,
+-) -> _SubagentDeliveryAck:
+-    """
+-    Deliver a newer completion for an already-delivered dispatch.
+-
+-    Re-registers the dispatch under its original ``work_id``, clearing the
+-    drained-delivery and provisional-cancel tombstones, so the server's
+-    delivery receipt still matches it.
+-
+-    :param previous: The delivered entry, live or retained after a drain.
+-    :param output: The child's confirmed completion output.
+-    :param turn_id: Stable id of the turn end the completion reports.
+-    :param corrected_status: Superseded status to report, e.g. ``"cancelled"``.
+-    :param resumed_turn: Whether the completion ended a turn the child resumed on its own.
+-    :returns: Delivery acknowledgement for the newer completion.
+-    """
+     entry = register_subagent_work(
+-        parent_session_id=previous.parent_session_id,
+-        child_session_id=previous.child_session_id,
+-        agent=previous.agent,
+-        title=previous.title,
+-        wrapper_label=previous.wrapper_label,
+-        created_by=previous.created_by,
+-        work_id=previous.work_id,
++        parent_session_id=cancelled_entry.parent_session_id,
++        child_session_id=cancelled_entry.child_session_id,
++        agent=cancelled_entry.agent,
++        title=cancelled_entry.title,
++        wrapper_label=cancelled_entry.wrapper_label,
++        created_by=cancelled_entry.created_by,
++        work_id=cancelled_entry.work_id,
+     )
+     entry.status = "completed"
+     entry.output = output
+     entry.completed_at = time.time()
+-    entry.corrected_status = corrected_status
+-    entry.completed_turn_ids = _with_turn_id(previous.completed_turn_ids, turn_id)
+-    entry.resumed_turn = resumed_turn
++    entry.corrected_status = cancelled_entry.status
++    _child_turns[entry.child_session_id].turns.take_unnamed("completed", turn_id=turn_id)
+     return _deliver_subagent_completion(entry)
+ 
+ 
++def tracked_child_turns() -> list[tuple[str, ChildTurns]]:
++    """The turns of every child dispatched from this runner, by child session id."""
++    return [(child_id, tracked.turns) for child_id, tracked in _child_turns.items()]
++
++
++def release_held_result(child_session_id: str) -> _SubagentWorkEntry | None:
++    """Deliver a child's held result, if any; the work it returns needs a parent wake."""
++    entry, turns = get_subagent_work(child_session_id), child_turns(child_session_id)
++    if entry is None or turns is None or turns.held_since is None:
++        return None
++    turns.held_since = None
++    return entry if _deliver_subagent_completion(entry).delivered_now else None
++
++
+ def release_evicted_subagent_completion(item: _JsonObject) -> None:
+     """
+     Unregister a sub-agent completion that a full inbox pushed out unread.
+@@ -1325,14 +1405,16 @@ def release_evicted_subagent_completion(item: _JsonObject) -> None:
+         return
+     # A correction or resumed turn re-queues a newer result under this dispatch; releasing
+     # for an older item would detach it. Only the delivery that queued the item may release it.
++    turns = child_turns(child_session_id)
+     if (
+         not entry.delivered
+         or item.get("status") != entry.status
+-        or item.get("turn_id") != _latest_turn_id(entry)
++        or (turns is not None and item.get("turn_id") != turns.result_turn)
+     ):
+         return
+     # The parent never read this item, so record no drained tombstone; a later report delivers.
+     unregister_subagent_work(child_session_id, work_id=work_id, remember_drained_delivery=False)
++    _child_turns.pop(child_session_id, None)
+ 
+ 
+ def _deliver_subagent_completion(entry: _SubagentWorkEntry) -> _SubagentDeliveryAck:
+@@ -1350,6 +1432,11 @@ def _deliver_subagent_completion(entry: _SubagentWorkEntry) -> _SubagentDelivery
+             delivered_now=False,
+             reason=_SUBAGENT_DELIVERY_ALREADY_DELIVERED,
+         )
++    turns = child_turns(entry.child_session_id)
++    if turns is not None and turns.held_since is not None:
++        return _SubagentDeliveryAck(
++            entry=entry, delivered=True, delivered_now=False, reason=_SUBAGENT_DELIVERY_HELD
++        )
+     inbox = _session_inboxes_ref.get(entry.parent_session_id)
+     if inbox is None:
+         _logger.warning(
+@@ -1384,9 +1471,8 @@ def _deliver_subagent_completion(entry: _SubagentWorkEntry) -> _SubagentDelivery
+     }
+     if entry.corrected_status is not None:
+         item["corrected_status"] = entry.corrected_status
+-    turn_id = _latest_turn_id(entry)
+-    if turn_id is not None:
+-        item["turn_id"] = turn_id
++    if turns is not None and turns.result_turn is not None:
++        item["turn_id"] = turns.result_turn
+     bounded_put(
+         inbox,
+         item,
+@@ -1481,6 +1567,7 @@ async def run_subagent_launch_reaper(
+     interval_s: float = SUBAGENT_LAUNCH_REAP_INTERVAL_S,
+     mark_terminal: MarkSubagentTerminalAndWake | None = None,
+     reconcile_pending: Callable[[], Awaitable[None]] | None = None,
++    tend_results: Callable[[], Awaitable[None]] | None = None,
+ ) -> None:
+     """
+     Periodically fail stalled sub-agent dispatches via :func:`reap_stalled_subagent_launches`.
+@@ -1493,11 +1580,15 @@ async def run_subagent_launch_reaper(
+         the entrypoint passes the app's wake-scheduling seam so a reaped
+         failure wakes the parent, not just its inbox.
+     :param reconcile_pending: Refresh recovered work awaiting remote completion.
++    :param tend_results: Sends the held results whose wait is over and repeats failed
++        receipt writes.
+     :returns: None.
+     """
+     while True:
+         await asyncio.sleep(interval_s)
+         try:
++            if tend_results is not None:
++                await tend_results()
+             reap_stalled_subagent_launches(mark_terminal=mark_terminal)
+             if reconcile_pending is not None:
+                 await reconcile_pending()
+diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
+index ec2a9542a6fa19150713798c2f3fe55845b4ba0c..2456ccc722609c0f493d6bf9f48e0bd880e8fa39 100644
+--- a/omnigent/runner/tool_dispatch.py
++++ b/omnigent/runner/tool_dispatch.py
+@@ -1977,33 +1977,44 @@ async def _patch_subagent_label(
+     return None
+ 
+ 
+-async def _record_subagent_receipt(
+-    server_client: httpx.AsyncClient, child_session_id: str, work_id: str
+-) -> None:
++async def sync_subagent_receipt(server_client: httpx.AsyncClient, child_session_id: str) -> None:
+     """
+-    Mark a dispatch id as one that will never be delivered as a new result.
++    Make the server's read receipt for a child say what its parent has read.
+ 
+-    Written when the parent drains the turn's result, and when a continued
+-    turn was stamped but its send failed. Best effort: a lost receipt costs
+-    one duplicate delivery after a runner restart, whereas a lost result
+-    would never reach the parent.
++    The receipt names the current dispatch once the parent drained its newest result, and
++    is empty while a newer one waits. One write runs at a time, and each writes what is
++    right by then, so an old writer never undoes a newer read. A lost read receipt costs
++    one duplicate delivery after a runner restart.
+ 
+     :param server_client: HTTP client pointed at the Omnigent server.
+     :param child_session_id: Child session id, e.g. ``"conv_abc123"``.
+-    :param work_id: Dispatch id, e.g. ``"subagent_a1b2c3d4e5f6"``.
+-    :returns: None.
+     """
+     from omnigent.runner import subagent_work as _subagent_work
+ 
+-    error = await _patch_subagent_label(
+-        server_client, child_session_id, _subagent_work.SUBAGENT_DELIVERED_ID_LABEL_KEY, work_id
+-    )
+-    if error is not None:
+-        _logger.warning(
+-            "Failed to record sub-agent delivery receipt for child=%s: %s",
+-            child_session_id,
+-            error,
+-        )
++    turns = _subagent_work.child_turns(child_session_id)
++    if turns is None:
++        return
++    receipt = turns.receipt
++    async with receipt.lock:
++        while (turns := _subagent_work.child_turns(child_session_id)) is not None:
++            wanted = turns.wanted_receipt()
++            if wanted is None:
++                break
++            receipt.start_write()
++            error = await _patch_subagent_label(
++                server_client,
++                child_session_id,
++                _subagent_work.SUBAGENT_DELIVERED_ID_LABEL_KEY,
++                wanted,
++            )
++            if error is not None:
++                _logger.warning(
++                    "Failed to record sub-agent delivery receipt for child=%s: %s",
++                    child_session_id,
++                    error,
++                )
++                return
++            receipt.stored = wanted
+ 
+ 
+ async def _post_child_message_event(
+@@ -2398,8 +2409,10 @@ async def _teardown_failed_child(
+     _subagent_work.unregister_child_session(child_session_id)
+     _subagent_work.unregister_subagent_work(child_session_id)
+     if not created_child:
+-        if entry is not None:
+-            await _record_subagent_receipt(server_client, child_session_id, entry.work_id)
++        turns = _subagent_work.child_turns(child_session_id)
++        if entry is not None and turns is not None:
++            turns.abandon()
++            await sync_subagent_receipt(server_client, child_session_id)
+         return None
+ 
+     last_error = ""
+@@ -11423,13 +11436,21 @@ async def _cleanup_drained_subagent_work(
+     entry = _subagent_work.get_subagent_work(child_id)
+     if entry is not None and entry.work_id == work_id and entry.launch_timed_out:
+         return
++    turns = _subagent_work.child_turns(child_id)
++    if (
++        entry is not None
++        and turns is not None
++        and (turns.held_since is not None or payload.get("turn_id") != turns.result_turn)
++    ):
++        # The parent read an earlier result; a newer one is queued or held.
++        return
+     _subagent_work.unregister_subagent_work(
+         child_id,
+         work_id=work_id,
+         remember_drained_delivery=True,
+     )
+     if server_client is not None:
+-        await _record_subagent_receipt(server_client, child_id, work_id)
++        await sync_subagent_receipt(server_client, child_id)
+ 
+ 
+ async def _drain_inbox(
+@@ -12076,7 +12097,13 @@ async def _cancel_subagent_task(
+         and entry.status == "failed"
+         and await _native_child_pane_alive(str(task_id), entry.wrapper_label)
+     )
+-    if entry.status not in ("launching", "running", "waiting") and not can_stop_failed:
++    turns = _subagent_work.child_turns(str(task_id))
++    # A held result means the child still has work running.
++    is_live = entry.status in ("launching", "running", "waiting") or (
++        turns is not None and turns.held_since is not None
++    )
++    _subagent_work.release_held_result(str(task_id))
++    if not is_live and not can_stop_failed:
+         return _cached_subagent_cancel_result(str(task_id), entry.status)
+     if server_client is None:
+         return "Error: sys_cancel_task requires server access for sub-agent tasks"
+diff --git a/omnigent/runtime/subagent_block_notifier.py b/omnigent/runtime/subagent_block_notifier.py
+index c0af5b06c4f3df8eade68425d5967c9d96ae6371..669babc2f7b7c1596b92daf2ebc2e84d46372275 100644
+--- a/omnigent/runtime/subagent_block_notifier.py
++++ b/omnigent/runtime/subagent_block_notifier.py
+@@ -532,7 +532,7 @@ def _block_reason(event: dict[str, Any]) -> str | None:
+     message = params.get("message")
+     if not isinstance(message, str):
+         return None
+-    message = message.strip()
++    message = " ".join(message.split())
+     if not message:
+         return None
+     if len(message) > _REASON_MAX_CHARS:
+diff --git a/omnigent/wake_notices.py b/omnigent/wake_notices.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..610293b6a6e21256ec83c3d58cffa21f62180dbc
+--- /dev/null
++++ b/omnigent/wake_notices.py
+@@ -0,0 +1,41 @@
++"""Recognize the notices the runtime sends a session about its own work."""
++
++from __future__ import annotations
++
++import re
++from collections.abc import Mapping
++
++from omnigent.harnesses.claude_native import PEER_MESSAGE_WAKE_TEXT
++
++# A bracket alone on the first line; what a person adds to a pasted notice follows it there.
++_NOTICE = re.compile(r"\[System: [^\n]*\](?:\n.*)?", re.DOTALL)
++
++
++def is_own_wake_text(text: str) -> bool:
++    """
++    Whether a prompt is a runtime notice about work the session started itself.
++
++    A finished sub-agent, background task, timer or watch wakes a session this way.
++    A turn it starts carries on what the session was already doing, unlike a turn
++    started by a person or by another session's message.
++
++    :param text: The prompt text, e.g. ``"[System: timer timer_1 fired]"``.
++    :returns: ``True`` for such a notice.
++    """
++    text = text.strip()
++    return _NOTICE.fullmatch(text) is not None and text != PEER_MESSAGE_WAKE_TEXT
++
++
++def is_own_wake_message(body: Mapping[str, object]) -> bool:
++    """
++    Whether a message sent to a session is only a runtime notice, as above.
++
++    :param body: The message, e.g.
++        ``{"content": [{"type": "input_text", "text": "[System: ..."}]}``.
++    :returns: ``True`` when such a notice is all it says.
++    """
++    content = body.get("content")
++    if not isinstance(content, list) or len(content) != 1:
++        return False
++    text = content[0].get("text") if isinstance(content[0], dict) else None
++    return isinstance(text, str) and is_own_wake_text(text)
+diff --git a/tests/harnesses/claude_native/forwarder/test_compaction_hooks.py b/tests/harnesses/claude_native/forwarder/test_compaction_hooks.py
+index 68fa7e053ff7f4294b8f95af57c51150904b2696..bfdcc784d0fb573a55fdf4f9155d6f39adb30d43 100644
+--- a/tests/harnesses/claude_native/forwarder/test_compaction_hooks.py
++++ b/tests/harnesses/claude_native/forwarder/test_compaction_hooks.py
+@@ -5,6 +5,7 @@ from __future__ import annotations
+ import asyncio
+ import json
+ from pathlib import Path
++from unittest.mock import ANY
+ 
+ import httpx
+ import pytest
+@@ -317,7 +318,7 @@ async def test_forwarder_does_not_post_compaction_on_non_compact_session_start(
+     assert context["native_hook_event"] == "StopFailure"
+     assert request["body"] == {
+         "type": "external_session_status",
+-        "data": {"status": "failed"},
++        "data": {"status": "failed", "completion_id": ANY},
+     }
+ 
+ 
+diff --git a/tests/harnesses/claude_native/forwarder/test_failure_telemetry.py b/tests/harnesses/claude_native/forwarder/test_failure_telemetry.py
+index 092cae7f711543d81e72d9abc3642fe97150c839..11524865b3c7f34747403dbc3b0c7d2a63e6d481 100644
+--- a/tests/harnesses/claude_native/forwarder/test_failure_telemetry.py
++++ b/tests/harnesses/claude_native/forwarder/test_failure_telemetry.py
+@@ -6,6 +6,7 @@ import json
+ import logging
+ from dataclasses import replace
+ from pathlib import Path
++from unittest.mock import ANY
+ 
+ import httpx
+ import pytest
+@@ -869,7 +870,11 @@ async def test_hook_telemetry_failure_does_not_block_status(
+     assert requests[0]["type"] == "external_session_status"
+     data = requests[0]["data"]
+     context = data.pop("failure_context")
+-    expected = {"status": "failed", "response_id": "resp_synthetic"}
++    expected = {
++        "status": "failed",
++        "response_id": "resp_synthetic",
++        "completion_id": ANY,
++    }
+     if failure_phase == "context_assembly":
+         expected["failure_detail"] = "Generation failed."
+     elif hook_category is not None:
+diff --git a/tests/harnesses/claude_native/forwarder/test_status.py b/tests/harnesses/claude_native/forwarder/test_status.py
+index 15e8de8be682ea88eb225741febe8215a86e1ff6..3cc8423d4fe5cf470a016506c8cfac169d1caa2b 100644
+--- a/tests/harnesses/claude_native/forwarder/test_status.py
++++ b/tests/harnesses/claude_native/forwarder/test_status.py
+@@ -329,7 +329,7 @@ async def test_forwarder_posts_external_session_status_on_stop_failure_hook(
+     assert context["native_session_id"] == "claude-session"
+     assert request["body"] == {
+         "type": "external_session_status",
+-        "data": {"status": "failed"},
++        "data": {"status": "failed", "completion_id": ANY},
+     }
+ 
+ 
+@@ -421,7 +421,10 @@ async def test_forwarder_attaches_stop_failure_reason_to_failed_edge(
+         else "missing"
+     )
+     assert "native_api_error_message" not in context
+-    expected_data: dict[str, object] = {"status": "failed"}
++    expected_data: dict[str, object] = {
++        "status": "failed",
++        "completion_id": ANY,
++    }
+     if expected_detail is not None:
+         expected_data["failure_detail"] = expected_detail
+     assert request["body"] == {
+@@ -551,7 +554,6 @@ async def test_forwarder_posts_idle_with_count_when_stop_has_background_tasks(
+         "data": {
+             "status": "idle",
+             "turn_completed": True,
+-            "turn_prompted": True,
+             "completion_id": ANY,
+             "background_task_count": 1,
+             # Per-shell detail rides alongside the count so the UI can name the
+@@ -666,7 +668,6 @@ async def test_forward_status_events_stamps_response_id_on_idle(tmp_path: Path)
+             "data": {
+                 "status": "idle",
+                 "turn_completed": True,
+-                "turn_prompted": True,
+                 "completion_id": ANY,
+                 "background_task_count": 0,
+                 "response_id": "resp_turn_1",
+@@ -679,51 +680,127 @@ async def test_forward_status_events_stamps_response_id_on_idle(tmp_path: Path)
+ async def test_forward_status_events_reports_whether_input_started_each_turn(
+     tmp_path: Path,
+ ) -> None:
+-    """Each Stop reports whether input started its turn and its own completion id."""
++    """Each turn end says whether someone else's input started the turn, and has its own id."""
+     bridge_dir = tmp_path / "bridge"
+     notification = (
+         "<task-notification>\n<task-id>bg-agent</task-id>\n"
+         "<status>completed</status>\n</task-notification>"
+     )
+-    for prompt in [
+-        "Review the branch.",
+-        None,
+-        notification,
+-        "[Message from session conv_peer]\nAre you done?",
+-    ]:
+-        if prompt is not None:
+-            record_hook_event(
+-                bridge_dir,
+-                {"hook_event_name": "UserPromptSubmit", "session_id": "claude", "prompt": prompt},
+-            )
+-        record_hook_event(bridge_dir, {"hook_event_name": "Stop", "session_id": "claude"})
+     bodies: list[dict[str, Any]] = []
+ 
+     def handler(request: httpx.Request) -> httpx.Response:
+         bodies.append(json.loads(request.content.decode("utf-8")))
+         return httpx.Response(200, json={})
+ 
++    dedupe = forwarder._ForwardDedupeState()
+     async with httpx.AsyncClient(
+         transport=httpx.MockTransport(handler), base_url="http://ap"
+     ) as client:
+-        await forwarder._forward_available_status_events(
+-            client=client,
+-            session_id="conv_abc",
+-            bridge_dir=bridge_dir,
+-            state=await forwarder._ensure_hook_state(
+-                bridge_dir, start_at_end=False, session_id="conv_abc"
++        for prompt, end in [
++            ("Review the branch.", "Stop"),
++            (None, "Stop"),
++            (notification, "Stop"),
++            (
++                "[System: sub-agent worker/tests finished (completed) — results waiting in inbox. "
++                "Call sys_read_inbox to collect.]",
++                "Stop",
+             ),
+-            retry_tracker=forwarder._PostRetryTracker(),
+-            dedupe=forwarder._ForwardDedupeState(),
+-            task_subjects={},
+-            task_statuses={},
+-            task_order=[],
+-            response_id="resp_turn",
+-        )
++            ("[System: timer timer_1 fired]", "StopFailure"),
++            ("[Message from session conv_peer]\nAre you done?", "Stop"),
++            (None, "StopFailure"),
++            ("Try again.", "StopFailure"),
++            (None, "Stop"),
++            # A prompt that joins a turn of its own only steers it.
++            ("[System: timer timer_2 fired]", None),
++            ("Check the docs too.", "Stop"),
++            ("What did you find?", "Stop"),
++        ]:
++            if prompt is not None:
++                record_hook_event(
++                    bridge_dir,
++                    {
++                        "hook_event_name": "UserPromptSubmit",
++                        "session_id": "claude",
++                        "prompt": prompt,
++                    },
++                )
++            if end is None:
++                continue
++            record_hook_event(bridge_dir, {"hook_event_name": end, "session_id": "claude"})
++            # Forwarded turn by turn: a failure read along with a later Stop is not posted.
++            await forwarder._forward_available_status_events(
++                client=client,
++                session_id="conv_abc",
++                bridge_dir=bridge_dir,
++                state=await forwarder._ensure_hook_state(
++                    bridge_dir, start_at_end=False, session_id="conv_abc"
++                ),
++                retry_tracker=forwarder._PostRetryTracker(),
++                dedupe=dedupe,
++                task_subjects={},
++                task_statuses={},
++                task_order=[],
++                response_id="resp_turn",
++            )
+ 
+-    assert [body["data"]["turn_prompted"] for body in bodies] == [True, False, False, True]
++    assert [body["data"]["turn_prompted"] for body in bodies] == [
++        True,
++        *[False] * 4,
++        True,
++        False,
++        True,
++        False,
++        False,
++        True,
++    ]
++    assert [n for n, body in enumerate(bodies) if body["data"].get("turn_took_input")] == [9]
+     assert {body["data"]["response_id"] for body in bodies} == {"resp_turn"}
+-    assert len({body["data"]["completion_id"] for body in bodies}) == 4
++    assert len({body["data"]["completion_id"] for body in bodies}) == 11
++
++
++@pytest.mark.parametrize("restarted", [False, True], ids=["same-forwarder", "restarted"])
++async def test_prompt_during_a_turn_claude_started_itself_joins_it(
++    tmp_path: Path, restarted: bool
++) -> None:
++    bridge_dir = tmp_path / "bridge"
++    bodies: list[dict[str, Any]] = []
++
++    def handler(request: httpx.Request) -> httpx.Response:
++        bodies.append(json.loads(request.content)["data"])
++        return httpx.Response(200, json={})
++
++    dedupe = forwarder._ForwardDedupeState()
++    async with httpx.AsyncClient(
++        transport=httpx.MockTransport(handler), base_url="http://ap"
++    ) as client:
++        for event, prompt in [
++            ("UserPromptSubmit", "Review the branch."),
++            ("Stop", None),
++            ("UserPromptSubmit", "[System: timer timer_1 fired]"),
++            ("UserPromptSubmit", "What did you find?"),
++            ("Stop", None),
++        ]:
++            hook = {"hook_event_name": event, "session_id": "claude", "prompt": prompt}
++            record_hook_event(bridge_dir, hook)
++            if restarted:
++                dedupe = forwarder._ForwardDedupeState()
++            await forwarder._forward_available_status_events(
++                client=client,
++                session_id="conv_abc",
++                bridge_dir=bridge_dir,
++                state=await forwarder._ensure_hook_state(
++                    bridge_dir, start_at_end=False, session_id="conv_abc"
++                ),
++                retry_tracker=forwarder._PostRetryTracker(),
++                dedupe=dedupe,
++                task_subjects={},
++                task_statuses={},
++                task_order=[],
++                response_id="resp_turn",
++            )
++
++    end = bodies[-1]
++    assert (end["turn_prompted"], end.get("turn_took_input")) == (False, True)
+ 
+ 
+ @pytest.mark.asyncio
+diff --git a/tests/harnesses/claude_native/forwarder/test_subagent_status.py b/tests/harnesses/claude_native/forwarder/test_subagent_status.py
+index af08039bfd1cecddba0870a3c1f213ad11ba0d8f..9da849a90ec50383eeb989a1eacf223c13869444 100644
+--- a/tests/harnesses/claude_native/forwarder/test_subagent_status.py
++++ b/tests/harnesses/claude_native/forwarder/test_subagent_status.py
+@@ -307,7 +307,7 @@ async def test_forwarder_ignores_subagent_stop_failure_hook(
+     assert context["native_session_id"] == "parent-session"
+     assert first["body"] == {
+         "type": "external_session_status",
+-        "data": {"status": "failed"},
++        "data": {"status": "failed", "completion_id": ANY},
+     }
+     observations = [
+         r for r in caplog.records if getattr(r, "event_name", None) == "native_failure_observed"
+@@ -419,7 +419,6 @@ async def test_forwarder_ignores_subagent_stop_failure_without_subagents_path(
+             "status": "idle",
+             "background_task_count": 0,
+             "turn_completed": True,
+-            "turn_prompted": True,
+             "completion_id": ANY,
+         },
+     }
+@@ -482,7 +481,7 @@ async def test_forwarder_parent_stop_failure_not_affected_by_background_session_
+     assert context["native_agent_role"] == "session_agent"
+     assert first["body"] == {
+         "type": "external_session_status",
+-        "data": {"status": "failed"},
++        "data": {"status": "failed", "completion_id": ANY},
+     }
+ 
+ 
+@@ -631,7 +630,6 @@ async def test_forwarder_ignores_subagent_stop_hook(
+             "status": "idle",
+             "background_task_count": 0,
+             "turn_completed": True,
+-            "turn_prompted": True,
+             "completion_id": ANY,
+         },
+     }
+diff --git a/tests/harnesses/claude_native/forwarder/test_transcript_cursors.py b/tests/harnesses/claude_native/forwarder/test_transcript_cursors.py
+index 17741acebed1cbd31b58492db80c6b1ef1d9acf5..66566ddc86dc11b0ff9765e68379e442c9b84d5d 100644
+--- a/tests/harnesses/claude_native/forwarder/test_transcript_cursors.py
++++ b/tests/harnesses/claude_native/forwarder/test_transcript_cursors.py
+@@ -10,6 +10,7 @@ import threading
+ from dataclasses import replace
+ from pathlib import Path
+ from typing import Any
++from unittest.mock import ANY
+ 
+ import httpx
+ import pytest
+@@ -1229,7 +1230,7 @@ async def test_forwarder_migrates_hook_cursor_state_to_byte_offset(tmp_path: Pat
+     assert context["native_hook_cursor"] == 2
+     assert request["body"] == {
+         "type": "external_session_status",
+-        "data": {"status": "failed"},
++        "data": {"status": "failed", "completion_id": ANY},
+     }
+     assert state["event_cursor"] == 2
+     assert state["byte_offset"] == (bridge_dir / "hooks.jsonl").stat().st_size
+diff --git a/tests/runner/test_native_subagent_inbox_delivery.py b/tests/runner/test_native_subagent_inbox_delivery.py
+index 1e9902a570b43cd974044f8bff23711158c0f9bc..c75bdb25c645c2b29c2be87e010a8cf41f46fd13 100644
+--- a/tests/runner/test_native_subagent_inbox_delivery.py
++++ b/tests/runner/test_native_subagent_inbox_delivery.py
+@@ -62,7 +62,7 @@ def _clean_subagent_registry() -> Iterator[None]:
+         dict(subagent_work._children_reporting_start),
+         dict(subagent_work._children_accepted_turns),
+         {k: set(v) for k, v in subagent_work._pending_child_acceptances.items()},
+-        dict(subagent_work._drained_completed_subagent_work),
++        dict(subagent_work._child_turns),
+     )
+     subagent_work._subagent_work_by_child.clear()
+     subagent_work._subagent_work_by_parent.clear()
+@@ -73,7 +73,7 @@ def _clean_subagent_registry() -> Iterator[None]:
+     subagent_work._children_reporting_start.clear()
+     subagent_work._children_accepted_turns.clear()
+     subagent_work._pending_child_acceptances.clear()
+-    subagent_work._drained_completed_subagent_work.clear()
++    subagent_work._child_turns.clear()
+     try:
+         yield
+     finally:
+@@ -95,8 +95,8 @@ def _clean_subagent_registry() -> Iterator[None]:
+         subagent_work._children_accepted_turns.update(saved[7])
+         subagent_work._pending_child_acceptances.clear()
+         subagent_work._pending_child_acceptances.update(saved[8])
+-        subagent_work._drained_completed_subagent_work.clear()
+-        subagent_work._drained_completed_subagent_work.update(saved[9])
++        subagent_work._child_turns.clear()
++        subagent_work._child_turns.update(saved[9])
+ 
+ 
+ class _SnapshotServerClient(NullServerClient):
+@@ -839,8 +839,36 @@ async def test_unprompted_turn_after_drain_wakes_parent_with_new_identity(
+             [],
+             id="forwarder-without-prompt-signal",
+         ),
+-        pytest.param([_ROUND_TWO], True, None, [], id="unresolved-harness"),
+-        pytest.param([_ROUND_TWO], True, "qwen-native", [], id="non-claude-harness"),
++        pytest.param([_ROUND_TWO], True, None, ["TWO"], id="child-hosted-by-another-runner"),
++        pytest.param(
++            [{**_ROUND_TWO, "turn_outcome": "completed"}],
++            True,
++            None,
++            ["TWO"],
++            id="relayed-from-another-runner",
++        ),
++        pytest.param(
++            [{**_ROUND_TWO, "status": "failed", "turn_completed": None, "output": "API error"}],
++            True,
++            "claude-native",
++            ["API error"],
++            id="self-resumed-turn-fails",
++        ),
++        pytest.param(
++            [
++                {
++                    "status": "failed",
++                    "turn_completed": None,
++                    "completion_id": "hook:3:300",
++                    "output": "API error",
++                    "turn_prompted": True,
++                }
++            ],
++            True,
++            "claude-native",
++            [],
++            id="someone-elses-turn-fails",
++        ),
+         pytest.param([_ROUND_TWO], False, "claude-native", ["ONE", "TWO"], id="undrained-result"),
+     ],
+ )
+diff --git a/tests/runner/test_runner_queue_caps.py b/tests/runner/test_runner_queue_caps.py
+index 6fb27ce6c479e71bf52db2fe96ccf3f3f5301b1c..4dc9747cad7a1423bb372cdda119c18864a3a601 100644
+--- a/tests/runner/test_runner_queue_caps.py
++++ b/tests/runner/test_runner_queue_caps.py
+@@ -342,9 +342,9 @@ async def test_evicting_earlier_turn_keeps_newer_result_of_same_dispatch(
+             agent="researcher",
+             title="task",
+         )
+-        for turn_id, output, unprompted_turn in [
+-            ("hook:1:100", "ONE", False),
+-            ("hook:3:300", "TWO", True),
++        for turn_id, output, turn_prompted in [
++            ("hook:1:100", "ONE", True),
++            ("hook:3:300", "TWO", False),
+         ]:
+             ack = subagent_work.mark_subagent_work_terminal(
+                 child_session_id,
+@@ -352,7 +352,7 @@ async def test_evicting_earlier_turn_keeps_newer_result_of_same_dispatch(
+                 output=output,
+                 confirmed_completion=True,
+                 turn_id=turn_id,
+-                unprompted_turn=unprompted_turn,
++                turn_prompted=turn_prompted,
+             )
+             assert ack.delivered_now
+         # Another child's result at capacity evicts the unread ONE; TWO is still queued.
+@@ -373,7 +373,7 @@ async def test_evicting_earlier_turn_keeps_newer_result_of_same_dispatch(
+             output="TWO",
+             confirmed_completion=True,
+             turn_id="hook:3:300",
+-            unprompted_turn=True,
++            turn_prompted=False,
+         )
+         assert not retried.delivered_now
+         queued = [inbox.get_nowait() for _ in range(inbox.qsize())]
+@@ -400,6 +400,48 @@ async def test_evicting_earlier_turn_keeps_newer_result_of_same_dispatch(
+             subagent_work.unregister_subagent_work(session_id)
+ 
+ 
++@pytest.mark.parametrize("identified", [True, False], ids=["with-turn-id", "without-turn-id"])
++async def test_evicting_a_result_after_a_prompted_turn_end_releases_its_dispatch(
++    identified: bool,
++) -> None:
++    """A later turn that is not the dispatch's leaves the unread result its owner's only item."""
++    parent_session_id = f"conv_{uuid.uuid4().hex}"
++    child_session_id = f"conv_child_{uuid.uuid4().hex}"
++    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
++    subagent_work._session_inboxes_ref[parent_session_id] = inbox
++    try:
++        subagent_work.register_subagent_work(
++            parent_session_id=parent_session_id,
++            child_session_id=child_session_id,
++            agent="researcher",
++            title="task",
++        )
++        for turn_id, output in [("hook:1:100", "ONE"), ("hook:3:300", "TWO")]:
++            subagent_work.mark_subagent_work_terminal(
++                child_session_id,
++                status="completed",
++                output=output,
++                confirmed_completion=True,
++                turn_id=turn_id if identified else None,
++                turn_prompted=True,
++            )
++        assert [item["output"] for item in inbox._queue] == ["ONE"]  # type: ignore[attr-defined]
++
++        bounded_queue.bounded_put(
++            inbox,
++            {"type": "test.marker"},
++            cap=1,
++            what="sub-agent inbox",
++            session_id=parent_session_id,
++            on_evict=subagent_work.release_evicted_subagent_completion,
++        )
++
++        assert subagent_work.get_subagent_work(child_session_id) is None
++    finally:
++        subagent_work._session_inboxes_ref.pop(parent_session_id, None)
++        subagent_work.unregister_subagent_work(child_session_id)
++
++
+ async def test_evicted_unread_completion_does_not_block_later_failure(
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+@@ -412,8 +454,11 @@ async def test_evicted_unread_completion_does_not_block_later_failure(
+     inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+     subagent_work._session_inboxes_ref[parent_session_id] = inbox
+ 
+-    async def _session_snapshot(_session_id: str) -> Any:
++    async def _session_snapshot(_session_id: str, *, fresh: bool = False) -> Any:
+         return SimpleNamespace(
++            ok=True,
++            dispatch_id=None,
++            dispatch_read=False,
+             parent_session_id=parent_session_id,
+             sub_agent_name="researcher",
+             agent_name=None,
+diff --git a/tests/runner/test_subagent_later_results.py b/tests/runner/test_subagent_later_results.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1030c7955a15e2622dabf0b302fdbccf6ad95ae3
+--- /dev/null
++++ b/tests/runner/test_subagent_later_results.py
+@@ -0,0 +1,801 @@
++"""A sub-agent that carries on after reporting gets each later result to its parent.
++
++The parent reads a result, and the child then starts another turn by itself: its
++own sub-agent, timer or background command finished. Those turns belong to the
++dispatch the parent sent; a turn someone else prompts does not.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import time
++from collections.abc import AsyncIterator
++from contextlib import asynccontextmanager
++from dataclasses import asdict
++from typing import Any
++
++import httpx
++import pytest
++
++from omnigent.inner.executor import NativeTurnAcceptance
++from omnigent.runner import create_runner_app, subagent_work
++from omnigent.runner.tool_dispatch import (
++    _cancel_subagent_task,
++    _drain_inbox,
++)
++from omnigent.spec.types import AgentSpec, ExecutorSpec
++from tests._helpers.polling import poll_until_async
++from tests.runner.conftest import (
++    _FakeProcessManager,
++    _NativeBlockingHarnessClient,
++    _runner_client,
++    _ScriptedHarnessClient,
++    _sse,
++)
++from tests.runner.helpers import NullServerClient
++
++_PARENT = "0a1b2c3d4e5f60718293a4b5c6d7e8f9"
++_CHILD = "f9e8d7c6b5a4938271605f4e3d2c1b0a"
++_OWN_WAKE = (
++    "[System: sub-agent worker/tests finished (completed) — results waiting in inbox. "
++    "Call sys_read_inbox to collect.]"
++)
++
++
++class _Server(NullServerClient):
++    """Keeps the child's labels and last reply; holds a wake or receipt open on request."""
++
++    def __init__(self) -> None:
++        self.labels: dict[str, str] = {}
++        self.last_reply = ""
++        self.reads_before_failing = 0
++        self.failing_reads = 0
++        self.stops: list[str] = []
++        self.receipts_fail = False
++        # Each holds one receipt write open, in the order they arrive.
++        self.receipt_gates: list[asyncio.Event] = []
++        self.waiting_receipts = 0
++        self.wakes: list[dict[str, Any]] = []
++        self.receipts: list[str] = []
++        self.answered_wakes = 0
++        self.wake_gate = asyncio.Event()
++        self.wake_gate.set()
++
++    async def get(self, url: str, **kwargs: Any) -> Any:
++        del kwargs
++        session_id = url.rsplit("/", 1)[-1]
++        is_child = session_id == _CHILD
++        if is_child and self.reads_before_failing:
++            self.reads_before_failing -= 1
++        elif is_child and self.failing_reads:
++            self.failing_reads -= 1
++            return httpx.Response(503)
++        body: dict[str, Any] = {
++            "id": session_id,
++            "agent_id": "ag_worker",
++            "parent_session_id": _PARENT if is_child else None,
++            "labels": self.labels if is_child else {},
++        }
++        if session_id == "child_sessions":
++            child = {"id": _CHILD, "current_task_status": "completed", "labels": self.labels}
++            body = {"data": [child], "has_more": False}
++        elif session_id == "items":
++            reply = [{"type": "output_text", "text": self.last_reply}]
++            message = {"type": "message", "role": "assistant", "content": reply}
++            body = {"data": [message], "has_more": False}
++        return httpx.Response(
++            200,
++            json=body,
++            request=httpx.Request("GET", f"http://server{url}"),
++        )
++
++    async def post(self, url: str, **kwargs: Any) -> Any:
++        if url.endswith("/policies/evaluate"):
++            return httpx.Response(200, json={"result": "POLICY_ACTION_ALLOW"})
++        if url == f"/v1/sessions/{_PARENT}/events":
++            self.wakes.append(kwargs["json"])
++            await self.wake_gate.wait()
++            self.answered_wakes += 1
++        if url == f"/v1/sessions/{_CHILD}/events":
++            self.stops.append(kwargs["json"]["type"])
++        return await super().post(url, **kwargs)
++
++    async def patch(self, url: str, **kwargs: Any) -> NullServerClient._Response:
++        labels = kwargs.get("json", {}).get("labels", {})
++        if url == f"/v1/sessions/{_CHILD}" and "omnigent.subagent.delivered_id" in labels:
++            self.waiting_receipts += 1
++            if self.receipt_gates:
++                await self.receipt_gates.pop(0).wait()
++            self.waiting_receipts -= 1
++            if self.receipts_fail:
++                raise httpx.ConnectError("The server is restarting")
++            self.receipts.append(labels["omnigent.subagent.delivered_id"])
++        self.labels.update(labels)
++        return await super().patch(url, **kwargs)
++
++
++def _codex_frames(turn_id: str) -> list[str]:
++    """Codex says which of its turns took the message."""
++    response = {"id": f"resp_{turn_id}", "status": "completed"}
++    acceptance = asdict(NativeTurnAcceptance(_CHILD, "thread", turn_id))
++    return [
++        _sse({"type": "response.created", "response": {"id": response["id"]}}),
++        _sse(
++            {
++                "type": "response.completed",
++                "response": response,
++                "native_acceptance": acceptance,
++            }
++        ),
++    ]
++
++
++class _Rig:
++    """One dispatched child on a fresh runner app, driven through its events route."""
++
++    def __init__(
++        self,
++        client: httpx.AsyncClient,
++        server: _Server,
++        harness: str | None,
++        codex: _ScriptedHarnessClient,
++    ) -> None:
++        self.codex = codex
++        self.client = client
++        self.server = server
++        self.harness = harness
++        self.inbox = subagent_work._session_inboxes_ref[_PARENT]
++        self._codex_turns = 0
++        self.codex_turn = ""
++
++    def dispatch(self) -> subagent_work._SubagentWorkEntry:
++        entry = subagent_work.register_subagent_work(
++            parent_session_id=_PARENT, child_session_id=_CHILD, agent="worker", title="task"
++        )
++        self.server.labels[subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY] = entry.work_id
++        return entry
++
++    async def post(self, body: dict[str, Any], *, refused: bool = False) -> None:
++        response = await self.client.post(f"/v1/sessions/{_CHILD}/events", json=body)
++        assert response.status_code in ((503,) if refused else (202, 204)), response.text
++
++    async def end_turn(self, *, refused: bool = False, **data: Any) -> None:
++        self.server.last_reply = data.get("output", "")
++        await self.post(
++            {"type": "external_session_status", "data": {"status": "idle", **data}},
++            refused=refused,
++        )
++
++    async def restart(self) -> None:
++        """Lose what the runner keeps in memory and let the parent recover its results."""
++        subagent_work.unregister_subagent_work_for_session(_CHILD)
++        subagent_work.unregister_subagent_work_for_session(_PARENT)
++        subagent_work._subagent_recovery_done.discard(_PARENT)
++        while not self.inbox.empty():
++            self.inbox.get_nowait()
++        await self.state.recover_undrained_subagent_results(_PARENT)
++
++    async def sweep(self) -> None:
++        """Run one pass of the runner's periodic sweep, wired as the runner wires it."""
++        swept = asyncio.Event()
++
++        async def end_of_pass() -> None:
++            await self.state.reconcile_pending_subagent_results()
++            swept.set()
++            await asyncio.Event().wait()
++
++        sweep = asyncio.create_task(
++            subagent_work.run_subagent_launch_reaper(
++                interval_s=0,
++                mark_terminal=self.state.mark_subagent_terminal_and_wake,
++                reconcile_pending=end_of_pass,
++                tend_results=self.state.tend_subagent_results,
++            )
++        )
++        try:
++            await asyncio.wait_for(swept.wait(), timeout=5)
++        finally:
++            sweep.cancel()
++
++    async def claude_stop(
++        self,
++        turn: int,
++        output: str,
++        *,
++        prompted: bool,
++        background: int = 0,
++        refused: bool = False,
++        **data: Any,
++    ) -> None:
++        await self.end_turn(
++            **data,
++            refused=refused,
++            turn_completed=True,
++            completion_id=f"hook:{turn}:{turn}00",
++            output=output,
++            turn_prompted=prompted,
++            background_task_count=background,
++        )
++
++    @property
++    def state(self) -> Any:
++        return self.client._transport.app.state  # type: ignore[attr-defined]
++
++    async def run_turn(
++        self, text: str, *, steer: str | None = None, ends: bool = True, **end: Any
++    ) -> None:
++        """Send *text* to the child, *steer* while its turn runs, and let the turn end."""
++        self._codex_turns += 1
++        self.codex_turn = f"codex_turn_{self._codex_turns}"
++        self.codex._sse_frames = _codex_frames(self.codex_turn)
++        for message in [text] if steer is None else [text, steer]:
++            if message is steer and self.harness == "codex-native":
++                await self.post({"type": "external_session_status", "data": {"status": "running"}})
++            await self.post(
++                {
++                    "type": "message",
++                    "role": "user",
++                    "agent_id": "ag_worker",
++                    "model": "test-agent",
++                    "content": [{"type": "input_text", "text": message}],
++                }
++            )
++        await poll_until_async(lambda: _CHILD not in self.state.active_turns, interval_s=0.01)
++        if self.harness == "codex-native" and ends:
++            await self.end_turn(**{"response_id": self.codex_turn, "output": text, **end})
++
++    async def read_inbox(self) -> int:
++        """Drain the parent's inbox as ``sys_read_inbox`` does; return how many results it held."""
++        results = self.inbox.qsize()
++        await _drain_inbox(
++            self.inbox,
++            server_client=self.server,  # type: ignore[arg-type]
++            conversation_id=_PARENT,
++        )
++        return results
++
++
++@asynccontextmanager
++async def _rig(harness: str | None = None) -> AsyncIterator[_Rig]:
++    """Create the child on this runner with *harness*; without one, only its edges arrive here."""
++
++    async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
++        del session_id
++        return AgentSpec(
++            spec_version=1,
++            name=agent_id,
++            executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
++        )
++
++    ready = asyncio.Event()
++    ready.set()
++    server = _Server()
++    codex = _ScriptedHarnessClient([])
++    child = codex if harness == "codex-native" else _NativeBlockingHarnessClient(ready)
++    app = create_runner_app(
++        process_manager=_FakeProcessManager(child),  # type: ignore[arg-type]
++        spec_resolver=resolver,
++        server_client=server,  # type: ignore[arg-type]
++    )
++    subagent_work._session_inboxes_ref[_PARENT] = asyncio.Queue()
++    try:
++        async with _runner_client(app) as client:
++            if harness is not None:
++                created = await client.post(
++                    "/v1/sessions", json={"session_id": _CHILD, "agent_id": "ag_worker"}
++                )
++                assert created.status_code == 201, created.text
++            yield _Rig(client, server, harness, codex)
++    finally:
++        server.wake_gate.set()
++        subagent_work.unregister_subagent_work_for_session(_CHILD)
++        subagent_work.unregister_subagent_work_for_session(_PARENT)
++        subagent_work._session_inboxes_ref.pop(_PARENT, None)
++
++
++@pytest.mark.parametrize("harness", ["openai-agents", "codex-native"])
++async def test_child_woken_by_its_own_sub_agent_reports_again(harness: str) -> None:
++    """Only the turns its own wakes start are the dispatch's; a person's turn ends that."""
++    async with _rig(harness) as rig:
++        rig.dispatch()
++        await rig.run_turn("Run the tests with a sub-agent.")
++        assert await rig.read_inbox() == 1
++
++        await rig.run_turn(_OWN_WAKE)
++        assert await rig.read_inbox() == 1
++        await rig.run_turn(_OWN_WAKE)
++        assert await rig.read_inbox() == 1
++
++        await rig.run_turn("What did you find?")
++        assert await rig.read_inbox() == 0
++        await rig.run_turn(_OWN_WAKE)
++        assert await rig.read_inbox() == 0
++
++        rig.dispatch()
++        await rig.run_turn("Now fix them.")
++        assert await rig.read_inbox() == 1
++
++
++async def test_replayed_turn_end_does_not_finish_the_next_dispatch() -> None:
++    async with _rig() as rig:
++        rig.dispatch()
++        await rig.claude_stop(1, "ONE", prompted=True)
++        await rig.read_inbox()
++        second = rig.dispatch()
++
++        await rig.claude_stop(1, "ONE", prompted=True)
++
++        assert rig.inbox.empty()
++        assert second.status == "launching"
++        await rig.claude_stop(2, "TWO", prompted=True)
++        assert rig.inbox.get_nowait()["output"] == "TWO"
++
++
++async def test_dispatch_sent_during_a_self_resumed_turn_still_gets_its_own_result() -> None:
++    """The turn under way ends first and cannot be told apart; the prompted one follows."""
++    async with _rig() as rig:
++        rig.dispatch()
++        await rig.claude_stop(1, "ONE", prompted=True)
++        await rig.read_inbox()
++        rig.dispatch()
++
++        await rig.claude_stop(2, "STILL ON ONE", prompted=False)
++        await rig.read_inbox()
++        await rig.claude_stop(3, "TWO", prompted=True)
++
++        assert rig.inbox.get_nowait()["output"] == "TWO"
++        await rig.claude_stop(4, "A person's answer", prompted=True)
++        assert rig.inbox.empty()
++
++
++async def test_dispatch_whose_prompt_waited_past_the_launch_limit_keeps_its_later_results() -> (
++    None
++):
++    async with _rig("openai-agents") as rig:
++        entry = rig.dispatch()
++        subagent_work.reap_stalled_subagent_launches(now=entry.created_at + 1000, timeout_s=180)
++        assert await rig.read_inbox() == 1
++
++        await rig.run_turn("Run the tests with a sub-agent.")
++        assert await rig.read_inbox() == 1
++        await rig.run_turn(_OWN_WAKE)
++        assert await rig.read_inbox() == 1
++
++
++async def test_result_during_an_open_wake_request_starts_no_second_wake() -> None:
++    """The open wake sends the parent to its inbox, where the newer result waits."""
++    async with _rig() as rig:
++        rig.dispatch()
++        rig.server.wake_gate.clear()
++        await rig.claude_stop(1, "ONE", prompted=True)
++        await poll_until_async(lambda: rig.server.wakes, interval_s=0.01)
++        await rig.read_inbox()
++
++        await rig.claude_stop(2, "TWO", prompted=False)
++        # The withdrawn receipt is scheduled along with any wake, so both would be out by now.
++        await poll_until_async(lambda: "" in rig.server.receipts, interval_s=0.01)
++        assert len(rig.server.wakes) == 1
++        assert rig.inbox.qsize() == 1
++
++        rig.server.wake_gate.set()
++        await poll_until_async(lambda: rig.server.answered_wakes, interval_s=0.01)
++        await rig.read_inbox()
++        await rig.claude_stop(3, "THREE", prompted=False)
++        await poll_until_async(lambda: len(rig.server.wakes) == 2, interval_s=0.01)
++
++
++async def test_receipt_is_withdrawn_while_a_newer_result_waits() -> None:
++    """A parent that restarts between two results of a dispatch recovers the unread one."""
++    async with _rig() as rig:
++        entry = rig.dispatch()
++        await rig.claude_stop(1, "ONE", prompted=True)
++        await rig.read_inbox()
++        assert rig.server.receipts == [entry.work_id]
++
++        await rig.claude_stop(2, "TWO", prompted=False)
++        await poll_until_async(lambda: len(rig.server.receipts) == 2, interval_s=0.01)
++        labels = {
++            "omnigent.subagent.dispatch_id": entry.work_id,
++            "omnigent.subagent.delivered_id": rig.server.receipts[-1],
++        }
++        assert subagent_work.undelivered_subagent_dispatch_id(labels) == entry.work_id
++
++        await rig.read_inbox()
++        assert rig.server.receipts[-1] == entry.work_id
++
++
++async def test_receipt_written_as_a_newer_result_arrives_does_not_cover_it() -> None:
++    async with _rig() as rig:
++        entry = rig.dispatch()
++        await rig.claude_stop(1, "ONE", prompted=True)
++        gate = asyncio.Event()
++        rig.server.receipt_gates = [gate]
++        read = asyncio.create_task(rig.read_inbox())
++        await poll_until_async(lambda: rig.server.waiting_receipts, interval_s=0.01)
++        await rig.claude_stop(2, "TWO", prompted=False, background=1)
++        gate.set()
++        await read
++
++        assert rig.server.receipts == [entry.work_id, ""]
++
++
++@pytest.mark.parametrize("harness", ["openai-agents", "codex-native"])
++async def test_message_during_a_self_resumed_turn_keeps_that_turns_result(harness: str) -> None:
++    """Steering the turn does not make its work someone else's; the next turn is theirs."""
++    async with _rig(harness) as rig:
++        rig.dispatch()
++        await rig.run_turn("Run the tests with a sub-agent.")
++        assert await rig.read_inbox() == 1
++
++        await rig.run_turn(_OWN_WAKE, steer="Skip the slow ones.")
++        await poll_until_async(lambda: rig.inbox.qsize(), interval_s=0.01)
++        assert await rig.read_inbox() == 1
++
++        await rig.run_turn("What did you find?")
++        assert await rig.read_inbox() == 0
++
++
++async def _hold_a_second_result(rig: _Rig) -> subagent_work._SubagentWorkEntry:
++    """Let the parent read ONE, then end a self-resumed turn that leaves a command running."""
++    entry = rig.dispatch()
++    await rig.claude_stop(1, "ONE", prompted=True, background=1)
++    await rig.read_inbox()
++    await poll_until_async(lambda: rig.server.answered_wakes, interval_s=0.01)
++    await rig.claude_stop(2, "TWO", prompted=False, background=1)
++    await poll_until_async(lambda: "" in rig.server.receipts, interval_s=0.01)
++    return entry
++
++
++def _drain(rig: _Rig) -> list[dict[str, Any]]:
++    return [rig.inbox.get_nowait() for _ in range(rig.inbox.qsize())]
++
++
++def _outputs(rig: _Rig) -> list[str]:
++    return [item["output"] for item in _drain(rig)]
++
++
++async def test_first_result_is_sent_while_background_work_runs() -> None:
++    async with _rig() as rig:
++        rig.dispatch()
++        await rig.claude_stop(1, "ONE", prompted=True, background=1)
++        assert _outputs(rig) == ["ONE"]
++        await poll_until_async(lambda: rig.server.wakes, interval_s=0.01)
++
++
++async def test_interim_result_waits_and_the_newest_is_sent_after_the_hold(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    """A command that never ends delays the result by five minutes from the first hold."""
++    start = time.time()
++    clock = [start]
++    monkeypatch.setattr(subagent_work.time, "time", lambda: clock[0])
++    async with _rig() as rig:
++        await _hold_a_second_result(rig)
++
++        clock[0] = start + 240
++        await rig.claude_stop(3, "THREE", prompted=False, background=1)
++        await rig.claude_stop(3, "THREE", prompted=False, background=1)
++        await rig.sweep()
++        assert _outputs(rig) == []
++        assert len(rig.server.wakes) == 1
++        # A restart now finds the result unread.
++        assert rig.server.receipts[-1] == ""
++
++        clock[0] = start + 300 - subagent_work.SUBAGENT_LAUNCH_REAP_INTERVAL_S
++        await rig.sweep()
++        await rig.sweep()
++        assert _outputs(rig) == ["THREE"]
++        await poll_until_async(lambda: len(rig.server.wakes) == 2, interval_s=0.01)
++
++
++@pytest.mark.parametrize(
++    ("ending", "expected"),
++    [
++        ("nothing-running", ["THREE"]),
++        ("failed", ["API error"]),
++        ("someone-elses-turn", ["TWO"]),
++        ("cancelled", ["TWO"]),
++        ("question", ["TWO"]),
++        ("next-dispatch", ["TWO"]),
++        ("child-deleted", ["TWO"]),
++    ],
++)
++async def test_held_result_is_sent_when_its_wait_ends(
++    monkeypatch: pytest.MonkeyPatch, ending: str, expected: list[str]
++) -> None:
++    async with _rig() as rig:
++        await _hold_a_second_result(rig)
++        assert rig.inbox.empty()
++
++        if ending == "nothing-running":
++            await rig.claude_stop(3, "THREE", prompted=False)
++        elif ending == "failed":
++            await rig.end_turn(
++                status="failed",
++                completion_id="hook:3:300",
++                output="API error",
++                turn_prompted=False,
++            )
++        elif ending == "someone-elses-turn":
++            await rig.claude_stop(3, "A person's answer", prompted=True, background=1)
++        elif ending == "cancelled":
++            await rig.end_turn(turn_outcome="cancelled")
++        elif ending == "question":
++            monkeypatch.setattr(
++                "omnigent.harnesses.claude_native.bridge.fresh_approval_wait_markers",
++                lambda session_id: ["question.wait"] if session_id == _CHILD else [],
++            )
++            await rig.sweep()
++        elif ending == "next-dispatch":
++            rig.dispatch()
++        else:
++            assert (await rig.client.delete(f"/v1/sessions/{_CHILD}")).status_code == 200
++
++        if ending != "next-dispatch":  # Sent by the parent, which is therefore awake.
++            await poll_until_async(lambda: len(rig.server.wakes) == 2, interval_s=0.01)
++        assert _outputs(rig) == expected
++
++
++async def test_reading_an_earlier_result_does_not_drop_the_held_one() -> None:
++    async with _rig() as rig:
++        rig.dispatch()
++        await rig.claude_stop(1, "ONE", prompted=True)
++        await rig.claude_stop(2, "TWO", prompted=False, background=1)
++        assert await rig.read_inbox() == 1
++
++        assert subagent_work.release_held_result(_CHILD) is not None
++        assert _outputs(rig) == ["TWO"]
++
++
++async def test_persons_message_sends_the_held_result_not_their_answer() -> None:
++    """Their turn starts on this runner, before its end is reported."""
++    async with _rig("codex-native") as rig:
++        await _hold_a_second_result(rig)
++
++        await rig.run_turn("Tell me a secret.")
++
++        await poll_until_async(lambda: len(rig.server.wakes) == 2, interval_s=0.01)
++        assert _outputs(rig) == ["TWO"]
++
++
++async def test_codex_turn_typed_in_its_terminal_does_not_replace_the_held_result() -> None:
++    """The runner didn't see its prompt, so it can't tell who started it."""
++    async with _rig("codex-native") as rig:
++        rig.dispatch()
++        await rig.run_turn("ONE")
++        await rig.read_inbox()
++        await rig.run_turn(_OWN_WAKE, output="TWO", background_task_count=1)
++
++        await rig.end_turn(response_id="codex_turn_typed", output="TYPED IN TERMINAL")
++
++        assert subagent_work.release_held_result(_CHILD) is not None
++        assert _outputs(rig) == ["TWO"]
++
++
++async def test_codex_dispatch_is_not_answered_by_a_turn_already_under_way() -> None:
++    async with _rig("codex-native") as rig:
++        rig.dispatch()
++        await rig.run_turn("ONE", response_id="codex_turn_typed", output="TYPED IN TERMINAL")
++        assert rig.inbox.empty()
++
++        await rig.end_turn(response_id=rig.codex_turn, output="ONE")
++        assert _outputs(rig) == ["ONE"]
++
++
++async def test_persons_failed_turn_does_not_replace_an_unread_result() -> None:
++    async with _rig("codex-native") as rig:
++        rig.dispatch()
++        await rig.run_turn("ONE")
++
++        await rig.run_turn("Tell me a secret.", status="failed", output="Theirs")
++
++        assert _outputs(rig) == ["ONE"]
++
++
++async def test_late_replays_do_not_replace_a_newer_result() -> None:
++    async with _rig() as rig:
++        await _hold_a_second_result(rig)
++        await rig.claude_stop(3, "THREE", prompted=False, background=1)
++        await rig.claude_stop(2, "TWO", prompted=False, background=1)
++        await rig.claude_stop(4, "FOUR", prompted=True, background=1)
++        assert _outputs(rig) == ["THREE"]
++
++
++async def test_later_results_still_arrive_after_a_restart() -> None:
++    """Recovery finds the result in the history, without the turn it came from."""
++    async with _rig() as rig:
++        rig.dispatch()
++        await rig.claude_stop(1, "ONE", prompted=True)
++        await rig.restart()
++        # The forwarder did not get an answer to its report and repeats it.
++        await rig.claude_stop(1, "ONE", prompted=True)
++        assert await rig.read_inbox() == 1
++
++        await rig.claude_stop(2, "TWO", prompted=False)
++        assert _outputs(rig) == ["TWO"]
++
++
++async def test_restart_after_everything_was_read_keeps_whose_turns_are_whose() -> None:
++    async with _rig() as rig:
++        rig.dispatch()
++        await rig.claude_stop(1, "ONE", prompted=True)
++        await rig.read_inbox()
++        await rig.restart()
++        assert rig.inbox.empty()
++
++        await rig.claude_stop(2, "TWO", prompted=False)
++        assert await rig.read_inbox() == 1
++        await rig.restart()
++        await rig.claude_stop(3, "A person's answer", prompted=True)
++        assert rig.inbox.empty()
++
++
++async def test_result_whose_receipt_write_fails_is_acknowledged_and_the_write_repeated() -> None:
++    async with _rig() as rig:
++        entry = rig.dispatch()
++        await rig.claude_stop(1, "ONE", prompted=True)
++        await rig.read_inbox()
++
++        rig.server.receipts_fail = True
++        await rig.claude_stop(2, "TWO", prompted=False, background=1)
++        await rig.sweep()
++        assert rig.server.labels["omnigent.subagent.delivered_id"] == entry.work_id
++
++        rig.server.receipts_fail = False
++        await rig.sweep()
++        await poll_until_async(lambda: rig.server.receipts[-1] == "", interval_s=0.01)
++        await rig.restart()
++        assert _outputs(rig) == ["TWO"]
++
++
++async def test_slow_receipt_write_does_not_undo_a_newer_read() -> None:
++    """Only the older write is slow; without one writer at a time the newer one overtakes it."""
++    async with _rig() as rig:
++        first = rig.dispatch()
++        await rig.claude_stop(1, "ONE", prompted=True)
++        await rig.read_inbox()
++
++        slow = asyncio.Event()
++        rig.server.receipt_gates = [slow]
++        await rig.claude_stop(2, "TWO", prompted=False)
++        await poll_until_async(lambda: rig.server.waiting_receipts, interval_s=0.01)
++        second = rig.dispatch()
++        await rig.claude_stop(3, "THREE", prompted=True)
++        read = asyncio.create_task(rig.read_inbox())
++        await poll_until_async(
++            lambda: subagent_work.get_subagent_work(_CHILD) is None, interval_s=0.01
++        )
++        slow.set()
++        await read
++        await poll_until_async(lambda: not rig.server.waiting_receipts, interval_s=0.01)
++
++        assert rig.server.receipts == [first.work_id, "", second.work_id]
++
++
++async def test_result_waits_for_a_retry_while_the_session_cannot_be_read() -> None:
++    """After a restart only the server knows whose turn ended."""
++    async with _rig() as rig:
++        rig.dispatch()
++        await rig.claude_stop(1, "ONE", prompted=True)
++        await rig.read_inbox()
++        await rig.restart()
++
++        rig.server.failing_reads = 2
++        await rig.claude_stop(2, "TWO", prompted=False, refused=True)
++        await rig.claude_stop(2, "TWO", prompted=False)
++        assert _outputs(rig) == ["TWO"]
++
++
++async def test_session_read_once_is_enough_to_know_whose_turn_ended() -> None:
++    async with _rig() as rig:
++        entry = rig.dispatch()
++        await rig.claude_stop(1, "ONE", prompted=True)
++        await rig.read_inbox()
++        await rig.restart()
++
++        rig.server.reads_before_failing = 1
++        rig.server.failing_reads = 1
++        await rig.claude_stop(2, "TWO", prompted=False)
++        assert [item["work_id"] for item in _drain(rig)] == [entry.work_id]
++
++
++@pytest.mark.parametrize("read", [False, True], ids=["unread", "read"])
++@pytest.mark.parametrize("prompt", [None, "Tell me a secret."], ids=["survivor", "a-persons"])
++async def test_only_the_cancelled_turn_itself_corrects_a_cancel(
++    prompt: str | None, read: bool
++) -> None:
++    async with _rig("codex-native") as rig:
++        rig.dispatch()
++        await rig.run_turn("ONE", ends=False)
++        rig.state.mark_subagent_terminal_and_wake(_CHILD, status="cancelled", output="")
++        if read:
++            await rig.read_inbox()
++
++        if prompt is None:
++            await rig.end_turn(turn_completed=True, response_id=rig.codex_turn, output="ONE")
++        else:
++            await rig.run_turn(prompt, turn_completed=True)
++            await rig.run_turn(_OWN_WAKE, turn_completed=True)
++
++        expected = [] if read else ["cancelled"]
++        assert [item["status"] for item in _drain(rig)] == expected + ["completed"] * (not prompt)
++
++
++async def test_answer_after_two_self_resumed_turns_still_arrives() -> None:
++    """The parent read each of them; the dispatch's own prompt was still waiting."""
++    async with _rig() as rig:
++        rig.dispatch()
++        await rig.claude_stop(1, "ONE", prompted=True)
++        await rig.read_inbox()
++        rig.dispatch()
++        for turn in (2, 3):
++            await rig.claude_stop(turn, "STILL ON ONE", prompted=False)
++            await rig.read_inbox()
++
++        await rig.claude_stop(4, "TWO", prompted=True)
++        assert _outputs(rig) == ["TWO"]
++
++
++async def test_dispatch_that_only_steered_a_turn_is_answered_by_it() -> None:
++    """What a person asks afterwards is theirs."""
++    async with _rig() as rig:
++        rig.dispatch()
++        await rig.claude_stop(1, "ONE", prompted=True)
++        await rig.read_inbox()
++        rig.dispatch()
++        await rig.claude_stop(2, "TWO", prompted=False, turn_took_input=True)
++        assert _outputs(rig) == ["TWO"]
++
++        await rig.claude_stop(3, "A person's answer", prompted=True)
++        assert rig.inbox.empty()
++
++
++async def test_pasted_notice_with_a_question_is_a_persons_turn() -> None:
++    async with _rig("openai-agents") as rig:
++        rig.dispatch()
++        await rig.run_turn("Run the tests with a sub-agent.")
++        await rig.read_inbox()
++
++        await rig.run_turn(f"{_OWN_WAKE} Why did I get this?")
++        assert rig.inbox.empty()
++
++
++async def test_cancelling_a_child_with_a_held_result_stops_it_and_sends_the_result() -> None:
++    async with _rig() as rig:
++        await _hold_a_second_result(rig)
++
++        answer = await _cancel_subagent_task(
++            {"task_id": _CHILD},
++            conversation_id=_PARENT,
++            server_client=rig.server,  # type: ignore[arg-type]
++        )
++
++        assert json.loads(answer)["cancel_requested"] is True
++        assert rig.server.stops == ["interrupt"]
++        assert _outputs(rig) == ["TWO"]
++
++
++async def test_childs_question_brings_its_held_result_along() -> None:
++    async with _rig("claude-sdk") as rig:
++        created = await rig.client.post(
++            "/v1/sessions", json={"session_id": _PARENT, "agent_id": "ag_worker"}
++        )
++        assert created.status_code == 201, created.text
++        await _hold_a_second_result(rig)
++
++        asked = await rig.client.post(
++            f"/v1/sessions/{_PARENT}/events",
++            json={
++                "type": "child_question",
++                "child_questions_to_parent": True,
++                "generation": "0" * 32,
++                "conversation_id": _CHILD,
++                "elicitation_id": "question",
++                "parent_deadline": time.time() + 60,
++                "questions": [{"question": "Color?", "options": [{"label": "Blue"}]}],
++            },
++        )
++
++        assert asked.status_code == 200, asked.text
++        assert [item["type"] for item in _drain(rig)] == ["child_question", "sub_agent"]
+diff --git a/tests/runner/test_subagent_turns.py b/tests/runner/test_subagent_turns.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..795b01a19090cd46ebacce9f7235fa9593dd2332
+--- /dev/null
++++ b/tests/runner/test_subagent_turns.py
+@@ -0,0 +1,155 @@
++"""What each turn end of a sub-agent means for its parent."""
++
++from __future__ import annotations
++
++import pytest
++
++from omnigent.runner.subagent_turns import ChildTurns, TurnVerdict
++
++_DELIVER, _HOLD = TurnVerdict.DELIVER, TurnVerdict.HOLD
++_IGNORE, _REPLAY = TurnVerdict.IGNORE, TurnVerdict.REPLAY
++_OWN, _PROMPTED, _UNKNOWN = False, True, None
++
++
++def _take(
++    turns: ChildTurns,
++    turn_id: str,
++    prompted: bool | None,
++    status: str = "completed",
++    *,
++    running: bool = False,
++    now: float = 0,
++) -> TurnVerdict:
++    return turns.take(turn_id, status, now=now, prompted=prompted, background_work=running)
++
++
++@pytest.mark.parametrize(
++    ("ends", "verdicts"),
++    [
++        pytest.param(
++            [("a", _PROMPTED), ("b", _OWN), ("c", _OWN)],
++            [_DELIVER, _DELIVER, _DELIVER],
++            id="child-goes-on-by-itself",
++        ),
++        pytest.param(
++            [("a", _PROMPTED), ("b", _PROMPTED), ("c", _OWN)],
++            [_DELIVER, _IGNORE, _IGNORE],
++            id="someone-else-takes-over",
++        ),
++        pytest.param(
++            [("a", _PROMPTED), ("b", _UNKNOWN), ("c", _OWN)],
++            [_DELIVER, _IGNORE, _DELIVER],
++            id="unknown-turn-takes-nothing-over",
++        ),
++        pytest.param(
++            [("a", _OWN), ("b", _OWN), ("c", _PROMPTED), ("d", _PROMPTED)],
++            [_DELIVER, _DELIVER, _DELIVER, _IGNORE],
++            id="answer-follows-turns-already-under-way",
++        ),
++        pytest.param(
++            [("a", _PROMPTED), ("b", _OWN), ("a", _PROMPTED), ("b", _OWN)],
++            [_DELIVER, _DELIVER, _REPLAY, _REPLAY],
++            id="replays",
++        ),
++        pytest.param(
++            [("a", _PROMPTED), ("b", _PROMPTED), ("b", _PROMPTED)],
++            [_DELIVER, _IGNORE, _REPLAY],
++            id="replay-of-someone-elses-turn",
++        ),
++    ],
++)
++def test_whose_a_turn_is(ends: list[tuple[str, bool | None]], verdicts: list[TurnVerdict]) -> None:
++    turns = ChildTurns("subagent_1")
++    assert [_take(turns, turn_id, prompted) for turn_id, prompted in ends] == verdicts
++
++
++def test_prompt_that_joined_a_turn_is_answered_by_it() -> None:
++    turns = ChildTurns("subagent_1")
++    assert _take(turns, "a", _OWN) is _DELIVER
++    verdict = turns.take("b", "completed", now=0, prompted=False, took_input=True)
++    assert verdict is _DELIVER
++    assert _take(turns, "c", _PROMPTED) is _IGNORE
++
++
++def test_named_answer_turn_is_told_from_a_persons_under_way() -> None:
++    turns = ChildTurns("subagent_1")
++    turns.note_accepted("b")
++    turns.note_accepted("c")
++    assert _take(turns, "a", _UNKNOWN) is _IGNORE
++    assert _take(turns, "b", _UNKNOWN) is _DELIVER
++    assert _take(turns, "c", _UNKNOWN) is _IGNORE
++
++
++def test_earlier_turns_never_finish_a_newer_dispatch() -> None:
++    first = ChildTurns("subagent_1")
++    _take(first, "a", _PROMPTED)
++    _take(first, "a person's", _PROMPTED)
++
++    second = first.next_dispatch("subagent_2")
++
++    assert _take(second, "a", _PROMPTED) is _REPLAY
++    assert _take(second, "a person's", _PROMPTED) is _REPLAY
++    assert _take(second, "b", _PROMPTED) is _DELIVER
++
++
++def test_turn_found_to_have_failed_replaces_only_its_own_unread_result() -> None:
++    turns = ChildTurns("subagent_1")
++    _take(turns, "a", _PROMPTED)
++    assert _take(turns, "a", _PROMPTED, "failed") is _DELIVER
++    assert _take(turns, "a", _PROMPTED, "failed") is _REPLAY
++
++    _take(turns, "b", _OWN)
++    assert _take(turns, "a", _PROMPTED, "failed") is _REPLAY
++    turns.read = True
++    assert _take(turns, "b", _OWN, "failed") is _REPLAY
++
++
++def test_hold_starts_once_and_a_replay_does_not_touch_it() -> None:
++    turns = ChildTurns("subagent_1")
++    assert _take(turns, "a", _PROMPTED, running=True, now=1) is _DELIVER
++    assert _take(turns, "b", _OWN, running=True, now=2) is _HOLD
++    assert _take(turns, "c", _OWN, running=True, now=3) is _HOLD
++    assert _take(turns, "b", _OWN, running=True, now=4) is _REPLAY
++    assert (turns.held_since, turns.result_turn) == (2, "c")
++    assert _take(turns, "d", _OWN, now=5) is _DELIVER
++    assert turns.held_since is None
++
++
++@pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
++def test_someone_elses_turn_ends_a_hold_but_is_not_the_result(status: str) -> None:
++    turns = ChildTurns("subagent_1")
++    _take(turns, "a", _PROMPTED)
++    _take(turns, "b", _OWN, running=True)
++
++    assert _take(turns, "c", _PROMPTED, status, running=True) is _IGNORE
++    assert (turns.held_since, turns.result_turn) == (None, "b")
++
++
++def test_prompted_end_after_a_recovered_result_is_taken_for_that_result() -> None:
++    """A later result of the dispatch still arrives; the next prompted turn is someone else's."""
++    recovered = ChildTurns("subagent_1")
++    recovered.take_unnamed("completed")
++    assert _take(recovered, "a", _PROMPTED) is _REPLAY
++    assert _take(recovered, "b", _OWN) is _DELIVER
++    assert _take(recovered, "c", _PROMPTED) is _IGNORE
++    assert _take(recovered, "d", _OWN) is _IGNORE
++
++
++def test_receipt_is_written_only_when_the_servers_is_wrong() -> None:
++    turns = ChildTurns("subagent_1")
++    _take(turns, "a", _PROMPTED)
++    assert turns.wanted_receipt() is None
++
++    turns.read = True
++    assert turns.wanted_receipt() == "subagent_1"
++    turns.receipt.stored = "subagent_1"
++    assert turns.wanted_receipt() is None
++
++    _take(turns, "b", _OWN)
++    assert turns.wanted_receipt() == ""
++    turns.receipt.start_write()
++    assert turns.wanted_receipt() == ""
++
++    # An older receipt already differs from a newer dispatch.
++    turns.receipt.stored = "subagent_1"
++    assert turns.next_dispatch("subagent_2").wanted_receipt() is None
+diff --git a/tests/test_wake_notices.py b/tests/test_wake_notices.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..211ae589ab006c64d1a98c3f95acc0286e520990
+--- /dev/null
++++ b/tests/test_wake_notices.py
+@@ -0,0 +1,92 @@
++"""A notice about a session's own work counts as its own wake, however it is worded."""
++
++from __future__ import annotations
++
++import json
++from typing import Any
++
++import httpx
++import pytest
++
++from omnigent.entities import Conversation
++from omnigent.harnesses.claude_native import PEER_MESSAGE_WAKE_TEXT
++from omnigent.runner import journal_tools, pending_approvals, subagent_work, watch
++from omnigent.runtime import subagent_block_notifier
++from omnigent.session_recovery import RECOVERY_PROMPT
++from omnigent.wake_notices import is_own_wake_message, is_own_wake_text
++
++_CHILD = Conversation(
++    id="child", created_at=0, updated_at=0, root_conversation_id="parent", title="worker:tests"
++)
++_ASK = {"type": "response.elicitation_request", "params": {"message": "Run\nrm [x]?"}}
++_FINISHED = subagent_work._format_subagent_wake_notice(
++    agent="worker", title="fix [the] tests", status="completed", pending=None
++)
++
++
++@pytest.mark.parametrize(
++    "notice",
++    [
++        _FINISHED,
++        subagent_work._format_async_result_wake_notice(
++            handle_id="handle_1", tool_name="sys_os_shell", status="failed", pending=2
++        ),
++        subagent_block_notifier._format_block_notice(_CHILD, _ASK),
++        subagent_block_notifier._format_resolution_notice(_CHILD, "accept"),
++        subagent_block_notifier._format_resolution_notice(_CHILD, None),
++        "[System: timer timer_1 fired]",
++        "[System: timer timer_1 fired]\nnote: 'check the build'",
++        RECOVERY_PROMPT,
++        "[System: work you started was reworded]\nDetails follow.",
++        journal_tools._answer_notice("ship", [], pending_approvals.Verdict(approved=False)),
++    ],
++)
++def test_runtime_notices_are_own_wakes(notice: str) -> None:
++    assert is_own_wake_text(notice)
++    assert is_own_wake_message({"content": [{"type": "input_text", "text": notice}]})
++
++
++@pytest.mark.parametrize("event", ["triggered", "expired", "failed"])
++async def test_watch_wakes_are_own_wakes(event: str) -> None:
++    sent: list[dict[str, Any]] = []
++
++    def take(request: httpx.Request) -> httpx.Response:
++        sent.append(json.loads(request.content)["data"])
++        return httpx.Response(200, json={})
++
++    async with httpx.AsyncClient(
++        transport=httpx.MockTransport(take), base_url="http://server"
++    ) as client:
++        await watch._post_watch_wake(
++            server_client=client,
++            conversation_id="conv",
++            watch_id="watch_1",
++            event=event,
++            note="look",
++            metadata_lines=[
++                "ttl_seconds=60 elapsed with no match",
++                "Call sys_read_inbox to inspect the untrusted command output.",
++            ],
++        )
++    assert is_own_wake_message(sent[0])
++
++
++@pytest.mark.parametrize(
++    "text",
++    [
++        "[System: example] Why is my private task broken?",
++        f"{_FINISHED} Why did I get this?",
++        "[System: timer timer_1 fired",
++        "Why this?\n[System: timer timer_1 fired]",
++        PEER_MESSAGE_WAKE_TEXT,
++        "Hello",
++        "",
++    ],
++)
++def test_other_messages_are_not(text: str) -> None:
++    assert not is_own_wake_text(text)
++
++
++def test_notice_sent_along_with_an_attachment_is_a_persons() -> None:
++    file = {"type": "input_image", "file_id": "file_1"}
++    assert not is_own_wake_message({"content": [{"type": "input_text", "text": _FINISHED}, file]})

@@ -1,0 +1,599 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lavneet Hora <31lavneet@gmail.com>
+Date: Sat, 26 Dec 2026 22:43:17 +0000
+Subject: [PATCH] fix(runner): ask the server before failing a sub-agent's
+ launch
+
+A lost start signal does not prove that a sub-agent never started, yet after
+the launch limit its parent was told that it failed while it was working. The
+launch check now reads the server's view first: a sub-agent that is working is
+left to recovery, which delivers its real result.
+
+Carried from upstream pull request
+https://github.com/omnigent-ai/omnigent/pull/18636 (closes
+https://github.com/omnigent-ai/omnigent/issues/17827), squashed from its head
+6c213695e9. Changed here:
+
+- An idle sub-agent is no longer taken as finished. It still shows how its
+  previous dispatch ended, and recovery would have delivered that old text as
+  the new result.
+- The server read and the check share one clock reading, so a launch that
+  reaches its limit during the read is not failed without being looked up.
+- The server's word puts a failure off for at most an hour, only until the
+  dispatch ends, and not at all for a Codex turn that was accepted but never
+  started.
+- The reader returns only the dispatches at work, which is all the check uses.
+
+Not upstream yet: open as https://github.com/omnigent-ai/omnigent/pull/18636;
+drop this copy once it merges, and send it the changes above if it lacks them.
+
+Signed-off-by: Lavneet Hora <31lavneet@gmail.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ feature-map/session-orchestration.md          |   4 +
+ omnigent/runner/_entry.py                     |   1 +
+ omnigent/runner/subagent_recovery.py          |  16 ++
+ omnigent/runner/subagent_work.py              | 114 ++++++++++--
+ tests/runner/test_subagent_later_results.py   |  49 +++++-
+ ...est_subagent_launch_reaper_server_check.py | 165 ++++++++++++++++++
+ tests/runner/test_subagent_recovery.py        |  15 ++
+ 7 files changed, 346 insertions(+), 18 deletions(-)
+ create mode 100644 tests/runner/test_subagent_launch_reaper_server_check.py
+
+diff --git a/feature-map/session-orchestration.md b/feature-map/session-orchestration.md
+index a1f7329bfe7a731c7117a5c535a75cd1d9dbf086..1b9c81321f87125d5b916979d4dd0881ad27701e 100644
+--- a/feature-map/session-orchestration.md
++++ b/feature-map/session-orchestration.md
+@@ -449,6 +449,10 @@ tests/server/integration/test_session_orchestration.py --reruns 0` checks the
+   prompts the sub-agent, when it asks a question or is stopped, or five minutes
+   after the first was held. Only Claude reports the commands still running, so
+   other harnesses, Codex included, never hold a result.
++- A sub-agent that reports no start within the launch limit has failed, unless
++  the server still sees it working. Then it is asked again after each further
++  limit, for at most an hour. A Codex turn that was accepted but never started
++  gets no extension.
+ 
+ - Same host also means the same workspace, inherited together from the host-bound
+   ancestor for child managers. Separate sessions do not isolate filesystem edits.
+diff --git a/omnigent/runner/_entry.py b/omnigent/runner/_entry.py
+index a12a4b31e7010ebe421616882590583a311e05c2..cdda58eed2752740d5cef00b8d52323905176c25 100644
+--- a/omnigent/runner/_entry.py
++++ b/omnigent/runner/_entry.py
+@@ -2357,6 +2357,7 @@ def create_app(
+             run_subagent_launch_reaper(
+                 mark_terminal=app.state.mark_subagent_terminal_and_wake,
+                 reconcile_pending=app.state.reconcile_pending_subagent_results,
++                working_dispatches=app.state.working_subagent_dispatches,
+                 tend_results=app.state.tend_subagent_results,
+             ),
+             name="runner-subagent-launch-reaper",
+diff --git a/omnigent/runner/subagent_recovery.py b/omnigent/runner/subagent_recovery.py
+index c1be2905ea73e00cbf5f4c26e7a92ee66bf3f272..03038e81e3479d133d92b45da91ee58b8348f781 100644
+--- a/omnigent/runner/subagent_recovery.py
++++ b/omnigent/runner/subagent_recovery.py
+@@ -18,6 +18,7 @@ from omnigent.runner.subagent_work import (
+     _SUBAGENT_TERMINAL_STATUSES,
+     _deliver_subagent_completion,
+     _drained_delivered_subagent_children,
++    _list_child_sessions,
+     _recover_subagent_results_from_server,
+     _subagent_recovery_done,
+     _subagent_recovery_locks,
+@@ -28,6 +29,7 @@ from omnigent.runner.subagent_work import (
+     list_subagent_work,
+     register_subagent_work,
+     restore_read_dispatch,
++    undelivered_subagent_dispatch_id,
+ )
+ from omnigent.util.json_types import JsonObject as _JsonObject
+ 
+@@ -268,6 +270,20 @@ def build_subagent_recovery(
+ 
+     app.state.reconcile_pending_subagent_results = _reconcile_pending_subagent_results
+ 
++    async def _working_subagent_dispatches(parent_id: str) -> dict[str, str | None]:
++        """Return the unread dispatch of each child the server sees at work.
++
++        An idle child is left out: it shows how its previous dispatch ended.
++        """
++        working: dict[str, str | None] = {}
++        for child in await _list_child_sessions(server_client, parent_id):
++            labels = child.get("labels")
++            if child.get("current_task_status") == "in_progress" and isinstance(labels, dict):
++                working[str(child.get("id"))] = undelivered_subagent_dispatch_id(labels)
++        return working
++
++    app.state.working_subagent_dispatches = _working_subagent_dispatches
++
+     return SubagentRecovery(
+         cancel_subagent_recovery=_cancel_subagent_recovery,
+         deliver_retained_subagent_results=_deliver_retained_subagent_results,
+diff --git a/omnigent/runner/subagent_work.py b/omnigent/runner/subagent_work.py
+index f520de5e6271fe11a2fce756f7cfc0967191858c..67310556ca5419a00a344a227648d402b33e8e00 100644
+--- a/omnigent/runner/subagent_work.py
++++ b/omnigent/runner/subagent_work.py
+@@ -90,6 +90,8 @@ _SUBAGENT_LAUNCH_TIMEOUT_S_ENV = "OMNIGENT_SUBAGENT_LAUNCH_TIMEOUT_S"
+ _DEFAULT_SUBAGENT_LAUNCH_TIMEOUT_S = 180.0
+ # Interval for the background sweep in the runner entrypoint.
+ SUBAGENT_LAUNCH_REAP_INTERVAL_S = 30.0
++# How long the server's word that a child is busy can put off judging its launch.
++SUBAGENT_LAUNCH_EXTENSION_LIMIT_S = 3600.0
+ # How long a later result waits for the child's background work before it is sent anyway.
+ # With the sweep's interval, five minutes at most.
+ RESULT_HOLD_S = 270.0
+@@ -237,6 +239,8 @@ class _SubagentWorkEntry:
+     :param awaiting_child_start_since: Unix timestamp when runner delivery
+         finalization first recorded a validated native receipt, or ``None``
+         when no turn-start report is awaited.
++    :param launch_extended_until: Unix timestamp when a launch the server reported as
++        busy is judged again, or ``None``.
+     """
+ 
+     parent_session_id: str
+@@ -258,6 +262,7 @@ class _SubagentWorkEntry:
+     child_start_response_id: str | None = None
+     awaiting_child_start_since: float | None = None
+     native_acceptance: NativeTurnAcceptance | None = None
++    launch_extended_until: float | None = None
+ 
+ 
+ @dataclasses.dataclass(frozen=True)
+@@ -526,6 +531,7 @@ def mark_subagent_work_started(child_session_id: str) -> _SubagentWorkEntry | No
+         return None
+     if entry.status in {"launching", "waiting"}:
+         entry.status = "running"
++        entry.launch_extended_until = None
+     return entry
+ 
+ 
+@@ -1070,6 +1076,8 @@ async def _recover_subagent_results_from_server(
+             work_id=dispatch_id,
+         )
+         if interrupted:
++            if entry.launch_extended_until is not None:
++                continue  # The launch sweep judges it when its extension ends.
+             # This dispatch already existed; a local launch timeout cannot judge it.
+             entry.status = "waiting"
+             entry.child_start_reported = True
+@@ -1490,11 +1498,44 @@ def _deliver_subagent_completion(entry: _SubagentWorkEntry) -> _SubagentDelivery
+     )
+ 
+ 
++# Reads which of a parent's children the server sees at work: child session id to the
++# dispatch whose result the parent has not read.
++WorkingDispatchesReader = Callable[[str], Awaitable[Mapping[str, str | None]]]
++
++
++def _launch_stall(
++    entry: _SubagentWorkEntry, current: float, budget: float
++) -> tuple[float, str, str] | None:
++    """How long, where and why a launch is stalled, or ``None`` while it is not."""
++    if entry.status == "launching" or (
++        entry.launch_extended_until is not None and entry.status not in _SUBAGENT_TERMINAL_STATUSES
++    ):
++        waited = current - entry.created_at
++        if entry.launch_extended_until is not None and current < entry.launch_extended_until:
++            return None
++        stall = "stuck in launching"
++        failure = (
++            f"Error: no start acknowledgment for sub-agent {entry.agent!r} "
++            f"title {entry.title!r} within {budget:.0f}s of dispatch."
++        )
++    elif entry.status == "running" and entry.awaiting_child_start_since is not None:
++        waited = current - entry.awaiting_child_start_since
++        stall = "accepted its prompt but reported no turn start"
++        failure = (
++            f"Error: sub-agent {entry.agent!r} title {entry.title!r} accepted its "
++            f"prompt but reported no turn start within {budget:.0f}s."
++        )
++    else:
++        return None
++    return None if waited < budget else (waited, stall, failure)
++
++
+ def reap_stalled_subagent_launches(
+     *,
+     now: float | None = None,
+     timeout_s: float | None = None,
+     mark_terminal: MarkSubagentTerminalAndWake | None = None,
++    working: Mapping[str, str | None] | None = None,
+ ) -> list[_SubagentWorkEntry]:
+     """
+     Fail sub-agent dispatches stuck in ``launching`` beyond the liveness budget.
+@@ -1515,6 +1556,9 @@ def reap_stalled_subagent_launches(
+         also schedules the parent wake POST — the sole signal that rouses an
+         idle parent to drain its inbox. Defaults to the inbox-only
+         :func:`mark_subagent_work_terminal`.
++    :param working: The children the server sees at work, as
++        :data:`WorkingDispatchesReader` returns them. One at work on the expired
++        dispatch is left to recovery as ``waiting`` instead of failed.
+     :returns: The entries that were failed by this sweep.
+     """
+     budget = resolve_subagent_launch_timeout_s() if timeout_s is None else timeout_s
+@@ -1524,23 +1568,27 @@ def reap_stalled_subagent_launches(
+     current = time.time() if now is None else now
+     reaped: list[_SubagentWorkEntry] = []
+     for entry in list(_subagent_work_by_child.values()):
+-        if entry.status == "launching":
+-            waited = current - entry.created_at
+-            stall = "stuck in launching"
+-            failure = (
+-                f"Error: no start acknowledgment for sub-agent {entry.agent!r} "
+-                f"title {entry.title!r} within {budget:.0f}s of dispatch."
+-            )
+-        elif entry.status == "running" and entry.awaiting_child_start_since is not None:
+-            waited = current - entry.awaiting_child_start_since
+-            stall = "accepted its prompt but reported no turn start"
+-            failure = (
+-                f"Error: sub-agent {entry.agent!r} title {entry.title!r} accepted its "
+-                f"prompt but reported no turn start within {budget:.0f}s."
+-            )
+-        else:
++        stalled = _launch_stall(entry, current, budget)
++        if stalled is None:
+             continue
+-        if waited < budget:
++        waited, stall, failure = stalled
++        last_extension = entry.created_at + SUBAGENT_LAUNCH_EXTENSION_LIMIT_S
++        if (
++            (working or {}).get(entry.child_session_id) == entry.work_id
++            and current < last_extension
++            # The server calls an accepted native turn busy on this runner's word alone.
++            and entry.awaiting_child_start_since is None
++        ):
++            _logger.info(
++                "Sub-agent dispatch %s for %.0fs, but the server sees it at work: "
++                "parent=%s child=%s",
++                stall,
++                waited,
++                entry.parent_session_id,
++                entry.child_session_id,
++            )
++            entry.status = "waiting"
++            entry.launch_extended_until = min(current + budget, last_extension)
+             continue
+         _logger.warning(
+             "Sub-agent dispatch %s for %.0fs; failing it: parent=%s child=%s",
+@@ -1550,6 +1598,7 @@ def reap_stalled_subagent_launches(
+             entry.child_session_id,
+         )
+         entry.launch_timed_out = True
++        entry.launch_extended_until = None
+         entry.awaiting_child_start_since = None
+         deliver(
+             entry.child_session_id,
+@@ -1562,11 +1611,32 @@ def reap_stalled_subagent_launches(
+     return reaped
+ 
+ 
++async def _working_dispatches(
++    reader: WorkingDispatchesReader, *, now: float, timeout_s: float
++) -> dict[str, str | None]:
++    """Ask *reader* about each parent of an expired launch; leave out those it can't read."""
++    parents = {
++        entry.parent_session_id
++        for entry in _subagent_work_by_child.values()
++        if timeout_s > 0 and _launch_stall(entry, now, timeout_s) is not None
++    }
++    working: dict[str, str | None] = {}
++    for parent_id in parents:
++        try:
++            working.update(await reader(parent_id))
++        except (_SubagentRecoveryReadError, httpx.HTTPError):
++            _logger.warning(
++                "Could not read which sub-agents of %s are at work", parent_id, exc_info=True
++            )
++    return working
++
++
+ async def run_subagent_launch_reaper(
+     *,
+     interval_s: float = SUBAGENT_LAUNCH_REAP_INTERVAL_S,
+     mark_terminal: MarkSubagentTerminalAndWake | None = None,
+     reconcile_pending: Callable[[], Awaitable[None]] | None = None,
++    working_dispatches: WorkingDispatchesReader | None = None,
+     tend_results: Callable[[], Awaitable[None]] | None = None,
+ ) -> None:
+     """
+@@ -1580,6 +1650,8 @@ async def run_subagent_launch_reaper(
+         the entrypoint passes the app's wake-scheduling seam so a reaped
+         failure wakes the parent, not just its inbox.
+     :param reconcile_pending: Refresh recovered work awaiting remote completion.
++    :param working_dispatches: Asks the server about the children of each parent with
++        an expired launch.
+     :param tend_results: Sends the held results whose wait is over and repeats failed
+         receipt writes.
+     :returns: None.
+@@ -1589,7 +1661,15 @@ async def run_subagent_launch_reaper(
+         try:
+             if tend_results is not None:
+                 await tend_results()
+-            reap_stalled_subagent_launches(mark_terminal=mark_terminal)
++            now, timeout_s = time.time(), resolve_subagent_launch_timeout_s()
++            working = (
++                await _working_dispatches(working_dispatches, now=now, timeout_s=timeout_s)
++                if working_dispatches is not None
++                else None
++            )
++            reap_stalled_subagent_launches(
++                now=now, timeout_s=timeout_s, mark_terminal=mark_terminal, working=working
++            )
+             if reconcile_pending is not None:
+                 await reconcile_pending()
+         except Exception:  # the sweep is a backstop; never die.
+diff --git a/tests/runner/test_subagent_later_results.py b/tests/runner/test_subagent_later_results.py
+index 1030c7955a15e2622dabf0b302fdbccf6ad95ae3..c937f270598f04b2a2c9b254406fec3f8a010282 100644
+--- a/tests/runner/test_subagent_later_results.py
++++ b/tests/runner/test_subagent_later_results.py
+@@ -49,6 +49,7 @@ class _Server(NullServerClient):
+     def __init__(self) -> None:
+         self.labels: dict[str, str] = {}
+         self.last_reply = ""
++        self.child_status = "completed"
+         self.reads_before_failing = 0
+         self.failing_reads = 0
+         self.stops: list[str] = []
+@@ -78,7 +79,7 @@ class _Server(NullServerClient):
+             "labels": self.labels if is_child else {},
+         }
+         if session_id == "child_sessions":
+-            child = {"id": _CHILD, "current_task_status": "completed", "labels": self.labels}
++            child = {"id": _CHILD, "current_task_status": self.child_status, "labels": self.labels}
+             body = {"data": [child], "has_more": False}
+         elif session_id == "items":
+             reply = [{"type": "output_text", "text": self.last_reply}]
+@@ -190,6 +191,7 @@ class _Rig:
+                 interval_s=0,
+                 mark_terminal=self.state.mark_subagent_terminal_and_wake,
+                 reconcile_pending=end_of_pass,
++                working_dispatches=self.state.working_subagent_dispatches,
+                 tend_results=self.state.tend_subagent_results,
+             )
+         )
+@@ -799,3 +801,48 @@ async def test_childs_question_brings_its_held_result_along() -> None:
+ 
+         assert asked.status_code == 200, asked.text
+         assert [item["type"] for item in _drain(rig)] == ["child_question", "sub_agent"]
++
++
++async def test_launch_that_was_put_off_and_then_finished_is_not_failed(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    """The parent may leave the result unread past the end of the extension."""
++    clock = [time.time()]
++    monkeypatch.setattr(subagent_work.time, "time", lambda: clock[0])
++    async with _rig() as rig:
++        rig.server.child_status = "in_progress"
++        clock[0] = (
++            rig.dispatch().created_at + subagent_work.resolve_subagent_launch_timeout_s() + 1
++        )
++        await rig.sweep()
++
++        rig.server.child_status = "completed"
++        await rig.claude_stop(1, "ONE", prompted=True)
++        clock[0] += subagent_work.resolve_subagent_launch_timeout_s() + 1
++        await rig.sweep()
++        assert _outputs(rig) == ["ONE"]
++
++
++@pytest.mark.parametrize("accepted", [False, True], ids=["unacknowledged", "accepted-by-codex"])
++async def test_sweep_puts_a_launch_failure_off_only_while_the_server_sees_work(
++    monkeypatch: pytest.MonkeyPatch, accepted: bool
++) -> None:
++    """A Codex turn that was accepted but never began looks busy to the server too."""
++    clock = [time.time()]
++    monkeypatch.setattr(subagent_work.time, "time", lambda: clock[0])
++    async with _rig("codex-native") as rig:
++        rig.server.child_status = "in_progress"
++        entry = rig.dispatch()
++        clock[0] = entry.created_at
++        if accepted:
++            await rig.run_turn("ONE", ends=False)
++        clock[0] += subagent_work.resolve_subagent_launch_timeout_s() + 1
++        await rig.sweep()
++        if not accepted:
++            assert (entry.status, rig.inbox.empty()) == ("waiting", True)
++            # Its runner died, so the server no longer sees a turn.
++            rig.server.child_status = "failed"
++            clock[0] += subagent_work.resolve_subagent_launch_timeout_s() + 1
++            await rig.sweep()
++
++        assert [item["status"] for item in _drain(rig)] == ["failed"]
+diff --git a/tests/runner/test_subagent_launch_reaper_server_check.py b/tests/runner/test_subagent_launch_reaper_server_check.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c26dcf54de53d5ddff93bebe8e35752b63b2f75f
+--- /dev/null
++++ b/tests/runner/test_subagent_launch_reaper_server_check.py
+@@ -0,0 +1,165 @@
++"""The launch reaper consults the server before failing an expired dispatch.
++
++A lost start acknowledgment does not prove a child never started, so an expired
++dispatch whose result the server still holds is handed to recovery rather than
++reported to the parent as failed.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import time
++from collections.abc import Iterator
++
++import httpx
++import pytest
++
++from omnigent.runner import subagent_work
++
++_PARENT = "conv_parent_reaper"
++_CHILD = "conv_child_reaper"
++
++
++@pytest.fixture
++def tracked_dispatch() -> Iterator[subagent_work._SubagentWorkEntry]:
++    """One registered dispatch, with the module's global registries scrubbed."""
++    subagent_work._subagent_work_by_child.clear()
++    subagent_work._subagent_work_by_parent.clear()
++    entry = subagent_work.register_subagent_work(
++        parent_session_id=_PARENT,
++        child_session_id=_CHILD,
++        agent="worker",
++        title="work",
++    )
++    try:
++        yield entry
++    finally:
++        subagent_work._subagent_work_by_child.clear()
++        subagent_work._subagent_work_by_parent.clear()
++
++
++def _reap(
++    dispatch_at_work: str | None,
++    *,
++    delivered: list[tuple[str, str]],
++    after_s: float = 200.0,
++) -> list[subagent_work._SubagentWorkEntry]:
++    """Sweep once with the server seeing the child at work on *dispatch_at_work*, if any."""
++    return subagent_work.reap_stalled_subagent_launches(
++        now=time.time() + after_s,
++        timeout_s=180.0,
++        mark_terminal=lambda child_id, *, status, output: delivered.append((child_id, status)),
++        working={_CHILD: dispatch_at_work} if dispatch_at_work else {},
++    )
++
++
++def test_live_child_is_left_to_recovery_instead_of_failed(tracked_dispatch) -> None:
++    """Failing it would wake the parent with a false error; a late start still promotes it."""
++    delivered: list[tuple[str, str]] = []
++
++    assert _reap(tracked_dispatch.work_id, delivered=delivered) == []
++
++    assert delivered == []
++    assert tracked_dispatch.status == "waiting"
++    assert tracked_dispatch.launch_timed_out is False
++    subagent_work.mark_subagent_work_started(_CHILD)
++    assert tracked_dispatch.status == "running"
++
++
++def test_live_child_puts_the_verdict_off_only_so_long(tracked_dispatch) -> None:
++    """The server may go on calling it busy after the child's runner is gone."""
++    delivered: list[tuple[str, str]] = []
++
++    for after_s in range(200, 3600, 200):
++        assert _reap(tracked_dispatch.work_id, delivered=delivered, after_s=after_s) == []
++    assert _reap(tracked_dispatch.work_id, delivered=delivered, after_s=3601) == [tracked_dispatch]
++    assert delivered == [(_CHILD, "failed")]
++
++
++def test_dispatch_put_off_fails_once_the_child_is_no_longer_busy(tracked_dispatch) -> None:
++    delivered: list[tuple[str, str]] = []
++
++    assert _reap(tracked_dispatch.work_id, delivered=delivered) == []
++    assert _reap(None, delivered=delivered, after_s=300) == []
++    assert _reap(None, delivered=delivered, after_s=400) == [tracked_dispatch]
++
++
++def test_accepted_turn_that_never_starts_fails_although_the_server_says_busy(
++    tracked_dispatch,
++) -> None:
++    """The server only repeats what this runner told it when it handed the prompt over."""
++    delivered: list[tuple[str, str]] = []
++    subagent_work.mark_subagent_work_started(_CHILD)
++    tracked_dispatch.awaiting_child_start_since = time.time()
++
++    assert _reap(tracked_dispatch.work_id, delivered=delivered) == [tracked_dispatch]
++    assert delivered == [(_CHILD, "failed")]
++
++
++@pytest.mark.parametrize("dispatch_at_work", [None, "subagent_other"])
++def test_expired_dispatch_fails_when_the_server_does_not_see_it_at_work(
++    tracked_dispatch, dispatch_at_work: str | None
++) -> None:
++    delivered: list[tuple[str, str]] = []
++
++    assert _reap(dispatch_at_work, delivered=delivered) == [tracked_dispatch]
++    assert delivered == [(_CHILD, "failed")]
++    assert tracked_dispatch.launch_timed_out is True
++
++
++async def test_server_is_asked_only_about_parents_of_expired_launches(tracked_dispatch) -> None:
++    reads: list[str] = []
++
++    async def reader(parent_id: str) -> dict[str, str | None]:
++        reads.append(parent_id)
++        raise httpx.ConnectError("The server is restarting")
++
++    async def ask(after_s: float) -> dict[str, str | None]:
++        now = tracked_dispatch.created_at + after_s
++        return await subagent_work._working_dispatches(reader, now=now, timeout_s=180.0)
++
++    assert (await ask(1), reads) == ({}, [])
++    # An unreadable server leaves the local verdict.
++    assert (await ask(200), reads) == ({}, [_PARENT])
++
++
++async def test_dispatch_expiring_during_the_server_reads_is_not_failed_unchecked(
++    tracked_dispatch, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """Its server state was never read, so this pass must leave it to the next one."""
++    timeout_s = subagent_work.resolve_subagent_launch_timeout_s()
++    other = subagent_work.register_subagent_work(
++        parent_session_id="conv_other_parent",
++        child_session_id="conv_other_child",
++        agent="worker",
++        title="younger",
++    )
++    clock = [tracked_dispatch.created_at + timeout_s + 1]
++    other.created_at = clock[0] - timeout_s + 1
++    monkeypatch.setattr(subagent_work.time, "time", lambda: clock[0])
++    swept = asyncio.Event()
++
++    async def _slow_reader(_parent_id: str) -> dict[str, str | None]:
++        clock[0] += 60
++        return {}
++
++    async def _end_of_pass() -> None:
++        swept.set()
++        await asyncio.Event().wait()
++
++    failed: list[str] = []
++    reaper = asyncio.create_task(
++        subagent_work.run_subagent_launch_reaper(
++            interval_s=0,
++            mark_terminal=lambda child_id, *, status, output: failed.append(child_id),
++            reconcile_pending=_end_of_pass,
++            working_dispatches=_slow_reader,
++        )
++    )
++    try:
++        await asyncio.wait_for(swept.wait(), timeout=5)
++    finally:
++        reaper.cancel()
++
++    assert failed == [_CHILD]
++    assert other.status == "launching"
+diff --git a/tests/runner/test_subagent_recovery.py b/tests/runner/test_subagent_recovery.py
+index bf4be220b89c9276f861b7b10926a13e693f5e48..0f46cb8088b0c34ccfbbf52bfa225b0f9475e9f1 100644
+--- a/tests/runner/test_subagent_recovery.py
++++ b/tests/runner/test_subagent_recovery.py
+@@ -434,6 +434,21 @@ async def test_reconcile_delivers_interrupted_dispatch_once_it_finishes(
+         assert len(child_scans) == 2
+ 
+ 
++@pytest.mark.parametrize(
++    ("child_status", "expected"), [("in_progress", {_CHILD: _DISPATCH}), ("completed", {})]
++)
++async def test_launch_check_trusts_only_a_working_child(
++    child_status: str, expected: dict[str, str]
++) -> None:
++    """An idle child still shows its previous outcome, which is not this dispatch's result."""
++
++    def handler(_request: httpx.Request) -> httpx.Response:
++        return httpx.Response(200, json=_page(_child(status=child_status)))
++
++    async with _recovery_harness(handler) as harness:
++        assert await harness.app.state.working_subagent_dispatches(_PARENT) == expected
++
++
+ async def test_stalled_recovery_does_not_block_or_deliver_into_another_parent() -> None:
+     other_parent = "another-parent"
+     other_child = "another-child"
