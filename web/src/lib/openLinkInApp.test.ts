@@ -7,6 +7,7 @@ import {
   maybeOpenLinkInApp,
   onInAppLinkOpen,
   openLink,
+  openLinkAfterClick,
   openLinkInSidebar,
   openLinkWithOutcome,
   parseHttpUrl,
@@ -397,6 +398,30 @@ describe("opening a link with its outcome", () => {
       expect(window.open).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("opening a link after its click", () => {
+  afterEach(() => {
+    delete (window as { omnigentNative?: unknown }).omnigentNative;
+  });
+
+  it("leaves it to the desktop shell, whatever the in-app browser preference", () => {
+    expect(openLinkAfterClick(URL_)).toBe(true);
+    expect(window.open).toHaveBeenCalledWith(URL_, "_blank", "noopener,noreferrer");
+    expect(openOrNavigate).not.toHaveBeenCalled();
+  });
+
+  it("says so when a plain browser refuses the tab", () => {
+    delete (window as { omnigentDesktop?: unknown }).omnigentDesktop;
+    expect(openLinkAfterClick(URL_)).toBe(false);
+  });
+
+  it.each(["ios", "android"])("never tries from a script in the %s app", (kind) => {
+    delete (window as { omnigentDesktop?: unknown }).omnigentDesktop;
+    Object.assign(window, { omnigentNative: { kind } });
+    expect(openLinkAfterClick(URL_)).toBe(false);
+    expect(window.open).not.toHaveBeenCalled();
+  });
 });
 
 it("opens a link in a new window unless the in-app browser takes it", () => {

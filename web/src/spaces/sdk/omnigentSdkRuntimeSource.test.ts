@@ -545,6 +545,8 @@ describe("omnigent SDK runtime", () => {
       expect(lastFrameMessage(hostPort)).toMatchObject({
         method: "agent.v1.request",
         params: { action: "run_card", params: { cardId: "c1" }, operationId: expect.any(String) },
+        // Long enough for the viewer to answer Omnigent's own Send button.
+        deadlineMs: 60_000,
       });
       respond(hostPort, {
         id: lastRequestId(hostPort),

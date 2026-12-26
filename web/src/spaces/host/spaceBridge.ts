@@ -94,10 +94,14 @@ export interface StartSpaceBridgeOptions {
    * Hands an `agent.v1.request` to the viewer's space session and resolves with what the frame
    * receives. Throw a `BridgeError` to refuse it. Without it, action requests are refused.
    */
-  /** `signal` aborts when the frame cancels the call, so work not yet sent can stop. */
+  /**
+   * `signal` aborts when the frame cancels the call, so work not yet sent can stop. `expiresAt`
+   * (epoch milliseconds) is the call's deadline.
+   */
   requestAction?: (
     request: SpaceActionRequest,
     signal: AbortSignal,
+    expiresAt: number,
   ) => Promise<Record<string, unknown>>;
   /** Receives what the viewer selected in the space, or null once the selection is gone. */
   onSelection?: (selection: SpaceSelection | null) => void;
@@ -1018,6 +1022,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
   }
 
   async function run(message: SpaceRequestMessage, controller: AbortController): Promise<void> {
+    const receivedAt = Date.now();
     const deadline = startDeadline(message, controller);
     let mutated = false;
     // Whether the server returned a result for this call, before the bridge converted it.
@@ -1054,7 +1059,11 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         if (!requestAction) {
           throw new BridgeError("UNSUPPORTED", "This host cannot run space actions.");
         }
-        const outcome = await requestAction(actionRequest, controller.signal);
+        const outcome = await requestAction(
+          actionRequest,
+          controller.signal,
+          receivedAt + message.deadlineMs,
+        );
         if (stillCurrent()) {
           respond({
             v: SPACE_PROTOCOL_VERSION,
