@@ -181,6 +181,7 @@ async def post_external_session_status(
     failure_context: object = None,
     turn_completed: bool | None = None,
     turn_prompted: bool | None = None,
+    turn_took_input: bool | None = None,
     completion_id: str | None = None,
 ) -> None:
     """Post one ``external_session_status`` event to the Sessions API.
@@ -224,6 +225,8 @@ async def post_external_session_status(
         of display text. Older servers ignore this additive field.
     :param turn_prompted: Whether the finished turn began with input sent to the
         harness, as opposed to a turn it resumed on its own. ``None`` omits it.
+    :param turn_took_input: ``True`` when input sent to the harness joined a turn it had
+        resumed on its own. ``None`` omits it.
     :param completion_id: Stable id of the record that ended the turn, e.g.
         ``"hook:12:3456"``; it differs per finished turn even when ``response_id``
         does not. ``None`` omits it.
@@ -246,6 +249,8 @@ async def post_external_session_status(
         data["turn_completed"] = turn_completed
     if turn_prompted is not None:
         data["turn_prompted"] = turn_prompted
+    if turn_took_input is not None:
+        data["turn_took_input"] = turn_took_input
     if completion_id is not None:
         data["completion_id"] = completion_id
     resp = await client.post(

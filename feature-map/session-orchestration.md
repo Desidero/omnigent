@@ -444,6 +444,25 @@ tests/server/integration/test_session_orchestration.py --reruns 0` checks the
   the opaque creator ID remains in worker metadata, never the creator's title.
   Forks drop the creator label. Older workers have no label; there is no
   backfill or automatic completion reply.
+- A sub-agent that carries on by itself after reporting, because its own
+  sub-agent, timer or background command finished, reports each later result to
+  its parent too, under the same dispatch. A turn a person or another session
+  prompts is not the parent's; it also ends that, until the parent's next
+  message. A message sent while such a turn runs only steers it. A turn typed
+  into Codex's own terminal is not the parent's either. This covers Claude
+  sub-agents, and Codex and SDK ones in the parent's own runner.
+- The parent's read receipt is withdrawn while a later result is unread, so a
+  runner restart recovers it. A failed write is repeated within 30 seconds; a
+  runner that dies in between can lose that result. After a restart the parent
+  may get a result twice.
+- After a cancel, only the cancelled turn itself can still deliver its result,
+  and no longer once someone else prompted the sub-agent.
+- The first result of a dispatch is always sent at once. A later one that leaves
+  a background command running is held, and the next one replaces it. The newest
+  is sent when a turn ends with nothing running or fails, when someone else
+  prompts the sub-agent, when it asks a question or is stopped, or five minutes
+  after the first was held. Only Claude reports the commands still running, so
+  other harnesses, Codex included, never hold a result.
 
 - Same host also means the same workspace, inherited together from the host-bound
   ancestor for child managers. Separate sessions do not isolate filesystem edits.
