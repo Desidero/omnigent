@@ -90,6 +90,8 @@ _SUBAGENT_LAUNCH_TIMEOUT_S_ENV = "OMNIGENT_SUBAGENT_LAUNCH_TIMEOUT_S"
 _DEFAULT_SUBAGENT_LAUNCH_TIMEOUT_S = 180.0
 # Interval for the background sweep in the runner entrypoint.
 SUBAGENT_LAUNCH_REAP_INTERVAL_S = 30.0
+# How long the server's word that a child is busy can put off judging its launch.
+SUBAGENT_LAUNCH_EXTENSION_LIMIT_S = 3600.0
 # How long a later result waits for the child's background work before it is sent anyway.
 # With the sweep's interval, five minutes at most.
 RESULT_HOLD_S = 270.0
@@ -237,6 +239,8 @@ class _SubagentWorkEntry:
     :param awaiting_child_start_since: Unix timestamp when runner delivery
         finalization first recorded a validated native receipt, or ``None``
         when no turn-start report is awaited.
+    :param launch_extended_until: Unix timestamp when a launch the server reported as
+        busy is judged again, or ``None``.
     """
 
     parent_session_id: str
@@ -258,6 +262,7 @@ class _SubagentWorkEntry:
     child_start_response_id: str | None = None
     awaiting_child_start_since: float | None = None
     native_acceptance: NativeTurnAcceptance | None = None
+    launch_extended_until: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -526,6 +531,7 @@ def mark_subagent_work_started(child_session_id: str) -> _SubagentWorkEntry | No
         return None
     if entry.status in {"launching", "waiting"}:
         entry.status = "running"
+        entry.launch_extended_until = None
     return entry
 
 
@@ -1070,6 +1076,8 @@ async def _recover_subagent_results_from_server(
             work_id=dispatch_id,
         )
         if interrupted:
+            if entry.launch_extended_until is not None:
+                continue  # The launch sweep judges it when its extension ends.
             # This dispatch already existed; a local launch timeout cannot judge it.
             entry.status = "waiting"
             entry.child_start_reported = True
@@ -1490,11 +1498,44 @@ def _deliver_subagent_completion(entry: _SubagentWorkEntry) -> _SubagentDelivery
     )
 
 
+# Reads which of a parent's children the server sees at work: child session id to the
+# dispatch whose result the parent has not read.
+WorkingDispatchesReader = Callable[[str], Awaitable[Mapping[str, str | None]]]
+
+
+def _launch_stall(
+    entry: _SubagentWorkEntry, current: float, budget: float
+) -> tuple[float, str, str] | None:
+    """How long, where and why a launch is stalled, or ``None`` while it is not."""
+    if entry.status == "launching" or (
+        entry.launch_extended_until is not None and entry.status not in _SUBAGENT_TERMINAL_STATUSES
+    ):
+        waited = current - entry.created_at
+        if entry.launch_extended_until is not None and current < entry.launch_extended_until:
+            return None
+        stall = "stuck in launching"
+        failure = (
+            f"Error: no start acknowledgment for sub-agent {entry.agent!r} "
+            f"title {entry.title!r} within {budget:.0f}s of dispatch."
+        )
+    elif entry.status == "running" and entry.awaiting_child_start_since is not None:
+        waited = current - entry.awaiting_child_start_since
+        stall = "accepted its prompt but reported no turn start"
+        failure = (
+            f"Error: sub-agent {entry.agent!r} title {entry.title!r} accepted its "
+            f"prompt but reported no turn start within {budget:.0f}s."
+        )
+    else:
+        return None
+    return None if waited < budget else (waited, stall, failure)
+
+
 def reap_stalled_subagent_launches(
     *,
     now: float | None = None,
     timeout_s: float | None = None,
     mark_terminal: MarkSubagentTerminalAndWake | None = None,
+    working: Mapping[str, str | None] | None = None,
 ) -> list[_SubagentWorkEntry]:
     """
     Fail sub-agent dispatches stuck in ``launching`` beyond the liveness budget.
@@ -1515,6 +1556,9 @@ def reap_stalled_subagent_launches(
         also schedules the parent wake POST — the sole signal that rouses an
         idle parent to drain its inbox. Defaults to the inbox-only
         :func:`mark_subagent_work_terminal`.
+    :param working: The children the server sees at work, as
+        :data:`WorkingDispatchesReader` returns them. One at work on the expired
+        dispatch is left to recovery as ``waiting`` instead of failed.
     :returns: The entries that were failed by this sweep.
     """
     budget = resolve_subagent_launch_timeout_s() if timeout_s is None else timeout_s
@@ -1524,23 +1568,27 @@ def reap_stalled_subagent_launches(
     current = time.time() if now is None else now
     reaped: list[_SubagentWorkEntry] = []
     for entry in list(_subagent_work_by_child.values()):
-        if entry.status == "launching":
-            waited = current - entry.created_at
-            stall = "stuck in launching"
-            failure = (
-                f"Error: no start acknowledgment for sub-agent {entry.agent!r} "
-                f"title {entry.title!r} within {budget:.0f}s of dispatch."
-            )
-        elif entry.status == "running" and entry.awaiting_child_start_since is not None:
-            waited = current - entry.awaiting_child_start_since
-            stall = "accepted its prompt but reported no turn start"
-            failure = (
-                f"Error: sub-agent {entry.agent!r} title {entry.title!r} accepted its "
-                f"prompt but reported no turn start within {budget:.0f}s."
-            )
-        else:
+        stalled = _launch_stall(entry, current, budget)
+        if stalled is None:
             continue
-        if waited < budget:
+        waited, stall, failure = stalled
+        last_extension = entry.created_at + SUBAGENT_LAUNCH_EXTENSION_LIMIT_S
+        if (
+            (working or {}).get(entry.child_session_id) == entry.work_id
+            and current < last_extension
+            # The server calls an accepted native turn busy on this runner's word alone.
+            and entry.awaiting_child_start_since is None
+        ):
+            _logger.info(
+                "Sub-agent dispatch %s for %.0fs, but the server sees it at work: "
+                "parent=%s child=%s",
+                stall,
+                waited,
+                entry.parent_session_id,
+                entry.child_session_id,
+            )
+            entry.status = "waiting"
+            entry.launch_extended_until = min(current + budget, last_extension)
             continue
         _logger.warning(
             "Sub-agent dispatch %s for %.0fs; failing it: parent=%s child=%s",
@@ -1550,6 +1598,7 @@ def reap_stalled_subagent_launches(
             entry.child_session_id,
         )
         entry.launch_timed_out = True
+        entry.launch_extended_until = None
         entry.awaiting_child_start_since = None
         deliver(
             entry.child_session_id,
@@ -1562,11 +1611,32 @@ def reap_stalled_subagent_launches(
     return reaped
 
 
+async def _working_dispatches(
+    reader: WorkingDispatchesReader, *, now: float, timeout_s: float
+) -> dict[str, str | None]:
+    """Ask *reader* about each parent of an expired launch; leave out those it can't read."""
+    parents = {
+        entry.parent_session_id
+        for entry in _subagent_work_by_child.values()
+        if timeout_s > 0 and _launch_stall(entry, now, timeout_s) is not None
+    }
+    working: dict[str, str | None] = {}
+    for parent_id in parents:
+        try:
+            working.update(await reader(parent_id))
+        except (_SubagentRecoveryReadError, httpx.HTTPError):
+            _logger.warning(
+                "Could not read which sub-agents of %s are at work", parent_id, exc_info=True
+            )
+    return working
+
+
 async def run_subagent_launch_reaper(
     *,
     interval_s: float = SUBAGENT_LAUNCH_REAP_INTERVAL_S,
     mark_terminal: MarkSubagentTerminalAndWake | None = None,
     reconcile_pending: Callable[[], Awaitable[None]] | None = None,
+    working_dispatches: WorkingDispatchesReader | None = None,
     tend_results: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
     """
@@ -1580,6 +1650,8 @@ async def run_subagent_launch_reaper(
         the entrypoint passes the app's wake-scheduling seam so a reaped
         failure wakes the parent, not just its inbox.
     :param reconcile_pending: Refresh recovered work awaiting remote completion.
+    :param working_dispatches: Asks the server about the children of each parent with
+        an expired launch.
     :param tend_results: Sends the held results whose wait is over and repeats failed
         receipt writes.
     :returns: None.
@@ -1589,7 +1661,15 @@ async def run_subagent_launch_reaper(
         try:
             if tend_results is not None:
                 await tend_results()
-            reap_stalled_subagent_launches(mark_terminal=mark_terminal)
+            now, timeout_s = time.time(), resolve_subagent_launch_timeout_s()
+            working = (
+                await _working_dispatches(working_dispatches, now=now, timeout_s=timeout_s)
+                if working_dispatches is not None
+                else None
+            )
+            reap_stalled_subagent_launches(
+                now=now, timeout_s=timeout_s, mark_terminal=mark_terminal, working=working
+            )
             if reconcile_pending is not None:
                 await reconcile_pending()
         except Exception:  # the sweep is a backstop; never die.
