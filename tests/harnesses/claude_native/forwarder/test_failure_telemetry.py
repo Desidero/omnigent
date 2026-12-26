@@ -6,6 +6,7 @@ import json
 import logging
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import ANY
 
 import httpx
 import pytest
@@ -869,7 +870,11 @@ async def test_hook_telemetry_failure_does_not_block_status(
     assert requests[0]["type"] == "external_session_status"
     data = requests[0]["data"]
     context = data.pop("failure_context")
-    expected = {"status": "failed", "response_id": "resp_synthetic"}
+    expected = {
+        "status": "failed",
+        "response_id": "resp_synthetic",
+        "completion_id": ANY,
+    }
     if failure_phase == "context_assembly":
         expected["failure_detail"] = "Generation failed."
     elif hook_category is not None:

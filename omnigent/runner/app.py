@@ -230,11 +230,16 @@ from omnigent.runner.subagent_routing import (
     routing_class_from_snapshot,
     session_routing_class,
 )
+from omnigent.runner.subagent_turns import ChildTurns
 from omnigent.runner.subagent_work import (
     _CODEX_NATIVE_HARNESS,
+    _SUBAGENT_DELIVERY_DELIVERED,
+    _SUBAGENT_DELIVERY_HELD,
     _SUBAGENT_DELIVERY_MISSING_PARENT_INBOX,
     _SUBAGENT_TERMINAL_STATUSES,
     _WAKE_POST_MAX_ATTEMPTS,
+    RESULT_HOLD_S,
+    SUBAGENT_DISPATCH_ID_LABEL_KEY,
     WakeOutcome,
     _child_session_parents,
     _ChildParentMeta,
@@ -253,6 +258,7 @@ from omnigent.runner.subagent_work import (
     _SubagentWorkEntry,
     _truncate_child_preview,
     arm_subagent_child_start_timeout,
+    child_turns,
     get_subagent_work,
     latest_wake_eligible_subagent_work,
     list_subagent_work,
@@ -260,7 +266,11 @@ from omnigent.runner.subagent_work import (
     mark_subagent_work_terminal,
     note_subagent_child_start_reported,
     note_subagent_child_turn_settled,
+    note_subagent_prompted,
+    release_held_result,
     subagent_needs_inbox_wake,
+    tracked_child_turns,
+    undelivered_subagent_dispatch_id,
     unregister_child_session,
     unregister_subagent_work_for_session,
     wrapper_label_from_labels,
@@ -292,6 +302,7 @@ from omnigent.spec.types import AgentSpec, LocalToolInfo, SkillSpec
 from omnigent.util.dedicated_executor import DedicatedExecutor
 from omnigent.util.http_retry import clearly_unaccepted, retry_unaccepted
 from omnigent.util.json_types import JsonObject as _JsonObject
+from omnigent.wake_notices import is_own_wake_message
 
 _logger = logging.getLogger(__name__)
 _CATCH_UP_ACCEPTED_RERUNS = itertools.count(1)
@@ -1093,6 +1104,8 @@ class _SessionSnapshot:
         envelope's override, for resource launches after reconnect.
     :param parent_owned: ``True`` for a native/ACP transcript mirror, whose
         ``sub_agent_name`` is a display name rather than a declared child.
+    :param dispatch_id: The parent's latest dispatch to a sub-agent, if it has one.
+    :param dispatch_read: Whether the parent has read all that dispatch produced.
     """
 
     ok: bool
@@ -1106,6 +1119,8 @@ class _SessionSnapshot:
     wrapper_label: str | None = None
     harness: str | None = None
     parent_owned: bool = False
+    dispatch_id: str | None = None
+    dispatch_read: bool = False
     factory_role_automation: bool = False
 
 
@@ -2214,6 +2229,9 @@ def create_runner_app(
     # Sessions whose forwarder reported a running edge it has not closed yet. A web turn
     # can steer into a turn agy's reader already holds open, so a new turn keeps the mark.
     _forwarder_turn_open: set[str] = set()
+    # Sessions whose current turn was started by a notice about their own work.
+    # With whether someone else's input joined the turn.
+    _own_wake_turns: dict[str, bool] = {}
     # Detached watchers answering a /model confirm dialog that pops after
     # the active turn settles (a mid-turn switch queues in the composer).
     _model_dialog_watchers: set[asyncio.Task[None]] = set()
@@ -2446,6 +2464,7 @@ def create_runner_app(
         """Drop a native session's status record and any dialog wait."""
         _native_pane_status.pop(session_id, None)
         _forwarder_turn_open.discard(session_id)
+        _own_wake_turns.pop(session_id, None)
         _forget_dialog_wait(session_id)
 
     def _forget_dialog_wait(session_id: str) -> None:
@@ -3354,6 +3373,8 @@ def create_runner_app(
             wrapper_label: str | None = None
             harness: str | None = None
             parent_owned = False
+            dispatch_id: str | None = None
+            dispatch_read = False
             try:
                 resp = await server_client.get(
                     f"/v1/sessions/{session_id}", params=_SESSION_METADATA_PARAMS
@@ -3379,6 +3400,11 @@ def create_runner_app(
                         agent_name = raw_agent_name
                     wrapper_label = wrapper_label_from_labels(body.get("labels"))
                     parent_owned = is_parent_owned_subagent_labels(body.get("labels"))
+                    labels = body.get("labels")
+                    dispatch = labels.get(SUBAGENT_DISPATCH_ID_LABEL_KEY) if labels else None
+                    if isinstance(dispatch, str) and dispatch:
+                        dispatch_id = dispatch
+                        dispatch_read = undelivered_subagent_dispatch_id(labels) is None
                     raw_harness = body.get("harness")
                     if isinstance(raw_harness, str) and raw_harness != "auto":
                         harness = raw_harness
@@ -3396,6 +3422,8 @@ def create_runner_app(
                 wrapper_label=wrapper_label,
                 harness=harness,
                 parent_owned=parent_owned,
+                dispatch_id=dispatch_id,
+                dispatch_read=dispatch_read,
                 factory_role_automation=_factory_role_automation(session_id),
             )
             if snapshot.ok and snapshot.agent_id is not None:
@@ -5358,6 +5386,8 @@ def create_runner_app(
         _deferred_async_result_wakes.discard(session_id)
         _session_sub_agent_names.pop(session_id, None)
         unregister_child_session(session_id)
+        if (released := release_held_result(session_id)) is not None:
+            _wake_parent_for_result(released)
         unregister_subagent_work_for_session(session_id)
         if filesystem_registry is not None:
             filesystem_registry.unregister_conversation(session_id)
@@ -5499,6 +5529,27 @@ def create_runner_app(
         """Whether this session's forwarder distinguishes finished from aborted turns."""
         agent = native_coding_agent_for_harness(_session_harness_name(conv_id))
         return agent is not None and agent.key in _TURN_OUTCOME_CONFIRMING_NATIVE_AGENTS
+
+    def _reported_turn(
+        conv_id: str, edge: Mapping[str, object]
+    ) -> tuple[str | None, bool | None, bool]:
+        """
+        The id, ``turn_prompted`` and ``turn_took_input`` of the turn a status edge ends.
+
+        Claude's forwarder sees every prompt and says both. Codex names its turns; only
+        this runner knows that its own notice started one.
+        """
+        completion_id, prompted = edge.get("completion_id"), edge.get("turn_prompted")
+        if isinstance(completion_id, str):
+            took_input = edge.get("turn_took_input") is True
+            return completion_id, prompted if isinstance(prompted, bool) else None, took_input
+        response_id = edge.get("response_id")
+        if _session_harness_name(conv_id) != _CODEX_NATIVE_HARNESS or not isinstance(
+            response_id, str
+        ):
+            return None, None, False
+        own = _own_wake_turns.get(conv_id)
+        return response_id, None if own is None else False, own is True
 
     def _publish_turn_status(
         conv_id: str,
@@ -5800,6 +5851,8 @@ def create_runner_app(
             taken.remember(identity, accepted)
             if active:
                 taken[identity] = accepted
+        if active and conv_id in _own_wake_turns and not is_own_wake_message(body):
+            _own_wake_turns[conv_id] = True
 
     def _forget_refused_input(conv_id: str, body: Mapping[str, Any]) -> None:
         taken = _turn_pending_ids.get(conv_id)
@@ -5833,6 +5886,18 @@ def create_runner_app(
         _active_turns[conv_id] = None
         _compaction_stopped_turns.discard(conv_id)
         turn_inputs = inputs if inputs is not None else [body] if body is not None else []
+        if turn_inputs and all(is_own_wake_message(turn_input) for turn_input in turn_inputs):
+            # A notice typed into a turn already under way does not make it the session's own.
+            if conv_id not in _forwarder_turn_open:
+                _own_wake_turns[conv_id] = False
+        elif turn_inputs and not (
+            conv_id in _forwarder_turn_open or (inputs and conv_id in _own_wake_turns)
+        ):
+            # Otherwise the message steers an open turn, or was queued during one whose
+            # result waits for this follow-up; either way the turn stays whose it was.
+            _own_wake_turns.pop(conv_id, None)
+            if (released := note_subagent_prompted(conv_id)) is not None:
+                _wake_parent_for_result(released)
         _turn_occurrences[conv_id] = _shared_scheduled_run(turn_inputs)
         _turn_bind_epoch[conv_id] = next(_turn_epoch_seq)
         _turn_handoff_state[conv_id] = (_turn_bind_epoch[conv_id], False)
@@ -6062,6 +6127,11 @@ def create_runner_app(
                 )
                 waiting = has_running_children or conv_id in _subagent_wake_pending
                 _publish_turn_status(conv_id, "waiting" if waiting else "idle")
+        # A native turn's end comes from its forwarder instead.
+        own_turn = not _is_native_harness(conv_id)
+        turn_id = f"response:{owner_response_id}" if own_turn and owner_response_id else None
+        turn_prompted = False if own_turn and conv_id in _own_wake_turns else None
+        turn_took_input = own_turn and _own_wake_turns.get(conv_id) is True
         if was_interrupted or cancelled:
             if conv_id in _desynced_sessions and not has_buffered:
                 # This turn was torn down by desync recovery (which sets the
@@ -6085,12 +6155,18 @@ def create_runner_app(
                 conv_id,
                 status="failed",
                 output=f"Error: sub-agent turn failed: {error.get('message', 'unknown')}",
+                turn_id=turn_id,
+                turn_prompted=turn_prompted,
+                turn_took_input=turn_took_input,
             )
         elif not _is_native_harness(conv_id) and not has_buffered:
             _mark_subagent_terminal_and_wake(
                 conv_id,
                 status="completed",
                 output=_extract_last_assistant_text(conv_id),
+                turn_id=turn_id,
+                turn_prompted=turn_prompted,
+                turn_took_input=turn_took_input,
             )
         elif _is_native_harness(conv_id):
             # A clean native turn end acknowledges prompt submission, so the
@@ -6961,6 +7037,7 @@ def create_runner_app(
             return
         if not subagent_needs_inbox_wake(entry):
             return
+        turns = child_turns(entry.child_session_id)
         _schedule_inbox_wake(
             entry.parent_session_id,
             lambda _pending: _format_subagent_wake_notice(
@@ -6971,11 +7048,7 @@ def create_runner_app(
             ),
             source_id=entry.child_session_id,
             trigger_id=f"subagent:{entry.work_id}:{entry.status}"
-            + (
-                f":{entry.completed_turn_ids[-1]}"
-                if entry.resumed_turn and entry.completed_turn_ids
-                else ""
-            ),
+            + (f":{turns.result_turn}" if turns is not None and turns.results > 1 else ""),
             created_by=entry.created_by,
             is_rewake=is_rewake,
         )
@@ -7199,7 +7272,9 @@ def create_runner_app(
         confirmed_completion: bool = False,
         confirmed_cancellation: bool = False,
         turn_id: str | None = None,
-        unprompted_turn: bool = False,
+        turn_prompted: bool | None = None,
+        turn_took_input: bool = False,
+        background_work: bool = False,
     ) -> _SubagentDeliveryAck:
         ack = mark_subagent_work_terminal(
             child_session_id,
@@ -7209,22 +7284,62 @@ def create_runner_app(
             confirmed_completion=confirmed_completion,
             confirmed_cancellation=confirmed_cancellation,
             turn_id=turn_id,
-            unprompted_turn=unprompted_turn,
+            turn_prompted=turn_prompted,
+            turn_took_input=turn_took_input,
+            background_work=background_work,
         )
+        if ack.reason in (_SUBAGENT_DELIVERY_DELIVERED, _SUBAGENT_DELIVERY_HELD):
+            _own_wake_turns.pop(child_session_id, None)
         if ack.entry is not None and ack.delivered_now:
-            parent_id = ack.entry.parent_session_id
-            inbox = _session_inboxes.get(parent_id)
-            if (
-                ack.entry.resumed_turn
-                and parent_id not in _active_turns
-                and inbox is not None
-                and inbox.qsize() == 1
-            ):
-                # The parent already read everything before this result, so an
-                # earlier wake still marked pending cannot cover it.
-                _subagent_wake_pending.discard(parent_id)
-            _schedule_subagent_wake(ack.entry)
+            _wake_parent_for_result(ack.entry)
+        if (turns := child_turns(child_session_id)) is not None:
+            _start_receipt_write(child_session_id, turns)
         return ack
+
+    def _start_receipt_write(child_session_id: str, turns: ChildTurns) -> None:
+        """Correct the server's read receipt if it is wrong; the sweep repeats a failed write."""
+        from omnigent.runner.tool_dispatch import sync_subagent_receipt
+
+        if turns.wanted_receipt() is None or turns.receipt.lock.locked():
+            return  # A writer under way checks again before it ends.
+        task = asyncio.get_running_loop().create_task(
+            sync_subagent_receipt(server_client, child_session_id)
+        )
+        task.add_done_callback(_background_tasks.discard)
+        _background_tasks.add(task)
+
+    def _wake_parent_for_result(entry: _SubagentWorkEntry) -> None:
+        parent_id = entry.parent_session_id
+        inbox = _session_inboxes.get(parent_id)
+        turns = child_turns(entry.child_session_id)
+        if (
+            turns is not None
+            and turns.results > 1
+            and parent_id not in _active_turns
+            and inbox is not None
+            and inbox.qsize() == 1
+            and parent_id not in _stranded_wake_kinds
+        ):
+            # The parent already read everything before this result, so an earlier wake
+            # still marked pending cannot cover it. One whose POST is still out can: it
+            # sends the parent to its inbox, where this result waits.
+            _subagent_wake_pending.discard(parent_id)
+        _schedule_subagent_wake(entry)
+
+    async def _tend_subagent_results() -> None:
+        """Send held results that waited long enough or whose child asks something."""
+        from omnigent.harnesses.claude_native import bridge
+
+        for child_id, turns in tracked_child_turns():
+            _start_receipt_write(child_id, turns)
+            if turns.held_since is not None and (
+                time.time() - turns.held_since >= RESULT_HOLD_S
+                or bridge.fresh_approval_wait_markers(child_id)
+            ):
+                if (released := release_held_result(child_id)) is not None:
+                    _wake_parent_for_result(released)
+
+    app.state.tend_subagent_results = _tend_subagent_results
 
     # Seam for the entrypoint's launch reaper (and tests): terminal delivery
     # that also schedules the parent wake POST, not just the inbox insert.
@@ -8754,6 +8869,8 @@ def create_runner_app(
                 should_dispatch_locally,
             )
 
+            # The parent's dispatch as this message was sent: one sent later has its own turn.
+            stream_turns = child_turns(conv_id)
             turn_input_identity = _input_identity(body)
             if (
                 harness_name == "claude-native"
@@ -9187,6 +9304,15 @@ def create_runner_app(
                                             ).validate_python(raw_native_acceptance)
                                         except ValidationError:
                                             _native_acceptance = None
+                                        if (
+                                            harness_name == _CODEX_NATIVE_HARNESS
+                                            and _native_acceptance is not None
+                                            and stream_turns is not None
+                                            and not is_own_wake_message(body)
+                                        ):
+                                            stream_turns.note_accepted(
+                                                _native_acceptance.response_id
+                                            )
                                         if (
                                             harness_name == "codex-native"
                                             and body.get("factory_capped_input") is True
@@ -9893,6 +10019,9 @@ def create_runner_app(
             if delivery == "queued":
                 _latest_child_questions[conversation_id] = body
                 _schedule_question_wake(conversation_id, body)
+                released = release_held_result(str(body.get("conversation_id")))
+                if released is not None:
+                    _wake_parent_for_result(released)
             return JSONResponse(
                 {"child_question": body["generation"], "parent_answerable_questions": True}
             )
@@ -10396,6 +10525,10 @@ def create_runner_app(
             delivery_ack: _SubagentDeliveryAck | None = None
             recovered_entry: _SubagentWorkEntry | None = None
             terminal_status = None
+            edge = data if isinstance(data, dict) else {}
+            turn_id, turn_prompted, turn_took_input = _reported_turn(conversation_id, edge)
+            background_count = edge.get("background_task_count")
+            background_work = isinstance(background_count, int) and background_count > 0
             if status in ("idle", "failed"):
                 recovered_entry = get_subagent_work(conversation_id)
                 turn_outcome = data.get("turn_outcome") if isinstance(data, dict) else None
@@ -10504,6 +10637,10 @@ def create_runner_app(
                     output=output if output is not None else "",
                     confirmed_completion=terminal_status == "completed",
                     confirmed_cancellation=terminal_status == "cancelled",
+                    turn_id=turn_id,
+                    turn_prompted=turn_prompted,
+                    turn_took_input=turn_took_input,
+                    background_work=background_work,
                 )
             elif ambiguous_idle:
                 # This harness's forwarder marks genuine turn completions
@@ -10538,17 +10675,6 @@ def create_runner_app(
                     )
                 elif status == "idle":
                     _native_interrupt_runner.clear_pending_interrupt(conversation_id)
-                    completion_id = data.get("completion_id") if isinstance(data, dict) else None
-                    if not isinstance(completion_id, str):
-                        completion_id = None
-                    # Only Claude's forwarder reports ``turn_prompted``; a turn it saw
-                    # Claude resume on its own reports the dispatch's newer result.
-                    unprompted_turn = (
-                        turn_completed is True
-                        and isinstance(data, dict)
-                        and data.get("turn_prompted") is False
-                        and _session_harness_name(conversation_id) == "claude-native"
-                    )
                     # Only a confirmed turn-end (``turn_completed``) may correct an
                     # optimistic grace-timer cancellation; a legacy harness's bare
                     # idle is unconfirmed and must not overturn it.
@@ -10557,8 +10683,10 @@ def create_runner_app(
                         status="completed",
                         output=output if output is not None else "",
                         confirmed_completion=turn_completed is True,
-                        turn_id=completion_id,
-                        unprompted_turn=unprompted_turn,
+                        turn_id=turn_id,
+                        turn_prompted=turn_prompted,
+                        turn_took_input=turn_took_input,
+                        background_work=background_work,
                     )
                 elif status == "failed":
                     _native_interrupt_runner.clear_pending_interrupt(conversation_id)
@@ -10566,6 +10694,9 @@ def create_runner_app(
                         conversation_id,
                         status="failed",
                         output=output or "Error: native sub-agent turn failed",
+                        turn_id=turn_id,
+                        turn_prompted=turn_prompted,
+                        turn_took_input=turn_took_input,
                     )
             if delivery_ack is not None:
                 if (
@@ -10580,6 +10711,10 @@ def create_runner_app(
                 is_known = (
                     conversation_id in _session_sub_agent_names or recovered_entry is not None
                 )
+                if not (is_known or delivery_ack.delivered):
+                    # Whose turn ended is unknown while the session can't be read.
+                    snapshot = await _session_snapshot(conversation_id)
+                    is_known = not snapshot.ok or snapshot.parent_session_id is not None
                 not_confirmed = _subagent_delivery_not_confirmed_response(
                     delivery_ack,
                     is_runner_known_subagent=is_known,

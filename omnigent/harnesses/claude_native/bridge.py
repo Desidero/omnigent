@@ -113,6 +113,7 @@ from omnigent.util.json_serialization import (
     json_value_transport_safe,
 )
 from omnigent.util.json_types import JsonObject as _JsonObject
+from omnigent.wake_notices import is_own_wake_text
 
 if TYPE_CHECKING:
     import httpx
@@ -1286,8 +1287,9 @@ class ClaudeHookRecord:
     :param failure_context: Structured evidence supplied by this hook record.
     :param completion_output: Authoritative ``Stop`` reply, including an empty
         reply. ``None`` when absent or malformed; never truncated here.
-    :param prompt_is_task_notification: Whether a ``UserPromptSubmit`` prompt is
-        Claude's own background-task notification rather than input sent to it.
+    :param prompt_is_own_wake: Whether a ``UserPromptSubmit`` prompt only tells the
+        session about its own work: Claude's background-task notification, or a
+        runtime notice such as a finished sub-agent's.
     """
 
     event_cursor: int
@@ -1316,7 +1318,7 @@ class ClaudeHookRecord:
     failure_context: FailureContext | None = None
     completion_output: str | None = None
     completion_anchor: int | None = None
-    prompt_is_task_notification: bool = False
+    prompt_is_own_wake: bool = False
 
 
 @dataclass(frozen=True)
@@ -7006,11 +7008,11 @@ def _hook_record_from_jsonl_record(record: _JsonlRecord) -> ClaudeHookRecord:
         failure_message=failure_message,
         failure_context=failure_context,
         completion_output=completion_output,
-        prompt_is_task_notification=(
+        prompt_is_own_wake=(
             event_name == "UserPromptSubmit"
             and isinstance(payload, dict)
-            and isinstance(payload.get("prompt"), str)
-            and _is_trusted_agent_notification_text(payload["prompt"])
+            and isinstance(prompt := payload.get("prompt"), str)
+            and (_is_trusted_agent_notification_text(prompt) or is_own_wake_text(prompt))
         ),
     )
 

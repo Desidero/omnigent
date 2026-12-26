@@ -10,6 +10,7 @@ import threading
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import ANY
 
 import httpx
 import pytest
@@ -1229,7 +1230,7 @@ async def test_forwarder_migrates_hook_cursor_state_to_byte_offset(tmp_path: Pat
     assert context["native_hook_cursor"] == 2
     assert request["body"] == {
         "type": "external_session_status",
-        "data": {"status": "failed"},
+        "data": {"status": "failed", "completion_id": ANY},
     }
     assert state["event_cursor"] == 2
     assert state["byte_offset"] == (bridge_dir / "hooks.jsonl").stat().st_size
