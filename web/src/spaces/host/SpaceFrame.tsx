@@ -29,6 +29,8 @@ import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { cn } from "@/lib/utils";
 import { withBasePath } from "@/lib/basePath";
 import { getOmnigentSpaceFrame, getThemeRoots } from "@/lib/host";
+import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
+import { openLinkAfterClick } from "@/lib/openLinkInApp";
 import { UI_FONT_SIZE_MOBILE_QUERY } from "@/lib/uiFontPreferences";
 import { collectInboxItems, type InboxItem } from "@/lib/inbox";
 import { randomUUID } from "@/lib/randomUUID";
@@ -88,6 +90,7 @@ import {
 } from "../ui/CreateSpaceAutomationDialog";
 import type { SpaceGestureGate } from "./spaceGestureGate";
 import { createSpaceGestureGate } from "./spaceGestureGate";
+import { SpaceLinkBar } from "./SpaceLinkBar";
 import {
   spaceSessionStarting,
   onSpaceSessionStarting,
@@ -680,6 +683,14 @@ export function SpaceFrame({
   navigationRef.current = { navigate, rebasePath, automationsEnabled };
   const goTo = useCallback((path: string) => navigationRef.current.navigate(path), []);
 
+  // A link the space asked for that needs a tap on Omnigent's own page to open.
+  const [linkToTap, setLinkToTap] = useState<string | null>(null);
+  const closeLinkBar = useCallback(() => {
+    setLinkToTap(null);
+    // Back to where the gesture gate left it, so the space's next request needs a new click.
+    frameHostRef.current?.focus({ preventScroll: true });
+  }, []);
+
   const openPage = useCallback(
     (request: SpacePageRequest) => {
       // Where automations are off, New automation could never save.
@@ -690,6 +701,10 @@ export function SpaceFrame({
       if (!claimGesture()) {
         return false;
       }
+      setLinkToTap(null);
+      const openTab = (href: string) => {
+        if (!openLinkAfterClick(href)) setLinkToTap(href);
+      };
       const current = { id: latestRef.current.app.id, name: latestRef.current.app.name };
       let path: string;
       let createSessionMenu = false;
@@ -721,7 +736,7 @@ export function SpaceFrame({
           });
           return true;
         case "openUrl":
-          window.open(request.url, "_blank", "noopener,noreferrer");
+          openTab(request.url);
           return true;
         case "openSession":
           if (request.display === "panel") {
@@ -736,10 +751,11 @@ export function SpaceFrame({
           path = spaceSessionUrl(request.sessionId);
           break;
       }
-      if (request.display === "tab") {
+      // The phone apps have no tabs: Omnigent's own pages open in place, with Back to the space.
+      if (request.display === "tab" && !isIOSShell() && !isAndroidShell()) {
         // Under the deployment's base path too, which a new tab does not get from the router.
         const href = withBasePath(navigationRef.current.rebasePath(path));
-        window.open(new URL(href, window.location.origin).href, "_blank", "noopener,noreferrer");
+        openTab(new URL(href, window.location.origin).href);
       } else {
         navigationRef.current.navigate(path);
         if (createSessionMenu) requestSpaceCreateSessionMenu(review);
@@ -1505,6 +1521,7 @@ export function SpaceFrame({
     setTicketsAccess(null);
     consentWaitsRef.current.clear();
     closePendingInput();
+    setLinkToTap(null);
     setClosedReason("navigated");
   }, [closePendingInput]);
 
@@ -1645,6 +1662,7 @@ export function SpaceFrame({
       leavingRef.current = new AbortController();
       setSelection(null);
       setAutomationDraft(null);
+      setLinkToTap(null);
       closePendingInput();
     } else if (wasParked && !preview && bridgeRef.current !== null) {
       noteSpaceFrameConnected(latestRef.current.app.id);
@@ -1735,6 +1753,9 @@ export function SpaceFrame({
             </Button>
           </AlertDescription>
         </Alert>
+      )}
+      {linkToTap !== null && (
+        <SpaceLinkBar key={linkToTap} href={linkToTap} onClose={closeLinkBar} />
       )}
       {/* Focus moves here after an action or navigation, so the next one needs a new click. */}
       <div ref={frameHostRef} tabIndex={-1} className="flex min-h-0 flex-1 flex-col outline-none">

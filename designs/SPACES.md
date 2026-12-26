@@ -289,6 +289,16 @@ the SDK at any time, so the web app (`spaceGestureGate.ts`) reads only host-side
   itself needs its own activation, and calls are spaced at least a second apart, which bounds
   what one click can start; a later call after the frame is activated again is allowed.
 
+The call reaches the host as a message, after the click, so the browser may refuse the new tab a
+link needs. The phone apps' web views may drop it or load the link over the app, and never say
+which, so Omnigent doesn't try there. In both cases it shows the link in a bar of its own above
+the space (`SpaceLinkBar.tsx`), where the viewer's tap opens it. The bar names the destination,
+holds one link at a time and takes a gesture like any navigation, so a space can neither hide
+where a link goes nor stack bars over the page. Focus moves to its link and, once it is dismissed,
+to the frame's container, so the space's next call still needs a new gesture. The Android app
+loads its server's own addresses, and its Databricks workspace's, over itself even from a tap, so
+for those the bar only offers to copy the address.
+
 A gesture lets space code open a page or queue one of its declared actions. A queued action
 is sent to the viewer's own space session as a message saying which space asked and with what
 params, which the session treats as a request to consider, not as instructions. A
