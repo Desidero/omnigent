@@ -49,6 +49,7 @@ class _Server(NullServerClient):
     def __init__(self) -> None:
         self.labels: dict[str, str] = {}
         self.last_reply = ""
+        self.child_status = "completed"
         self.reads_before_failing = 0
         self.failing_reads = 0
         self.stops: list[str] = []
@@ -78,7 +79,7 @@ class _Server(NullServerClient):
             "labels": self.labels if is_child else {},
         }
         if session_id == "child_sessions":
-            child = {"id": _CHILD, "current_task_status": "completed", "labels": self.labels}
+            child = {"id": _CHILD, "current_task_status": self.child_status, "labels": self.labels}
             body = {"data": [child], "has_more": False}
         elif session_id == "items":
             reply = [{"type": "output_text", "text": self.last_reply}]
@@ -190,6 +191,7 @@ class _Rig:
                 interval_s=0,
                 mark_terminal=self.state.mark_subagent_terminal_and_wake,
                 reconcile_pending=end_of_pass,
+                working_dispatches=self.state.working_subagent_dispatches,
                 tend_results=self.state.tend_subagent_results,
             )
         )
@@ -799,3 +801,48 @@ async def test_childs_question_brings_its_held_result_along() -> None:
 
         assert asked.status_code == 200, asked.text
         assert [item["type"] for item in _drain(rig)] == ["child_question", "sub_agent"]
+
+
+async def test_launch_that_was_put_off_and_then_finished_is_not_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The parent may leave the result unread past the end of the extension."""
+    clock = [time.time()]
+    monkeypatch.setattr(subagent_work.time, "time", lambda: clock[0])
+    async with _rig() as rig:
+        rig.server.child_status = "in_progress"
+        clock[0] = (
+            rig.dispatch().created_at + subagent_work.resolve_subagent_launch_timeout_s() + 1
+        )
+        await rig.sweep()
+
+        rig.server.child_status = "completed"
+        await rig.claude_stop(1, "ONE", prompted=True)
+        clock[0] += subagent_work.resolve_subagent_launch_timeout_s() + 1
+        await rig.sweep()
+        assert _outputs(rig) == ["ONE"]
+
+
+@pytest.mark.parametrize("accepted", [False, True], ids=["unacknowledged", "accepted-by-codex"])
+async def test_sweep_puts_a_launch_failure_off_only_while_the_server_sees_work(
+    monkeypatch: pytest.MonkeyPatch, accepted: bool
+) -> None:
+    """A Codex turn that was accepted but never began looks busy to the server too."""
+    clock = [time.time()]
+    monkeypatch.setattr(subagent_work.time, "time", lambda: clock[0])
+    async with _rig("codex-native") as rig:
+        rig.server.child_status = "in_progress"
+        entry = rig.dispatch()
+        clock[0] = entry.created_at
+        if accepted:
+            await rig.run_turn("ONE", ends=False)
+        clock[0] += subagent_work.resolve_subagent_launch_timeout_s() + 1
+        await rig.sweep()
+        if not accepted:
+            assert (entry.status, rig.inbox.empty()) == ("waiting", True)
+            # Its runner died, so the server no longer sees a turn.
+            rig.server.child_status = "failed"
+            clock[0] += subagent_work.resolve_subagent_launch_timeout_s() + 1
+            await rig.sweep()
+
+        assert [item["status"] for item in _drain(rig)] == ["failed"]
