@@ -342,9 +342,9 @@ async def test_evicting_earlier_turn_keeps_newer_result_of_same_dispatch(
             agent="researcher",
             title="task",
         )
-        for turn_id, output, unprompted_turn in [
-            ("hook:1:100", "ONE", False),
-            ("hook:3:300", "TWO", True),
+        for turn_id, output, turn_prompted in [
+            ("hook:1:100", "ONE", True),
+            ("hook:3:300", "TWO", False),
         ]:
             ack = subagent_work.mark_subagent_work_terminal(
                 child_session_id,
@@ -352,7 +352,7 @@ async def test_evicting_earlier_turn_keeps_newer_result_of_same_dispatch(
                 output=output,
                 confirmed_completion=True,
                 turn_id=turn_id,
-                unprompted_turn=unprompted_turn,
+                turn_prompted=turn_prompted,
             )
             assert ack.delivered_now
         # Another child's result at capacity evicts the unread ONE; TWO is still queued.
@@ -373,7 +373,7 @@ async def test_evicting_earlier_turn_keeps_newer_result_of_same_dispatch(
             output="TWO",
             confirmed_completion=True,
             turn_id="hook:3:300",
-            unprompted_turn=True,
+            turn_prompted=False,
         )
         assert not retried.delivered_now
         queued = [inbox.get_nowait() for _ in range(inbox.qsize())]
@@ -400,6 +400,48 @@ async def test_evicting_earlier_turn_keeps_newer_result_of_same_dispatch(
             subagent_work.unregister_subagent_work(session_id)
 
 
+@pytest.mark.parametrize("identified", [True, False], ids=["with-turn-id", "without-turn-id"])
+async def test_evicting_a_result_after_a_prompted_turn_end_releases_its_dispatch(
+    identified: bool,
+) -> None:
+    """A later turn that is not the dispatch's leaves the unread result its owner's only item."""
+    parent_session_id = f"conv_{uuid.uuid4().hex}"
+    child_session_id = f"conv_child_{uuid.uuid4().hex}"
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    subagent_work._session_inboxes_ref[parent_session_id] = inbox
+    try:
+        subagent_work.register_subagent_work(
+            parent_session_id=parent_session_id,
+            child_session_id=child_session_id,
+            agent="researcher",
+            title="task",
+        )
+        for turn_id, output in [("hook:1:100", "ONE"), ("hook:3:300", "TWO")]:
+            subagent_work.mark_subagent_work_terminal(
+                child_session_id,
+                status="completed",
+                output=output,
+                confirmed_completion=True,
+                turn_id=turn_id if identified else None,
+                turn_prompted=True,
+            )
+        assert [item["output"] for item in inbox._queue] == ["ONE"]  # type: ignore[attr-defined]
+
+        bounded_queue.bounded_put(
+            inbox,
+            {"type": "test.marker"},
+            cap=1,
+            what="sub-agent inbox",
+            session_id=parent_session_id,
+            on_evict=subagent_work.release_evicted_subagent_completion,
+        )
+
+        assert subagent_work.get_subagent_work(child_session_id) is None
+    finally:
+        subagent_work._session_inboxes_ref.pop(parent_session_id, None)
+        subagent_work.unregister_subagent_work(child_session_id)
+
+
 async def test_evicted_unread_completion_does_not_block_later_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -412,8 +454,11 @@ async def test_evicted_unread_completion_does_not_block_later_failure(
     inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     subagent_work._session_inboxes_ref[parent_session_id] = inbox
 
-    async def _session_snapshot(_session_id: str) -> Any:
+    async def _session_snapshot(_session_id: str, *, fresh: bool = False) -> Any:
         return SimpleNamespace(
+            ok=True,
+            dispatch_id=None,
+            dispatch_read=False,
             parent_session_id=parent_session_id,
             sub_agent_name="researcher",
             agent_name=None,
