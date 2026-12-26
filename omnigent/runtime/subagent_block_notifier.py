@@ -532,7 +532,7 @@ def _block_reason(event: dict[str, Any]) -> str | None:
     message = params.get("message")
     if not isinstance(message, str):
         return None
-    message = message.strip()
+    message = " ".join(message.split())
     if not message:
         return None
     if len(message) > _REASON_MAX_CHARS:

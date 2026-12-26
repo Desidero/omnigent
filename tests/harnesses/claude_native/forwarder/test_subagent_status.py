@@ -307,7 +307,7 @@ async def test_forwarder_ignores_subagent_stop_failure_hook(
     assert context["native_session_id"] == "parent-session"
     assert first["body"] == {
         "type": "external_session_status",
-        "data": {"status": "failed"},
+        "data": {"status": "failed", "completion_id": ANY},
     }
     observations = [
         r for r in caplog.records if getattr(r, "event_name", None) == "native_failure_observed"
@@ -419,7 +419,6 @@ async def test_forwarder_ignores_subagent_stop_failure_without_subagents_path(
             "status": "idle",
             "background_task_count": 0,
             "turn_completed": True,
-            "turn_prompted": True,
             "completion_id": ANY,
         },
     }
@@ -482,7 +481,7 @@ async def test_forwarder_parent_stop_failure_not_affected_by_background_session_
     assert context["native_agent_role"] == "session_agent"
     assert first["body"] == {
         "type": "external_session_status",
-        "data": {"status": "failed"},
+        "data": {"status": "failed", "completion_id": ANY},
     }
 
 
@@ -631,7 +630,6 @@ async def test_forwarder_ignores_subagent_stop_hook(
             "status": "idle",
             "background_task_count": 0,
             "turn_completed": True,
-            "turn_prompted": True,
             "completion_id": ANY,
         },
     }

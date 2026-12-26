@@ -678,12 +678,19 @@ class HookForwardState:
         seeking into a stale offset.
     :param posted_compaction_status_key: Identity of a successfully posted
         compaction status whose hook cursor is still held for snapshot retries.
+    :param turn_prompted: Whether input was sent since the last Stop, for a restarted
+        forwarder; ``None`` when unknown.
+    :param own_turn_open: Whether a notice about the session's own work opened the turn.
+    :param turn_took_input: Whether someone else's input joined such a turn.
     """
 
     event_cursor: int
     byte_offset: int | None = None
     cursor_fingerprint: str | None = None
     posted_compaction_status_key: str | None = None
+    turn_prompted: bool | None = None
+    own_turn_open: bool = False
+    turn_took_input: bool = False
 
 
 @dataclass(frozen=True)
@@ -1153,9 +1160,12 @@ class _ForwardDedupeState:
     old_session_release: _PendingRelease | None = None
     # Hook cursor of the latest parent prompt; it identifies a turn before any output.
     prompt_submit_cursor: int | None = None
-    # Whether input was sent since the last Stop. Unknown history after a restart
-    # counts as prompted, so only a turn seen starting on its own reports False.
-    turn_prompted: bool = True
+    # Whether input was sent since the last Stop; ``None`` until this forwarder knows.
+    turn_prompted: bool | None = None
+    # Whether a notice about the session's own work opened the current turn. A prompt
+    # sent during it only steers that turn.
+    own_turn_open: bool = False
+    turn_took_input: bool = False
     # The visible API retry already reported as failed / interrupted, and its prompt;
     # they clear once the retry row leaves the pane or a newer prompt is submitted.
     api_retry_reported: bool = False
@@ -5673,6 +5683,9 @@ async def _forward_available_status_events(
     """
     if compaction_retry_tracker is None:
         compaction_retry_tracker = retry_tracker
+    if dedupe.turn_prompted is None:
+        dedupe.turn_prompted, dedupe.own_turn_open = state.turn_prompted, state.own_turn_open
+        dedupe.turn_took_input = state.turn_took_input
     result = await asyncio.to_thread(_read_hook_events_for_state, bridge_dir, state)
     # Read all session ids ever pinned to this bridge so a rotation race
     # (batch spans the old id's StopFailure and the new SessionStart)
@@ -5690,12 +5703,15 @@ async def _forward_available_status_events(
             state.byte_offset or 0
         ):
             return state
-        durable = HookForwardState(
-            event_cursor=result.event_cursor,
-            byte_offset=result.byte_offset,
-            cursor_fingerprint=_jsonl_cursor_fingerprint(
-                bridge_dir / _HOOKS_FILE, result.byte_offset
+        durable = _with_turn_origin(
+            HookForwardState(
+                event_cursor=result.event_cursor,
+                byte_offset=result.byte_offset,
+                cursor_fingerprint=_jsonl_cursor_fingerprint(
+                    bridge_dir / _HOOKS_FILE, result.byte_offset
+                ),
             ),
+            dedupe,
         )
         await _write_hook_state_async(bridge_dir, durable)
         return durable
@@ -5703,12 +5719,15 @@ async def _forward_available_status_events(
     durable = state
     for record in result.records:
         status = _HOOK_EVENT_TO_STATUS.get(record.event_name or "")
-        next_durable = HookForwardState(
-            event_cursor=record.event_cursor,
-            byte_offset=record.byte_offset,
-            cursor_fingerprint=_jsonl_cursor_fingerprint(
-                bridge_dir / _HOOKS_FILE, record.byte_offset
+        next_durable = _with_turn_origin(
+            HookForwardState(
+                event_cursor=record.event_cursor,
+                byte_offset=record.byte_offset,
+                cursor_fingerprint=_jsonl_cursor_fingerprint(
+                    bridge_dir / _HOOKS_FILE, record.byte_offset
+                ),
             ),
+            dedupe,
         )
         # Subagent lifecycle hooks land in the same hooks.jsonl as parent
         # events because subagent processes inherit the parent's hook
@@ -5779,6 +5798,8 @@ async def _forward_available_status_events(
             except Exception as exc:  # noqa: BLE001 - telemetry cannot block status forwarding
                 _logger.debug("Claude historical failure telemetry failed: %s", type(exc).__name__)
             retry_tracker.discard(retry_key)
+            dedupe.own_turn_open = False
+            next_durable = _with_turn_origin(next_durable, dedupe)
             durable = next_durable
             await _write_hook_state_async(bridge_dir, durable)
             continue
@@ -5787,8 +5808,14 @@ async def _forward_available_status_events(
                 record, parent_claude_session_ids=parent_claude_session_ids
             ):
                 dedupe.prompt_submit_cursor = record.event_cursor
-                if not record.prompt_is_task_notification:
+                if record.prompt_is_own_wake:
+                    dedupe.own_turn_open = True
+                    dedupe.turn_prompted = bool(dedupe.turn_prompted)
+                elif dedupe.own_turn_open:
+                    dedupe.turn_took_input = True
+                else:
                     dedupe.turn_prompted = True
+                next_durable = _with_turn_origin(next_durable, dedupe)
                 with contextlib.suppress(Exception):
                     # This proves Claude saw a submit; later hooks can still block the turn.
                     _logger.info(
@@ -6085,6 +6112,7 @@ async def _forward_available_status_events(
             continue
         if retry_tracker.retry_delay_s(retry_key) is not None:
             return durable
+        ends_turn = status in ("idle", "failed")
         failure_context: FailureContext | None = None
         transcript_context: FailureContext | None = None
         status_response_id = response_id
@@ -6166,12 +6194,11 @@ async def _forward_available_status_events(
                 # never on an interrupt, so its ``idle`` edge is a confirmed
                 # turn completion, unlike quiescence-derived idles.
                 turn_completed=True if status == "idle" else None,
-                turn_prompted=dedupe.turn_prompted if status == "idle" else None,
+                turn_prompted=dedupe.turn_prompted if ends_turn else None,
+                turn_took_input=True if ends_turn and dedupe.turn_took_input else None,
                 # Stops forwarded in one pass share ``response_id``; the record does not.
                 completion_id=(
-                    f"hook:{record.event_cursor}:{record.byte_offset}"
-                    if status == "idle"
-                    else None
+                    f"hook:{record.event_cursor}:{record.byte_offset}" if ends_turn else None
                 ),
                 # Only the ``Stop`` (idle) edge carries an authoritative
                 # background-shell count — ``0`` clears the tally, ``N`` sets it.
@@ -6223,8 +6250,9 @@ async def _forward_available_status_events(
                         http_error=exc,
                         response_id=status_response_id,
                     )
-                if status == "idle":
-                    dedupe.turn_prompted = False
+                if ends_turn:
+                    dedupe.turn_prompted = dedupe.own_turn_open = dedupe.turn_took_input = False
+                    next_durable = _with_turn_origin(next_durable, dedupe)
                 durable = next_durable
                 await _write_hook_state_async(bridge_dir, durable)
                 continue
@@ -6254,8 +6282,9 @@ async def _forward_available_status_events(
                 extra={"session_id": session_id},
             )
         retry_tracker.clear(retry_key)
-        if status == "idle":
-            dedupe.turn_prompted = False
+        if ends_turn:
+            dedupe.turn_prompted = dedupe.own_turn_open = dedupe.turn_took_input = False
+            next_durable = _with_turn_origin(next_durable, dedupe)
         if status_response_id is not None and not _is_blocked_stop_edge(record, dedupe):
             # The turn ended — record its id as a pending settle so a later
             # assistant entry still inheriting it is marked as a scheduled
@@ -6269,10 +6298,15 @@ async def _forward_available_status_events(
             pending_settled_response_id=dedupe.pending_settled_response_id,
             pending_settled_at=dedupe.pending_settled_at,
         )
-    durable = HookForwardState(
-        event_cursor=result.event_cursor,
-        byte_offset=result.byte_offset,
-        cursor_fingerprint=_jsonl_cursor_fingerprint(bridge_dir / _HOOKS_FILE, result.byte_offset),
+    durable = _with_turn_origin(
+        HookForwardState(
+            event_cursor=result.event_cursor,
+            byte_offset=result.byte_offset,
+            cursor_fingerprint=_jsonl_cursor_fingerprint(
+                bridge_dir / _HOOKS_FILE, result.byte_offset
+            ),
+        ),
+        dedupe,
     )
     await _write_hook_state_async(bridge_dir, durable)
     return durable
@@ -9146,6 +9180,7 @@ def _read_hook_state(bridge_dir: Path) -> HookForwardState | None:
     byte_offset = raw.get("byte_offset")
     cursor_fingerprint = raw.get("cursor_fingerprint")
     posted_compaction_status_key = raw.get("posted_compaction_status_key")
+    turn_prompted = raw.get("turn_prompted")
     if not isinstance(event_cursor, int) or event_cursor < 0:
         return None
     if byte_offset is not None and (not isinstance(byte_offset, int) or byte_offset < 0):
@@ -9161,6 +9196,19 @@ def _read_hook_state(bridge_dir: Path) -> HookForwardState | None:
         byte_offset=byte_offset,
         cursor_fingerprint=cursor_fingerprint,
         posted_compaction_status_key=posted_compaction_status_key,
+        turn_prompted=turn_prompted if isinstance(turn_prompted, bool) else None,
+        own_turn_open=raw.get("own_turn_open") is True,
+        turn_took_input=raw.get("turn_took_input") is True,
+    )
+
+
+def _with_turn_origin(state: HookForwardState, dedupe: _ForwardDedupeState) -> HookForwardState:
+    """Save who started the current turn along with the hook cursor it belongs to."""
+    return replace(
+        state,
+        turn_prompted=dedupe.turn_prompted,
+        own_turn_open=dedupe.own_turn_open,
+        turn_took_input=dedupe.turn_took_input,
     )
 
 
@@ -9183,6 +9231,10 @@ def _write_hook_state(bridge_dir: Path, state: HookForwardState) -> None:
         payload["cursor_fingerprint"] = state.cursor_fingerprint
     if state.posted_compaction_status_key is not None:
         payload["posted_compaction_status_key"] = state.posted_compaction_status_key
+    if state.turn_prompted is not None:
+        payload["turn_prompted"] = state.turn_prompted
+        payload["own_turn_open"] = state.own_turn_open
+        payload["turn_took_input"] = state.turn_took_input
     _write_json_atomic(bridge_dir / _HOOK_STATE_FILE, payload)
 
 

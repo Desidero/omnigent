@@ -1979,33 +1979,44 @@ async def _patch_subagent_label(
     return None
 
 
-async def _record_subagent_receipt(
-    server_client: httpx.AsyncClient, child_session_id: str, work_id: str
-) -> None:
+async def sync_subagent_receipt(server_client: httpx.AsyncClient, child_session_id: str) -> None:
     """
-    Mark a dispatch id as one that will never be delivered as a new result.
+    Make the server's read receipt for a child say what its parent has read.
 
-    Written when the parent drains the turn's result, and when a continued
-    turn was stamped but its send failed. Best effort: a lost receipt costs
-    one duplicate delivery after a runner restart, whereas a lost result
-    would never reach the parent.
+    The receipt names the current dispatch once the parent drained its newest result, and
+    is empty while a newer one waits. One write runs at a time, and each writes what is
+    right by then, so an old writer never undoes a newer read. A lost read receipt costs
+    one duplicate delivery after a runner restart.
 
     :param server_client: HTTP client pointed at the Omnigent server.
     :param child_session_id: Child session id, e.g. ``"conv_abc123"``.
-    :param work_id: Dispatch id, e.g. ``"subagent_a1b2c3d4e5f6"``.
-    :returns: None.
     """
     from omnigent.runner import subagent_work as _subagent_work
 
-    error = await _patch_subagent_label(
-        server_client, child_session_id, _subagent_work.SUBAGENT_DELIVERED_ID_LABEL_KEY, work_id
-    )
-    if error is not None:
-        _logger.warning(
-            "Failed to record sub-agent delivery receipt for child=%s: %s",
-            child_session_id,
-            error,
-        )
+    turns = _subagent_work.child_turns(child_session_id)
+    if turns is None:
+        return
+    receipt = turns.receipt
+    async with receipt.lock:
+        while (turns := _subagent_work.child_turns(child_session_id)) is not None:
+            wanted = turns.wanted_receipt()
+            if wanted is None:
+                break
+            receipt.start_write()
+            error = await _patch_subagent_label(
+                server_client,
+                child_session_id,
+                _subagent_work.SUBAGENT_DELIVERED_ID_LABEL_KEY,
+                wanted,
+            )
+            if error is not None:
+                _logger.warning(
+                    "Failed to record sub-agent delivery receipt for child=%s: %s",
+                    child_session_id,
+                    error,
+                )
+                return
+            receipt.stored = wanted
 
 
 async def _post_child_message_event(
@@ -2400,8 +2411,10 @@ async def _teardown_failed_child(
     _subagent_work.unregister_child_session(child_session_id)
     _subagent_work.unregister_subagent_work(child_session_id)
     if not created_child:
-        if entry is not None:
-            await _record_subagent_receipt(server_client, child_session_id, entry.work_id)
+        turns = _subagent_work.child_turns(child_session_id)
+        if entry is not None and turns is not None:
+            turns.abandon()
+            await sync_subagent_receipt(server_client, child_session_id)
         return None
 
     last_error = ""
@@ -11715,13 +11728,21 @@ async def _cleanup_drained_subagent_work(
     entry = _subagent_work.get_subagent_work(child_id)
     if entry is not None and entry.work_id == work_id and entry.launch_timed_out:
         return
+    turns = _subagent_work.child_turns(child_id)
+    if (
+        entry is not None
+        and turns is not None
+        and (turns.held_since is not None or payload.get("turn_id") != turns.result_turn)
+    ):
+        # The parent read an earlier result; a newer one is queued or held.
+        return
     _subagent_work.unregister_subagent_work(
         child_id,
         work_id=work_id,
         remember_drained_delivery=True,
     )
     if server_client is not None:
-        await _record_subagent_receipt(server_client, child_id, work_id)
+        await sync_subagent_receipt(server_client, child_id)
 
 
 async def _drain_inbox(
@@ -12368,7 +12389,13 @@ async def _cancel_subagent_task(
         and entry.status == "failed"
         and await _native_child_pane_alive(str(task_id), entry.wrapper_label)
     )
-    if entry.status not in ("launching", "running", "waiting") and not can_stop_failed:
+    turns = _subagent_work.child_turns(str(task_id))
+    # A held result means the child still has work running.
+    is_live = entry.status in ("launching", "running", "waiting") or (
+        turns is not None and turns.held_since is not None
+    )
+    _subagent_work.release_held_result(str(task_id))
+    if not is_live and not can_stop_failed:
         return _cached_subagent_cancel_result(str(task_id), entry.status)
     if server_client is None:
         return "Error: sys_cancel_task requires server access for sub-agent tasks"
