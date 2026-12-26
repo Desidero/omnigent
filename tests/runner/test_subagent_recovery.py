@@ -434,6 +434,21 @@ async def test_reconcile_delivers_interrupted_dispatch_once_it_finishes(
         assert len(child_scans) == 2
 
 
+@pytest.mark.parametrize(
+    ("child_status", "expected"), [("in_progress", {_CHILD: _DISPATCH}), ("completed", {})]
+)
+async def test_launch_check_trusts_only_a_working_child(
+    child_status: str, expected: dict[str, str]
+) -> None:
+    """An idle child still shows its previous outcome, which is not this dispatch's result."""
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_page(_child(status=child_status)))
+
+    async with _recovery_harness(handler) as harness:
+        assert await harness.app.state.working_subagent_dispatches(_PARENT) == expected
+
+
 async def test_stalled_recovery_does_not_block_or_deliver_into_another_parent() -> None:
     other_parent = "another-parent"
     other_child = "another-child"
