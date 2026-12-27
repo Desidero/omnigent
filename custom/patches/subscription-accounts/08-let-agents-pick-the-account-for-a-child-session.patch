@@ -19,10 +19,10 @@ entry on the parent's host:
 - The runner checks it against the host's config before anything is
   created: an unknown name or a subscription that is not signed in fails
   with the configured names or the sign-in command.
-- A provider the parent's runner already uses for its CLI families keeps
-  the child co-located. Any other gets the child its own runner on the
-  parent's host and workspace, created with provider_override, so the host
-  validates and launches it like any session on that provider. The server
+- A child given a provider gets its own runner on the parent's host and
+  workspace, created with provider_override, so the host validates and
+  launches it like any session on that provider and it stays there when the
+  parent switches. A child without one follows its parent. The server
   no longer inherits the parent's runner for such a child, and never moves
   it back onto an ancestor's runner when its own is not connected yet.
 - Once the server resolves the child's harness, a provider that cannot run
@@ -87,40 +87,63 @@ Sessions without a provider_override are routed as before.
 
 Signed-off-by: Desidero <desidero@gmail.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-(cherry picked from commit f72a7ba03eae839f9dff878bfa34669902c32daf)
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
- docs/providers.md                             |  41 ++
+ docs/providers.md                             |  68 ++-
  feature-map/native-harnesses.md               |  12 +
  omnigent/onboarding/subscription_accounts.py  |  35 ++
  omnigent/runner/app.py                        |   8 +-
- omnigent/runner/child_account.py              | 130 ++++++
- omnigent/runner/tool_dispatch.py              | 204 ++++++++-
- omnigent/server/child_status_relay.py         | 417 ++++++++++++++++++
- .../server/routes/_sessions/orchestration.py  | 190 +++++++-
- .../server/routes/sessions/routes_events.py   |  30 ++
+ omnigent/runner/child_account.py              | 100 +++++
+ omnigent/runner/tool_dispatch.py              | 205 ++++++++-
+ omnigent/server/child_status_relay.py         | 418 ++++++++++++++++++
+ omnigent/server/routes/_host_launch.py        |  10 +-
+ omnigent/server/routes/_sessions/helpers.py   |  52 +--
+ .../server/routes/_sessions/orchestration.py  | 208 +++++++--
+ omnigent/server/routes/hosts.py               |   2 +-
+ .../server/routes/sessions/routes_core.py     |  14 +-
+ .../server/routes/sessions/routes_events.py   |  42 ++
+ .../server/routes/sessions/routes_hooks.py    |   6 +-
  omnigent/server/schemas.py                    |   3 +-
  omnigent/tools/builtins/list_models.py        |  41 +-
- omnigent/tools/builtins/spawn.py              |  19 +
- .../onboarding/test_subscription_accounts.py  |  61 +++
+ omnigent/tools/builtins/spawn.py              |  20 +
+ tests/host/test_session_account_launch.py     | 228 ++++++++++
+ .../onboarding/test_subscription_accounts.py  |  29 ++
  .../test_native_subagent_inbox_delivery.py    |  83 ++++
- tests/runner/test_runner_dispatch.py          | 224 +++++++++-
- .../integration/test_routing_integration.py   | 258 ++++++++++-
- .../integration/test_session_host_launch.py   | 130 ++++++
+ tests/runner/test_runner_dispatch.py          | 215 ++++++++-
+ .../integration/test_routing_integration.py   | 294 +++++++++++-
+ .../test_session_conversation_read_budget.py  |   3 +-
+ .../integration/test_session_host_launch.py   | 173 ++++++++
+ .../test_sessions_child_sessions.py           |  36 ++
  .../test_native_smart_routing_create.py       |  84 ++++
- .../test_subagent_status_forward_recovery.py  |  33 ++
+ .../routes/test_session_provider_override.py  |  65 ++-
+ .../routes/test_session_provider_switch.py    |   2 +
+ .../test_subagent_status_forward_recovery.py  |  77 ++++
  tests/server/test_child_status_relay.py       | 341 ++++++++++++++
  tests/tools/builtins/test_list_models.py      |  42 ++
- 21 files changed, 2340 insertions(+), 46 deletions(-)
+ 31 files changed, 2789 insertions(+), 127 deletions(-)
  create mode 100644 omnigent/runner/child_account.py
  create mode 100644 omnigent/server/child_status_relay.py
+ create mode 100644 tests/host/test_session_account_launch.py
  create mode 100644 tests/server/test_child_status_relay.py
 
 diff --git a/docs/providers.md b/docs/providers.md
-index aab5b61f7e379140766ee392e6d102f962c91914..bd902040b0d0a031a9589c1f24be974d38843066 100644
+index 6c2acedc41ce72ab68c561d8a04f9e804fc41b24..a2a75a49f6080f1c5191e709d28d55d5c08c147d 100644
 --- a/docs/providers.md
 +++ b/docs/providers.md
-@@ -130,6 +130,47 @@ How the choice applies:
-   choice for it.
+@@ -157,8 +157,9 @@ How the choice applies:
+   `CLAUDE_CONFIG_DIR` or `HOME` so that Claude would sign in from a directory
+   other than the chosen account's, or replaces a token account's token.
+ - Sub-agents inherit the choice when they run in the same family, for example
+-  a Claude sub-agent of a Claude session. A Codex sub-agent of a Claude session
+-  uses the Codex default.
++  a Claude sub-agent of a Claude session, and follow the parent when it
++  switches. A Codex sub-agent of a Claude session uses the parent's provider if
++  that serves Codex too, as Databricks does, otherwise the Codex default.
+ - It overrides the family default only. An agent whose spec pins
+   `executor.auth` or a legacy `executor.profile` keeps its own credential, and
+   the API rejects a different choice for it. A host whose `inference:` config
+@@ -169,6 +170,69 @@ How the choice applies:
+   together with `host_id` and `workspace`.
  - Only sessions on a connected host can choose. Managed sandboxes use their
    deployment's inference settings.
 +- Smart Routing never asks the workspace router for a session on a chosen
@@ -155,15 +178,37 @@ index aab5b61f7e379140766ee392e6d102f962c91914..bd902040b0d0a031a9589c1f24be974d
 +(listing the ones that can), and `provider_unavailable` when the parent is not
 +on a connected host. `provider` works only with `agent_id`, not `config_path`.
 +
-+A child on an account other than the one its parent's runner uses gets its own
-+runner on the same host and workspace. The server relays its status to the
-+parent's runner, so the parent sees it start, gets its result in its inbox and
-+is woken, once per message, like for any child; a confirmed stop of the child
-+(`sys_cancel_task` on a Claude child) reports it cancelled. Known limit: after
-+an interrupt that leaves the child's process running (Esc in its terminal, or
-+interrupting it from the web UI), a Claude child's parent hears nothing until
-+the child's next turn ends, and a Codex child's interrupted turn is reported as
-+completed with its partial output.
++A child given a `provider` gets its own runner on the same host and workspace,
++even when its parent is on that provider at the time, so it stays there when the
++parent switches. An agent whose spec pins `executor.auth` to something else is
++refused rather than run on its pin. Sub-agents of that child follow it, not its
++parent: while its runner is stopped, a message to one of them fails and names the
++session to start first.
++
++The account also decides which of the user's MCP servers and settings the child
++gets, so a child is the way to use tools that only one account has:
++
++- **Claude with its own `config_dir`:** the MCP servers in that directory's
++  `.claude.json`, their logins, and that account's claude.ai connectors. None
++  of the parent's.
++- **Claude with a `token_ref`:** the ones in the host's shared
++  `~/.claude.json`, the same as on the host's default login, but no claude.ai
++  connectors.
++- **Codex:** the `mcp_servers` in the `config.toml` of the account's directory,
++  with the MCP logins stored there.
++
++Add a server to an account with `CLAUDE_CONFIG_DIR=~/.claude-alt claude mcp add
++--scope user ...` or `CODEX_HOME=~/.codex-alt codex mcp add ...`. MCP servers in
++the child's agent spec come on top, and so does the project's `.mcp.json` for
++Claude.
++
++The server relays the child's status to the parent's runner, so the parent sees
++it start, gets its result in its inbox and is woken, once per message, like for
++any child; a confirmed stop of the child (`sys_cancel_task` on a Claude child)
++reports it cancelled. Known limit: after an interrupt that leaves the child's
++process running (Esc in its terminal, or interrupting it from the web UI), a
++Claude child's parent hears nothing until the child's next turn ends, and a
++Codex child's interrupted turn is reported as completed with its partial output.
  
  ## Switching a running session
  
@@ -198,10 +243,10 @@ index 5e921a28891618e0a01c618ab558a7450ee0c067..d51bd2222c186d50527e052d5f31f797
  API key / gateway. If existing providers conflict, choose the Gemini default
  before entering the harness menu. Then start a new CLI or web session.
 diff --git a/omnigent/onboarding/subscription_accounts.py b/omnigent/onboarding/subscription_accounts.py
-index c045f621c731bad34f2bd3bbc5d17281a9bcb6d4..3ea46fabff7fc0d347437ed249a48964cd231f1b 100644
+index 82bdbde36c12582f6dc53da960e6b946b7fb0f11..4b3fe0c09b4db2984b30daf84d2727983e2ffffc 100644
 --- a/omnigent/onboarding/subscription_accounts.py
 +++ b/omnigent/onboarding/subscription_accounts.py
-@@ -423,3 +423,38 @@ def provider_choices(
+@@ -743,3 +743,38 @@ def provider_choices(
              }
          )
      return rows
@@ -241,10 +286,10 @@ index c045f621c731bad34f2bd3bbc5d17281a9bcb6d4..3ea46fabff7fc0d347437ed249a48964
 +                defaults[name].append(cli)
 +    return list(rows.values())
 diff --git a/omnigent/runner/app.py b/omnigent/runner/app.py
-index e9d3aa11fb51aeb9bb83db8b9fd1267e1cac6194..9ce6e4ee45f95885565c36dc29065608a409cf42 100644
+index 4fa344b7862d17082fc29c4a3eae750e05f501be..817a8708f9393e96b609076df10ee88cf333972d 100644
 --- a/omnigent/runner/app.py
 +++ b/omnigent/runner/app.py
-@@ -10523,7 +10523,13 @@ def create_runner_app(
+@@ -10571,7 +10571,13 @@ def create_runner_app(
                  if (
                      delivery_ack.entry is not None
                      and delivery_ack.reason == _SUBAGENT_DELIVERY_MISSING_PARENT_INBOX
@@ -261,34 +306,27 @@ index e9d3aa11fb51aeb9bb83db8b9fd1267e1cac6194..9ce6e4ee45f95885565c36dc29065608
                      # entry stays terminal and undelivered; it is handed over
 diff --git a/omnigent/runner/child_account.py b/omnigent/runner/child_account.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..86467dd72475ebbf165fc3a13611aa6fb81c3172
+index 0000000000000000000000000000000000000000..74544e6a3adda26b62f97360d025501575cde7af
 --- /dev/null
 +++ b/omnigent/runner/child_account.py
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,100 @@
 +"""The account (provider) a ``sys_session_create`` child runs on.
 +
 +A runner's provider lives in its environment, so a child co-located on its
-+parent's runner shares the parent's accounts. A child on another account gets
-+its own runner on the same host, launched with that provider like any session
-+created with ``provider_override``. These checks read this host's
++parent's runner shares the parent's accounts and moves when the parent switches.
++A child with an account chosen for it gets its own runner on the same host,
++launched with that provider like any session created with ``provider_override``,
++even when the parent is on that account today. These checks read this host's
 +``providers:`` config, the same one the host resolves the child's launch from.
 +"""
 +
 +from __future__ import annotations
 +
-+from dataclasses import dataclass
-+
 +from omnigent.errors import OmnigentError
-+from omnigent.onboarding.provider_config import (
-+    ANTHROPIC_FAMILY,
-+    OPENAI_FAMILY,
-+    get_default_provider,
-+    load_config,
-+    load_providers,
-+    provider_families,
-+)
++from omnigent.onboarding.provider_config import load_config, load_providers
 +from omnigent.onboarding.subscription_accounts import (
 +    provider_choices,
++    require_no_settings_credential,
 +    require_subscription_login,
 +)
 +from omnigent.util.json_types import JsonObject
@@ -314,30 +352,16 @@ index 0000000000000000000000000000000000000000..86467dd72475ebbf165fc3a13611aa6f
 +        return {"error": self.code, "provider": provider, "message": self.message}
 +
 +
-+@dataclass(frozen=True)
-+class ChildAccount:
-+    """Where a child on *provider* runs.
-+
-+    :param provider: The ``providers:`` entry name, e.g. ``"claude-alt"``.
-+    :param own_runner: Whether the child needs its own runner because the
-+        parent's runner runs another account for the provider's families.
-+    """
-+
-+    provider: str
-+    own_runner: bool
-+
-+
-+def choose_child_account(provider: str) -> ChildAccount:
-+    """Check *provider* on this host and decide whether the child needs its own runner.
++def require_child_provider(provider: str) -> None:
++    """Fail unless *provider* is configured and signed in on this host.
 +
 +    :param provider: The requested ``providers:`` entry name.
-+    :returns: The child's placement.
 +    :raises ChildAccountError: ``provider_not_found`` when it is not configured
-+        here, ``provider_not_ready`` when its subscription is not signed in.
++        here, ``provider_not_ready`` when its subscription is not signed in or
++        Claude's settings would replace it.
 +    """
 +    try:
-+        config = load_config()
-+        providers = load_providers(config)
++        providers = load_providers(load_config())
 +    except OmnigentError as exc:
 +        raise ChildAccountError("provider_config_invalid", exc.message) from exc
 +    entry = providers.get(provider)
@@ -350,18 +374,9 @@ index 0000000000000000000000000000000000000000..86467dd72475ebbf165fc3a13611aa6f
 +        )
 +    try:
 +        require_subscription_login(entry)
++        require_no_settings_credential(entry)
 +    except OmnigentError as exc:
 +        raise ChildAccountError("provider_not_ready", exc.message) from exc
-+    families = provider_families(entry) & {ANTHROPIC_FAMILY, OPENAI_FAMILY}
-+    try:
-+        shared = bool(families) and all(
-+            (current := get_default_provider(config, family)) is not None
-+            and current.name == provider
-+            for family in families
-+        )
-+    except OmnigentError:
-+        shared = False
-+    return ChildAccount(provider=provider, own_runner=not shared)
 +
 +
 +def require_child_harness(provider: str, harness: str | None, agent_name: str | None) -> None:
@@ -396,7 +411,7 @@ index 0000000000000000000000000000000000000000..86467dd72475ebbf165fc3a13611aa6f
 +        f"Providers for {harness!r} on this host: {valid}.",
 +    )
 diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
-index ec2a9542a6fa19150713798c2f3fe55845b4ba0c..99942e5f7f00fef94daf5611e165e98350ed3517 100644
+index ec2a9542a6fa19150713798c2f3fe55845b4ba0c..dbb72ae8025fb1f04eb42f046e6dbf4ccf3a69d8 100644
 --- a/omnigent/runner/tool_dispatch.py
 +++ b/omnigent/runner/tool_dispatch.py
 @@ -2867,13 +2867,14 @@ async def _execute_list_models_tool(*, agent_spec: AgentSpec | None) -> str:
@@ -459,7 +474,7 @@ index ec2a9542a6fa19150713798c2f3fe55845b4ba0c..99942e5f7f00fef94daf5611e165e983
      body = _build_session_create_body(
          str(agent_id),
          conversation_id,
-@@ -4454,6 +4482,123 @@ async def _execute_session_create(
+@@ -4454,6 +4482,124 @@ async def _execute_session_create(
      )
  
  
@@ -475,11 +490,12 @@ index ec2a9542a6fa19150713798c2f3fe55845b4ba0c..99942e5f7f00fef94daf5611e165e983
 +    """
 +    ``sys_session_create`` with ``provider``: start the child on that account.
 +
-+    A child whose account differs from the one this runner uses gets its own
-+    runner on this runner's host and workspace, created with
-+    ``provider_override``. The first message is posted only after the child's
-+    harness is known to run on the provider, so no turn starts on another
-+    account.
++    The child gets its own runner on this runner's host and workspace, created
++    with ``provider_override`` even when this runner is on that account: the
++    server then checks the choice against the agent's own pin, and the child
++    stays on it when this session switches. The first message is posted only
++    after the child's harness is known to run on the provider, so no turn starts
++    on another account.
 +
 +    :param agent_id: The existing agent to launch, e.g. ``"ag_abc123"``.
 +    :param provider: The ``providers:`` entry name, e.g. ``"claude-alt"``.
@@ -491,12 +507,12 @@ index ec2a9542a6fa19150713798c2f3fe55845b4ba0c..99942e5f7f00fef94daf5611e165e983
 +    """
 +    from omnigent.runner.child_account import (
 +        ChildAccountError,
-+        choose_child_account,
 +        require_child_harness,
++        require_child_provider,
 +    )
 +
 +    try:
-+        account = await asyncio.to_thread(choose_child_account, provider)
++        await asyncio.to_thread(require_child_provider, provider)
 +    except ChildAccountError as exc:
 +        return json.dumps(exc.as_tool_error(provider))
 +    body = _build_session_create_body(
@@ -509,24 +525,25 @@ index ec2a9542a6fa19150713798c2f3fe55845b4ba0c..99942e5f7f00fef94daf5611e165e983
 +    )
 +    if args.get("workflow_id") is not None:
 +        body["workflow_id"] = args["workflow_id"]
-+    if account.own_runner:
-+        try:
-+            host = await _host_bound_snapshot(server_client, conversation_id)
-+        except (httpx.HTTPError, ValueError):
-+            host = None
-+        host_id = _optional_string(host.get("host_id")) if host else None
-+        workspace = _optional_string(host.get("workspace")) if host else None
-+        if not host_id or not workspace:
-+            unavailable = ChildAccountError(
-+                "provider_unavailable",
-+                "Only a session running on a connected host can start a child on "
-+                "another account. Omit 'provider' to use this session's account.",
-+            )
-+            return json.dumps(unavailable.as_tool_error(provider))
-+        body.update(host_id=host_id, workspace=workspace, provider_override=provider)
++    try:
++        host = await _host_bound_snapshot(server_client, conversation_id)
++    except (httpx.HTTPError, ValueError):
++        host = None
++    host_id = _optional_string(host.get("host_id")) if host else None
++    workspace = _optional_string(host.get("workspace")) if host else None
++    if not host_id or not workspace:
++        unavailable = ChildAccountError(
++            "provider_unavailable",
++            "Only a session running on a connected host can start a child on "
++            "another account. Omit 'provider' to use this session's account.",
++        )
++        return json.dumps(unavailable.as_tool_error(provider))
++    body.update(host_id=host_id, workspace=workspace, provider_override=provider)
 +    try:
 +        # A child with its own runner waits for the host to launch it.
-+        resp = await server_client.post("/v1/sessions", json=body, timeout=_SESSION_CREATE_TIMEOUT)
++        resp = await wait_out_rate_limits(
++            lambda: server_client.post("/v1/sessions", json=body, timeout=_SESSION_CREATE_TIMEOUT)
++        )
 +    except Exception as exc:  # noqa: BLE001
 +        return json.dumps({"error": f"sys_session_create failed: {exc}"})
 +    if resp.status_code == 404:
@@ -572,18 +589,17 @@ index ec2a9542a6fa19150713798c2f3fe55845b4ba0c..99942e5f7f00fef94daf5611e165e983
 +    if "error" in handle:
 +        return json.dumps(handle)
 +    handle["provider"] = provider
-+    if account.own_runner:
-+        handle["note"] = (
-+            "The child runs in its own runner on this host; its result still "
-+            "reaches your inbox and wakes you."
-+        )
++    handle["note"] = (
++        "The child runs in its own runner on this host; its result still "
++        "reaches your inbox and wakes you."
++    )
 +    return json.dumps(handle)
 +
 +
  _BUNDLE_WALK_BENEATH_SUPPORTED = (
      all(fn in os.supports_dir_fd for fn in (os.open, os.stat, os.readlink))
      and os.listdir in os.supports_fd
-@@ -7989,30 +8134,49 @@ async def _agent_list_host_readiness(
+@@ -7989,30 +8135,49 @@ async def _agent_list_host_readiness(
      try:
          async with asyncio.timeout(_AGENT_READINESS_TIMEOUT_S):
              host_id = os.environ.get(RUNNER_SLICE_KEY_ENV_VAR)
@@ -652,10 +668,10 @@ index ec2a9542a6fa19150713798c2f3fe55845b4ba0c..99942e5f7f00fef94daf5611e165e983
      *,
 diff --git a/omnigent/server/child_status_relay.py b/omnigent/server/child_status_relay.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..063e65560e8279a002d0fac810b5216db41a7635
+index 0000000000000000000000000000000000000000..5a5132d33beafd97dc8370ac8582a61720b6b0ef
 --- /dev/null
 +++ b/omnigent/server/child_status_relay.py
-@@ -0,0 +1,417 @@
+@@ -0,0 +1,418 @@
 +"""Relay the status of a child on another account to its parent's runner.
 +
 +A ``sys_session_create`` child started on another account runs in its own
@@ -687,6 +703,7 @@ index 0000000000000000000000000000000000000000..063e65560e8279a002d0fac810b5216d
 +_RELAY_TIMEOUT_S = 5.0
 +# Waits before each retry of a turn's end the parent's runner did not take.
 +_TERMINAL_RETRY_DELAYS_S = (1.0, 4.0, 15.0, 60.0)
++# custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
 +_retry_tasks: set[asyncio.Task[None]] = set()
 +
 +
@@ -1073,8 +1090,149 @@ index 0000000000000000000000000000000000000000..063e65560e8279a002d0fac810b5216d
 +        return await _enrich_terminal_status_with_subagent_output(
 +            data, data["status"], child.id, self._store
 +        )
+diff --git a/omnigent/server/routes/_host_launch.py b/omnigent/server/routes/_host_launch.py
+index 742c23061fdb2dace33c1c0cb36f425ce64bcba0..0e28b7e6cfe51f818ca1f904b372c20480336699 100644
+--- a/omnigent/server/routes/_host_launch.py
++++ b/omnigent/server/routes/_host_launch.py
+@@ -116,11 +116,14 @@ class HostLaunchTarget:
+     :param conn: The live host WebSocket connection on this replica,
+         used to send the launch frame.
+     :param conv: The session/conversation the runner will bind to.
++    :param provider: The host provider the runner runs on, or ``None`` for the
++        host default.
+     """
+ 
+     host: Host
+     conn: HostConnection
+     conv: Conversation
++    provider: str | None = None
+ 
+ 
+ def resolve_host_owner(
+@@ -395,5 +398,8 @@ def resolve_host_launch(
+             host=host,
+         )
+ 
+-    require_provider_support(conv.provider_override, conn)
+-    return HostLaunchTarget(host=host, conn=conn, conv=conv)
++    from omnigent.server.routes._sessions.helpers import _session_provider
++
++    provider = _session_provider(conv, conversation_store)
++    require_provider_support(provider, conn)
++    return HostLaunchTarget(host=host, conn=conn, conv=conv, provider=provider)
+diff --git a/omnigent/server/routes/_sessions/helpers.py b/omnigent/server/routes/_sessions/helpers.py
+index 6e9f8b4d2cbb2de0d4617af852f2570649a392e1..607370172be0a48ecbe4cf4e061ca41ed6f2ea75 100644
+--- a/omnigent/server/routes/_sessions/helpers.py
++++ b/omnigent/server/routes/_sessions/helpers.py
+@@ -2819,33 +2819,11 @@ def _validated_provider_override(
+     return value
+ 
+ 
+-def _inherited_provider_override(
+-    parent: Conversation | None, *, child_harness: str | None, child_host_id: str | None
+-) -> str | None:
+-    """
+-    Return the parent's provider for a sub-agent that runs in the same family.
+-
+-    :param parent: The parent session, or ``None``.
+-    :param child_harness: The child's canonical harness, e.g. ``"claude-native"``.
+-    :param child_host_id: The child's host; ``None`` co-locates on the parent's runner.
+-    :returns: The parent's ``provider_override`` when the child runs on the same
+-        host and in the same provider family, else ``None``.
+-    """
+-    if parent is None or parent.provider_override is None:
+-        return None
+-    if child_host_id is not None and child_host_id != parent.host_id:
+-        return None
+-    from omnigent.onboarding.provider_config import provider_family_for_harness
+-
+-    child_family = provider_family_for_harness(child_harness)
+-    parent_family = provider_family_for_harness(_resolve_harness(parent))
+-    if child_family is None or child_family != parent_family:
+-        return None
+-    return parent.provider_override
+-
+-
+ def _session_choosing_account(
+-    conv: Conversation, conversation_store: ConversationStore
++    conv: Conversation,
++    conversation_store: ConversationStore,
++    *,
++    parent: Conversation | None = None,
+ ) -> Conversation | None:
+     """
+     Return the closest session, from *conv* up, that a provider was chosen for.
+@@ -2855,6 +2833,7 @@ def _session_choosing_account(
+ 
+     :param conv: The session row, top-level or child.
+     :param conversation_store: Store used to read the ancestors.
++    :param parent: *conv*'s parent row when already loaded, to save reading it.
+     :returns: *conv* or an ancestor, or ``None`` when none made a choice.
+     """
+     current: Conversation | None = conv
+@@ -2868,11 +2847,19 @@ def _session_choosing_account(
+             return current
+         if current.parent_conversation_id is None:
+             return None
+-        current = conversation_store.get_conversation(current.parent_conversation_id)
++        if current is conv and parent is not None:
++            current = parent
++        else:
++            current = conversation_store.get_conversation(current.parent_conversation_id)
+     return None
+ 
+ 
+-def _session_provider(conv: Conversation, conversation_store: ConversationStore) -> str | None:
++def _session_provider(
++    conv: Conversation,
++    conversation_store: ConversationStore,
++    *,
++    parent: Conversation | None = None,
++) -> str | None:
+     """
+     Return the provider *conv*'s runner has to run on.
+ 
+@@ -2882,9 +2869,10 @@ def _session_provider(conv: Conversation, conversation_store: ConversationStore)
+ 
+     :param conv: The session row, top-level or child.
+     :param conversation_store: Store used to read the ancestors.
++    :param parent: *conv*'s parent row when already loaded, to save reading it.
+     :returns: The ``providers:`` entry name, or ``None`` for the host default.
+     """
+-    current = _session_choosing_account(conv, conversation_store)
++    current = _session_choosing_account(conv, conversation_store, parent=parent)
+     if current is None:
+         return None
+     if current is conv:
+@@ -8049,7 +8037,8 @@ async def _launch_runner_on_host_locked(
+     from omnigent.server.routes._host_launch import require_provider_support
+ 
+     try:
+-        require_provider_support(conv.provider_override, host_conn)
++        provider = await asyncio.to_thread(_session_provider, conv, conversation_store)
++        require_provider_support(provider, host_conn)
+     except OmnigentError as exc:
+         return _HostLaunchAttempt(
+             runner_id=conv.runner_id or "",
+@@ -8166,7 +8155,7 @@ async def _launch_runner_on_host_locked(
+                 # runner may now serve its /clear or /switch successor.
+                 superseded_runner_ids=(superseded_runner_id,) if superseded_runner_id else (),
+                 recovery=recovery is not None,
+-                provider=conv.provider_override,
++                provider=provider,
+             )
+         )
+         if recovery is not None and (
+@@ -14889,7 +14878,6 @@ __all__ = [
+     "_if_none_match_matches",
+     "_inheritable_parent_runner_id",
+     "_inherited_parent_permission_launch_args",
+-    "_inherited_provider_override",
+     "_invalidate_runner_backed_snapshot_state",
+     "_is_acp_executor_harness",
+     "_is_claude_native_subagent",
 diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
-index 59189e3be20a4e8bc32cf6408164209be82e4f82..9ffa2107aeccef0c18cc5e7390b026ccde86f08f 100644
+index 72e39d724575f249a1c218a79bcb90f4afaf22b7..7422223edf231e03917d52a7911320fbbdb5439a 100644
 --- a/omnigent/server/routes/_sessions/orchestration.py
 +++ b/omnigent/server/routes/_sessions/orchestration.py
 @@ -201,6 +201,7 @@ from omnigent.server.bundles import (
@@ -1085,18 +1243,60 @@ index 59189e3be20a4e8bc32cf6408164209be82e4f82..9ffa2107aeccef0c18cc5e7390b026cc
  from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
  from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
  from omnigent.server.feature_flags import Feature
-@@ -5465,6 +5466,10 @@ async def _heal_subagent_runner_binding_via_parent(
+@@ -377,7 +378,6 @@ from omnigent.server.routes._sessions.helpers import (
+     _HostRunnerStopAttempt,
+     _inheritable_parent_runner_id,
+     _inherited_parent_permission_launch_args,
+-    _inherited_provider_override,
+     _invalidate_runner_backed_snapshot_state,
+     _is_acp_executor_harness,
+     _is_codex_native_subagent,
+@@ -458,7 +458,9 @@ from omnigent.server.routes._sessions.helpers import (
+     _RunnerForwardResult,
+     _scope_muted_label_seed,
+     _seed_missing_title_from_user_message,
++    _session_choosing_account,
+     _session_model_and_context_window,
++    _session_provider,
+     _session_status_from_cache,
+     _session_status_with_child_rollup,
+     _SessionEventDispatchResult,
+@@ -5433,7 +5435,8 @@ async def _heal_subagent_runner_binding_via_parent(
+ 
+     A sub-agent child copies its parent's ``runner_id`` once at creation and is
+     never repointed when the parent's runner is later relaunched.  This walks up
+-    the ancestor chain (immediate parent → root) to find the nearest live runner,
++    the ancestor chain (immediate parent → root, or the ancestor that runs on an
++    account of its own) to find the nearest live runner,
+     heals the child's DB row to point at that runner, and returns the live
+     ``httpx.AsyncClient`` so the caller can proceed as if the binding were always
+     current.
+@@ -5466,15 +5469,18 @@ async def _heal_subagent_runner_binding_via_parent(
      # live runner.  A single hop covers the common case; two hops cover nested
      # sub-agents where the immediate parent's runner is also stale but the root
      # is still healthy.
-+    if child_conv.host_id is not None and child_conv.provider_override is not None:
++    chosen = await asyncio.to_thread(_session_choosing_account, child_conv, conversation_store)
++    if chosen is child_conv:
 +        # A child on its own provider runs in its own runner, launched with that
 +        # provider; its host relaunches it rather than an ancestor adopting it.
 +        return None
++    # Ancestors above the one with its own account run on another account.
++    top_id = chosen.id if chosen is not None else child_conv.root_conversation_id
      candidate_ids: list[str] = []
      if child_conv.parent_conversation_id and child_conv.parent_conversation_id != child_conv.id:
          candidate_ids.append(child_conv.parent_conversation_id)
-@@ -9022,6 +9027,7 @@ async def _persist_native_terminal_failure(
+-    if (
+-        child_conv.root_conversation_id
+-        and child_conv.root_conversation_id != child_conv.id
+-        and child_conv.root_conversation_id not in candidate_ids
+-    ):
+-        candidate_ids.append(child_conv.root_conversation_id)
++    if top_id and top_id != child_conv.id and top_id not in candidate_ids:
++        candidate_ids.append(top_id)
+     if not candidate_ids:
+         return None
+ 
+@@ -9027,6 +9033,7 @@ async def _persist_native_terminal_failure(
          conv,
          error,
          runner_router,
@@ -1104,7 +1304,7 @@ index 59189e3be20a4e8bc32cf6408164209be82e4f82..9ffa2107aeccef0c18cc5e7390b026cc
      )
      return consumed.id
  
-@@ -9119,7 +9125,9 @@ async def _persist_host_launch_failure_turn(
+@@ -9124,7 +9131,9 @@ async def _persist_host_launch_failure_turn(
      )
      # A host-launched sub-agent that cannot start must wake its parent,
      # the same way a boot failure does — no-ops for top-level sessions.
@@ -1115,7 +1315,7 @@ index 59189e3be20a4e8bc32cf6408164209be82e4f82..9ffa2107aeccef0c18cc5e7390b026cc
      return consumed.id
  
  
-@@ -9128,6 +9136,7 @@ async def _forward_native_subagent_terminal_failure(
+@@ -9133,6 +9142,7 @@ async def _forward_native_subagent_terminal_failure(
      conv: Conversation,
      error: ErrorData,
      runner_router: RunnerRouter | None,
@@ -1123,7 +1323,7 @@ index 59189e3be20a4e8bc32cf6408164209be82e4f82..9ffa2107aeccef0c18cc5e7390b026cc
  ) -> None:
      """
      Wake the parent runner when a native sub-agent fails to boot its terminal.
-@@ -9155,6 +9164,7 @@ async def _forward_native_subagent_terminal_failure(
+@@ -9160,6 +9170,7 @@ async def _forward_native_subagent_terminal_failure(
      :param error: Boot error to relay to the parent as the turn result.
      :param runner_router: Router used to resolve the sub-agent's runner,
          or ``None`` (then the global client is used).
@@ -1131,7 +1331,7 @@ index 59189e3be20a4e8bc32cf6408164209be82e4f82..9ffa2107aeccef0c18cc5e7390b026cc
      :returns: None.
      """
      if conv.kind != "sub_agent" or _is_codex_native_subagent(conv):
-@@ -9170,6 +9180,12 @@ async def _forward_native_subagent_terminal_failure(
+@@ -9175,6 +9186,12 @@ async def _forward_native_subagent_terminal_failure(
          runner_router,
          forward_body,
      )
@@ -1144,13 +1344,13 @@ index 59189e3be20a4e8bc32cf6408164209be82e4f82..9ffa2107aeccef0c18cc5e7390b026cc
      try:
          _require_external_status_forward(session_id, "failed", runner_result)
      except OmnigentError as exc:
-@@ -10286,14 +10302,23 @@ async def _forward_event_to_runner(
+@@ -10291,14 +10308,23 @@ async def _forward_event_to_runner(
              # every one of them must be gateway-backed for the workspace router
              # to serve the pick; otherwise the built-in judge does.
              _auto_host = await _session_routing_host(conv, host_store)
 -            _auto_backed = _gateway_backed(_auto_host, _AUTO_ROUTING_HARNESSES)
 -            _auto_static = _static_table_backed(_auto_host, _AUTO_ROUTING_HARNESSES)
-+            _auto_account = await _runner_account(conv, conversation_store)
++            _auto_account = await asyncio.to_thread(_session_provider, conv, conversation_store)
 +            _auto_backed = _gateway_backed(
 +                _auto_host, _AUTO_ROUTING_HARNESSES, provider_override=_auto_account
 +            )
@@ -1171,21 +1371,20 @@ index 59189e3be20a4e8bc32cf6408164209be82e4f82..9ffa2107aeccef0c18cc5e7390b026cc
                  runner_client=runner_client,
                  gateway_backed=_auto_backed,
                  allow_static_fallback=_auto_static,
-@@ -10434,19 +10459,35 @@ async def _forward_event_to_runner(
+@@ -10439,19 +10465,34 @@ async def _forward_event_to_runner(
                  _child_host = await _session_routing_host(conv, host_store)
                  if _child_host is None and _parent_conv is not None:
                      _child_host = await _session_routing_host(_parent_conv, host_store)
 -                _child_backed = _gateway_backed(_child_host, _child_gateway_harnesses)
 -                _child_static = _static_table_backed(_child_host, _child_gateway_harnesses)
++                _child_account = await asyncio.to_thread(
++                    _session_provider, conv, conversation_store
++                )
 +                _child_backed = _gateway_backed(
-+                    _child_host,
-+                    _child_gateway_harnesses,
-+                    provider_override=conv.provider_override,
++                    _child_host, _child_gateway_harnesses, provider_override=_child_account
 +                )
 +                _child_static = _static_table_backed(
-+                    _child_host,
-+                    _child_gateway_harnesses,
-+                    provider_override=conv.provider_override,
++                    _child_host, _child_gateway_harnesses, provider_override=_child_account
 +                )
                  # Route against the PARENT's catalog: it enumerates the
                  # spawnable workers (claude_code/codex/pi) with full model
@@ -1210,7 +1409,7 @@ index 59189e3be20a4e8bc32cf6408164209be82e4f82..9ffa2107aeccef0c18cc5e7390b026cc
                      gateway_backed=_child_backed,
                      allow_static_fallback=_child_static,
                  )
-@@ -10493,8 +10534,12 @@ async def _forward_event_to_runner(
+@@ -10498,8 +10539,12 @@ async def _forward_event_to_runner(
                  # A turn cannot change harness, so only this session's own
                  # family has to be gateway-backed for the workspace router.
                  _turn_host = await _session_routing_host(conv, host_store)
@@ -1225,18 +1424,20 @@ index 59189e3be20a4e8bc32cf6408164209be82e4f82..9ffa2107aeccef0c18cc5e7390b026cc
                  # ``_or_decline``: a routing outage returns an error string
                  # rather than raising. Raised here it became a 500 on the
                  # events POST, so a router that was merely down cost the user
-@@ -11393,7 +11438,9 @@ async def _dispatch_session_event_to_runner_impl(
+@@ -11420,7 +11465,11 @@ async def _dispatch_session_event_to_runner_impl(
                  # the gateway the built-in judge routes off the pane's picker
                  # vocabulary, which is the only reachable candidate set anyway.
                  _native_backed = _gateway_backed(
 -                    await _session_routing_host(conv, host_store), (_harness or "",)
 +                    await _session_routing_host(conv, host_store),
 +                    (_harness or "",),
-+                    provider_override=conv.provider_override,
++                    provider_override=await asyncio.to_thread(
++                        _session_provider, conv, conversation_store
++                    ),
                  )
                  # ``_or_decline``: a routing outage must not 500 the message
                  # POST. The pane keeps its own model and the card says why.
-@@ -12567,6 +12614,8 @@ async def _relay_runner_stream_once(
+@@ -12594,6 +12643,8 @@ async def _relay_runner_stream_once(
      turn_last_item_id: str | None = None
      pending_subagent_return_id: str | None = None
      pending_subagent_return_status = "completed"
@@ -1245,7 +1446,7 @@ index 59189e3be20a4e8bc32cf6408164209be82e4f82..9ffa2107aeccef0c18cc5e7390b026cc
      failure_agent_name: str | None = None
      # Wall-clock time when the current turn's response.in_progress arrived,
      # used to compute per-turn latency in TurnEndEvent.
-@@ -12806,6 +12855,15 @@ async def _relay_runner_stream_once(
+@@ -12833,6 +12884,15 @@ async def _relay_runner_stream_once(
  
                      if evt_type == "session.status":
                          status = event.get("status", "")
@@ -1261,7 +1462,7 @@ index 59189e3be20a4e8bc32cf6408164209be82e4f82..9ffa2107aeccef0c18cc5e7390b026cc
                          if status in {"idle", "failed"} and pending_subagent_return_id is not None:
                              await record_subagent_activity(
                                  session_id,
-@@ -12952,6 +13010,7 @@ async def _relay_runner_stream_once(
+@@ -12979,6 +13039,7 @@ async def _relay_runner_stream_once(
                          _turn_first_token_s = None
                          _turn_tool_calls = 0
                          pending_subagent_return_id = None
@@ -1269,7 +1470,7 @@ index 59189e3be20a4e8bc32cf6408164209be82e4f82..9ffa2107aeccef0c18cc5e7390b026cc
                          resp_obj = event.get("response", {})
                          _rid = resp_obj.get("id")
                          if isinstance(_rid, str) and _rid:
-@@ -14444,25 +14503,104 @@ def _ungatewayed_native_harnesses(host: Host | None, harnesses: Sequence[str]) -
+@@ -14472,25 +14533,83 @@ def _ungatewayed_native_harnesses(host: Host | None, harnesses: Sequence[str]) -
      return not_gateway_backed(reported_gateway_inference(host), harnesses)
  
  
@@ -1331,27 +1532,6 @@ index 59189e3be20a4e8bc32cf6408164209be82e4f82..9ffa2107aeccef0c18cc5e7390b026cc
 +    )
 +
 +
-+async def _runner_account(
-+    conv: Conversation,
-+    conversation_store: ConversationStore,
-+) -> str | None:
-+    """The provider account an auto-harness session's runner was launched on.
-+
-+    An auto child has no harness family to inherit its parent's account by,
-+    yet it shares the parent's runner, where that account serves its families.
-+
-+    :param conv: The session row, top-level or child.
-+    :param conversation_store: Store used to read the parent row.
-+    :returns: The session's own provider, else its parent's, else ``None``.
-+    """
-+    if conv.provider_override is not None or conv.parent_conversation_id is None:
-+        return conv.provider_override
-+    parent = await asyncio.to_thread(
-+        conversation_store.get_conversation, conv.parent_conversation_id
-+    )
-+    return parent.provider_override if parent is not None else None
-+
-+
 +async def _own_runner_catalog(
 +    session_id: str,
 +    harness: str,
@@ -1378,12 +1558,17 @@ index 59189e3be20a4e8bc32cf6408164209be82e4f82..9ffa2107aeccef0c18cc5e7390b026cc
  def _oss_routing_available(caps: Any = None) -> bool:  # type: ignore[explicit-any]
      """Whether the built-in judge can answer for a harness off the gateway.
  
-@@ -14556,7 +14694,11 @@ async def _spawn_routing_backing(
+@@ -14580,11 +14699,16 @@ async def _spawn_routing_backing(
+     request: Request,
+     conv: Conversation,
+     harnesses: Sequence[str],
++    conversation_store: ConversationStore,
+ ) -> tuple[bool, bool]:
      """``(gateway_backed, allow_static_fallback)`` for a spawn, from a single host read."""
      host_store = getattr(request.app.state, "host_store", None)
      host = await _session_routing_host(conv, host_store)
 -    return _gateway_backed(host, harnesses), _static_table_backed(host, harnesses)
-+    account = conv.provider_override
++    account = await asyncio.to_thread(_session_provider, conv, conversation_store)
 +    return (
 +        _gateway_backed(host, harnesses, provider_override=account),
 +        _static_table_backed(host, harnesses, provider_override=account),
@@ -1391,7 +1576,7 @@ index 59189e3be20a4e8bc32cf6408164209be82e4f82..9ffa2107aeccef0c18cc5e7390b026cc
  
  
  def _harness_labels(harnesses: Sequence[str]) -> str:
-@@ -14809,6 +14951,10 @@ def _fixed_native_routing_harness(
+@@ -14837,6 +14961,10 @@ def _fixed_native_routing_harness(
      # A client-pinned model wins over the router, exactly as it does per turn.
      if body.model_override is not None:
          return None
@@ -1402,7 +1587,17 @@ index 59189e3be20a4e8bc32cf6408164209be82e4f82..9ffa2107aeccef0c18cc5e7390b026cc
      return harness if harness in AUTO_NATIVE_ROUTING_HARNESSES else None
  
  
-@@ -15583,7 +15729,15 @@ async def _create_session_from_existing_agent(
+@@ -14860,7 +14988,8 @@ def _spawn_pins_its_harness(
+         cannot resolve a sub-agent spec, so only the explicit pin is seen.
+     :returns: ``True`` when the child's harness is already chosen.
+     """
+-    if body.harness_override is not None:
++    # An account serves one CLI, so choosing one settles the CLI too.
++    if body.harness_override is not None or body.provider_override is not None:
+         return True
+     if not body.sub_agent_name:
+         return False
+@@ -15611,7 +15740,15 @@ async def _create_session_from_existing_agent(
      _native_routed_model: str | None = None
      _native_routing_verdict: dict[str, Any] | None = None
      _native_routing_error: str | None = None
@@ -1419,7 +1614,24 @@ index 59189e3be20a4e8bc32cf6408164209be82e4f82..9ffa2107aeccef0c18cc5e7390b026cc
          (
              _routed_agent_name,
              _native_routed_model,
-@@ -15997,7 +16151,9 @@ async def _create_session_from_existing_agent(
+@@ -15943,16 +16080,6 @@ async def _create_session_from_existing_agent(
+     )
+     if provider_override is not None:
+         _require_host_chooses_provider(request, body.host_id)
+-    if provider_override is None and _parent_for_routing is not None:
+-        # A sub-agent in the parent's family runs on the parent's account.
+-        _parent = _parent_for_routing
+-        provider_override = await asyncio.to_thread(
+-            lambda: _inherited_provider_override(
+-                _parent,
+-                child_harness=selected_harness,
+-                child_host_id=body.host_id,
+-            )
+-        )
+ 
+     inference_snapshot = None
+     from omnigent.server.runtime_compatibility import (
+@@ -16018,7 +16145,9 @@ async def _create_session_from_existing_agent(
          if continuation is not None and has_level_cap(continuation.labels)
          else None
      )
@@ -1430,8 +1642,95 @@ index 59189e3be20a4e8bc32cf6408164209be82e4f82..9ffa2107aeccef0c18cc5e7390b026cc
          inherited_runner_id = parent_runner_id
  
      registry_labels: dict[str, str] = {}
+@@ -17110,6 +17239,7 @@ async def _create_session_from_existing_agent(
+         request=request,
+         # So the creator reads back the mute they created the session with.
+         viewer_id=user_id,
++        parent=_parent_for_routing,
+     )
+     return response, conv, body
+ 
+@@ -18847,6 +18977,7 @@ async def _get_session_snapshot(
+     request: Request | None = None,
+     include_usage: bool = True,
+     agent: Agent | None = None,
++    parent: Conversation | None = None,
+ ) -> SessionResponse:
+     """
+     Read a full session snapshot from the store.
+@@ -18895,6 +19026,7 @@ async def _get_session_snapshot(
+     :param agent: The already-fetched bound agent row to reuse, skipping the
+         ``agent_store.get`` read here and in the harness resolutions below.
+         ``None`` reads it here as before.
++    :param parent: The session's already-fetched parent row, to save reading it.
+     :returns: The fully populated :class:`SessionResponse`.
+     :raises OmnigentError: 404 if no session exists, 500 if the
+         underlying conversation has no agent binding
+@@ -19243,6 +19375,10 @@ async def _get_session_snapshot(
+         response.labels["omnigent.codex_native.side_chat_resume"] = (
+             "true" if supported else "false"
+         )
++    if conv.parent_conversation_id is not None and response.provider_override is None:
++        response.provider_override = await asyncio.to_thread(
++            _session_provider, conv, conv_store, parent=parent
++        )
+     response.inference_configured = inference_configured
+     response.inference_error = inference_error
+     response.usage_included = include_usage
+diff --git a/omnigent/server/routes/hosts.py b/omnigent/server/routes/hosts.py
+index d868477e680cbf993bbf033dd89bb610ba9dc2d4..f334cf708b0c275d00b9281bc26895f53a7d46b6 100644
+--- a/omnigent/server/routes/hosts.py
++++ b/omnigent/server/routes/hosts.py
+@@ -1689,7 +1689,7 @@ def create_hosts_router(
+                     else ()
+                 ),
+                 session_env_handoff_id=body.session_env_handoff_id,
+-                provider=target.conv.provider_override,
++                provider=target.provider,
+             )
+         )
+         try:
+diff --git a/omnigent/server/routes/sessions/routes_core.py b/omnigent/server/routes/sessions/routes_core.py
+index 440a233ea8449b7841cea466f6f844c87b7a7f5b..237d5580cac0a2bada98c7f416926160b435f1af 100644
+--- a/omnigent/server/routes/sessions/routes_core.py
++++ b/omnigent/server/routes/sessions/routes_core.py
+@@ -269,6 +269,7 @@ from omnigent.server.routes._sessions.helpers import (
+     _same_provider_family,
+     _scope_muted_label_seed,
+     _session_change_runner_resolvable,
++    _session_provider,
+     _session_status_cache,
+     _session_status_from_cache,
+     _set_read_state,
+@@ -2106,7 +2107,7 @@ def register_core_routes(
+                 ),
+                 # The session had no runner bound, so nothing is superseded.
+                 superseded_runner_ids=(),
+-                provider=target.conv.provider_override,
++                provider=target.provider,
+             )
+         )
+         launch_timeout_s = resolve_launch_timeout_s()
+@@ -7509,6 +7510,17 @@ def register_core_routes(
+             await drop_unused_copy()
+             raise
+ 
++        if copy_model_settings and source.parent_conversation_id and not body.side_chat:
++            # The fork is top-level, so it keeps what the sub-agent took from its parent.
++            provider = await asyncio.to_thread(_session_provider, source, conversation_store)
++            if provider != new_conv.provider_override:
++                new_conv = (
++                    await asyncio.to_thread(
++                        conversation_store.set_provider_override, new_conv.id, provider
++                    )
++                    or new_conv
++                )
++
+         try:
+             await record_profile(request, new_conv.id, sandbox_profile, conversation_store)
+         except Exception:
 diff --git a/omnigent/server/routes/sessions/routes_events.py b/omnigent/server/routes/sessions/routes_events.py
-index a629ff737435bfbec4f9e23fc04b5b73ac8b0a47..d710437310d722eec48e4dbc7ae3567a67843b21 100644
+index 7b80a735004f228c64c8fec4f7c60e3a71674ff0..fa58d935d55668acfdc369d2b6ce915e346d3023 100644
 --- a/omnigent/server/routes/sessions/routes_events.py
 +++ b/omnigent/server/routes/sessions/routes_events.py
 @@ -129,6 +129,11 @@ from omnigent.server.background_session_titles import (
@@ -1446,7 +1745,15 @@ index a629ff737435bfbec4f9e23fc04b5b73ac8b0a47..d710437310d722eec48e4dbc7ae3567a
  from omnigent.server.failed_status_diagnostics import (
      bound_runner_connection,
      failed_status_intake_attributes,
-@@ -3283,6 +3288,14 @@ def register_events_routes(
+@@ -291,6 +296,7 @@ from omnigent.server.routes._sessions.helpers import (
+     _resolve_harness,
+     _response_agent_name_from_store,
+     _RunnerForwardResult,
++    _session_choosing_account,
+     _session_status_from_cache,
+     _set_background_tasks,
+     _set_background_work_running,
+@@ -3288,6 +3294,14 @@ def register_events_routes(
                      "Couldn't confirm the session's runner stopped; no replacement was created.",
                      code=ErrorCode.RUNNER_UNAVAILABLE,
                  )
@@ -1461,7 +1768,7 @@ index a629ff737435bfbec4f9e23fc04b5b73ac8b0a47..d710437310d722eec48e4dbc7ae3567a
              if not stop_delivered:
                  # False-success backstop. The stop reached NO live runner
                  # (``_stop_session_via_runner`` returned False, so there was
-@@ -4089,6 +4102,23 @@ def register_events_routes(
+@@ -4100,6 +4114,23 @@ def register_events_routes(
                  runner_router,
                  forward_body,
              )
@@ -1485,11 +1792,53 @@ index a629ff737435bfbec4f9e23fc04b5b73ac8b0a47..d710437310d722eec48e4dbc7ae3567a
              if (
                  conv.kind == "sub_agent"
                  and status in {"idle", "failed"}
+@@ -4921,6 +4952,17 @@ def register_events_routes(
+             _runner_needs_session_init = runner_client is not None and (
+                 conv.kind != "sub_agent" or await native_terminal(conv)
+             )
++        if runner_client is None and conv.kind == "sub_agent" and conv.host_id is None:
++            chosen = await asyncio.to_thread(_session_choosing_account, conv, conversation_store)
++            if chosen is not None and chosen.parent_conversation_id is not None:
++                # Only that session's host launch can start a runner on its account.
++                raise OmnigentError(
++                    f"This sub-agent runs on account {chosen.provider_override!r} with "
++                    f"{title_without_closed_marker(chosen.title, conversation_id=chosen.id)!r}, "
++                    "whose runner is not running. Send that session a message to start it, "
++                    "then try again.",
++                    code=ErrorCode.RUNNER_UNAVAILABLE,
++                )
+         if runner_client is None:
+             # A native terminal-session message must NOT be silently dropped
+             # when no runner is reachable. Persist a definitive runner failure
+diff --git a/omnigent/server/routes/sessions/routes_hooks.py b/omnigent/server/routes/sessions/routes_hooks.py
+index 6867f24ff076c72d23edf4e83a45dc52c04bb669..188401693a69ee30234bdd8c0121340dc601775e 100644
+--- a/omnigent/server/routes/sessions/routes_hooks.py
++++ b/omnigent/server/routes/sessions/routes_hooks.py
+@@ -2493,7 +2493,7 @@ def register_hooks_routes(
+             AUTO_NATIVE_ROUTING_HARNESSES if cross_harness else (route_request.harness,)
+         )
+         gateway_backed, allow_static_fallback = await _spawn_routing_backing(
+-            request, conv, _spawn_harnesses
++            request, conv, _spawn_harnesses, conversation_store
+         )
+         # Offer the live catalog: the static table lags model generations, and
+         # a pick the workspace serves must not look unservable and get
+@@ -2609,7 +2609,9 @@ def register_hooks_routes(
+         # A create off the Unity Gateway now succeeds (the built-in judge answers),
+         # so this hook must make the same choice the composer path does.
+         turn_gateway_backed, turn_static_backed = (
+-            await _spawn_routing_backing(request, conv, (route_request.harness,))
++            await _spawn_routing_backing(
++                request, conv, (route_request.harness,), conversation_store
++            )
+             if conv is not None
+             else (True, True)
+         )
 diff --git a/omnigent/server/schemas.py b/omnigent/server/schemas.py
-index 3d25785e41dd20baac5d244c2065255c2635caf5..6e6586019527f5564f07915f634d1c7ba4a40587 100644
+index 6eb4a431180441b586155edcec96eec367b9104c..80248dc0c7b08ca55b9f32fcd8b04dccb7ccafa7 100644
 --- a/omnigent/server/schemas.py
 +++ b/omnigent/server/schemas.py
-@@ -1912,7 +1912,8 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
+@@ -1916,7 +1916,8 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
          for the session's harness family when launching the runner, and a
          missing login fails the launch. ``None`` uses the family default.
          Create-time only; host-bound sessions only. Sub-agents inherit it
@@ -1572,7 +1921,7 @@ index 70d9853effe87068e922795042364f0c4200b75f..3061be29e76539d1ca1dd949c8e2de4d
 -        return json.dumps(catalog_for_spec(self._spec))
 +        return json.dumps(list_models_payload(self._spec))
 diff --git a/omnigent/tools/builtins/spawn.py b/omnigent/tools/builtins/spawn.py
-index b69edf7281e42d85b4c30de67ec11c7cc0ea00df..7f74227287f4b4a4329f27064eec4c5d719d2c76 100644
+index b69edf7281e42d85b4c30de67ec11c7cc0ea00df..a616b5e5fd354cd2e4207680744c27df51f68f92 100644
 --- a/omnigent/tools/builtins/spawn.py
 +++ b/omnigent/tools/builtins/spawn.py
 @@ -963,6 +963,8 @@ class SysSessionCreateTool(Tool):
@@ -1584,7 +1933,7 @@ index b69edf7281e42d85b4c30de67ec11c7cc0ea00df..7f74227287f4b4a4329f27064eec4c5d
  
      Returns a handle ``{conversation_id, agent_id, title, status}``, plus
      ``project_id`` and ``project_name`` for an independent session. The session runs
-@@ -1205,6 +1207,23 @@ class SysSessionCreateTool(Tool):
+@@ -1205,6 +1207,24 @@ class SysSessionCreateTool(Tool):
                                  "with the workflow skill."
                              ),
                          },
@@ -1600,19 +1949,254 @@ index b69edf7281e42d85b4c30de67ec11c7cc0ea00df..7f74227287f4b4a4329f27064eec4c5d
 +                                "sys_list_models lists the names under "
 +                                "'host_providers'; the provider must serve "
 +                                "the child agent's CLI. Only valid with "
-+                                "'agent_id'. A child on an account other "
-+                                "than yours runs in its own runner; it "
-+                                "reports to you like any other child."
++                                "'agent_id'. A child with a chosen account "
++                                "runs in its own runner and keeps that "
++                                "account when you switch; it reports to you "
++                                "like any other child."
 +                            ),
 +                        },
                      },
                      # Only the always-optional fields are listed in
                      # ``required`` (none): the agent_id-vs-config_path
+diff --git a/tests/host/test_session_account_launch.py b/tests/host/test_session_account_launch.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b807e28d9e2ab33fe0031db9b7162464a7440b52
+--- /dev/null
++++ b/tests/host/test_session_account_launch.py
+@@ -0,0 +1,228 @@
++"""A runner launched for a chosen account gets that account and nothing of another's.
++
++The launch frame is the one a child session created with ``provider`` produces, so
++this follows the choice from the host's launch to the files Claude and Codex read.
++"""
++
++from __future__ import annotations
++
++import json
++import os
++import subprocess
++import tomllib
++from pathlib import Path
++from unittest.mock import Mock, patch
++
++import pytest
++import yaml
++
++from omnigent.host.connect import HostProcess
++from omnigent.host.frames import (
++    HARNESS_NOT_CONFIGURED_ERROR_CODE,
++    HostLaunchRunnerFrame,
++    HostLaunchRunnerResultFrame,
++)
++from omnigent.onboarding.provider_config import SESSION_PROVIDER_ENV
++from tests._helpers.providers import isolate_provider_resolution
++from tests.harnesses.codex_native.app_server._support import (
++    _disable_codex_startup_rpc,
++    _set_codex_version,
++    _test_app_server,
++)
++from tests.host.test_connect import _cleanup_host, _make_host_process
++from tests.runner.test_app_claude_native_launch_args import (
++    _auto_create_claude_terminal_for_test,
++    _launch_claude_with,
++    bridge_dir,  # noqa: F401 - fixture
++)
++
++_TOKEN = "sk-ant-oat01-fake-account-token"
++
++
++def _login_dir(directory: Path, name: str) -> Path:
++    """Write a fake Claude and Codex login directory whose every file names *name*."""
++    directory.mkdir(parents=True)
++    (directory / ".credentials.json").write_text(
++        json.dumps({"claudeAiOauth": {"accessToken": name, "refreshToken": name}})
++    )
++    (directory / "settings.json").write_text(json.dumps({"model": name}))
++    (directory / ".claude.json").write_text(
++        json.dumps({"mcpServers": {f"{name}-mcp": {"command": name}}})
++    )
++    (directory / "auth.json").write_text(json.dumps({"tokens": {"access_token": name}}))
++    (directory / "config.toml").write_text(f'[mcp_servers.{name}-mcp]\ncommand = "{name}"\n')
++    return directory
++
++
++@pytest.fixture
++def accounts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Path]:
++    """Configure a host whose defaults are the parent's accounts."""
++    config_home = isolate_provider_resolution(monkeypatch, tmp_path / "config")
++    monkeypatch.delenv(SESSION_PROVIDER_ENV, raising=False)
++    monkeypatch.setenv("HOME", str(tmp_path / "home"))
++    monkeypatch.setattr("omnigent.onboarding.secrets.load_secret", {"claude-token": _TOKEN}.get)
++    directories = {
++        name: _login_dir(tmp_path / name, name)
++        for name in ("claude-parent", "claude-child", "codex-parent", "codex-child")
++    }
++    providers = {
++        name: {
++            "kind": "subscription",
++            "cli": name.partition("-")[0],
++            "config_dir": str(directory),
++            "default": name.endswith("-parent"),
++        }
++        for name, directory in directories.items()
++    }
++    providers["claude-token"] = {
++        "kind": "subscription",
++        "cli": "claude",
++        "token_ref": "keychain:claude-token",
++    }
++    (config_home / "config.yaml").write_text(yaml.safe_dump({"providers": providers}))
++    # The host itself was started from a shell on the parent's accounts.
++    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(directories["claude-parent"]))
++    monkeypatch.setenv("CODEX_HOME", str(directories["codex-parent"]))
++    monkeypatch.setattr("omnigent.host.connect.harness_is_configured", lambda _harness: True)
++    return directories
++
++
++async def _launch(
++    tmp_path: Path, provider: str, harness: str
++) -> tuple[HostLaunchRunnerResultFrame, dict[str, str] | None]:
++    """Launch a runner for *provider*; return the result and the runner's environment."""
++    workspace = tmp_path / "workspace"
++    workspace.mkdir()
++    host: HostProcess = _make_host_process()
++    popen = subprocess.Popen
++    spawned: list[dict[str, str]] = []
++
++    def _spawn(_args: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
++        env = kwargs.get("env")
++        # The host starts helpers through the same call.
++        if isinstance(env, dict) and "OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN" in env:
++            spawned.append(env)
++        return popen(["sleep", "10"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++
++    frame = HostLaunchRunnerFrame(
++        request_id="req",
++        binding_token="token",
++        workspace=str(workspace),
++        session_id="conv_child",
++        harness=harness,
++        provider=provider,
++    )
++    try:
++        with patch("omnigent.host.connect.subprocess.Popen", side_effect=_spawn):
++            result = await host._handle_launch(frame)
++    finally:
++        _cleanup_host(host)
++    return result, spawned[0] if spawned else None
++
++
++def _become_runner(monkeypatch: pytest.MonkeyPatch, env: dict[str, str]) -> None:
++    """Give this process the account variables the spawned runner would see."""
++    for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", SESSION_PROVIDER_ENV):
++        if name in env:
++            monkeypatch.setenv(name, env[name])
++        else:
++            monkeypatch.delenv(name, raising=False)
++
++
++async def test_claude_child_on_another_account_uses_its_login_settings_and_mcp_servers(
++    accounts: dict[str, Path],
++    bridge_dir: Path,  # noqa: F811
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++) -> None:
++    from omnigent.claude_paths import claude_config_dir
++    from omnigent.harnesses.claude_native.bridge import claude_global_config_path
++    from omnigent.harnesses.claude_native.main import resolve_native_claude_config
++    from omnigent.onboarding.provider_config import load_config
++    from omnigent.runner.resource_registry import SessionResourceRegistry
++
++    config = load_config()
++    result, runner_env = await _launch(tmp_path, "claude-child", "claude-native")
++    assert result.status == "launched", result.error
++    assert runner_env is not None
++    _become_runner(monkeypatch, runner_env)
++    registry = Mock(spec=SessionResourceRegistry)
++    registry.launch_required_terminal.side_effect = RuntimeError("stop before Claude")
++    # The launch helper below empties the config file's other readers.
++    for module in ("provider_config", "subscription_accounts"):
++        monkeypatch.setattr(f"omnigent.onboarding.{module}.load_config", lambda: config)
++
++    _launch_claude_with(monkeypatch, launch_config=resolve_native_claude_config(spec=None))
++    with pytest.raises(RuntimeError, match="stop before Claude"):
++        await _auto_create_claude_terminal_for_test(
++            monkeypatch,
++            session_id="conv_child",
++            workspace=bridge_dir,
++            registry=registry,
++        )
++
++    launched = registry.launch_required_terminal.call_args
++    spec = next(v for v in (*launched.args, *launched.kwargs.values()) if hasattr(v, "env_unset"))
++    pane_env = {k: v for k, v in {**os.environ, **spec.env}.items() if k not in spec.env_unset}
++    login_dir = Path(pane_env["CLAUDE_CONFIG_DIR"])
++    assert login_dir == claude_config_dir() == accounts["claude-child"]
++    assert json.loads((login_dir / "settings.json").read_text())["model"] == "claude-child"
++    # Claude reads its user-level MCP servers from this file.
++    global_config = json.loads(claude_global_config_path(bridge_dir, pane_env).read_text())
++    assert set(global_config["mcpServers"]) == {"claude-child-mcp"}
++    launch_text = " ".join([spec.command, *spec.args])
++    assert "--strict-mcp-config" not in launch_text
++    assert "--setting-sources" not in launch_text
++    assert "claude-parent" not in launch_text + json.dumps(spec.env)
++
++
++async def test_codex_child_on_another_account_uses_its_login_and_mcp_servers(
++    accounts: dict[str, Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
++) -> None:
++    result, runner_env = await _launch(tmp_path, "codex-child", "codex-native")
++    assert result.status == "launched", result.error
++    assert runner_env is not None
++    _become_runner(monkeypatch, runner_env)
++    _disable_codex_startup_rpc(monkeypatch)
++    _set_codex_version(monkeypatch, (0, 129, 0))
++    codex_home = tmp_path / "private-codex-home"
++    server = _test_app_server(tmp_path, codex_home, tmp_path / "bridge", tmp_path / "workspace")
++
++    await server.start()
++    try:
++        assert (codex_home / "auth.json").resolve() == accounts["codex-child"] / "auth.json"
++        assert (codex_home / ".credentials.json").samefile(
++            accounts["codex-child"] / ".credentials.json"
++        )
++        config = (codex_home / "config.toml").read_text()
++        servers = set(tomllib.loads(config)["mcp_servers"])
++        assert "codex-child-mcp" in servers
++        assert "codex-parent" not in config
++    finally:
++        await server.close()
++
++
++async def test_a_chosen_account_that_cannot_run_never_starts_a_runner(
++    accounts: dict[str, Path], tmp_path: Path
++) -> None:
++    """The host has a working default, and must not use it instead."""
++    (accounts["claude-child"] / ".credentials.json").unlink()
++
++    result, runner_env = await _launch(tmp_path, "claude-child", "claude-native")
++
++    assert (result.status, result.error_code) == ("failed", HARNESS_NOT_CONFIGURED_ERROR_CODE)
++    assert "'claude-child' is not logged in" in str(result.error)
++    assert runner_env is None
++
++
++async def test_a_token_account_is_named_to_the_runner_but_its_token_is_not(
++    accounts: dict[str, Path], tmp_path: Path
++) -> None:
++    """Every process the runner starts inherits its environment."""
++    result, runner_env = await _launch(tmp_path, "claude-token", "claude-native")
++
++    assert result.status == "launched", result.error
++    assert runner_env is not None
++    assert runner_env[SESSION_PROVIDER_ENV] == "claude-token"
++    assert "CLAUDE_CODE_OAUTH_TOKEN" not in runner_env
++    assert _TOKEN not in runner_env.values()
 diff --git a/tests/onboarding/test_subscription_accounts.py b/tests/onboarding/test_subscription_accounts.py
-index 0bd69acb57231819211792faa414338542c73703..b411c80ad484641be46617b374a321f396f844da 100644
+index 6c4178466b1474b2fb7d42b06547d44743416ddb..e649e12fb12f14a3930e8b6147b820f84ae00ffa 100644
 --- a/tests/onboarding/test_subscription_accounts.py
 +++ b/tests/onboarding/test_subscription_accounts.py
-@@ -23,6 +23,7 @@ from omnigent.onboarding.subscription_accounts import (
+@@ -25,6 +25,7 @@ from omnigent.onboarding.subscription_accounts import (
      apply_default_account_env,
      claude_account_env,
      default_accounts_env,
@@ -1620,7 +2204,15 @@ index 0bd69acb57231819211792faa414338542c73703..b411c80ad484641be46617b374a321f3
      provider_choices,
      require_session_account_dir,
      require_subscription_dir_active,
-@@ -464,6 +465,66 @@ def test_provider_choices_list_family_providers_without_secrets(tmp_path: Path)
+@@ -625,6 +626,7 @@ def test_one_unusable_account_does_not_hide_the_others(
+ 
+     assert (rows["max1"]["ready"], rows["max2"]["ready"]) == (True, False)
+     assert rows["max2"]["switch_group"] is None
++    assert {row["name"] for row in host_provider_summary(config)} >= {"max1", "max2", "codex_b"}
+ 
+ 
+ def test_provider_label_leaves_out_credentials_in_the_base_url() -> None:
+@@ -685,6 +687,33 @@ def test_provider_choices_list_family_providers_without_secrets(tmp_path: Path)
      assert provider_choices(_session_config(tmp_path), "cursor") == []
  
  
@@ -1649,39 +2241,6 @@ index 0bd69acb57231819211792faa414338542c73703..b411c80ad484641be46617b374a321f3
 +    monkeypatch.setenv(SESSION_PROVIDER_ENV, "dbx")
 +    dbx = next(row for row in host_provider_summary(config) if row["name"] == "dbx")
 +    assert dbx["default_for"] == ["claude", "codex"]
-+
-+
-+@pytest.mark.parametrize(
-+    "session_provider,provider,own_runner",
-+    [
-+        (None, "max1", False),
-+        (None, "max2", True),
-+        (None, "codex_b", False),
-+        # Databricks serves both families, so the runner must use it for both.
-+        (None, "dbx", True),
-+        ("dbx", "dbx", False),
-+        ("dbx", "max1", True),
-+        ("dbx", "codex_b", True),
-+    ],
-+)
-+def test_child_account_shares_the_runner_only_on_the_runners_account(
-+    config_home: Path,
-+    monkeypatch: pytest.MonkeyPatch,
-+    tmp_path: Path,
-+    session_provider: str | None,
-+    provider: str,
-+    own_runner: bool,
-+) -> None:
-+    from omnigent.runner.child_account import choose_child_account
-+
-+    _write_config(config_home, _session_config(tmp_path))
-+    for login in ("m1", "m2"):
-+        _write_claude_login(tmp_path / login)
-+    _write_codex_login(tmp_path / "cb")
-+    if session_provider is not None:
-+        monkeypatch.setenv(SESSION_PROVIDER_ENV, session_provider)
-+
-+    assert choose_child_account(provider).own_runner is own_runner
 +
 +
  def test_host_launch_env_uses_defaults_or_the_session_choice(
@@ -1782,7 +2341,7 @@ index b948f60fedc5f45c65057242c2def88f472f7286..b340e936ffb6863892602a65f4c3e8e4
  async def test_retained_result_is_delivered_when_parent_inbox_is_created(
      _clean_subagent_registry: None,
 diff --git a/tests/runner/test_runner_dispatch.py b/tests/runner/test_runner_dispatch.py
-index 585b8a6dca50f1e8161107f1a8dcd1a9cf59bac7..85e01148658cb728bd8b4831972114992df3892f 100644
+index 585b8a6dca50f1e8161107f1a8dcd1a9cf59bac7..67516bed5f1ccc81981d4cb50b770a7f2b7ef0f5 100644
 --- a/tests/runner/test_runner_dispatch.py
 +++ b/tests/runner/test_runner_dispatch.py
 @@ -6484,7 +6484,14 @@ async def test_sys_list_models_dispatches_locally_with_static_provider(
@@ -1811,7 +2370,7 @@ index 585b8a6dca50f1e8161107f1a8dcd1a9cf59bac7..85e01148658cb728bd8b483197211499
      handle = json.loads(output)
      assert handle["conversation_id"] == "conv_child", output
      if failure is not None:
-@@ -10619,6 +10629,218 @@ async def test_sys_session_create_config_not_found(tmp_path: Path) -> None:
+@@ -10619,6 +10629,209 @@ async def test_sys_session_create_config_not_found(tmp_path: Path) -> None:
      assert info["config_path"] == "nope.yaml"
  
  
@@ -1895,18 +2454,20 @@ index 585b8a6dca50f1e8161107f1a8dcd1a9cf59bac7..85e01148658cb728bd8b483197211499
 +
 +
 +@pytest.mark.asyncio
-+async def test_sys_session_create_on_another_account_gets_its_own_runner(
-+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
++@pytest.mark.parametrize("provider", ["max2", "max1"], ids=["another", "the-runners-own"])
++async def test_sys_session_create_on_a_chosen_account_gets_its_own_runner(
++    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str
 +) -> None:
 +    """
-+    A provider other than the runner's account creates the child on the
-+    parent's host and workspace with ``provider_override`` (so the host launches
-+    it a runner on that account), and only then posts the first message.
++    A chosen provider creates the child on the parent's host and workspace with
++    ``provider_override`` (so the host launches it a runner on that account), and
++    only then posts the first message. The runner's own account is no exception:
++    the choice must reach the server to be checked and to outlive a switch.
 +    """
 +    _child_account_host(monkeypatch, tmp_path)
 +
 +    result, requests = await _create_child_on_provider(
-+        {"agent_id": "ag_x", "provider": "max2", "message": "start"}
++        {"agent_id": "ag_x", "provider": provider, "message": "start"}
 +    )
 +
 +    creates = [body for method, path, body in requests if path == "/v1/sessions"]
@@ -1916,7 +2477,7 @@ index 585b8a6dca50f1e8161107f1a8dcd1a9cf59bac7..85e01148658cb728bd8b483197211499
 +            "parent_session_id": "conv_caller",
 +            "host_id": "host_1",
 +            "workspace": "/repo",
-+            "provider_override": "max2",
++            "provider_override": provider,
 +        }
 +    ]
 +    # The first message goes out after the create, through the by-id send path.
@@ -1925,30 +2486,8 @@ index 585b8a6dca50f1e8161107f1a8dcd1a9cf59bac7..85e01148658cb728bd8b483197211499
 +        ("POST", "/v1/sessions")
 +    )
 +    assert result["conversation_id"] == "conv_child"
-+    assert result["provider"] == "max2"
++    assert result["provider"] == provider
 +    assert "wakes you" in result["note"]
-+
-+
-+@pytest.mark.asyncio
-+async def test_sys_session_create_on_the_runners_account_stays_colocated(
-+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-+) -> None:
-+    """The account this runner already uses for the family keeps the child on it."""
-+    _child_account_host(monkeypatch, tmp_path)
-+
-+    result, requests = await _create_child_on_provider(
-+        {"agent_id": "ag_x", "provider": "max1", "message": "start"}
-+    )
-+
-+    creates = [body for method, path, body in requests if path == "/v1/sessions"]
-+    assert creates == [{"agent_id": "ag_x", "parent_session_id": "conv_caller"}]
-+    # The first message goes out after the create, through the by-id send path.
-+    calls = [request[:2] for request in requests]
-+    assert calls.index(("POST", "/v1/sessions/conv_child/events")) > calls.index(
-+        ("POST", "/v1/sessions")
-+    )
-+    assert result["provider"] == "max1"
-+    assert "note" not in result
 +
 +
 +@pytest.mark.asyncio
@@ -1980,17 +2519,28 @@ index 585b8a6dca50f1e8161107f1a8dcd1a9cf59bac7..85e01148658cb728bd8b483197211499
 +
 +
 +@pytest.mark.asyncio
-+async def test_sys_session_create_reports_a_provider_not_signed_in(
-+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
++@pytest.mark.parametrize(
++    "settings,message",
++    [(None, "claude auth login"), ({"apiKeyHelper": "print-key"}, "sets apiKeyHelper")],
++    ids=["not-signed-in", "replaced-by-settings"],
++)
++async def test_sys_session_create_reports_a_provider_that_is_not_ready(
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++    settings: dict[str, str] | None,
++    message: str,
 +) -> None:
-+    """A subscription without a login fails with the command that signs it in."""
++    """The parent learns how to fix the account before any child exists."""
 +    _child_account_host(monkeypatch, tmp_path)
-+    (tmp_path / "m2" / ".credentials.json").unlink()
++    if settings is None:
++        (tmp_path / "m2" / ".credentials.json").unlink()
++    else:
++        (tmp_path / "m2" / "settings.json").write_text(json.dumps(settings))
 +
 +    result, requests = await _create_child_on_provider({"agent_id": "ag_x", "provider": "max2"})
 +
 +    assert result["error"] == "provider_not_ready"
-+    assert "claude auth login" in result["message"]
++    assert message in result["message"]
 +    assert requests == []
 +
 +
@@ -2031,7 +2581,7 @@ index 585b8a6dca50f1e8161107f1a8dcd1a9cf59bac7..85e01148658cb728bd8b483197211499
  async def test_sys_session_get_info_defaults_to_caller_session() -> None:
      """
 diff --git a/tests/server/integration/test_routing_integration.py b/tests/server/integration/test_routing_integration.py
-index b11665d7befe70b8318e869bfa0241f50000ee33..d239698275665a8b418a9e5e798920e224108834 100644
+index b11665d7befe70b8318e869bfa0241f50000ee33..3c86c27bd05b6639f621000334c97c8be90bfb0f 100644
 --- a/tests/server/integration/test_routing_integration.py
 +++ b/tests/server/integration/test_routing_integration.py
 @@ -1539,6 +1539,7 @@ async def _dispatch_native_turn(
@@ -2060,7 +2610,7 @@ index b11665d7befe70b8318e869bfa0241f50000ee33..d239698275665a8b418a9e5e798920e2
          routing_client=routing_client
          if routing_client is not None
          else FakeRoutingClient(
-@@ -2519,3 +2522,256 @@ async def test_the_route_turn_hook_declines_the_static_table_off_gateway(
+@@ -2519,3 +2522,292 @@ async def test_the_route_turn_hook_declines_the_static_table_off_gateway(
      assert refreshed is not None
      assert refreshed.model_override is None, refreshed.model_override
      assert not refreshed.labels.get(ROUTING_DECISION_LABEL_KEY)
@@ -2162,6 +2712,8 @@ index b11665d7befe70b8318e869bfa0241f50000ee33..d239698275665a8b418a9e5e798920e2
 +    )
 +    if parent_account is not None:
 +        conv_store.set_provider_override(parent_id, parent_account)
++    # Only a host-bound child can choose an account of its own.
++    conv_store.set_host_id(child.id, "a" * 32, "/work")
 +    conv_store.set_provider_override(child.id, _ACCOUNT)
 +    child = conv_store.update_conversation(child.id, model_override=LLM_PICKED_MODEL)
 +    assert child is not None and child.provider_override == _ACCOUNT
@@ -2224,6 +2776,8 @@ index b11665d7befe70b8318e869bfa0241f50000ee33..d239698275665a8b418a9e5e798920e2
 +    )
 +    assert child.harness_override == "auto"
 +    ids = {"parent": parent_id, "child": child.id}
++    if account_holder == "child":
++        conv_store.set_host_id(child.id, "a" * 32, "/work")
 +    conv_store.set_provider_override(ids[account_holder], _ACCOUNT)
 +    child = conv_store.get_conversation(child.id)
 +    assert child is not None
@@ -2254,13 +2808,45 @@ index b11665d7befe70b8318e869bfa0241f50000ee33..d239698275665a8b418a9e5e798920e2
 +    assert (refreshed.harness_override, refreshed.model_override) == ("claude-sdk", _ACCOUNT_PICK)
 +
 +
++async def test_a_child_on_a_chosen_account_keeps_its_harness_under_an_auto_parent(
++    client: httpx.AsyncClient,
++    db_uri: str,
++) -> None:
++    """An account serves one CLI, so the router may not move the child to another."""
++    parent_id, sibling, conv_store = await _auto_parent_and_child(
++        client,
++        db_uri,
++        agent_name="routing-account-under-auto",
++        cost_control="on",
++        subagent_routing="on",
++    )
++    # Choosing a provider needs a connected host, which is not under test.
++    with patch.object(
++        orchestration_module, "_validated_provider_override", lambda value, *_a, **_k: value
++    ):
++        created = await client.post(
++            "/v1/sessions",
++            json={
++                "agent_id": sibling.agent_id,
++                "parent_session_id": parent_id,
++                "provider_override": _ACCOUNT,
++            },
++        )
++    assert created.status_code == 201, created.text
++    child = conv_store.get_conversation(created.json()["id"])
++    assert child is not None
++    assert (sibling.harness_override, child.harness_override) == ("auto", None)
++
++
 +async def test_a_native_child_pane_on_a_chosen_account_is_routed_by_the_judge(
 +    client: httpx.AsyncClient,
 +    db_uri: str,
 +) -> None:
 +    """A pane on an account is offered its own vocabulary, by the judge."""
 +    child, conv_store = await _native_child(client, db_uri, agent_name="routing-account-pane")
-+    conv_store.set_provider_override(child.id, _ACCOUNT)
++    # The pane shares its parent's runner, so it runs on the parent's account.
++    assert child.parent_conversation_id is not None
++    conv_store.set_provider_override(child.parent_conversation_id, _ACCOUNT)
 +    child = conv_store.get_conversation(child.id)
 +    assert child is not None
 +    external, local, caps = _workspace_router_and_judge()
@@ -2317,12 +2903,26 @@ index b11665d7befe70b8318e869bfa0241f50000ee33..d239698275665a8b418a9e5e798920e2
 +    assert resp.json()["router_source"] == "oss-llm"
 +    assert resp.json()["model"] == _ACCOUNT_PICK
 +    assert external.calls == []
+diff --git a/tests/server/integration/test_session_conversation_read_budget.py b/tests/server/integration/test_session_conversation_read_budget.py
+index 8e1b85b9176e889456e6a24d3fe5e9156da8a2f7..be2feeb265bf951f5aa3f7a4973c81bc468ae7b3 100644
+--- a/tests/server/integration/test_session_conversation_read_budget.py
++++ b/tests/server/integration/test_session_conversation_read_budget.py
+@@ -271,7 +271,8 @@ async def test_snapshot_does_not_trace_a_missing_runner_to_its_host(
+     assert resources.status_code == 400, resources.text
+     assert resources.json()["error"]["code"] == "wrong_replica"
+     assert resources.json()["error"]["slice_key"] == host.host_id
+-    assert len(_conversation_point_reads(statements)) == 1, statements
++    # Its own row, and its parent's for the account it follows.
++    assert len(_conversation_point_reads(statements)) == 2, statements
+     assert not any("FROM hosts" in sql for sql in statements), statements
+ 
+ 
 diff --git a/tests/server/integration/test_session_host_launch.py b/tests/server/integration/test_session_host_launch.py
-index acb91e34751462b73f9280216b6ded90fd91bd0b..bae4a35d8bf24aad1cb4a9b98d63326e9f953fff 100644
+index 49ee9d05f6b514f9c046688318ea0ca4ac3ff4b1..7fcd3c7692e9c2bd066b2caf7f671ee922b4197a 100644
 --- a/tests/server/integration/test_session_host_launch.py
 +++ b/tests/server/integration/test_session_host_launch.py
-@@ -607,6 +607,136 @@ async def test_inline_launch_carries_the_session_provider(
-     assert conv.provider_override == "claude-max2"
+@@ -681,6 +681,179 @@ async def test_fork_launched_from_the_hosts_route_keeps_the_provider_or_fails(
+     assert not await _expect_no_launch(comm, budget_s=0.2)
  
  
 +async def test_child_on_its_own_provider_gets_its_own_runner(
@@ -2365,6 +2965,49 @@ index acb91e34751462b73f9280216b6ded90fd91bd0b..bae4a35d8bf24aad1cb4a9b98d63326e
 +    conv = SqlAlchemyConversationStore(db_uri).get_conversation(child.json()["id"])
 +    assert conv is not None
 +    assert conv.parent_conversation_id == parent.json()["id"]
++
++
++async def test_child_follows_its_parents_provider_without_storing_it(
++    client: httpx.AsyncClient, app: FastAPI, db_uri: str, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """A sub-agent that chose no account is relaunched on its parent's current one."""
++    from omnigent.server.routes import sessions as sessions_module
++
++    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.0)
++    monkeypatch.setattr(
++        "omnigent.server.routes._sessions.orchestration._SUBAGENT_FORWARD_RECONNECT_WAIT_S", 0.0
++    )
++    comm = await _connect_host(app, capabilities=[CAP_SESSION_PROVIDER])
++    parent = await _session_on_provider(client, comm, "claude-max1")
++    store = SqlAlchemyConversationStore(db_uri)
++    # Answers the create's workspace check, then the launch the message asks for.
++    responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
++    created = await client.post(
++        "/v1/sessions",
++        json={
++            "agent_id": parent["agent_id"],
++            "parent_session_id": parent["id"],
++            "host_id": _HOST_ID,
++            "workspace": _WORKSPACE,
++        },
++    )
++    assert created.status_code == 201, created.text
++    child_id = created.json()["id"]
++    child = store.get_conversation(child_id)
++    assert child is not None and child.provider_override is None
++    assert child.runner_id == parent["runner_id"]
++    snapshot = await client.get(f"/v1/sessions/{child_id}")
++    assert snapshot.json()["provider_override"] == "claude-max1"
++    fork = await client.post(f"/v1/sessions/{child_id}/fork", json={})
++    assert fork.json()["provider_override"] == "claude-max1"
++
++    store.set_provider_override(parent["id"], "claude-max2")
++    post = asyncio.create_task(_post_hello(client, child_id))
++    frame = await responder
++    post.cancel()
++    with contextlib.suppress(asyncio.CancelledError, Exception):
++        await post
++    assert (frame.session_id, frame.provider) == (child_id, "claude-max2")
 +
 +
 +async def test_child_on_its_own_provider_reports_to_its_parents_runner(
@@ -2458,6 +3101,53 @@ index acb91e34751462b73f9280216b6ded90fd91bd0b..bae4a35d8bf24aad1cb4a9b98d63326e
  @pytest.mark.parametrize(
      "payload,capabilities,detail",
      [
+diff --git a/tests/server/integration/test_sessions_child_sessions.py b/tests/server/integration/test_sessions_child_sessions.py
+index 7d191ed06767609d811a89ea421cfe2cb2b3401c..756ab3dcf318d1eea5f32872adaf569a6ef2ffd1 100644
+--- a/tests/server/integration/test_sessions_child_sessions.py
++++ b/tests/server/integration/test_sessions_child_sessions.py
+@@ -2829,6 +2829,42 @@ async def test_subagent_message_is_rejected_when_heal_finds_no_live_ancestor(
+     assert store.get_conversation(child["id"]).runner_id == runner_before
+ 
+ 
++async def test_message_to_a_nested_child_names_the_offline_account_session(
++    client: httpx.AsyncClient,
++    db_uri: str,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    """Its account's runner is down, so the message is refused, not run or consumed."""
++    chosen = await _create_native_child(client, name="msg-nested-account")
++    store = SqlAlchemyConversationStore(db_uri)
++    store.set_host_id(chosen["id"], "b4d81b1a6812ae1cf32221c5a2a70ba0", "/work/repo")
++    store.set_provider_override(chosen["id"], "max2")
++    nested = _seed_child(
++        conv_store=store,
++        parent_id=chosen["id"],
++        title="impl:nested",
++        agent_id=chosen["agent_id"],
++    )
++
++    async def _runner_none(*_args: Any, **_kwargs: Any) -> None:
++        return None
++
++    monkeypatch.setattr(routes_events_module, "_get_runner_client", _runner_none)
++
++    resp = await client.post(
++        f"/v1/sessions/{nested.id}/events",
++        json={
++            "type": "message",
++            "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
++        },
++    )
++
++    assert resp.status_code == 503, resp.text
++    message = resp.json()["error"]["message"]
++    assert "account 'max2' with 'impl:task-1'" in message
++    assert (await client.get(f"/v1/sessions/{nested.id}/items")).json()["data"] == []
++
++
+ @pytest.mark.parametrize("event_type", ["message", "retry_session"])
+ @pytest.mark.parametrize("closed", [False, True])
+ async def test_side_chat_recovers_on_parent_runner(
 diff --git a/tests/server/routes/test_native_smart_routing_create.py b/tests/server/routes/test_native_smart_routing_create.py
 index 7261369dd4362cc5092232c28f6763b72c48c443..9dd4d95694f70aa0b465045856971595d1705a88 100644
 --- a/tests/server/routes/test_native_smart_routing_create.py
@@ -2560,8 +3250,140 @@ index 7261369dd4362cc5092232c28f6763b72c48c443..9dd4d95694f70aa0b465045856971595
  def _routing_request(host: Host | None) -> Any:  # type: ignore[explicit-any]
      """A request whose host store serves *host* and whose registry is empty."""
      return SimpleNamespace(
+diff --git a/tests/server/routes/test_session_provider_override.py b/tests/server/routes/test_session_provider_override.py
+index 6ecc0c0e72d54e71c5b25cc0c3b1b46420cfd358..f8150ee4ce5b7b61d9d06758b778afb3306a4b6c 100644
+--- a/tests/server/routes/test_session_provider_override.py
++++ b/tests/server/routes/test_session_provider_override.py
+@@ -1,4 +1,4 @@
+-"""Sub-agents inherit their parent's provider only within its family and host."""
++"""Sub-agents follow their parent's provider only within its family and host."""
+ 
+ from __future__ import annotations
+ 
+@@ -10,29 +10,33 @@ import pytest
+ from omnigent.entities import Conversation
+ from omnigent.errors import OmnigentError
+ from omnigent.server.routes._sessions.helpers import (
+-    _inherited_provider_override,
++    _session_provider,
+     _validated_provider_override,
+ )
+ from omnigent.spec.types import ApiKeyAuth, ExecutorSpec, ProviderAuth
+ 
+ 
+-def _parent(**overrides: Any) -> Conversation:
++def _conv(conv_id: str, **overrides: Any) -> Conversation:
+     values: dict[str, Any] = {
+-        "id": "conv_parent",
++        "id": conv_id,
+         "root_conversation_id": "conv_parent",
+         "created_at": 0,
+         "updated_at": 0,
+         "host_id": "host-a",
+-        "provider_override": "claude-max2",
++        "harness_override": "claude-native",
+     }
+-    values.update(overrides)
+-    return Conversation(**values)
++    return Conversation(**{**values, **overrides})
++
++
++def _provider(child: Conversation, *ancestors: Conversation) -> str | None:
++    rows = {row.id: row for row in ancestors}
++    return _session_provider(child, SimpleNamespace(get_conversation=rows.get))  # type: ignore[arg-type]
+ 
+ 
+ @pytest.fixture(autouse=True)
+-def _parent_runs_claude(monkeypatch: pytest.MonkeyPatch) -> None:
++def _harness_from_row(monkeypatch: pytest.MonkeyPatch) -> None:
+     monkeypatch.setattr(
+-        "omnigent.server.routes.sessions._resolve_harness", lambda *_a, **_k: "claude-native"
++        "omnigent.server.routes.sessions._resolve_harness", lambda conv: conv.harness_override
+     )
+ 
+ 
+@@ -41,28 +45,47 @@ def _parent_runs_claude(monkeypatch: pytest.MonkeyPatch) -> None:
+     [
+         ("claude-sdk", "host-a", "claude-max2"),
+         ("claude-native", None, "claude-max2"),
++        ("auto", None, "claude-max2"),
+         ("codex", "host-a", None),
+         ("claude-sdk", "host-b", None),
+     ],
+ )
+-def test_child_inherits_within_family_and_host(
++def test_child_follows_its_ancestors_provider_within_family_and_host(
+     child_harness: str, child_host: str | None, expected: str | None
+ ) -> None:
+-    assert (
+-        _inherited_provider_override(
+-            _parent(), child_harness=child_harness, child_host_id=child_host
+-        )
+-        == expected
++    root = _conv("conv_parent", provider_override="claude-max2")
++    middle = _conv("conv_middle", parent_conversation_id="conv_parent", host_id=None)
++    child = _conv(
++        "conv_child",
++        parent_conversation_id="conv_middle",
++        host_id=child_host,
++        harness_override=child_harness,
+     )
+ 
++    assert _provider(child, root, middle) == expected
++    # Nothing is stored on the child, so it follows the ancestor's next switch.
++    root = _conv("conv_parent", provider_override="claude-max1")
++    assert _provider(child, root, middle) == (expected and "claude-max1")
++    assert _provider(child, _conv("conv_parent"), middle) is None
+ 
+-def test_parent_without_provider_passes_nothing_on() -> None:
+-    assert (
+-        _inherited_provider_override(
+-            _parent(provider_override=None), child_harness="claude-sdk", child_host_id="host-a"
+-        )
+-        is None
++
++def test_child_keeps_the_provider_chosen_for_it() -> None:
++    parent = _conv("conv_parent", provider_override="claude-max1")
++    chosen = _conv(
++        "conv_child", parent_conversation_id="conv_parent", provider_override="claude-max2"
++    )
++    assert _provider(chosen, parent) == "claude-max2"
++    # Older servers copied the parent's provider onto a child on its runner.
++    copied = _conv(
++        "conv_child",
++        parent_conversation_id="conv_parent",
++        provider_override="claude-max2",
++        host_id=None,
+     )
++    assert _provider(copied, parent) == "claude-max1"
++    # A fork has no host until it is bound, and keeps its choice meanwhile.
++    fork = _conv("conv_fork", provider_override="claude-max2", host_id=None)
++    assert _provider(fork) == "claude-max2"
+ 
+ 
+ _TARGET: dict[str, Any] = {
+diff --git a/tests/server/routes/test_session_provider_switch.py b/tests/server/routes/test_session_provider_switch.py
+index b576c25203354292fea7636444473bf915af4872..40d7a576671ad194c28008a9597f50a2bdd0f05f 100644
+--- a/tests/server/routes/test_session_provider_switch.py
++++ b/tests/server/routes/test_session_provider_switch.py
+@@ -15,6 +15,7 @@ import pytest
+ from omnigent.entities import Conversation
+ from omnigent.errors import ErrorCode, OmnigentError
+ from omnigent.host.frames import CAP_SESSION_PROVIDER
++from omnigent.server.child_status_relay import runs_in_own_account_runner
+ from omnigent.server.routes._sessions import orchestration
+ from omnigent.server.routes.sessions import routes_provider
+ from omnigent.server.schemas import SessionEventInput
+@@ -470,6 +471,7 @@ async def test_the_default_of_a_sub_agent_is_saved_by_name(calls: dict[str, list
+     result = await _switch(store, None, launched_on="max2")
+ 
+     assert (result.provider_override, result.applied) == ("max1", "now")
++    assert runs_in_own_account_runner(store.conv)
+     assert calls["stop"] == [("conv_child", "host-a", "runner-1")]
+     assert calls["wake"] == ["max1"]
+ 
 diff --git a/tests/server/routes/test_subagent_status_forward_recovery.py b/tests/server/routes/test_subagent_status_forward_recovery.py
-index b4b455ff3a98d45d7c8e2a98ca1abfa0e2cda13f..053d0080821316991702b0e7a83a373fc8c7c1e0 100644
+index b4b455ff3a98d45d7c8e2a98ca1abfa0e2cda13f..80f929cfc83e5177fee11ab519133fde4aa22334 100644
 --- a/tests/server/routes/test_subagent_status_forward_recovery.py
 +++ b/tests/server/routes/test_subagent_status_forward_recovery.py
 @@ -30,6 +30,8 @@ def _conv(
@@ -2582,16 +3404,17 @@ index b4b455ff3a98d45d7c8e2a98ca1abfa0e2cda13f..053d0080821316991702b0e7a83a373f
      )
  
  
-@@ -91,6 +95,35 @@ def _patch_forward_and_wait(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+@@ -91,6 +95,38 @@ def _patch_forward_and_wait(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
      return state
  
  
++@pytest.mark.parametrize("parent_account", [None, "claude-alt"])
 +async def test_child_on_its_own_provider_is_never_moved_to_the_parent_runner(
-+    _patch_forward_and_wait: dict[str, Any],
++    _patch_forward_and_wait: dict[str, Any], parent_account: str | None
 +) -> None:
-+    """A child launched in its own runner on another account keeps that runner.
++    """A child launched in its own runner on a chosen account keeps that runner.
 +
-+    Moving it onto the parent's runner would run it on the parent's account.
++    On the parent's runner it would run on whatever account the parent switches to.
 +    """
 +    child = _conv(
 +        "conv_child",
@@ -2600,7 +3423,9 @@ index b4b455ff3a98d45d7c8e2a98ca1abfa0e2cda13f..053d0080821316991702b0e7a83a373f
 +        host_id="host_1",
 +        provider_override="claude-alt",
 +    )
-+    store = _FakeStore(_conv("conv_parent", runner_id="runner_parent"))
++    store = _FakeStore(
++        _conv("conv_parent", runner_id="runner_parent", provider_override=parent_account)
++    )
 +
 +    result = await _recover_subagent_status_forward_via_parent(
 +        child,
@@ -2618,6 +3443,54 @@ index b4b455ff3a98d45d7c8e2a98ca1abfa0e2cda13f..053d0080821316991702b0e7a83a373f
  async def test_recover_rebinds_to_parent_runner_and_redelivers(
      _patch_forward_and_wait: dict[str, Any],
  ) -> None:
+@@ -463,6 +499,47 @@ async def test_heal_resolves_the_nearest_owner_in_a_nested_lineage(
+     assert store.rebinds == []
+ 
+ 
++@pytest.mark.parametrize("own_runner_online", [True, False])
++@pytest.mark.parametrize("depth", [1, 2])
++async def test_heal_never_crosses_an_ancestor_with_its_own_account(
++    monkeypatch: pytest.MonkeyPatch, own_runner_online: bool, depth: int
++) -> None:
++    """The root's runner is online, but on another account than the nested child's."""
++    from omnigent.server.routes._sessions import orchestration
++
++    online = {"root-live": "root client"}
++    if own_runner_online:
++        online["own-live"] = "own client"
++    root = _conv("root", runner_id="root-live", host_id="host", provider_override="max1")
++    chosen = _conv(
++        "chosen",
++        runner_id="own-live",
++        parent_id="root",
++        root_id="root",
++        host_id="host",
++        provider_override="max2",
++    )
++    middle = _conv("middle", runner_id="old", parent_id="chosen", root_id="root")
++    nested = _conv(
++        "nested", runner_id="old", parent_id="middle" if depth == 2 else "chosen", root_id="root"
++    )
++    store = _OwnershipStore([root, chosen, middle, nested], {"root": "owner"})
++
++    async def wait(*_args: Any, runner_id: str, **_kwargs: Any) -> Any:
++        return online.get(runner_id)
++
++    monkeypatch.setattr(orchestration, "_wait_for_runner_client", wait)
++    result = await orchestration._heal_subagent_runner_binding_via_parent(
++        nested,
++        _owner_router("owner"),
++        object(),
++        store,  # type: ignore[arg-type]
++    )
++
++    assert result == ("own client" if own_runner_online else None)
++    assert store.rebinds == ([("nested", "own-live")] if own_runner_online else [])
++
++
+ async def test_heal_refuses_router_without_owner_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+     from omnigent.server.routes._sessions import orchestration
+ 
 diff --git a/tests/server/test_child_status_relay.py b/tests/server/test_child_status_relay.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..db6a39cc13affa89de62bba3a8c0e93dca737b3b

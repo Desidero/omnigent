@@ -37,40 +37,55 @@ can run a harness on, with non-secret labels, the default, and whether a
 subscription account is logged in, for the new-session picker. A listing
 in flight fails as soon as its host disconnects.
 
+Agents report pins_credential, so a client can tell which ones refuse a provider.
+
 Signed-off-by: Desidero <desidero@gmail.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Docs: none (documented with its series in docs/providers.md)
 ---
  omnigent/entities/conversation.py             |   5 +
  omnigent/harnesses/claude_native/bridge.py    |  18 ++
  omnigent/harnesses/codex_native/app_server.py |   8 +-
- omnigent/host/connect.py                      |  56 +++++-
- omnigent/host/frames.py                       |  90 ++++++++++
+ omnigent/host/connect.py                      |  56 ++++-
+ omnigent/host/frames.py                       |  90 ++++++++
+ omnigent/inference_config.py                  |   5 +-
  omnigent/onboarding/provider_config.py        |  37 +++-
- omnigent/onboarding/subscription_accounts.py  | 127 ++++++++++++++
+ omnigent/onboarding/subscription_accounts.py  | 203 +++++++++++++++++
  omnigent/runner/native/orchestration.py       |   6 +-
+ omnigent/server/API.md                        |   4 +
  omnigent/server/app.py                        |   6 +
  omnigent/server/host_registry.py              |  12 ++
- omnigent/server/routes/_sessions/helpers.py   |  94 +++++++++++
- .../server/routes/_sessions/orchestration.py  |  35 ++++
- omnigent/server/routes/host_providers.py      | 116 +++++++++++++
+ omnigent/server/routes/_host_launch.py        |  24 ++-
+ omnigent/server/routes/_sessions/helpers.py   | 139 +++++++++++-
+ .../server/routes/_sessions/orchestration.py  |  29 +++
+ omnigent/server/routes/builtin_agents.py      |   3 +
+ omnigent/server/routes/host_providers.py      | 116 ++++++++++
  omnigent/server/routes/host_tunnel.py         |   6 +
  omnigent/server/routes/hosts.py               |   1 +
- .../server/routes/sessions/routes_core.py     |   1 +
- omnigent/server/schemas.py                    |  11 ++
- .../stores/conversation_store/__init__.py     |   2 +
+ .../server/routes/sessions/routes_core.py     |  28 ++-
+ .../routes/sessions/routes_permissions.py     |   3 +
+ .../routes/sessions/routes_resources.py       |  14 +-
+ omnigent/server/schemas.py                    |  19 ++
+ omnigent/spec/types.py                        |   5 +
+ .../stores/conversation_store/__init__.py     |  15 ++
  .../stores/conversation_store/overrides.py    |   3 +
- .../conversation_store/sqlalchemy_store.py    |   6 +
- openapi.json                                  | 145 ++++++++++++++++
- .../test_claude_native_bridge.py              |  19 +++
- tests/host/test_frames.py                     |  47 ++++++
- .../onboarding/test_subscription_accounts.py  | 159 +++++++++++++++++-
- .../test_app_claude_native_launch_args.py     |  64 +++++++
- .../integration/test_session_host_launch.py   |  70 ++++++++
- tests/server/routes/test_host_providers.py    | 142 ++++++++++++++++
- .../routes/test_session_provider_override.py  |  90 ++++++++++
+ .../conversation_store/sqlalchemy_store.py    |  41 ++++
+ openapi.json                                  | 169 +++++++++++++++
+ .../test_claude_native_bridge.py              |  19 ++
+ tests/host/test_frames.py                     |  47 ++++
+ .../onboarding/test_subscription_accounts.py  | 204 +++++++++++++++++-
+ .../test_app_claude_native_launch_args.py     |  64 ++++++
+ .../test_multipart_create_host_launch.py      |  77 ++++++-
+ .../integration/test_session_host_launch.py   | 144 +++++++++++++
+ tests/server/routes/test_host_providers.py    | 142 ++++++++++++
+ .../routes/test_session_provider_override.py  | 151 +++++++++++++
+ tests/server/routes/test_session_resources.py |   9 +
+ tests/server/routes/test_skills.py            |   2 +
  tests/server/test_host_registry.py            |  18 ++
- 29 files changed, 1382 insertions(+), 12 deletions(-)
+ tests/server/test_schemas.py                  |   2 +-
+ tests/stores/test_conversation_store.py       |  19 ++
+ 41 files changed, 1938 insertions(+), 25 deletions(-)
  create mode 100644 omnigent/server/routes/host_providers.py
  create mode 100644 tests/server/routes/test_host_providers.py
  create mode 100644 tests/server/routes/test_session_provider_override.py
@@ -426,6 +441,29 @@ index e66bf49899e21b321d71cf00ff3eb555c36f52df..e95aa88eec292bb163ddfc8a415056fe
  def _decode_skill_content_result(msg: _JsonObject) -> HostSkillContentResultFrame:
      request_id = _required_str(msg, "request_id")
      try:
+diff --git a/omnigent/inference_config.py b/omnigent/inference_config.py
+index 9181b18bfc4289bdf7aafddbc7328e3cd734f805..a244a73c203788fb58c6c6e059d341a8de035a11 100644
+--- a/omnigent/inference_config.py
++++ b/omnigent/inference_config.py
+@@ -165,7 +165,8 @@ def resolve_bound_provider(
+     config: dict[str, object], harness: str, auth: object = None, *, allow_empty: bool = False
+ ) -> ProviderEntry | None:
+     """Resolve an authoritative binding before legacy family defaults or spec credentials."""
+-    from omnigent.onboarding.provider_config import load_providers
++    from omnigent.onboarding.provider_config import load_providers, session_provider
++    from omnigent.onboarding.subscription_accounts import require_no_other_binding
+     from omnigent.spec.types import ProviderAuth
+ 
+     binding = binding_for_harness(config, harness)
+@@ -183,6 +184,8 @@ def resolve_bound_provider(
+             f"Configured provider {binding.provider!r} is unavailable",
+             code=ErrorCode.INVALID_INPUT,
+         )
++    if auth is None and (chosen := session_provider(config)) is not None:
++        require_no_other_binding(config, chosen, harness)
+     if binding.model_allowlist == () and not allow_empty:
+         raise OmnigentError(
+             f"Harness {harness!r} has no allowed models", code=ErrorCode.INVALID_INPUT
 diff --git a/omnigent/onboarding/provider_config.py b/omnigent/onboarding/provider_config.py
 index 9a4a1f17ffb107c4cfafa5af1fc4971a01e894bd..6289bda57735223665c68c3f30d3c0da57644e5d 100644
 --- a/omnigent/onboarding/provider_config.py
@@ -494,16 +532,17 @@ index 9a4a1f17ffb107c4cfafa5af1fc4971a01e894bd..6289bda57735223665c68c3f30d3c0da
          entry for entry in load_providers(config).values() if family in entry.default_families
      ]
 diff --git a/omnigent/onboarding/subscription_accounts.py b/omnigent/onboarding/subscription_accounts.py
-index 4c73e577e24fb04662217fcb5140ef0da2ee3a53..9c15f3ea556f6772cb8eda8f173e5eef1d288e43 100644
+index 4c73e577e24fb04662217fcb5140ef0da2ee3a53..9f52568a5c72724bdbff56756b84e56a3ebbcdc2 100644
 --- a/omnigent/onboarding/subscription_accounts.py
 +++ b/omnigent/onboarding/subscription_accounts.py
-@@ -15,17 +15,27 @@ import shlex
+@@ -15,17 +15,29 @@ import shlex
  import sys
  from collections.abc import Mapping, MutableMapping
  from pathlib import Path
 +from urllib.parse import urlparse
  
  from omnigent.errors import ErrorCode, OmnigentError
++from omnigent.harness_aliases import canonicalize_harness
  from omnigent.onboarding.provider_config import (
      ANTHROPIC_FAMILY,
 +    BEDROCK_KIND,
@@ -519,13 +558,14 @@ index 4c73e577e24fb04662217fcb5140ef0da2ee3a53..9c15f3ea556f6772cb8eda8f173e5eef
      load_config,
 +    load_providers,
 +    provider_families,
++    provider_family_for_harness,
 +    session_provider,
      subscription_config_dir,
 +    subscription_source_descriptor,
  )
  
  _logger = logging.getLogger(__name__)
-@@ -155,6 +165,74 @@ def require_subscription_dir_active(entry: ProviderEntry, active_dir: Path) -> N
+@@ -155,6 +167,149 @@ def require_subscription_dir_active(entry: ProviderEntry, active_dir: Path) -> N
      )
  
  
@@ -557,6 +597,77 @@ index 4c73e577e24fb04662217fcb5140ef0da2ee3a53..9c15f3ea556f6772cb8eda8f173e5eef
 +    )
 +
 +
++# Harnesses that start Claude's or Codex's own CLI, in every spelling specs use.
++_CLI_LOGIN_HARNESSES: frozenset[str] = frozenset(
++    {"claude-native", "native-claude", "claude-sdk", "claude_sdk"}
++    | {"codex-native", "native-codex", "codex"}
++)
++# The harnesses that run on a chosen ``providers:`` entry and on nothing else.
++_ACCOUNT_HARNESSES: frozenset[str] = _CLI_LOGIN_HARNESSES | {"openai-agents", "agents_sdk"}
++
++
++def require_account_harness(harness: str | None) -> None:
++    """Fail unless a session of *harness* can run on a chosen provider.
++
++    Pi, Antigravity and the rest mix providers or keep a login of their own, so a
++    choice would be dropped without a word.
++
++    :param harness: The session's harness, e.g. ``"claude-native"``.
++    :raises OmnigentError: ``invalid_input`` when it cannot.
++    """
++    if canonicalize_harness(harness) not in _ACCOUNT_HARNESSES:
++        raise OmnigentError(
++            f"The {harness or 'unknown'!r} harness cannot run on a chosen provider; "
++            "only Claude and Codex harnesses can.",
++            code=ErrorCode.INVALID_INPUT,
++        )
++
++
++def _serves_harness(entry: ProviderEntry, harness: str) -> bool:
++    """Return whether a session of *harness* can run on *entry*."""
++    harness = canonicalize_harness(harness) or harness
++    if harness not in _ACCOUNT_HARNESSES:
++        return False
++    if provider_family_for_harness(harness) not in provider_families(entry):
++        return False
++    if entry.kind == BEDROCK_KIND:
++        return harness in ("claude-native", "native-claude")
++    return entry.kind != SUBSCRIPTION_KIND or harness in _CLI_LOGIN_HARNESSES
++
++
++def require_no_other_binding(
++    config: dict[str, object], entry: ProviderEntry, harness: str
++) -> None:
++    """Fail when the host binds *harness* to another provider than the chosen *entry*.
++
++    An ``inference.harnesses`` binding decides the provider before anything else,
++    so the choice would be dropped without a word.
++
++    :param config: The parsed ``~/.omnigent/config.yaml`` mapping.
++    :param entry: The provider the session chose.
++    :param harness: The harness that starts, e.g. ``"claude-native"``.
++    :raises OmnigentError: ``harness_not_configured`` naming the binding.
++    """
++    from omnigent.inference_config import binding_for_harness
++
++    if not _serves_harness(entry, harness):
++        return
++    try:
++        binding = binding_for_harness(config, harness)
++    except ValueError as exc:
++        raise OmnigentError(
++            f"Invalid 'inference' settings in ~/.omnigent/config.yaml: {exc}",
++            code=ErrorCode.INVALID_INPUT,
++        ) from exc
++    if binding is not None and binding.provider != entry.name:
++        raise OmnigentError(
++            f"Provider {entry.name!r} cannot run the {harness!r} harness: 'inference.harnesses' "
++            f"in this host's ~/.omnigent/config.yaml binds it to {binding.provider!r}. Choose "
++            f"{binding.provider!r}, or remove that binding.",
++            code=ErrorCode.HARNESS_NOT_CONFIGURED,
++        )
++
++
 +def session_runner_env(
 +    config: dict[str, object], provider: str, harness: str | None
 +) -> dict[str, str]:
@@ -570,8 +681,9 @@ index 4c73e577e24fb04662217fcb5140ef0da2ee3a53..9c15f3ea556f6772cb8eda8f173e5eef
 +    :param harness: The session's canonical harness, or ``None`` when unknown.
 +    :returns: :data:`SESSION_PROVIDER_ENV` plus the login-dir env, the chosen
 +        provider's directory winning for the family it serves.
-+    :raises OmnigentError: When the provider is not configured here, cannot
-+        serve the harness, or is a subscription that is not logged in.
++    :raises OmnigentError: When the provider is not configured here, the harness
++        cannot run on it or is bound to another, or it is a subscription that is
++        not logged in.
 +    """
 +    entry = load_providers(config).get(provider)
 +    if entry is None:
@@ -580,12 +692,15 @@ index 4c73e577e24fb04662217fcb5140ef0da2ee3a53..9c15f3ea556f6772cb8eda8f173e5eef
 +            "'providers:' in ~/.omnigent/config.yaml.",
 +            code=ErrorCode.INVALID_INPUT,
 +        )
-+    family = harness_family(harness) if harness else None
-+    if family is not None and family not in provider_families(entry):
-+        raise OmnigentError(
-+            f"Provider {provider!r} cannot run the {harness!r} harness.",
-+            code=ErrorCode.INVALID_INPUT,
-+        )
++    # Smart Routing has not settled an "auto" session's harness yet.
++    if harness is not None and harness != "auto":
++        require_account_harness(harness)
++        if not _serves_harness(entry, harness):
++            raise OmnigentError(
++                f"Provider {provider!r} cannot run the {harness!r} harness.",
++                code=ErrorCode.INVALID_INPUT,
++            )
++        require_no_other_binding(config, entry, harness)
 +    require_subscription_login(entry)
 +    env = default_accounts_env(config)
 +    for cli, cli_harness in _CLI_HARNESS.items():
@@ -600,7 +715,7 @@ index 4c73e577e24fb04662217fcb5140ef0da2ee3a53..9c15f3ea556f6772cb8eda8f173e5eef
  def default_accounts_env(config: dict[str, object]) -> dict[str, str]:
      """Return the login-dir env for each CLI whose default provider pins one.
  
-@@ -192,3 +270,52 @@ def apply_default_account_env(harness: str, env: MutableMapping[str, str] | None
+@@ -192,3 +347,51 @@ def apply_default_account_env(harness: str, env: MutableMapping[str, str] | None
          return
      if entry is not None:
          target.update(subscription_home_env(entry))
@@ -617,7 +732,8 @@ index 4c73e577e24fb04662217fcb5140ef0da2ee3a53..9c15f3ea556f6772cb8eda8f173e5eef
 +    if entry.kind == BEDROCK_KIND:
 +        return "AWS Bedrock"
 +    raw = entry.families.get(family)
-+    host = urlparse(raw.base_url).netloc if raw is not None else ""
++    # A base URL may carry a user name and password.
++    host = urlparse(raw.base_url).netloc.rpartition("@")[2] if raw is not None else ""
 +    return f"{entry.kind} · {host}" if host else entry.kind
 +
 +
@@ -631,15 +747,13 @@ index 4c73e577e24fb04662217fcb5140ef0da2ee3a53..9c15f3ea556f6772cb8eda8f173e5eef
 +        Empty for a harness with no provider family.
 +    :raises OmnigentError: If the provider config is malformed.
 +    """
-+    family = harness_family(harness)
++    family = provider_family_for_harness(harness)
 +    if family is None:
 +        return []
 +    default = default_provider_for_harness(config, harness)
 +    rows: list[dict[str, str | bool]] = []
 +    for entry in load_providers(config).values():
-+        if family not in provider_families(entry):
-+            continue
-+        if entry.kind == BEDROCK_KIND and harness != "claude-native":
++        if not _serves_harness(entry, harness):
 +            continue
 +        rows.append(
 +            {
@@ -691,6 +805,21 @@ index ff79c6808d91817f6a6d3f964f968ca210a0a265..020a84896a924b57dab76b92fbc660dc
          wrapped_command = env_wrapper_command(
              env_spec.command or "", list(env_spec.args), _claude_terminal_pre_wrapper_env(env_spec)
          )
+diff --git a/omnigent/server/API.md b/omnigent/server/API.md
+index 1a95dd5eb9b927405d0d5ef67dcdc6888fa70a7c..52358315d1cde38b09df1fe997e188c9ab8c56e6 100644
+--- a/omnigent/server/API.md
++++ b/omnigent/server/API.md
+@@ -581,6 +581,10 @@ Request parts:
+     the uploaded bundle's `executor.model` / `executor.reasoning_effort`, as on
+     the JSON create. Servers that accept `model_override` here report
+     `session_bundle_model_override` in `GET /v1/info`; older ones reject it.
++    `host_id` (string) binds the session to a host, and `provider_override`
++    (string) picks one of that host's providers, both as on the JSON create;
++    `provider_override` needs `host_id` and `workspace`, and fails with 400 on
++    a child upload or for an agent that pins its credential.
+     `terminal_launch_args` carries pass-through CLI args for a native
+     terminal wrapper, e.g. `["--permission-mode", "bypassPermissions"]`
+     (same field as the JSON create path below). Unknown fields fail with 400.
 diff --git a/omnigent/server/app.py b/omnigent/server/app.py
 index b64503e8487a2ca3ad47ddc3ab178567b638c8f5..18b2d159400fdf6354641cc27e78715c7dc59caa 100644
 --- a/omnigent/server/app.py
@@ -773,11 +902,74 @@ index 3c98a95217bc7be7b6363797de25a2a3917778d6..f6ddfd97b113fa118b8a8d4951ff2e22
          return True
  
      def mark_frame_seen(self, conn: HostConnection) -> bool:
+diff --git a/omnigent/server/routes/_host_launch.py b/omnigent/server/routes/_host_launch.py
+index b4d9ab55a520cb602ec6e4f41eb073d414cf01f6..742c23061fdb2dace33c1c0cb36f425ce64bcba0 100644
+--- a/omnigent/server/routes/_host_launch.py
++++ b/omnigent/server/routes/_host_launch.py
+@@ -31,6 +31,7 @@ from fastapi import HTTPException, Request
+ from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+ from omnigent.entities import Conversation
+ from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
++from omnigent.host.frames import CAP_SESSION_PROVIDER
+ from omnigent.server.auth import LEVEL_OWNER
+ from omnigent.server.host_registry import HostConnection, HostRegistry
+ from omnigent.server.permissions import check_session_access
+@@ -287,6 +288,25 @@ def host_absent_error(
+     return OmnigentError("host is offline", code=ErrorCode.CONFLICT)
+ 
+ 
++def require_provider_support(provider: str | None, conn: HostConnection) -> None:
++    """
++    Refuse to run a chosen provider on a host that would ignore the choice.
++
++    A host version from before per-session providers drops the launch frame's
++    ``provider`` field and starts the session on its default account.
++
++    :param provider: The session's provider, e.g. ``"claude-max2"``, or ``None``.
++    :param conn: The live connection of the host about to launch the session.
++    :raises OmnigentError: ``harness_not_configured`` when the host is too old.
++    """
++    if provider is not None and CAP_SESSION_PROVIDER not in conn.hello.capabilities:
++        raise OmnigentError(
++            f"Update the host to run this session on provider {provider!r}: its version "
++            "of Omnigent would start it on the default account.",
++            code=ErrorCode.HARNESS_NOT_CONFIGURED,
++        )
++
++
+ def resolve_host_launch(
+     *,
+     user_id: str | None,
+@@ -330,7 +350,8 @@ def resolve_host_launch(
+         a different user.
+     :raises OmnigentError: 409 (CONFLICT) if the host is genuinely offline,
+         or 400 (WRONG_REPLICA) if it is live but its tunnel is on another
+-        replica (a wrong-replica landing — the caller re-addresses keyless).
++        replica (a wrong-replica landing — the caller re-addresses keyless);
++        ``harness_not_configured`` if it cannot apply the session's provider.
+     """
+     host = resolve_host_owner(
+         user_id=user_id,
+@@ -374,4 +395,5 @@ def resolve_host_launch(
+             host=host,
+         )
+ 
++    require_provider_support(conv.provider_override, conn)
+     return HostLaunchTarget(host=host, conn=conn, conv=conv)
 diff --git a/omnigent/server/routes/_sessions/helpers.py b/omnigent/server/routes/_sessions/helpers.py
-index e4239ff1e54642937de90768dfd756a771a57563..17780a2edf1e9be369412306c7f42bee703e023e 100644
+index e4239ff1e54642937de90768dfd756a771a57563..e7667b40cd38c7a134d9cfaaa82aea9b8f675680 100644
 --- a/omnigent/server/routes/_sessions/helpers.py
 +++ b/omnigent/server/routes/_sessions/helpers.py
-@@ -2722,6 +2722,97 @@ def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
+@@ -89,7 +89,7 @@ from omnigent.harness_plugins import (
+     NativeCodingAgent,
+ )
+ from omnigent.harnesses.codex_native.side_chat import is_side_chat_child
+-from omnigent.host.frames import RUNNER_LOG_TAIL_HEADING
++from omnigent.host.frames import HARNESS_NOT_CONFIGURED_ERROR_CODE, RUNNER_LOG_TAIL_HEADING
+ from omnigent.inner._subprocess_lifecycle import to_thread_joined
+ from omnigent.mcp_selection import mcp_selection_revision
+ from omnigent.models.model_metadata import concrete_reported_model
+@@ -2722,6 +2722,129 @@ def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
      return canonical
  
  
@@ -785,12 +977,31 @@ index e4239ff1e54642937de90768dfd756a771a57563..17780a2edf1e9be369412306c7f42bee
 +_PROVIDER_OVERRIDE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 +
 +
++def _require_host_chooses_provider(request: Request, host_id: str | None) -> None:
++    """Refuse a chosen provider on a connected host too old to apply it.
++
++    :param request: The create request, for the app's host registry.
++    :param host_id: The session's host, or ``None``.
++    :raises OmnigentError: ``invalid_input`` when the host must be updated first.
++    """
++    from omnigent.host.frames import CAP_SESSION_PROVIDER
++
++    registry: HostRegistry | None = getattr(request.app.state, "host_registry", None)
++    connection = registry.get(host_id) if registry is not None and host_id else None
++    if connection is not None and CAP_SESSION_PROVIDER not in connection.hello.capabilities:
++        raise OmnigentError(
++            "Update the host to choose a provider per session.",
++            code=ErrorCode.INVALID_INPUT,
++        )
++
++
 +def _validated_provider_override(
 +    value: str | None,
-+    agent: Agent,
++    agent: Agent | AgentSpec,
 +    *,
 +    host_id: str | None,
 +    host_type: str,
++    harness: str | None,
 +    sub_agent_name: str | None = None,
 +) -> str | None:
 +    """
@@ -801,14 +1012,16 @@ index e4239ff1e54642937de90768dfd756a771a57563..17780a2edf1e9be369412306c7f42bee
 +    on, and an agent that does not already pin its own credential.
 +
 +    :param value: The requested provider name, e.g. ``"claude-max2"``.
-+    :param agent: The bound agent row.
++    :param agent: The bound agent row, or the spec of an agent uploaded with the session.
 +    :param host_id: The session's host, or ``None``.
 +    :param host_type: ``"external"`` or ``"managed"``.
++    :param harness: The harness the session runs.
 +    :param sub_agent_name: The sub-agent whose spec runs, if any.
 +    :returns: *value*, or ``None`` when unset.
 +    :raises OmnigentError: ``invalid_input`` when the name is malformed, the
-+        session is not bound to an external host, or the spec pins another
-+        credential through ``executor.auth``.
++        session is not bound to an external host, its harness cannot run on a
++        chosen provider, or the spec cannot be read or pins another credential
++        through ``executor.auth`` or a legacy ``profile``.
 +    """
 +    if value is None:
 +        return None
@@ -823,25 +1036,36 @@ index e4239ff1e54642937de90768dfd756a771a57563..17780a2edf1e9be369412306c7f42bee
 +            "session bound to a connected host",
 +            code=ErrorCode.INVALID_INPUT,
 +        )
++    from omnigent.onboarding.subscription_accounts import require_account_harness
 +    from omnigent.runtime import get_agent_cache
 +    from omnigent.runtime.workflow import _find_spec_by_name
 +    from omnigent.spec.types import ProviderAuth
 +
++    require_account_harness(harness)
++
 +    try:
 +        spec = (
-+            get_agent_cache()
++            agent
++            if isinstance(agent, AgentSpec)
++            else get_agent_cache()
 +            .load(agent.id, agent.bundle_location, expand_env=agent.session_id is None)
 +            .spec
 +        )
-+    except (KeyError, AttributeError, ValueError, ImportError, OSError):
-+        return value
++    except (KeyError, AttributeError, ValueError, ImportError, OSError) as exc:
++        raise OmnigentError(
++            f"Cannot load agent {agent.name!r} to check which provider it may use",
++            code=ErrorCode.INVALID_INPUT,
++        ) from exc
 +    if sub_agent_name:
 +        spec = _find_spec_by_name(spec, sub_agent_name) or spec
 +    auth = spec.executor.auth
-+    if auth is not None and not (isinstance(auth, ProviderAuth) and auth.name == value):
++    if spec.executor.pins_credential and not (
++        isinstance(auth, ProviderAuth) and auth.name == value
++    ):
 +        raise OmnigentError(
-+            f"agent {agent.name!r} pins its credential in executor.auth, so its "
-+            "provider cannot be chosen per session",
++            f"agent {agent.name!r} pins its credential in executor."
++            f"{'profile' if auth is None else 'auth'}, so its provider cannot be "
++            "chosen per session",
 +            code=ErrorCode.INVALID_INPUT,
 +        )
 +    return value
@@ -875,7 +1099,24 @@ index e4239ff1e54642937de90768dfd756a771a57563..17780a2edf1e9be369412306c7f42bee
  def _validated_harness_override_executor_type(agent: Agent) -> None:
      """Validate that *agent* is an ``executor.type: omnigent`` spec.
  
-@@ -7972,6 +8063,7 @@ async def _launch_runner_on_host_locked(
+@@ -7862,6 +7985,16 @@ async def _launch_runner_on_host_locked(
+             error_code="recovery_cancelled",
+             error="Recovery was superseded before runner launch",
+         )
++    from omnigent.server.routes._host_launch import require_provider_support
++
++    try:
++        require_provider_support(conv.provider_override, host_conn)
++    except OmnigentError as exc:
++        return _HostLaunchAttempt(
++            runner_id=conv.runner_id or "",
++            error_code=HARNESS_NOT_CONFIGURED_ERROR_CODE,
++            error=exc.message,
++        )
+     superseded_runner_id = conv.runner_id
+     reap_superseded = await _owns_host_runner(conv, conversation_store)
+     binding_token = secrets.token_urlsafe(32)
+@@ -7972,6 +8105,7 @@ async def _launch_runner_on_host_locked(
                  # runner may now serve its /clear or /switch successor.
                  superseded_runner_ids=(superseded_runner_id,) if superseded_runner_id else (),
                  recovery=recovery is not None,
@@ -883,7 +1124,7 @@ index e4239ff1e54642937de90768dfd756a771a57563..17780a2edf1e9be369412306c7f42bee
              )
          )
          if recovery is not None and (
-@@ -14694,6 +14786,7 @@ __all__ = [
+@@ -14694,6 +14828,7 @@ __all__ = [
      "_if_none_match_matches",
      "_inheritable_parent_runner_id",
      "_inherited_parent_permission_launch_args",
@@ -891,7 +1132,15 @@ index e4239ff1e54642937de90768dfd756a771a57563..17780a2edf1e9be369412306c7f42bee
      "_invalidate_runner_backed_snapshot_state",
      "_is_acp_executor_harness",
      "_is_claude_native_subagent",
-@@ -14856,6 +14949,7 @@ __all__ = [
+@@ -14812,6 +14947,7 @@ __all__ = [
+     "_require_declared_subagent",
+     "_require_external_status_forward",
+     "_require_filesystem_attachment_harness",
++    "_require_host_chooses_provider",
+     "_require_host_conn_for_worktree",
+     "_require_permission_mode_forward",
+     "_resolve_harness",
+@@ -14856,6 +14992,7 @@ __all__ = [
      "_validated_cost_control_mode_override",
      "_validated_harness_override",
      "_validated_harness_override_executor_type",
@@ -900,7 +1149,7 @@ index e4239ff1e54642937de90768dfd756a771a57563..17780a2edf1e9be369412306c7f42bee
      "_validated_subagent_routing_override",
      "_wait_for_managed_runner_tunnel",
 diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
-index 923ee20d4f53e4507f0b1ac8472a312292b88b37..59189e3be20a4e8bc32cf6408164209be82e4f82 100644
+index 923ee20d4f53e4507f0b1ac8472a312292b88b37..a07bfefb34ca02ed8e5e3338682c129c59da6d0d 100644
 --- a/omnigent/server/routes/_sessions/orchestration.py
 +++ b/omnigent/server/routes/_sessions/orchestration.py
 @@ -377,6 +377,7 @@ from omnigent.server.routes._sessions.helpers import (
@@ -911,7 +1160,15 @@ index 923ee20d4f53e4507f0b1ac8472a312292b88b37..59189e3be20a4e8bc32cf6408164209b
      _invalidate_runner_backed_snapshot_state,
      _is_acp_executor_harness,
      _is_codex_native_subagent,
-@@ -472,6 +473,7 @@ from omnigent.server.routes._sessions.helpers import (
+@@ -446,6 +447,7 @@ from omnigent.server.routes._sessions.helpers import (
+     _repl_terminal_ui_labels,
+     _require_declared_subagent,
+     _require_external_status_forward,
++    _require_host_chooses_provider,
+     _resolve_harness,
+     _resolve_llm_model,
+     _resolve_subagent_spec,
+@@ -472,6 +474,7 @@ from omnigent.server.routes._sessions.helpers import (
      _validated_cost_control_mode_override,
      _validated_harness_override,
      _validated_harness_override_executor_type,
@@ -919,7 +1176,7 @@ index 923ee20d4f53e4507f0b1ac8472a312292b88b37..59189e3be20a4e8bc32cf6408164209b
      _validated_subagent_routing_override,
      _wait_for_managed_runner_tunnel,
      _wait_for_runner_client,
-@@ -2206,6 +2208,7 @@ def _build_session_response(
+@@ -2206,6 +2209,7 @@ def _build_session_response(
          harness=harness,
          permission_mode=session_permission_mode(conv, harness) if harness else None,
          model_override=conv.model_override,
@@ -927,7 +1184,7 @@ index 923ee20d4f53e4507f0b1ac8472a312292b88b37..59189e3be20a4e8bc32cf6408164209b
          cost_control_mode_override=conv.cost_control_mode_override,
          subagent_routing_override=conv.subagent_routing_override,
          share_workspace_files=conv.share_workspace_files,
-@@ -15900,6 +15903,36 @@ async def _create_session_from_existing_agent(
+@@ -15900,6 +15904,29 @@ async def _create_session_from_existing_agent(
              _validated_harness_override, body.harness_override, agent
          )
  
@@ -937,19 +1194,12 @@ index 923ee20d4f53e4507f0b1ac8472a312292b88b37..59189e3be20a4e8bc32cf6408164209b
 +            agent,
 +            host_id=body.host_id,
 +            host_type=body.host_type,
++            harness=selected_harness,
 +            sub_agent_name=body.sub_agent_name,
 +        )
 +    )
-+    if body.provider_override is not None:
-+        from omnigent.host.frames import CAP_SESSION_PROVIDER
-+
-+        _registry: HostRegistry | None = getattr(request.app.state, "host_registry", None)
-+        _conn = _registry.get(body.host_id) if _registry is not None and body.host_id else None
-+        if _conn is not None and CAP_SESSION_PROVIDER not in _conn.hello.capabilities:
-+            raise OmnigentError(
-+                "Update the host to choose a provider per session.",
-+                code=ErrorCode.INVALID_INPUT,
-+            )
++    if provider_override is not None:
++        _require_host_chooses_provider(request, body.host_id)
 +    if provider_override is None and _parent_for_routing is not None:
 +        # A sub-agent in the parent's family runs on the parent's account.
 +        _parent = _parent_for_routing
@@ -964,7 +1214,7 @@ index 923ee20d4f53e4507f0b1ac8472a312292b88b37..59189e3be20a4e8bc32cf6408164209b
      inference_snapshot = None
      from omnigent.server.runtime_compatibility import (
          registry_services,
-@@ -16675,6 +16708,7 @@ async def _create_session_from_existing_agent(
+@@ -16675,6 +16702,7 @@ async def _create_session_from_existing_agent(
                  "cost_control_mode_override": cost_control_mode_override,
                  "subagent_routing_override": subagent_routing_override,
                  "harness_override": harness_override,
@@ -972,7 +1222,7 @@ index 923ee20d4f53e4507f0b1ac8472a312292b88b37..59189e3be20a4e8bc32cf6408164209b
              }
          )
          if body.sibling_source_id is not None and request.app.state.feature_flags.enabled(
-@@ -16705,6 +16739,7 @@ async def _create_session_from_existing_agent(
+@@ -16705,6 +16733,7 @@ async def _create_session_from_existing_agent(
                      cost_control_mode_override=cost_control_mode_override,
                      subagent_routing_override=subagent_routing_override,
                      harness_override=harness_override,
@@ -980,6 +1230,34 @@ index 923ee20d4f53e4507f0b1ac8472a312292b88b37..59189e3be20a4e8bc32cf6408164209b
                      **snapshot_kwargs,
                  )
              )
+diff --git a/omnigent/server/routes/builtin_agents.py b/omnigent/server/routes/builtin_agents.py
+index 8e7d9b9908b6433ecdfc1a45a2892cce29ccac9f..991d73ed72e2820302f7f0cbe883dd6a18038f59 100644
+--- a/omnigent/server/routes/builtin_agents.py
++++ b/omnigent/server/routes/builtin_agents.py
+@@ -111,6 +111,7 @@ def _to_agent_object(
+     terminals: list[str] = []
+     harness: str | None = None
+     loads_user_settings = True
++    pins_credential = False
+     # Prefer the stored entity's description; fall back to the spec's
+     # top-level description when the stored value is unset (single-file
+     # YAML agents don't persist it at registration today). Lets the
+@@ -146,6 +147,7 @@ def _to_agent_object(
+         # when the bundle can't be loaded (the except below).
+         harness = loaded.spec.executor.harness_kind
+         loads_user_settings = loaded.spec.loads_user_settings
++        pins_credential = loaded.spec.executor.pins_credential
+     except Exception:  # spec load failure must not break the list
+         _logger.debug(
+             "Failed to load spec for agent %s; mcp_servers/skills will be empty",
+@@ -163,6 +165,7 @@ def _to_agent_object(
+         mcp_servers=mcp_servers,
+         mcp_servers_editable=False,
+         loads_user_settings=loads_user_settings,
++        pins_credential=pins_credential,
+         skills=skills,
+         terminals=terminals,
+         # Seeded built-ins use a deterministic, name-derived id; an
 diff --git a/omnigent/server/routes/host_providers.py b/omnigent/server/routes/host_providers.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..e6887885dd8b77ee1805bcf5ec2da1c72b53f48f
@@ -1139,10 +1417,26 @@ index 40887142479299969a22f055e494cbeb6d1c3b35..d868477e680cbf993bbf033dd89bb610
          )
          try:
 diff --git a/omnigent/server/routes/sessions/routes_core.py b/omnigent/server/routes/sessions/routes_core.py
-index 4eb9958571af512f8cde3c7729804e28b083a150..081a980a10fbb797e8a110c448e7c5d913550788 100644
+index 4eb9958571af512f8cde3c7729804e28b083a150..7c649c9a03b4a254e6c044f58fab726cbda5f2c7 100644
 --- a/omnigent/server/routes/sessions/routes_core.py
 +++ b/omnigent/server/routes/sessions/routes_core.py
-@@ -2074,6 +2074,7 @@ def register_core_routes(
+@@ -261,6 +261,7 @@ from omnigent.server.routes._sessions.helpers import (
+     _require_codex_approval_mode_forward,
+     _require_collaboration_mode_forward,
+     _require_cost_control_label_authority,
++    _require_host_chooses_provider,
+     _require_permission_mode_forward,
+     _resolve_harness,
+     _runner_supports_side_chat_settings,
+@@ -278,6 +279,7 @@ from omnigent.server.routes._sessions.helpers import (
+     _title_content_from_item,
+     _validate_terminal_launch_args,
+     _validated_cost_control_mode_override,
++    _validated_provider_override,
+     _validated_subagent_routing_override,
+     reconcile_orphaned_running_status,
+     tunnel_is_local,
+@@ -2074,6 +2076,7 @@ def register_core_routes(
                  ),
                  # The session had no runner bound, so nothing is superseded.
                  superseded_runner_ids=(),
@@ -1150,11 +1444,133 @@ index 4eb9958571af512f8cde3c7729804e28b083a150..081a980a10fbb797e8a110c448e7c5d9
              )
          )
          launch_timeout_s = resolve_launch_timeout_s()
+@@ -3172,6 +3175,24 @@ def register_core_routes(
+                 "This role's child",
+             )
+ 
++        from omnigent.models.model_catalog import spec_harness
++
++        if parsed_metadata.provider_override is not None:
++            if parsed_metadata.parent_session_id is not None:
++                raise OmnigentError(
++                    "An uploaded sub-agent runs on its parent's provider. Create it from an "
++                    "existing agent to choose another.",
++                    code=ErrorCode.INVALID_INPUT,
++                )
++            _validated_provider_override(
++                parsed_metadata.provider_override,
++                spec,
++                host_id=parsed_metadata.host_id,
++                host_type=parsed_metadata.host_type,
++                harness=spec_harness(spec),
++            )
++            _require_host_chooses_provider(request, parsed_metadata.host_id)
++
+         # Caller-supplied external host: validate the workspace against
+         # the uploaded spec's os_env boundary BEFORE creating the row
+         # (mirroring the JSON path — a bad workspace never produces a
+@@ -3249,7 +3270,6 @@ def register_core_routes(
+             parent=inference_parent,
+             model_override=parsed_metadata.model_override,
+         )
+-        from omnigent.models.model_catalog import spec_harness
+         from omnigent.server.routes._session_harness_readiness import (
+             require_codex_plan_launch_support,
+             validate_create_harness_readiness,
+@@ -3394,6 +3414,12 @@ def register_core_routes(
+                             ),
+                             remove_created_worktree,
+                         )
++                if parsed_metadata.provider_override is not None:
++                    await asyncio.to_thread(
++                        conversation_store.set_provider_override,
++                        result.session_id,
++                        parsed_metadata.provider_override,
++                    )
+                 if parsed_metadata.sibling_source_id is not None:
+                     from omnigent.server.session_families import complete_sibling_creation
+ 
+diff --git a/omnigent/server/routes/sessions/routes_permissions.py b/omnigent/server/routes/sessions/routes_permissions.py
+index 74ec3833bbaabeb0c164eca9867d22009f009318..aad75ba8de123e6d76fcf0f215cba76c88e6ba77 100644
+--- a/omnigent/server/routes/sessions/routes_permissions.py
++++ b/omnigent/server/routes/sessions/routes_permissions.py
+@@ -455,6 +455,7 @@ def _to_agent_object(
+     skills: list[SkillSummary] = []
+     terminals: list[str] = []
+     loads_user_settings = True
++    pins_credential = False
+     # Harness/kind for the UI; None until the spec loads (mirrors the
+     # GET /v1/agents catalog so both endpoints report it consistently).
+     harness: str | None = None
+@@ -486,6 +487,7 @@ def _to_agent_object(
+                 if s.user_invocable
+             ]
+             loads_user_settings = loaded.spec.loads_user_settings
++            pins_credential = loaded.spec.executor.pins_credential
+             from omnigent.mcp_selection import selected_mcp_spec
+ 
+             # Only a caller who may edit this session's own agent sees full
+@@ -539,4 +541,5 @@ def _to_agent_object(
+         skills=skills,
+         terminals=terminals,
+         loads_user_settings=loads_user_settings,
++        pins_credential=pins_credential,
+     )
+diff --git a/omnigent/server/routes/sessions/routes_resources.py b/omnigent/server/routes/sessions/routes_resources.py
+index 9d85e87f3f0112b3528eff571bbbb950dda3b40d..0cdd361c079f2809948bedf5d861f0cf18aef77e 100644
+--- a/omnigent/server/routes/sessions/routes_resources.py
++++ b/omnigent/server/routes/sessions/routes_resources.py
+@@ -2726,11 +2726,11 @@ def register_resources_routes(
+         """
+         Move a terminal resource to another session without closing it.
+ 
+-        Used by native Claude ``/clear`` rotation: ownership changes
+-        from the previous conversation to the fresh one while the tmux
+-        pane keeps running. A successful transfer also carries the
+-        source host, workspace, and git branch to the target because the
+-        live terminal remains on that same placement. The caller must own
++        Used by native Claude ``/clear`` rotation and Codex's new thread:
++        ownership changes from the previous conversation to the fresh one
++        while the tmux pane keeps running. A successful transfer also
++        carries the source host, workspace, git branch and provider to the
++        target because the live terminal remains on that same placement. The caller must own
+         both sessions and the source host.
+ 
+         :param request: The incoming FastAPI request (for auth) with
+@@ -2807,6 +2807,10 @@ def register_resources_routes(
+                 conv.workspace,
+                 conv.git_branch,
+             )
++            # The pane keeps the account it was started on, so relaunches must too.
++            await asyncio.to_thread(
++                conversation_store.set_provider_override, target_session_id, conv.provider_override
++            )
+ 
+         # Announce both sides back to back on the loop, as the synchronous calls
+         # did, so no other request's event can land between them. Then append both
 diff --git a/omnigent/server/schemas.py b/omnigent/server/schemas.py
-index 3d7daaaef362f79ec5a03e233c01ad468b629e41..3d25785e41dd20baac5d244c2065255c2635caf5 100644
+index 3d7daaaef362f79ec5a03e233c01ad468b629e41..9a42b29c1bce6f60c7494518e6f1fe7e7d7e20bf 100644
 --- a/omnigent/server/schemas.py
 +++ b/omnigent/server/schemas.py
-@@ -1906,6 +1906,13 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
+@@ -502,6 +502,9 @@ class AgentObject(BaseModel):
+         the user's Claude settings and user-scope MCP servers. ``False`` when the
+         spec's ``skills: none`` runs the CLI with no setting sources; ``True``
+         when the bundle cannot be loaded.
++    :param pins_credential: Whether the spec names its own credential, so a session
++        for this agent refuses a ``provider_override``. ``False`` when the bundle
++        cannot be loaded.
+     :param policies: Guardrails policies declared on the agent.
+         Each entry summarises the policy name, type, and
+         phases. Empty list when the spec declares no policies
+@@ -544,6 +547,7 @@ class AgentObject(BaseModel):
+     mcp_servers: list[MCPServerSummary] = Field(default_factory=list)
+     mcp_servers_editable: bool = False
+     loads_user_settings: bool = True
++    pins_credential: bool = False
+     mcp_registry_editable: bool = False
+     policies: list[PolicySummary] = Field(default_factory=list)
+     skills: list[SkillSummary] = Field(default_factory=list)
+@@ -1906,6 +1910,13 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
          sessions, which keep their own permission rules, and for harnesses
          without such a mode. A CLI that refuses the mode at launch, as Claude
          Code does when its settings turn auto mode off, starts in its default.
@@ -1168,7 +1584,7 @@ index 3d7daaaef362f79ec5a03e233c01ad468b629e41..3d25785e41dd20baac5d244c2065255c
      :param smart_routing_message: The user's first-message text, used to
          route the harness at create time. Only read on the top-level
          Smart Routing path (``harness_override: "auto"`` on a native
-@@ -1953,6 +1960,7 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
+@@ -1953,6 +1964,7 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
      cost_control_mode_override: str | None = None
      subagent_routing_override: str | None = None
      harness_override: str | None = None
@@ -1176,7 +1592,25 @@ index 3d7daaaef362f79ec5a03e233c01ad468b629e41..3d25785e41dd20baac5d244c2065255c
      smart_routing_message: str | None = None
  
      @model_validator(mode="after")
-@@ -2617,6 +2625,8 @@ class SessionResponse(BaseModel):
+@@ -2140,6 +2152,9 @@ class SessionCreateMetadata(_SandboxProfileSelection):
+         the JSON create's ``model_override``, so the bundle's model stays
+         its default. Validated against the shared model-id charset.
+         ``None`` means use the agent default.
++    :param provider_override: The host provider the session runs on, as on the
++        JSON create, e.g. ``"claude-max2"``. Requires ``host_id``; a child
++        upload cannot set it.
+     :param host_id: Optional host to launch the runner on, e.g.
+         ``"host_a1b2c3d4..."``. When set, the server generates a
+         binding token, writes the expected runner_id to the session
+@@ -2191,6 +2206,7 @@ class SessionCreateMetadata(_SandboxProfileSelection):
+     labels: dict[str, str] = Field(default_factory=dict)
+     reasoning_effort: str | None = None
+     model_override: str | None = None
++    provider_override: str | None = None
+     host_id: str | None = None
+     # A managed create's ``host_id``, moved here at validation (mirrors SessionCreateRequest).
+     requested_host_id: SkipJsonSchema[str | None] = None
+@@ -2617,6 +2633,8 @@ class SessionResponse(BaseModel):
          a row created before this became explicit inherits nothing.
          Stamped ``"on"`` at create for Smart Routing sessions; also set
          via ``PATCH /v1/sessions/{id}``.
@@ -1185,7 +1619,7 @@ index 3d7daaaef362f79ec5a03e233c01ad468b629e41..3d25785e41dd20baac5d244c2065255c
      :param share_workspace_files: Whether the owner opted into letting
          view-level collaborators browse the workspace (Files/Changes/GitHub
          surfaces). ``False`` by default — read grants share the conversation
-@@ -2808,6 +2818,7 @@ class SessionResponse(BaseModel):
+@@ -2808,6 +2826,7 @@ class SessionResponse(BaseModel):
      harness: str | None = None
      permission_mode: str | None = None
      model_override: str | None = None
@@ -1193,8 +1627,24 @@ index 3d7daaaef362f79ec5a03e233c01ad468b629e41..3d25785e41dd20baac5d244c2065255c
      cost_control_mode_override: str | None = None
      subagent_routing_override: str | None = None
      share_workspace_files: bool = False
+diff --git a/omnigent/spec/types.py b/omnigent/spec/types.py
+index bdd299961661abf3b7c2b95b1cbe00dc2f59af82..12d1c8429a8ffba952374d4dac395a5cc6b1f642 100644
+--- a/omnigent/spec/types.py
++++ b/omnigent/spec/types.py
+@@ -640,6 +640,11 @@ class ExecutorSpec:  # type: ignore[explicit-any]  # config: dict[str, Any] fiel
+     # None = fall back to env vars / profile defaults.
+     auth: ApiKeyAuth | DatabricksAuth | ProviderAuth | None = None
+ 
++    @property
++    def pins_credential(self) -> bool:
++        """Whether the spec names its own credential, in ``auth`` or a legacy ``profile``."""
++        return self.auth is not None or bool(self.profile or self.config.get("profile"))
++
+     @property
+     def harness_kind(self) -> str:
+         """
 diff --git a/omnigent/stores/conversation_store/__init__.py b/omnigent/stores/conversation_store/__init__.py
-index d1ca803f0206262105074e99a834fc6858891401..21cc499ed333bfbe22cd9a131ddc98a84fb7ab82 100644
+index d1ca803f0206262105074e99a834fc6858891401..092b210b8331473778f1e039452606e9d3c376a6 100644
 --- a/omnigent/stores/conversation_store/__init__.py
 +++ b/omnigent/stores/conversation_store/__init__.py
 @@ -1127,6 +1127,7 @@ class ConversationStore(ABC):
@@ -1213,6 +1663,26 @@ index d1ca803f0206262105074e99a834fc6858891401..21cc499ed333bfbe22cd9a131ddc98a8
          :returns: The newly created :class:`Conversation`.
          :raises NameAlreadyExistsError: If
              ``parent_conversation_id`` is not ``None`` and a
+@@ -1952,6 +1954,19 @@ class ConversationStore(ABC):
+         """
+         raise NotImplementedError
+ 
++    def set_provider_override(
++        self, conversation_id: str, provider: str | None
++    ) -> Conversation | None:
++        """Set the provider a session runs on, keeping its other overrides.
++
++        :param conversation_id: Conversation id, e.g. ``"conv_abc123"``.
++        :param provider: A ``providers:`` entry name, e.g. ``"claude-max2"``,
++            or ``None`` for the host default.
++        :returns: The updated conversation, or ``None`` if it does not exist.
++        :raises NotImplementedError: When the store cannot change it.
++        """
++        raise NotImplementedError("this store cannot change a session's provider")
++
+     @abstractmethod
+     def update_conversation_with_changes(
+         self,
 diff --git a/omnigent/stores/conversation_store/overrides.py b/omnigent/stores/conversation_store/overrides.py
 index eaead5fcfe7fcc648f381465cceb195eb58844ad..4dd832810b916121b088b78d6bc87e6491dd9e45 100644
 --- a/omnigent/stores/conversation_store/overrides.py
@@ -1228,7 +1698,7 @@ index eaead5fcfe7fcc648f381465cceb195eb58844ad..4dd832810b916121b088b78d6bc87e64
      # with view-level collaborators; absent (SQL NULL blob key) otherwise.
      "share_workspace_files",
 diff --git a/omnigent/stores/conversation_store/sqlalchemy_store.py b/omnigent/stores/conversation_store/sqlalchemy_store.py
-index 4d867f9e8e9ceae2c50c4aa54c1ca5a5729e368b..56330261145e9d1808dc730ef98252bf3aa3ced3 100644
+index 4d867f9e8e9ceae2c50c4aa54c1ca5a5729e368b..0a4458239517597517272aabfbf8410adf42576e 100644
 --- a/omnigent/stores/conversation_store/sqlalchemy_store.py
 +++ b/omnigent/stores/conversation_store/sqlalchemy_store.py
 @@ -659,6 +659,7 @@ def _to_conversation(
@@ -1255,7 +1725,49 @@ index 4d867f9e8e9ceae2c50c4aa54c1ca5a5729e368b..56330261145e9d1808dc730ef98252bf
              }
          )
          prepared_labels = _prepare_label_updates(labels) if labels else {}
-@@ -10652,6 +10655,9 @@ class SqlAlchemyConversationStore(ConversationStore):
+@@ -8105,6 +8108,41 @@ class SqlAlchemyConversationStore(ConversationStore):
+             )
+         return stmt.where(row < cursor_row_values if descending_scan else row > cursor_row_values)
+ 
++    def set_provider_override(
++        self, conversation_id: str, provider: str | None
++    ) -> Conversation | None:
++        """
++        Set the provider a session runs on, keeping its other overrides.
++
++        :param conversation_id: Conversation id, e.g. ``"conv_abc123"``.
++        :param provider: A ``providers:`` entry name, e.g. ``"claude-max2"``,
++            or ``None`` for the host default.
++        :returns: The updated conversation, or ``None`` if it does not exist.
++        """
++        now = now_epoch()
++
++        def update_ap(ap_sess: Session) -> bool:
++            row_query = select(SqlConversation).where(
++                SqlConversation.workspace_id == current_workspace_id(),
++                SqlConversation.id == conversation_id,
++            )
++            if self._supports_for_update:
++                row_query = row_query.with_for_update()
++            row = ap_sess.scalar(row_query)
++            if not row:
++                return False
++            overrides = _decode_session_overrides(row.session_overrides)
++            overrides["provider_override"] = provider
++            row.session_overrides = _encode_session_overrides(overrides)
++            row.updated_at = now
++            return True
++
++        if not run_write_transaction(
++            self._conv_session_immediate, "set_session_provider", update_ap
++        ):
++            return None
++        return self.get_conversation(conversation_id)
++
+     def update_conversation_with_changes(
+         self,
+         conversation_id: str,
+@@ -10652,6 +10690,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                          if continue_source
                          else {}
                      ),
@@ -1266,10 +1778,35 @@ index 4d867f9e8e9ceae2c50c4aa54c1ca5a5729e368b..56330261145e9d1808dc730ef98252bf
              )
              new_conv_values: dict[str, Any] = {
 diff --git a/openapi.json b/openapi.json
-index b3e9a3356aa195fd13b6b3a7619bc521f148a28d..08e3e3db46cac83321c7561f10a863034cb8e39c 100644
+index b3e9a3356aa195fd13b6b3a7619bc521f148a28d..3d0910d2d26f2d14bb5954d80780548df302535f 100644
 --- a/openapi.json
 +++ b/openapi.json
-@@ -4735,6 +4735,62 @@
+@@ -370,6 +370,11 @@
+             "title": "Object",
+             "type": "string"
+           },
++          "pins_credential": {
++            "default": false,
++            "title": "Pins Credential",
++            "type": "boolean"
++          },
+           "policies": {
+             "items": {
+               "$ref": "#/components/schemas/PolicySummary"
+@@ -632,6 +637,12 @@
+             "title": "Object",
+             "type": "string"
+           },
++          "pins_credential": {
++            "default": false,
++            "description": "Whether the spec names its own credential, so a session for this agent refuses a `provider_override`. `False` when the bundle cannot be loaded.",
++            "title": "Pins Credential",
++            "type": "boolean"
++          },
+           "policies": {
+             "description": "Guardrails policies declared on the agent. Each entry summarises the policy name, type, and phases. Empty list when the spec declares no policies or when the bundle cannot be loaded.",
+             "items": {
+@@ -4735,6 +4746,62 @@
          "title": "HostModelOptionsResponse",
          "type": "object"
        },
@@ -1332,7 +1869,7 @@ index b3e9a3356aa195fd13b6b3a7619bc521f148a28d..08e3e3db46cac83321c7561f10a86303
        "ImportFailureRef": {
          "description": "One session that could not be imported, with a user-facing reason.\n\n`external_session_id` / `source` name the source session when known (a\nhost that reports only a count leaves them `None`); `reason` explains the\nfailure so the UI can show it instead of an anonymous \"N failed\". Also the\nshape of each `{\"event\": \"failed\", ...}` line on the stream endpoint, and of\neach skipped session (`{\"event\": \"skipped\", ...}`, code `session_empty`): one\nthat wasn't imported because it has no history.",
          "properties": {
-@@ -7720,6 +7776,18 @@
+@@ -7720,6 +7787,18 @@
              "default": null,
              "title": "Project Identity Id"
            },
@@ -1351,7 +1888,27 @@ index b3e9a3356aa195fd13b6b3a7619bc521f148a28d..08e3e3db46cac83321c7561f10a86303
            "reasoning_effort": {
              "anyOf": [
                {
-@@ -10974,6 +11042,18 @@
+@@ -10662,6 +10741,19 @@
+             "default": null,
+             "title": "Project Id"
+           },
++          "provider_override": {
++            "anyOf": [
++              {
++                "type": "string"
++              },
++              {
++                "type": "null"
++              }
++            ],
++            "default": null,
++            "description": "The host provider the session runs on, as on the JSON create, e.g. `\"claude-max2\"`. Requires `host_id`; a child upload cannot set it.",
++            "title": "Provider Override"
++          },
+           "reasoning_effort": {
+             "anyOf": [
+               {
+@@ -10974,6 +11066,18 @@
              "default": null,
              "title": "Project Identity Id"
            },
@@ -1370,7 +1927,7 @@ index b3e9a3356aa195fd13b6b3a7619bc521f148a28d..08e3e3db46cac83321c7561f10a86303
            "reasoning_effort": {
              "anyOf": [
                {
-@@ -14765,6 +14845,18 @@
+@@ -14765,6 +14869,18 @@
              ],
              "title": "Project Id"
            },
@@ -1389,7 +1946,7 @@ index b3e9a3356aa195fd13b6b3a7619bc521f148a28d..08e3e3db46cac83321c7561f10a86303
            "reasoning_effort": {
              "anyOf": [
                {
-@@ -21765,6 +21857,59 @@
+@@ -21765,6 +21881,59 @@
          ]
        }
      },
@@ -1552,15 +2109,16 @@ index 1f25826a76d21e2c91d306f00b441d9bc27a4768..df60f510be32fb2a86cff4662a5ffb26
      frame = decode_host_frame(
          json.dumps(
 diff --git a/tests/onboarding/test_subscription_accounts.py b/tests/onboarding/test_subscription_accounts.py
-index b81d0d09b151b6d414bfbe12543f8fd57eb299cf..c2fbbd281502e67f007528d60c4f9cbe815a5a0f 100644
+index b81d0d09b151b6d414bfbe12543f8fd57eb299cf..31bccac874a7d76951d52d9501b856d1c9db0247 100644
 --- a/tests/onboarding/test_subscription_accounts.py
 +++ b/tests/onboarding/test_subscription_accounts.py
-@@ -10,18 +10,23 @@ from typing import Any
+@@ -10,22 +10,29 @@ from typing import Any
  import pytest
  import yaml
  
 -from omnigent.errors import OmnigentError
 +from omnigent.errors import ErrorCode, OmnigentError
++from omnigent.inference_config import resolve_bound_provider
  from omnigent.onboarding import harness_install, harness_readiness
  from omnigent.onboarding.provider_config import (
 +    SESSION_PROVIDER_ENV,
@@ -1580,7 +2138,12 @@ index b81d0d09b151b6d414bfbe12543f8fd57eb299cf..c2fbbd281502e67f007528d60c4f9cbe
      subscription_home_env,
      subscription_logged_in,
      subscription_login_command,
-@@ -239,3 +244,155 @@ def test_codex_account_without_login_does_not_fall_back(
+ )
++from omnigent.spec.types import ProviderAuth
+ 
+ 
+ def _providers(**entries: dict[str, object]) -> dict[str, object]:
+@@ -239,3 +246,198 @@ def test_codex_account_without_login_does_not_fall_back(
      launch = app_server._resolve_subscription_launch(load_providers(config)["b"], None, config)
  
      assert launch.login_required
@@ -1633,6 +2196,9 @@ index b81d0d09b151b6d414bfbe12543f8fd57eb299cf..c2fbbd281502e67f007528d60c4f9cbe
 +    [
 +        ("nope", "claude-native", "'nope' is not configured on this host"),
 +        ("codex_b", "claude-native", "cannot run the 'claude-native' harness"),
++        ("codex_b", "openai-agents", "cannot run the 'openai-agents' harness"),
++        ("codex_b", "antigravity", "only Claude and Codex harnesses can"),
++        ("dbx", "pi-native", "only Claude and Codex harnesses can"),
 +        ("max2", "claude-sdk", "'max2' is not logged in"),
 +    ],
 +)
@@ -1641,6 +2207,33 @@ index b81d0d09b151b6d414bfbe12543f8fd57eb299cf..c2fbbd281502e67f007528d60c4f9cbe
 +) -> None:
 +    with pytest.raises(OmnigentError, match=message):
 +        session_runner_env(_session_config(tmp_path), provider, harness)
++
++
++@pytest.mark.parametrize("chosen,harness", [("max1", "claude-native"), ("dbx", "codex-native")])
++def test_a_harness_binding_never_replaces_the_chosen_provider(
++    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, chosen: str, harness: str
++) -> None:
++    config = _session_config(tmp_path)
++    _write_claude_login(tmp_path / "m1")
++    family_other = "dbx" if chosen == "max1" else "codex_b"
++    config["inference"] = {"harnesses": {harness: {"provider": family_other}}}
++
++    message = f"binds it to '{family_other}'"
++    with pytest.raises(OmnigentError, match=message) as refused:
++        session_runner_env(config, chosen, harness)
++    assert refused.value.code == ErrorCode.HARNESS_NOT_CONFIGURED
++    # A sub-agent of another harness shares the runner, so the launch check never saw it.
++    monkeypatch.setenv(SESSION_PROVIDER_ENV, chosen)
++    with pytest.raises(OmnigentError, match=message):
++        resolve_bound_provider(config, harness)
++    # The agent's own pin wins over the session's choice, and may match the binding.
++    bound = resolve_bound_provider(config, harness, ProviderAuth(name=family_other))
++    assert bound is not None and bound.name == family_other
++
++    config["inference"] = {"harnesses": {harness: {"provider": chosen}}}
++    assert session_runner_env(config, chosen, harness)[SESSION_PROVIDER_ENV] == chosen
++    bound = resolve_bound_provider(config, harness)
++    assert bound is not None and bound.name == chosen
 +
 +
 +def test_session_provider_becomes_the_default_for_its_family(
@@ -1679,6 +2272,19 @@ index b81d0d09b151b6d414bfbe12543f8fd57eb299cf..c2fbbd281502e67f007528d60c4f9cbe
 +    # A gateway account has no login directory for the launch to diverge from.
 +    monkeypatch.setenv(SESSION_PROVIDER_ENV, "dbx")
 +    require_session_account_dir("claude", tmp_path / "elsewhere")
++
++
++def test_provider_label_leaves_out_credentials_in_the_base_url() -> None:
++    config = _providers(
++        gateway={
++            "kind": "gateway",
++            "anthropic": {"base_url": "https://user:s3cret@gw.example:8443/v1", "api_key": "k"},
++        }
++    )
++
++    [row] = provider_choices(config, "claude-native")
++
++    assert row["label"] == "gateway · gw.example:8443"
 +
 +
 +def test_provider_choices_list_family_providers_without_secrets(tmp_path: Path) -> None:
@@ -1737,7 +2343,7 @@ index b81d0d09b151b6d414bfbe12543f8fd57eb299cf..c2fbbd281502e67f007528d60c4f9cbe
 +    with pytest.raises(OmnigentError, match="not logged in"):
 +        _runner_account_env(frame)
 diff --git a/tests/runner/test_app_claude_native_launch_args.py b/tests/runner/test_app_claude_native_launch_args.py
-index 81a2ec306aebbfe6608ca53681e60892a4d63c15..53feb96346caa3dff7a8b942206e1e415dca61af 100644
+index 81a2ec306aebbfe6608ca53681e60892a4d63c15..0a586aabdbbd4cab1c5d0bd63b46d727ea5e5700 100644
 --- a/tests/runner/test_app_claude_native_launch_args.py
 +++ b/tests/runner/test_app_claude_native_launch_args.py
 @@ -1971,6 +1971,70 @@ async def test_auto_create_claude_terminal_logs_stage_timings(
@@ -1777,7 +2383,7 @@ index 81a2ec306aebbfe6608ca53681e60892a4d63c15..53feb96346caa3dff7a8b942206e1e41
 +    monkeypatch.setattr("omnigent.onboarding.subscription_accounts.load_config", lambda: config)
 +    monkeypatch.setattr(
 +        "omnigent.harnesses.claude_native.bridge.ensure_claude_workspace_trusted",
-+        lambda workspace, env=None: seeded.append(workspace),
++        lambda workspace, env=None, **_kwargs: seeded.append(workspace),
 +    )
 +    monkeypatch.setattr(
 +        "omnigent.harness_startup_config.resolve_harness_command", lambda *_a, **_k: "env"
@@ -1811,8 +2417,119 @@ index 81a2ec306aebbfe6608ca53681e60892a4d63c15..53feb96346caa3dff7a8b942206e1e41
  @pytest.mark.parametrize(
      "subagent_started,turn_started",
      [(True, True), (True, False), (False, True), (False, False)],
+diff --git a/tests/server/integration/test_multipart_create_host_launch.py b/tests/server/integration/test_multipart_create_host_launch.py
+index 384aef503c6eb259d0a15578265f31fca063746c..97e7a37d1c51ac835eeb33c876537543f3deae87 100644
+--- a/tests/server/integration/test_multipart_create_host_launch.py
++++ b/tests/server/integration/test_multipart_create_host_launch.py
+@@ -32,6 +32,7 @@ from fastapi import FastAPI
+ from omnigent.harness_availability import HarnessAvailability
+ from omnigent.host.frames import (
+     CAP_CODEX_PLAN_AT_LAUNCH,
++    CAP_SESSION_PROVIDER,
+     HostHelloFrame,
+     HostLaunchRunnerFrame,
+     HostStatFrame,
+@@ -153,18 +154,24 @@ async def register_host(
+     :param app: App whose ``host_registry`` to register into.
+     :param db_uri: DB URI so the ``host_id`` FK target row exists.
+     :returns: Async iterator yielding a ``register`` factory. Kwargs:
+-        ``launch_status`` (``"launched"``/``"failed"``). Returns the
++        ``launch_status`` (``"launched"``/``"failed"``) and the host's
++        ``capabilities``. Returns the
+         :class:`_HostCapture` accumulating frames the host received.
+     """
+     conns: list[HostConnection] = []
+ 
+-    def _register(*, launch_status: str = "launched") -> _HostCapture:
++    def _register(
++        *, launch_status: str = "launched", capabilities: list[str] | None = None
++    ) -> _HostCapture:
+         HostStore(db_uri).upsert_on_connect(_HOST_ID, "bundle-host", RESERVED_USER_LOCAL)
+         conn = app.state.host_registry.register(
+             host_id=_HOST_ID,
+             ws=_FakeWebSocket(),  # type: ignore[arg-type] — duck-typed
+             hello=HostHelloFrame(
+-                version="0.1.0-test", frame_protocol_version=1, name="bundle-host"
++                version="0.1.0-test",
++                frame_protocol_version=1,
++                name="bundle-host",
++                capabilities=capabilities or [],
+             ),
+             owner=RESERVED_USER_LOCAL,
+         )
+@@ -286,6 +293,70 @@ async def test_multipart_create_with_host_id_binds_and_launches(
+     assert any(frame.path == _WORKSPACE for frame in cap.stats)
+ 
+ 
++_CLAUDE_EXECUTOR = {"type": "omnigent", "config": {"harness": "claude-sdk"}}
++
++
++async def test_multipart_create_launches_on_the_chosen_provider(
++    register_host: RegisterHost,
++    client: httpx.AsyncClient,
++    conv_store: SqlAlchemyConversationStore,
++) -> None:
++    """An uploaded agent's session runs on the account chosen with it."""
++    cap = register_host(capabilities=[CAP_SESSION_PROVIDER])
++
++    resp = await _multipart_create(
++        client,
++        {"host_id": _HOST_ID, "workspace": _WORKSPACE, "provider_override": "claude-max2"},
++        executor=_CLAUDE_EXECUTOR,
++    )
++
++    assert resp.status_code == 201, resp.text
++    conv = conv_store.get_conversation(resp.json()["session_id"])
++    assert conv is not None
++    assert conv.provider_override == "claude-max2"
++    assert [frame.provider for frame in cap.launch] == ["claude-max2"]
++
++
++@pytest.mark.parametrize(
++    ("placement", "capabilities", "executor", "detail"),
++    [
++        ({}, [CAP_SESSION_PROVIDER], {}, "requires a session bound to a connected host"),
++        ({"host_id": _HOST_ID, "workspace": _WORKSPACE}, [], {}, "Update the host"),
++        (
++            {"host_id": _HOST_ID, "workspace": _WORKSPACE},
++            [CAP_SESSION_PROVIDER],
++            {"auth": {"type": "provider", "name": "claude-max1"}},
++            "pins its credential",
++        ),
++        ({"parent_session_id": "parent"}, [CAP_SESSION_PROVIDER], {}, "its parent's provider"),
++    ],
++    ids=["no-host", "old-host", "pinned", "child"],
++)
++async def test_multipart_create_refuses_a_provider_it_cannot_apply(
++    register_host: RegisterHost,
++    client: httpx.AsyncClient,
++    placement: dict[str, object],
++    capabilities: list[str],
++    executor: dict[str, object],
++    detail: str,
++) -> None:
++    """A choice that would be ignored fails the create, with nothing launched."""
++    cap = register_host(capabilities=capabilities)
++    if "parent_session_id" in placement:
++        parent = await _multipart_create(client, {}, agent_name="parent-agent")
++        placement = {"parent_session_id": parent.json()["session_id"]}
++
++    resp = await _multipart_create(
++        client,
++        {**placement, "provider_override": "claude-max2"},
++        executor={**_CLAUDE_EXECUTOR, **executor},
++    )
++
++    assert resp.status_code == 400, resp.text
++    assert detail in resp.text
++    assert cap.launch == []
++
++
+ async def test_multipart_create_launch_failure_keeps_binding(
+     register_host: RegisterHost,
+     client: httpx.AsyncClient,
 diff --git a/tests/server/integration/test_session_host_launch.py b/tests/server/integration/test_session_host_launch.py
-index 7303f0d691cd13375e9babc6cf1df1e0848fb9f6..acb91e34751462b73f9280216b6ded90fd91bd0b 100644
+index 7303f0d691cd13375e9babc6cf1df1e0848fb9f6..49ee9d05f6b514f9c046688318ea0ca4ac3ff4b1 100644
 --- a/tests/server/integration/test_session_host_launch.py
 +++ b/tests/server/integration/test_session_host_launch.py
 @@ -39,6 +39,7 @@ from omnigent.entities import Conversation, MessageData, NewConversationItem
@@ -1846,7 +2563,7 @@ index 7303f0d691cd13375e9babc6cf1df1e0848fb9f6..acb91e34751462b73f9280216b6ded90
          )
      )
      await comm.send_input({"type": "websocket.receive", "text": hello})
-@@ -570,6 +574,72 @@ async def test_inline_launch_binds_runner_and_returns_host(
+@@ -570,6 +574,146 @@ async def test_inline_launch_binds_runner_and_returns_host(
      assert conv.workspace == _WORKSPACE
  
  
@@ -1881,6 +2598,80 @@ index 7303f0d691cd13375e9babc6cf1df1e0848fb9f6..acb91e34751462b73f9280216b6ded90
 +    conv = SqlAlchemyConversationStore(db_uri).get_conversation(resp.json()["id"])
 +    assert conv is not None
 +    assert conv.provider_override == "claude-max2"
++
++
++async def _session_on_provider(
++    client: httpx.AsyncClient, comm: ApplicationCommunicator, provider: str = "claude-max2"
++) -> dict[str, Any]:
++    """Create a claude-native session on *provider*, answering the host's launch."""
++    agent = await create_test_agent(
++        client, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
++    )
++    responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
++    resp = await client.post(
++        "/v1/sessions",
++        json={
++            "agent_id": agent["id"],
++            "host_id": _HOST_ID,
++            "workspace": _WORKSPACE,
++            "provider_override": provider,
++        },
++    )
++    await responder
++    assert resp.status_code == 201, resp.text
++    return resp.json()
++
++
++async def test_relaunch_keeps_the_session_provider_or_fails(
++    client: httpx.AsyncClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """A relaunched runner starts on the session's account, never on the host's default."""
++    from omnigent.server.routes import sessions as sessions_module
++
++    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.0)
++    comm = await _connect_host(app, capabilities=[CAP_SESSION_PROVIDER])
++    session = await _session_on_provider(client, comm)
++
++    post = asyncio.create_task(_post_hello(client, session["id"]))
++    frame = await _wait_for_launch(comm, budget_s=budget(5.0))
++    post.cancel()
++    with contextlib.suppress(asyncio.CancelledError, Exception):
++        await post
++    assert frame is not None and frame.provider == "claude-max2"
++
++    # A host that was downgraded would drop the field and use its default account.
++    app.state.host_registry.get(_HOST_ID).hello.capabilities.clear()
++    refused = await _post_hello(client, session["id"])
++    assert refused.status_code == 202, refused.text
++    items = (await client.get(f"/v1/sessions/{session['id']}/items")).json()["data"]
++    assert "Update the host to run this session on provider 'claude-max2'" in items[-1]["message"]
++    assert not await _expect_no_launch(comm, budget_s=0.2)
++
++
++async def test_fork_launched_from_the_hosts_route_keeps_the_provider_or_fails(
++    client: httpx.AsyncClient, app: FastAPI
++) -> None:
++    """A fork carries its source's account to the runner the web dialog launches for it."""
++    comm = await _connect_host(app, capabilities=[CAP_SESSION_PROVIDER])
++    source = await _session_on_provider(client, comm)
++
++    async def fork_launch() -> dict[str, str]:
++        fork = await client.post(f"/v1/sessions/{source['id']}/fork", json={})
++        assert fork.status_code == 201, fork.text
++        assert fork.json()["provider_override"] == "claude-max2"
++        return {"session_id": fork.json()["id"], "workspace": _WORKSPACE}
++
++    responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
++    launched = await client.post(f"/v1/hosts/{_HOST_ID}/runners", json=await fork_launch())
++    frame = await responder
++    assert launched.status_code == 200, launched.text
++    assert frame.provider == "claude-max2"
++
++    app.state.host_registry.get(_HOST_ID).hello.capabilities.clear()
++    refused = await client.post(f"/v1/hosts/{_HOST_ID}/runners", json=await fork_launch())
++    assert refused.status_code == 412, refused.text
++    assert "Update the host" in refused.json()["error"]["message"]
++    assert not await _expect_no_launch(comm, budget_s=0.2)
 +
 +
 +@pytest.mark.parametrize(
@@ -2069,10 +2860,10 @@ index 0000000000000000000000000000000000000000..9804d0669fa7f3e7a3106f5be44b011f
 +    assert response.json()["detail"] == "bad config"
 diff --git a/tests/server/routes/test_session_provider_override.py b/tests/server/routes/test_session_provider_override.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..61e0b501c7a779c700f033f297ddd553e0afcc87
+index 0000000000000000000000000000000000000000..6ecc0c0e72d54e71c5b25cc0c3b1b46420cfd358
 --- /dev/null
 +++ b/tests/server/routes/test_session_provider_override.py
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,151 @@
 +"""Sub-agents inherit their parent's provider only within its family and host."""
 +
 +from __future__ import annotations
@@ -2088,7 +2879,7 @@ index 0000000000000000000000000000000000000000..61e0b501c7a779c700f033f297ddd553
 +    _inherited_provider_override,
 +    _validated_provider_override,
 +)
-+from omnigent.spec.types import ApiKeyAuth, ProviderAuth
++from omnigent.spec.types import ApiKeyAuth, ExecutorSpec, ProviderAuth
 +
 +
 +def _parent(**overrides: Any) -> Conversation:
@@ -2140,29 +2931,144 @@ index 0000000000000000000000000000000000000000..61e0b501c7a779c700f033f297ddd553
 +    )
 +
 +
-+def _agent_with_auth(monkeypatch: pytest.MonkeyPatch, auth: object) -> SimpleNamespace:
-+    spec = SimpleNamespace(executor=SimpleNamespace(auth=auth))
++_TARGET: dict[str, Any] = {
++    "host_id": "host-a",
++    "host_type": "external",
++    "harness": "claude-native",
++}
++
++
++def _agent_with_auth(
++    monkeypatch: pytest.MonkeyPatch, auth: object, **executor: Any
++) -> SimpleNamespace:
++    spec = SimpleNamespace(executor=ExecutorSpec(auth=auth, **executor))  # type: ignore[arg-type]
 +    cache = SimpleNamespace(load=lambda *_a, **_k: SimpleNamespace(spec=spec))
 +    monkeypatch.setattr("omnigent.runtime.get_agent_cache", lambda: cache)
 +    return SimpleNamespace(id="ag", name="pinned", bundle_location="x", session_id=None)
 +
 +
++@pytest.mark.parametrize(
++    "auth,executor,where",
++    [
++        (ApiKeyAuth(api_key="k"), {}, "auth"),
++        (ProviderAuth(name="claude-max1"), {}, "auth"),
++        (None, {"profile": "work"}, "profile"),
++        (None, {"config": {"harness": "claude-native", "profile": "work"}}, "profile"),
++    ],
++)
 +def test_agent_pinning_another_credential_rejects_a_session_provider(
-+    monkeypatch: pytest.MonkeyPatch,
++    monkeypatch: pytest.MonkeyPatch, auth: object, executor: dict[str, Any], where: str
 +) -> None:
-+    agent = _agent_with_auth(monkeypatch, ApiKeyAuth(api_key="k"))
++    agent = _agent_with_auth(monkeypatch, auth, **executor)
 +
-+    with pytest.raises(OmnigentError, match="pins its credential"):
-+        _validated_provider_override("claude-max2", agent, host_id="host-a", host_type="external")
++    # Listed, so a client can leave out a project's account.
++    assert ExecutorSpec(auth=auth, **executor).pins_credential  # type: ignore[arg-type]
++    with pytest.raises(OmnigentError, match=f"pins its credential in executor.{where}"):
++        _validated_provider_override("claude-max2", agent, **_TARGET)
 +
 +
 +def test_agent_pinning_the_same_provider_accepts_it(monkeypatch: pytest.MonkeyPatch) -> None:
 +    agent = _agent_with_auth(monkeypatch, ProviderAuth(name="claude-max2"))
 +
-+    assert (
-+        _validated_provider_override("claude-max2", agent, host_id="host-a", host_type="external")
-+        == "claude-max2"
++    assert _validated_provider_override("claude-max2", agent, **_TARGET) == "claude-max2"
++
++
++@pytest.mark.parametrize(
++    "harness,accepted",
++    [
++        ("claude-native", True),
++        ("claude_sdk", True),
++        ("codex-native", True),
++        ("codex", True),
++        ("pi", False),
++        ("pi-native", False),
++        ("antigravity", False),
++        ("antigravity-native", False),
++        ("qwen", False),
++        ("auto", False),
++        (None, False),
++    ],
++)
++def test_only_harnesses_that_honour_a_provider_accept_one(
++    monkeypatch: pytest.MonkeyPatch, harness: str | None, accepted: bool
++) -> None:
++    agent = _agent_with_auth(monkeypatch, None)
++    target = {**_TARGET, "harness": harness}
++
++    if accepted:
++        assert _validated_provider_override("max2", agent, **target) == "max2"
++    else:
++        with pytest.raises(OmnigentError, match="cannot run on a chosen provider"):
++            _validated_provider_override("max2", agent, **target)
++
++
++def test_an_agent_whose_pin_cannot_be_read_rejects_a_session_provider(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    agent = _agent_with_auth(monkeypatch, None)
++
++    def _unreadable(*_args: object, **_kwargs: object) -> None:
++        raise OSError("bundle is gone")
++
++    monkeypatch.setattr(
++        "omnigent.runtime.get_agent_cache", lambda: SimpleNamespace(load=_unreadable)
 +    )
++    with pytest.raises(OmnigentError, match="Cannot load agent"):
++        _validated_provider_override("max2", agent, **_TARGET)
+diff --git a/tests/server/routes/test_session_resources.py b/tests/server/routes/test_session_resources.py
+index 08375dc5dd4476233ca89b2e4f72f2dca97b86c9..f8c986c12955752ecedbb3f895130dc5746e9e9e 100644
+--- a/tests/server/routes/test_session_resources.py
++++ b/tests/server/routes/test_session_resources.py
+@@ -262,6 +262,12 @@ class _ConversationStore:
+             conv.git_branch = git_branch
+         return conv
+ 
++    def set_provider_override(self, conversation_id: str, provider: str | None) -> Conversation:
++        """Set the provider a conversation runs on."""
++        conv = self._conversations[conversation_id]
++        conv.provider_override = provider
++        return conv
++
+     def append(
+         self,
+         conversation_id: str,
+@@ -2395,6 +2401,7 @@ async def test_transfer_terminal_authorizes_sessions_and_proxies_to_runner(
+     source.host_id = "host_arca"
+     source.workspace = "/home/alice/workspace"
+     source.git_branch = "feature/clear"
++    source.provider_override = "codex-alt"
+     terminal_resource = {
+         "id": "terminal_bash_s1",
+         "object": "session.resource",
+@@ -2437,6 +2444,8 @@ async def test_transfer_terminal_authorizes_sessions_and_proxies_to_runner(
+     assert target.host_id == "host_arca"
+     assert target.workspace == "/home/alice/workspace"
+     assert target.git_branch == "feature/clear"
++    # A relaunch of the replacement must not fall back to the default account.
++    assert target.provider_override == "codex-alt"
+ 
+ 
+ @pytest.mark.asyncio
+diff --git a/tests/server/routes/test_skills.py b/tests/server/routes/test_skills.py
+index cb2ae3ae9feb08a705177fee00a0d85713850d1d..cb02742dab6ae62f7aa95a834942fe0953183c94 100644
+--- a/tests/server/routes/test_skills.py
++++ b/tests/server/routes/test_skills.py
+@@ -261,6 +261,7 @@ async def test_presession_catalog_matches_filtered_invocations(
+     spec = replace(
+         loaded.spec,
+         skills_filter=skill_filter,
++        executor=replace(loaded.spec.executor, profile="work" if memory_on else None),
+         skills=[
+             SkillSpec(name="bundled", description="Bundled precedence", content="Instructions"),
+             SkillSpec(name="workflow", description="Custom workflow", content="Instructions"),
+@@ -281,6 +282,7 @@ async def test_presession_catalog_matches_filtered_invocations(
+     assert [s.name for s in session.skills] == ["bundled", "workflow"]
+     # `skills: none` runs claude-sdk with no setting sources, so /mcp hides user servers.
+     assert builtin.loads_user_settings is session.loads_user_settings is (skill_filter != "none")
++    assert builtin.pins_credential is session.pins_credential is memory_on
+     discovery = HostSkillDiscovery(
+         lambda _: pytest.fail("Pre-session discovery needs no bundle fetch")
+     )
 diff --git a/tests/server/test_host_registry.py b/tests/server/test_host_registry.py
 index d380154657e42fc6f47c471c0c23ee8cb7c3ea1f..391d59fa43d588b523b20483019c50a59ec93e60 100644
 --- a/tests/server/test_host_registry.py
@@ -2192,3 +3098,46 @@ index d380154657e42fc6f47c471c0c23ee8cb7c3ea1f..391d59fa43d588b523b20483019c50a5
  def test_deregister_returns_false_for_unknown() -> None:
      """
      Verify that deregister reports whether it removed an entry.
+diff --git a/tests/server/test_schemas.py b/tests/server/test_schemas.py
+index e8d3fe7b46bbd8a512aca1087c44d98ce724b671..d8b3047ba1c0190ef3c08e6f0a24cd6683e876a7 100644
+--- a/tests/server/test_schemas.py
++++ b/tests/server/test_schemas.py
+@@ -1467,7 +1467,7 @@ class _AgentCacheStub:
+         spec = SimpleNamespace(
+             mcp_servers=[_HTTP_SERVER, _STDIO_SERVER],
+             description=None,
+-            executor=SimpleNamespace(harness_kind="claude"),
++            executor=SimpleNamespace(harness_kind="claude", pins_credential=False),
+             terminals={},
+             skills=[],
+             loads_user_settings=True,
+diff --git a/tests/stores/test_conversation_store.py b/tests/stores/test_conversation_store.py
+index 435ed775d8eebcca4b106df6084d66efb759197b..b6a89288c840360d374d206268fccf46f1cac164 100644
+--- a/tests/stores/test_conversation_store.py
++++ b/tests/stores/test_conversation_store.py
+@@ -983,6 +983,25 @@ def test_bounded_fetch_labels_pages_keyset_and_chunks_keys(
+     assert [s for s in on_empty_stmts if "FROM conversation_labels" in s] == []
+ 
+ 
++def test_set_provider_override_keeps_the_other_overrides(
++    conversation_store: SqlAlchemyConversationStore,
++) -> None:
++    """Switching a session's provider leaves its model and effort as they were."""
++    created = conversation_store.create_conversation(
++        reasoning_effort="high", model_override="model-a", provider_override="claude-max1"
++    )
++
++    switched = conversation_store.set_provider_override(created.id, "claude-max2")
++
++    assert switched is not None
++    assert switched.provider_override == "claude-max2"
++    assert switched.model_override == "model-a"
++    assert switched.reasoning_effort == "high"
++    cleared = conversation_store.set_provider_override(created.id, None)
++    assert cleared is not None and cleared.provider_override is None
++    assert conversation_store.set_provider_override("0" * 32, "claude-max2") is None
++
++
+ def test_create_with_existing_caller_supplied_id_raises(db_uri: str) -> None:
+     """A stable caller id turns a retry from another store into a typed conflict."""
+     from omnigent.stores.conversation_store import ConversationAlreadyExistsError

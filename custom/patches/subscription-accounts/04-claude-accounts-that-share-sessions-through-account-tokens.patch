@@ -11,7 +11,7 @@ An account with its own config_dir also gets its own transcripts, settings,
 skills and plugins, so a conversation started on one Claude account cannot
 continue on another without moving files, and the accounts drift apart.
 
-A claude subscription entry now accepts token_ref, an env: or keychain:
+A claude subscription entry now accepts token_ref, a keychain:
 reference to a `claude setup-token` token. Claude reads it from
 CLAUDE_CODE_OAUTH_TOKEN, which takes precedence over the login stored in its
 config directory, so token accounts share one ~/.claude and differ only in
@@ -33,28 +33,43 @@ which subscription pays:
 
 Signed-off-by: Desidero <desidero@gmail.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Docs: none (documented with its series in docs/providers.md)
 ---
- omnigent/cli_config.py                        |  77 ++++++++++--
+ omnigent/cli_config.py                        |  98 ++++-
+ omnigent/harnesses/claude_native/main.py      |  60 ++-
+ omnigent/harnesses/codex_native/app_server.py |  12 +-
+ omnigent/inner/claude_sdk_harness.py          |   4 +
  omnigent/onboarding/configure_models.py       |   6 +-
  omnigent/onboarding/harness_readiness.py      |  10 +-
- omnigent/onboarding/provider_config.py        |  44 ++++++-
- omnigent/onboarding/subscription_accounts.py  |  95 ++++++++++++--
- .../runner/background_titles/claude_native.py |  59 ++++++++-
- omnigent/runner/native/orchestration.py       |  30 ++++-
- omnigent/runtime/workflow.py                  |   6 +-
- tests/cli/test_configure_models.py            |  67 +++++++++-
- .../onboarding/test_subscription_accounts.py  |  83 ++++++++++++-
- .../test_app_claude_native_launch_args.py     |  65 +++++++++-
- tests/runner/test_background_session_title.py | 116 ++++++++++++++++++
- tests/runtime/test_provider_spawn_env.py      |  25 ++++
- 13 files changed, 650 insertions(+), 33 deletions(-)
+ omnigent/onboarding/provider_config.py        |  58 ++-
+ omnigent/onboarding/subscription_accounts.py  | 410 ++++++++++++++++--
+ omnigent/runner/app.py                        |   6 +-
+ .../runner/background_titles/claude_native.py |  66 ++-
+ omnigent/runner/native/orchestration.py       |  49 ++-
+ omnigent/runtime/workflow.py                  |  26 +-
+ omnigent/server/routes/_sessions/helpers.py   |   9 +-
+ omnigent/server/routes/host_providers.py      |   3 +-
+ openapi.json                                  |   2 +-
+ tests/cli/test_configure_models.py            | 107 ++++-
+ .../claude_native/test_claude_native.py       |  36 +-
+ tests/inner/test_claude_sdk_harness.py        |   6 +
+ .../onboarding/test_subscription_accounts.py  | 247 ++++++++++-
+ .../test_app_claude_native_launch_args.py     | 180 ++++++++
+ tests/runner/test_background_session_title.py | 196 +++++++++
+ tests/runtime/test_provider_spawn_env.py      | 103 +++++
+ tests/test_native_codex_provider.py           |  25 ++
+ 23 files changed, 1623 insertions(+), 96 deletions(-)
 
 diff --git a/omnigent/cli_config.py b/omnigent/cli_config.py
-index a289abfd4d9782c5263740a6992b63818749a984..53906f48dec17594e494b2af8460b4accb4f522a 100644
+index a289abfd4d9782c5263740a6992b63818749a984..6927219dbb3ae4e0aad1955479de0d50ce0014c9 100644
 --- a/omnigent/cli_config.py
 +++ b/omnigent/cli_config.py
-@@ -627,6 +627,7 @@ def _configure_harness_add(family: str | None = None) -> str | None:
+@@ -624,9 +624,11 @@ def _configure_harness_add(family: str | None = None) -> str | None:
+         GEMINI_FAMILY,
+         OPENAI_FAMILY,
+         PI_SURFACE,
++        PROVIDER_NAME_RE,
          RESPONSES_WIRE_API,
          SUBSCRIPTION_CONFIG_DIR_ENV,
          SUBSCRIPTION_KIND,
@@ -62,7 +77,7 @@ index a289abfd4d9782c5263740a6992b63818749a984..53906f48dec17594e494b2af8460b4ac
          load_providers,
          provider_entry_settings,
          set_default_provider,
-@@ -834,12 +835,18 @@ def _configure_harness_add(family: str | None = None) -> str | None:
+@@ -834,12 +836,18 @@ def _configure_harness_add(family: str | None = None) -> str | None:
          existing_subs = [
              n
              for n, e in load_providers(_load_global_config()).items()
@@ -82,8 +97,15 @@ index a289abfd4d9782c5263740a6992b63818749a984..53906f48dec17594e494b2af8460b4ac
              if cli_name in SUBSCRIPTION_CONFIG_DIR_ENV:
                  choices.append("Add another account (own login directory)")
              picked = select(
-@@ -857,17 +864,29 @@ def _configure_harness_add(family: str | None = None) -> str | None:
+@@ -855,19 +863,38 @@ def _configure_harness_add(family: str | None = None) -> str | None:
+                 ).strip()
+                 if not account_name:
                      return None
++                if not PROVIDER_NAME_RE.fullmatch(account_name):
++                    return (
++                        f"✗ {account_name!r} is not a usable account name: use up to 64 "
++                        "letters, digits, '.', '_' or '-', starting with a letter or digit"
++                    )
                  if account_name in load_providers(_load_global_config()):
                      return f"✗ A provider named {account_name!r} already exists"
 -                account_dir = prompt_text(
@@ -99,8 +121,10 @@ index a289abfd4d9782c5263740a6992b63818749a984..53906f48dec17594e494b2af8460b4ac
 +                    token = prompt_text("Account token", hide_input=True).strip()
 +                    if not token:
 +                        return None
-+                    secret_store.store_secret(account_name, token)
-+                    account_token_ref = f"keychain:{account_name}"
++                    # Prefixed: a provider's API key is stored under its bare name.
++                    secret_name = f"subscription-{account_name}"
++                    secret_store.store_secret(secret_name, token)
++                    account_token_ref = f"keychain:{secret_name}"
 +                else:
 +                    account_dir = prompt_text(
 +                        "Login directory for this account", default=f"~/.{account_name}"
@@ -118,7 +142,7 @@ index a289abfd4d9782c5263740a6992b63818749a984..53906f48dec17594e494b2af8460b4ac
              from omnigent.onboarding.harness_install import harness_install_spec, harness_login
  
              login_family = {agent: fam for fam, agent in _FAMILY_UCODE_AGENT.items()}.get(cli_name)
-@@ -898,8 +917,10 @@ def _configure_harness_add(family: str | None = None) -> str | None:
+@@ -898,8 +925,10 @@ def _configure_harness_add(family: str | None = None) -> str | None:
          # Signing in again re-enables a login dismissed when setup removed an invalid entry.
          _clear_detection_dismissal(cli_name)
          # The default-login subscription's name is derived from the CLI.
@@ -131,7 +155,7 @@ index a289abfd4d9782c5263740a6992b63818749a984..53906f48dec17594e494b2af8460b4ac
  
      elif kind == "gateway":
          gemini_gateway = family == GEMINI_FAMILY
-@@ -3697,6 +3718,8 @@ def _remove_subscription(provider: str, family: str) -> str | None:
+@@ -3697,6 +3726,8 @@ def _remove_subscription(provider: str, family: str) -> str | None:
      from omnigent.onboarding.subscription_accounts import subscription_home_env
  
      entry = load_providers(_load_global_config()).get(provider)
@@ -140,7 +164,7 @@ index a289abfd4d9782c5263740a6992b63818749a984..53906f48dec17594e494b2af8460b4ac
      account_env = subscription_home_env(entry) if entry is not None else {}
      if account_env:
          logout_cmd = " ".join([*(f"{k}={v}" for k, v in account_env.items()), logout_cmd])
-@@ -3725,6 +3748,42 @@ def _remove_subscription(provider: str, family: str) -> str | None:
+@@ -3725,6 +3756,55 @@ def _remove_subscription(provider: str, family: str) -> str | None:
      )
  
  
@@ -148,7 +172,8 @@ index a289abfd4d9782c5263740a6992b63818749a984..53906f48dec17594e494b2af8460b4ac
 +    """Remove a subscription account that signs in with a stored token.
 +
 +    Token accounts share the CLI's default login directory, so this never runs
-+    the CLI's logout; it deletes the stored token and drops our entry.
++    the CLI's logout; it drops our entry and deletes the stored token, unless
++    another entry uses the same one.
 +
 +    :param provider: The provider id, e.g. ``"claude-max2"``.
 +    :param token_ref: The account's token reference, e.g. ``"keychain:claude-max2"``.
@@ -157,8 +182,19 @@ index a289abfd4d9782c5263740a6992b63818749a984..53906f48dec17594e494b2af8460b4ac
 +    """
 +    from omnigent.onboarding import secrets as secret_store
 +    from omnigent.onboarding.interactive import select
++    from omnigent.onboarding.provider_config import load_providers
 +
-+    stored = token_ref.startswith("keychain:")
++    shared_with = next(
++        (
++            name
++            for name, entry in load_providers(_load_global_config()).items()
++            if name != provider
++            and token_ref
++            in (entry.token_ref, *(family.api_key_ref for family in entry.families.values()))
++        ),
++        None,
++    )
++    stored = token_ref.startswith("keychain:") and shared_with is None
 +    choice = select(
 +        f"Remove {disp} account {provider!r}?",
 +        ["Yes — remove it", "No — keep it"],
@@ -166,7 +202,8 @@ index a289abfd4d9782c5263740a6992b63818749a984..53906f48dec17594e494b2af8460b4ac
 +            "Deletes its stored token and removes it here. Your other "
 +            f"{disp} logins are untouched."
 +            if stored
-+            else f"Removes it here. Its token in {token_ref} is left as is.",
++            else f"Removes it here. Its token in {token_ref} is left as is"
++            + (f": {shared_with!r} uses it too." if shared_with else "."),
 +            "Leave the account untouched.",
 +        ],
 +        default=1,
@@ -183,6 +220,207 @@ index a289abfd4d9782c5263740a6992b63818749a984..53906f48dec17594e494b2af8460b4ac
  def _remove_databricks_provider(provider: str) -> str:
      """Remove a databricks provider and clean up ucode's harness wiring.
  
+diff --git a/omnigent/harnesses/claude_native/main.py b/omnigent/harnesses/claude_native/main.py
+index 1f61889cbaf359338d014d5c100ebacd437a2245..df885cd7019ca2d3917b3c0690a9afc729c466cc 100644
+--- a/omnigent/harnesses/claude_native/main.py
++++ b/omnigent/harnesses/claude_native/main.py
+@@ -518,6 +518,8 @@ class ClaudeNativeUcodeConfig:
+         equivalence information.
+     :param subscription_auth: Use the selected claude.ai login without inherited
+         API keys or bearer tokens. Claude still owns its model configuration.
++    :param named_account: The login is one particular account, so every inherited
++        Claude credential and transport setting is removed; ``env`` holds its token.
+     :param catalog_stale: Model discovery failed and the provider models are cached.
+     """
+ 
+@@ -527,6 +529,7 @@ class ClaudeNativeUcodeConfig:
+     routable_models: tuple[str, ...] = ()
+     model_overrides: dict[str, str] = field(default_factory=dict)
+     subscription_auth: bool = False
++    named_account: bool = False
+     catalog_stale: bool = False
+ 
+     @property
+@@ -1734,6 +1737,10 @@ def native_claude_auth_env_unset(
+     claude_config: ClaudeNativeUcodeConfig | None,
+ ) -> tuple[str, ...]:
+     """Inherited credentials that would override the selected authentication."""
++    if claude_config is not None and claude_config.named_account:
++        from omnigent.onboarding.subscription_accounts import CLAUDE_CREDENTIAL_ENV
++
++        return tuple(sorted(CLAUDE_CREDENTIAL_ENV - claude_config.env.keys()))
+     if claude_config is not None and (
+         claude_config.api_key_helper or claude_config.subscription_auth
+     ):
+@@ -1798,7 +1805,10 @@ def build_native_claude_terminal_env(
+     configured_base_url = (
+         claude_config.env.get(_UCODE_CLAUDE_BASE_URL_ENV) if claude_config is not None else None
+     )
+-    base_url = configured_base_url or os.environ.get(_UCODE_CLAUDE_BASE_URL_ENV, "")
++    named_account = claude_config is not None and claude_config.named_account
++    base_url = configured_base_url or (
++        "" if named_account else os.environ.get(_UCODE_CLAUDE_BASE_URL_ENV, "")
++    )
+     if is_databricks_ai_gateway_url(base_url):
+         terminal_env[_CLAUDE_CODE_CUSTOM_HEADERS_ENV] = with_gateway_attribution_lines(
+             terminal_env.get(_CLAUDE_CODE_CUSTOM_HEADERS_ENV)
+@@ -1807,7 +1817,7 @@ def build_native_claude_terminal_env(
+             via_ug=is_ug_route(base_url),
+             client_surface=client_surface,
+         )
+-    if _ambient_env_is_non_anthropic_gateway(configured_base_url):
++    if not named_account and _ambient_env_is_non_anthropic_gateway(configured_base_url):
+         terminal_env[_CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK_ENV] = "1"
+     # A user-provided env file keeps priority; it replaces the tmux scrub.
+     if _CLAUDE_CODE_ENV_FILE_ENV not in terminal_env and not os.environ.get(
+@@ -3965,6 +3975,7 @@ def _native_claude_config_from_entry(
+     entry: ProviderEntry,
+     *,
+     refresh_models: bool = True,
++    pinned: bool = False,
+ ) -> ClaudeNativeUcodeConfig | None:
+     """Map a resolved provider entry to a native Claude launch config.
+ 
+@@ -3979,8 +3990,12 @@ def _native_claude_config_from_entry(
+     :param entry: The resolved provider entry.
+     :param refresh_models: Forwarded to the ucode path's model discovery; pass
+         ``False`` for a network-free lookup.
++    :param pinned: Whether the agent spec names *entry* in ``executor.auth``.
+     :returns: The launch config, or ``None`` to use Claude's own login.
++    :raises OmnigentError: If the spec or the session names *entry* and it has no
++        usable credential.
+     """
++    from omnigent.errors import OmnigentError
+     from omnigent.onboarding.provider_config import (
+         BEDROCK_KIND,
+         DATABRICKS_KIND,
+@@ -3988,14 +4003,35 @@ def _native_claude_config_from_entry(
+         KEY_KIND,
+         LOCAL_KIND,
+     )
++    from omnigent.onboarding.subscription_accounts import (
++        chosen_provider_unusable,
++        is_chosen_provider,
++        is_named_account,
++        subscription_token_env,
++    )
++
++    if entry.kind in (KEY_KIND, GATEWAY_KIND, LOCAL_KIND, BEDROCK_KIND, DATABRICKS_KIND):
++        if entry.kind == BEDROCK_KIND:
++            config = _bedrock_config_for_native_claude(entry)
++        elif entry.kind == DATABRICKS_KIND:
++            log_info_once(
++                _logger, "native-claude routing: Databricks ucode profile %r", entry.profile
++            )
++            config = _ucode_config_for_profile(entry.profile, refresh_models=refresh_models)
++        else:
++            config = _provider_config_for_native_claude(entry)
++        if config is None and is_chosen_provider(entry, pinned=pinned):
++            raise chosen_provider_unusable(entry, "Claude Code")
++        return config
+ 
+-    if entry.kind in (KEY_KIND, GATEWAY_KIND, LOCAL_KIND):
+-        return _provider_config_for_native_claude(entry)
+-    if entry.kind == BEDROCK_KIND:
+-        return _bedrock_config_for_native_claude(entry)
+-    if entry.kind == DATABRICKS_KIND:
+-        log_info_once(_logger, "native-claude routing: Databricks ucode profile %r", entry.profile)
+-        return _ucode_config_for_profile(entry.profile, refresh_models=refresh_models)
++    if is_named_account(entry):
++        try:
++            token_env = subscription_token_env(entry)
++        except OmnigentError as exc:
++            # The launch checks the token again and refuses without it.
++            _logger.warning("native-claude: %s", exc)
++            token_env = {}
++        return ClaudeNativeUcodeConfig(env=token_env, subscription_auth=True, named_account=True)
+     if managed_claude_gateway_signal()[1] or claude_ambient_transport().leaves_login():
+         log_info_once(
+             _logger,
+@@ -4234,7 +4270,11 @@ def resolve_native_claude_config(
+             # sets from the session's account; a spec pinning another must fail.
+             require_subscription_dir_active(entry, claude_config_dir())
+         if entry is not None:
+-            return _native_claude_config_from_entry(entry, refresh_models=refresh_models)
++            return _native_claude_config_from_entry(
++                entry,
++                refresh_models=refresh_models,
++                pinned=isinstance(spec.executor.auth, ProviderAuth),
++            )
+         ucode_config = _ucode_config_for_profile(
+             spec.executor.profile, refresh_models=refresh_models
+         )
+diff --git a/omnigent/harnesses/codex_native/app_server.py b/omnigent/harnesses/codex_native/app_server.py
+index 9eb3ce4b2d2e0051bad6956d7c6d720903cd79a9..f8019435d74debdf82bbc9798aae722005e970c8 100644
+--- a/omnigent/harnesses/codex_native/app_server.py
++++ b/omnigent/harnesses/codex_native/app_server.py
+@@ -5209,6 +5209,8 @@ def resolve_native_codex_launch(
+         ``--profile`` selects the config-file layer the bridged config is read
+         through, as :func:`build_codex_native_server` applies it at start.
+     :returns: The resolved :class:`NativeCodexLaunch`.
++    :raises OmnigentError: If the provider the spec or the session names has no
++        usable credential.
+     """
+     from omnigent.inference_config import (
+         load_runtime_inference_config,
+@@ -5225,12 +5227,16 @@ def resolve_native_codex_launch(
+         default_provider_for_harness,
+         load_config,
+     )
++    from omnigent.onboarding.subscription_accounts import (
++        chosen_provider_unusable,
++        is_chosen_provider,
++    )
+     from omnigent.runtime.workflow import (
+         _load_global_auth,
+         _resolve_provider_for_build,
+         _synthesize_codex_api_key_provider,
+     )
+-    from omnigent.spec.types import DatabricksAuth
++    from omnigent.spec.types import DatabricksAuth, ProviderAuth
+ 
+     explicit = load_runtime_inference_config(load_config())
+     bound = resolve_bound_provider(
+@@ -5310,6 +5316,8 @@ def resolve_native_codex_launch(
+                         launch.model,
+                     )
+                 return launch
++            if is_chosen_provider(spec_entry, pinned=isinstance(spec.executor.auth, ProviderAuth)):
++                raise chosen_provider_unusable(spec_entry, "Codex")
+             _logger.warning(
+                 "native-codex: spec-level provider %r has no usable openai credential — "
+                 "falling back to machine-level resolution.",
+@@ -5449,6 +5457,8 @@ def resolve_native_codex_launch(
+                 _logger, "native-codex routing: provider %r (model=%s)", entry.name, launch.model
+             )
+         return launch
++    if is_chosen_provider(entry):
++        raise chosen_provider_unusable(entry, "Codex")
+     # Default provider can't route on its own (no openai surface / no usable
+     # credential / unresolvable secret) → Codex's own login.
+     _logger.warning(
+diff --git a/omnigent/inner/claude_sdk_harness.py b/omnigent/inner/claude_sdk_harness.py
+index 3ac8bd604ded972edfdf81deb47d106730de4716..d1d1ee22d0bb17c90ed3d0dab751b03a1a4b3d95 100644
+--- a/omnigent/inner/claude_sdk_harness.py
++++ b/omnigent/inner/claude_sdk_harness.py
+@@ -138,6 +138,8 @@ _ENV_GATEWAY_AUTH_REFRESH_INTERVAL_MS = "HARNESS_CLAUDE_SDK_GATEWAY_AUTH_REFRESH
+ # executor strips ANTHROPIC_API_KEY before connecting to avoid subscription
+ # auth being bypassed).
+ _ENV_API_KEY_HELPER = "HARNESS_CLAUDE_SDK_API_KEY_HELPER"
++# JSON list of inherited variables that would sign Claude in as another account.
++_ENV_UNSET = "HARNESS_CLAUDE_SDK_UNSET_ENV"
+ 
+ 
+ def _resolve_os_env() -> OSEnvSpec:
+@@ -248,6 +250,8 @@ def _build_claude_sdk_executor() -> Executor:
+         but credentials are missing — the inner executor's
+         constructor fails loud (matches its existing behavior).
+     """
++    for name in json.loads(os.environ.get(_ENV_UNSET) or "[]"):
++        os.environ.pop(name, None)
+     gateway_raw = os.environ.get(_ENV_GATEWAY, "").strip().lower()
+     gateway = gateway_raw in ("1", "true", "yes")
+     bundle_dir_raw = os.environ.get(_ENV_BUNDLE_DIR, "").strip()
 diff --git a/omnigent/onboarding/configure_models.py b/omnigent/onboarding/configure_models.py
 index 33706ff0c437311032886b4f77e8ad1aff334d80..db24c34f9d99e4358e7bd9f9a1b199bead6ee523 100644
 --- a/omnigent/onboarding/configure_models.py
@@ -243,13 +481,24 @@ index 7d865ff9fd3e152ce7fd99d59dd645883292fa20..a6bfb99f6a18d28a87c4028f33cd8a2b
      return provider
  
 diff --git a/omnigent/onboarding/provider_config.py b/omnigent/onboarding/provider_config.py
-index 6289bda57735223665c68c3f30d3c0da57644e5d..efbf87a92fb6e7b41029e36c658690b15703c28c 100644
+index 6289bda57735223665c68c3f30d3c0da57644e5d..31ff3e8ddb9f7a1fcf09b17598bcd25625df7238 100644
 --- a/omnigent/onboarding/provider_config.py
 +++ b/omnigent/onboarding/provider_config.py
-@@ -139,6 +139,11 @@ SUBSCRIPTION_CONFIG_DIR_ENV: dict[str, str] = {
+@@ -48,6 +48,7 @@ from __future__ import annotations
+ import copy
+ import logging
+ import os
++import re
+ import threading
+ import time
+ from dataclasses import dataclass, field, replace
+@@ -139,6 +140,14 @@ SUBSCRIPTION_CONFIG_DIR_ENV: dict[str, str] = {
      "codex": "CODEX_HOME",
  }
  
++# A provider name a session can be created on.
++PROVIDER_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
++
 +# The env var a subscription CLI reads a long-lived account token from. A
 +# ``subscription`` entry's ``token_ref`` is resolved into it, so accounts that
 +# share a login directory (and its sessions) differ only by credential.
@@ -258,7 +507,7 @@ index 6289bda57735223665c68c3f30d3c0da57644e5d..efbf87a92fb6e7b41029e36c658690b1
  # The CLIs whose own config file this build knows how to drive for a
  # ``cli-config`` provider. A ``cli-config`` entry naming any other CLI is a
  # shape from a newer build (or a stale entry a newer build wrote, e.g. a
-@@ -432,6 +437,11 @@ class ProviderEntry:
+@@ -432,6 +441,11 @@ class ProviderEntry:
          CLI config directory holding this account's login, e.g.
          ``"~/.claude-max2"``. Exported as ``CLAUDE_CONFIG_DIR`` / the source
          ``CODEX_HOME``. Stored unexpanded; ``None`` uses the process default.
@@ -270,7 +519,7 @@ index 6289bda57735223665c68c3f30d3c0da57644e5d..efbf87a92fb6e7b41029e36c658690b1
      :param default_families: The set of model families this provider is
          the **default** for. Sourced from the entry's ``default:`` flag:
          ``true`` → every family it serves (:func:`provider_families`); a
-@@ -456,6 +466,7 @@ class ProviderEntry:
+@@ -456,6 +470,7 @@ class ProviderEntry:
      # Databricks Gemini routing is opt-in and has a separate default scope.
      native_gemini: bool = False
      config_dir: str | None = None
@@ -278,7 +527,7 @@ index 6289bda57735223665c68c3f30d3c0da57644e5d..efbf87a92fb6e7b41029e36c658690b1
  
      @property
      def default(self) -> bool:
-@@ -1027,6 +1038,18 @@ def _parse_provider(name: str, raw: dict[str, object]) -> ProviderEntry:
+@@ -1027,6 +1042,18 @@ def _parse_provider(name: str, raw: dict[str, object]) -> ProviderEntry:
                  f"supported for the {sorted(SUBSCRIPTION_CONFIG_DIR_ENV)} subscription CLIs.",
                  code=ErrorCode.INVALID_INPUT,
              )
@@ -289,7 +538,7 @@ index 6289bda57735223665c68c3f30d3c0da57644e5d..efbf87a92fb6e7b41029e36c658690b1
 +            or not token_ref_raw.strip().startswith(("env:", "keychain:"))
 +        ):
 +            raise OmnigentError(
-+                f"provider {name!r}: 'token_ref' must be an 'env:<VAR>' or "
++                f"provider {name!r}: 'token_ref' must be a "
 +                "'keychain:<name>' reference and is only supported for the "
 +                f"{sorted(SUBSCRIPTION_TOKEN_ENV)} subscription CLIs.",
 +                code=ErrorCode.INVALID_INPUT,
@@ -297,7 +546,7 @@ index 6289bda57735223665c68c3f30d3c0da57644e5d..efbf87a92fb6e7b41029e36c658690b1
          # claude/codex subscriptions are locked to their own CLIs and cannot
          # drive pi. A pi subscription explicitly opts into Pi's own native auth
          # and may default the pi surface (pi_capable=True, served={}).
-@@ -1038,6 +1061,7 @@ def _parse_provider(name: str, raw: dict[str, object]) -> ProviderEntry:
+@@ -1038,6 +1065,7 @@ def _parse_provider(name: str, raw: dict[str, object]) -> ProviderEntry:
                  name, default_raw, served, pi_capable=(cli_raw == "pi")
              ),
              config_dir=config_dir_raw.strip() if isinstance(config_dir_raw, str) else None,
@@ -305,7 +554,7 @@ index 6289bda57735223665c68c3f30d3c0da57644e5d..efbf87a92fb6e7b41029e36c658690b1
          )
  
      if kind == CLI_CONFIG_KIND:
-@@ -1760,12 +1784,28 @@ def subscription_config_dir(entry: ProviderEntry) -> Path | None:
+@@ -1760,12 +1788,38 @@ def subscription_config_dir(entry: ProviderEntry) -> Path | None:
      return Path(expanded).expanduser().absolute()
  
  
@@ -315,10 +564,20 @@ index 6289bda57735223665c68c3f30d3c0da57644e5d..efbf87a92fb6e7b41029e36c658690b1
 +    :param entry: Any provider entry.
 +    :returns: The resolved ``token_ref`` secret, or ``None`` when the entry
 +        carries none.
-+    :raises OmnigentError: If the referenced secret is not set.
++    :raises OmnigentError: If the referenced secret is not set, or is an
++        environment variable.
 +    """
 +    if entry.kind != SUBSCRIPTION_KIND or entry.token_ref is None:
 +        return None
++    if entry.token_ref.startswith("env:"):
++        # The variable never reaches the runner; CLAUDE_CODE_OAUTH_TOKEN would
++        # reach every other account's sessions too.
++        raise OmnigentError(
++            f"provider {entry.name!r}: an account token cannot come from an environment "
++            f"variable ({entry.token_ref!r}). Remove the entry and add the account again with "
++            f"`{cli_invocation()} setup`, which stores its token.",
++            code=ErrorCode.INVALID_INPUT,
++        )
 +    return resolve_secret(entry.token_ref)
 +
 +
@@ -337,10 +596,25 @@ index 6289bda57735223665c68c3f30d3c0da57644e5d..efbf87a92fb6e7b41029e36c658690b1
          return f"{entry.cli} CLI login ({entry.config_dir})"
      return f"{entry.cli} CLI login"
 diff --git a/omnigent/onboarding/subscription_accounts.py b/omnigent/onboarding/subscription_accounts.py
-index 9c15f3ea556f6772cb8eda8f173e5eef1d288e43..d7c98c163e0b5421c54b631de0c85e0c715b76e8 100644
+index 9f52568a5c72724bdbff56756b84e56a3ebbcdc2..7f11c8bc27558fef0c20e2e0883025da90a7c4fd 100644
 --- a/omnigent/onboarding/subscription_accounts.py
 +++ b/omnigent/onboarding/subscription_accounts.py
-@@ -27,6 +27,7 @@ from omnigent.onboarding.provider_config import (
+@@ -9,11 +9,13 @@ honors (:data:`~omnigent.onboarding.provider_config.SUBSCRIPTION_CONFIG_DIR_ENV`
+ 
+ from __future__ import annotations
+ 
++import json
+ import logging
+ import os
++import re
+ import shlex
+ import sys
+-from collections.abc import Mapping, MutableMapping
++from collections.abc import Iterator, Mapping, MutableMapping
+ from pathlib import Path
+ from urllib.parse import urlparse
+ 
+@@ -28,6 +30,7 @@ from omnigent.onboarding.provider_config import (
      SESSION_PROVIDER_ENV,
      SUBSCRIPTION_CONFIG_DIR_ENV,
      SUBSCRIPTION_KIND,
@@ -348,16 +622,51 @@ index 9c15f3ea556f6772cb8eda8f173e5eef1d288e43..d7c98c163e0b5421c54b631de0c85e0c
      ProviderEntry,
      default_provider_for_harness,
      harness_family,
-@@ -35,7 +36,7 @@ from omnigent.onboarding.provider_config import (
+@@ -36,8 +39,9 @@ from omnigent.onboarding.provider_config import (
      provider_families,
+     provider_family_for_harness,
      session_provider,
++    session_provider_name,
      subscription_config_dir,
 -    subscription_source_descriptor,
 +    subscription_token,
  )
  
  _logger = logging.getLogger(__name__)
-@@ -59,6 +60,52 @@ def subscription_home_env(entry: ProviderEntry) -> dict[str, str]:
+@@ -46,6 +50,32 @@ _CLI_FAMILY: dict[str, str] = {"claude": ANTHROPIC_FAMILY, "codex": OPENAI_FAMIL
+ # The harness whose provider decides each CLI's login directory.
+ _CLI_HARNESS: dict[str, str] = {"claude": "claude-sdk", "codex": "codex"}
+ 
++# Variables Claude takes over its stored login, or that send its requests
++# elsewhere: https://code.claude.com/docs/en/authentication#authentication-precedence
++CLAUDE_CREDENTIAL_ENV: frozenset[str] = frozenset(
++    {
++        "ANTHROPIC_API_KEY",
++        "ANTHROPIC_AUTH_TOKEN",
++        "ANTHROPIC_BASE_URL",
++        "ANTHROPIC_CUSTOM_HEADERS",
++        "ANTHROPIC_FEDERATION_RULE_ID",
++        "ANTHROPIC_PROFILE",
++        "ANTHROPIC_UNIX_SOCKET",
++        "AWS_BEARER_TOKEN_BEDROCK",
++        "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
++        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
++        "CLAUDE_CODE_OAUTH_TOKEN",
++        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
++        "CLAUDE_CODE_USE_ANTHROPIC_AWS",
++        "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
++        "CLAUDE_CODE_USE_BEDROCK",
++        "CLAUDE_CODE_USE_FOUNDRY",
++        "CLAUDE_CODE_USE_GATEWAY",
++        "CLAUDE_CODE_USE_MANTLE",
++        "CLAUDE_CODE_USE_VERTEX",
++    }
++)
++
+ 
+ def subscription_home_env(entry: ProviderEntry) -> dict[str, str]:
+     """Return the env var that points *entry*'s CLI at its login directory.
+@@ -61,6 +91,178 @@ def subscription_home_env(entry: ProviderEntry) -> dict[str, str]:
      return {var: str(path)}
  
  
@@ -407,10 +716,136 @@ index 9c15f3ea556f6772cb8eda8f173e5eef1d288e43..d7c98c163e0b5421c54b631de0c85e0c
 +    return subscription_token_env(entry)
 +
 +
++def is_named_account(entry: ProviderEntry) -> bool:
++    """Whether *entry* is one particular account, which nothing may stand in for.
++
++    A subscription is when the session chose it, or it has a login directory or
++    token of its own. A plain entry that is the default, or that an agent spec
++    pins, means whatever the CLI is signed in to, host-wide token included.
++
++    :param entry: Any provider entry.
++    """
++    return entry.kind == SUBSCRIPTION_KIND and (
++        is_chosen_provider(entry) or entry.config_dir is not None or entry.token_ref is not None
++    )
++
++
++def is_chosen_provider(entry: ProviderEntry, *, pinned: bool = False) -> bool:
++    """Whether the session or, when *pinned*, the agent spec names *entry*."""
++    return pinned or entry.name == session_provider_name()
++
++
++def chosen_provider_unusable(entry: ProviderEntry, cli: str) -> OmnigentError:
++    """Return the error for a chosen provider that would leave *cli* on its own login.
++
++    :param entry: The provider that cannot authenticate the CLI.
++    :param cli: The CLI's name, e.g. ``"Codex"``.
++    """
++    return OmnigentError(
++        f"Provider {entry.name!r} was chosen for this session but cannot route {cli}: it does "
++        f"not serve {cli}, or its credential is not available on this host. Check it with "
++        "`omnigent setup`, or start a session on another provider.",
++        code=ErrorCode.HARNESS_NOT_CONFIGURED,
++    )
++
++
++def claude_account_env_unset(entry: ProviderEntry, *, cwd: Path | None = None) -> tuple[str, ...]:
++    """Return the inherited variables an SDK Claude process on *entry* must drop.
++
++    :param entry: The provider the process runs on.
++    :param cwd: The process's working directory, whose settings also apply.
++    :returns: Sorted names; empty unless *entry* is a named Claude account.
++    :raises OmnigentError: ``harness_not_configured`` when Claude's settings supply
++        another credential.
++    """
++    if entry.cli != "claude" or not is_named_account(entry):
++        return ()
++    require_no_settings_credential(entry, cwd=cwd)
++    return tuple(sorted(CLAUDE_CREDENTIAL_ENV - subscription_token_env(entry).keys()))
++
++
++def _overrides_login(name: str, value: object) -> bool:
++    """Whether *value* makes Claude's *name* variable replace its login.
++
++    A flag that is off, Anthropic's own endpoint and headers without a credential
++    leave the login in place.
++    """
++    text = str(value or "").strip().lower()
++    if name.startswith("CLAUDE_CODE_USE_"):
++        return text not in ("", "0", "false", "no", "off")
++    if name == "ANTHROPIC_BASE_URL":
++        host = urlparse(text).hostname or ""
++        return bool(text) and host != "anthropic.com" and not host.endswith(".anthropic.com")
++    if name == "ANTHROPIC_CUSTOM_HEADERS":
++        return re.search(r"^\s*(authorization|x-api-key)\s*:", text, re.MULTILINE) is not None
++    return bool(text)
++
++
++def _settings_credential(settings: Mapping[str, object], entry: ProviderEntry) -> str | None:
++    """Return the first setting that replaces *entry*'s login, e.g. ``"apiKeyHelper"``."""
++    if settings.get("apiKeyHelper"):
++        return "apiKeyHelper"
++    env = settings.get("env")
++    if not isinstance(env, dict):
++        return None
++    for name in sorted(CLAUDE_CREDENTIAL_ENV & env.keys()):
++        # Even an empty value here replaces the token of an account that has one.
++        drops_token = entry.token_ref is not None and name == SUBSCRIPTION_TOKEN_ENV["claude"]
++        if drops_token or _overrides_login(name, env[name]):
++            return f"env.{name}"
++    return None
++
++
++def _claude_settings(directory: Path, cwd: Path | None) -> Iterator[tuple[str, dict[str, object]]]:
++    """Yield the settings Claude applies with login *directory*, started in *cwd*."""
++    from omnigent.onboarding.ambient import claude_user_settings_path, read_claude_managed_settings
++
++    managed = read_claude_managed_settings()
++    if managed is not None:
++        yield "Claude's managed settings", managed
++    env = {**os.environ, SUBSCRIPTION_CONFIG_DIR_ENV["claude"]: str(directory)}
++    paths = [claude_user_settings_path(cwd, env)]
++    if cwd is not None:
++        paths += [cwd / ".claude" / name for name in ("settings.json", "settings.local.json")]
++    for path in paths:
++        try:
++            settings = json.loads(path.read_text(encoding="utf-8"))
++        except (OSError, ValueError):
++            continue
++        if isinstance(settings, dict):
++            yield str(path), settings
++
++
++def require_no_settings_credential(
++    entry: ProviderEntry, directory: Path | None = None, cwd: Path | None = None
++) -> None:
++    """Fail when Claude's settings would sign it in as something other than *entry*.
++
++    Settings beat both a stored login and ``CLAUDE_CODE_OAUTH_TOKEN``, and nothing
++    in the launch environment can switch them off.
++
++    :param entry: The named account; only ``claude`` subscriptions are checked.
++    :param directory: The login directory Claude starts with; defaults to *entry*'s.
++    :param cwd: Claude's working directory, to check project settings too.
++    :raises OmnigentError: ``harness_not_configured`` naming the file and the setting.
++    """
++    if entry.kind != SUBSCRIPTION_KIND or entry.cli != "claude":
++        return
++    for source, settings in _claude_settings(directory or subscription_login_dir(entry), cwd):
++        setting = _settings_credential(settings, entry)
++        if setting is not None:
++            raise OmnigentError(
++                f"Account {entry.name!r} cannot be used: {source} sets {setting}, which "
++                "Claude uses instead of the account's login. Remove that setting, or run "
++                "the session on a provider that uses it.",
++                code=ErrorCode.HARNESS_NOT_CONFIGURED,
++            )
++
++
  def _default_login_dir(cli: str, env: Mapping[str, str]) -> Path:
      """Return where *cli* keeps its login when no ``config_dir`` is configured."""
      configured = env.get(SUBSCRIPTION_CONFIG_DIR_ENV[cli])
-@@ -84,10 +131,14 @@ def subscription_login_command(entry: ProviderEntry) -> str:
+@@ -86,10 +288,14 @@ def subscription_login_command(entry: ProviderEntry) -> str:
      """Return the shell command that signs *entry*'s account in.
  
      :param entry: A ``claude`` / ``codex`` subscription entry.
@@ -426,7 +861,7 @@ index 9c15f3ea556f6772cb8eda8f173e5eef1d288e43..d7c98c163e0b5421c54b631de0c85e0c
      spec = harness_install_spec(_CLI_FAMILY[str(entry.cli)])
      argv = [str(entry.cli), *(spec.login_args or ())] if spec is not None else [str(entry.cli)]
      prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in subscription_home_env(entry).items())
-@@ -106,6 +157,11 @@ def subscription_logged_in(entry: ProviderEntry) -> bool:
+@@ -108,6 +314,11 @@ def subscription_logged_in(entry: ProviderEntry) -> bool:
      """
      from omnigent.onboarding.ambient import claude_auth_has_credential, codex_auth_has_credential
  
@@ -438,11 +873,13 @@ index 9c15f3ea556f6772cb8eda8f173e5eef1d288e43..d7c98c163e0b5421c54b631de0c85e0c
      try:
          directory = subscription_login_dir(entry)
      except OmnigentError:
-@@ -135,6 +191,13 @@ def require_subscription_login(entry: ProviderEntry) -> None:
+@@ -137,6 +348,15 @@ def require_subscription_login(entry: ProviderEntry) -> None:
          return
      if subscription_logged_in(entry):
          return
 +    if entry.token_ref is not None:
++        if not entry.token_ref.startswith("keychain:"):
++            subscription_token(entry)  # Raises: the reference itself is unsupported.
 +        raise OmnigentError(
 +            f"Subscription account {entry.name!r} has no token stored as "
 +            f"{entry.token_ref!r}. Create one with `{subscription_login_command(entry)}` "
@@ -452,46 +889,210 @@ index 9c15f3ea556f6772cb8eda8f173e5eef1d288e43..d7c98c163e0b5421c54b631de0c85e0c
      raise OmnigentError(
          f"Subscription account {entry.name!r} is not logged in "
          f"(login directory {subscription_login_dir(entry)}). "
-@@ -165,22 +228,35 @@ def require_subscription_dir_active(entry: ProviderEntry, active_dir: Path) -> N
+@@ -145,54 +365,125 @@ def require_subscription_login(entry: ProviderEntry) -> None:
+     )
+ 
+ 
++def require_pinned_account_dir(entry: ProviderEntry) -> None:
++    """Fail when an SDK harness pinned to *entry* would inherit another account's login.
++
++    :param entry: The provider the agent spec pins; only subscriptions are checked.
++    :raises OmnigentError: When this process's login directory is another account's.
++    """
++    if entry.kind == SUBSCRIPTION_KIND and entry.cli in _CLI_FAMILY:
++        require_subscription_dir_active(entry, subscription_login_dir(entry))
++
++
++def _is_other_account_dir(entry: ProviderEntry, directory: Path) -> bool:
++    """Whether *directory* is another account's ``config_dir``, not the CLI's own default."""
++    active = os.path.realpath(directory.expanduser())
++    for other in load_providers(load_config()).values():
++        if other.name == entry.name or other.cli != entry.cli:
++            continue
++        try:
++            configured = subscription_config_dir(other)
++        except OmnigentError:
++            continue
++        if configured is not None and os.path.realpath(configured) == active:
++            return active != os.path.realpath(_default_login_dir(str(entry.cli), {}))
++    return False
++
++
+ def require_subscription_dir_active(entry: ProviderEntry, active_dir: Path) -> None:
+-    """Fail when *entry* pins a login directory this process is not using.
++    """Fail when this process is not using the login directory *entry* needs.
+ 
+     Native CLIs inherit the runner's login directory, which the host sets from
+     the session's account. A spec-pinned account with a different directory
+-    would otherwise run on the wrong login.
++    would otherwise run on the wrong login; so would one that uses the CLI's own
++    login when the active directory belongs to another account.
+ 
+     :param entry: Any provider entry.
+     :param active_dir: The directory this process's CLI would use.
+-    :raises OmnigentError: When *entry*'s ``config_dir`` differs from it.
++    :raises OmnigentError: When *entry*'s ``config_dir`` differs from it, or *entry*
++        has none and it is another account's.
+     """
+     configured = subscription_config_dir(entry)
+-    if configured is None or configured == active_dir.expanduser().absolute():
+-        return
++    if configured is not None:
++        if os.path.realpath(configured) == os.path.realpath(active_dir.expanduser()):
++            return
++        uses = str(configured)
++    else:
++        if entry.token_ref is not None or not _is_other_account_dir(entry, active_dir):
++            return
++        uses = f"the {entry.cli} CLI's own login directory"
+     raise OmnigentError(
+-        f"Subscription account {entry.name!r} uses {configured}, but this session runs "
++        f"Subscription account {entry.name!r} uses {uses}, but this session runs "
+         f"with {active_dir}. Choose {entry.name!r} as the session's account when "
+         "creating the session instead of pinning it in the agent spec.",
+         code=ErrorCode.INVALID_INPUT,
      )
  
  
 -def require_session_account_dir(cli: str, launch_dir: Path) -> None:
+-    """Fail when the session's *cli* account is not the login its CLI starts with.
 +def require_session_account_dir(
-+    cli: str, launch_dir: Path, launch_env: Mapping[str, str] | None = None
++    cli: str,
++    launch_dir: Path,
++    launch_env: Mapping[str, str] | None = None,
++    *,
++    pinned: str | None = None,
++    cwd: Path | None = None,
 +) -> None:
-     """Fail when the session's *cli* account is not the login its CLI starts with.
++    """Fail when the CLI would not start on the account it has to run on.
  
      The host points the runner at the account the session chose, but an agent
      spec's ``env`` or the host's harness startup command can still move the
 -    CLI to another login directory.
-+    CLI to another login directory or replace the account's token.
++    CLI to another login directory or hand it another credential.
  
      :param cli: The subscription CLI, e.g. ``"claude"``.
      :param launch_dir: The login directory the CLI process would use, e.g.
          ``Path("/srv/claude")``.
-+    :param launch_env: The environment the CLI process starts with, used to
-+        check a token account's token. ``None`` skips that check.
-     :raises OmnigentError: ``harness_not_configured`` when the session chose a
+-    :raises OmnigentError: ``harness_not_configured`` when the session chose a
 -        *cli* subscription account whose login directory differs.
-+        *cli* subscription account whose login directory or token differs.
++    :param launch_env: The environment the CLI process starts with, used to
++        check its credentials. ``None`` skips that check.
++    :param pinned: The provider the agent spec pins, which wins over the session's.
++    :param cwd: The directory the CLI starts in, whose settings also apply.
++    :raises OmnigentError: ``harness_not_configured`` when the account is a *cli*
++        subscription and its login directory, token or settings differ.
      """
-     entry = session_provider(load_config())
+-    entry = session_provider(load_config())
++    config = load_config()
++    if pinned:
++        entry = load_providers(config).get(pinned)
++    else:
++        entry = session_provider(config)
++        if entry is None:
++            default = default_provider_for_harness(config, _CLI_HARNESS[cli])
++            if default is not None and is_named_account(default):
++                require_no_settings_credential(default, launch_dir, cwd)
++            return
      if entry is None or entry.kind != SUBSCRIPTION_KIND or entry.cli != cli:
          return
+-    expected = subscription_login_dir(entry)
+-    if os.path.realpath(expected) == os.path.realpath(launch_dir):
++    if not is_named_account(entry):
++        # A pin of the CLI's own login accepts whatever signs that in.
++        require_subscription_dir_active(entry, launch_dir)
+         return
+-    raise OmnigentError(
+-        f"This session runs on account {entry.name!r} ({expected}), but its {cli} "
+-        f"terminal would start with the login in {launch_dir}: the agent's env or this "
+-        f"host's {cli} startup command changes {SUBSCRIPTION_CONFIG_DIR_ENV[cli]} or HOME. "
+-        "Remove that setting, or start the session on the account that uses that directory.",
+-        code=ErrorCode.HARNESS_NOT_CONFIGURED,
+-    )
 +    token_env = subscription_token_env(entry)
-+    if launch_env is not None and any(launch_env.get(k) != v for k, v in token_env.items()):
-+        var = SUBSCRIPTION_TOKEN_ENV[cli]
++    if launch_env is not None and cli == "claude":
++        wrong = {k for k, v in token_env.items() if launch_env.get(k) != v} | {
++            name
++            for name in CLAUDE_CREDENTIAL_ENV - token_env.keys()
++            if _overrides_login(name, launch_env.get(name))
++        }
++        if wrong:
++            raise OmnigentError(
++                f"This session runs on account {entry.name!r}, but the agent's env or this "
++                f"host's {cli} startup command sets a different {sorted(wrong)[0]}. Remove "
++                "that setting, or start the session on the account it belongs to.",
++                code=ErrorCode.HARNESS_NOT_CONFIGURED,
++            )
++    expected = subscription_login_dir(entry)
++    if os.path.realpath(expected) != os.path.realpath(launch_dir):
 +        raise OmnigentError(
-+            f"This session runs on account {entry.name!r}, but the agent's env or this "
-+            f"host's {cli} startup command sets a different {var}. Remove that setting, "
-+            "or start the session on the account that token belongs to.",
++            f"This session runs on account {entry.name!r} ({expected}), but its {cli} "
++            f"terminal would start with the login in {launch_dir}: the agent's env or this "
++            f"host's {cli} startup command changes {SUBSCRIPTION_CONFIG_DIR_ENV[cli]} or HOME. "
++            "Remove that setting, or start the session on the account that uses that directory.",
 +            code=ErrorCode.HARNESS_NOT_CONFIGURED,
 +        )
-     expected = subscription_login_dir(entry)
-     if os.path.realpath(expected) == os.path.realpath(launch_dir):
++    require_no_settings_credential(entry, launch_dir, cwd)
+ 
+ 
+ # Harnesses that start Claude's or Codex's own CLI, in every spelling specs use.
+@@ -233,6 +524,20 @@ def _serves_harness(entry: ProviderEntry, harness: str) -> bool:
+     return entry.kind != SUBSCRIPTION_KIND or harness in _CLI_LOGIN_HARNESSES
+ 
+ 
++def _bound_provider_name(config: dict[str, object], harness: str) -> str | None:
++    """Return the provider this host's ``inference.harnesses`` binds *harness* to, if any."""
++    from omnigent.inference_config import binding_for_harness
++
++    try:
++        binding = binding_for_harness(config, harness)
++    except ValueError as exc:
++        raise OmnigentError(
++            f"Invalid 'inference' settings in ~/.omnigent/config.yaml: {exc}",
++            code=ErrorCode.INVALID_INPUT,
++        ) from exc
++    return binding.provider if binding is not None else None
++
++
+ def require_no_other_binding(
+     config: dict[str, object], entry: ProviderEntry, harness: str
+ ) -> None:
+@@ -246,22 +551,14 @@ def require_no_other_binding(
+     :param harness: The harness that starts, e.g. ``"claude-native"``.
+     :raises OmnigentError: ``harness_not_configured`` naming the binding.
+     """
+-    from omnigent.inference_config import binding_for_harness
+-
+     if not _serves_harness(entry, harness):
          return
-@@ -255,13 +331,15 @@ def default_accounts_env(config: dict[str, object]) -> dict[str, str]:
+-    try:
+-        binding = binding_for_harness(config, harness)
+-    except ValueError as exc:
+-        raise OmnigentError(
+-            f"Invalid 'inference' settings in ~/.omnigent/config.yaml: {exc}",
+-            code=ErrorCode.INVALID_INPUT,
+-        ) from exc
+-    if binding is not None and binding.provider != entry.name:
++    bound = _bound_provider_name(config, harness)
++    if bound not in (None, entry.name):
+         raise OmnigentError(
+             f"Provider {entry.name!r} cannot run the {harness!r} harness: 'inference.harnesses' "
+-            f"in this host's ~/.omnigent/config.yaml binds it to {binding.provider!r}. Choose "
+-            f"{binding.provider!r}, or remove that binding.",
++            f"in this host's ~/.omnigent/config.yaml binds it to {bound!r}. Choose {bound!r}, or "
++            "remove that binding.",
+             code=ErrorCode.HARNESS_NOT_CONFIGURED,
+         )
+ 
+@@ -300,6 +597,7 @@ def session_runner_env(
+             )
+         require_no_other_binding(config, entry, harness)
+     require_subscription_login(entry)
++    require_no_settings_credential(entry)
+     env = default_accounts_env(config)
+     for cli, cli_harness in _CLI_HARNESS.items():
+         if entry.cli == cli or harness_family(cli_harness) in provider_families(entry):
+@@ -332,27 +630,38 @@ def default_accounts_env(config: dict[str, object]) -> dict[str, str]:
  
  
  def apply_default_account_env(harness: str, env: MutableMapping[str, str] | None = None) -> None:
@@ -504,15 +1105,24 @@ index 9c15f3ea556f6772cb8eda8f173e5eef1d288e43..d7c98c163e0b5421c54b631de0c85e0c
      :param harness: ``"claude-native"`` or ``"codex-native"``.
      :param env: The environment to update; defaults to ``os.environ``.
 +    :raises OmnigentError: ``harness_not_configured`` when the default account
-+        is a token account whose token is not set.
++        is a token account whose token is not set, or its settings supply
++        another credential.
      """
      target = os.environ if env is None else env
      try:
-@@ -270,12 +348,15 @@ def apply_default_account_env(harness: str, env: MutableMapping[str, str] | None
+         entry = default_provider_for_harness(load_config(), harness)
+     except OmnigentError:
          return
-     if entry is not None:
-         target.update(subscription_home_env(entry))
-+        target.update(subscription_token_env(entry))
+-    if entry is not None:
+-        target.update(subscription_home_env(entry))
++    if entry is None:
++        return
++    account_env = {**subscription_home_env(entry), **subscription_token_env(entry)}
++    if entry.cli == "claude" and is_named_account(entry):
++        require_no_settings_credential(entry)
++        for name in CLAUDE_CREDENTIAL_ENV:
++            target.pop(name, None)
++    target.update(account_env)
  
  
  def _provider_label(entry: ProviderEntry, family: str) -> str:
@@ -525,26 +1135,91 @@ index 9c15f3ea556f6772cb8eda8f173e5eef1d288e43..d7c98c163e0b5421c54b631de0c85e0c
      if entry.kind == DATABRICKS_KIND:
          return f"Databricks profile {entry.profile}" if entry.profile else "Databricks"
      if entry.kind == CLI_CONFIG_KIND:
+@@ -365,13 +674,25 @@ def _provider_label(entry: ProviderEntry, family: str) -> str:
+     return f"{entry.kind} · {host}" if host else entry.kind
+ 
+ 
++def _accepts_sessions(config: dict[str, object], entry: ProviderEntry, harness: str) -> bool:
++    """Whether the host would start a session of *harness* that chose *entry*."""
++    try:
++        require_subscription_login(entry)
++        require_no_settings_credential(entry)
++        require_no_other_binding(config, entry, harness)
++    except OmnigentError:
++        return False
++    return True
++
++
+ def provider_choices(config: dict[str, object], harness: str) -> list[dict[str, str | bool]]:
+     """List the configured providers a session of *harness* could run on.
+ 
+     :param config: The parsed ``~/.omnigent/config.yaml`` mapping.
+     :param harness: A canonical harness, e.g. ``"claude-native"``.
+     :returns: Rows of ``name`` / ``kind`` / ``label`` / ``default`` / ``ready``;
+-        ``ready`` is ``False`` for a subscription account that is not logged in.
++        ``ready`` is ``False`` when the host would refuse a session on it (not
++        logged in, or its settings replace it).
+         Empty for a harness with no provider family.
+     :raises OmnigentError: If the provider config is malformed.
+     """
+@@ -379,6 +700,7 @@ def provider_choices(config: dict[str, object], harness: str) -> list[dict[str,
+     if family is None:
+         return []
+     default = default_provider_for_harness(config, harness)
++    default_name = _bound_provider_name(config, harness) or (default.name if default else None)
+     rows: list[dict[str, str | bool]] = []
+     for entry in load_providers(config).values():
+         if not _serves_harness(entry, harness):
+@@ -388,10 +710,8 @@ def provider_choices(config: dict[str, object], harness: str) -> list[dict[str,
+                 "name": entry.name,
+                 "kind": entry.kind,
+                 "label": _provider_label(entry, family),
+-                "default": default is not None and default.name == entry.name,
+-                "ready": entry.cli not in _CLI_FAMILY
+-                or entry.kind != SUBSCRIPTION_KIND
+-                or subscription_logged_in(entry),
++                "default": entry.name == default_name,
++                "ready": _accepts_sessions(config, entry, harness),
+             }
+         )
+     return rows
+diff --git a/omnigent/runner/app.py b/omnigent/runner/app.py
+index e9d3aa11fb51aeb9bb83db8b9fd1267e1cac6194..72c3ee18f10e54dbdbfdec3e6c41eedd7c328b3b 100644
+--- a/omnigent/runner/app.py
++++ b/omnigent/runner/app.py
+@@ -3890,6 +3890,10 @@ def create_runner_app(
+                 )
+                 if resolved_harness != resolver_harness:
+                     return BackgroundSessionTitleResponse(status="unsupported")
++            session_spec = _unwrap_spec_entry(_session_spec_cache.get(conversation_id))
++            if session_spec is None and effective_harness in ("claude-native", "codex-native"):
++                # The agent may pin the account that pays for the title.
++                session_spec = await _resolve_session_agent_spec(conversation_id)
+         except (httpx.HTTPError, RuntimeError, _SubAgentMetadataUnavailableError) as exc:
+             return JSONResponse(
+                 status_code=503,
+@@ -3909,7 +3913,7 @@ def create_runner_app(
+             process_manager=process_manager,
+             cwd=resolver_cwd,
+             model_override=body.model_override,
+-            session_spec=_unwrap_spec_entry(_session_spec_cache.get(conversation_id)),
++            session_spec=session_spec,
+             additional_instructions=body.additional_instructions,
+         )
+         try:
 diff --git a/omnigent/runner/background_titles/claude_native.py b/omnigent/runner/background_titles/claude_native.py
-index ea93fafcc19d12014e1b5c8a2be362f415311ddb..8ff366b557cc13ae95ae0898dea423e9cd52d98f 100644
+index ea93fafcc19d12014e1b5c8a2be362f415311ddb..e3a1bbf43a541adedad8b9c7224925a2e5e7d029 100644
 --- a/omnigent/runner/background_titles/claude_native.py
 +++ b/omnigent/runner/background_titles/claude_native.py
-@@ -8,6 +8,8 @@ import json
+@@ -8,6 +8,7 @@ import json
  import logging
  import os
  import tempfile
 +from pathlib import Path
-+from typing import TYPE_CHECKING
  
  from omnigent.debug_logging import runner_primary_session_id
  from omnigent.runner.background_titles.service import (
-@@ -18,9 +20,48 @@ from omnigent.runner.background_titles.service import (
- from omnigent.runner.identity import strip_runner_auth_secrets
- from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR
- 
-+if TYPE_CHECKING:
-+    from omnigent.spec.types import AgentSpec
-+
+@@ -21,6 +22,43 @@ from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR
  _logger = logging.getLogger("omnigent.runner.background_titles.claude_native")
  
  
@@ -558,13 +1233,13 @@ index ea93fafcc19d12014e1b5c8a2be362f415311ddb..8ff366b557cc13ae95ae0898dea423e9
 +
 +
 +def _account_checked_env(
-+    env: dict[str, str], spec: AgentSpec | None, *, claude_login: bool, cwd: str
++    env: dict[str, str], pinned: str | None, *, claude_login: bool, cwd: str
 +) -> dict[str, str]:
 +    """
 +    Return *env* with the session account's token, checked as the terminal launch checks it.
 +
 +    :param env: The helper's environment without an account token.
-+    :param spec: The session's agent spec, whose pinned provider wins over the session's account.
++    :param pinned: The provider the session's agent pins, which wins over the session's account.
 +    :param claude_login: Whether Claude signs in with its own login or a token account's token,
 +        not a gateway credential.
 +    :param cwd: The helper's working directory, e.g. ``"/tmp/omnigent-claude-title-x1"``.
@@ -576,36 +1251,45 @@ index ea93fafcc19d12014e1b5c8a2be362f415311ddb..8ff366b557cc13ae95ae0898dea423e9
 +        claude_account_env,
 +        require_session_account_dir,
 +    )
-+    from omnigent.runner.native.orchestration import _claude_native_pinned_provider
 +
 +    if claude_login:
-+        env = {**env, **claude_account_env(_claude_native_pinned_provider(spec))}
-+    require_session_account_dir("claude", claude_launch_config_dir(Path(cwd), env), env)
++        env = {**env, **claude_account_env(pinned)}
++    require_session_account_dir(
++        "claude", claude_launch_config_dir(Path(cwd), env), env, pinned=pinned
++    )
 +    return env
 +
 +
  async def generate_background_title(context: BackgroundTitleContext) -> str | None:
      """Generate a title with an isolated Claude Code print-mode process."""
      from omnigent._platform import resolve_cli_binary
-@@ -33,11 +74,16 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
+@@ -33,11 +71,22 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
          build_native_claude_terminal_env,
          resolve_native_claude_config,
      )
+-    from omnigent.runner.native.orchestration import _claude_terminal_env_unset
 +    from omnigent.onboarding.provider_config import session_provider_name
-     from omnigent.runner.native.orchestration import _claude_terminal_env_unset
++    from omnigent.runner.native.orchestration import (
++        _claude_native_pinned_provider,
++        _claude_terminal_env_unset,
++    )
  
++    pinned = _claude_native_pinned_provider(context.session_spec)
      try:
-         claude_config = await asyncio.to_thread(resolve_native_claude_config, spec=None)
+-        claude_config = await asyncio.to_thread(resolve_native_claude_config, spec=None)
 -    except Exception:  # match the native terminal's auth fallback
++        claude_config = await asyncio.to_thread(
++            resolve_native_claude_config, spec=context.session_spec
++        )
 +    except Exception as error:  # match the native terminal's auth fallback
-+        if session_provider_name() is not None:
-+            # The session chose its account: never title it on another login.
++        if pinned is not None or session_provider_name() is not None:
++            # The session or its agent chose the account: never title it on another login.
 +            _log_account_skip(error)
 +            return None
          _logger.warning(
              "background Claude Code title could not resolve provider config; "
              "falling back to Claude Code's native login",
-@@ -112,6 +158,17 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
+@@ -112,6 +161,17 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
      # A fresh directory, not context.cwd: the session workspace is tenant-authored content and
      # this process is not sandboxed.
      with tempfile.TemporaryDirectory(prefix="omnigent-claude-title-") as title_cwd:
@@ -613,7 +1297,7 @@ index ea93fafcc19d12014e1b5c8a2be362f415311ddb..8ff366b557cc13ae95ae0898dea423e9
 +            env = await asyncio.to_thread(
 +                _account_checked_env,
 +                env,
-+                context.session_spec,
++                pinned,
 +                claude_login=claude_config is None or claude_config.subscription_auth,
 +                cwd=title_cwd,
 +            )
@@ -624,7 +1308,7 @@ index ea93fafcc19d12014e1b5c8a2be362f415311ddb..8ff366b557cc13ae95ae0898dea423e9
              command,
              *launch_args,
 diff --git a/omnigent/runner/native/orchestration.py b/omnigent/runner/native/orchestration.py
-index 020a84896a924b57dab76b92fbc660dce6bc809c..2367cc10eaa881b934590910c6dc8173f280d9d5 100644
+index 020a84896a924b57dab76b92fbc660dce6bc809c..fb7b3676acd946681cb1dc81c773df37aaffd6ba 100644
 --- a/omnigent/runner/native/orchestration.py
 +++ b/omnigent/runner/native/orchestration.py
 @@ -8712,6 +8712,21 @@ def _opencode_session_instructions_from_spec(
@@ -661,29 +1345,62 @@ index 020a84896a924b57dab76b92fbc660dce6bc809c..2367cc10eaa881b934590910c6dc8173
  
      workspace = str(
          _claude_session_workspace(
-@@ -11675,11 +11693,19 @@ async def _auto_create_claude_terminal(
+@@ -11007,6 +11025,8 @@ async def _auto_create_claude_terminal(
+         load_runtime_inference_config,
+         resolve_bound_model,
+     )
++    from omnigent.onboarding.provider_config import session_provider_name
++    from omnigent.spec.types import ProviderAuth
+ 
+     inference_config = load_runtime_inference_config()
+     claude_binding = binding_for_harness(inference_config, "claude-native")
+@@ -11020,7 +11040,13 @@ async def _auto_create_claude_terminal(
+         # configuration failure, not permission to bypass the gateway.
+         raise
+     except Exception:
+-        if claude_binding is not None:
++        launch_spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
++        if (
++            claude_binding is not None
++            or session_provider_name() is not None
++            or (launch_spec is not None and isinstance(launch_spec.executor.auth, ProviderAuth))
++        ):
++            # A chosen provider is never swapped for Claude's own login.
+             raise
+         _logger.warning(
+             "native-claude: could not derive a provider/ucode launch config "
+@@ -11675,11 +11701,28 @@ async def _auto_create_claude_terminal(
          from omnigent.mcp_inheritance import resolve_mcp_inheritance
          from omnigent.server.feature_flags import Feature, resolve_feature_flags
  
-+        if claude_config is None or claude_config.subscription_auth:
++        claude_login = claude_config is None or claude_config.subscription_auth
++        pinned_provider = _claude_native_pinned_provider(agent_spec)
++        if claude_login:
 +            # Claude's own login: a token account hands Claude its token.
-+            account_env = await asyncio.to_thread(
-+                claude_account_env, _claude_native_pinned_provider(agent_spec)
++            account_env = await asyncio.to_thread(claude_account_env, pinned_provider)
++            env_spec = dataclasses.replace(
++                env_spec,
++                env={**env_spec.env, **account_env},
++                env_unset=[name for name in env_spec.env_unset if name not in account_env],
 +            )
-+            env_spec = dataclasses.replace(env_spec, env={**env_spec.env, **account_env})
          launch_cwd = _claude_terminal_launch_cwd(env_spec, agent_os_env)
          launch_env, launch_env_resolved = _resolve_claude_terminal_launch_env(
              env_spec, require_resolved=not resolve_mcp_inheritance("claude-native").inherit
          )
 -        require_session_account_dir("claude", claude_launch_config_dir(launch_cwd, launch_env))
-+        require_session_account_dir(
-+            "claude", claude_launch_config_dir(launch_cwd, launch_env), launch_env
-+        )
++        if claude_login:
++            require_session_account_dir(
++                "claude",
++                claude_launch_config_dir(launch_cwd, launch_env),
++                launch_env,
++                pinned=pinned_provider,
++                cwd=launch_cwd,
++            )
          wrapped_command = env_wrapper_command(
              env_spec.command or "", list(env_spec.args), _claude_terminal_pre_wrapper_env(env_spec)
          )
 diff --git a/omnigent/runtime/workflow.py b/omnigent/runtime/workflow.py
-index 39c0345d14616f89d418093cf52093f08b9020a8..8bde70bcf0019448cd9101357596c9ecbbd6c52c 100644
+index 39c0345d14616f89d418093cf52093f08b9020a8..fab6a5280c3c412f90f1a2f2f8234b4518580b02 100644
 --- a/omnigent/runtime/workflow.py
 +++ b/omnigent/runtime/workflow.py
 @@ -703,9 +703,13 @@ def configure_agent_harness_with_provider(
@@ -701,19 +1418,130 @@ index 39c0345d14616f89d418093cf52093f08b9020a8..8bde70bcf0019448cd9101357596c9ec
          return
  
      if entry.kind == CLI_CONFIG_KIND:
+@@ -1450,6 +1454,16 @@ def _build_claude_sdk_spawn_env(
+     provider = _resolve_provider_for_build(spec, harness_type="claude-sdk", for_launch=True)
+     if provider is not None:
+         configure_agent_harness_with_provider(env, provider, harness_type="claude-sdk")
++        from omnigent.onboarding.subscription_accounts import (
++            claude_account_env_unset,
++            require_pinned_account_dir,
++        )
++
++        if isinstance(spec.executor.auth, ProviderAuth):
++            require_pinned_account_dir(provider)
++        env["HARNESS_CLAUDE_SDK_UNSET_ENV"] = json.dumps(
++            claude_account_env_unset(provider, cwd=cwd)
++        )
+     else:
+         # No provider resolved → the only remaining credential is an ApiKeyAuth
+         # (spec ``executor.auth`` or the global ``auth:`` block). The databricks /
+@@ -1555,6 +1569,12 @@ def claude_terminal_model_access(
+     profile = launch_env.get("HARNESS_CLAUDE_SDK_DATABRICKS_PROFILE")
+     model_env = dict(os.environ)
+     model_env.pop("ANTHROPIC_API_KEY", None)
++    for name in json.loads(launch_env.get("HARNESS_CLAUDE_SDK_UNSET_ENV", "[]")):
++        model_env.pop(name, None)
++    # The session's account: its login directory and token.
++    for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"):
++        if name in launch_env:
++            model_env[name] = launch_env[name]
+     user_settings_source_paths: tuple[Path, ...] = ()
+     user_settings_has_api_key_helper = False
+     if launch_env.get("HARNESS_CLAUDE_SDK_GATEWAY") in ("1", "true"):
+@@ -1805,6 +1825,10 @@ def _build_codex_spawn_env(
+     # :func:`_resolve_provider_for_build`. Otherwise the existing path is
+     # unchanged.
+     provider = _resolve_provider_for_build(spec, harness_type="codex", for_launch=True)
++    if provider is not None and isinstance(spec.executor.auth, ProviderAuth):
++        from omnigent.onboarding.subscription_accounts import require_pinned_account_dir
++
++        require_pinned_account_dir(provider)
+     _apply_codex_provider_env(env, spec, provider)
+     _apply_codex_tool_switches(env, spec)
+     # Skills bridge — same shape as the claude-sdk variant. Always
+diff --git a/omnigent/server/routes/_sessions/helpers.py b/omnigent/server/routes/_sessions/helpers.py
+index e7667b40cd38c7a134d9cfaaa82aea9b8f675680..528e4fd09c23d1d8b7492ef0463dc3b4355785b7 100644
+--- a/omnigent/server/routes/_sessions/helpers.py
++++ b/omnigent/server/routes/_sessions/helpers.py
+@@ -2722,10 +2722,6 @@ def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
+     return canonical
+ 
+ 
+-# A ``providers:`` key: the server only checks its shape; the host owns the list.
+-_PROVIDER_OVERRIDE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+-
+-
+ def _require_host_chooses_provider(request: Request, host_id: str | None) -> None:
+     """Refuse a chosen provider on a connected host too old to apply it.
+ 
+@@ -2774,7 +2770,10 @@ def _validated_provider_override(
+     """
+     if value is None:
+         return None
+-    if not _PROVIDER_OVERRIDE_RE.fullmatch(value):
++    from omnigent.onboarding.provider_config import PROVIDER_NAME_RE
++
++    # The server only checks the name's shape; the host owns the list.
++    if not PROVIDER_NAME_RE.fullmatch(value):
+         raise OmnigentError(
+             f"invalid provider_override {value!r}: expected a providers: entry name",
+             code=ErrorCode.INVALID_INPUT,
+diff --git a/omnigent/server/routes/host_providers.py b/omnigent/server/routes/host_providers.py
+index e6887885dd8b77ee1805bcf5ec2da1c72b53f48f..6dfd1a88cad25e432ca053c60f2e7c7a1e1ff2ce 100644
+--- a/omnigent/server/routes/host_providers.py
++++ b/omnigent/server/routes/host_providers.py
+@@ -31,7 +31,8 @@ class HostProviderSummary(BaseModel):
+         ``databricks``, ``cli-config``, or ``bedrock``.
+     :param label: Where it authenticates, e.g. ``"claude CLI login (~/.claude-max2)"``.
+     :param default: Whether sessions use it when none is chosen.
+-    :param ready: ``False`` when a subscription account is not logged in.
++    :param ready: ``False`` when the host would refuse a session on it, e.g.
++        because the account is not logged in.
+     """
+ 
+     name: str
+diff --git a/openapi.json b/openapi.json
+index 3d0910d2d26f2d14bb5954d80780548df302535f..a3355ec3fb286b5c939048152ac4fc9ef358fb67 100644
+--- a/openapi.json
++++ b/openapi.json
+@@ -4770,7 +4770,7 @@
+             "type": "string"
+           },
+           "ready": {
+-            "description": "`False` when a subscription account is not logged in.",
++            "description": "`False` when the host would refuse a session on it, e.g. because the account is not logged in.",
+             "title": "Ready",
+             "type": "boolean"
+           }
 diff --git a/tests/cli/test_configure_models.py b/tests/cli/test_configure_models.py
-index fe5f9dc1a10b6280f34e4ed6a38143bea9f1dba8..6dd70334fdcbfebd7e226da5aeea95bd4d4d5b95 100644
+index fe5f9dc1a10b6280f34e4ed6a38143bea9f1dba8..9a6f6b129c1f8fab5f84f775ce6515f0f6103363 100644
 --- a/tests/cli/test_configure_models.py
 +++ b/tests/cli/test_configure_models.py
-@@ -915,6 +915,38 @@ def test_remove_subscription_signs_out_and_removes(isolated_config, monkeypatch)
+@@ -915,6 +915,55 @@ def test_remove_subscription_signs_out_and_removes(isolated_config, monkeypatch)
      assert "claude-subscription" not in cfg.get("providers", {})
  
  
-+def test_remove_token_account_keeps_the_shared_login(isolated_config, monkeypatch) -> None:
++@pytest.mark.parametrize(
++    "other",
++    [
++        None,
++        {"kind": "subscription", "cli": "claude", "token_ref": "keychain:claude-max2"},
++        {
++            "kind": "gateway",
++            "anthropic": {
++                "base_url": "https://gw.example",
++                "api_key_ref": "keychain:claude-max2",
++            },
++        },
++    ],
++    ids=["own-token", "token-of-another-account", "token-of-a-gateway"],
++)
++def test_remove_token_account_keeps_the_shared_login(isolated_config, monkeypatch, other) -> None:
 +    """Removing a token account deletes its token but never runs the CLI logout.
 +
 +    Token accounts share the default login directory, so a logout there would
-+    sign the user out of their other Claude account.
++    sign the user out of their other Claude account. A token another entry uses
++    stays as well.
 +    """
 +    from omnigent.onboarding import secrets
 +
@@ -725,7 +1553,8 @@ index fe5f9dc1a10b6280f34e4ed6a38143bea9f1dba8..6dd70334fdcbfebd7e226da5aeea95bd
 +                "kind": "subscription",
 +                "cli": "claude",
 +                "token_ref": "keychain:claude-max2",
-+            }
++            },
++            **({"zz-other": other} if other else {}),
 +        },
 +    )
 +    monkeypatch.setattr(
@@ -737,14 +1566,14 @@ index fe5f9dc1a10b6280f34e4ed6a38143bea9f1dba8..6dd70334fdcbfebd7e226da5aeea95bd
 +    result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
 +    assert result.exit_code == 0, result.output
 +
-+    assert secrets.load_secret("claude-max2") is None
++    assert secrets.load_secret("claude-max2") == ("sk-ant-oat01-max2" if other else None)
 +    assert "claude-max2" not in _config_yaml(isolated_config).get("providers", {})
 +
 +
  def test_remove_subscription_declined_keeps_it_and_login(isolated_config, monkeypatch) -> None:
      """Declining the remove-confirm leaves the entry AND never logs out.
  
-@@ -1206,9 +1238,9 @@ def test_add_another_subscription_account_logs_into_its_own_dir(
+@@ -1206,9 +1255,9 @@ def test_add_another_subscription_account_logs_into_its_own_dir(
          lambda family, env=None: logins.append(dict(env or {})) or True,
      )
      account_dir = tmp_path / "claude-max2"
@@ -757,7 +1586,7 @@ index fe5f9dc1a10b6280f34e4ed6a38143bea9f1dba8..6dd70334fdcbfebd7e226da5aeea95bd
      result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
      assert result.exit_code == 0, result.output
  
-@@ -1225,6 +1257,35 @@ def test_add_another_subscription_account_logs_into_its_own_dir(
+@@ -1225,6 +1274,58 @@ def test_add_another_subscription_account_logs_into_its_own_dir(
      assert get_default_provider(_config_yaml(isolated_config), "anthropic").name == "claude"
  
  
@@ -765,6 +1594,7 @@ index fe5f9dc1a10b6280f34e4ed6a38143bea9f1dba8..6dd70334fdcbfebd7e226da5aeea95bd
 +    """A token account stores the pasted token and shares the default login."""
 +    from omnigent.onboarding import secrets
 +
++    secrets.store_secret("claude-account-2", "sk-other")
 +    _seed_config(
 +        isolated_config,
 +        {"claude": {"kind": "subscription", "default": True, "cli": "claude"}},
@@ -780,24 +1610,146 @@ index fe5f9dc1a10b6280f34e4ed6a38143bea9f1dba8..6dd70334fdcbfebd7e226da5aeea95bd
 +    assert result.exit_code == 0, result.output
 +
 +    assert "sk-ant-oat01-max2" not in result.output
-+    assert secrets.load_secret("claude-account-2") == "sk-ant-oat01-max2"
++    assert secrets.load_secret("subscription-claude-account-2") == "sk-ant-oat01-max2"
++    # A secret that already had the account's name is someone else's.
++    assert secrets.load_secret("claude-account-2") == "sk-other"
 +    providers = _config_yaml(isolated_config)["providers"]
 +    assert providers["claude-account-2"] == {
 +        "kind": "subscription",
 +        "cli": "claude",
-+        "token_ref": "keychain:claude-account-2",
++        "token_ref": "keychain:subscription-claude-account-2",
 +    }
 +    assert get_default_provider(_config_yaml(isolated_config), "anthropic").name == "claude"
++
++
++@pytest.mark.parametrize("option", ["3", "4"], ids=["token", "own-directory"])
++def test_add_another_subscription_account_refuses_a_name_sessions_cannot_use(
++    isolated_config, monkeypatch, option: str
++) -> None:
++    _seed_config(
++        isolated_config,
++        {"claude": {"kind": "subscription", "default": True, "cli": "claude"}},
++    )
++    monkeypatch.setattr(
++        "omnigent.onboarding.harness_install.harness_login",
++        lambda family, env=None: pytest.fail("an account with an unusable name must not sign in"),
++    )
++    # L1 1=Claude → L2 2=+Add → 2=Claude subscription → add another → name → L2 q → L1 q.
++    stdin = "\n".join(["1", "2", "2", option, "me@work", "q", "q"]) + "\n"
++    result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
++    assert result.exit_code == 0, result.output
++
++    assert list(_config_yaml(isolated_config)["providers"]) == ["claude"]
 +
 +
  def test_add_second_key_different_source_keeps_both(isolated_config) -> None:
      """A second API key from a new source coexists with the first.
  
+diff --git a/tests/harnesses/claude_native/test_claude_native.py b/tests/harnesses/claude_native/test_claude_native.py
+index 6409eeab7795f3879e862e0259c0c55d8ac844db..dbbe6cc0749550ac77dc19c2ea5ccbaebac307ee 100644
+--- a/tests/harnesses/claude_native/test_claude_native.py
++++ b/tests/harnesses/claude_native/test_claude_native.py
+@@ -23,7 +23,7 @@ import sys
+ import threading
+ from collections.abc import Iterator
+ from concurrent.futures import ThreadPoolExecutor
+-from dataclasses import dataclass, field
++from dataclasses import dataclass, field, replace
+ from itertools import pairwise
+ from pathlib import Path
+ from types import SimpleNamespace
+@@ -11265,6 +11265,38 @@ def test_bedrock_config_for_native_claude_non_anthropic_returns_none() -> None:
+     assert claude_native._bedrock_config_for_native_claude(entry) is None
+ 
+ 
++@pytest.mark.parametrize("chosen_by", ["session", "spec"])
++@pytest.mark.parametrize(
++    "provider",
++    [
++        {"kind": "bedrock", "anthropic": {"base_url": "https://gw", "auth_command": "false"}},
++        {"kind": "databricks", "profile": "not-configured"},
++    ],
++    ids=lambda provider: provider["kind"],
++)
++def test_chosen_provider_without_a_credential_never_uses_the_claude_login(
++    _isolated_provider_config: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    chosen_by: str,
++    provider: dict[str, object],
++) -> None:
++    """The user's Claude plan must not pay for a session on a broken gateway."""
++    from omnigent.errors import OmnigentError
++    from omnigent.spec.types import ProviderAuth
++
++    _seed_config(_isolated_provider_config, {"gw": {**provider, "default": True}})
++    spec = _no_auth_claude_spec()
++    # As the host default it still leaves Claude on its own login.
++    assert claude_native.resolve_native_claude_config(spec=spec) is None
++
++    if chosen_by == "session":
++        monkeypatch.setenv("OMNIGENT_SESSION_PROVIDER", "gw")
++    else:
++        spec = replace(spec, executor=replace(spec.executor, auth=ProviderAuth(name="gw")))
++    with pytest.raises(OmnigentError, match="'gw' was chosen for this session but cannot route"):
++        claude_native.resolve_native_claude_config(spec=spec)
++
++
+ def test_resolve_native_claude_config_spec_provider_default(
+     _isolated_provider_config: Path,
+ ) -> None:
+@@ -15265,7 +15297,7 @@ def test_configured_provider_wins_over_connect_broker_spec_branch(
+     monkeypatch.setattr(
+         claude_native,
+         "_native_claude_config_from_entry",
+-        lambda entry, *, refresh_models: sentinel,
++        lambda entry, *, refresh_models, pinned: sentinel,
+     )
+     from omnigent.host import databricks_credential as dc
+ 
+diff --git a/tests/inner/test_claude_sdk_harness.py b/tests/inner/test_claude_sdk_harness.py
+index 597c0ead0dab660c4e2d8b24560123fabc232611..2b50c520ab61942db3058901db0d900e198014d3 100644
+--- a/tests/inner/test_claude_sdk_harness.py
++++ b/tests/inner/test_claude_sdk_harness.py
+@@ -18,6 +18,7 @@ the e2e suite and requires API keys.
+ from __future__ import annotations
+ 
+ import asyncio
++import os
+ from pathlib import Path
+ from types import SimpleNamespace
+ from typing import Any
+@@ -111,6 +112,9 @@ def test_executor_factory_reads_env_vars(
+     monkeypatch.setenv("HARNESS_CLAUDE_SDK_PERMISSION_MODE", "acceptEdits")
+     monkeypatch.setenv("HARNESS_CLAUDE_SDK_SYSTEM_PROMPT_PRESET", "claude_code")
+ 
++    monkeypatch.setenv("HARNESS_CLAUDE_SDK_UNSET_ENV", '["ANTHROPIC_AUTH_TOKEN", "NOT_SET"]')
++    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "another-account")
++
+     captured: dict[str, Any] = {}
+ 
+     def _fake_init(
+@@ -147,6 +151,8 @@ def test_executor_factory_reads_env_vars(
+     ):
+         claude_sdk_harness._build_claude_sdk_executor()
+ 
++    # A credential the session's account replaces never reaches the CLI.
++    assert "ANTHROPIC_AUTH_TOKEN" not in os.environ
+     # Each env var threaded through to the corresponding
+     # constructor kwarg.
+     assert captured["model"] == "test-model-id"
 diff --git a/tests/onboarding/test_subscription_accounts.py b/tests/onboarding/test_subscription_accounts.py
-index c2fbbd281502e67f007528d60c4f9cbe815a5a0f..61be3381c16668a471f927bbf3d29eeb29427cf1 100644
+index 31bccac874a7d76951d52d9501b856d1c9db0247..295b9539b4f6bf031f8288b64f9175839ace40bc 100644
 --- a/tests/onboarding/test_subscription_accounts.py
 +++ b/tests/onboarding/test_subscription_accounts.py
-@@ -21,6 +21,7 @@ from omnigent.onboarding.provider_config import (
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ import json
++import re
+ import subprocess
+ from pathlib import Path
+ from typing import Any
+@@ -22,6 +23,7 @@ from omnigent.onboarding.provider_config import (
  )
  from omnigent.onboarding.subscription_accounts import (
      apply_default_account_env,
@@ -805,22 +1757,202 @@ index c2fbbd281502e67f007528d60c4f9cbe815a5a0f..61be3381c16668a471f927bbf3d29eeb
      default_accounts_env,
      provider_choices,
      require_session_account_dir,
-@@ -30,6 +31,7 @@ from omnigent.onboarding.subscription_accounts import (
+@@ -31,6 +33,7 @@ from omnigent.onboarding.subscription_accounts import (
      subscription_home_env,
      subscription_logged_in,
      subscription_login_command,
 +    subscription_token_env,
  )
+ from omnigent.spec.types import ProviderAuth
+ 
+@@ -136,12 +139,19 @@ def test_missing_login_fails_with_the_login_command(tmp_path: Path) -> None:
+     assert subscription_login_command(entry) in message
  
  
-@@ -341,6 +343,81 @@ def test_session_account_must_be_the_login_the_cli_starts_with(
+-def test_pinned_directory_must_match_the_active_one(tmp_path: Path) -> None:
++def test_pinned_directory_must_match_the_active_one(config_home: Path, tmp_path: Path) -> None:
+     entry = load_providers(
+         _providers(b={"kind": "subscription", "cli": "codex", "config_dir": str(tmp_path / "b")})
+     )["b"]
+ 
+     require_subscription_dir_active(entry, tmp_path / "b")
++    # A plain account must not run on a directory that belongs to another one.
++    plain = {"kind": "subscription", "cli": "codex"}
++    config = _providers(plain=plain, b={**plain, "config_dir": str(tmp_path / "b")})
++    _write_config(config_home, config)
++    require_subscription_dir_active(load_providers(config)["plain"], tmp_path / "own")
++    with pytest.raises(OmnigentError, match="uses the codex CLI's own login directory"):
++        require_subscription_dir_active(load_providers(config)["plain"], tmp_path / "b")
+     with pytest.raises(OmnigentError, match="Choose 'b' as the session's account"):
+         require_subscription_dir_active(entry, tmp_path / "other")
+ 
+@@ -179,6 +189,23 @@ def test_apply_default_account_env_updates_target(config_home: Path, tmp_path: P
+     assert env == {"CODEX_HOME": str(tmp_path / "b")}
+ 
+ 
++def test_apply_default_account_env_drops_other_claude_credentials(
++    config_home: Path, tmp_path: Path
++) -> None:
++    account = {"kind": "subscription", "cli": "claude", "default": True}
++    inherited = {"ANTHROPIC_API_KEY": "k", "CLAUDE_CODE_OAUTH_TOKEN": "other", "PATH": "/bin"}
++
++    # A plain default keeps the credentials the user's shell signs Claude in with.
++    _write_config(config_home, _providers(claude=account))
++    env = dict(inherited)
++    apply_default_account_env("claude-native", env)
++    assert env == inherited
++
++    _write_config(config_home, _providers(max2={**account, "config_dir": str(tmp_path / "m2")}))
++    apply_default_account_env("claude-native", env)
++    assert env == {"CLAUDE_CONFIG_DIR": str(tmp_path / "m2"), "PATH": "/bin"}
++
++
+ def test_login_probe_and_login_run_with_account_env(monkeypatch: pytest.MonkeyPatch) -> None:
+     calls: list[dict[str, Any]] = []
+ 
+@@ -329,6 +356,10 @@ def test_a_harness_binding_never_replaces_the_chosen_provider(
+     bound = resolve_bound_provider(config, harness, ProviderAuth(name=family_other))
+     assert bound is not None and bound.name == family_other
+ 
++    rows = {row["name"]: row for row in provider_choices(config, harness)}
++    assert rows[chosen]["ready"] is False
++    assert [name for name, row in rows.items() if row["default"]] == [family_other]
++
+     config["inference"] = {"harnesses": {harness: {"provider": chosen}}}
+     assert session_runner_env(config, chosen, harness)[SESSION_PROVIDER_ENV] == chosen
+     bound = resolve_bound_provider(config, harness)
+@@ -353,7 +384,9 @@ def test_session_provider_becomes_the_default_for_its_family(
+ def test_session_account_must_be_the_login_the_cli_starts_with(
+     config_home: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+ ) -> None:
+-    _write_config(config_home, _session_config(tmp_path))
++    config = _session_config(tmp_path)
++    config["providers"]["plain"] = {"kind": "subscription", "cli": "claude"}  # type: ignore[index]
++    _write_config(config_home, config)
+     (tmp_path / "m2").mkdir()
+     (tmp_path / "link").symlink_to(tmp_path / "m2")
+ 
+@@ -368,11 +401,215 @@ def test_session_account_must_be_the_login_the_cli_starts_with(
+     # The native-terminal error payload shows this code's message to the user.
+     assert failure.value.code == ErrorCode.HARNESS_NOT_CONFIGURED
+ 
++    # A token or key the account did not supply would replace its login.
++    for name in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"):
++        with pytest.raises(OmnigentError, match=f"sets a different {name}"):
++            require_session_account_dir("claude", tmp_path / "m2", {name: "someone-else"})
++    harmless = {
++        "ANTHROPIC_BASE_URL": "https://api.anthropic.com",
++        "ANTHROPIC_CUSTOM_HEADERS": "X-Team: platform",
++        "CLAUDE_CODE_USE_BEDROCK": "0",
++        "CLAUDE_CODE_USE_VERTEX": "false",
++    }
++    require_session_account_dir("claude", tmp_path / "m2", harmless)
++    # The agent's pinned account wins over the session's.
++    require_session_account_dir("claude", tmp_path / "m1", {}, pinned="max1")
++    with pytest.raises(OmnigentError, match="runs on account 'max1'"):
++        require_session_account_dir("claude", tmp_path / "m2", {}, pinned="max1")
++
++    # A pin of the CLI's own login means whatever signs that in, the host's token included.
++    host_token = {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-host"}
++    require_session_account_dir("claude", tmp_path / "home", host_token, pinned="plain")
++    with pytest.raises(OmnigentError, match="'plain' uses the claude CLI's own login"):
++        require_session_account_dir("claude", tmp_path / "m1", host_token, pinned="plain")
++
+     # A gateway account has no login directory for the launch to diverge from.
+     monkeypatch.setenv(SESSION_PROVIDER_ENV, "dbx")
      require_session_account_dir("claude", tmp_path / "elsewhere")
  
  
++@pytest.mark.parametrize(
++    "settings,setting",
++    [
++        ({"apiKeyHelper": "printf key"}, "apiKeyHelper"),
++        ({"env": {"ANTHROPIC_API_KEY": "sk-ant-other"}}, "env.ANTHROPIC_API_KEY"),
++        ({"env": {"CLAUDE_CODE_USE_BEDROCK": "1"}}, "env.CLAUDE_CODE_USE_BEDROCK"),
++        ({"env": {"ANTHROPIC_BASE_URL": "https://gw.example"}}, "env.ANTHROPIC_BASE_URL"),
++        ({"env": {"ANTHROPIC_CUSTOM_HEADERS": "x-api-key: k"}}, "env.ANTHROPIC_CUSTOM_HEADERS"),
++        (
++            {
++                "env": {
++                    "ANTHROPIC_BASE_URL": "https://api.anthropic.com",
++                    "ANTHROPIC_CUSTOM_HEADERS": "X-Team: platform",
++                    "CLAUDE_CODE_USE_BEDROCK": "0",
++                    "ANTHROPIC_MODEL": "opus",
++                }
++            },
++            None,
++        ),
++    ],
++)
++@pytest.mark.parametrize("where", ["account", "project"])
++def test_account_is_refused_when_settings_supply_another_credential(
++    config_home: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++    settings: dict[str, object],
++    setting: str | None,
++    where: str,
++) -> None:
++    config = _session_config(tmp_path)
++    _write_config(config_home, config)
++    _write_claude_login(tmp_path / "m2")
++    project = tmp_path / "project"
++    (project / ".claude").mkdir(parents=True)
++    directory = tmp_path / "m2" if where == "account" else project / ".claude"
++    (directory / "settings.json").write_text(json.dumps(settings))
++    monkeypatch.setenv(SESSION_PROVIDER_ENV, "max2")
++
++    def launch() -> None:
++        require_session_account_dir("claude", tmp_path / "m2", {}, cwd=project)
++
++    [ready] = [
++        row["ready"] for row in provider_choices(config, "claude-native") if row["name"] == "max2"
++    ]
++    # The picker offers what the host accepts; project settings are known only at launch.
++    assert ready is (setting is None or where == "project")
++    if setting is None:
++        launch()
++        assert session_runner_env(config, "max2", "claude-native")
++        return
++    with pytest.raises(
++        OmnigentError, match=re.escape(f"settings.json sets {setting},")
++    ) as failure:
++        launch()
++    assert failure.value.code == ErrorCode.HARNESS_NOT_CONFIGURED
++    if where == "account":
++        # The host refuses before it starts a runner.
++        with pytest.raises(OmnigentError, match=re.escape(setting)):
++            session_runner_env(config, "max2", "claude-native")
++
++
++@pytest.mark.parametrize("account,refused", [("max2", True), ("max1", False)])
++def test_an_empty_token_in_settings_would_drop_a_token_accounts_token(
++    config_home: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++    account: str,
++    refused: bool,
++) -> None:
++    """Claude writes its settings env over the environment it was started with."""
++    monkeypatch.setenv("HOME", str(tmp_path))
++    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
++    monkeypatch.setattr("omnigent.onboarding.secrets.load_secret", {"max2": "t2"}.get)
++    _write_claude_login(tmp_path / ".claude")
++    (tmp_path / ".claude" / "settings.json").write_text(
++        json.dumps({"env": {"CLAUDE_CODE_OAUTH_TOKEN": ""}})
++    )
++
++    if not refused:
++        assert session_runner_env(_token_config(), account, "claude-sdk")
++        return
++    with pytest.raises(OmnigentError, match=r"settings.json sets env.CLAUDE_CODE_OAUTH_TOKEN,"):
++        session_runner_env(_token_config(), account, "claude-sdk")
++
++
 +def _token_config() -> dict[str, object]:
 +    return _providers(
 +        max1={"kind": "subscription", "cli": "claude", "default": True},
-+        max2={"kind": "subscription", "cli": "claude", "token_ref": "env:MAX2_TOKEN"},
++        max2={"kind": "subscription", "cli": "claude", "token_ref": "keychain:max2"},
 +    )
 +
 +
@@ -835,14 +1967,16 @@ index c2fbbd281502e67f007528d60c4f9cbe815a5a0f..61be3381c16668a471f927bbf3d29eeb
 +
 +def test_token_account_signs_in_with_its_token(monkeypatch: pytest.MonkeyPatch) -> None:
 +    entry = load_providers(_token_config())["max2"]
-+    monkeypatch.delenv("MAX2_TOKEN", raising=False)
++    monkeypatch.setattr("omnigent.onboarding.secrets.load_secret", {}.get)
 +
 +    assert not subscription_logged_in(entry)
 +    assert subscription_login_command(entry) == "claude setup-token"
-+    with pytest.raises(OmnigentError, match="no token stored as 'env:MAX2_TOKEN'"):
++    with pytest.raises(OmnigentError, match="no token stored as 'keychain:max2'"):
 +        require_subscription_login(entry)
 +
-+    monkeypatch.setenv("MAX2_TOKEN", "sk-ant-oat01-max2")
++    monkeypatch.setattr(
++        "omnigent.onboarding.secrets.load_secret", {"max2": "sk-ant-oat01-max2"}.get
++    )
 +    assert subscription_logged_in(entry)
 +    assert subscription_token_env(entry) == {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-max2"}
 +    # A token account shares the default login directory, so it sets none.
@@ -855,11 +1989,28 @@ index c2fbbd281502e67f007528d60c4f9cbe815a5a0f..61be3381c16668a471f927bbf3d29eeb
 +    assert "sk-ant-oat01" not in json.dumps(row)
 +
 +
++def test_token_account_refuses_a_token_from_an_environment_variable(
++    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
++) -> None:
++    """The runner never gets the variable, so the account must not look usable."""
++    monkeypatch.setenv("MAX2_TOKEN", "sk-ant-oat01-max2")
++    account = {"kind": "subscription", "cli": "claude", "token_ref": "env:MAX2_TOKEN"}
++    config = _providers(max2=account, dbx={"kind": "databricks", "profile": "alt"})
++
++    # The entry still parses, so it does not take the other providers down.
++    ready = {row["name"]: row["ready"] for row in provider_choices(config, "claude-native")}
++    assert ready == {"max2": False, "dbx": True}
++    with pytest.raises(OmnigentError, match="cannot come from an environment variable"):
++        session_runner_env(config, "max2", "claude-native")
++
++
 +def test_claude_account_env_follows_the_pin_then_the_session(
 +    config_home: Path, monkeypatch: pytest.MonkeyPatch
 +) -> None:
 +    _write_config(config_home, _token_config())
-+    monkeypatch.setenv("MAX2_TOKEN", "sk-ant-oat01-max2")
++    monkeypatch.setattr(
++        "omnigent.onboarding.secrets.load_secret", {"max2": "sk-ant-oat01-max2"}.get
++    )
 +    token_env = {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-max2"}
 +
 +    # The default account uses its stored login.
@@ -871,7 +2022,7 @@ index c2fbbd281502e67f007528d60c4f9cbe815a5a0f..61be3381c16668a471f927bbf3d29eeb
 +    # An agent pinning the stored-login account keeps it.
 +    assert claude_account_env("max1") == {}
 +
-+    monkeypatch.delenv("MAX2_TOKEN")
++    monkeypatch.setattr("omnigent.onboarding.secrets.load_secret", {}.get)
 +    with pytest.raises(OmnigentError, match="setup-token") as failure:
 +        claude_account_env()
 +    assert failure.value.code == ErrorCode.HARNESS_NOT_CONFIGURED
@@ -881,7 +2032,9 @@ index c2fbbd281502e67f007528d60c4f9cbe815a5a0f..61be3381c16668a471f927bbf3d29eeb
 +    config_home: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 +) -> None:
 +    _write_config(config_home, _token_config())
-+    monkeypatch.setenv("MAX2_TOKEN", "sk-ant-oat01-max2")
++    monkeypatch.setattr(
++        "omnigent.onboarding.secrets.load_secret", {"max2": "sk-ant-oat01-max2"}.get
++    )
 +    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "shared"))
 +    monkeypatch.setenv(SESSION_PROVIDER_ENV, "max2")
 +    shared = tmp_path / "shared"
@@ -892,10 +2045,10 @@ index c2fbbd281502e67f007528d60c4f9cbe815a5a0f..61be3381c16668a471f927bbf3d29eeb
 +            require_session_account_dir("claude", shared, launch_env)
 +
 +
- def test_provider_choices_list_family_providers_without_secrets(tmp_path: Path) -> None:
-     _write_claude_login(tmp_path / "m1")
- 
-@@ -350,14 +427,14 @@ def test_provider_choices_list_family_providers_without_secrets(tmp_path: Path)
+ def test_provider_label_leaves_out_credentials_in_the_base_url() -> None:
+     config = _providers(
+         gateway={
+@@ -395,14 +632,14 @@ def test_provider_choices_list_family_providers_without_secrets(tmp_path: Path)
          {
              "name": "max1",
              "kind": "subscription",
@@ -912,7 +2065,7 @@ index c2fbbd281502e67f007528d60c4f9cbe815a5a0f..61be3381c16668a471f927bbf3d29eeb
              "default": False,
              "ready": False,
          },
-@@ -377,6 +454,8 @@ def test_provider_choices_list_family_providers_without_secrets(tmp_path: Path)
+@@ -422,6 +659,8 @@ def test_provider_choices_list_family_providers_without_secrets(tmp_path: Path)
          },
      ]
      assert "sk-literal" not in json.dumps(rows)
@@ -922,22 +2075,95 @@ index c2fbbd281502e67f007528d60c4f9cbe815a5a0f..61be3381c16668a471f927bbf3d29eeb
  
  
 diff --git a/tests/runner/test_app_claude_native_launch_args.py b/tests/runner/test_app_claude_native_launch_args.py
-index 53feb96346caa3dff7a8b942206e1e415dca61af..dbff59d77a40caba92872f36d54f601b8d31c159 100644
+index 0a586aabdbbd4cab1c5d0bd63b46d727ea5e5700..a74ea82765a1d02833915bc1dcd104712a0ea0be 100644
 --- a/tests/runner/test_app_claude_native_launch_args.py
 +++ b/tests/runner/test_app_claude_native_launch_args.py
-@@ -2004,7 +2004,7 @@ async def test_auto_create_claude_terminal_keeps_the_session_account(
-     monkeypatch.setattr("omnigent.onboarding.subscription_accounts.load_config", lambda: config)
-     monkeypatch.setattr(
-         "omnigent.harnesses.claude_native.bridge.ensure_claude_workspace_trusted",
--        lambda workspace, env=None: seeded.append(workspace),
-+        lambda workspace, env=None, **_kwargs: seeded.append(workspace),
-     )
-     monkeypatch.setattr(
-         "omnigent.harness_startup_config.resolve_harness_command", lambda *_a, **_k: "env"
-@@ -2035,6 +2035,69 @@ async def test_auto_create_claude_terminal_keeps_the_session_account(
+@@ -2035,6 +2035,186 @@ async def test_auto_create_claude_terminal_keeps_the_session_account(
          registry.launch_required_terminal.assert_not_called()
  
  
++def _launch_claude_with(
++    monkeypatch: pytest.MonkeyPatch, *, launch_config: object, agent_spec: object | None = None
++) -> None:
++    """
++    Give ``_auto_create_claude_terminal`` a resolved launch config and agent spec.
++
++    :param launch_config: What the resolver returns, or an exception it raises.
++    :param agent_spec: The session's resolved agent spec, if any.
++    """
++    from unittest.mock import AsyncMock
++
++    from omnigent.runner.native import orchestration
++
++    auto_create = orchestration._auto_create_claude_terminal
++
++    async def launch(*args: object, **kwargs: object) -> object:
++        kwargs["resolve_launch_config"] = AsyncMock(side_effect=[launch_config])
++        return await auto_create(*args, **kwargs, agent_spec=agent_spec)
++
++    monkeypatch.setattr(orchestration, "_auto_create_claude_terminal", launch)
++
++
++@pytest.mark.parametrize("credential", ["config_dir", "token_ref"])
++async def test_auto_create_claude_terminal_drops_other_credentials_of_the_host(
++    bridge_dir: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, credential: str
++) -> None:
++    """A session's account is not replaced by credentials the runner inherited."""
++    from unittest.mock import Mock
++
++    from omnigent.harnesses.claude_native.main import resolve_native_claude_config
++    from omnigent.onboarding.provider_config import SESSION_PROVIDER_ENV
++    from omnigent.runner.resource_registry import SessionResourceRegistry
++
++    account = {"kind": "subscription", "cli": "claude"} | (
++        {"config_dir": str(tmp_path / "account")}
++        if credential == "config_dir"
++        else {"token_ref": "keychain:max2"}
++    )
++    config = {"providers": {"max2": account}}
++    seeded: list[dict[str, str]] = []
++    registry = Mock(spec=SessionResourceRegistry)
++    registry.launch_required_terminal.side_effect = RuntimeError("stop after seeding")
++    monkeypatch.setenv(SESSION_PROVIDER_ENV, "max2")
++    monkeypatch.setattr(
++        "omnigent.onboarding.secrets.load_secret", {"max2": "sk-ant-oat01-max2"}.get
++    )
++    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "account"))
++    inherited = {
++        "ANTHROPIC_API_KEY": "sk-ant-other",
++        "ANTHROPIC_AUTH_TOKEN": "other",
++        "ANTHROPIC_BASE_URL": "https://gateway.example",
++        "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-other",
++        "CLAUDE_CODE_USE_BEDROCK": "1",
++    }
++    for name, value in inherited.items():
++        monkeypatch.setenv(name, value)
++    for module in ("provider_config", "subscription_accounts"):
++        monkeypatch.setattr(f"omnigent.onboarding.{module}.load_config", lambda: config)
++    monkeypatch.setattr(
++        "omnigent.harnesses.claude_native.bridge.ensure_claude_workspace_trusted",
++        lambda workspace, env=None, **_kwargs: seeded.append(dict(env or {})),
++    )
++    _launch_claude_with(monkeypatch, launch_config=resolve_native_claude_config(spec=None))
++
++    with pytest.raises(RuntimeError, match="stop after seeding"):
++        await _auto_create_claude_terminal_for_test(
++            monkeypatch,
++            session_id="conv_inherited",
++            workspace=bridge_dir,
++            registry=registry,
++        )
++
++    launched = registry.launch_required_terminal.call_args
++    spec = next(v for v in (*launched.args, *launched.kwargs.values()) if hasattr(v, "env_unset"))
++    pane_env = {k: v for k, v in {**os.environ, **spec.env}.items() if k not in spec.env_unset}
++    account_token = (
++        {} if credential == "config_dir" else {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-max2"}
++    )
++    for env in (seeded[0], pane_env):
++        assert {k: env[k] for k in inherited if k in env} == account_token
++
++
 +@pytest.mark.parametrize("wrapper_token", [None, "sk-ant-oat01-other"])
 +async def test_auto_create_claude_terminal_hands_claude_the_account_token(
 +    bridge_dir: Path,
@@ -958,13 +2184,15 @@ index 53feb96346caa3dff7a8b942206e1e415dca61af..dbff59d77a40caba92872f36d54f601b
 +    from omnigent.onboarding.provider_config import SESSION_PROVIDER_ENV
 +    from omnigent.runner.resource_registry import SessionResourceRegistry
 +
-+    account = {"kind": "subscription", "cli": "claude", "token_ref": "env:MAX2_TOKEN"}
++    account = {"kind": "subscription", "cli": "claude", "token_ref": "keychain:max2"}
 +    config = {"providers": {"max2": account}}
 +    seeded: list[dict[str, str] | None] = []
 +    registry = Mock(spec=SessionResourceRegistry)
 +    registry.launch_required_terminal.side_effect = RuntimeError("stop after seeding")
 +    monkeypatch.setenv(SESSION_PROVIDER_ENV, "max2")
-+    monkeypatch.setenv("MAX2_TOKEN", "sk-ant-oat01-max2")
++    monkeypatch.setattr(
++        "omnigent.onboarding.secrets.load_secret", {"max2": "sk-ant-oat01-max2"}.get
++    )
 +    monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", lambda: config)
 +    monkeypatch.setattr("omnigent.onboarding.subscription_accounts.load_config", lambda: config)
 +    monkeypatch.setattr(
@@ -1001,28 +2229,86 @@ index 53feb96346caa3dff7a8b942206e1e415dca61af..dbff59d77a40caba92872f36d54f601b
 +        assert seeded == []
 +
 +
++@pytest.mark.parametrize("chosen_by", ["session", "spec"])
++async def test_auto_create_claude_terminal_refuses_a_chosen_provider_without_its_secret(
++    bridge_dir: Path, monkeypatch: pytest.MonkeyPatch, chosen_by: str
++) -> None:
++    """The launch must not swap a chosen gateway for the user's Claude login."""
++    from unittest.mock import Mock
++
++    from omnigent.errors import OmnigentError
++    from omnigent.onboarding.provider_config import SESSION_PROVIDER_ENV
++    from omnigent.runner.resource_registry import SessionResourceRegistry
++    from omnigent.spec.types import AgentSpec, ExecutorSpec, ProviderAuth
++
++    registry = Mock(spec=SessionResourceRegistry)
++    auth = None
++    if chosen_by == "session":
++        monkeypatch.setenv(SESSION_PROVIDER_ENV, "gw")
++    else:
++        auth = ProviderAuth(name="gw")
++    spec = AgentSpec(spec_version=1, executor=ExecutorSpec(type="omnigent", auth=auth))
++    _launch_claude_with(
++        monkeypatch, launch_config=OmnigentError("GATEWAY_KEY is not set"), agent_spec=spec
++    )
++
++    with pytest.raises(OmnigentError, match="GATEWAY_KEY is not set"):
++        await _auto_create_claude_terminal_for_test(
++            monkeypatch,
++            session_id="conv_gateway",
++            workspace=bridge_dir,
++            registry=registry,
++        )
++    registry.launch_required_terminal.assert_not_called()
++
++
  @pytest.mark.parametrize(
      "subagent_started,turn_started",
      [(True, True), (True, False), (False, True), (False, False)],
 diff --git a/tests/runner/test_background_session_title.py b/tests/runner/test_background_session_title.py
-index 9067d40ac87aacfeb0c1040eff0c856dbc801def..f1e23c6891802d9eb8616a34bb1636dd185f99ed 100644
+index 9067d40ac87aacfeb0c1040eff0c856dbc801def..2cd4efdf9596cbd84ec33ea738e4a200a927dbad 100644
 --- a/tests/runner/test_background_session_title.py
 +++ b/tests/runner/test_background_session_title.py
-@@ -685,6 +685,122 @@ async def test_claude_native_title_skips_under_windows_native_claude_on_wsl(
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import itertools
+ import json
+ import stat
+ import threading
+@@ -34,6 +35,7 @@ from omnigent.runner.background_titles.service import (
+ )
+ from omnigent.runner.identity import RUNNER_AUTH_SECRET_ENV_VARS
+ from omnigent.runtime.harnesses.process_manager import _build_harness_spawn_env
++from omnigent.spec.types import AgentSpec, ExecutorSpec, ProviderAuth
+ from tests.runner.helpers import NullServerClient
+ 
+ 
+@@ -685,6 +687,200 @@ async def test_claude_native_title_skips_under_windows_native_claude_on_wsl(
      assert title is None
  
  
 +def _claude_account_title(
-+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, session: str | None, **accounts: Any
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path: Path,
++    *,
++    session: str | None,
++    pinned: str | None = None,
++    tokens: dict[str, str],
++    **accounts: Any,
 +) -> tuple[Any, list[dict[str, str]]]:
 +    """
 +    Return a title request on a host with *accounts*, and the env of each process it starts.
 +
 +    :param session: The account the session chose, e.g. ``"max2"``, or ``None``.
++    :param pinned: The provider the session's agent pins, e.g. ``"max1"``, or ``None``.
++    :param tokens: The stored account tokens by secret name.
 +    :param accounts: ``providers:`` entries by name, on top of ``claude``'s subscription kind.
 +    """
 +    from omnigent.onboarding.provider_config import SESSION_PROVIDER_ENV
 +
++    monkeypatch.setattr("omnigent.onboarding.secrets.load_secret", tokens.get)
 +    base = {"kind": "subscription", "cli": "claude"}
 +    providers = {name: {**base, **entry} for name, entry in accounts.items()}
 +    (tmp_path / "config.yaml").write_text(json.dumps({"providers": providers}))
@@ -1055,59 +2341,82 @@ index 9067d40ac87aacfeb0c1040eff0c856dbc801def..f1e23c6891802d9eb8616a34bb1636dd
 +        spawn_env={},
 +        process_manager=None,
 +        cwd=tmp_path,
++        session_spec=AgentSpec(
++            spec_version=1,
++            name="titled",
++            executor=ExecutorSpec(auth=ProviderAuth(name=pinned) if pinned else None),
++        ),
 +    )
 +    return claude_native_titles.generate_background_title(context), envs
 +
 +
 +@pytest.mark.asyncio
 +@pytest.mark.parametrize(
-+    ("session", "default", "token"),
++    ("session", "pinned", "default", "token"),
 +    [
-+        ("max2", {}, "fake-token-max2"),
-+        (None, {"token_ref": "env:MAX1_TOKEN"}, "fake-token-max1"),
-+        (None, {}, None),
++        ("max2", None, {}, "fake-token-max2"),
++        (None, None, {"token_ref": "keychain:max1"}, "fake-token-max1"),
++        (None, None, {}, None),
++        (None, "max2", {}, "fake-token-max2"),
++        ("max2", "max1", {"token_ref": "keychain:max1"}, "fake-token-max1"),
 +    ],
-+    ids=["chosen-account", "default-token-account", "stored-login"],
++    ids=[
++        "chosen-account",
++        "default-token-account",
++        "stored-login",
++        "agents-account",
++        "agents-account-over-chosen",
++    ],
 +)
 +async def test_claude_native_title_runs_on_the_sessions_account(
 +    monkeypatch: pytest.MonkeyPatch,
 +    tmp_path: Path,
 +    session: str | None,
++    pinned: str | None,
 +    default: dict[str, str],
 +    token: str | None,
 +) -> None:
 +    """Token accounts share one login directory, so the helper needs the account's token."""
-+    monkeypatch.setenv("MAX1_TOKEN", "fake-token-max1")
-+    monkeypatch.setenv("MAX2_TOKEN", "fake-token-max2")
 +    title, envs = _claude_account_title(
 +        monkeypatch,
 +        tmp_path,
 +        session=session,
++        pinned=pinned,
++        tokens={"max1": "fake-token-max1", "max2": "fake-token-max2"},
 +        max1={"default": True, **default},
-+        max2={"token_ref": "env:MAX2_TOKEN"},
++        max2={"token_ref": "keychain:max2"},
 +    )
 +    assert await title == "Debug authentication timeout"
 +    assert [env.get("CLAUDE_CODE_OAUTH_TOKEN") for env in envs] == [token]
 +
 +
 +@pytest.mark.asyncio
-+@pytest.mark.parametrize("problem", ["no-token", "unknown-account", "config-error", "other-dir"])
++@pytest.mark.parametrize(
++    "chosen_by,problem",
++    [
++        *itertools.product(
++            ["session", "agent"], ["no-token", "unknown-account", "config-error", "other-dir"]
++        ),
++        ("host-default", "no-token"),
++    ],
++)
 +async def test_claude_native_title_is_skipped_when_the_sessions_account_is_unusable(
 +    monkeypatch: pytest.MonkeyPatch,
 +    tmp_path: Path,
 +    caplog: pytest.LogCaptureFixture,
 +    problem: str,
++    chosen_by: str,
 +) -> None:
-+    """The title never falls back to another login than the one the session chose."""
-+    monkeypatch.delenv("MAX2_TOKEN", raising=False)
-+    if problem != "no-token":
-+        monkeypatch.setenv("MAX2_TOKEN", "fake-token-max2")
++    """The title never falls back to another login than the one the session or its agent chose."""
++    account = "removed" if problem == "unknown-account" else "max2"
 +    title, envs = _claude_account_title(
 +        monkeypatch,
 +        tmp_path,
-+        session="removed" if problem == "unknown-account" else "max2",
-+        max1={"default": True},
-+        max2={"token_ref": "env:MAX2_TOKEN"},
++        session=account if chosen_by == "session" else None,
++        pinned=account if chosen_by == "agent" else None,
++        tokens={} if problem == "no-token" else {"max2": "fake-token-max2"},
++        max1={"default": chosen_by != "host-default"},
++        max2={"token_ref": "keychain:max2", "default": chosen_by == "host-default"},
 +    )
 +    if problem == "config-error":
 +
@@ -1128,14 +2437,60 @@ index 9067d40ac87aacfeb0c1040eff0c856dbc801def..f1e23c6891802d9eb8616a34bb1636dd
 +    assert "fake-token" not in caplog.text
 +
 +
++@pytest.mark.asyncio
++async def test_a_native_title_knows_an_agents_pinned_account_before_its_terminal_starts(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    """Nothing has cached the session's agent yet, and it decides who pays."""
++    spec = AgentSpec(
++        spec_version=1,
++        name="pinned",
++        executor=ExecutorSpec(config={"harness": "claude-native"}, auth=ProviderAuth(name="max2")),
++    )
++    contexts: list[BackgroundTitleContext] = []
++
++    async def generate_title(context: BackgroundTitleContext) -> str:
++        contexts.append(context)
++        return "Debug authentication timeout"
++
++    async def resolve_spec(_agent_id: str, _session_id: str | None = None) -> AgentSpec:
++        return spec
++
++    class _Server(NullServerClient):
++        async def get(self, url: str, **kwargs: Any) -> Any:
++            session = {"id": "conv_test", "agent_id": "agent_test", "labels": {}}
++            return httpx.Response(200, json=session, request=httpx.Request("GET", url))
++
++    async def resolve_harness_config(**kwargs: Any) -> tuple[str, dict[str, str]]:
++        return kwargs["harness_override"] or "claude-native", {}
++
++    monkeypatch.setattr("omnigent.runner.app._resolve_harness_config", resolve_harness_config)
++    monkeypatch.setattr("omnigent.runner.app.run_background_title", generate_title)
++    app = create_runner_app(
++        process_manager=_FakeProcessManager(_FakeHarnessClient()),  # type: ignore[arg-type]
++        server_client=_Server(),  # type: ignore[arg-type]
++        spec_resolver=resolve_spec,
++    )
++    async with _runner_client(app) as client:
++        response = await client.post(
++            "/v1/sessions/conv_test/background-title",
++            json={"prompt": "investigate the timeout", "agent_id": "agent_test"},
++        )
++
++    assert response.json().get("status") == "generated", response.text
++    [context] = contexts
++    assert context.session_spec is not None
++    assert context.session_spec.executor.auth == ProviderAuth(name="max2")
++
++
  @pytest.mark.asyncio
  async def test_claude_native_title_prefers_title_model_over_session_sources(
      monkeypatch: pytest.MonkeyPatch,
 diff --git a/tests/runtime/test_provider_spawn_env.py b/tests/runtime/test_provider_spawn_env.py
-index a6c68ecd8c485b28c81dc22fa755b7c6e6ba0304..4ff7c02315a7260c8c5da42fb707cf15e41a2924 100644
+index a6c68ecd8c485b28c81dc22fa755b7c6e6ba0304..fde1b6a40e3420650e4098cf90d1236ebd8bc8d6 100644
 --- a/tests/runtime/test_provider_spawn_env.py
 +++ b/tests/runtime/test_provider_spawn_env.py
-@@ -2191,6 +2191,31 @@ def test_spec_pinned_codex_account_sets_source_codex_home(
+@@ -2191,6 +2191,76 @@ def test_spec_pinned_codex_account_sets_source_codex_home(
      assert env["HARNESS_CODEX_MODEL_PROVIDER"] == "openai"
  
  
@@ -1143,7 +2498,9 @@ index a6c68ecd8c485b28c81dc22fa755b7c6e6ba0304..4ff7c02315a7260c8c5da42fb707cf15
 +    config_home: Path, monkeypatch: pytest.MonkeyPatch
 +) -> None:
 +    """A Claude token account sets CLAUDE_CODE_OAUTH_TOKEN and keeps the login dir."""
-+    monkeypatch.setenv("MAX2_TOKEN", "sk-ant-oat01-max2")
++    monkeypatch.setattr(
++        "omnigent.onboarding.secrets.load_secret", {"max2": "sk-ant-oat01-max2"}.get
++    )
 +    _write_config(
 +        config_home,
 +        {
@@ -1151,7 +2508,7 @@ index a6c68ecd8c485b28c81dc22fa755b7c6e6ba0304..4ff7c02315a7260c8c5da42fb707cf15
 +                "max2": {
 +                    "kind": "subscription",
 +                    "cli": "claude",
-+                    "token_ref": "env:MAX2_TOKEN",
++                    "token_ref": "keychain:max2",
 +                    "default": True,
 +                }
 +            }
@@ -1162,8 +2519,124 @@ index a6c68ecd8c485b28c81dc22fa755b7c6e6ba0304..4ff7c02315a7260c8c5da42fb707cf15
 +
 +    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat01-max2"
 +    assert "CLAUDE_CONFIG_DIR" not in env
++    unset = json.loads(env["HARNESS_CLAUDE_SDK_UNSET_ENV"])
++    assert {"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"} <= set(unset)
++    assert "CLAUDE_CODE_OAUTH_TOKEN" not in unset
++
++
++@pytest.mark.parametrize("credential", ["config_dir", "token_ref"])
++def test_sandboxed_claude_model_access_uses_the_sessions_account(
++    config_home: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, credential: str
++) -> None:
++    """Model access for a Claude account never comes from the runner's own credentials."""
++    from omnigent.runtime.workflow import claude_terminal_model_access
++
++    account_dir = tmp_path / "claude-max2"
++    account_dir.mkdir()
++    (account_dir / ".credentials.json").write_text(
++        json.dumps({"claudeAiOauth": {"accessToken": "max2-token", "expiresAt": 32503680000000}})
++    )
++    monkeypatch.setattr("omnigent.onboarding.secrets.load_secret", {"max2": "max2-token"}.get)
++    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "other")
++    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "other")
++    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://gateway.example")
++    value = str(account_dir) if credential == "config_dir" else "keychain:max2"
++    account = {"kind": "subscription", "cli": "claude", credential: value, "default": True}
++    _write_config(config_home, {"providers": {"max2": account}})
++
++    spec = _make_spec(harness="claude-sdk")
++    access = claude_terminal_model_access(spec, cwd=tmp_path)
++
++    assert access is not None
++    assert access.base_url == "https://api.anthropic.com"
++    assert access.credential() == "max2-token"
++
++    # An empty token in Claude's settings unsets the account's own, so that is refused.
++    (account_dir / "settings.json").write_text(
++        json.dumps({"env": {"CLAUDE_CODE_OAUTH_TOKEN": ""}})
++    )
++    if credential == "config_dir":
++        access = claude_terminal_model_access(spec, cwd=tmp_path)
++        assert access is not None and access.credential() == "max2-token"
++    else:
++        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(account_dir))
++        with pytest.raises(OmnigentError, match=r"sets env.CLAUDE_CODE_OAUTH_TOKEN,"):
++            claude_terminal_model_access(spec, cwd=tmp_path)
 +
 +
  def test_default_login_subscription_leaves_login_dir_env_unset(config_home: Path) -> None:
      """A subscription without config_dir keeps the process's own login dir."""
      _write_config(
+@@ -2201,6 +2271,39 @@ def test_default_login_subscription_leaves_login_dir_env_unset(config_home: Path
+     env = _build_claude_sdk_spawn_env(_make_spec(harness="claude-sdk"), workdir=None)
+ 
+     assert "CLAUDE_CONFIG_DIR" not in env
++    # A plain default means whatever the host is signed in with, tokens included.
++    assert json.loads(env["HARNESS_CLAUDE_SDK_UNSET_ENV"]) == []
++
++
++@pytest.mark.parametrize("cli", ["claude", "codex"])
++def test_pinned_plain_account_refuses_another_accounts_directory(
++    config_home: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cli: str
++) -> None:
++    """An agent pinning the CLI's own login must not inherit the default account's."""
++    plain = {"kind": "subscription", "cli": cli}
++    other = {**plain, "config_dir": str(tmp_path / "other"), "default": True}
++    _write_config(config_home, {"providers": {"plain": plain, "other": other}})
++    harness, build, home = {
++        "claude": ("claude-sdk", _build_claude_sdk_spawn_env, "CLAUDE_CONFIG_DIR"),
++        "codex": ("codex", _build_codex_spawn_env, "CODEX_HOME"),
++    }[cli]
++    monkeypatch.setenv(home, str(tmp_path / "other"))
++
++    spec = _make_spec(harness=harness, auth=ProviderAuth(name="plain"))
++    with pytest.raises(OmnigentError, match="Subscription account 'plain' uses"):
++        build(spec, workdir=None)
++
++    # Another entry may spell out the CLI's own directory; the login is the same one.
++    monkeypatch.setenv("HOME", str(tmp_path))
++    own = tmp_path / f".{cli}"
++    own.mkdir()
++    _write_config(
++        config_home, {"providers": {"plain": plain, "other": {**other, "config_dir": str(own)}}}
++    )
++    monkeypatch.setenv(home, str(own))
++    env = build(spec, workdir=None)
++    # The host's own token still signs in a pin of the CLI's own login.
++    assert json.loads(env.get("HARNESS_CLAUDE_SDK_UNSET_ENV", "[]")) == []
+ 
+ 
+ def test_openai_agents_cli_config_default_fails_loud(config_home: Path) -> None:
+diff --git a/tests/test_native_codex_provider.py b/tests/test_native_codex_provider.py
+index 33c328765e39c0bf8491a29b27b9084f6482b9c7..9c3cf0bdf0a4d835125670afb76baf3efc2d29b6 100644
+--- a/tests/test_native_codex_provider.py
++++ b/tests/test_native_codex_provider.py
+@@ -1085,3 +1085,28 @@ def test_global_api_key_routes_without_model_or_cli_login(
+     assert "model" not in config
+     assert launch.model is None
+     assert launch.login_required is False
++
++
++@pytest.mark.parametrize("chosen_by", ["session", "spec"])
++def test_chosen_provider_without_a_credential_never_uses_the_codex_login(
++    _isolated: Path,
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    chosen_by: str,
++) -> None:
++    """The user's ChatGPT plan must not pay for a session on a broken gateway."""
++    _write_codex_login(tmp_path / "home", logged_in=True)
++    monkeypatch.setenv("HOME", str(tmp_path / "home"))
++    monkeypatch.delenv("UNSET_GATEWAY_KEY", raising=False)
++    gateway = {"base_url": "https://gw.example/v1", "api_key_ref": "env:UNSET_GATEWAY_KEY"}
++    _seed(_isolated, {"gw": {"kind": "gateway", "openai": gateway}})
++    spec = None
++    if chosen_by == "session":
++        monkeypatch.setenv("OMNIGENT_SESSION_PROVIDER", "gw")
++    else:
++        spec = AgentSpec(
++            spec_version=1, executor=ExecutorSpec(auth=ProviderAuth(name="gw"), type="omnigent")
++        )
++
++    with pytest.raises(OmnigentError, match=r"UNSET_GATEWAY_KEY|cannot route Codex"):
++        resolve_native_codex_launch(model=None, spec=spec)

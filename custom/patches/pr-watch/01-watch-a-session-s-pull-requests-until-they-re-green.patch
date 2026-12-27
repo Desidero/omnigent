@@ -37,7 +37,9 @@ any harness, behind the default-off `pr_watch` feature.
   checks pass with no changes requested, it is merged or closed, its
   wake-up budget (default 10) is spent, checks cannot be read, or five
   wake-ups in a row could not be delivered. The ended state is kept so
-  "All" does not pick the PR up again.
+  "All" does not pick the PR up again. A session that answers with a conflict
+  can't start a turn yet, for example while its runner waits to restart; that
+  is no failed delivery, and a later poll sends the same events.
 - State lives in server-reserved session labels, so it survives a restart
   without a migration: `omnigent.pr_watch.mode` for "All", and a URL and a
   state label per PR keyed by a hash of its URL. Forks drop the family, and
@@ -56,15 +58,16 @@ Not upstream yet: not proposed upstream yet.
 
 Signed-off-by: Desidero <desidero@gmail.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  feature-map/README.md                         |    4 +
- feature-map/pr-watch.md                       |  131 +++
+ feature-map/pr-watch.md                       |  132 +++
  omnigent/runner/git_providers/__init__.py     |    4 +
  omnigent/runner/github_resource.py            |   36 +-
  omnigent/server/app.py                        |   11 +
  omnigent/server/feature_flags.py              |    7 +
- omnigent/server/pr_watch.py                   | 1021 +++++++++++++++++
+ omnigent/server/pr_watch.py                   | 1027 +++++++++++++++++
  omnigent/server/routes/_sessions/helpers.py   |    9 +
  omnigent/server/routes/sessions/__init__.py   |   14 +
  .../server/routes/sessions/routes_events.py   |   62 +-
@@ -80,7 +83,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  tests/server/routes/test_session_pr_watch.py  |  233 ++++
  tests/server/routes/test_session_resources.py |   56 +
  tests/server/test_feature_flags.py            |    1 +
- tests/server/test_pr_watch.py                 |  684 +++++++++++
+ tests/server/test_pr_watch.py                 |  705 +++++++++++
  tests/stores/test_conversation_store.py       |   16 +-
  .../composer/ComposerPrWatch.test.tsx         |  218 ++++
  .../components/composer/ComposerPrWatch.tsx   |  245 ++++
@@ -90,7 +93,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  web/src/shell/PullRequestPanel.tsx            |   10 +
  web/src/shell/PullRequestWatch.test.tsx       |  107 ++
  web/src/shell/PullRequestWatch.tsx            |   56 +
- 32 files changed, 3773 insertions(+), 17 deletions(-)
+ 32 files changed, 3801 insertions(+), 17 deletions(-)
  create mode 100644 feature-map/pr-watch.md
  create mode 100644 omnigent/server/pr_watch.py
  create mode 100644 omnigent/server/routes/sessions/routes_pr_watch.py
@@ -119,10 +122,10 @@ index ff964b0d3d8885b5938aabbefc02abf42eb79329..d0d89fee29185ed6b34aa20990100857
  The original five recipes form the seed set. Completing this set means checking
 diff --git a/feature-map/pr-watch.md b/feature-map/pr-watch.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..04d7ceffb007774bc67dbf053741af1b61b310a1
+index 0000000000000000000000000000000000000000..a9d5265c389d6e0247ec35f94bb618e500d52a56
 --- /dev/null
 +++ b/feature-map/pr-watch.md
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,132 @@
 +# Watch pull requests until they're green
 +
 +A session's owner picks which of its pull requests to watch from **Watch PRs** in
@@ -168,7 +171,8 @@ index 0000000000000000000000000000000000000000..04d7ceffb007774bc67dbf053741af1b
 +- `untrusted`: comments and reviews from anyone who is not an owner, member or
 +  collaborator of the repository never wake the agent and their text is never sent.
 +- `stop`: green, merged, closed, budget spent, checks unreadable, or five
-+  consecutive failed wake-up deliveries end that PR's watch with a
++  consecutive failed wake-up deliveries (a session that can't start a turn yet
++  is tried again later and doesn't count) end that PR's watch with a
 +  `[System: PR watch stopped — …]` note that does not start a turn; the
 +  popover shows why it stopped and **All** does not pick it up again.
 +- `api`: `GET`, `PUT` (`{"mode": "all"}` or `{"pr_urls": […]}`), `PATCH`
@@ -431,10 +435,10 @@ index 54fc8f55b4ba9a183cb1d89c0133fe490a314065..a5c237cf2cb71a6048e9b680dd162e99
  
 diff --git a/omnigent/server/pr_watch.py b/omnigent/server/pr_watch.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..2da3d492b91db2ac6227a5493e045a7a52c48833
+index 0000000000000000000000000000000000000000..38abe2d46a846e9b2092c9579e2b0d8c681852bf
 --- /dev/null
 +++ b/omnigent/server/pr_watch.py
-@@ -0,0 +1,1021 @@
+@@ -0,0 +1,1027 @@
 +"""Keep a session on its pull requests until CI passes and review is clear.
 +
 +A session's owner opts in with ``PUT``/``PATCH /v1/sessions/{id}/pr-watch``,
@@ -1327,7 +1331,13 @@ index 0000000000000000000000000000000000000000..2da3d492b91db2ac6227a5493e045a7a
 +                await self._deliver_message(
 +                    session_id, owner.user_id if owner is not None else None, message
 +                )
-+        except Exception:
++        except Exception as error:
++            if isinstance(error, OmnigentError) and error.code == ErrorCode.CONFLICT:
++                # The session can't start a turn right now; a later poll finds the same events.
++                _logger.info(
++                    "pr watch: session %s can't take a message yet: %s", session_id, error
++                )
++                return
 +            _logger.exception("pr watch: delivering to session %s failed", session_id)
 +            for item in pending:
 +                failed = replace(item.before, delivery_failures=item.before.delivery_failures + 1)
@@ -2913,10 +2923,10 @@ index b656561f3bf122fd61d6659146df5f890e66d28e..1f2bf2233dd0e32e8f46a1dda2763999
          "chat_composer_codemirror": False,
 diff --git a/tests/server/test_pr_watch.py b/tests/server/test_pr_watch.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..d7f09e821f732f802652e4662e24328257c06a95
+index 0000000000000000000000000000000000000000..143ad65a631f653011e83f8dc2058b98f58d6657
 --- /dev/null
 +++ b/tests/server/test_pr_watch.py
-@@ -0,0 +1,684 @@
+@@ -0,0 +1,705 @@
 +"""Pull request watch: event detection, dedupe, stop rules, label storage and the poll loop."""
 +
 +from __future__ import annotations
@@ -2927,6 +2937,7 @@ index 0000000000000000000000000000000000000000..d7f09e821f732f802652e4662e243282
 +import pytest
 +
 +from omnigent.entities import Conversation
++from omnigent.errors import ErrorCode, OmnigentError
 +from omnigent.server.pr_watch import (
 +    MODE_LABEL_KEY,
 +    PR_WATCH_INSTRUCTIONS,
@@ -3517,6 +3528,26 @@ index 0000000000000000000000000000000000000000..d7f09e821f732f802652e4662e243282
 +    )
 +    assert "- Check failed: lint" in note
 +    assert harness.state(session_id).prs[PR_URL].ended == "undeliverable"
++
++
++async def test_a_conflict_defers_the_wake_up_without_counting(
++    store: SqlAlchemyConversationStore,
++) -> None:
++    """Such as a session whose runner waits to restart: it takes the message later."""
++    harness = _Harness(store)
++    harness.info = _info(**_failing("lint"))
++    session_id = harness.watch()
++    harness.delivery_error = OmnigentError("not now", code=ErrorCode.CONFLICT)
++    for _ in range(6):
++        await harness.watcher.poll_once()
++    state = harness.state(session_id).prs[PR_URL]
++    assert (state.delivery_failures, state.wakes, state.ended) == (0, 0, "")
++
++    harness.delivery_error = None
++    await harness.watcher.poll_once()
++
++    assert len(harness.messages) == 1 and harness.notes == []
++    assert harness.state(session_id).prs[PR_URL].wakes == 1
 +
 +
 +async def test_watcher_skips_sessions_another_replica_polls(
