@@ -10,7 +10,7 @@ This records the existing behavior on `main`; it changes no runtime permissions.
 | Request to manager A | Tool and example arguments | Result |
 | --- | --- | --- |
 | “Ask your child B to continue the review.” | `sys_session_send(session_id="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", args="Continue the review.")` | Tracked child work; completion returns through A's inbox. |
-| “Ask my independent session C to review the change.” | `sys_session_message(session_id="cccccccccccccccccccccccccccccccc", message="Review the change.")` | Ordinary queue/steering; A reads C's status/history for the answer. |
+| “Ask my independent session C to review the change.” | `sys_session_message(session_id="cccccccccccccccccccccccccccccccc", message="Review the change.")` | Ordinary queue/steering; A reads C's status/history for the answer. If A created C, A is told when C [comes to rest](../omnigent/server/scheduled/README.md#notices-to-a-creator). |
 
 Creating C from A with `sys_session_create(placement="same_host")` or
 `placement="managed"` does not make C a child. Its `created_by_session_id`

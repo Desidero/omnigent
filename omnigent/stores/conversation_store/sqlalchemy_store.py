@@ -178,6 +178,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_WITHDRAWN,
     STUCK_LABEL_KEY,
     STUCK_NOTIFIED_LABEL_KEY,
+    WORKER_REQUEST_LABEL_PREFIX,
     BoundedSessionOwner,
     CleanupArchivedLaunchError,
     ConcurrentLabelInsert,
@@ -11390,7 +11391,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 and not key.startswith(f"{MUTED_LABEL_KEY}.")
                 and not key.startswith(FAMILY_PIN_LABEL_PREFIX)
                 # A loop's timer stays with its session; the fork has none.
-                and not key.startswith(LOOP_TIMER_LABEL_PREFIX)
+                and not key.startswith((LOOP_TIMER_LABEL_PREFIX, WORKER_REQUEST_LABEL_PREFIX))
                 and not key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX)
                 and not key.startswith(f"{_SANDBOX_REPO_LABEL_KEY}.")
                 and not (source_workspace_missing and key.startswith("omnigent.last_task_error_"))

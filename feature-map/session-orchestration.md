@@ -80,6 +80,16 @@ MCP independent creation.
   creates, even if an enable is also listed, and hides the Automations page's
   trigger templates (`/v1/info` reports `features.session_orchestration`). Restart every server replica to
   apply it. Already accepted tasks may finish; ordinary reads and child work remain.
+- `creator-notices`: a session that created an independent session is told once when
+  it fails, waits 2 minutes for a person or comes to rest after work its creator gave it, and
+  when it hasn't started after 15 minutes or its background work, timers or watches go on for
+  30, with no set-up and no approval; `sys_session_create` returns `notifies_you`. A worker that messages its
+  creator itself isn't also told as at rest, nor are turns others start afterwards. Needs
+  the feature `creator_notices` (off by default) with `session_timers` and
+  `session_triggers`; the rules are under "Notices to a creator" in
+  `omnigent/server/scheduled/README.md`.
+  Covered by `tests/server/scheduled/test_worker_notices.py` and, for what the runner
+  reports, `tests/runner/test_background_work_reports.py`.
 - `messaging-control`: Settings → Sharing → Agent messaging controls new peer
   sends immediately and persists across restarts. `-peer_session_messaging` in
   the server's `OMNIGENT_FEATURES` also refuses them and locks the admin switch;

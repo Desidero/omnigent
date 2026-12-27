@@ -1019,11 +1019,12 @@ class SysSessionCreateTool(Tool):
             "An independent worker's optional "
             f"first message must contain 1–{SESSION_MESSAGE_MAX_CHARS} characters. "
             "Independent sessions do not forward replies: "
-            "read their status/history, and use sys_session_message for subsequent work. "
+            "read them in the history, and use sys_session_message for subsequent work. "
             "Returns {conversation_id, agent_id, title, status}, plus project_id "
-            "and project_name for an independent session; the "
-            "session runs asynchronously — monitor it with "
-            "sys_session_get_history / sys_session_get_info or drive it "
+            "and project_name for an independent session, and notifies_you: true if the server "
+            "will message you when it fails, waits for a person or comes to rest. The "
+            "session runs asynchronously — unless notifies_you is true, monitor it with "
+            "sys_session_get_history / sys_session_get_info. Drive it "
             "with sys_session_send for children or sys_session_message for independent sessions."
         )
 

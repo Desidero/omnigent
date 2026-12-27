@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 
-from omnigent.runner import background_work_reports
+from omnigent.runner import app as runner_app
+from omnigent.runner import background_work_reports, create_runner_app
+from omnigent.runner import watch as runner_watch
 from omnigent.runner.background_work_reports import BackgroundWorkReporter
+from omnigent.runner.tool_dispatch import execute_tool
 from tests._helpers.polling import poll_until_async
+from tests.runner.helpers import NullServerClient
+from tests.runner.test_session_resources import _CapturingResourceRegistry
 
 _URL = "/v1/sessions/conv_1/events"
 
@@ -268,3 +276,142 @@ async def test_old_server_disable_is_retried_after_server_reconnect() -> None:
     await _settle()
 
     assert server.posts == [(_URL, _event(True)), (_URL, _event(True))]
+
+
+class _SessionServer(NullServerClient):
+    """Keeps the background-work flag as the server does; other requests succeed."""
+
+    def __init__(self) -> None:
+        self.running: bool | None = None
+        self.wakes: list[str] = []
+
+    async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+        body = kwargs.get("json") or {}
+        if body.get("type") == "external_background_work":
+            self.running = body["data"]["running"]
+        elif body.get("type") == "message":
+            # The wake arrives before the session stops having background work.
+            assert self.running is True
+            self.wakes.append(body["data"]["content"][0]["text"])
+        return httpx.Response(202, json={"queued": True}, request=httpx.Request("POST", url))
+
+
+async def _call(server: _SessionServer, tool: str, **arguments: Any) -> dict[str, Any]:
+    environment = SimpleNamespace(sandbox=SimpleNamespace(type="none", write_path_specs=()))
+    raw = await execute_tool(
+        tool_name=tool,
+        arguments=json.dumps(arguments),
+        conversation_id="conv_1",
+        server_client=server,  # type: ignore[arg-type]
+        agent_spec=SimpleNamespace(sandbox=None, os_env=environment, terminals=None),
+        session_inbox=asyncio.Queue(),
+        watch_approval_checked=True,
+    )
+    result = json.loads(raw)
+    assert "error" not in result, result
+    return result
+
+
+async def _set(server: _SessionServer, kind: str) -> str:
+    if kind == "timer":
+        return (await _call(server, "sys_timer_set", seconds=60))["timer_id"]
+    watch = {"command": "echo pending", "interval_seconds": 60, "ttl_seconds": 600}
+    return (await _call(server, "sys_watch_set", **watch))["watch_id"]
+
+
+async def _cancel(server: _SessionServer, kind: str, wake_id: str) -> None:
+    await _call(server, f"sys_{kind}_cancel", **{f"{kind}_id": wake_id})
+
+
+@pytest.fixture
+def forget_sources() -> Any:
+    """Leave no session's background work or app behind."""
+    yield
+    for sessions in background_work_reports._sources.values():
+        sessions.clear()
+    runner_app._session_timers.clear()
+    runner_app._background_reports = None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["timer", "watch"])
+async def test_a_timer_or_watch_is_background_work_until_it_is_cancelled(
+    forget_sources: None, kind: str
+) -> None:
+    server = _SessionServer()
+    app = create_runner_app(server_client=server)  # type: ignore[arg-type]
+    first, second = await _set(server, kind), await _set(server, "timer")
+    await _settle()
+    assert server.running is True
+    await _cancel(server, "timer", second)
+    await _settle()
+    assert server.running is True
+    # The runner was away for long, so the server dropped what it had reported.
+    server.running = None
+    await app.state.catch_up_scan()
+    await _settle()
+    assert server.running is True
+    await _cancel(server, kind, first)
+    await _settle()
+    assert server.running is False
+
+
+@pytest.mark.asyncio
+async def test_a_timer_stops_being_background_work_once_its_wake_is_sent(
+    forget_sources: None,
+) -> None:
+    server = _SessionServer()
+    create_runner_app(server_client=server)  # type: ignore[arg-type]
+    await _call(server, "sys_timer_set", seconds=0.05)
+    await _settle()
+    assert (server.running, server.wakes) == (True, [])
+    await poll_until_async(lambda: server.running is False, timeout_s=3.0)
+    assert len(server.wakes) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_watch_stops_being_background_work_once_its_wake_is_sent(
+    forget_sources: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = _SessionServer()
+    create_runner_app(server_client=server)  # type: ignore[arg-type]
+    pause = asyncio.sleep
+
+    async def soon(_seconds: float) -> None:
+        await pause(0.05)
+
+    monkeypatch.setattr(runner_watch, "_sleep", soon)
+    await _call(server, "sys_watch_set", command="date +%N", interval_seconds=60, ttl_seconds=600)
+    await _settle()
+    assert (server.running, server.wakes) == (True, [])
+    await poll_until_async(lambda: server.running is False, timeout_s=5.0)
+    assert len(server.wakes) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_session_works_until_its_harness_and_its_timers_are_done(
+    forget_sources: None, tmp_path: Path
+) -> None:
+    server = _SessionServer()
+    registry = _CapturingResourceRegistry(tmp_path)
+    create_runner_app(
+        server_client=server,  # type: ignore[arg-type]
+        resource_registry=registry,  # type: ignore[arg-type]
+    )
+    shell = registry._session_background_publisher
+    for harness_ends_first in (True, False):
+        timer_id = await _set(server, "timer")
+        shell("conv_1", True)
+        await _settle()
+        if harness_ends_first:
+            shell("conv_1", False)
+        else:
+            await _cancel(server, "timer", timer_id)
+        await _settle()
+        assert server.running is True
+        if harness_ends_first:
+            await _cancel(server, "timer", timer_id)
+        else:
+            shell("conv_1", False)
+        await _settle()
+        assert server.running is False

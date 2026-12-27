@@ -30,6 +30,16 @@ _REQUEST_TIMEOUT_S = 10.0
 
 Post = Callable[..., Awaitable[httpx.Response]]
 
+# Sessions with work that outlives their turn, by where it runs: in the harness (shells,
+# terminals, a goal), or as a timer or watch of this runner's. Either ends on its own.
+_sources: dict[str, set[str]] = {"harness": set(), "wakes": set()}
+
+
+def note_work(source: str, session_id: str, running: bool) -> bool:
+    """Whether the session has background work, now that one *source* of it is *running* or not."""
+    (_sources[source].add if running else _sources[source].discard)(session_id)
+    return any(session_id in sessions for sessions in _sources.values())
+
 
 class BackgroundWorkReporter:
     """Send each session's newest background-work flag, one request per session at a time."""
