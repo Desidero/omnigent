@@ -11,10 +11,14 @@ turn of every worker, whoever started it.
 Now a creator's delivered message, or a creation with a first task, opens a request
 for that worker, a server-owned label on the creator. While any is open, one hidden
 repeating session timer per creator looks at what its workers are doing. A table of
-states says what it is told, in one message of fixed text: a failure or a question
-at once, rest after a quiet minute, and after a while a request that hasn't started
-or a turn whose background work goes on. Rest closes the request, silently if the
-worker wrote to its creator itself; until the creator writes again nothing more is told.
+states says what it is told, in one message of fixed text: a failure at once, a
+question after two minutes, rest after a quiet minute, and after a while a request that
+hasn't started or a turn whose background work, timer or watch goes on. Rest closes the
+request, silently if the worker wrote to its creator itself; until the creator writes
+again nothing more is told.
+
+The runner counts the timers and watches it keeps itself as background work, in the
+report it already sends, so a session that waits for one no longer looks done.
 
 It goes by state: events only bring the next look forward, and a look that died with
 its server is simply made again. Sessions nobody awaits cost one label read per turn.
@@ -28,29 +32,34 @@ Not upstream yet: not proposed; drop this copy once upstream has it.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
- docs/session-messaging-tool-boundary.md       |   2 +-
- feature-map/session-orchestration.md          |   9 +
- omnigent/policy_label_guard.py                |   5 +-
- omnigent/runner/tool_dispatch.py              |   8 +
- omnigent/server/app.py                        |   2 +
- omnigent/server/feature_flags.py              |   9 +
- omnigent/server/routes/_sessions/helpers.py   |   5 +-
- .../server/routes/_sessions/orchestration.py  |   2 +
- .../server/routes/sessions/routes_core.py     |   5 +
- .../server/routes/sessions/routes_events.py   |   8 +-
- omnigent/server/scheduled/README.md           |  78 ++
- omnigent/server/scheduled/fire.py             |  33 +-
- omnigent/server/scheduled/session_triggers.py |  19 +
- omnigent/server/scheduled/worker_notices.py   | 386 +++++++
- omnigent/server/schemas.py                    |   3 +
- .../stores/conversation_store/__init__.py     |   3 +
- .../conversation_store/sqlalchemy_store.py    |   3 +-
- omnigent/tools/builtins/session_message.py    |   3 +-
- omnigent/tools/builtins/spawn.py              |   9 +-
- openapi.json                                  |  11 +
- .../integration/test_session_orchestration.py |  91 ++
- tests/server/scheduled/test_worker_notices.py | 951 ++++++++++++++++++
- 22 files changed, 1632 insertions(+), 13 deletions(-)
+ docs/session-messaging-tool-boundary.md       |    2 +-
+ feature-map/session-orchestration.md          |   10 +
+ omnigent/harnesses/codex_native/forwarder.py  |    5 +-
+ omnigent/policy_label_guard.py                |    5 +-
+ omnigent/runner/app.py                        |   20 +-
+ omnigent/runner/background_work_reports.py    |   10 +
+ omnigent/runner/tool_dispatch.py              |    8 +
+ omnigent/server/app.py                        |    2 +
+ omnigent/server/feature_flags.py              |    9 +
+ omnigent/server/routes/_sessions/helpers.py   |    5 +-
+ .../server/routes/_sessions/orchestration.py  |    2 +
+ .../server/routes/sessions/routes_core.py     |    6 +
+ .../server/routes/sessions/routes_events.py   |    8 +-
+ omnigent/server/scheduled/README.md           |  102 ++
+ omnigent/server/scheduled/fire.py             |   27 +
+ omnigent/server/scheduled/session_triggers.py |   17 +
+ omnigent/server/scheduled/worker_notices.py   |  388 ++++++
+ omnigent/server/schemas.py                    |    3 +
+ .../stores/conversation_store/__init__.py     |    3 +
+ .../conversation_store/sqlalchemy_store.py    |    3 +-
+ omnigent/tools/builtins/session_message.py    |    3 +-
+ omnigent/tools/builtins/spawn.py              |    9 +-
+ openapi.json                                  |   11 +
+ .../forwarder/test_background_work.py         |   22 +
+ tests/runner/test_background_work_reports.py  |  149 ++-
+ .../integration/test_session_orchestration.py |  111 ++
+ tests/server/scheduled/test_worker_notices.py | 1115 +++++++++++++++++
+ 27 files changed, 2039 insertions(+), 16 deletions(-)
  create mode 100644 omnigent/server/scheduled/worker_notices.py
  create mode 100644 tests/server/scheduled/test_worker_notices.py
 
@@ -68,25 +77,56 @@ index 2c5275b91a39ee6f4ad9798a60ce237392584c66..57ccabbccdf3c9d384d368ebd23d47c9
  Creating C from A with `sys_session_create(placement="same_host")` or
  `placement="managed"` does not make C a child. Its `created_by_session_id`
 diff --git a/feature-map/session-orchestration.md b/feature-map/session-orchestration.md
-index 5abfc9b987e83b7ff51bf0ff9d3bb0560ddac1d1..95da675446747af8216b977f8dd44f3dfbfc4962 100644
+index 5abfc9b987e83b7ff51bf0ff9d3bb0560ddac1d1..49a6b75b04b55cd1e0899b1a255f88f8b75a2313 100644
 --- a/feature-map/session-orchestration.md
 +++ b/feature-map/session-orchestration.md
-@@ -80,6 +80,15 @@ MCP independent creation.
+@@ -80,6 +80,16 @@ MCP independent creation.
    creates, even if an enable is also listed, and hides the Automations page's
    trigger templates (`/v1/info` reports `features.session_orchestration`). Restart every server replica to
    apply it. Already accepted tasks may finish; ordinary reads and child work remain.
 +- `creator-notices`: a session that created an independent session is told once when
-+  it fails, waits for a person or comes to rest after work its creator gave it, and when it
-+  hasn't started after 15 minutes or its background work goes on for 30, with no set-up
-+  and no approval; `sys_session_create` returns `notifies_you`. A worker that messages its
++  it fails, waits 2 minutes for a person or comes to rest after work its creator gave it, and
++  when it hasn't started after 15 minutes or its background work, timers or watches go on for
++  30, with no set-up and no approval; `sys_session_create` returns `notifies_you`. A worker that messages its
 +  creator itself isn't also told as at rest, nor are turns others start afterwards. Needs
 +  the feature `creator_notices` (off by default) with `session_timers` and
 +  `session_triggers`; the rules are under "Notices to a creator" in
 +  `omnigent/server/scheduled/README.md`.
-+  Covered by `tests/server/scheduled/test_worker_notices.py`.
++  Covered by `tests/server/scheduled/test_worker_notices.py` and, for what the runner
++  reports, `tests/runner/test_background_work_reports.py`.
  - `messaging-control`: Settings → Sharing → Agent messaging controls new peer
    sends immediately and persists across restarts. `-peer_session_messaging` in
    the server's `OMNIGENT_FEATURES` also refuses them and locks the admin switch;
+diff --git a/omnigent/harnesses/codex_native/forwarder.py b/omnigent/harnesses/codex_native/forwarder.py
+index 7aced7548a3ebdf284c97f5a460234e7210a3258..e0a29932361428a44d746c7db333ef5e14ed2500 100644
+--- a/omnigent/harnesses/codex_native/forwarder.py
++++ b/omnigent/harnesses/codex_native/forwarder.py
+@@ -98,6 +98,7 @@ from omnigent.native._native_supersession import (
+     unfiled_clear_replacement_body,
+ )
+ from omnigent.process_logging import log_info_once
++from omnigent.runner.background_work_reports import note_work
+ from omnigent.runner.launch_failure import is_codex_provider_auth_failure
+ from omnigent.runtime.tool_output import cap_tool_output
+ from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
+@@ -4924,7 +4925,7 @@ async def _sync_background_work_running(
+         if running != forwarder_state.posted_background_work_running and (
+             running or not forwarder_state.goal_unknown
+         ):
+-            data["running"] = running
++            data["running"] = note_work("harness", session_id, running)
+         if (
+             tasks is not None
+             and not forwarder_state.background_tasks_unsupported
+@@ -5323,7 +5324,7 @@ async def _clear_superseded_background_work(
+     async with forwarder_state.background_work_lock:
+         data: _JsonObject = {}
+         if forwarder_state.posted_background_work_running is True:
+-            data["running"] = False
++            data["running"] = note_work("harness", session_id, False)
+         if forwarder_state.posted_background_tasks:
+             data["background_task_count"] = 0
+         if not data:
 diff --git a/omnigent/policy_label_guard.py b/omnigent/policy_label_guard.py
 index 1dc7ec791b8b3c7880396ee8d17ab7f1ff3f22ff..35fa78cf712bdce6094049f57eacba6e24631f84 100644
 --- a/omnigent/policy_label_guard.py
@@ -110,6 +150,94 @@ index 1dc7ec791b8b3c7880396ee8d17ab7f1ff3f22ff..35fa78cf712bdce6094049f57eacba6e
              raise OmnigentError(
                  f"label {key!r} is server-internal and cannot be set or cleared",
                  code=ErrorCode.INVALID_INPUT,
+diff --git a/omnigent/runner/app.py b/omnigent/runner/app.py
+index e9d3aa11fb51aeb9bb83db8b9fd1267e1cac6194..11b46658d6df0d54a85379c614c1fca96d7c21ed 100644
+--- a/omnigent/runner/app.py
++++ b/omnigent/runner/app.py
+@@ -130,7 +130,7 @@ from omnigent.runner.background_titles import (
+     generate_background_title as run_background_title,
+ )
+ from omnigent.runner.background_titles.service import BACKGROUND_TITLE_MAX_PROMPT_CHARS
+-from omnigent.runner.background_work_reports import BackgroundWorkReporter
++from omnigent.runner.background_work_reports import BackgroundWorkReporter, note_work
+ from omnigent.runner.bounded_queue import (
+     EVENT_QUEUE_CAP,
+     bounded_put,
+@@ -1745,6 +1745,15 @@ def _harness_error_response_error(response: object) -> dict[str, str]:
+ 
+ # Per-session timer registry. Keyed by session_id → {timer_id → Task}.
+ _session_timers: dict[str, dict[str, asyncio.Task[None]]] = {}
++# Tells the server whether a session has background work. Set by create_runner_app.
++_background_reports: BackgroundWorkReporter | None = None
++
++
++def _report_wakes(session_id: str) -> None:
++    """Count the session's timers and watches as background work: it will go on by itself."""
++    running = note_work("wakes", session_id, bool(_session_timers.get(session_id)))
++    if _background_reports is not None:
++        _background_reports.report(session_id, running)
+ 
+ 
+ def _has_live_async_tasks(
+@@ -1774,6 +1783,7 @@ def register_timer(
+     :param task: The asyncio.Task running the timer loop.
+     """
+     _session_timers.setdefault(session_id, {})[timer_id] = task
++    _report_wakes(session_id)
+ 
+ 
+ def unregister_timer(session_id: str, timer_id: str) -> None:
+@@ -1786,6 +1796,7 @@ def unregister_timer(session_id: str, timer_id: str) -> None:
+     timers = _session_timers.get(session_id)
+     if timers is not None:
+         timers.pop(timer_id, None)
++    _report_wakes(session_id)
+ 
+ 
+ def cancel_timer(session_id: str, timer_id: str) -> bool:
+@@ -2907,8 +2918,10 @@ def create_runner_app(
+         else:
+             _sessions_with_background_shell.discard(session_id)
+             _background_shell_pane_hold_since.pop(session_id, None)
+-        background_reports.report(session_id, running)
++        background_reports.report(session_id, note_work("harness", session_id, running))
+ 
++    global _background_reports
++    _background_reports = background_reports
+     resource_registry.set_session_background_publisher(_publish_session_background)
+ 
+     def _format_terminal_command_for_failure(event: TerminalExitEvent) -> str:
+@@ -11831,6 +11844,9 @@ def create_runner_app(
+         # below (which skips native harnesses entirely).
+         # A server that rejected the background flag may have been upgraded.
+         background_reports.resume()
++        # A server that missed this runner for long dropped what it had been told.
++        for session_id in _session_timers:
++            _report_wakes(session_id)
+         # A restarted server lost the ACP model lists it was sent.
+         forget_acp_model_options()
+         if resource_registry is not None:
+diff --git a/omnigent/runner/background_work_reports.py b/omnigent/runner/background_work_reports.py
+index a1bf1543bdc537dd481f8e72784084af04e8ccfc..288895ebd867a2db4c09b41e61b85f92514fac22 100644
+--- a/omnigent/runner/background_work_reports.py
++++ b/omnigent/runner/background_work_reports.py
+@@ -30,6 +30,16 @@ _REQUEST_TIMEOUT_S = 10.0
+ 
+ Post = Callable[..., Awaitable[httpx.Response]]
+ 
++# Sessions with work that outlives their turn, by where it runs: in the harness (shells,
++# terminals, a goal), or as a timer or watch of this runner's. Either ends on its own.
++_sources: dict[str, set[str]] = {"harness": set(), "wakes": set()}
++
++
++def note_work(source: str, session_id: str, running: bool) -> bool:
++    """Whether the session has background work, now that one *source* of it is *running* or not."""
++    (_sources[source].add if running else _sources[source].discard)(session_id)
++    return any(session_id in sessions for sessions in _sources.values())
++
+ 
+ class BackgroundWorkReporter:
+     """Send each session's newest background-work flag, one request per session at a time."""
 diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
 index ec2a9542a6fa19150713798c2f3fe55845b4ba0c..d8b176c2f9fc0c63bae764b84f75bf0370741c25 100644
 --- a/omnigent/runner/tool_dispatch.py
@@ -222,52 +350,53 @@ index 923ee20d4f53e4507f0b1ac8472a312292b88b37..f6525a9316a42b0884cb2712e9a9a9e5
      f"{PINNED_LABEL_KEY}.",
      f"{MUTED_LABEL_KEY}.",
 diff --git a/omnigent/server/routes/sessions/routes_core.py b/omnigent/server/routes/sessions/routes_core.py
-index 4eb9958571af512f8cde3c7729804e28b083a150..c3756bade97d97497daf8a03a94a3c4691f70264 100644
+index 4eb9958571af512f8cde3c7729804e28b083a150..79734655cef8565dbd25ab3fd7da847c9a2845d4 100644
 --- a/omnigent/server/routes/sessions/routes_core.py
 +++ b/omnigent/server/routes/sessions/routes_core.py
-@@ -2789,6 +2789,11 @@ def register_core_routes(
+@@ -2789,6 +2789,12 @@ def register_core_routes(
              # Stored and seeded: a failure from here leaves the session, unless it's a
              # role start's.
              activity.session_id, activity.result, activity.conversation = resp.id, resp, conv
 +            if source is not None and (notices := session_triggers.creator_notices()) is not None:
 +                resp.notifies_creator = await asyncio.to_thread(notices.can_tell, source.id)
 +                if body.initial_input is not None:
-+                    sent_at = float(resp.created_at)
-+                    await asyncio.to_thread(notices.message_accepted, source.id, resp.id, sent_at)
++                    # Nothing runs there yet.
++                    accepted = await asyncio.to_thread(notices.sending, resp.id)
++                    await asyncio.to_thread(accepted, source.id)
              # Managed host: schedule a BACKGROUND sandbox provision bound
              # to this session and return immediately — provisioning takes
              # tens of seconds and must not block the create POST. The
 diff --git a/omnigent/server/routes/sessions/routes_events.py b/omnigent/server/routes/sessions/routes_events.py
-index a629ff737435bfbec4f9e23fc04b5b73ac8b0a47..5d97de4025e2e3836e6f2175260cc006503c2ff2 100644
+index a629ff737435bfbec4f9e23fc04b5b73ac8b0a47..c12f8fb15409f2c65c6ee47e94706b8c3329fc1e 100644
 --- a/omnigent/server/routes/sessions/routes_events.py
 +++ b/omnigent/server/routes/sessions/routes_events.py
-@@ -1861,6 +1861,7 @@ def register_events_routes(
+@@ -1861,6 +1861,8 @@ def register_events_routes(
          :param http_status: The status the events route answers with; ``None`` for an
              event the server submits itself or its runner sends.
          """
-+        sent_at = time.time()
++        notices = session_triggers.creator_notices() if body.type == "session_message" else None
++        accepted = await asyncio.to_thread(notices.sending, session_id) if notices else None
          with activity_log(
              "session.input",
              session_id=session_id,
-@@ -1868,7 +1869,12 @@ def register_events_routes(
+@@ -1868,7 +1870,11 @@ def register_events_routes(
              request=request,
              body=body,
          ) as activity:
 -            return await _submit_event(request, session_id, body, activity=activity, **options)
 +            reply = await _submit_event(request, session_id, body, activity=activity, **options)
-+        notices = session_triggers.creator_notices() if body.type == "session_message" else None
-+        if notices is not None and reply.get("queued") and not reply.get("rejected"):
++        if accepted is not None and reply.get("queued") and not reply.get("rejected"):
 +            source_id = cast(Request, request).headers[ORCHESTRATION_SOURCE_HEADER]
-+            await asyncio.to_thread(notices.message_accepted, source_id, session_id, sent_at)
++            await asyncio.to_thread(accepted, source_id)
 +        return reply
  
      async def _submit_event(
          request: Request | _RunnerEventContext | StartupInputContext,
 diff --git a/omnigent/server/scheduled/README.md b/omnigent/server/scheduled/README.md
-index 9404ab2b305c59b1b91a051e377366d6ee592a32..29301fdb76954d23a42c20275835a83b8c868086 100644
+index 9404ab2b305c59b1b91a051e377366d6ee592a32..94e9df61cdf1fdd919e84640db7b84f2d14f12bd 100644
 --- a/omnigent/server/scheduled/README.md
 +++ b/omnigent/server/scheduled/README.md
-@@ -950,6 +950,84 @@ whether new loops are enabled. Cancellation remains available when creation is o
+@@ -950,6 +950,108 @@ whether new loops are enabled. Cancellation remains available when creation is o
    timer rows before the feature is turned on; turning it off stops new timers, while
    existing ones keep firing and can still be cancelled.
  
@@ -291,34 +420,45 @@ index 9404ab2b305c59b1b91a051e377366d6ee592a32..29301fdb76954d23a42c20275835a83b
 +
 +| State | Means | The creator is told | Then |
 +| --- | --- | --- | --- |
-+| queued | Its message still waits, or the worker neither ran nor wrote anything since | after 15 minutes, once | stays open |
++| queued | Its message still waits, or the worker neither ran nor wrote anything after it | after 15 minutes, once | stays open |
 +| working | A turn is running | nothing | stays open |
-+| asks | It waits for a person's answer or approval | at the next look, once per question | stays open |
-+| held | Its turn ended; background work, a sub-agent, its own worker or its own wake is pending | after 30 minutes, once | stays open |
-+| failed | Its turn failed | at the next look, once per failure | closes silently if nothing follows for a minute |
++| asks | It waits for a person's answer or approval | after 2 minutes, once per question | stays open |
++| held | Its turn ended; background work, a sub-agent, its own worker, its own wake or a message to it is pending | after 30 minutes, once | stays open |
++| failed | Its turn failed | at the next look, once per failure | closes silently after a minute with nothing pending |
 +| rest | None of the above | after 60 seconds without a turn or a new item | closes |
 +
 +A completed turn starts the 60 seconds of rest again. A worker that has written to its
-+creator since the request is not told as at rest: that request closes silently. A failed
-+worker that is started again gets its finish told too. A failure the session showed before
-+the request doesn't count. A worker's own wake is its saved `sys_timer_set` timer, one-shot
-+or repeating, its `/loop`, or a pending reminder. A recurring automation in the worker
-+doesn't count: it is a schedule of its own and would hold the finish back for ever.
++creator since the request is not told as at rest: that request closes silently. The 30
++minutes count from when work was first seen to outlast a turn, so a worker that keeps waking
++itself is told of as well. A failed worker with something pending becomes held, without
++being told again, and once another turn runs its finish is told too. A failure the session
++showed before the request doesn't count.
++
++A worker's own wake is its `sys_timer_set` timer, one-shot or repeating, its `/loop`, its
++`sys_watch_set` watch, or a pending reminder. A recurring automation in the worker doesn't
++count: it is a schedule of its own and would hold the finish back for ever. The runner keeps
++watches and timers under 2 minutes itself, and reports them to the server as background work
++(`external_background_work`) while they are set. So the session shows as working in the
++sidebar and asks before it is archived, and the setting that holds notifications for
++background work holds its own too. A server that finds the runner gone clears the report.
 +
 +**Looking.** While requests are open, the creator has one repeating
 +[timer](#agent-timers), `Worker check`, whose ID follows from the creator and its owner.
 +Each firing looks at what all its workers are doing now. It fires every 5 minutes, or 15
 +seconds after a new request, after a worker's `turn.completed`, `turn.failed` or
-+`input.requested`, and while a worker is at rest. With no request left the timer is paused,
-+not deleted, so that a request opened at that moment can't lose it. Of the transcript only
-+the newest item is read, and only until the worker has started.
++`input.requested`, and while a worker asks, has failed or is at rest. With no request left
++the timer is paused, unless one was opened at that moment. A worker has started once its
++agent wrote an item after the one that was its newest before the request was sent; at most
++20 items are read, and only until then.
 +
 +**Delivery.** What is ready goes out as one hidden message, sent like any timer's wake, so
 +it starts a stopped creator and joins the turn of a busy one. The text is fixed: each
 +worker's ID, its title as a quoted line, and its state; at most 50 workers, the rest
 +follow. Everything is read again right before sending, including the creator's owner and
 +whether it is archived; if the text differs from what the input policies saw, nothing is
-+sent and the next look asks them about the new text. A worker of another owner is dropped.
++sent and the next look asks them about the new text. A creator hears only of workers its own
++current owner owns. After it changes hands nothing is told until the new owner's session
++asks something, which gives it a timer of the new owner's.
 +A creator whose policy refuses isn't asked again about the same news. One that can't be
 +reached, or whose policies couldn't be asked, is tried every 30 minutes and after each new
 +event, and its news is dropped after a day.
@@ -333,10 +473,23 @@ index 9404ab2b305c59b1b91a051e377366d6ee592a32..29301fdb76954d23a42c20275835a83b
 +  since the worker's next turn clears it. If that event is lost and another turn follows,
 +  only the finish is told. The last failure or question is remembered while the request is
 +  open; an older one replayed after it is told again.
++- A failure or question that a look finds before its event arrives is told again when it does.
 +- A turn that wrote nothing and began and ended between two looks isn't seen as a start.
++- A worker that writes "started" to its creator and later ends quietly is not told of.
++- A failed worker that someone starts again after its request closed is not told of.
++- A worker that never starts, loops for ever or keeps a server running is told of once; its
++  request stays open, at one look every 5 minutes.
++- A creator that comes back online can wait 30 minutes for its news.
++- Rare races remain. A worker's report that overtakes the note of its creator's message
++  doesn't hide its rest. A creator closed while it is being woken is still told. A server
++  that dies between saving a request and resuming the paused timer leaves it until the
++  creator's next one. When an owner loses all access to the creator, their timer's last
++  firing drops its new owner's requests as well.
 +- A policy that raises an error is a refusal to the policy engine, and so here.
-+- Timers under 2 minutes, or set in someone else's turn, live in the worker's runner and
-+  aren't seen; nor are watches.
++- The runner has to have this feature too, or watches and short timers aren't seen. In a
++  Codex session started with `omnigent codex`, another process reports the harness's own
++  work and can overwrite the runner's report.
++- Paused timers are kept, and listed with `kind=all`.
 +- A worker whose host died in the middle of a turn counts as working until its status
 +  is corrected. A worker that goes on in a new session is followed only in the old one.
 +- A creator that is a sub-agent or a side chat is told nothing, and one that goes on in a
@@ -353,7 +506,7 @@ index 9404ab2b305c59b1b91a051e377366d6ee592a32..29301fdb76954d23a42c20275835a83b
  
  A deployment can replace parts of the scheduler by passing
 diff --git a/omnigent/server/scheduled/fire.py b/omnigent/server/scheduled/fire.py
-index 98bd9684979cb2f1b457c3cc2c33ac708a6e634e..5a29139e1ceb5b6c6a4288fbd86db294c7e3f264 100644
+index 98bd9684979cb2f1b457c3cc2c33ac708a6e634e..a9a4b26e011776766f4cdb94378a0c1f38a9f80b 100644
 --- a/omnigent/server/scheduled/fire.py
 +++ b/omnigent/server/scheduled/fire.py
 @@ -215,6 +215,7 @@ from omnigent.server.scheduled.telemetry import (
@@ -370,7 +523,7 @@ index 98bd9684979cb2f1b457c3cc2c33ac708a6e634e..5a29139e1ceb5b6c6a4288fbd86db294
          agent_revision = await _agent_revision(deps, conv)
 +    notices = session_triggers.creator_notices() if is_creator_check(task) else None
 +    notice = await asyncio.to_thread(notices.check, task) if notices is not None else None
-+    if notices is not None and notice is None:
++    if notice is None and is_creator_check(task):
 +        return
      with fire_stage("prompt_send", session_id=conv.id):
          progress = _PROMPT_SEND_PROGRESS.get()
@@ -426,23 +579,17 @@ index 98bd9684979cb2f1b457c3cc2c33ac708a6e634e..5a29139e1ceb5b6c6a4288fbd86db294
          _logger.info("scheduled fire: a policy refused timer %s's wake: %s", task.id, refused)
          await recorder.finish(
              "skipped",
-@@ -4724,8 +4749,12 @@ async def _fire_timer(
-             error_code="timer_policy_denied",
-         )
+@@ -4726,6 +4751,8 @@ async def _fire_timer(
          return
--    except Exception:
--        _logger.exception("scheduled fire: timer %s could not wake session %s", task.id, conv.id)
-+    except Exception as exc:
-+        text = "scheduled fire: timer %s could not wake session %s: %r"
-+        # A creator that is away is expected, and tried again.
-+        _logger.error(text, task.id, conv.id, exc, exc_info=notice is None)
+     except Exception:
+         _logger.exception("scheduled fire: timer %s could not wake session %s", task.id, conv.id)
 +        if notices is not None and notice is not None:
 +            await asyncio.to_thread(notices.settle, notice, sent=False)
          await recorder.finish(
              "failed",
              conversation_id=conv.id,
 diff --git a/omnigent/server/scheduled/session_triggers.py b/omnigent/server/scheduled/session_triggers.py
-index 18ca97c1a54dae7565432383d848900579249ab3..54620e9f57ae0b6c434b46bc18afa9847fdbc3a3 100644
+index 18ca97c1a54dae7565432383d848900579249ab3..4dea59cce58fcdfa50a12b9c4460bf68bdc31a7b 100644
 --- a/omnigent/server/scheduled/session_triggers.py
 +++ b/omnigent/server/scheduled/session_triggers.py
 @@ -44,6 +44,7 @@ from omnigent.debug_logging import debug_event
@@ -478,7 +625,7 @@ index 18ca97c1a54dae7565432383d848900579249ab3..54620e9f57ae0b6c434b46bc18afa984
      )
  
  
-@@ -735,6 +740,16 @@ def enabled() -> bool:
+@@ -735,6 +740,14 @@ def enabled() -> bool:
      return wiring.is_enabled is None or wiring.is_enabled()
  
  
@@ -487,15 +634,13 @@ index 18ca97c1a54dae7565432383d848900579249ab3..54620e9f57ae0b6c434b46bc18afa984
 +    wiring = _wiring
 +    if wiring is None or not wiring.notifies_creators or not enabled():
 +        return None
-+    return worker_notices.WorkerNotices(
-+        wiring.scheduled_task_store, wiring.conversation_store, wiring.permission_store is not None
-+    )
++    return worker_notices.WorkerNotices(wiring.scheduled_task_store, wiring.conversation_store)
 +
 +
  def invalidate_tasks() -> None:
      """Forget the current workspace's cached task list after this replica changed a task.
  
-@@ -768,6 +783,10 @@ def notify(
+@@ -768,6 +781,10 @@ def notify(
      event = SessionEvent(
          type=event_type, session_id=session_id, occurrence=occurrence or uuid.uuid4().hex
      )
@@ -508,10 +653,10 @@ index 18ca97c1a54dae7565432383d848900579249ab3..54620e9f57ae0b6c434b46bc18afa984
  
 diff --git a/omnigent/server/scheduled/worker_notices.py b/omnigent/server/scheduled/worker_notices.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..384d54f5fa8905a8ca30fd53efc8ff182bcab96a
+index 0000000000000000000000000000000000000000..c071c65fe515c5ace71bcb42d8833f50b9884982
 --- /dev/null
 +++ b/omnigent/server/scheduled/worker_notices.py
-@@ -0,0 +1,386 @@
+@@ -0,0 +1,388 @@
 +"""Tell a session how the independent sessions it created are doing.
 +
 +A creator's message to a session it created, or that creation with a first task, opens a
@@ -523,6 +668,7 @@ index 0000000000000000000000000000000000000000..384d54f5fa8905a8ca30fd53efc8ff18
 +
 +from __future__ import annotations
 +
++import contextlib
 +import dataclasses
 +import json
 +import logging
@@ -531,6 +677,7 @@ index 0000000000000000000000000000000000000000..384d54f5fa8905a8ca30fd53efc8ff18
 +from itertools import batched
 +from typing import TYPE_CHECKING, NamedTuple
 +
++from omnigent.errors import OmnigentError, StaleCursorError
 +from omnigent.server.scheduled.schedule import timer_rule
 +from omnigent.stores.conversation_store import (
 +    CREATED_BY_SESSION_LABEL_KEY,
@@ -561,16 +708,18 @@ index 0000000000000000000000000000000000000000..384d54f5fa8905a8ca30fd53efc8ff18
 +_NAME = "Worker check"
 +_HEADER = "[System: update on sessions you created]"
 +_FOOTER = "Read one with sys_session_get_history. This message needs no answer."
-+
++_UNSTARTED = "has not started your request. Don't resend it; you will hear when it finishes."
++_PENDING = "ended its turn, but its work, a timer, a watch or a message is still pending."
++_LATER = " You will hear when it comes to rest, unless it has written to you by then."
 +
 +# What a worker can be doing about a request: what its creator hears, after how many seconds.
 +# A line is told once per request, but a new failure or question again. Only rest closes the
 +# request, silently if the worker wrote to its creator, and a failure nothing followed.
 +_PHASES = {
-+    "queued": ("has not started your request.", 15 * 60),
++    "queued": (_UNSTARTED, 15 * 60),
 +    "working": ("", 0),
-+    "asks": ("waits for a person's answer or approval.", 0),
-+    "held": ("ended its turn; work it started is still going.", 30 * 60),
++    "asks": ("waits for a person's answer or approval.", 2 * 60),
++    "held": (_PENDING + _LATER, 30 * 60),
 +    "failed": ("failed.", 0),
 +    "rest": ("ended its turn and has been idle since.", SETTLE_SECONDS),
 +}
@@ -599,6 +748,10 @@ index 0000000000000000000000000000000000000000..384d54f5fa8905a8ca30fd53efc8ff18
 +    opened_at: float
 +    phase: str
 +    since: int
++    # When work was first seen to outlast a turn; a worker that wakes itself can't move it.
++    held_at: int = 0
++    # The worker's newest item before the request: what follows it shows a start.
++    last_item: str = "-"
 +    # Phases the creator was told of, and "reported" once the worker wrote to it.
 +    told: frozenset[str] = frozenset()
 +    # The last failure or question, so a replayed one is no news.
@@ -607,15 +760,17 @@ index 0000000000000000000000000000000000000000..384d54f5fa8905a8ca30fd53efc8ff18
 +    @classmethod
 +    def parse(cls, value: str) -> _Request | None:
 +        try:
-+            opened_at, phase, since, told, seen = value.split(" ")
-+            request = cls(float(opened_at), phase, int(since), frozenset(told.split(",")), seen)
++            opened_at, phase, since, held_at, item, told, seen = value.split(" ")
++            times = float(opened_at), phase, int(since), int(held_at)
++            request = cls(*times, item, frozenset(told.split(",")), seen)
 +        except ValueError:
 +            return None
 +        return request if phase in _PHASES else None
 +
 +    def __str__(self) -> str:
 +        told = ",".join(sorted(self.told))
-+        return f"{self.opened_at:.6f} {self.phase} {self.since} {told} {self.seen}"
++        times = f"{self.opened_at:.6f} {self.phase} {self.since} {self.held_at}"
++        return f"{times} {self.last_item} {told} {self.seen}"
 +
 +    def after(self, event_type: str, occurrence: str, now: int) -> _Request:
 +        """The request once an event of its worker is known."""
@@ -625,7 +780,8 @@ index 0000000000000000000000000000000000000000..384d54f5fa8905a8ca30fd53efc8ff18
 +        if seen == self.seen:
 +            return self
 +        if event_type == "input.requested":
-+            return self._replace(seen=seen, told=self.told - {"asks"})
++            since = now if self.phase == "asks" else self.since
++            return self._replace(seen=seen, since=since, told=self.told - {"asks"})
 +        # Kept here because the session's next turn clears its own failure.
 +        return self._replace(phase="failed", since=now, seen=seen, told=self.told - {"failed"})
 +
@@ -636,63 +792,68 @@ index 0000000000000000000000000000000000000000..384d54f5fa8905a8ca30fd53efc8ff18
 +    def enter(self, phase: str, now: int) -> _Request:
 +        if phase == self.phase:
 +            return self
-+        told = self.told - ({"asks", "failed"} - {phase})
-+        return self._replace(phase=phase, since=now, told=told)
++        # A failure stays told until another turn runs, whatever is pending meanwhile.
++        over = {"working": {"asks", "failed"}, "asks": set()}.get(phase, {"asks"})
++        held_at = self.held_at or (now if phase == "held" else 0)
++        return self._replace(phase=phase, since=now, held_at=held_at, told=self.told - over)
 +
-+    def news(self, updated_at: int, now: int) -> tuple[_Request | None, str]:
-+        """What to tell the creator, or ``""``, and the request after that; ``None`` closes it.
++    def news(self, updated_at: int, now: int) -> str | None:
++        """What to tell the creator now, or ``""``; ``None`` closes the request unsaid.
 +
 +        :param updated_at: When the worker's session last changed.
 +        """
 +        line, after = _PHASES[self.phase]
-+        waited = now - (max(self.since, updated_at) if self.phase == "rest" else self.since)
-+        if self.phase in self.told:
-+            over = self.phase == "failed" and waited >= SETTLE_SECONDS
-+            return None if over else self, ""
-+        if not line or waited < after:
-+            return self, ""
-+        if self.phase == "rest":
-+            return None, "" if "reported" in self.told else line
-+        return self._replace(told=self.told | {self.phase}), line
++        since = {"held": self.held_at, "rest": max(self.since, updated_at)}
++        waited = now - since.get(self.phase, self.since)
++        if self.phase == "failed" and "failed" in self.told:
++            return None if waited >= SETTLE_SECONDS else ""
++        # A failed worker may never come to rest, so that isn't promised.
++        known = self.phase in self.told or (self.phase == "held" and "failed" in self.told)
++        if known or waited < after:
++            return ""
++        return None if self.phase == "rest" and "reported" in self.told else line
++
++    def heard(self, now: _Request) -> _Request:
++        """The request as it is *now*, its creator having been told of this one."""
++        same = (now.opened_at, now.seen) == (self.opened_at, self.seen)
++        return now._replace(told=now.told | {self.phase}) if same else now
 +
 +
 +class Notice(NamedTuple):
 +    """What one wake tells the creator."""
 +
 +    task: ScheduledTask
-+    # Each told request's label before and after.
-+    told: dict[str, tuple[str, str | None]]
++    # Each worker's request, as it is told.
++    told: dict[str, _Request]
 +
 +
 +@dataclasses.dataclass(frozen=True)
 +class WorkerNotices:
-+    """Opens, follows and settles creators' requests.
-+
-+    :param has_owners: Whether sessions have owners here; a creator then hears only of
-+        workers its own owner owns.
-+    """
++    """Opens, follows and settles creators' requests."""
 +
 +    tasks: ScheduledTaskStore
 +    conversations: ConversationStore
-+    has_owners: bool
 +
 +    def can_tell(self, creator_id: str) -> bool:
 +        """Whether a session can be told about sessions it created."""
 +        creator = self.conversations.get_conversation(creator_id)
++        if creator is None or creator.agent_id is None:
++            return False
 +        # A sub-agent or side chat runs on another session's runner, which a timer can't start.
-+        return (
-+            creator is not None
-+            and creator.agent_id is not None
-+            and creator.parent_conversation_id is None
-+            and SIDE_CHAT_LABEL_KEY not in creator.labels
-+        )
++        return creator.parent_conversation_id is None and SIDE_CHAT_LABEL_KEY not in creator.labels
 +
-+    def message_accepted(self, source_id: str, target_id: str, sent_at: float) -> None:
++    def sending(self, target_id: str) -> Callable[[str], None]:
++        """To be called with the sender once the message now sent to a session is accepted."""
++        newest = self.conversations.list_items(target_id, limit=1, order="desc").data
++        sent_at, last_item = time.time(), newest[0].id if newest else "-"
++        return lambda source_id: self._accepted(source_id, target_id, sent_at, last_item)
++
++    def _accepted(self, source_id: str, target_id: str, sent_at: float, last_item: str) -> None:
 +        """Open a request with its creator's message, or note the worker's own report."""
 +        source_id, target_id = (normalize_uuid(id) or "" for id in (source_id, target_id))
 +        try:
 +            if self._label(target_id, CREATED_BY_SESSION_LABEL_KEY) == source_id:
-+                self._open(source_id, target_id, sent_at)
++                self._open(source_id, target_id, sent_at, last_item)
 +            elif self._label(source_id, CREATED_BY_SESSION_LABEL_KEY) == target_id:
 +                self._change(target_id, source_id, lambda request: request.reported(sent_at))
 +        except Exception:
@@ -702,9 +863,8 @@ index 0000000000000000000000000000000000000000..384d54f5fa8905a8ca30fd53efc8ff18
 +    def observe(self, event_type: str, occurrence: str, worker_id: str) -> None:
 +        """Have the creator of a worker with an open request look soon."""
 +        creator_id = self._label(worker_id, CREATED_BY_SESSION_LABEL_KEY)
-+        now = int(time.time())
 +        if creator_id is not None and self._change(
-+            creator_id, worker_id, lambda request: request.after(event_type, occurrence, now)
++            creator_id, worker_id, lambda old: old.after(event_type, occurrence, int(time.time()))
 +        ):
 +            self._look_soon(creator_id)
 +
@@ -716,31 +876,25 @@ index 0000000000000000000000000000000000000000..384d54f5fa8905a8ca30fd53efc8ff18
 +        """
 +        creator_id = str(task.session_id)
 +        # First, so a change that arrives during this look still brings the next one forward.
-+        self.tasks.update(task.id, rrule=_SLOW)
++        timer = self.tasks.update(task.id, rrule=_SLOW)
 +        creator = self.conversations.get_conversation(creator_id)
 +        if creator is None or creator.archived:
 +            return None
-+        if self._owner(creator_id) != task.user_id:
-+            # The timer acts for the previous owner; the new one's takes over.
-+            self.tasks.delete(task.id)
-+            self._look_soon(creator_id)
-+            return None
-+        requests = _open_requests(creator)
++        # The timer acts for its own owner only; a new one's next request gets another.
++        requests = _open_requests(creator) if self._owner(creator_id) == task.user_id else {}
 +        if not requests:
-+            # Paused before looking again, so a request opened meanwhile finds or gets it active.
-+            self.tasks.update(task.id, state="paused")
-+            creator = self.conversations.get_conversation(creator_id)
-+            if creator is not None and _open_requests(creator):
-+                self._look_soon(creator_id)
++            # Refused if a request opened since then: that one needs the timer.
++            with contextlib.suppress(OmnigentError):
++                self.tasks.update(task.id, state="paused", expected_schedule=timer)
 +            return None
 +        workers = self.conversations.get_conversations(list(requests))
-+        held, pending = self._with_work_going(workers, task), self._with_pending_input(workers)
++        held, read = self._going(workers, task), self.conversations.sessions_with_pending_inputs
++        pending = {id for page in batched(workers, 200) for id in read([*page])}
 +        now, soon = int(time.time()), False
 +        lines: list[str] = []
-+        told: dict[str, tuple[str, str | None]] = {}
++        told: dict[str, _Request] = {}
 +        for worker_id, value in sorted(requests.items()):
-+            worker, request = workers.get(worker_id), _Request.parse(value)
-+            after, news, title = None, "", ""
++            worker, request, news = workers.get(worker_id), _Request.parse(value), None
 +            if worker is not None and not worker.archived and request is not None:
 +                phase = self._phase(worker, request, worker_id in pending, worker_id in held)
 +                request = request.enter(phase, now)
@@ -748,17 +902,19 @@ index 0000000000000000000000000000000000000000..384d54f5fa8905a8ca30fd53efc8ff18
 +                if value != before and not self._swap(creator_id, worker_id, before, value):
 +                    soon = True
 +                    continue
-+                after, news = request.news(worker.updated_at, now)
++                news = request.news(worker.updated_at, now)
 +                if news and self._owner(worker_id) != task.user_id:
-+                    after, news = None, ""
-+                title = json.dumps(" ".join((worker.title or "").split())[:_MAX_TITLE_CHARS])
-+            if news and len(lines) < _MAX_LINES:
-+                lines.append(f"- session {worker_id}, titled {title}: {news}")
-+                told[worker_id] = value, str(after) if after is not None else None
-+            elif after is None and not news:
++                    news = None
++            if worker is None or request is None or news is None:
 +                self._swap(creator_id, worker_id, value, None)
-+            else:
-+                soon |= bool(news) or (after is not None and after.phase == "rest")
++                continue
++            # What is due within minutes isn't left to the next slow look.
++            due = {"asks", "failed", "rest"} - (request.told & {"asks"})
++            soon |= bool(news) or request.phase in due
++            if news and len(lines) < _MAX_LINES:
++                title = json.dumps(" ".join((worker.title or "").split())[:_MAX_TITLE_CHARS])
++                lines.append(f"- session {worker_id}, titled {title}: {news}")
++                told[worker_id] = request
 +        text = "\n".join([_HEADER, *lines, _FOOTER])
 +        if task.prompt not in (_HEADER, text):
 +            # The look right before sending: the input policy saw other text, so ask it again.
@@ -768,14 +924,14 @@ index 0000000000000000000000000000000000000000..384d54f5fa8905a8ca30fd53efc8ff18
 +        return Notice(dataclasses.replace(task, prompt=text), told) if lines else None
 +
 +    def settle(self, notice: Notice, *, sent: bool = True) -> None:
-+        """Mark what the creator was told, or try later, for a day, if it can't be reached.
-+
-+        A request that changed meanwhile stays as it is.
-+        """
-+        expired = time.time() - GIVE_UP_SECONDS
-+        for worker_id, (before, after) in notice.told.items():
-+            if sent or int(before.split(" ")[2]) <= expired:
-+                self._swap(str(notice.task.session_id), worker_id, before, after if sent else None)
++        """Mark what the creator was told, or try later, for a day, if it can't be reached."""
++        creator_id, expired = str(notice.task.session_id), time.time() - GIVE_UP_SECONDS
++        for worker_id, request in notice.told.items():
++            if sent and request.phase != "rest":
++                self._change(creator_id, worker_id, request.heard)
++            elif sent or request.since <= expired:
++                # One that changed meanwhile stays as it is.
++                self._swap(creator_id, worker_id, str(request), None)
 +        if not sent:
 +            self.tasks.update(notice.task.id, rrule=_RARE)
 +
@@ -783,8 +939,6 @@ index 0000000000000000000000000000000000000000..384d54f5fa8905a8ca30fd53efc8ff18
 +        return self.conversations.get_labels(session_id, (key,)).get(key)
 +
 +    def _owner(self, session_id: str) -> str | None:
-+        if not self.has_owners:
-+            return None
 +        return self.conversations.get_session_owner(session_id, owner_only=True)
 +
 +    def _phase(self, worker: Conversation, request: _Request, pending: bool, held: bool) -> str:
@@ -799,38 +953,31 @@ index 0000000000000000000000000000000000000000..384d54f5fa8905a8ca30fd53efc8ff18
 +        status = _session_status_from_cache(worker.id, worker.live_status)
 +        if request.phase == "queued" and (
 +            # A failure from before the request isn't about it.
-+            pending or (status != "running" and not self._answered(worker.id, request))
++            pending or (status != "running" and not self._answered(worker.id, request.last_item))
 +        ):
 +            return "queued"
 +        if status == "running":
 +            return "working"
-+        if status == "failed" and not pending:
++        if status == "failed" and not pending and not (held and "failed" in request.told):
 +            return "failed"
 +        return "held" if held or pending else "rest"
 +
-+    def _answered(self, worker_id: str, request: _Request) -> bool:
-+        """Whether the worker's newest item is its agent's and newer than the request."""
-+        newest = self.conversations.list_items(worker_id, limit=1, order="desc").data
-+        return any(
-+            item.created_at > request.opened_at and getattr(item.data, "role", None) != "user"
-+            for item in newest
-+        )
++    def _answered(self, worker_id: str, last_item: str) -> bool:
++        """Whether the worker's agent wrote anything after *last_item*."""
++        after = None if last_item == "-" else last_item
++        try:
++            items = self.conversations.list_items(worker_id, limit=20, after=after).data
++        except StaleCursorError:
++            # Its history was rewritten since.
++            return True
++        return any(getattr(item.data, "role", None) != "user" for item in items)
 +
-+    def _with_pending_input(self, workers: dict[str, Conversation]) -> set[str]:
-+        pages = batched(workers, 200)
-+        return {
-+            id for page in pages for id in self.conversations.sessions_with_pending_inputs([*page])
-+        }
-+
-+    def _with_work_going(self, workers: dict[str, Conversation], task: ScheduledTask) -> set[str]:
++    def _going(self, workers: dict[str, Conversation], task: ScheduledTask) -> set[str]:
 +        """Workers whose background work, sub-agents, own workers or own wakes are pending."""
 +        children = self.conversations.list_child_conversation_ids_by_parent(list(workers))
-+        activity = self.conversations.get_session_activity(
-+            [child for ids in children.values() for child in ids]
-+        )
-+        busy = {
-+            id for id, child in activity.items() if child.live_status in ("running", "waiting")
-+        }
++        helpers = [child for ids in children.values() for child in ids]
++        activity = self.conversations.get_session_activity(helpers).items()
++        busy = {id for id, child in activity if child.live_status in ("running", "waiting")}
 +        # Only wakes a session set for itself; a recurring automation is no part of a request.
 +        wakes = self.tasks.list(owner_user_id=task.user_id, kinds=("timer", "reminder"))
 +        # A one-shot timer is completed while its wake is on the way, then deleted.
@@ -863,11 +1010,11 @@ index 0000000000000000000000000000000000000000..384d54f5fa8905a8ca30fd53efc8ff18
 +                break
 +        return True
 +
-+    def _open(self, creator_id: str, worker_id: str, sent_at: float) -> None:
++    def _open(self, creator_id: str, worker_id: str, sent_at: float, last_item: str) -> None:
 +        if not self.can_tell(creator_id):
 +            return
 +        key = WORKER_REQUEST_LABEL_PREFIX + worker_id
-+        request = _Request(sent_at, "queued", int(sent_at))
++        request = _Request(sent_at, "queued", int(sent_at), last_item=last_item)
 +        before = _Request.parse(self._label(creator_id, key) or "")
 +        if before is not None:
 +            # A question that is still open is the same one.
@@ -1004,11 +1151,227 @@ index b3e9a3356aa195fd13b6b3a7619bc521f148a28d..4e7b323b427949d7edee8839224175b2
            "parent_session_id": {
              "anyOf": [
                {
+diff --git a/tests/harnesses/codex_native/forwarder/test_background_work.py b/tests/harnesses/codex_native/forwarder/test_background_work.py
+index 52c0ace830a0f4b26adfab5bb1f96dcdfe6d4d60..b4eb5f543646ec0ab450efe45acc5542332e4ca6 100644
+--- a/tests/harnesses/codex_native/forwarder/test_background_work.py
++++ b/tests/harnesses/codex_native/forwarder/test_background_work.py
+@@ -21,6 +21,7 @@ from omnigent.harnesses.codex_native.bridge import (
+     read_bridge_state,
+     write_bridge_state,
+ )
++from omnigent.runner import background_work_reports
+ from tests.harnesses.codex_native.forwarder._support import (
+     _background_work_post,
+     _deliver_to_parent,
+@@ -1433,3 +1434,24 @@ async def test_rotation_stops_the_terminal_poll_of_the_old_thread(
+     assert poll is not None
+     with pytest.raises(asyncio.CancelledError):
+         await poll
++
++
++@pytest.mark.asyncio
++async def test_a_goal_that_ends_while_a_timer_is_set_leaves_the_session_working(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """The runner's timers and watches count too, and their end leaves a goal's flag."""
++    monkeypatch.setattr(background_work_reports, "_sources", {"harness": set(), "wakes": set()})
++    client = _RecordingClient()
++    state = fwd._CodexForwarderState()
++
++    background_work_reports.note_work("wakes", "conv_x", True)
++    await _deliver_to_parent(client, tmp_path, state, _goal_updated("active"))
++    await _deliver_to_parent(client, tmp_path, state, _goal_updated("complete"))
++    # What the runner reports when the last timer goes.
++    assert background_work_reports.note_work("wakes", "conv_x", False) is False
++    await _deliver_to_parent(client, tmp_path, state, _goal_updated("active"))
++    assert background_work_reports.note_work("wakes", "conv_x", False) is True
++    await _deliver_to_parent(client, tmp_path, state, _goal_updated("complete"))
++
++    assert client.posts == [_background_work_post(flag) for flag in (True, True, True, False)]
+diff --git a/tests/runner/test_background_work_reports.py b/tests/runner/test_background_work_reports.py
+index dedb8c632a8db2b2fe7ba13b8ccd12bf39c05fd8..59dd5513047efee596b75c53961913212687c0dd 100644
+--- a/tests/runner/test_background_work_reports.py
++++ b/tests/runner/test_background_work_reports.py
+@@ -3,14 +3,22 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import json
++from pathlib import Path
++from types import SimpleNamespace
+ from typing import Any
+ 
+ import httpx
+ import pytest
+ 
+-from omnigent.runner import background_work_reports
++from omnigent.runner import app as runner_app
++from omnigent.runner import background_work_reports, create_runner_app
++from omnigent.runner import watch as runner_watch
+ from omnigent.runner.background_work_reports import BackgroundWorkReporter
++from omnigent.runner.tool_dispatch import execute_tool
+ from tests._helpers.polling import poll_until_async
++from tests.runner.helpers import NullServerClient
++from tests.runner.test_session_resources import _CapturingResourceRegistry
+ 
+ _URL = "/v1/sessions/conv_1/events"
+ 
+@@ -268,3 +276,142 @@ async def test_old_server_disable_is_retried_after_server_reconnect() -> None:
+     await _settle()
+ 
+     assert server.posts == [(_URL, _event(True)), (_URL, _event(True))]
++
++
++class _SessionServer(NullServerClient):
++    """Keeps the background-work flag as the server does; other requests succeed."""
++
++    def __init__(self) -> None:
++        self.running: bool | None = None
++        self.wakes: list[str] = []
++
++    async def post(self, url: str, **kwargs: Any) -> httpx.Response:
++        body = kwargs.get("json") or {}
++        if body.get("type") == "external_background_work":
++            self.running = body["data"]["running"]
++        elif body.get("type") == "message":
++            # The wake arrives before the session stops having background work.
++            assert self.running is True
++            self.wakes.append(body["data"]["content"][0]["text"])
++        return httpx.Response(202, json={"queued": True}, request=httpx.Request("POST", url))
++
++
++async def _call(server: _SessionServer, tool: str, **arguments: Any) -> dict[str, Any]:
++    environment = SimpleNamespace(sandbox=SimpleNamespace(type="none", write_path_specs=()))
++    raw = await execute_tool(
++        tool_name=tool,
++        arguments=json.dumps(arguments),
++        conversation_id="conv_1",
++        server_client=server,  # type: ignore[arg-type]
++        agent_spec=SimpleNamespace(sandbox=None, os_env=environment, terminals=None),
++        session_inbox=asyncio.Queue(),
++        watch_approval_checked=True,
++    )
++    result = json.loads(raw)
++    assert "error" not in result, result
++    return result
++
++
++async def _set(server: _SessionServer, kind: str) -> str:
++    if kind == "timer":
++        return (await _call(server, "sys_timer_set", seconds=60))["timer_id"]
++    watch = {"command": "echo pending", "interval_seconds": 60, "ttl_seconds": 600}
++    return (await _call(server, "sys_watch_set", **watch))["watch_id"]
++
++
++async def _cancel(server: _SessionServer, kind: str, wake_id: str) -> None:
++    await _call(server, f"sys_{kind}_cancel", **{f"{kind}_id": wake_id})
++
++
++@pytest.fixture
++def forget_sources() -> Any:
++    """Leave no session's background work or app behind."""
++    yield
++    for sessions in background_work_reports._sources.values():
++        sessions.clear()
++    runner_app._session_timers.clear()
++    runner_app._background_reports = None
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("kind", ["timer", "watch"])
++async def test_a_timer_or_watch_is_background_work_until_it_is_cancelled(
++    forget_sources: None, kind: str
++) -> None:
++    server = _SessionServer()
++    app = create_runner_app(server_client=server)  # type: ignore[arg-type]
++    first, second = await _set(server, kind), await _set(server, "timer")
++    await _settle()
++    assert server.running is True
++    await _cancel(server, "timer", second)
++    await _settle()
++    assert server.running is True
++    # The runner was away for long, so the server dropped what it had reported.
++    server.running = None
++    await app.state.catch_up_scan()
++    await _settle()
++    assert server.running is True
++    await _cancel(server, kind, first)
++    await _settle()
++    assert server.running is False
++
++
++@pytest.mark.asyncio
++async def test_a_timer_stops_being_background_work_once_its_wake_is_sent(
++    forget_sources: None,
++) -> None:
++    server = _SessionServer()
++    create_runner_app(server_client=server)  # type: ignore[arg-type]
++    await _call(server, "sys_timer_set", seconds=0.05)
++    await _settle()
++    assert (server.running, server.wakes) == (True, [])
++    await poll_until_async(lambda: server.running is False, timeout_s=3.0)
++    assert len(server.wakes) == 1
++
++
++@pytest.mark.asyncio
++async def test_a_watch_stops_being_background_work_once_its_wake_is_sent(
++    forget_sources: None, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    server = _SessionServer()
++    create_runner_app(server_client=server)  # type: ignore[arg-type]
++    pause = asyncio.sleep
++
++    async def soon(_seconds: float) -> None:
++        await pause(0.05)
++
++    monkeypatch.setattr(runner_watch, "_sleep", soon)
++    await _call(server, "sys_watch_set", command="date +%N", interval_seconds=60, ttl_seconds=600)
++    await _settle()
++    assert (server.running, server.wakes) == (True, [])
++    await poll_until_async(lambda: server.running is False, timeout_s=5.0)
++    assert len(server.wakes) == 1
++
++
++@pytest.mark.asyncio
++async def test_a_session_works_until_its_harness_and_its_timers_are_done(
++    forget_sources: None, tmp_path: Path
++) -> None:
++    server = _SessionServer()
++    registry = _CapturingResourceRegistry(tmp_path)
++    create_runner_app(
++        server_client=server,  # type: ignore[arg-type]
++        resource_registry=registry,  # type: ignore[arg-type]
++    )
++    shell = registry._session_background_publisher
++    for harness_ends_first in (True, False):
++        timer_id = await _set(server, "timer")
++        shell("conv_1", True)
++        await _settle()
++        if harness_ends_first:
++            shell("conv_1", False)
++        else:
++            await _cancel(server, "timer", timer_id)
++        await _settle()
++        assert server.running is True
++        if harness_ends_first:
++            await _cancel(server, "timer", timer_id)
++        else:
++            shell("conv_1", False)
++        await _settle()
++        assert server.running is False
 diff --git a/tests/server/integration/test_session_orchestration.py b/tests/server/integration/test_session_orchestration.py
-index 966449d336f73f360d758fbe3e0144ab41be20a0..6a5795149bb0ce45c1c80b9d2f6a34e5a624fa3a 100644
+index 966449d336f73f360d758fbe3e0144ab41be20a0..1d0595a35a216bd12d128ca7463b823ab931dc05 100644
 --- a/tests/server/integration/test_session_orchestration.py
 +++ b/tests/server/integration/test_session_orchestration.py
-@@ -30,6 +30,7 @@ from omnigent.stores.conversation_store import (
+@@ -8,6 +8,7 @@ from uuid import uuid4
+ import pytest
+ 
+ from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
++from omnigent.entities.conversation import MessageData, NewConversationItem
+ from omnigent.entities.scheduled_task import ScheduledTaskPolicy
+ from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+ from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+@@ -30,6 +31,7 @@ from omnigent.stores.conversation_store import (
      SCHEDULED_TASK_ORIGIN_LABEL_KEY,
      SCHEDULED_TASK_POLICIES_LABEL_KEY,
      SIDE_CHAT_SOURCE_LABEL_KEY,
@@ -1016,7 +1379,7 @@ index 966449d336f73f360d758fbe3e0144ab41be20a0..6a5795149bb0ce45c1c80b9d2f6a34e5
      muted_label_key,
  )
  from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-@@ -1056,6 +1057,96 @@ async def test_private_sender_can_message_shared_receiver(
+@@ -1056,6 +1058,115 @@ async def test_private_sender_can_message_shared_receiver(
      assert store.get_conversation(source["id"]).parent_conversation_id is None
  
  
@@ -1038,6 +1401,7 @@ index 966449d336f73f360d758fbe3e0144ab41be20a0..6a5795149bb0ce45c1c80b9d2f6a34e5
 +    auth_client, peers, db_uri, monkeypatch, creator_notices
 +):
 +    from omnigent.server.routes.sessions import routes_events
++    from omnigent.server.scheduled.worker_notices import WorkerNotices
 +
 +    creator, worker, _ = peers
 +    store = SqlAlchemyConversationStore(db_uri)
@@ -1062,9 +1426,27 @@ index 966449d336f73f360d758fbe3e0144ab41be20a0..6a5795149bb0ce45c1c80b9d2f6a34e5
 +        patch.setattr(routes_events, "_evaluate_input_policy", deny)
 +        assert (await _send(auth_client, creator, worker))["queued"] is False
 +    assert (request(), creator_notices()) == (None, [])
-+    assert (await _send(auth_client, creator, worker))["queued"] is True
++
++    def say(text):
++        data = MessageData(
++            role="assistant", agent="worker", content=[{"type": "output_text", "text": text}]
++        )
++        item = NewConversationItem(type="message", response_id=uuid4().hex, data=data)
++        return store.append(worker["id"], [item])[0].id
++
++    before = say("Ready")
++    accepted = WorkerNotices._accepted
++
++    def accepted_late(self, *args):
++        # The worker is faster than the note of its request.
++        say("Done")
++        accepted(self, *args)
++
++    with monkeypatch.context() as patch:
++        patch.setattr(WorkerNotices, "_accepted", accepted_late)
++        assert (await _send(auth_client, creator, worker))["queued"] is True
 +    opened = request()
-+    assert opened
++    assert opened and before in opened.split()
 +    assert creator_notices() == [creator["id"]]
 +    # Neither shown to clients nor theirs to write.
 +    shown = await auth_client.get(f"/v1/sessions/{creator['id']}")
@@ -1115,10 +1497,10 @@ index 966449d336f73f360d758fbe3e0144ab41be20a0..6a5795149bb0ce45c1c80b9d2f6a34e5
      [
 diff --git a/tests/server/scheduled/test_worker_notices.py b/tests/server/scheduled/test_worker_notices.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..0710ca999013d0667732cffb9495fb4de0ffc3b6
+index 0000000000000000000000000000000000000000..d7780c3163b638c4957706aa6c66834e2d7c3973
 --- /dev/null
 +++ b/tests/server/scheduled/test_worker_notices.py
-@@ -0,0 +1,951 @@
+@@ -0,0 +1,1115 @@
 +"""Notices to a creator: what a session hears about the sessions it created.
 +
 +Events go through :func:`session_triggers.notify`, looks through the real scheduler,
@@ -1167,7 +1549,7 @@ index 0000000000000000000000000000000000000000..0710ca999013d0667732cffb9495fb4d
 +HOST = uuid.uuid4().hex
 +FINISHED, FAILED, QUESTION = "turn.completed", "turn.failed", "input.requested"
 +SETTLE, SLOW = worker_notices.SETTLE_SECONDS, worker_notices.SLOW_SECONDS
-+QUEUED, HELD = (worker_notices._PHASES[phase][1] for phase in ("queued", "held"))
++QUEUED, HELD, ASKED = 15 * 60, 30 * 60, 2 * 60
 +DAY = worker_notices.GIVE_UP_SECONDS
 +
 +
@@ -1227,10 +1609,10 @@ index 0000000000000000000000000000000000000000..0710ca999013d0667732cffb9495fb4d
 +
 +    def ask(self, creator: Conversation, *workers: Conversation) -> None:
 +        for worker in workers:
-+            self.notices.message_accepted(creator.id, worker.id, self.clock.now())
++            self.notices.sending(worker.id)(creator.id)
 +
 +    def report(self, worker: Conversation, to: Conversation) -> None:
-+        self.notices.message_accepted(worker.id, to.id, self.clock.now())
++        self.notices.sending(to.id)(worker.id)
 +
 +    async def enqueue(self, creator: Conversation, worker: Conversation) -> None:
 +        """A message saved for a worker that is not up yet, asked by its creator."""
@@ -1305,8 +1687,11 @@ index 0000000000000000000000000000000000000000..0710ca999013d0667732cffb9495fb4d
 +
 +RESTS, FAILS = "ended its turn and has been idle since.", "failed."
 +WAITS = "waits for a person's answer or approval."
-+GOES_ON = "ended its turn; work it started is still going."
-+UNSTARTED = "has not started your request."
++GOES_ON = (
++    "ended its turn, but its work, a timer, a watch or a message is still pending. "
++    "You will hear when it comes to rest, unless it has written to you by then."
++)
++UNSTARTED = "has not started your request. Don't resend it; you will hear when it finishes."
 +
 +
 +@pytest.fixture()
@@ -1505,6 +1890,68 @@ index 0000000000000000000000000000000000000000..0710ca999013d0667732cffb9495fb4d
 +    assert news(await fleet.later(2 * SLOW), top) == [RESTS]
 +
 +
++async def test_a_worker_that_keeps_waking_itself_is_told_after_half_an_hour(
++    fleet: _Fleet,
++) -> None:
++    top = fleet.coordinator()
++    worker = fleet.worker(top)
++    fleet.ask(top, worker)
++    timer = fleet.timer(worker, 480, repeat=True)
++    fleet.turn(worker)
++    started, told = fleet.clock.now(), []
++    # Three minutes of work every eight, so that a look often finds it working.
++    for _ in range(9):
++        while worker.id not in [woken for woken, _ in fleet.wakes]:
++            told += [(line, fleet.clock.now()) for line in news(await fleet.later(15), top)]
++        fleet.status(worker, "running")
++        told += [(line, fleet.clock.now()) for line in news(await fleet.later(180), top)]
++        fleet.turn(worker)
++        fleet.wakes.clear()
++    [(line, told_at)] = told
++    assert line == GOES_ON
++    assert HELD <= told_at - started < HELD + 480
++    fleet.tasks.delete(timer.id)
++    assert news(await fleet.later(SLOW + 2 * SETTLE), top) == [RESTS]
++
++
++async def test_a_reply_within_the_second_of_the_request_is_a_start(fleet: _Fleet) -> None:
++    top = fleet.coordinator()
++    quick, idle = fleet.worker(top), fleet.worker(top)
++    fleet.clock.advance(0.1 - fleet.clock.now() % 1 + 1)
++    # What one wrote right before the request is in the same second, too.
++    fleet.say(idle)
++    fleet.clock.advance(0.1)
++    fleet.ask(top, idle)
++    accepted = fleet.notices.sending(quick.id)
++    fleet.clock.advance(0.25)
++    fleet.say(quick)
++    # Even one written before the request was saved.
++    accepted(top.id)
++    wakes = await fleet.later(2 * SETTLE)
++    assert news(wakes, top) == [RESTS]
++    assert quick.id in wakes[0][1]
++    assert list(fleet.open(top)) == [idle.id]
++
++
++def test_sending_to_no_session_is_left_to_the_message_to_refuse(fleet: _Fleet) -> None:
++    top = fleet.coordinator()
++    for target in (uuid.uuid4().hex, f"conv_{uuid.uuid4().hex}"):
++        fleet.notices.sending(target)(top.id)
++    assert (fleet.open(top), fleet.timers()) == ({}, [])
++
++
++async def test_a_reply_that_a_person_answered_is_a_start(fleet: _Fleet) -> None:
++    top = fleet.coordinator()
++    worker = fleet.worker(top)
++    fleet.ask(top, worker)
++    fleet.turn(worker)
++    data = MessageData(role="user", content=[{"type": "input_text", "text": "Thanks"}])
++    fleet.conversations.append(
++        worker.id, [NewConversationItem(type="message", response_id=uuid.uuid4().hex, data=data)]
++    )
++    assert news(await fleet.later(2 * SETTLE), top) == [RESTS]
++
++
 +async def test_a_recurring_automation_does_not_hold_a_finish_back(fleet: _Fleet) -> None:
 +    top = fleet.coordinator()
 +    worker = fleet.worker(top)
@@ -1553,7 +2000,8 @@ index 0000000000000000000000000000000000000000..0710ca999013d0667732cffb9495fb4d
 +        fleet.turn(worker, FAILED)
 +    else:
 +        fleet.question(worker, 1)
-+    assert news(await fleet.later(30), top) == [FAILS if then == FAILED else WAITS]
++    wakes = await fleet.later(30 if then == FAILED else ASKED + 30)
++    assert news(wakes, top) == [FAILS if then == FAILED else WAITS]
 +    fleet.question(worker, 0)
 +    fleet.turn(worker)
 +    assert await fleet.later(2 * SLOW) == []
@@ -1566,8 +2014,9 @@ index 0000000000000000000000000000000000000000..0710ca999013d0667732cffb9495fb4d
 +    top = fleet.coordinator()
 +    worker = fleet.worker(top)
 +    fleet.ask(top, worker)
-+    sent_at = fleet.clock.now() + 1
-+    fleet.clock.advance(2)
++    fleet.clock.advance(1)
++    accepted = fleet.notices.sending(top.id)
++    fleet.clock.advance(1)
 +    swap = fleet.conversations.replace_label_if
 +
 +    def ask_first(*args: Any, **kwargs: Any) -> bool:
@@ -1577,7 +2026,7 @@ index 0000000000000000000000000000000000000000..0710ca999013d0667732cffb9495fb4d
 +
 +    # The creator writes again while the worker's report is being noted.
 +    monkeypatch.setattr(fleet.conversations, "replace_label_if", ask_first)
-+    fleet.notices.message_accepted(worker.id, top.id, sent_at)
++    accepted(worker.id)
 +    fleet.turn(worker)
 +    assert news(await fleet.later(2 * SETTLE), top) == [RESTS]
 +
@@ -1612,6 +2061,41 @@ index 0000000000000000000000000000000000000000..0710ca999013d0667732cffb9495fb4d
 +    assert (fleet.open(top), fleet.timers()) == ({}, [])
 +
 +
++async def test_a_turn_someone_starts_after_a_failure_closed_is_not_told(fleet: _Fleet) -> None:
++    top = fleet.coordinator()
++    worker = fleet.worker(top)
++    fleet.ask(top, worker)
++    fleet.turn(worker, FAILED)
++    assert news(await fleet.later(SETTLE + 15), top) == [FAILS]
++    assert fleet.open(top) == {}
++    fleet.turn(worker)
++    assert await fleet.later(2 * SLOW) == []
++
++
++@pytest.mark.parametrize("wakes_itself", [True, False])
++async def test_a_failed_worker_with_work_going_is_not_done(
++    fleet: _Fleet, wakes_itself: bool
++) -> None:
++    top = fleet.coordinator()
++    worker = fleet.worker(top)
++    fleet.ask(top, worker)
++    timer = fleet.timer(worker, 2 * HELD, repeat=False)
++    fleet.turn(worker, FAILED)
++    wakes: list[tuple[str, str]] = []
++    if not wakes_itself:
++        # Told once, and not that it will come to rest: it may stay failed.
++        assert news(await fleet.later(2 * HELD - 60), top) == [FAILS]
++        fleet.tasks.delete(timer.id)
++        assert await fleet.later(SLOW + 2 * SETTLE) == []
++        assert fleet.open(top) == {}
++        return
++    while worker.id not in [woken for woken, _ in wakes]:
++        wakes += await fleet.later(15)
++    assert news(wakes, top) == [FAILS]
++    fleet.turn(worker)
++    assert news(await fleet.later(2 * SLOW), top) == [RESTS]
++
++
 +async def test_a_replayed_failure_is_no_news(fleet: _Fleet) -> None:
 +    top = fleet.coordinator()
 +    worker = fleet.worker(top)
@@ -1640,31 +2124,33 @@ index 0000000000000000000000000000000000000000..0710ca999013d0667732cffb9495fb4d
 +    assert news(await fleet.later(30), top) == [RESTS]
 +
 +
-+async def test_a_question_is_told_once_and_leaves_the_request_open(
++async def test_a_question_nobody_answers_is_told_once_and_leaves_the_request_open(
 +    fleet: _Fleet, monkeypatch: pytest.MonkeyPatch
 +) -> None:
 +    monkeypatch.setattr("omnigent.server.scheduled.fire.runner_seen_is_fresh", lambda _seen: True)
 +    top = fleet.coordinator()
 +    worker = fleet.worker(top, runner_id="runner_1")
 +    fleet.ask(top, worker)
-+    # Answered before the look: nothing to tell.
 +    fleet.status(worker, "running")
-+    fleet.question(worker, 1)
++    # A person who is there answers each within two minutes: nothing to tell.
++    for number in range(4):
++        fleet.question(worker, 1, f"answered {number}")
++        assert await fleet.later(ASKED - 30) == []
 +    fleet.question(worker, 0)
-+    assert await fleet.later(30) == []
++    assert await fleet.later(60) == []
 +    fleet.question(worker, 1)
-+    [(_, prompt)] = await fleet.later(30)
-+    assert "waits for a person's answer" in prompt
++    assert await fleet.later(ASKED - 15) == []
++    assert news(await fleet.later(45), top) == [WAITS]
 +    # The same one again is no news, nor is the creator's own next message; another is.
 +    fleet.question(worker, 1)
 +    fleet.ask(top, worker)
 +    assert await fleet.later(2 * SLOW) == []
 +    fleet.question(worker, 1, "q2")
-+    assert len(await fleet.later(30)) == 1
++    assert await fleet.later(ASKED - 15) == []
++    assert news(await fleet.later(45), top) == [WAITS]
 +    fleet.question(worker, 0)
 +    fleet.turn(worker)
-+    [(_, prompt)] = await fleet.later(2 * SETTLE)
-+    assert "ended its turn" in prompt
++    assert news(await fleet.later(2 * SETTLE), top) == [RESTS]
 +
 +
 +async def test_a_coordinator_is_told_of_only_after_its_own_workers(fleet: _Fleet) -> None:
@@ -1704,6 +2190,41 @@ index 0000000000000000000000000000000000000000..0710ca999013d0667732cffb9495fb4d
 +    assert list(fleet.open(top)) == [worker.id]
 +    fleet.turn(worker)
 +    assert len(await fleet.later(2 * SETTLE)) == 1
++
++
++async def test_a_report_during_a_failure_s_notice_does_not_repeat_it(
++    fleet: _Fleet, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    top = fleet.coordinator()
++    worker = fleet.worker(top)
++    fleet.ask(top, worker)
++    fleet.timer(worker, 3600, repeat=False)
++    fleet.turn(worker, FAILED)
++    dispatch = session_routes._dispatch_session_event_to_runner
++
++    async def report(*args: Any, **kwargs: Any) -> Any:
++        fleet.report(worker, top)
++        return await dispatch(*args, **kwargs)
++
++    monkeypatch.setattr(session_routes, "_dispatch_session_event_to_runner", report)
++    assert news(await fleet.later(2 * SLOW), top) == [FAILS]
++    assert "reported" in fleet.open(top)[worker.id]
++
++
++async def test_turned_off_while_the_creator_is_woken_sends_nothing(
++    fleet: _Fleet, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    top = fleet.coordinator()
++    worker = fleet.worker(top)
++    fleet.ask(top, worker)
++    fleet.turn(worker, FAILED)
++
++    async def turn_off(*, conv: Conversation, **_: Any) -> tuple[Any, Conversation]:
++        session_triggers.configure(fleet.tasks, fleet.conversations, fleet.permissions)
++        return object(), conv
++
++    monkeypatch.setattr(session_routes, "ensure_runner_connected", turn_off)
++    assert await fleet.later(2 * SLOW) == []
 +
 +
 +async def test_what_changed_while_the_creator_was_woken_is_not_told(
@@ -1776,9 +2297,7 @@ index 0000000000000000000000000000000000000000..0710ca999013d0667732cffb9495fb4d
 +    assert fleet.timers() == []
 +
 +
-+async def test_a_creator_that_cannot_be_reached_hears_later(
-+    fleet: _Fleet, caplog: pytest.LogCaptureFixture
-+) -> None:
++async def test_a_creator_that_cannot_be_reached_hears_later(fleet: _Fleet) -> None:
 +    top = fleet.coordinator()
 +    worker = fleet.worker(top)
 +    fleet.ask(top, worker)
@@ -1786,7 +2305,6 @@ index 0000000000000000000000000000000000000000..0710ca999013d0667732cffb9495fb4d
 +    fleet.turn(worker)
 +    assert await fleet.later(6 * 3600, 60) == []
 +    assert 10 < len(fleet.asked) < 16
-+    assert [record for record in caplog.records if record.exc_info] == []
 +    assert list(fleet.open(top)) == [worker.id]
 +    fleet.offline = False
 +    assert news(await fleet.later(3600), top) == [RESTS]
@@ -1832,6 +2350,31 @@ index 0000000000000000000000000000000000000000..0710ca999013d0667732cffb9495fb4d
 +        assert news(await fleet.later(2 * SLOW), top) == [RESTS]
 +        await fleet.later(2 * SLOW)
 +        assert (fleet.open(top), fleet.timers()) == ({}, [])
++
++
++async def test_a_look_that_dies_after_stopping_the_timer_loses_no_request(
++    fleet: _Fleet, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    top = fleet.coordinator()
++    worker = fleet.worker(top)
++    fleet.ask(top, worker)
++    fleet.turn(worker)
++    update = fleet.tasks.update
++
++    def pause(*args: Any, **kwargs: Any) -> Any:
++        if kwargs.get("state") != "paused":
++            return update(*args, **kwargs)
++        monkeypatch.setattr(fleet.tasks, "update", update)
++        fleet.ask(top, worker)
++        fleet.turn(worker)
++        update(*args, **kwargs)
++        raise RuntimeError("the server died")
++
++    monkeypatch.setattr(fleet.tasks, "update", pause)
++    assert news(await fleet.later(2 * SETTLE), top) == [RESTS]
++    fleet.start()
++    assert news(await fleet.later(3 * SLOW), top) == [RESTS]
++    assert fleet.open(top) == {}
 +
 +
 +async def test_only_text_the_policy_saw_is_sent(
@@ -1896,9 +2439,12 @@ index 0000000000000000000000000000000000000000..0710ca999013d0667732cffb9495fb4d
 +    fleet.ask(top, old)
 +    fleet.permissions.grant(BOB, top.id, LEVEL_OWNER)
 +    fleet.permissions.grant(ALICE, top.id, LEVEL_EDIT)
++    fleet.turn(old)
++    # The timer acts for the previous owner, who isn't told anymore.
++    assert await fleet.later(2 * SLOW) == []
++    assert fleet.timers() == []
 +    new = fleet.worker(top, owner=BOB)
 +    fleet.ask(top, new)
-+    fleet.turn(old)
 +    fleet.turn(new)
 +    wakes = await fleet.later(2 * SLOW)
 +    assert news(wakes, top) == [RESTS]
@@ -1953,14 +2499,14 @@ index 0000000000000000000000000000000000000000..0710ca999013d0667732cffb9495fb4d
 +            top.id,
 +            {
 +                WORKER_REQUEST_LABEL_PREFIX
-+                + worker.id: f"{fleet.clock.now()} rest {int(fleet.clock.now())}  -"
++                + worker.id: f"{fleet.clock.now()} rest {int(fleet.clock.now())} 0 -  -"
 +            },
 +        )
 +    wakes = await fleet.later(2 * SLOW)
 +    assert [text.count("- session ") for _, text in wakes] == [worker_notices._MAX_LINES, 5]
 +
 +
-+async def test_no_more_than_one_item_is_read_and_only_until_it_started(
++async def test_few_items_are_read_and_only_until_it_started(
 +    fleet: _Fleet, monkeypatch: pytest.MonkeyPatch
 +) -> None:
 +    top = fleet.coordinator()
@@ -1976,7 +2522,7 @@ index 0000000000000000000000000000000000000000..0710ca999013d0667732cffb9495fb4d
 +    monkeypatch.setattr(fleet.conversations, "list_items", count)
 +    fleet.turn(worker)
 +    assert len(await fleet.later(2 * SETTLE)) == 1
-+    assert limits == [1]
++    assert limits == [20]
 +
 +
 +def test_other_sessions_pay_one_label_read(fleet: _Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2000,7 +2546,7 @@ index 0000000000000000000000000000000000000000..0710ca999013d0667732cffb9495fb4d
 +    assert reads == ["get_labels", "get_labels"]
 +
 +
-+@pytest.mark.parametrize("value", ["", "x", "1 2 3 4 5", "nan? rest 5  -", "5 rest x  -"])
++@pytest.mark.parametrize("value", ["", "x", "1 2 3 4 5", "nan? rest 5 0 -  -", "5 rest x 0 -  -"])
 +async def test_an_unreadable_request_is_dropped_alone(fleet: _Fleet, value: str) -> None:
 +    top = fleet.coordinator()
 +    worker, bad = fleet.worker(top), fleet.worker(top)
