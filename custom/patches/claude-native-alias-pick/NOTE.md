@@ -1,7 +1,7 @@
 # claude-native-alias-pick
 
 Needs: none
-Covers: f330716a28965c1b
+Covers: e802a91bbcdf0702
 
 A Claude model picked in New Chat for a sandbox now launches. When the
 sandbox's model list is not known yet, the picker offers Claude Code's

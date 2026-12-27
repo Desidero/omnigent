@@ -1,7 +1,7 @@
 # session-history-paging
 
 Needs: none
-Covers: 103ae60ee592aca4
+Covers: 94a96dbf4b3fc20f
 
 Agents can list sessions by recent activity, and page through a session's
 whole history, forward from the start or from a saved cursor.

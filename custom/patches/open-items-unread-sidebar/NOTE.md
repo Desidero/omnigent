@@ -1,7 +1,7 @@
 # open-items-unread-sidebar
 
 Needs: open-items-unread
-Covers: 32a03a5bf55b6c1c
+Covers: d195ee62d49b8ecd
 
 Shows, from the session list, which sessions have agent replies on open
 items you have not read. A sidebar row with such items carries a small blue

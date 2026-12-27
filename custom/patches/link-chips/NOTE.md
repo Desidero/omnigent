@@ -1,7 +1,7 @@
 # link-chips
 
 Needs: link-rules, open-items-answers
-Covers: ec2f6d77b0296b74
+Covers: f96414a2e7f35e56
 
 Links show what they point at, the way the chat would have written them: the
 user's link rules, read in reverse, turn a pull request URL into `PR #84` (in

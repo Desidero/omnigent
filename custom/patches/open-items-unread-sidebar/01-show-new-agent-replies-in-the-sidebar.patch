@@ -49,6 +49,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  .../server/routes/sessions/routes_core.py     |  11 +-
  .../open_items0005_last_agent_reply.py        | 153 ++++++++++++++++++
  omnigent/stores/open_items_store.py           |  96 ++++++++++-
+ openapi.json                                  |  49 ++++++
  tests/server/routes/test_open_items_routes.py |  63 ++++++++
  .../server/routes/test_session_updates_ws.py  |  33 ++++
  tests/stores/test_open_items_store.py         | 115 ++++++++++++-
@@ -66,7 +67,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  web/src/shell/SidebarOpenButton.test.tsx      |  32 ++++
  web/src/shell/SidebarOpenButton.tsx           |  23 ++-
  web/src/test/sidebarTestHelpers.tsx           |   2 +-
- 24 files changed, 933 insertions(+), 25 deletions(-)
+ 25 files changed, 982 insertions(+), 25 deletions(-)
  create mode 100644 omnigent/stores/open_items_migrations/open_items0005_last_agent_reply.py
  create mode 100644 web/src/hooks/useOpenItemsUnread.ts
  create mode 100644 web/src/lib/openItemsUnread.test.ts
@@ -128,10 +129,10 @@ index fd513f85f1c6ad61d82b53ea7f8bf2c01b5bb656..d918c4a5effbd4d5ac9584bdfde283a8
  - Native approval: `tests/native/test_unprompted_tools.py::test_the_open_items_tools_run_unprompted`, and the Codex approval tables in `tests/harnesses/codex_native/app_server/test_session_profiles.py`.
  - Instruction text: `tests/runtime/test_prompt.py::test_stored_items_guidance_follows_the_open_items_tool_group`, `::test_stored_items_guidance_names_the_tools_and_never_strikes_labels`.
 diff --git a/omnigent/server/API.md b/omnigent/server/API.md
-index 73d2e11ac24d6fd7ff4c9192b455aa70ef90befc..8d35338ac2a5c4d663c03309c38694de79853bd8 100644
+index ee748c97780244e2e68562ef7a71fb9a363ae9d7..1b28fbf3400f8bb780e510c0836fb8794509894c 100644
 --- a/omnigent/server/API.md
 +++ b/omnigent/server/API.md
-@@ -1693,6 +1693,24 @@ skipped. It answers with the whole state, as `GET` does. The web counts an
+@@ -1756,6 +1756,24 @@ skipped. It answers with the whole state, as `GET` does. The web counts an
  item's `agent` replies after its time as unread. Nothing is published: read
  state is per person.
  
@@ -285,10 +286,10 @@ index 74f9b5de6f51b04a852426168591c76ff9b61607..74dedab1fb05579091e6b8da941618c1
 +        }
 +        return {"type": UNREAD_FRAME, "unread": changed} if changed else None
 diff --git a/omnigent/server/routes/sessions/routes_core.py b/omnigent/server/routes/sessions/routes_core.py
-index 94d42fb84bdd398628233c47a48ea4b2470cf3b0..46c970755af5a7625242250a4e63aa0b0de4baa2 100644
+index 62fb2a6f0722a7987383d84323a4327eb55f522f..d10b00c8f9a32b583733c9289f677e84a39e5f58 100644
 --- a/omnigent/server/routes/sessions/routes_core.py
 +++ b/omnigent/server/routes/sessions/routes_core.py
-@@ -95,6 +95,7 @@ from omnigent.runtime import (
+@@ -104,6 +104,7 @@ from omnigent.runtime import (
  )
  from omnigent.runtime.agent_cache import AgentCache
  from omnigent.runtime.policies.approval import _ELICITATION_MODE
@@ -296,7 +297,7 @@ index 94d42fb84bdd398628233c47a48ea4b2470cf3b0..46c970755af5a7625242250a4e63aa0b
  from omnigent.server import session_live_state
  from omnigent.server import session_pull_requests as server_prs
  from omnigent.server._elicitation_registry import (
-@@ -4129,7 +4130,10 @@ def register_core_routes(
+@@ -4435,7 +4436,10 @@ def register_core_routes(
            sessions change, ``{"type": "access_changed", "ids": [...]}``
            when a watched session is newly shared with the user (its row
            may be unchanged, so list membership must be re-read), and
@@ -308,7 +309,7 @@ index 94d42fb84bdd398628233c47a48ea4b2470cf3b0..46c970755af5a7625242250a4e63aa0b
  
          Watched-row freshness is pull-based — each interval the server
          re-reads the watched ids (the same read ``GET /v1/sessions`` does)
-@@ -4171,6 +4175,7 @@ def register_core_routes(
+@@ -4477,6 +4481,7 @@ def register_core_routes(
          # reader (snapshot on watch) and the ticker (interval deltas) so
          # they never interleave updates to ``last_sent``.
          emit_lock = asyncio.Lock()
@@ -316,7 +317,7 @@ index 94d42fb84bdd398628233c47a48ea4b2470cf3b0..46c970755af5a7625242250a4e63aa0b
  
          async def _send(frame: dict[str, Any]) -> None:
              """
-@@ -4235,6 +4240,8 @@ def register_core_routes(
+@@ -4541,6 +4546,8 @@ def register_core_routes(
              last_sent.clear()
              last_sent.update(dumps)
              await _send({"type": "snapshot", "items": list(dumps.values())})
@@ -325,7 +326,7 @@ index 94d42fb84bdd398628233c47a48ea4b2470cf3b0..46c970755af5a7625242250a4e63aa0b
  
          async def _emit_deltas() -> None:
              """Diff the watched ids against the last frame and send only the
-@@ -4255,6 +4262,8 @@ def register_core_routes(
+@@ -4561,6 +4568,8 @@ def register_core_routes(
                      await _send({"type": "changed", "items": changed})
                  if removed:
                      await _send({"type": "removed", "ids": removed})
@@ -711,19 +712,79 @@ index e9c5876d10c10a17c837c164fae21b94981ce498..8d99f688340283ab8b01c0a4dbb5a74c
      def list_items(self, conversation_id: str) -> list[OpenItem]:
          """Every item of the session in label order; the session cap bounds them."""
          with self._reads("list_open_items") as session:
+diff --git a/openapi.json b/openapi.json
+index 198308bdcc1f7c9cb7b422c4a0e03e37ab12f6e7..8952dd1d57aa292092283ced8bc7906879bf0b2b 100644
+--- a/openapi.json
++++ b/openapi.json
+@@ -23022,6 +23022,55 @@
+         ]
+       }
+     },
++    "/v1/open-items/unread": {
++      "get": {
++        "description": "Per readable session, how many items have agent replies the caller has not read.",
++        "operationId": "count_unread_open_items_v1_open_items_unread_get",
++        "parameters": [
++          {
++            "in": "query",
++            "name": "session_ids",
++            "required": false,
++            "schema": {
++              "default": [],
++              "items": {
++                "type": "string"
++              },
++              "title": "Session Ids",
++              "type": "array"
++            }
++          }
++        ],
++        "responses": {
++          "200": {
++            "content": {
++              "application/json": {
++                "schema": {
++                  "additionalProperties": true,
++                  "title": "Response Count Unread Open Items V1 Open Items Unread Get",
++                  "type": "object"
++                }
++              }
++            },
++            "description": "Successful Response"
++          },
++          "422": {
++            "content": {
++              "application/json": {
++                "schema": {
++                  "$ref": "#/components/schemas/HTTPValidationError"
++                }
++              }
++            },
++            "description": "Validation Error"
++          }
++        },
++        "summary": "Count Unread Open Items",
++        "tags": [
++          "open_items"
++        ]
++      }
++    },
+     "/v1/policies": {
+       "get": {
+         "description": "List all default policies.\n\nRequires authentication in multi-user mode.\n\n**Returns:** `{\"object\": \"list\", \"data\": [...]}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 401 if unauthenticated in multi-user mode.",
 diff --git a/tests/server/routes/test_open_items_routes.py b/tests/server/routes/test_open_items_routes.py
-index a828f490a5cfe225557358f45cbd8dd7b90d3537..db94de84bec3f47111526e7e1635fdb8c2074a38 100644
+index a5b4642e04a34ba105d90d4190cb42f28f21a251..4a04dd28aec18536ad91788bb9848bffe309d26b 100644
 --- a/tests/server/routes/test_open_items_routes.py
 +++ b/tests/server/routes/test_open_items_routes.py
-@@ -22,6 +22,7 @@ from omnigent.server import open_items as open_items_api
- from omnigent.server.app import create_app
- from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
+@@ -28,6 +28,7 @@ from omnigent.server.auth import (
+     UnifiedAuthProvider,
+ )
  from omnigent.spec.types import ToolGroupsConfig
 +from omnigent.stores import open_items_store
  from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
  from omnigent.stores.artifact_store.local import LocalArtifactStore
  from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-@@ -259,6 +260,68 @@ async def test_each_reader_marks_threads_seen_and_their_own_replies_count(
+@@ -266,6 +267,68 @@ async def test_each_reader_marks_threads_seen_and_their_own_replies_count(
      assert refused.status_code in (403, 404)
  
  
@@ -793,13 +854,13 @@ index a828f490a5cfe225557358f45cbd8dd7b90d3537..db94de84bec3f47111526e7e1635fdb8
      client: httpx.AsyncClient, stores: SimpleNamespace
  ) -> None:
 diff --git a/tests/server/routes/test_session_updates_ws.py b/tests/server/routes/test_session_updates_ws.py
-index 9ed8170e4d80d57b91f57b0cd671f436cb92adff..8c6a1113b3f2d2db1f72bf9eb583fdf4d57d0397 100644
+index a42ff7e66433f195963dbf92b751be4c1346e24e..8a8be0a053cde26d54b35458a26f1b61573ad90c 100644
 --- a/tests/server/routes/test_session_updates_ws.py
 +++ b/tests/server/routes/test_session_updates_ws.py
-@@ -1370,3 +1370,36 @@ def test_updates_disconnect_does_not_close_a_socket_the_client_left(
-             socket.send_json({"type": "watch", "session_ids": []})
-             assert socket.receive_json()["type"] == "snapshot"
-     close.assert_not_awaited()
+@@ -1465,3 +1465,36 @@ def test_frames_report_comment_level_only_when_advertised(
+         (item,) = changed["items"]  # type: ignore[misc]
+         assert item["title"] == "renamed"
+         assert item["permission_level"] == expected
 +
 +
 +def test_unread_agent_replies_reach_the_stream_as_counts(
@@ -1134,7 +1195,7 @@ index a8396eeb5fa67248830e12cbeecec82c86711e66..d1e1ac914f58521a15612f4911ece123
      const replies = [
        { author: "user" as const, text: "Nightly?", at: 1_764_100_100 },
 diff --git a/web/src/hooks/SessionUpdatesProvider.tsx b/web/src/hooks/SessionUpdatesProvider.tsx
-index af4f2d459a42187a442843ee63db9370a1a0a872..2c6f9b1f07a1e48f41e3650bb35e5ce507cd832b 100644
+index d182ccbc5eadcc4ebd01e81778f6c31cf2d7f2a3..70ec1eb0cc7b21b53e157e6d3c14566cf867e474 100644
 --- a/web/src/hooks/SessionUpdatesProvider.tsx
 +++ b/web/src/hooks/SessionUpdatesProvider.tsx
 @@ -72,6 +72,7 @@ import {
@@ -1145,7 +1206,7 @@ index af4f2d459a42187a442843ee63db9370a1a0a872..2c6f9b1f07a1e48f41e3650bb35e5ce5
  import { resolveModalHost, sessionRoutingHostId } from "@/lib/sessionHost";
  import { sessionVisibility } from "@/lib/sessionVisibility";
  import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
-@@ -640,6 +641,9 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
+@@ -669,6 +670,9 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
            refreshProjects();
            void queryClient.invalidateQueries({ queryKey: ["project-config"] });
            return;
@@ -1155,9 +1216,9 @@ index af4f2d459a42187a442843ee63db9370a1a0a872..2c6f9b1f07a1e48f41e3650bb35e5ce5
          case "access_changed":
            // The server decides whether the session now belongs in Shared.
            reconciler.schedule();
-@@ -683,6 +687,11 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
-           noteStreamPendingState(frame.items);
-           syncCommentsFingerprints(frame.items);
+@@ -719,6 +723,11 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
+           noteStreamLiveness(items);
+           syncCommentsFingerprints(items);
            if (frame.type === "snapshot") {
 +            // Counts of unread replies follow a snapshot only for sessions that have some.
 +            clearUnreadFor(
@@ -1337,10 +1398,10 @@ index 0000000000000000000000000000000000000000..721bcf615d177b9b34794a9b30d49a10
 +  return Object.entries(counts ?? NONE).some(([id, count]) => id !== exceptId && count > 0);
 +}
 diff --git a/web/src/lib/sessionUpdatesSocket.ts b/web/src/lib/sessionUpdatesSocket.ts
-index 4f0a6cb21786b28cdda01c168493f1a24d9b4f05..25a540e2a9b865a9827591037a46cc1b5fa1e004 100644
+index 7df743ff952c0db27e101e636bae946eba7a4fe5..c49481aadc1946a6ddb6cb2e6a5c0f9c63964c64 100644
 --- a/web/src/lib/sessionUpdatesSocket.ts
 +++ b/web/src/lib/sessionUpdatesSocket.ts
-@@ -56,6 +56,8 @@ export type SessionUpdatesFrame =
+@@ -61,6 +61,8 @@ export type SessionUpdatesFrame =
    | { type: "access_changed"; ids: string[] }
    | { type: "hosts_changed" }
    | { type: "projects_changed" }
@@ -1425,10 +1486,10 @@ index 0000000000000000000000000000000000000000..0a5e73c9eca296348c7f2a05db8eaa67
 +  });
 +});
 diff --git a/web/src/shell/Sidebar.tsx b/web/src/shell/Sidebar.tsx
-index bedb74e25b29dd14f20642fc1290397722678082..fb10f47624e4ec734be1ae11c7d7ec7509d0ef87 100644
+index ff96d681c2f29c86d7292348d47eebf406a88a04..b0ed4f7c65cdc758feddaf93c774c6c28c745bdf 100644
 --- a/web/src/shell/Sidebar.tsx
 +++ b/web/src/shell/Sidebar.tsx
-@@ -303,6 +303,8 @@ import { ProjectRowIcon } from "./ProjectPicker";
+@@ -319,6 +319,8 @@ import { ProjectRowIcon } from "./ProjectPicker";
  import { EmojiPicker } from "@/components/ProjectIconPicker";
  import { Badge } from "@/components/ui/badge";
  import { SessionStateBadge } from "@/components/SessionStateBadge";
@@ -1437,9 +1498,9 @@ index bedb74e25b29dd14f20642fc1290397722678082..fb10f47624e4ec734be1ae11c7d7ec75
  import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
  import { sessionQueryOptions, useActiveRootSessionId } from "@/hooks/useSession";
  import { stateAsOf } from "@/hooks/useSessionPullRequests";
-@@ -7540,6 +7542,9 @@ function ConversationRowImpl({
-     isActive,
-   );
+@@ -7919,6 +7921,9 @@ function ConversationRowImpl({
+   const { sessionState, unread, hasUnseenMessages, isMuted, isIdleStopped } =
+     useSessionIndicatorState(conversation, isActive);
    const canMarkUnread = !unread;
 +  // Items with agent replies the viewer hasn't read: a dot, but not on the
 +  // open session's row, whose header already shows them.
@@ -1447,7 +1508,7 @@ index bedb74e25b29dd14f20642fc1290397722678082..fb10f47624e4ec734be1ae11c7d7ec75
    // Drafts share the row's trailing indicator slot, but the active session's
    // composer already makes its draft visible. Live session state wins while
    // present; otherwise only an inactive row needs the draft marker.
-@@ -7809,6 +7814,7 @@ function ConversationRowImpl({
+@@ -8205,6 +8210,7 @@ function ConversationRowImpl({
              <span className="sr-only"> nested {familyMenuCount === 1 ? "agent" : "agents"}</span>
            </span>
          )}

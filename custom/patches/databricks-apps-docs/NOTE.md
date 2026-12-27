@@ -1,7 +1,7 @@
 # databricks-apps-docs
 
 Needs: deploy-overlay, kms-uc-service-credential, admin-roster-ui
-Covers: f9e826f3929e6b0b
+Covers: 4565de72e431d150
 
 Documentation only: what a Databricks App needs after the first deploy. How the
 server config and the MCP registry reach the app, which config keys the Apps

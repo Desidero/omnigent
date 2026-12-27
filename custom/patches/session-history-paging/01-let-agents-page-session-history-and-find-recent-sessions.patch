@@ -39,14 +39,14 @@ Signed-off-by: Desidero <desidero@gmail.com>
  .../integration/test_sessions_endpoints.py    |  22 ++
  tests/server/routes/test_sessions_crud.py     |  30 +++
  tests/stores/test_conversation_store.py       |  35 +++
- tests/tools/builtins/test_sys_session.py      | 112 +++++++++
- 13 files changed, 794 insertions(+), 58 deletions(-)
+ tests/tools/builtins/test_sys_session.py      | 113 ++++++++-
+ 13 files changed, 794 insertions(+), 59 deletions(-)
 
 diff --git a/docs/AGENT_YAML_SPEC.md b/docs/AGENT_YAML_SPEC.md
-index 3a86d90f6fe5defa12a2a21aeeb7253503b508f9..4e195798dc7bfaf6e50b8a2e46f60a6bba2c44d3 100644
+index 4bfb06618d0ae60b9d382d5d35c1732785770674..31fa539d36bfdaa23ae79073509fc5d6cf546777 100644
 --- a/docs/AGENT_YAML_SPEC.md
 +++ b/docs/AGENT_YAML_SPEC.md
-@@ -1435,6 +1435,17 @@ session, or restarting the runner, drops it.
+@@ -1474,6 +1474,17 @@ session, or restarting the runner, drops it.
  It uses the existing compaction support in Claude SDK and native Claude, Codex,
  OpenCode, Cursor, Pi, Hermes, Qwen and Devin. Other harnesses return an error.
  
@@ -65,10 +65,10 @@ index 3a86d90f6fe5defa12a2a21aeeb7253503b508f9..4e195798dc7bfaf6e50b8a2e46f60a6b
  
  ```yaml
 diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
-index fc81b5d137b43bef3bdaf4c0304c3f35a128a849..41be275b0832d1b599c8ba3c149069dbbc6e3fe0 100644
+index ec2a9542a6fa19150713798c2f3fe55845b4ba0c..aa3f39b8412b47f113dfd21b702bcdbdfa5db376 100644
 --- a/omnigent/runner/tool_dispatch.py
 +++ b/omnigent/runner/tool_dispatch.py
-@@ -146,6 +146,8 @@ from omnigent.tools.builtins.spawn import (
+@@ -148,6 +148,8 @@ from omnigent.tools.builtins.spawn import (
      _clamp_history_content_chars,
      _clamp_history_offset_chars,
      _clamp_tail_items,
@@ -77,7 +77,7 @@ index fc81b5d137b43bef3bdaf4c0304c3f35a128a849..41be275b0832d1b599c8ba3c149069db
  )
  from omnigent.tools.builtins.sys_terminal import (
      SysTerminalCloseTool,
-@@ -6806,12 +6808,22 @@ async def _execute_session_query_tool(
+@@ -7023,12 +7025,22 @@ async def _execute_session_query_tool(
                  }
              )
          created_by_this_session = args.get("created_by_this_session") is True
@@ -101,7 +101,7 @@ index fc81b5d137b43bef3bdaf4c0304c3f35a128a849..41be275b0832d1b599c8ba3c149069db
              ),
          )
          if isinstance(window, str):
-@@ -6825,6 +6837,8 @@ async def _execute_session_query_tool(
+@@ -7042,6 +7054,8 @@ async def _execute_session_query_tool(
              visibility=visibility,
              project=project,
              created_by_this_session=created_by_this_session,
@@ -110,7 +110,7 @@ index fc81b5d137b43bef3bdaf4c0304c3f35a128a849..41be275b0832d1b599c8ba3c149069db
              limit=limit,
              cursor_state=cursor_state,
              continued=continued,
-@@ -7911,24 +7925,67 @@ def _project_agent_list(
+@@ -8176,24 +8190,67 @@ def _project_agent_list(
      }
  
  
@@ -181,7 +181,7 @@ index fc81b5d137b43bef3bdaf4c0304c3f35a128a849..41be275b0832d1b599c8ba3c149069db
      :returns: The filter mapping, e.g. ``{"agent_name": None}``.
      """
      filters: _JsonObject = {
-@@ -7942,6 +7999,10 @@ def _session_list_filters(
+@@ -8207,6 +8264,10 @@ def _session_list_filters(
          filters["project"] = project
      if created_by_this_session:
          filters["created_by_this_session"] = True
@@ -192,7 +192,7 @@ index fc81b5d137b43bef3bdaf4c0304c3f35a128a849..41be275b0832d1b599c8ba3c149069db
      return filters
  
  
-@@ -7954,6 +8015,8 @@ async def _session_list_via_rest(
+@@ -8219,6 +8280,8 @@ async def _session_list_via_rest(
      visibility: str = _SESSION_LIST_DEFAULT_VISIBILITY,
      project: str | None = None,
      created_by_this_session: bool = False,
@@ -201,7 +201,7 @@ index fc81b5d137b43bef3bdaf4c0304c3f35a128a849..41be275b0832d1b599c8ba3c149069db
      limit: int | None,
      cursor_state: dict[str, _DiscoveryState],
      continued: bool,
-@@ -7980,6 +8043,8 @@ async def _session_list_via_rest(
+@@ -8245,6 +8308,8 @@ async def _session_list_via_rest(
          ownership filter for the global view.
      :param created_by_this_session: List only sessions the caller started, and
          skip the ``sub_agents`` view.
@@ -210,16 +210,7 @@ index fc81b5d137b43bef3bdaf4c0304c3f35a128a849..41be275b0832d1b599c8ba3c149069db
      :param limit: Optional maximum rows returned from the global sessions view;
          :data:`_SESSION_LIST_DEFAULT_LIMIT` when omitted.
      :param cursor_state: Opaque continuation position for the global sessions view.
-@@ -8010,6 +8075,8 @@ async def _session_list_via_rest(
-                     include_archived=include_archived,
-                     visibility=visibility,
-                     project=project,
-+                    updated_after=updated_after,
-+                    order_by=order_by,
-                     after=cursor_state["sessions"][1],
-                     limit=page_limit,
-                 ),
-@@ -8022,6 +8089,8 @@ async def _session_list_via_rest(
+@@ -8273,6 +8338,8 @@ async def _session_list_via_rest(
                  include_archived=include_archived,
                  visibility=visibility,
                  project=project,
@@ -228,7 +219,16 @@ index fc81b5d137b43bef3bdaf4c0304c3f35a128a849..41be275b0832d1b599c8ba3c149069db
                  after=cursor_state["sessions"][1],
                  limit=page_limit,
              )
-@@ -8038,7 +8107,13 @@ async def _session_list_via_rest(
+@@ -8284,6 +8351,8 @@ async def _session_list_via_rest(
+                 include_archived=include_archived,
+                 visibility=visibility,
+                 project=project,
++                updated_after=updated_after,
++                order_by=order_by,
+                 after=cursor_state["sessions"][1],
+                 limit=page_limit,
+             )
+@@ -8300,7 +8369,13 @@ async def _session_list_via_rest(
          continued=continued,
          tool_name="sys_session_list",
          filters=_session_list_filters(
@@ -243,7 +243,7 @@ index fc81b5d137b43bef3bdaf4c0304c3f35a128a849..41be275b0832d1b599c8ba3c149069db
          ),
          page_sections=("sessions",),
          default_limit=_SESSION_LIST_DEFAULT_LIMIT,
-@@ -8054,6 +8129,8 @@ async def _collect_created_sessions(
+@@ -8316,6 +8391,8 @@ async def _collect_created_sessions(
      include_archived: bool,
      visibility: str,
      project: str | None,
@@ -252,25 +252,25 @@ index fc81b5d137b43bef3bdaf4c0304c3f35a128a849..41be275b0832d1b599c8ba3c149069db
      after: str | None,
      limit: int,
  ) -> _DiscoveryPage:
-@@ -8072,6 +8149,8 @@ async def _collect_created_sessions(
+@@ -8334,6 +8411,8 @@ async def _collect_created_sessions(
      :param include_archived: Also list archived sessions.
      :param visibility: The server's ownership filter, e.g. ``"mine"``.
      :param project: Optional project-name filter.
 +    :param updated_after: Only list sessions updated after these epoch seconds.
 +    :param order_by: ``"created"`` or ``"updated"``, newest first.
-     :param after: Server cursor to resume from, if any.
+     :param after: Position from a previous call (:func:`_created_scan_position`), if any.
      :param limit: Rows the caller asked for; one extra match proves more remain.
      :returns: The matching rows and the source continuation state.
-@@ -8085,6 +8164,8 @@ async def _collect_created_sessions(
+@@ -8356,6 +8435,8 @@ async def _collect_created_sessions(
              include_archived=include_archived,
              visibility=visibility,
              project=project,
 +            updated_after=updated_after,
 +            order_by=order_by,
-             after=after,
+             after=server_after,
              limit=_AGENT_LIST_PAGE_LIMIT,
          )
-@@ -8348,6 +8429,8 @@ async def _collect_global_sessions(
+@@ -8675,6 +8756,8 @@ async def _collect_global_sessions(
      include_archived: bool = False,
      visibility: str = _SESSION_LIST_DEFAULT_VISIBILITY,
      project: str | None = None,
@@ -279,7 +279,7 @@ index fc81b5d137b43bef3bdaf4c0304c3f35a128a849..41be275b0832d1b599c8ba3c149069db
      after: str | None,
      limit: int,
  ) -> _DiscoveryPage:
-@@ -8355,11 +8438,12 @@ async def _collect_global_sessions(
+@@ -8682,11 +8765,12 @@ async def _collect_global_sessions(
      Fetch the global session list via ``GET /v1/sessions``.
  
      Projects each listed session to ``{session_id, agent_name, title,
@@ -295,7 +295,7 @@ index fc81b5d137b43bef3bdaf4c0304c3f35a128a849..41be275b0832d1b599c8ba3c149069db
      runner's request carries the owning user's identity). Best-effort:
      returns ``[]`` on a fetch failure.
  
-@@ -8376,6 +8460,9 @@ async def _collect_global_sessions(
+@@ -8704,6 +8788,9 @@ async def _collect_global_sessions(
      :param visibility: The server's ownership filter. ``"mine"`` (the
          sidebar's default) keeps other users' sessions out of an agent's
          view; ``"shared"`` / ``"all"`` rows also carry ``owner``.
@@ -305,7 +305,7 @@ index fc81b5d137b43bef3bdaf4c0304c3f35a128a849..41be275b0832d1b599c8ba3c149069db
      :param after: Server cursor from the previous page, if any.
      :param limit: Maximum number of source rows to fetch.
      :returns: Projected global session entries and continuation metadata.
-@@ -8400,6 +8487,7 @@ async def _collect_global_sessions(
+@@ -8728,6 +8815,7 @@ async def _collect_global_sessions(
      params: dict[str, str | int] = {
          "limit": limit,
          "order": "desc",
@@ -313,7 +313,7 @@ index fc81b5d137b43bef3bdaf4c0304c3f35a128a849..41be275b0832d1b599c8ba3c149069db
          "visibility": server_visibility,
      }
      if project is not None:
-@@ -8408,6 +8496,8 @@ async def _collect_global_sessions(
+@@ -8736,6 +8824,8 @@ async def _collect_global_sessions(
          params["agent_name"] = agent_name
      if include_archived:
          params["include_archived"] = "true"
@@ -322,7 +322,7 @@ index fc81b5d137b43bef3bdaf4c0304c3f35a128a849..41be275b0832d1b599c8ba3c149069db
      if after is not None:
          params["after"] = after
      try:
-@@ -8596,6 +8686,15 @@ async def _session_parent_id(
+@@ -8933,6 +9023,15 @@ async def _session_parent_id(
      return parent if isinstance(parent, str) and parent else None
  
  
@@ -338,7 +338,7 @@ index fc81b5d137b43bef3bdaf4c0304c3f35a128a849..41be275b0832d1b599c8ba3c149069db
  async def _session_get_history_via_rest(
      args: _JsonObject,
      server_client: httpx.AsyncClient,
-@@ -8612,8 +8711,8 @@ async def _session_get_history_via_rest(
+@@ -8949,8 +9048,8 @@ async def _session_get_history_via_rest(
      may read).
  
      :param args: Parsed tool arguments; requires ``conversation_id``,
@@ -349,7 +349,7 @@ index fc81b5d137b43bef3bdaf4c0304c3f35a128a849..41be275b0832d1b599c8ba3c149069db
      :param server_client: HTTP client pointed at the Omnigent server.
      :returns: JSON peek result, or a JSON error object.
      """
-@@ -8637,44 +8736,68 @@ async def _session_get_history_via_rest(
+@@ -8974,44 +9073,68 @@ async def _session_get_history_via_rest(
      content_offset_chars = _clamp_history_offset_chars(args.get("content_offset_chars", 0))
      if isinstance(content_offset_chars, str):
          return content_offset_chars
@@ -434,10 +434,10 @@ index fc81b5d137b43bef3bdaf4c0304c3f35a128a849..41be275b0832d1b599c8ba3c149069db
      )
  
 diff --git a/omnigent/server/API.md b/omnigent/server/API.md
-index b281c039153a11e5a9bbeeb852c20b8ab7ce9bc5..519c6563b1d659c9ffb802e319030a1d66f484f4 100644
+index 1a95dd5eb9b927405d0d5ef67dcdc6888fa70a7c..dad0c4b3e184365660ae21143d1d2ec39a443163 100644
 --- a/omnigent/server/API.md
 +++ b/omnigent/server/API.md
-@@ -742,6 +742,10 @@ minus `items` and snapshot-only fields.
+@@ -749,6 +749,10 @@ minus `items` and snapshot-only fields.
  Supports cursor pagination and filters such as `search_query` and
  `include_archived`.
  
@@ -449,10 +449,10 @@ index b281c039153a11e5a9bbeeb852c20b8ab7ce9bc5..519c6563b1d659c9ffb802e319030a1d
  active sessions, `shared` lists accessible active sessions owned by someone
  else, `archived` lists accessible archived sessions, and `all` lists all
 diff --git a/omnigent/server/routes/sessions/routes_core.py b/omnigent/server/routes/sessions/routes_core.py
-index 0810534091f552a5776ffcddc0cc9704d983ed4b..5ed96ed0b5c2c8ca0838a48bb7b14838c6bf6288 100644
+index 4eb9958571af512f8cde3c7729804e28b083a150..85da60cb583dc00d71edf0667d2be4209ddcdda4 100644
 --- a/omnigent/server/routes/sessions/routes_core.py
 +++ b/omnigent/server/routes/sessions/routes_core.py
-@@ -3530,6 +3530,7 @@ def register_core_routes(
+@@ -3854,6 +3854,7 @@ def register_core_routes(
          pinned: bool = Query(default=False),
          expand_families: bool = Query(default=False),
          visibility: str = Query(default="all", pattern="^(all|mine|shared|archived)$"),
@@ -460,7 +460,7 @@ index 0810534091f552a5776ffcddc0cc9704d983ed4b..5ed96ed0b5c2c8ca0838a48bb7b14838
      ) -> Response:
          """
          List sessions with cursor-based pagination.
-@@ -3596,6 +3597,9 @@ def register_core_routes(
+@@ -3920,6 +3921,9 @@ def register_core_routes(
              ``"all"`` (default) returns all accessible non-archived
              sessions, matching the legacy behaviour. ``include_archived``
              adds archived rows to ``"mine"``, ``"shared"`` and ``"all"``.
@@ -470,7 +470,7 @@ index 0810534091f552a5776ffcddc0cc9704d983ed4b..5ed96ed0b5c2c8ca0838a48bb7b14838
          :returns: A :class:`PaginatedList` of
              :class:`SessionListItem`.
          """
-@@ -3688,6 +3692,7 @@ def register_core_routes(
+@@ -4014,6 +4018,7 @@ def register_core_routes(
                  pinned=pinned,
                  # Pins are per-user: filter to the caller's own pin key.
                  pinned_owner=user_id,
@@ -479,10 +479,10 @@ index 0810534091f552a5776ffcddc0cc9704d983ed4b..5ed96ed0b5c2c8ca0838a48bb7b14838
  
          def _read_page() -> _SessionPageReads:
 diff --git a/omnigent/stores/conversation_store/__init__.py b/omnigent/stores/conversation_store/__init__.py
-index 91aae8d61be6707c15425ab3e0ae8dcd0b7431e1..8453ae728e3fa56212f65c515d9f5427ad11b930 100644
+index d1ca803f0206262105074e99a834fc6858891401..dd43f2e9704615b1b8c4aa01127702d88a41d137 100644
 --- a/omnigent/stores/conversation_store/__init__.py
 +++ b/omnigent/stores/conversation_store/__init__.py
-@@ -1486,6 +1486,7 @@ class ConversationStore(ABC):
+@@ -1699,6 +1699,7 @@ class ConversationStore(ABC):
          pinned: bool = False,
          pinned_owner: str | None = None,
          title: str | None = None,
@@ -490,7 +490,7 @@ index 91aae8d61be6707c15425ab3e0ae8dcd0b7431e1..8453ae728e3fa56212f65c515d9f5427
      ) -> PagedList[Conversation]:
          """
          List conversations with cursor-based pagination.
-@@ -1605,6 +1606,10 @@ class ConversationStore(ABC):
+@@ -1811,6 +1812,10 @@ class ConversationStore(ABC):
              Powers the ``(agent, title)`` child-session lookup in
              ``sys_session_send`` so the server can resolve the target
              in a single indexed query instead of fetching all children.
@@ -502,10 +502,10 @@ index 91aae8d61be6707c15425ab3e0ae8dcd0b7431e1..8453ae728e3fa56212f65c515d9f5427
              objects.
          :raises omnigent.errors.StaleCursorError: If the ``after``/``before``
 diff --git a/omnigent/stores/conversation_store/sqlalchemy_store.py b/omnigent/stores/conversation_store/sqlalchemy_store.py
-index b6d830b60afd36e37b86d31447c6cb0efb33e3f8..304305d5d27fe5451d97598d5dbb7f4e04feedd5 100644
+index 4d867f9e8e9ceae2c50c4aa54c1ca5a5729e368b..d4f102f988b8b06a43574fa50cbe9eb08fda8103 100644
 --- a/omnigent/stores/conversation_store/sqlalchemy_store.py
 +++ b/omnigent/stores/conversation_store/sqlalchemy_store.py
-@@ -5835,6 +5835,7 @@ class SqlAlchemyConversationStore(ConversationStore):
+@@ -7220,6 +7220,7 @@ class SqlAlchemyConversationStore(ConversationStore):
          pinned: bool = False,
          pinned_owner: str | None = None,
          title: str | None = None,
@@ -513,7 +513,7 @@ index b6d830b60afd36e37b86d31447c6cb0efb33e3f8..304305d5d27fe5451d97598d5dbb7f4e
      ) -> PagedList[Conversation]:
          """
          List conversations with cursor-based pagination.
-@@ -5907,6 +5908,8 @@ class SqlAlchemyConversationStore(ConversationStore):
+@@ -7287,6 +7288,8 @@ class SqlAlchemyConversationStore(ConversationStore):
              can access but does NOT own — i.e. sessions shared with them
              by another user. Requires ``accessible_by`` to be set.
              ``False`` (default) disables the filter.
@@ -522,7 +522,7 @@ index b6d830b60afd36e37b86d31447c6cb0efb33e3f8..304305d5d27fe5451d97598d5dbb7f4e
          :returns: A :class:`PagedList` of :class:`Conversation`
              objects.
          :raises ValueError: If ``search_scope`` is not a known scope.
-@@ -6121,6 +6124,8 @@ class SqlAlchemyConversationStore(ConversationStore):
+@@ -7507,6 +7510,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                  stmt = stmt.where(SqlConversation.agent_id == agent_id)
              if title is not None:
                  stmt = stmt.where(SqlConversation.title == title)
@@ -532,7 +532,7 @@ index b6d830b60afd36e37b86d31447c6cb0efb33e3f8..304305d5d27fe5451d97598d5dbb7f4e
                  pattern = _like_contains_pattern(search_query)
                  title_match = func.lower(SqlConversation.title).like(pattern, escape=_LIKE_ESCAPE)
 diff --git a/omnigent/tools/builtins/spawn.py b/omnigent/tools/builtins/spawn.py
-index 5885c392c1ba58527284ffd85f97e9c65089513c..73e8464bc2fa74550d0fb6cea18220c4c3e14498 100644
+index b69edf7281e42d85b4c30de67ec11c7cc0ea00df..37667c02212b046173fd69d5bb30d3db6108ded8 100644
 --- a/omnigent/tools/builtins/spawn.py
 +++ b/omnigent/tools/builtins/spawn.py
 @@ -16,6 +16,7 @@ from omnigent.entities import (
@@ -543,7 +543,7 @@ index 5885c392c1ba58527284ffd85f97e9c65089513c..73e8464bc2fa74550d0fb6cea18220c4
  from omnigent.runtime.prompt import SUBAGENT_WAKE_NOTICE_SHAPE
  from omnigent.spec import AgentSpec
  from omnigent.stores import ConversationStore
-@@ -518,8 +519,9 @@ class SysSessionListTool(Tool):
+@@ -519,8 +520,9 @@ class SysSessionListTool(Tool):
        (``visibility="mine"``, the UI sidebar's default), each with its
        status and runner connectivity. ``visibility="shared"`` lists
        sessions other users shared with the caller instead, and ``"all"``
@@ -555,7 +555,7 @@ index 5885c392c1ba58527284ffd85f97e9c65089513c..73e8464bc2fa74550d0fb6cea18220c4
        orchestration: discovering sessions to inspect
        (``sys_agent_get`` / ``sys_session_get_info``) or drive
        (``sys_session_send`` by ``session_id``).
-@@ -555,7 +557,10 @@ class SysSessionListTool(Tool):
+@@ -556,7 +558,10 @@ class SysSessionListTool(Tool):
              "for children or sys_session_message for independent sessions. "
              "Pass agent_name to filter the global list to "
              "sessions running that agent, and include_archived to also list "
@@ -567,7 +567,7 @@ index 5885c392c1ba58527284ffd85f97e9c65089513c..73e8464bc2fa74550d0fb6cea18220c4
              "default; when more remain, pass page.next_cursor as cursor to continue. "
              "sub_agents stays complete."
          )
-@@ -619,6 +624,25 @@ class SysSessionListTool(Tool):
+@@ -620,6 +625,25 @@ class SysSessionListTool(Tool):
                                  "sub_agents is then empty. Defaults to false."
                              ),
                          },
@@ -593,7 +593,7 @@ index 5885c392c1ba58527284ffd85f97e9c65089513c..73e8464bc2fa74550d0fb6cea18220c4
                          "limit": {
                              "type": "integer",
                              "minimum": 1,
-@@ -1668,6 +1692,58 @@ def _bound_history_content_chars(*, tail_items: int, content_max_chars: int) ->
+@@ -1677,6 +1701,58 @@ def _bound_history_content_chars(*, tail_items: int, content_max_chars: int) ->
      return min(content_max_chars, _HISTORY_MAX_TOTAL_CHARS // tail_items)
  
  
@@ -652,7 +652,7 @@ index 5885c392c1ba58527284ffd85f97e9c65089513c..73e8464bc2fa74550d0fb6cea18220c4
  class SysSessionGetHistoryTool(Tool):
      """
      Return the recent conversation items (history) of a session.
-@@ -1707,14 +1783,22 @@ class SysSessionGetHistoryTool(Tool):
+@@ -1716,14 +1792,22 @@ class SysSessionGetHistoryTool(Tool):
      def description(cls) -> str:
          """:returns: Human-readable description of the tool."""
          return (
@@ -683,7 +683,7 @@ index 5885c392c1ba58527284ffd85f97e9c65089513c..73e8464bc2fa74550d0fb6cea18220c4
          )
  
      def get_schema(self) -> dict[str, Any]:
-@@ -1748,12 +1832,34 @@ class SysSessionGetHistoryTool(Tool):
+@@ -1757,12 +1841,34 @@ class SysSessionGetHistoryTool(Tool):
                              "minimum": 1,
                              "maximum": _HISTORY_MAX_TAIL,
                              "description": (
@@ -719,7 +719,7 @@ index 5885c392c1ba58527284ffd85f97e9c65089513c..73e8464bc2fa74550d0fb6cea18220c4
                          "content_max_chars": {
                              "type": "integer",
                              "minimum": 1,
-@@ -1823,34 +1929,51 @@ class SysSessionGetHistoryTool(Tool):
+@@ -1832,34 +1938,51 @@ class SysSessionGetHistoryTool(Tool):
          )
          if isinstance(content_offset_chars, str):
              return content_offset_chars
@@ -792,7 +792,7 @@ index 5885c392c1ba58527284ffd85f97e9c65089513c..73e8464bc2fa74550d0fb6cea18220c4
          labelled = _agent_title_from_conversation(resolution.child)
          return json.dumps(
              {
-@@ -1858,6 +1981,12 @@ class SysSessionGetHistoryTool(Tool):
+@@ -1867,6 +1990,12 @@ class SysSessionGetHistoryTool(Tool):
                  "agent": labelled.agent,
                  "title": labelled.title,
                  "items": items,
@@ -806,10 +806,10 @@ index 5885c392c1ba58527284ffd85f97e9c65089513c..73e8464bc2fa74550d0fb6cea18220c4
          )
  
 diff --git a/openapi.json b/openapi.json
-index c70505b3c5fe30a8eb1262c42f277de1e11de64c..b8e2ff6ff92260e291495f76f85f5526ead70373 100644
+index b3e9a3356aa195fd13b6b3a7619bc521f148a28d..e2b387a7780aa67c63c250b0e93c3caa7728fe12 100644
 --- a/openapi.json
 +++ b/openapi.json
-@@ -24560,6 +24560,24 @@
+@@ -25129,6 +25129,24 @@
                "title": "Visibility",
                "type": "string"
              }
@@ -835,10 +835,10 @@ index c70505b3c5fe30a8eb1262c42f277de1e11de64c..b8e2ff6ff92260e291495f76f85f5526
          ],
          "responses": {
 diff --git a/tests/runner/test_runner_dispatch.py b/tests/runner/test_runner_dispatch.py
-index 388687b6a60a4d65702a92344b5a24eb3848b32f..7fca7a21c7d89c4cb47f80e49a52a07825d06576 100644
+index 585b8a6dca50f1e8161107f1a8dcd1a9cf59bac7..e583c233d119e421dba01d2286eac4c44e3f9f57 100644
 --- a/tests/runner/test_runner_dispatch.py
 +++ b/tests/runner/test_runner_dispatch.py
-@@ -8563,6 +8563,127 @@ async def test_session_peek_returns_chronological_projected_items() -> None:
+@@ -8585,6 +8585,127 @@ async def test_session_peek_returns_chronological_projected_items() -> None:
      ]
  
  
@@ -966,7 +966,7 @@ index 388687b6a60a4d65702a92344b5a24eb3848b32f..7fca7a21c7d89c4cb47f80e49a52a078
  @pytest.mark.asyncio
  async def test_session_peek_rest_projects_tool_calls_and_unknown_items() -> None:
      """REST history preserves tool-call/result items and unknown item types."""
-@@ -9574,6 +9695,122 @@ async def test_session_list_global_sessions_filter_and_connectivity() -> None:
+@@ -9653,6 +9774,122 @@ async def test_session_list_global_sessions_filter_and_connectivity() -> None:
      assert runner_status_calls == ["r1"]
  
  
@@ -1090,10 +1090,10 @@ index 388687b6a60a4d65702a92344b5a24eb3848b32f..7fca7a21c7d89c4cb47f80e49a52a078
  async def test_session_list_reports_session_times() -> None:
      """
 diff --git a/tests/server/integration/test_sessions_endpoints.py b/tests/server/integration/test_sessions_endpoints.py
-index 820e71eced44b27b898f9e043db6d4038249b160..5e66167d56c45fd2ee516e044f1458faec2b3eaa 100644
+index d0c798064c53af38129a6c3deb0f54240f82359b..4fa2312d9e661ca43052e8ea5b02e6ea877f7735 100644
 --- a/tests/server/integration/test_sessions_endpoints.py
 +++ b/tests/server/integration/test_sessions_endpoints.py
-@@ -1155,6 +1155,28 @@ async def test_list_sessions_pagination(
+@@ -1157,6 +1157,28 @@ async def test_list_sessions_pagination(
      assert page2["data"][0]["id"] != page1["data"][0]["id"]
  
  
@@ -1123,10 +1123,10 @@ index 820e71eced44b27b898f9e043db6d4038249b160..5e66167d56c45fd2ee516e044f1458fa
      client: httpx.AsyncClient,
  ) -> None:
 diff --git a/tests/server/routes/test_sessions_crud.py b/tests/server/routes/test_sessions_crud.py
-index abe15cfd4f5d878a66334e3d55117c531a8d8eac..2cb2ba82ff3031db4501e7cbe10df4f51f93a3e2 100644
+index ef9f54c4df8e04e77c966b0512f4abd42b807616..651447d37e1a56001b235c06f7d3a6cb35220e0a 100644
 --- a/tests/server/routes/test_sessions_crud.py
 +++ b/tests/server/routes/test_sessions_crud.py
-@@ -509,6 +509,36 @@ async def test_list_sessions_side_chat_reread_is_bounded(
+@@ -522,6 +522,36 @@ async def test_list_sessions_side_chat_reread_is_bounded(
      assert reads[2:] == [(2, cursor), (4, cursor)]
  
  
@@ -1164,10 +1164,10 @@ index abe15cfd4f5d878a66334e3d55117c531a8d8eac..2cb2ba82ff3031db4501e7cbe10df4f5
      """A wider read that writes overfilled leaves the earlier read's rows and cursor together."""
      from omnigent.server.routes.sessions import routes_core
 diff --git a/tests/stores/test_conversation_store.py b/tests/stores/test_conversation_store.py
-index 4db3321ed01fa06c370f7ee294b8d96e3aa89136..177fe554d0400b90ae54b2df87197fb61fdcb9ae 100644
+index 435ed775d8eebcca4b106df6084d66efb759197b..13dba97cea4f8dcb7f880431f32798db7bc84245 100644
 --- a/tests/stores/test_conversation_store.py
 +++ b/tests/stores/test_conversation_store.py
-@@ -3884,6 +3884,41 @@ def test_list_conversations_sort_by_updated_at(
+@@ -5135,6 +5135,41 @@ def test_list_conversations_sort_by_updated_at(
      )
  
  
@@ -1210,18 +1210,19 @@ index 4db3321ed01fa06c370f7ee294b8d96e3aa89136..177fe554d0400b90ae54b2df87197fb6
      conversation_store: SqlAlchemyConversationStore,
      monkeypatch: pytest.MonkeyPatch,
 diff --git a/tests/tools/builtins/test_sys_session.py b/tests/tools/builtins/test_sys_session.py
-index 61a9b67c3b4065c6f3822357d304cd98f06132d8..cd7b371ccbbb34670a834a424cd50e10e9a4a2f9 100644
+index 0cf80ad1bf8081e094bf002c2fe8ef8522a56ad2..e4a5cc07449240a934da9673e5b81f0af086a76c 100644
 --- a/tests/tools/builtins/test_sys_session.py
 +++ b/tests/tools/builtins/test_sys_session.py
-@@ -16,6 +16,7 @@ from __future__ import annotations
+@@ -16,7 +16,7 @@ from __future__ import annotations
  import json
- from collections.abc import Iterator
+ from collections.abc import Callable, Iterator
  from dataclasses import dataclass
+-from typing import Any
 +from typing import Any, cast
  
  import pytest
  
-@@ -334,7 +335,10 @@ def test_peek_schema_required_fields_and_no_extra_props() -> None:
+@@ -501,7 +501,10 @@ def test_peek_schema_required_fields_and_no_extra_props() -> None:
          "tail_items",
          "content_max_chars",
          "content_offset_chars",
@@ -1232,7 +1233,7 @@ index 61a9b67c3b4065c6f3822357d304cd98f06132d8..cd7b371ccbbb34670a834a424cd50e10
  
  
  def test_peek_schema_tail_items_bounds() -> None:
-@@ -913,6 +917,112 @@ def test_peek_no_pending_elicitation_when_index_empty(
+@@ -1080,6 +1083,112 @@ def test_peek_no_pending_elicitation_when_index_empty(
      assert all(item["type"] != "pending_elicitation" for item in items)
  
  
@@ -1345,7 +1346,7 @@ index 61a9b67c3b4065c6f3822357d304cd98f06132d8..cd7b371ccbbb34670a834a424cd50e10
  def test_peek_default_tail_when_omitted(session_fixture: _Fixture) -> None:
      """
      Omitting ``tail_items`` falls back to ``_HISTORY_DEFAULT_TAIL``.
-@@ -1442,6 +1552,8 @@ def test_session_list_schema_exposes_bounded_pagination() -> None:
+@@ -1674,6 +1783,8 @@ def test_session_list_schema_exposes_bounded_pagination() -> None:
      assert properties["include_archived"]["type"] == "boolean"
      # Own sessions by default; other users' shared sessions only on request.
      assert properties["visibility"]["enum"] == ["mine", "shared", "all"]

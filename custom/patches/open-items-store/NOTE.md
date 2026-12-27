@@ -1,7 +1,7 @@
 # open-items-store
 
 Needs: side-schemas, chat-item-labels
-Covers: 63918dd95056316e
+Covers: 988feee964c05d9f
 
 Open items (the questions, risks, findings, follow-ups and pinned links an agent raises) become
 records of their session, in the `open_items` side store, with labels such as `Q7` that the server
@@ -31,7 +31,7 @@ items bar still follow the chat text.
 - The tool descriptions say raising is the only way to create an item and that items and replies show to the user.
 - A database that ran the retired chat-notes revision (`open_items0002`) starts: `open_items0003` drops that table, and its downgrade restores it.
 - Deleting a session removes its items and counters. A fork that copies history gets its source's items as they stand (cut short, only those raised by its newest copied message) and its counters, raised past any copied number, so no label the source used is allocated again; a side chat or automation run gets the counters only; a fork without history gets nothing. A failed copy leaves the fork without them and does not fail the fork.
-- Reads need read access; people's changes and answers need edit access.
+- Reads need read access; people's changes and answers need edit access, so upstream's comment-only access reads items and changes none.
 - The open_items tables stay out of the main migration chain, and a build without the series starts against a database that holds them.
 
 ## Key code

@@ -1,7 +1,7 @@
 # terminal-touch
 
 Needs: none
-Covers: 7ab14d00b5977da2
+Covers: 0834e6088aae3ba9
 
 The terminal on phones and tablets: an extra-keys row under it sends the keys
 a soft keyboard lacks (Esc, Tab, Shift+Tab, arrows, Home/End, PgUp/PgDn, and

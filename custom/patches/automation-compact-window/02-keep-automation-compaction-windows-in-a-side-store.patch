@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Desidero <desidero@gmail.com>
-Date: Fri, 11 Dec 2026 11:19:27 +0000
+Date: Sat, 26 Dec 2026 11:09:18 +0000
 Subject: [PATCH] Keep automation compaction windows in a side store
 
 The upstream change adds `scheduled_tasks.compact_window_tokens` with a
@@ -29,21 +29,21 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  ...727b5_add_scheduled_task_compact_window.py |  39 ----
  .../task_compact0001_create_windows.py        |  35 +++
  .../scheduled_task_store/compact_windows.py   | 186 +++++++++++++++
- .../scheduled_task_store/sqlalchemy_store.py  |  35 ++-
+ .../scheduled_task_store/sqlalchemy_store.py  |  43 ++--
  tests/db/test_migration_scheduled_tasks.py    |  36 ---
  .../test_scheduled_tasks_routes.py            |  24 ++
  tests/server/test_factory_beta_slack_link.py  |   5 +-
- tests/stores/test_scheduled_task_store.py     | 211 +++++++++++++++++-
- 10 files changed, 483 insertions(+), 96 deletions(-)
+ tests/stores/test_scheduled_task_store.py     | 213 +++++++++++++++++-
+ 10 files changed, 490 insertions(+), 99 deletions(-)
  delete mode 100644 omnigent/db/migrations/versions/93ed3cb727b5_add_scheduled_task_compact_window.py
  create mode 100644 omnigent/stores/scheduled_task_store/compact_window_migrations/task_compact0001_create_windows.py
  create mode 100644 omnigent/stores/scheduled_task_store/compact_windows.py
 
 diff --git a/docs/AUTOMATIONS.md b/docs/AUTOMATIONS.md
-index f9feb3f181b34dae96a1029a55bbaa71e38f2f09..8ffd4d8c6c6a61d0d7a846aef80f1c11dcba4739 100644
+index 88cdb78a6033eb08cf06c284fdce25dc3f08940e..7591a96f39568bc97a866f435602f7b24dd6fa04 100644
 --- a/docs/AUTOMATIONS.md
 +++ b/docs/AUTOMATIONS.md
-@@ -64,7 +64,7 @@ Modes that skip approval (Claude Code `bypassPermissions` and `dontAsk`, Codex `
+@@ -68,7 +68,7 @@ A policy decides on the requests and tool calls the policy engine evaluates in t
  
  **Compacting Claude sessions sooner.** `compact_window_tokens` (a whole number from 100,000 to 10,000,000) caps the context at which Claude Code auto-compacts in the automation's sessions. It sets Claude Code's `autoCompactWindow` setting, so compaction starts as the context nears that size, or near the model's own window if that is smaller. A long-running session, such as a trigger's kept polling session, then carries a smaller context into each turn, which costs less per turn, but it compacts, and loses detail, more often. It applies to every Claude Code session the automation runs: each run's session, a continued session, and the sessions those start with `sys_session_create`, on both the `claude-native` and `claude-sdk` harnesses. Other harnesses ignore it. Leave it unset (or send `null` on update) to keep Claude Code's own default. In the dialog, set **Compact context at (tokens)** under Advanced settings; it accepts `200000`, `200,000` or `200k`.
  
@@ -53,10 +53,10 @@ index f9feb3f181b34dae96a1029a55bbaa71e38f2f09..8ffd4d8c6c6a61d0d7a846aef80f1c11
  **Retrying failed starts.** `max_retries` (0 to 5) is how many times a run is started again when its startup fails before the prompt reaches the agent. A retry starts right away, at the scheduler's next poll. A new automation that leaves `max_retries` out gets 2 where the server supports retries and 0 elsewhere; a trigger automation or a reminder that leaves it out gets 0, and an automation that already exists keeps the number it has. In the dialog, pick **Retries** under Advanced settings, where a new automation starts at 2. It is offered when the server advertises `scheduled_task_retries` in `/v1/info`, which needs the database scheduler and the `automation_retries` release feature (off by default; see [Scheduler compatibility and rollback](#scheduler-compatibility-and-rollback)); other servers reject `max_retries` above 0. Only startup failures a later attempt can get past are retried: the host or every host was offline (`host_offline`, `no_online_host`), the host registry, owner identity, session or worktree could not be set up, a sandbox could not be created or did not connect, a launch failed before the prompt was sent, a session whose sandbox never started could not be removed to make way for a new one (`session_cleanup_failed`), or recovery found an interrupted startup and can show that its prompt was never sent (`startup_expired`). Failures a retry would repeat, such as `permission_mode_not_allowed`, `host_not_found` or `reauthorization_required`, are not retried, and neither is a run whose prompt the agent may have received, so a retry never runs a prompt twice. The server records on each run when its prompt is about to leave it, before it sends the prompt or saves it for a sandbox to pick up. Recovery retries an interrupted startup only if that was never recorded, or if the run's sandbox never connected. So these interrupted startups are not retried: one whose prompt had started to go out, even when no session shows it; one whose session was deleted; one whose sandbox launch ran on another server, or on a server that has since restarted or started the session's sandbox again, which can't tell whether the sandbox had connected; and one claimed by a server from before this release, which records nothing. A sandbox whose runner fails after its host connected (`runner_start_failed`), a sandbox that connected just as its wait ran out (`sandbox_registration_timeout`), a turn that fails, and a run marked `incomplete` are not retried either. Neither is a run that couldn't wake the session it continues while the server backs off from that session's sandbox after a failed launch: a retry would wake the same session and be refused the same way. Each retry is its own run, recorded as `scheduled` and then started like Run now, with `retry_attempt` counting 1, 2, ... in `/runs`; a new-session retry starts a new session and, for `managed_sandbox`, a new sandbox. An automation has one retry waiting at a time, so a Run now that fails meanwhile adds no second one. A retry is not recorded once the task's next occurrence is due, since that occurrence takes its place; neither is one for a run that fails only after a later occurrence was claimed or queued (one that was skipped doesn't count, since it ran nothing). A retry still waiting when the next occurrence comes due is `skipped` with `retry_superseded`, whether that occurrence starts, is itself skipped or is queued, and whatever `max_retries` is by then; so is one still waiting when a queued occurrence starts. Under `skip`, the occurrence that takes a retry's place can itself be skipped, when a Run now or the continued session keeps the automation busy by then; the occurrence that failed is then not run again. Pausing the automation skips a waiting retry at once, with `task_paused`, and lowering `max_retries` below the retry's number skips it with `retry_cancelled`, so setting `max_retries` to 0 cancels a waiting retry. Resuming the automation, or raising `max_retries` again, doesn't bring it back. A retry is dated after the run it retries, so it shows above that run in the run history, and that run's failure is not the automation's latest run while its retry waits or runs. The failure mark in the list and the Inbox item follow the latest run, so they wait until the retries run out, or until a waiting retry is dropped because the automation was paused or its retries were turned off. Retries run on a one-time automation's last occurrence too. Trigger automations poll again within minutes, so they get no retries unless a create or update asks for some, and the dialog doesn't offer any for them.
  
 diff --git a/omnigent/db/db_models.py b/omnigent/db/db_models.py
-index 0e6777c736ba817074095fa8ad4466b8f6a2a7a7..49d43b11a678f2a56c6a75259d1c38d178a28349 100644
+index 0d71c9973ade5399c594642b116e258151df049d..058e4f1ed750218acfda628e776f16e594272b8e 100644
 --- a/omnigent/db/db_models.py
 +++ b/omnigent/db/db_models.py
-@@ -2175,9 +2175,6 @@ class SqlScheduledTask(OmnigentBase):
+@@ -2195,9 +2195,6 @@ class SqlScheduledTask(OmnigentBase):
          creator. ``None`` when no team owns it.
      :param notifications: Whether the sessions the task's runs start notify its
          owner; ``False`` starts them muted. Defaults to ``True``.
@@ -66,10 +66,10 @@ index 0e6777c736ba817074095fa8ad4466b8f6a2a7a7..49d43b11a678f2a56c6a75259d1c38d1
      :param max_retries: How many times a run whose startup failed is started
          again. Defaults to ``0``, which never retries.
      :param overlap_mode: What a due occurrence does while the task's previous
-@@ -2232,9 +2229,6 @@ class SqlScheduledTask(OmnigentBase):
-     # Per-firing cost budget in USD. When set, the fire path attaches a
-     # cost_budget policy to each spawned session. NULL = no per-firing cap.
-     max_cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+@@ -2262,9 +2259,6 @@ class SqlScheduledTask(OmnigentBase):
+         ),
+         nullable=True,
+     )
 -    # Claude Code auto-compact window, in tokens, for every Claude session the
 -    # task starts or continues. NULL keeps Claude Code's own window.
 -    compact_window_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -78,14 +78,14 @@ index 0e6777c736ba817074095fa8ad4466b8f6a2a7a7..49d43b11a678f2a56c6a75259d1c38d1
      # time (mirrors session-create's git.base_branch input). None when unset.
 diff --git a/omnigent/db/migrations/versions/93ed3cb727b5_add_scheduled_task_compact_window.py b/omnigent/db/migrations/versions/93ed3cb727b5_add_scheduled_task_compact_window.py
 deleted file mode 100644
-index 60ca136d5da360c41985ccf7a0d64144be08e6e6..0000000000000000000000000000000000000000
+index 2082bd77c0f44c6b47e361cece741c695bc93eca..0000000000000000000000000000000000000000
 --- a/omnigent/db/migrations/versions/93ed3cb727b5_add_scheduled_task_compact_window.py
 +++ /dev/null
 @@ -1,39 +0,0 @@
 -"""Add a Claude Code auto-compact window to scheduled tasks.
 -
 -Revision ID: 93ed3cb727b5
--Revises: b06f7f99c355
+-Revises: 3fd1939f09ed
 -
 -``scheduled_tasks.compact_window_tokens`` is the context size, in tokens, at
 -which Claude Code compacts automatically in the Claude sessions a task starts
@@ -95,7 +95,7 @@ index 60ca136d5da360c41985ccf7a0d64144be08e6e6..00000000000000000000000000000000
 -Additive and unused by earlier releases, so this schema can ship before the
 -application code that reads it. An older server that starts after the
 -migration refuses the database revision it doesn't know. For rollback, stop
--every server that has this migration, downgrade to ``b06f7f99c355`` with one
+-every server that has this migration, downgrade to ``3fd1939f09ed`` with one
 -of their builds, then start the older release. The downgrade drops the column
 -and every saved window with it.
 -"""
@@ -106,7 +106,7 @@ index 60ca136d5da360c41985ccf7a0d64144be08e6e6..00000000000000000000000000000000
 -from alembic import op
 -
 -revision: str = "93ed3cb727b5"
--down_revision: str | None = "b06f7f99c355"
+-down_revision: str | None = "3fd1939f09ed"
 -branch_labels: tuple[str, ...] | None = None
 -depends_on: tuple[str, ...] | None = None
 -
@@ -355,12 +355,12 @@ index 0000000000000000000000000000000000000000..442946686f09de78de3941a811978516
 +        return
 +    save_compact_window(session, row, None)
 diff --git a/omnigent/stores/scheduled_task_store/sqlalchemy_store.py b/omnigent/stores/scheduled_task_store/sqlalchemy_store.py
-index b917bcf32a6edb14542f82390737c8590e6de921..71499e23fbeddd70ee26b5c86459bd9d66e6a75f 100644
+index 8153f815169dbae0b5d596e99fc5f63ccd5720ce..20c8a96a0fd04cf6b6a4794b0a6ec36ee40dc3ec 100644
 --- a/omnigent/stores/scheduled_task_store/sqlalchemy_store.py
 +++ b/omnigent/stores/scheduled_task_store/sqlalchemy_store.py
-@@ -121,6 +121,13 @@ from omnigent.stores.scheduled_task_store import (
-     decode_mcp_services,
+@@ -125,6 +125,13 @@ from omnigent.stores.scheduled_task_store import (
      encode_mcp_services,
+     encode_task_policies,
  )
 +from omnigent.stores.scheduled_task_store.compact_windows import (
 +    compact_window_of,
@@ -372,7 +372,7 @@ index b917bcf32a6edb14542f82390737c8590e6de921..71499e23fbeddd70ee26b5c86459bd9d
  from omnigent.stores.scheduled_task_store.dispatch import (
      DeletedTaskCursor,
      DispatchCursor,
-@@ -1133,6 +1140,7 @@ def _purge_finished_deleted_task(
+@@ -1139,6 +1146,7 @@ def _purge_finished_deleted_task(
          .with_for_update()
      )
      if remaining is None:
@@ -380,16 +380,16 @@ index b917bcf32a6edb14542f82390737c8590e6de921..71499e23fbeddd70ee26b5c86459bd9d
          session.delete(task)
  
  
-@@ -1206,7 +1214,7 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
-         permission_mode=row.permission_mode,
+@@ -1213,7 +1221,7 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
          mcp_services=decode_mcp_services(row.mcp_services),
          max_cost_usd=row.max_cost_usd,
+         policies=decode_task_policies(row.policies),
 -        compact_window_tokens=row.compact_window_tokens,
 +        compact_window_tokens=compact_window_of(row),
          notifications=row.notifications,
          max_retries=row.max_retries,
          overlap_mode=decode_scheduled_task_overlap_mode(row.overlap_mode),
-@@ -1319,6 +1327,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+@@ -1326,6 +1334,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
              query_name_prefix="omnigent.scheduled_task_store",
              immediate=True,
          )
@@ -397,15 +397,15 @@ index b917bcf32a6edb14542f82390737c8590e6de921..71499e23fbeddd70ee26b5c86459bd9d
  
      # ── Scheduled tasks ──────────────────────────────────────────
  
-@@ -1402,7 +1411,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
-                 permission_mode=permission_mode,
+@@ -1411,7 +1420,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                  mcp_services=encode_mcp_services(mcp_services),
                  max_cost_usd=max_cost_usd,
+                 policies=encode_task_policies(policies),
 -                compact_window_tokens=compact_window_tokens,
                  notifications=notifications,
                  max_retries=max_retries,
                  overlap_mode=encode_scheduled_task_overlap_mode(overlap_mode),
-@@ -1435,6 +1443,10 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+@@ -1444,6 +1452,10 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                      raise ScheduledTaskFirstRunMismatchError(first_run_at, row.next_run_at)
              session.add(row)
              session.flush()
@@ -416,10 +416,27 @@ index b917bcf32a6edb14542f82390737c8590e6de921..71499e23fbeddd70ee26b5c86459bd9d
              return _to_entity(row)
  
          return run_write_transaction(self._session_immediate, "insert_task", write)
-@@ -1540,13 +1552,14 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
-         if after is not None:
-             stmt = stmt.where(SqlScheduledTask.id > after)
-         stmt = stmt.order_by(asc(SqlScheduledTask.id)).limit(limit + 1)
+@@ -1532,11 +1544,13 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+             # Only MySQL serves the key order under ``IS NULL`` without the null column.
+             order = (SqlScheduledTask.user_id, *order)
+         stmt = stmt.order_by(*order).limit(limit)
++        deleted = encode_scheduled_task_state("deleted")
+         with self._session("list_owner_tasks_page") as session:
+             rows = session.execute(stmt).scalars().all()
+-        cursor = (rows[-1].created_at, rows[-1].id) if len(rows) == limit else None
+-        deleted = encode_scheduled_task_state("deleted")
+-        return [_to_entity(row) for row in rows if row.state != deleted], cursor, len(rows)
++            cursor = (rows[-1].created_at, rows[-1].id) if len(rows) == limit else None
++            # Read inside the session, which the side store's windows need.
++            tasks = [_to_entity(row) for row in rows if row.state != deleted]
++        return tasks, cursor, len(rows)
+ 
+     def list_for_agent(
+         self, agent_id: str, *, after: str | None = None, limit: int = 100
+@@ -1556,13 +1570,14 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+             # The primary key also walks the workspace by id, past other agents' tasks.
+             .with_hint(SqlScheduledTask, "FORCE INDEX (ix_scheduled_tasks_agent)", "mysql")
+         )
 +        deleted = encode_scheduled_task_state("deleted")
          with self._session("list_tasks_for_agent") as session:
              rows = session.execute(stmt).scalars().all()
@@ -434,12 +451,12 @@ index b917bcf32a6edb14542f82390737c8590e6de921..71499e23fbeddd70ee26b5c86459bd9d
 +            # limit + 1 rows. Read inside the session, which the side store's windows need.
 +            return [_to_entity(row) for row in page if row.state != deleted], cursor
  
-     def list_active(self) -> builtins.list[ScheduledTask]:
-         """List active scheduled tasks ordered by ``created_at ASC, id ASC``."""
-@@ -1753,11 +1766,10 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
-             if max_cost_usd is not _UNSET and row.max_cost_usd != max_cost_usd:
-                 row.max_cost_usd = max_cost_usd
-                 changed = True
+     def list_active_all_workspaces(self) -> builtins.list[ScheduledTask]:
+         """List active scheduled tasks across every workspace for scheduler boot.
+@@ -1761,11 +1776,10 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+                 if row.policies != encoded_policies:
+                     row.policies = encoded_policies
+                     changed = True
 -            if (
 -                compact_window_tokens is not _UNSET
 -                and row.compact_window_tokens != compact_window_tokens
@@ -451,28 +468,28 @@ index b917bcf32a6edb14542f82390737c8590e6de921..71499e23fbeddd70ee26b5c86459bd9d
                  changed = True
              if notifications is not None and row.notifications != notifications:
                  row.notifications = notifications
-@@ -2068,6 +2080,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
+@@ -2078,6 +2092,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                      .limit(1)
                  )
                  if remaining is None:
 +                    forget_compact_window(session, task)
                      session.delete(task)
-                 return None
+                 return None, remaining is None
              cursor = (runs[-1].scheduled_at, runs[-1].id)
 diff --git a/tests/db/test_migration_scheduled_tasks.py b/tests/db/test_migration_scheduled_tasks.py
-index d3a1594106941681c31ff080faa83fbc124550b2..2521aadbf6ec7b23b77225b5b21e898ad95ee78a 100644
+index 14c0c7358ece9c3fcd1f890c259993f5a56ee75b..659028b6d7fe61287a222a4033cb2f6096ef96e8 100644
 --- a/tests/db/test_migration_scheduled_tasks.py
 +++ b/tests/db/test_migration_scheduled_tasks.py
-@@ -70,8 +70,6 @@ _WORKFLOW_ID_REVISION = "47d3e8fc3e25"
- _NOTIFICATIONS_REVISION = "8e1a06fad781"
- _OWNER_TEAM_PREVIOUS = "oe1a2b3c4d5f"
+@@ -74,8 +74,6 @@ _OWNER_TEAM_PREVIOUS = "oe1a2b3c4d5f"
  _OWNER_TEAM_REVISION = "0bd57760efae"
--_COMPACT_WINDOW_PREVIOUS = "b06f7f99c355"
+ _POLICIES_PREVIOUS = "b06f7f99c355"
+ _POLICIES_REVISION = "c41f7a92d5b6"
+-_COMPACT_WINDOW_PREVIOUS = "3fd1939f09ed"
 -_COMPACT_WINDOW_REVISION = "93ed3cb727b5"
  _SCHEMA_PATHS = [
      "migration",
      "metadata",
-@@ -133,7 +131,6 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
+@@ -138,7 +136,6 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
      assert columns["notifications"]["nullable"] is False
      for name in ("max_retries", "overlap_mode"):
          assert columns[name]["nullable"] is False
@@ -480,15 +497,15 @@ index d3a1594106941681c31ff080faa83fbc124550b2..2521aadbf6ec7b23b77225b5b21e898a
      cols = set(columns)
      assert cols == {
          "workspace_id",
-@@ -149,7 +146,6 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
-         "permission_mode",
+@@ -155,7 +152,6 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
          "mcp_services",
          "max_cost_usd",
+         "policies",
 -        "compact_window_tokens",
          "workspace",
          "base_branch",
          "execution_target",
-@@ -1368,38 +1364,6 @@ def test_scheduled_task_shares_downgrade_and_reupgrade(tmp_path: Path) -> None:
+@@ -1447,38 +1443,6 @@ def test_scheduled_task_shares_downgrade_and_reupgrade(tmp_path: Path) -> None:
      clear_engine_cache()
  
  
@@ -528,10 +545,10 @@ index d3a1594106941681c31ff080faa83fbc124550b2..2521aadbf6ec7b23b77225b5b21e898a
      config = _build_alembic_config("postgresql://")
      config.output_buffer = StringIO()
 diff --git a/tests/server/integration/test_scheduled_tasks_routes.py b/tests/server/integration/test_scheduled_tasks_routes.py
-index d822d774f4953618c8e12eb614340f38f109e661..c6114a25e77cd899fb3e663b87cf0a1d12e4f8d4 100644
+index ae59c8ac90cfd62c664c7814c18ceb7b24e2edae..7b0f570196d304dca57cf7714791803a6e0d2fd1 100644
 --- a/tests/server/integration/test_scheduled_tasks_routes.py
 +++ b/tests/server/integration/test_scheduled_tasks_routes.py
-@@ -2860,6 +2860,30 @@ async def test_compact_window_is_saved_changed_and_cleared(
+@@ -4235,6 +4235,30 @@ async def test_compact_window_is_saved_changed_and_cleared(
      assert got.json()["compact_window_tokens"] is None
  
  
@@ -563,42 +580,42 @@ index d822d774f4953618c8e12eb614340f38f109e661..c6114a25e77cd899fb3e663b87cf0a1d
      auth_client: httpx.AsyncClient, db_uri: str
  ) -> None:
 diff --git a/tests/server/test_factory_beta_slack_link.py b/tests/server/test_factory_beta_slack_link.py
-index 0a85ca0e4d48384185502a798bd65379b7090195..1dbf45a38e32e9cfc90c8a6e79c1a2a0f741e824 100644
+index 7d442a7ad451bbc9346eebb2371398e373d40e42..c746c8ce2c1beec24d38c8ec4923473f12fd6c55 100644
 --- a/tests/server/test_factory_beta_slack_link.py
 +++ b/tests/server/test_factory_beta_slack_link.py
-@@ -1536,8 +1536,9 @@ async def test_a_connected_repair_carries_the_checkpoint_into_the_first_prompt(
+@@ -1916,8 +1916,9 @@ async def test_a_connected_repair_carries_the_checkpoint_into_the_first_prompt(
      assert stored() == checked
  
  
 -# Queries one bound connected poll runs, excluding connection PRAGMAs.
--BOUND_CONNECTED_POLL_STATEMENTS = 47
+-BOUND_CONNECTED_POLL_STATEMENTS = 45
 +# Queries one bound connected poll runs, excluding connection PRAGMAs. Three read the
 +# task's compaction window from its side store, one per store call that loads the task.
-+BOUND_CONNECTED_POLL_STATEMENTS = 50
++BOUND_CONNECTED_POLL_STATEMENTS = 48
  
  
  # Guards the connected-host poll's cost; a reviewer would miss an added per-poll read because
 diff --git a/tests/stores/test_scheduled_task_store.py b/tests/stores/test_scheduled_task_store.py
-index 4e9c496d7c36c9abdb487fbb288b90edb805d571..3ea1cc4cd9b4abea9021d7bfec1942527509ec34 100644
+index dac32e04759959d4ab5fd11f602a9d2bacec9a5c..c58a7d66d062056abd3f2349dc54c859d46b1b03 100644
 --- a/tests/stores/test_scheduled_task_store.py
 +++ b/tests/stores/test_scheduled_task_store.py
-@@ -12,6 +12,7 @@ import threading
- import uuid
- from collections.abc import Callable
+@@ -15,6 +15,7 @@ import uuid
+ from collections.abc import Callable, Iterator
+ from contextlib import contextmanager
  from datetime import UTC, datetime
 +from pathlib import Path
  from typing import Any
  
  import pytest
-@@ -19,6 +20,7 @@ from sqlalchemy import create_engine, make_url
+@@ -23,6 +24,7 @@ from sqlalchemy import create_engine, make_url
  from sqlalchemy.orm import Session
  
  from omnigent.db.db_models import current_workspace_id, workspace_scope
 +from omnigent.entities import ScheduledTask
+ from omnigent.entities.scheduled_task import ScheduledTaskPolicy
  from omnigent.errors import ErrorCode, OmnigentError
- from omnigent.server.scheduled.schedule import next_scheduled_time, timer_rule
- from omnigent.stores.scheduled_task_store import ScheduledTaskStore
-@@ -4875,7 +4877,8 @@ def test_listing_one_kind_reads_only_its_rows_through_the_kind_index(
+ from omnigent.server.scheduled.schedule import (
+@@ -5163,7 +5165,8 @@ def test_listing_one_kind_reads_only_its_rows_through_the_kind_index(
      queries = []
  
      def capture(conn, cursor, statement, parameters, context, executemany):
@@ -608,7 +625,7 @@ index 4e9c496d7c36c9abdb487fbb288b90edb805d571..3ea1cc4cd9b4abea9021d7bfec194252
              queries.append((statement, parameters))
  
      event.listen(store._engine, "before_cursor_execute", capture)
-@@ -5020,3 +5023,209 @@ def test_a_full_page_of_stale_running_runs_is_busy_once_then_cleared(
+@@ -5308,3 +5311,211 @@ def test_a_full_page_of_stale_running_runs_is_busy_once_then_cleared(
          )
      assert store.get_in_flight_run_for_conversation(conversation_id, running_since=1000)
      assert store.get_in_flight_run_for_conversation(conversation_id, running_since=1000) is None
@@ -635,6 +652,8 @@ index 4e9c496d7c36c9abdb487fbb288b90edb805d571..3ea1cc4cd9b4abea9021d7bfec194252
 +    assert [task.compact_window_tokens for task in second.list(owner_user_id="u")] == [250_000]
 +    by_agent, _ = second.list_for_agent(created.agent_id)
 +    assert [task.compact_window_tokens for task in by_agent] == [250_000]
++    owned, _, _ = second.list_owner_page("u")
++    assert [task.compact_window_tokens for task in owned] == [250_000]
 +    columns = {column["name"] for column in inspect(first._engine).get_columns("scheduled_tasks")}
 +    assert "compact_window_tokens" not in columns
 +

@@ -1,7 +1,7 @@
 # transcript-chat-mode
 
 Needs: transcript-follow
-Covers: ee04dbc5d9016f91
+Covers: 3e8c7d1e115c0676
 
 Scrolled up in a transcript, you keep your place while history pages land
 above you, the header above the rows changes (the history indicator, the
@@ -18,6 +18,7 @@ manual prepend hold and the list-offset compensation are gone.
 - The virtualizer runs with `anchorTo: "end"`, `scrollMargin: 0` and the header block measured into `paddingStart` (committed with `flushSync` from its ResizeObserver).
 - The size predicate is set once. It moves the scroll position for a first measure above the fold, a row that mounted again with a stale size, a row entirely above the fold (both scroll directions), the row a page renamed (by its bottom edge, unless the row the library anchors on, at or above the view's top, is an undelivered copy), and a row crossing the top while a later row fits in the view; never for rows below the reader.
 - Rows render in flow after the header with `marginTop: first.start - paddingStart`; the wrapper's bottom padding is the rest of the total size.
+- Two rows are mounted past the view (`overscan: 2`, as upstream), so a jump of many unmeasured rows in one frame settles a frame later than it did with six.
 - `followOnAppend` stays off: an appended row is pinned from a layout effect that reads the follow gate at commit, so a reader who leaves between the render and the commit is not pulled back.
 - The view snapshot is taken in layout offsets (`scrollOffset`); it is "at bottom" when the controller follows. A bottom restore follows once, then pins only through the live gate, and saves the view when it ends; a middle restore stops on any reader input, the app scrollbar's drag and message navigation.
 - The library retries an end pin the browser clamped once the range grows, also after the reader took over, and its `cancelScroll()` keeps that retry: the adapter drops it (a private field) when the gate closes and on cancel, until the library does.

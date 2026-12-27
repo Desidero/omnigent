@@ -27,18 +27,18 @@ Signed-off-by: Desidero <desidero@gmail.com>
 ---
  omnigent/server/API.md                        |  35 ++++
  omnigent/server/routes/_errors.py             |  13 ++
- .../server/routes/sessions/routes_items.py    | 120 ++++++++++++-
+ .../server/routes/sessions/routes_items.py    | 115 ++++++++++++-
  openapi.json                                  |  66 +++++++
  .../integration/test_sessions_endpoints.py    | 162 ++++++++++++++++++
  .../routes/test_session_items_preview.py      |  34 ++++
- 6 files changed, 428 insertions(+), 2 deletions(-)
+ 6 files changed, 424 insertions(+), 1 deletion(-)
  create mode 100644 tests/server/routes/test_session_items_preview.py
 
 diff --git a/omnigent/server/API.md b/omnigent/server/API.md
-index b281c039153a11e5a9bbeeb852c20b8ab7ce9bc5..a2cbeb4a79e8ef5d7d81ec2b7eb7dd685a96f51e 100644
+index 1a95dd5eb9b927405d0d5ef67dcdc6888fa70a7c..2eb4f802faf3aa9d4786f711d69c2b93f8c3c9d6 100644
 --- a/omnigent/server/API.md
 +++ b/omnigent/server/API.md
-@@ -857,6 +857,41 @@ snapshot does not start a detached usage worker.
+@@ -864,6 +864,41 @@ snapshot does not start a detached usage worker.
  Older servers omit `usage_included` and ignore `include_usage`; their snapshot
  already includes usage, so clients should not issue the separate request.
  
@@ -112,7 +112,7 @@ index 51a134f0f91e96a052d39bbc63de752953c57208..5b1e89b9b859327eacab5c74322abfee
      400: {
          "model": ErrorResponse,
 diff --git a/omnigent/server/routes/sessions/routes_items.py b/omnigent/server/routes/sessions/routes_items.py
-index 25b74311a46fc6a9935e38f2d958d0ee19eab1cd..79e34a38b5eba4211df4b64f08527bc639324c3b 100644
+index 277f24cecd811364ef7e7e6d4304ab8d71bcf1bd..811165161c04fe88dede35e7e62473852d2b82b2 100644
 --- a/omnigent/server/routes/sessions/routes_items.py
 +++ b/omnigent/server/routes/sessions/routes_items.py
 @@ -5,6 +5,7 @@ from __future__ import annotations
@@ -123,7 +123,7 @@ index 25b74311a46fc6a9935e38f2d958d0ee19eab1cd..79e34a38b5eba4211df4b64f08527bc6
  
  from fastapi import (
      APIRouter,
-@@ -54,7 +55,9 @@ from omnigent.server.routes._auth_helpers import (
+@@ -56,7 +57,9 @@ from omnigent.server.routes._auth_helpers import (
  from omnigent.server.routes._errors import (
      STALE_CURSOR_RESPONSE,
  )
@@ -133,7 +133,7 @@ index 25b74311a46fc6a9935e38f2d958d0ee19eab1cd..79e34a38b5eba4211df4b64f08527bc6
  from omnigent.server.routes._json_response import json_model_response
  from omnigent.server.routes._sessions.common import (
      _session_status_cache,
-@@ -71,12 +74,17 @@ from omnigent.server.schemas import (
+@@ -73,12 +76,14 @@ from omnigent.server.schemas import (
      AgentCostList,
      ChildSessionList,
      PaginatedList,
@@ -143,16 +143,12 @@ index 25b74311a46fc6a9935e38f2d958d0ee19eab1cd..79e34a38b5eba4211df4b64f08527bc6
      SideChatSummary,
  )
  from omnigent.stores import AgentStore, ConversationStore
--from omnigent.stores.conversation_store import SPAWN_TREE_READ_CAP, runner_seen_is_fresh
-+from omnigent.stores.conversation_store import (
+ from omnigent.stores.conversation_store import (
 +    PENDING_INPUT_RESPONSE_ID,
-+    SPAWN_TREE_READ_CAP,
-+    runner_seen_is_fresh,
-+)
- from omnigent.stores.permission_store import PermissionStore
- 
- # ``?descendants=true`` depth: the default matches the CLI tree and the web
-@@ -105,6 +113,41 @@ def _is_settle_candidate(conv: Conversation) -> bool:
+     SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
+     SPAWN_TREE_READ_CAP,
+     runner_seen_is_fresh,
+@@ -112,6 +117,41 @@ def _is_settle_candidate(conv: Conversation) -> bool:
      )
  
  
@@ -194,7 +190,7 @@ index 25b74311a46fc6a9935e38f2d958d0ee19eab1cd..79e34a38b5eba4211df4b64f08527bc6
  def register_items_routes(
      router: APIRouter,
      *,
-@@ -117,6 +160,32 @@ def register_items_routes(
+@@ -124,6 +164,32 @@ def register_items_routes(
  ) -> None:
      """Register the items routes on router."""
  
@@ -227,7 +223,7 @@ index 25b74311a46fc6a9935e38f2d958d0ee19eab1cd..79e34a38b5eba4211df4b64f08527bc6
      async def _may_settle_children(
          user_id: str | None, parent: Conversation, displayed_level: int | None
      ) -> bool:
-@@ -187,7 +256,7 @@ def register_items_routes(
+@@ -190,7 +256,7 @@ def register_items_routes(
              may_settle=lambda _conv: True,
          )
  
@@ -236,7 +232,7 @@ index 25b74311a46fc6a9935e38f2d958d0ee19eab1cd..79e34a38b5eba4211df4b64f08527bc6
          "/sessions/{session_id}/items",
          response_model=None,
          responses={200: {"model": SessionItemList}, **STALE_CURSOR_RESPONSE},
-@@ -199,6 +268,7 @@ def register_items_routes(
+@@ -202,6 +268,7 @@ def register_items_routes(
          after: str | None = Query(default=None),
          before: str | None = Query(default=None),
          order: str = Query(default="asc", pattern="^(asc|desc)$"),
@@ -244,7 +240,7 @@ index 25b74311a46fc6a9935e38f2d958d0ee19eab1cd..79e34a38b5eba4211df4b64f08527bc6
          type: str | None = Query(default=None, pattern=_ITEM_TYPE_PATTERN),
      ) -> Response:
          """
-@@ -217,6 +287,14 @@ def register_items_routes(
+@@ -220,6 +287,14 @@ def register_items_routes(
          :param before: Cursor — return items before this item ID.
          :param order: Sort order, ``"asc"`` (chronological,
              default) or ``"desc"``.
@@ -259,16 +255,16 @@ index 25b74311a46fc6a9935e38f2d958d0ee19eab1cd..79e34a38b5eba4211df4b64f08527bc6
          :param type: Only items of this type, e.g. ``"message"``; ``None``
              lists every type. An unknown type is a 422.
          :returns: A page of flattened conversation items, documented as
-@@ -272,6 +350,8 @@ def register_items_routes(
+@@ -275,6 +350,8 @@ def register_items_routes(
                      rendered = runner_message_content(content, item.get("created_by"), harness)
                      if rendered != content:
                          item["agent_content"] = rendered
 +        if tool_output == "preview":
 +            data = [project_tool_output_preview(item) for item in data]
-         # Serialize in pydantic's core: returned as a model, a response_model=None
-         # route runs FastAPI's jsonable_encoder, a Python walk of every node on the
-         # event loop. by_alias matches jsonable_encoder's field names.
-@@ -285,6 +365,40 @@ def register_items_routes(
+         payload = PaginatedList(
+             data=data,
+             first_id=page.first_id,
+@@ -288,6 +365,40 @@ def register_items_routes(
              media_type="application/json",
          )
  
@@ -309,17 +305,17 @@ index 25b74311a46fc6a9935e38f2d958d0ee19eab1cd..79e34a38b5eba4211df4b64f08527bc6
      # ── GET /sessions/{session_id}/agent_costs ───────────────────
  
      @router.get(
-@@ -649,3 +763,5 @@ def register_items_routes(
+@@ -655,3 +766,5 @@ def register_items_routes(
              last_id=ids[-1] if ids else None,
              has_more=has_more,
          )
 +
 +    router.include_router(item_read_router)
 diff --git a/openapi.json b/openapi.json
-index c70505b3c5fe30a8eb1262c42f277de1e11de64c..0e3a86e84f27124483d26ba11b2cd8344d7436ff 100644
+index b3e9a3356aa195fd13b6b3a7619bc521f148a28d..caa5ec12cde386de5ec40c59e9fe1f50a4164304 100644
 --- a/openapi.json
 +++ b/openapi.json
-@@ -26414,6 +26414,18 @@
+@@ -26983,6 +26983,18 @@
                "type": "string"
              }
            },
@@ -338,7 +334,7 @@ index c70505b3c5fe30a8eb1262c42f277de1e11de64c..0e3a86e84f27124483d26ba11b2cd834
            {
              "description": "Only items of this type, e.g. `\"message\"`; `None` lists every type. An unknown type is a 422.",
              "in": "query",
-@@ -26471,6 +26483,60 @@
+@@ -27040,6 +27052,60 @@
          ]
        }
      },
@@ -400,7 +396,7 @@ index c70505b3c5fe30a8eb1262c42f277de1e11de64c..0e3a86e84f27124483d26ba11b2cd834
        "get": {
          "description": "One page of the session's journal by position; requires read access.\n\n`after` continues in the sort order and `before` goes against it,\nboth taking entry IDs, as for conversation items.",
 diff --git a/tests/server/integration/test_sessions_endpoints.py b/tests/server/integration/test_sessions_endpoints.py
-index 820e71eced44b27b898f9e043db6d4038249b160..c6342fe287ad4f833880b7b6fc9f2338b7e56568 100644
+index d0c798064c53af38129a6c3deb0f54240f82359b..60961fa39b0980907d436b9442478c492e7116ae 100644
 --- a/tests/server/integration/test_sessions_endpoints.py
 +++ b/tests/server/integration/test_sessions_endpoints.py
 @@ -33,6 +33,7 @@ from omnigent.entities import (
@@ -411,11 +407,12 @@ index 820e71eced44b27b898f9e043db6d4038249b160..c6342fe287ad4f833880b7b6fc9f2338
      MessageData,
      NewConversationItem,
  )
-@@ -52,9 +53,11 @@ from omnigent.server.routes._sessions.helpers import (
+@@ -52,10 +53,12 @@ from omnigent.server.routes._sessions.helpers import (
      _NativeTerminalEnsureOutcome,
      _RunnerForwardResult,
  )
 +from omnigent.server.routes.sessions.routes_items import TOOL_OUTPUT_PREVIEW_CHARS
+ from omnigent.server.schemas import PaginatedList
  from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
  from omnigent.session_recovery import SessionRecovery
  from omnigent.spec.types import SkillSpec
@@ -423,7 +420,7 @@ index 820e71eced44b27b898f9e043db6d4038249b160..c6342fe287ad4f833880b7b6fc9f2338
  from omnigent.stores.conversation_store.sqlalchemy_store import (
      SqlAlchemyConversationStore,
  )
-@@ -5441,6 +5444,165 @@ async def test_list_session_items_round_trips_unicode_floats_nested_keys_and_ali
+@@ -5501,6 +5504,165 @@ async def test_list_session_items_round_trips_unicode_floats_nested_keys_and_ali
      assert page["first_id"] == page["data"][0]["id"]
  
  

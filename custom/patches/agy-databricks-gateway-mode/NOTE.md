@@ -1,18 +1,18 @@
 # agy-databricks-gateway-mode
 
 Needs: none
-Covers: 2aeb126f881b2a90
+Covers: 3c88a606536691d8
 
 Native agy (`omni agy`, antigravity-native) with a Databricks profile as the
 Gemini default offers Auto mode, so safe commands run without asking. agy used
 to reach the local Databricks adapter in its Gemini API-key mode, which has no
 Auto mode: every tool call, even `echo`, needed approval. It now runs in agy's
-enterprise gateway mode against the same adapter: the adapter takes its
-session key as `Authorization: Bearer`, the launch sets `AGY_LLM_GATEWAY_URL`,
-`_API_KEY`, `_MODELS` (the discovered Gemini model services in agy's spelling)
-and `_TIER_PRO` / `_FLASH` / `_FLASH_LITE` (served models, so Auto mode's
-reviewer runs on a model agy knows), and the session's `settings.json` no
-longer selects `modelProvider: "gemini"`. Other agy setups are unchanged.
+enterprise gateway mode only: on top of upstream's gateway variables
+([upstream #17810](https://github.com/omnigent-ai/omnigent/pull/17810)), the
+launch lists the served models newest first, sets `AGY_LLM_GATEWAY_TIER_PRO` /
+`_FLASH` / `_FLASH_LITE` (served models, so Auto mode's reviewer runs on a
+model agy knows), passes no Gemini API key, and the session's `settings.json`
+no longer selects `modelProvider: "gemini"`. Other agy setups are unchanged.
 
 - **Turn on:** on by default for a `kind: databricks`, `native_gemini: true`
   provider that is the Gemini default; start a new session.
@@ -25,7 +25,7 @@ longer selects `modelProvider: "gemini"`. Other agy setups are unchanged.
 
 - A Databricks-backed agy child gets `AGY_LLM_GATEWAY_URL` (the local adapter) and `AGY_LLM_GATEWAY_API_KEY` (its session key), and no `GEMINI_API_KEY`, `GOOGLE_GEMINI_BASE_URL`, ambient `AGY_LLM_GATEWAY_*` or `DATABRICKS_*` variables.
 - The adapter accepts the session key as `x-goog-api-key` or `Authorization: Bearer`, and nothing else; it never forwards that key upstream.
-- `AGY_LLM_GATEWAY_MODELS` lists each served Gemini model once, in agy's spelling, newest first; every listed name routes back to exactly one served model, and ambiguous spellings are left out.
+- `AGY_LLM_GATEWAY_MODELS` lists each served Gemini model once, in agy's spelling, newest first; every listed name routes back to exactly one served model, and image models and ambiguous spellings are left out. Names agy knows only with a `-preview` suffix carry it.
 - Each tier names the newest served model of its kind, else the nearest kind, else the newest model.
 - A Databricks launch never writes `modelProvider: "gemini"`, even with an ambient `GEMINI_API_KEY`, and removes one left by an earlier launch.
 - Gemini key, external gateway, legacy-key, ambient-key and OAuth launches get the same environment and settings as before.

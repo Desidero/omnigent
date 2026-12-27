@@ -32,7 +32,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  web/src/lib/itemsToBlocks.test.ts           |  40 ++++++
  web/src/lib/itemsToBlocks.ts                |  21 +++-
  web/src/lib/renderItems.test.ts             |  42 ++++++-
- web/src/lib/renderItems.ts                  |  19 ++-
+ web/src/lib/renderItems.ts                  |   9 ++
  web/src/lib/sessionsApi.test.ts             | 133 ++++++++++++++++++++
  web/src/lib/sessionsApi.ts                  |  89 ++++++++++++-
  web/src/store/chatStore.navigation.test.ts  |  72 +++++++++++
@@ -40,14 +40,14 @@ Signed-off-by: Desidero <desidero@gmail.com>
  web/src/store/chatStore.ts                  |  58 ++++++++-
  web/src/store/conversationSnapshot.test.ts  |   2 +-
  web/src/store/conversationSnapshot.ts       |  14 ++-
- 16 files changed, 677 insertions(+), 16 deletions(-)
+ 16 files changed, 668 insertions(+), 15 deletions(-)
 
 diff --git a/web/src/components/blocks/BlockRenderer.tsx b/web/src/components/blocks/BlockRenderer.tsx
-index bdd5612f078e57cf88fd075bc811c73aa8d6ebae..fbd028e8340b2d322df58eb88b023167fad8cb0a 100644
+index d3fd72f41d032ae428216387405864608f0d3159..5084c6732b13fd282bb79ba12c00fa97c34356e5 100644
 --- a/web/src/components/blocks/BlockRenderer.tsx
 +++ b/web/src/components/blocks/BlockRenderer.tsx
-@@ -983,6 +983,8 @@ function renderItem(
-           state={item.state}
+@@ -990,6 +990,8 @@ function renderItem(
+           explicitlyCancelled={item.explicitlyCancelled}
            startedAt={item.startedAt}
            duration={item.duration}
 +          resultItemId={item.resultItemId}
@@ -56,7 +56,7 @@ index bdd5612f078e57cf88fd075bc811c73aa8d6ebae..fbd028e8340b2d322df58eb88b023167
        );
      }
 diff --git a/web/src/components/blocks/ToolCard.test.ts b/web/src/components/blocks/ToolCard.test.ts
-index 359b2ee5e212f68f6b8c3f6049364da1ba6950b2..b851de4bd356d30029ef9188ec7b80294d4c2469 100644
+index e113db93d693b377fa40476f896983c0fd9db3ef..5ff24c150df53a91b6e2cd64a650ad7b0e86c5f7 100644
 --- a/web/src/components/blocks/ToolCard.test.ts
 +++ b/web/src/components/blocks/ToolCard.test.ts
 @@ -13,11 +13,14 @@ import {
@@ -175,7 +175,7 @@ index 359b2ee5e212f68f6b8c3f6049364da1ba6950b2..b851de4bd356d30029ef9188ec7b8029
      // WHY: a running tool (input-available, output null) shows the
      // waiting-for-output indicator, not an empty/error panel.
 diff --git a/web/src/components/blocks/ToolCard.tsx b/web/src/components/blocks/ToolCard.tsx
-index 88d029ba32843b528bcac75de66e1717a81172c1..fd4e98cd536e9027753130b32f468a9a3d27c10a 100644
+index 602e77c23fd060c30c856071bc080720f05834bc..3fcbfaf72fcf428681945d8e48ab8217c8638bb5 100644
 --- a/web/src/components/blocks/ToolCard.tsx
 +++ b/web/src/components/blocks/ToolCard.tsx
 @@ -10,7 +10,7 @@ import {
@@ -195,15 +195,15 @@ index 88d029ba32843b528bcac75de66e1717a81172c1..fd4e98cd536e9027753130b32f468a9a
  import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
  import { useTerminalSurfaceColors } from "@/components/theme/useTerminalIsDark";
  import { Badge } from "@/components/ui/badge";
-@@ -52,6 +53,7 @@ import {
- } from "@/lib/toolValue";
- import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
- import { useFileViewer, useWorkspacePaths } from "@/shell/FileViewerContext";
+@@ -61,6 +62,7 @@ import {
+   FilePathContextMenu,
+   useOutputFilePathMenu,
+ } from "@/shell/fileCommands/FilePathContextMenu";
 +import { useChatStore } from "@/store/chatStore";
  import {
    DIFF_TONE_CLASS,
    CodePanel,
-@@ -145,8 +147,17 @@ interface ToolCardProps {
+@@ -155,8 +157,17 @@ interface ToolCardProps {
    startedAt?: number | null;
    /** Completed runtime in seconds. Undefined when historical data lacks timing. */
    duration?: number;
@@ -221,8 +221,8 @@ index 88d029ba32843b528bcac75de66e1717a81172c1..fd4e98cd536e9027753130b32f468a9a
  export function ToolCard({
    name,
    nativeToolType,
-@@ -155,6 +166,8 @@ export function ToolCard({
-   state,
+@@ -166,6 +177,8 @@ export function ToolCard({
+   explicitlyCancelled = false,
    startedAt,
    duration,
 +  resultItemId,
@@ -230,7 +230,7 @@ index 88d029ba32843b528bcac75de66e1717a81172c1..fd4e98cd536e9027753130b32f468a9a
  }: ToolCardProps) {
    const view = toolViewFor(name);
    const call = useMemo<ToolCall>(
-@@ -184,11 +197,35 @@ export function ToolCard({
+@@ -195,12 +208,36 @@ export function ToolCard({
        : (resolveChatFilePath(title.filePath, root, home)?.path ?? null);
    const onBodyClick = openFile && linkPath ? () => openFile(linkPath) : undefined;
  
@@ -249,6 +249,7 @@ index 88d029ba32843b528bcac75de66e1717a81172c1..fd4e98cd536e9027753130b32f468a9a
 +    );
 +  }, [conversationId, loadToolOutput, resultItemId]);
    const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen();
+   const outputPathMenu = useOutputFilePathMenu();
 +  const [open, setOpen] = useState(false);
 +  // Also covers a row that is already open when a reconnect swaps a loaded
 +  // result back to its preview. The store shares one request per item.
@@ -265,9 +266,9 @@ index 88d029ba32843b528bcac75de66e1717a81172c1..fd4e98cd536e9027753130b32f468a9a
 +        setOpen(next);
 +      }}
        className="group not-prose w-full"
+       onContextMenu={outputPathMenu.onContextMenu}
      >
-       <ToolTriggerRow
-@@ -209,12 +246,62 @@ export function ToolCard({
+@@ -223,6 +260,14 @@ export function ToolCard({
            className="mt-1 ml-2 space-y-2 border-l pl-3 py-1 text-sm [&_code]:text-sm [&_pre]:text-sm data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in"
          >
            <DefaultToolBody call={call} duration={displayDuration} view={view} />
@@ -281,7 +282,8 @@ index 88d029ba32843b528bcac75de66e1717a81172c1..fd4e98cd536e9027753130b32f468a9a
 +          )}
          </CollapsibleContent>
        )}
-     </Collapsible>
+       {outputPathMenu.menu}
+@@ -230,6 +275,48 @@ export function ToolCard({
    );
  }
  
@@ -330,8 +332,8 @@ index 88d029ba32843b528bcac75de66e1717a81172c1..fd4e98cd536e9027753130b32f468a9a
  interface ToolCardBodyProps extends ToolBodyProps {
    view: ToolView | undefined;
  }
-@@ -496,6 +583,8 @@ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
-                   state={item.state}
+@@ -519,6 +606,8 @@ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
+                   explicitlyCancelled={item.explicitlyCancelled}
                    startedAt={item.startedAt}
                    duration={item.duration}
 +                  resultItemId={item.resultItemId}
@@ -340,28 +342,29 @@ index 88d029ba32843b528bcac75de66e1717a81172c1..fd4e98cd536e9027753130b32f468a9a
                );
              }
 diff --git a/web/src/lib/blocks.ts b/web/src/lib/blocks.ts
-index 7c73d8b7450427311e185b433c68cae78042e768..3cd29811e2fce8ca5db900539f3a507c7a3535ed 100644
+index ec204aef722f6c12039ceb8a771513e7f7529d96..1369acb82b1fbcf51bb904702d2e5cd34de6f040 100644
 --- a/web/src/lib/blocks.ts
 +++ b/web/src/lib/blocks.ts
-@@ -277,6 +277,8 @@ export interface ToolResultBlock {
-   callId: string;
+@@ -278,6 +278,8 @@ export interface ToolResultBlock {
    agentName: string;
    output: string;
+   cancelled?: boolean;
 +  /** Stored output length when `output` is only the preview a lean history page returned. */
 +  truncatedOutputLength?: number;
  }
  
  /** A provider-native tool output (web_search, mcp, etc.). */
 diff --git a/web/src/lib/conversationItems.ts b/web/src/lib/conversationItems.ts
-index de91341a8dddd2ceda660d1bb2b116c934d97710..56ba2ae6434ade81eb38d209017341274745c079 100644
+index 1d9fe8c3bbefbd77695797baea6bfd3e992edca4..9d770befe1808fb4d70caa1056d9b2a1b470e6c3 100644
 --- a/web/src/lib/conversationItems.ts
 +++ b/web/src/lib/conversationItems.ts
-@@ -69,7 +69,12 @@ export interface FunctionCallItem extends BaseItem {
+@@ -69,8 +69,13 @@ export interface FunctionCallItem extends BaseItem {
  export interface FunctionCallOutputItem extends BaseItem {
    type: "function_call_output";
    call_id: string;
 +  /** The tool's result, or only its head when `output_truncated` is set. */
    output: string;
+   cancelled?: boolean;
 +  /** Set on `tool_output=preview` pages whose `output` is a prefix of the stored result. */
 +  output_truncated?: boolean;
 +  /** Character count of the stored result; sent with `output_truncated`. */
@@ -428,7 +431,7 @@ index 57f2392f65bdca9604ad6957d272c0f0130cc0ed..a8d204cb5b1ab6214eaf2825d918dd74
      // No output yet (still parked, or the pair split across history pages):
      // the live snapshot owns the pending card, and a rebuilt one would have
 diff --git a/web/src/lib/itemsToBlocks.ts b/web/src/lib/itemsToBlocks.ts
-index 8d7d7322a508279e431b5b6d8bb6338590f706dd..04ae59201d8e599c447db4bff179af8c3a1256e7 100644
+index d13f91f749ae9eab13dd646ef0485f6af102f07e..b136970a100953650c8763bb4ffccc3668893086 100644
 --- a/web/src/lib/itemsToBlocks.ts
 +++ b/web/src/lib/itemsToBlocks.ts
 @@ -74,6 +74,18 @@ import { readTaskActivity } from "./taskActivity";
@@ -463,10 +466,10 @@ index 8d7d7322a508279e431b5b6d8bb6338590f706dd..04ae59201d8e599c447db4bff179af8c
    }
    return outputs;
  }
-@@ -447,6 +463,9 @@ function functionCallOutputToBlock(item: FunctionCallOutputItem): ToolResultBloc
-     callId: item.call_id,
+@@ -448,6 +464,9 @@ function functionCallOutputToBlock(item: FunctionCallOutputItem): ToolResultBloc
      agentName: ctx.agent ?? "",
      output: item.output,
+     ...(item.cancelled === true ? { cancelled: true } : {}),
 +    ...(item.output_truncated && item.output_length !== undefined
 +      ? { truncatedOutputLength: item.output_length }
 +      : {}),
@@ -474,7 +477,7 @@ index 8d7d7322a508279e431b5b6d8bb6338590f706dd..04ae59201d8e599c447db4bff179af8c
  }
  
 diff --git a/web/src/lib/renderItems.test.ts b/web/src/lib/renderItems.test.ts
-index 210a35df3a3dcb53f5d9e28e596c33685c308574..4b8ca96633f0382154e8412cd2720ccdd965f495 100644
+index 2f7da8ac02b1ef453ebdc8c9c6b6768afd1f59ee..878259c11079d12a729a8027647c8796a2e29d08 100644
 --- a/web/src/lib/renderItems.test.ts
 +++ b/web/src/lib/renderItems.test.ts
 @@ -6,7 +6,13 @@
@@ -534,11 +537,11 @@ index 210a35df3a3dcb53f5d9e28e596c33685c308574..4b8ca96633f0382154e8412cd2720ccd
      const active: ActiveResponse = { responseId: "resp_1", state: "streaming", error: null };
      const blocks: AnyBlock[] = [
 diff --git a/web/src/lib/renderItems.ts b/web/src/lib/renderItems.ts
-index aaf8a2f4fe7227a1d4045ddd3e4252558947806f..159791fde8f07fa207266fdc09047945438500b1 100644
+index d0717d85bb246f4c5234a6af31ba8003cecb9638..b76d07b8a524d315421688f71910884553a9030b 100644
 --- a/web/src/lib/renderItems.ts
 +++ b/web/src/lib/renderItems.ts
-@@ -97,6 +97,10 @@ export type RenderItem =
-       state: ToolState;
+@@ -98,6 +98,10 @@ export type RenderItem =
+       explicitlyCancelled?: boolean;
        startedAt: number | null;
        duration: number | undefined;
 +      /** Id of the persisted result item, when the output came from one. */
@@ -548,30 +551,20 @@ index aaf8a2f4fe7227a1d4045ddd3e4252558947806f..159791fde8f07fa207266fdc09047945
      }
    | {
        kind: "native_tool";
-@@ -2076,7 +2080,20 @@ function toolItem(
-     state = "no-output";
-   }
- 
--  return { kind: "tool", itemId, execution, output, state, startedAt, duration };
-+  return {
-+    kind: "tool",
-+    itemId,
-+    execution,
-+    output,
-+    state,
-+    startedAt,
-+    duration,
+@@ -2092,6 +2096,11 @@ function toolItem(
+     startedAt,
+     duration,
+     ...(result?.cancelled === true ? { explicitlyCancelled: true } : {}),
 +    // Primitives only, so an unchanged tool stays shallow-equal across rebuilds.
 +    ...(result?.ctx.itemId ? { resultItemId: result.ctx.itemId } : {}),
 +    ...(result?.truncatedOutputLength !== undefined
 +      ? { truncatedOutputLength: result.truncatedOutputLength }
 +      : {}),
-+  };
+   };
  }
  
- /** Same keys, each value strictly equal. */
 diff --git a/web/src/lib/sessionsApi.test.ts b/web/src/lib/sessionsApi.test.ts
-index 0619ed3c5b74790a9180e273c6efacfba36d8f7b..ade9aa8f21a793d26b1f83db1b227950171554ce 100644
+index 97d258d8eddbb5baa15d8dbcbf48224042b8516d..660afd6cd8dde4db32d910a818425dc718ec7101 100644
 --- a/web/src/lib/sessionsApi.test.ts
 +++ b/web/src/lib/sessionsApi.test.ts
 @@ -18,6 +18,7 @@ import {
@@ -582,7 +575,7 @@ index 0619ed3c5b74790a9180e273c6efacfba36d8f7b..ade9aa8f21a793d26b1f83db1b227950
    fetchSessionItemsPage,
    fetchSessionRepositoryBranches,
    forkSession,
-@@ -2133,6 +2134,138 @@ describe("fetchSessionItemsPage", () => {
+@@ -2265,6 +2266,138 @@ describe("fetchSessionItemsPage", () => {
    });
  });
  
@@ -722,7 +715,7 @@ index 0619ed3c5b74790a9180e273c6efacfba36d8f7b..ade9aa8f21a793d26b1f83db1b227950
    it("POSTs the event body verbatim and returns {queued, itemId}", async () => {
      fetchMock.mockResolvedValueOnce(mockJsonResponse({ queued: true, item_id: "ci_123" }));
 diff --git a/web/src/lib/sessionsApi.ts b/web/src/lib/sessionsApi.ts
-index 6b1451abff923abaa8124035d6ebf8c3c1fdbbab..ad43c5f2393faf2b2dab9653b384644a8e304a41 100644
+index 3cce71103b0c6927e3464e1b518a5410fc1eef0a..cafd8d9dc1b50a9471ffa77b9eb440b009282f70 100644
 --- a/web/src/lib/sessionsApi.ts
 +++ b/web/src/lib/sessionsApi.ts
 @@ -11,7 +11,13 @@ import type { SandboxProfile } from "./sandboxProfilesApi";
@@ -740,7 +733,7 @@ index 6b1451abff923abaa8124035d6ebf8c3c1fdbbab..ad43c5f2393faf2b2dab9653b384644a
  import type { SideChatModelSettings } from "./sideChat";
  import type { MessageContentBlock } from "./blocks";
  import type { McpServerStartup } from "./events";
-@@ -1762,18 +1768,95 @@ export async function fetchSessionItemsPage(
+@@ -2110,18 +2116,95 @@ export async function fetchSessionItemsPage(
      olderThan,
      limit = SESSION_HISTORY_PAGE_SIZE,
      signal,
@@ -839,10 +832,10 @@ index 6b1451abff923abaa8124035d6ebf8c3c1fdbbab..ad43c5f2393faf2b2dab9653b384644a
  
  /**
 diff --git a/web/src/store/chatStore.navigation.test.ts b/web/src/store/chatStore.navigation.test.ts
-index 72705f0bcd27144915c2d09284b0c7e6c4bb2670..21dddd840075bbe6ecff8d93e7f58b0fca61cdc9 100644
+index 52cfe690ad7d79007c29205e60186a2b5061f395..4a951c9584c4f9f70650e381b0fa2b2aa81a44f6 100644
 --- a/web/src/store/chatStore.navigation.test.ts
 +++ b/web/src/store/chatStore.navigation.test.ts
-@@ -41,6 +41,7 @@ import {
+@@ -42,6 +42,7 @@ import {
    seedSession,
    seedSessionItems,
    seedSessionSnapshot,
@@ -850,7 +843,7 @@ index 72705f0bcd27144915c2d09284b0c7e6c4bb2670..21dddd840075bbe6ecff8d93e7f58b0f
    sessionLabels,
    sessionPendingInputs,
    sse,
-@@ -1688,6 +1689,77 @@ describe("chatStore — switchTo", () => {
+@@ -1708,6 +1709,77 @@ describe("chatStore — switchTo", () => {
      expect(String(itemFetches[0]![0])).toContain("order=desc");
    });
  
@@ -973,10 +966,10 @@ index 4010bb5e73579c94e8ed07ed2582e3f6467d98e3..3cc565029fa09351af99344d2ec11b5c
    sessionMcpStartup,
    sessionPendingInputs,
 diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
-index 615b90ab4d2779c31b09778cfc5fda88cca48bd3..33923ab9f0ecf5b84f9acc732b5579fc90d0997e 100644
+index 5e8d3670462a9b1935424e525bc82fd42b228b07..8ef4d56b0e9e6077b84ce88db5957f3caeb9a9fa 100644
 --- a/web/src/store/chatStore.ts
 +++ b/web/src/store/chatStore.ts
-@@ -70,6 +70,7 @@ import {
+@@ -71,6 +71,7 @@ import {
  import { BlockStream } from "@/lib/blockStream";
  import { itemsToBlocks } from "@/lib/itemsToBlocks";
  import {
@@ -984,7 +977,7 @@ index 615b90ab4d2779c31b09778cfc5fda88cca48bd3..33923ab9f0ecf5b84f9acc732b5579fc
    isMessageItem,
    isTerminalCommandItem,
    type ConversationItem,
-@@ -91,7 +92,7 @@ import {
+@@ -92,7 +93,7 @@ import {
    createSession,
    getSessionSlim,
    getSessionUsage,
@@ -993,7 +986,7 @@ index 615b90ab4d2779c31b09778cfc5fda88cca48bd3..33923ab9f0ecf5b84f9acc732b5579fc
    HOST_OFFLINE_CODE,
    INITIAL_WINDOW_ITEMS,
    SANDBOX_STARTING_CODE,
-@@ -135,7 +136,7 @@ import {
+@@ -136,7 +137,7 @@ import {
    isConversationStateKey,
    unsentWorkOf,
  } from "./conversationState";
@@ -1002,7 +995,7 @@ index 615b90ab4d2779c31b09778cfc5fda88cca48bd3..33923ab9f0ecf5b84f9acc732b5579fc
  import { getStreamSlotManager, type StreamSlot } from "./streamSlots";
  import {
    SSE_STALL_TIMEOUT_MS,
-@@ -1657,6 +1658,13 @@ export interface ChatActions {
+@@ -1684,6 +1685,13 @@ export interface ChatActions {
    prefetchMoreHistory: (sessionId?: string, options?: { pages?: number }) => void;
    /** Whether the next older page has been fetched ahead and can land from memory. */
    olderHistoryPageReady: (sessionId?: string) => boolean;
@@ -1016,7 +1009,7 @@ index 615b90ab4d2779c31b09778cfc5fda88cca48bd3..33923ab9f0ecf5b84f9acc732b5579fc
    /** Flash a bubble briefly; rapid calls reschedule so the latest target wins. */
    flashUserMessage: (itemId: string) => void;
    /** Queue an "@"-mention chip into the active composer from outside it. */
-@@ -1755,7 +1763,7 @@ conversationRegistry.subscribeDisposed((id) => {
+@@ -1782,7 +1790,7 @@ conversationRegistry.subscribeDisposed((id) => {
  });
  
  function fetchOlderHistoryPage(conversationId: string, cursor: string): Promise<SessionItemsPage> {
@@ -1025,7 +1018,7 @@ index 615b90ab4d2779c31b09778cfc5fda88cca48bd3..33923ab9f0ecf5b84f9acc732b5579fc
      olderThan: cursor,
      limit: OLDER_HISTORY_PAGE_ITEMS,
    });
-@@ -5354,8 +5362,46 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+@@ -5454,8 +5462,46 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
      const entry = olderHistoryPages.get(conversationId)?.get(conversation.oldestItemId);
      return entry?.ready === true && entry.generation === conversation.historyGeneration;
    },
@@ -1072,7 +1065,7 @@ index 615b90ab4d2779c31b09778cfc5fda88cca48bd3..33923ab9f0ecf5b84f9acc732b5579fc
  // ── Store-action setter ──────────────────────────────────
  //
  // The store's own actions (`send`, `stop`, the picker setters, `loadMoreHistory`)
-@@ -8171,7 +8217,7 @@ async function rehydrateWindowOnReconnect(
+@@ -8277,7 +8323,7 @@ async function rehydrateWindowOnReconnect(
    let fresh: SessionItemsPage;
    try {
      fresh = await withReadTimeout((signal) =>
@@ -1081,7 +1074,7 @@ index 615b90ab4d2779c31b09778cfc5fda88cca48bd3..33923ab9f0ecf5b84f9acc732b5579fc
      );
    } catch {
      return "failed";
-@@ -8352,7 +8398,7 @@ async function reconcileOnReconnect(
+@@ -8458,7 +8504,7 @@ async function reconcileOnReconnect(
          client.setQueryData(["session", id], fresh);
          return fresh;
        }),
@@ -1090,7 +1083,7 @@ index 615b90ab4d2779c31b09778cfc5fda88cca48bd3..33923ab9f0ecf5b84f9acc732b5579fc
      ]);
    } catch {
      return "failed";
-@@ -8387,7 +8433,7 @@ async function reconcileOnReconnect(
+@@ -8493,7 +8539,7 @@ async function reconcileOnReconnect(
      let older: SessionItemsPage;
      try {
        older = await withReadTimeout((signal) =>

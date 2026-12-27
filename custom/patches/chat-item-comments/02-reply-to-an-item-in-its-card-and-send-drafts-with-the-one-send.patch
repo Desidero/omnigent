@@ -67,14 +67,14 @@ Signed-off-by: Desidero <desidero@gmail.com>
  .../composer/ItemCommentTray.test.tsx         |  65 +++--
  .../components/composer/ItemCommentTray.tsx   | 128 +++------
  web/src/hooks/useItemCommentMode.test.tsx     |  34 ---
- web/src/hooks/useItemCommentMode.ts           |  32 ++-
+ web/src/hooks/useItemCommentMode.ts           |  39 +--
  .../hooks/usePopoverAboveKeyboard.test.tsx    | 154 ++++++++++
  web/src/hooks/usePopoverAboveKeyboard.ts      | 159 +++++++++++
  web/src/index.css                             |  51 ++++
  web/src/lib/itemCommentDrafts.ts              |   5 +
- web/src/pages/ChatPage.composer.test.tsx      | 181 ++++++++----
- web/src/pages/ChatPage.tsx                    |  60 ++--
- 17 files changed, 1347 insertions(+), 415 deletions(-)
+ web/src/pages/ChatPage.composer.test.tsx      | 197 +++++++++----
+ web/src/pages/ChatPage.tsx                    |  68 ++---
+ 17 files changed, 1369 insertions(+), 424 deletions(-)
  create mode 100644 web/src/components/chat/ItemReplyBox.test.tsx
  create mode 100644 web/src/components/chat/ItemReplyBox.tsx
  create mode 100644 web/src/hooks/usePopoverAboveKeyboard.test.tsx
@@ -463,13 +463,13 @@ index 8ad97d4751527d12f9685d9549f25af3bacac881..ecf15bba4af2fa2f7f5aada3930917a0
    });
  
 diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
-index 042d11880a69aa6637d19bccd01c1a852658ccbe..52779540efc32d833af681c13585478df485f23d 100644
+index 4c5b6522f104b3f5de20043b969ba802e5d81d4e..5451f6e6b11c6c78449995c31e0059a2be571422 100644
 --- a/web/src/components/blocks/ChatMarkdown.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.tsx
 @@ -15,7 +15,15 @@
  import type React from "react";
  import { useInRouterContext } from "react-router-dom";
- import { Link, useSearchParams } from "@/lib/routing";
+ import { Link, useNavigate, useRebasePath, useSearchParams } from "@/lib/routing";
 -import { cloneElement, createContext, useContext, useMemo, useState } from "react";
 +import {
 +  cloneElement,
@@ -483,7 +483,7 @@ index 042d11880a69aa6637d19bccd01c1a852658ccbe..52779540efc32d833af681c13585478d
  import { createPortal } from "react-dom";
  import {
    BotIcon,
-@@ -26,7 +34,6 @@ import {
+@@ -25,7 +33,6 @@ import {
    MessageSquareIcon,
    PinIcon,
    PinOffIcon,
@@ -491,8 +491,8 @@ index 042d11880a69aa6637d19bccd01c1a852658ccbe..52779540efc32d833af681c13585478d
    PaperclipIcon,
  } from "lucide-react";
  import { toast } from "sonner";
-@@ -63,7 +70,8 @@ import {
- } from "@/components/ui/context-menu";
+@@ -61,7 +68,8 @@ import { ZoomableImage } from "@/components/ImageLightbox";
+ import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
  import { VideoPlayer, type VideoPlayerProps } from "@/components/VideoPlayer";
  import { isRemoteVideoUrl, isVideoFile } from "@/lib/video";
 -import { useHoverPopover } from "@/hooks/useHoverPopover";
@@ -500,8 +500,8 @@ index 042d11880a69aa6637d19bccd01c1a852658ccbe..52779540efc32d833af681c13585478d
 +import { usePopoverAboveKeyboard } from "@/hooks/usePopoverAboveKeyboard";
  import { useThrottledValue } from "@/hooks/useThrottledValue";
  import { withBasePath } from "@/lib/basePath";
- import { copyText } from "@/lib/clipboard";
-@@ -93,15 +101,13 @@ import {
+ import {
+@@ -97,15 +105,13 @@ import {
  } from "@/lib/itemLabels";
  import { itemCommentTitle } from "@/lib/itemComments";
  import {
@@ -518,7 +518,7 @@ index 042d11880a69aa6637d19bccd01c1a852658ccbe..52779540efc32d833af681c13585478d
  import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
  import { relativeTime } from "@/lib/relativeTime";
  import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-@@ -1193,6 +1199,10 @@ function ItemCommentAttachments({ files }: { files: readonly ItemLabelFile[] })
+@@ -1183,6 +1189,10 @@ function ItemCommentAttachments({ files }: { files: readonly ItemLabelFile[] })
  const POPOVER_SECTION_CLASS = "flex flex-col gap-2 border-t border-border pt-2";
  const POPOVER_META_CLASS = "flex items-center justify-between gap-3 text-xs text-muted-foreground";
  const POPOVER_ACTION_CLASS = "shrink-0 text-link hover:underline";
@@ -529,7 +529,7 @@ index 042d11880a69aa6637d19bccd01c1a852658ccbe..52779540efc32d833af681c13585478d
  
  /** The block that defines an item, rendered as in its message (or the whole message). */
  export function ItemLabelDefinition({ item }: { item: ItemLabelEntry }) {
-@@ -1208,9 +1218,19 @@ export function ItemLabelDefinition({ item }: { item: ItemLabelEntry }) {
+@@ -1198,9 +1208,19 @@ export function ItemLabelDefinition({ item }: { item: ItemLabelEntry }) {
  
  /**
   * The block that defined an item, the comments sent on it (with the agent's
@@ -551,7 +551,7 @@ index 042d11880a69aa6637d19bccd01c1a852658ccbe..52779540efc32d833af681c13585478d
    const { label, source, closedBy, comments } = item;
    // Only mounted inside a transcript, which always sits under a router.
    const [, setSearchParams] = useSearchParams();
-@@ -1230,24 +1250,21 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
+@@ -1220,24 +1240,21 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
        return next;
      });
    };
@@ -584,7 +584,7 @@ index 042d11880a69aa6637d19bccd01c1a852658ccbe..52779540efc32d833af681c13585478d
        }}
      >
        <div className={POPOVER_META_CLASS}>
-@@ -1305,47 +1322,6 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
+@@ -1295,47 +1312,6 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
            )}
          </section>
        )}
@@ -632,7 +632,7 @@ index 042d11880a69aa6637d19bccd01c1a852658ccbe..52779540efc32d833af681c13585478d
        {closedBy && (
          <div className={cn(POPOVER_SECTION_CLASS, "gap-1")}>
            <div className={POPOVER_META_CLASS}>
-@@ -1365,19 +1341,18 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
+@@ -1355,19 +1331,18 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
            )}
          </div>
        )}
@@ -664,7 +664,7 @@ index 042d11880a69aa6637d19bccd01c1a852658ccbe..52779540efc32d833af681c13585478d
        )}
      </div>
    );
-@@ -1396,18 +1371,47 @@ export function ItemLabelPopover({
+@@ -1386,18 +1361,47 @@ export function ItemLabelPopover({
    openOnHover?: boolean;
    children: React.ReactElement;
  }) {
@@ -716,7 +716,7 @@ index 042d11880a69aa6637d19bccd01c1a852658ccbe..52779540efc32d833af681c13585478d
        </PopoverContent>
      </Popover>
    );
-@@ -1415,7 +1419,7 @@ export function ItemLabelPopover({
+@@ -1405,7 +1409,7 @@ export function ItemLabelPopover({
  
  /**
   * Renders an item label as a chip whose popover previews the defining block,
@@ -1190,10 +1190,10 @@ index 0000000000000000000000000000000000000000..e382aef50de3e713598571b1b7062ad2
 +  );
 +});
 diff --git a/web/src/components/composer/ChatComposer.tsx b/web/src/components/composer/ChatComposer.tsx
-index 32e42277a886445923f9bfd0b1732e0a045bed53..3255dc24c7926247db5e156a8bb83b8506f75ee8 100644
+index 6b23bef9ac8b158839a455007bcde1b84bea1e09..e2129b4498edaac3928b2202fe23ed30bb8e8ae7 100644
 --- a/web/src/components/composer/ChatComposer.tsx
 +++ b/web/src/components/composer/ChatComposer.tsx
-@@ -748,11 +748,14 @@ export const ComposerSendButton = forwardRef<
+@@ -762,11 +762,14 @@ export const ComposerSendButton = forwardRef<
      label: string;
      busy?: boolean;
      interrupt?: boolean;
@@ -1208,7 +1208,7 @@ index 32e42277a886445923f9bfd0b1732e0a045bed53..3255dc24c7926247db5e156a8bb83b85
    return (
      <Button
        ref={ref}
-@@ -763,13 +766,17 @@ export const ComposerSendButton = forwardRef<
+@@ -777,13 +780,17 @@ export const ComposerSendButton = forwardRef<
          "size-8 mobile-touch-target shrink-0 rounded-lg transition-opacity md:size-7",
          !interrupt &&
            "hover:opacity-80 disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100",
@@ -1582,7 +1582,7 @@ index be214929ccab50a1f1d51a2554b51d7bb9d86779..4e81fb3c6e973bd3eba99ca231aabd3b
      const { result } = renderCommentMode();
      comment(result, "R1", "Batch it.");
 diff --git a/web/src/hooks/useItemCommentMode.ts b/web/src/hooks/useItemCommentMode.ts
-index b8e8219cfa2d7651c1fcbc06035536103b3d137b..68b6d0e2e2edc972a2971bd6f607faeb1881f2c9 100644
+index b8e8219cfa2d7651c1fcbc06035536103b3d137b..73c5de7040b0dc5e4e0dbdb9a0d3877ef0b7a5df 100644
 --- a/web/src/hooks/useItemCommentMode.ts
 +++ b/web/src/hooks/useItemCommentMode.ts
 @@ -32,6 +32,7 @@ import {
@@ -1593,16 +1593,22 @@ index b8e8219cfa2d7651c1fcbc06035536103b3d137b..68b6d0e2e2edc972a2971bd6f607faeb
    ownsItemCommentSubmission,
    registerItemCommentComposer,
    restoreItemCommentSubmission,
-@@ -98,8 +99,6 @@ interface UseItemCommentModeOptions {
+@@ -97,13 +98,9 @@ interface UseItemCommentModeOptions {
+   setAsideRef: MutableRefObject<ComposerContent | null>;
  }
  
- export interface SubmitCommentsOptions {
+-export interface SubmitCommentsOptions {
 -  /** Whether the typed message goes along as the General section (default true). */
 -  withMessage?: boolean;
++export interface SubmitCommentsOptions extends ComposerSendOptions {
    /** Text sent after the typed message in the General section. */
    appendGeneral?: string;
-   /** Queue the message behind the running turn even with Always steer on. */
-@@ -183,10 +182,6 @@ function renamed(file: File, name: string): File {
+-  /** Queue the message behind the running turn even with Always steer on. */
+-  queue?: boolean;
+ }
+ 
+ const EMPTY_CONTENT: ComposerContent = { text: "", files: [], mentions: [], sessions: [] };
+@@ -183,10 +180,6 @@ function renamed(file: File, name: string): File {
    return new File([file], name, { type: file.type, lastModified: file.lastModified });
  }
  
@@ -1613,7 +1619,7 @@ index b8e8219cfa2d7651c1fcbc06035536103b3d137b..68b6d0e2e2edc972a2971bd6f607faeb
  /** The text after an item's title in its defining block, for the collapsed header card. */
  function itemExcerpt(entry: ItemLabelEntry | null, label: string): string {
    return entry ? itemLabelTitleParts(entry.source.text, label).rest : "";
-@@ -211,6 +206,11 @@ export function useItemCommentMode({
+@@ -211,6 +204,11 @@ export function useItemCommentMode({
    const targetRef = useRef(target);
    targetRef.current = target;
    const submittingRef = useRef(false);
@@ -1625,7 +1631,7 @@ index b8e8219cfa2d7651c1fcbc06035536103b3d137b..68b6d0e2e2edc972a2971bd6f607faeb
    const io = useRef({ read, write, focus, expandMentions, send });
    io.current = { read, write, focus, expandMentions, send };
  
-@@ -242,7 +242,7 @@ export function useItemCommentMode({
+@@ -242,7 +240,7 @@ export function useItemCommentMode({
        : undefined;
      if (isEmpty(content)) return false;
      saveItemCommentDraft(sessionId, {
@@ -1634,7 +1640,7 @@ index b8e8219cfa2d7651c1fcbc06035536103b3d137b..68b6d0e2e2edc972a2971bd6f607faeb
        label: current.label,
        title: current.title,
        text: content.text,
-@@ -401,20 +401,19 @@ export function useItemCommentMode({
+@@ -401,20 +399,19 @@ export function useItemCommentMode({
    /**
     * Sends every unsent draft as one message; resolves whether it sent one.
     * The typed message goes along as the General section, with `appendGeneral`
@@ -1644,7 +1650,7 @@ index b8e8219cfa2d7651c1fcbc06035536103b3d137b..68b6d0e2e2edc972a2971bd6f607faeb
    const submitComments = useCallback(
      async (options: SubmitCommentsOptions = {}) => {
 -      const { withMessage = true, appendGeneral = "", queue = false } = options;
-+      const { appendGeneral = "", queue = false } = options;
++      const { appendGeneral = "", queue = false, interrupt = false } = options;
        if (sessionId === null || submittingRef.current) return false;
        submittingRef.current = true;
        try {
@@ -1659,7 +1665,7 @@ index b8e8219cfa2d7651c1fcbc06035536103b3d137b..68b6d0e2e2edc972a2971bd6f607faeb
              ? typed
              : {
                  ...typed,
-@@ -429,6 +428,7 @@ export function useItemCommentMode({
+@@ -429,6 +426,7 @@ export function useItemCommentMode({
            order,
          );
          if (drafts.length === 0) return false;
@@ -1667,7 +1673,7 @@ index b8e8219cfa2d7651c1fcbc06035536103b3d137b..68b6d0e2e2edc972a2971bd6f607faeb
          const { files: draftFiles, missing } = await loadDraftFiles(drafts);
          const names = uniqueItemCommentFilenames([
            ...drafts.map((draft, at) => ({
-@@ -475,7 +475,7 @@ export function useItemCommentMode({
+@@ -475,7 +473,7 @@ export function useItemCommentMode({
            ...general.files.map((file, i) => renamed(file, generalNames[i])),
          ];
          const submission: ItemCommentSubmission = {
@@ -1676,7 +1682,7 @@ index b8e8219cfa2d7651c1fcbc06035536103b3d137b..68b6d0e2e2edc972a2971bd6f607faeb
            text: message,
            ...(general.text.trim() !== ""
              ? {
-@@ -497,8 +497,7 @@ export function useItemCommentMode({
+@@ -497,16 +495,17 @@ export function useItemCommentMode({
          setAsideRef.current = null;
          setTarget(null);
          targetRef.current = null;
@@ -1686,7 +1692,10 @@ index b8e8219cfa2d7651c1fcbc06035536103b3d137b..68b6d0e2e2edc972a2971bd6f607faeb
          if (missing > 0)
            toast.error("Some draft attachments were no longer available and were left out.");
          const sendFiles = files.length > 0 ? files : undefined;
-@@ -507,6 +506,7 @@ export function useItemCommentMode({
+-        if (queue) io.current.send(message, sendFiles, { queue });
++        if (interrupt) io.current.send(message, sendFiles, { queue: false, interrupt });
++        else if (queue) io.current.send(message, sendFiles, { queue });
+         else io.current.send(message, sendFiles);
          return true;
        } finally {
          submittingRef.current = false;
@@ -1694,7 +1703,7 @@ index b8e8219cfa2d7651c1fcbc06035536103b3d137b..68b6d0e2e2edc972a2971bd6f607faeb
        }
      },
      [sessionId, commitComment, setAsideRef],
-@@ -597,6 +597,8 @@ export function useItemCommentMode({
+@@ -597,6 +596,8 @@ export function useItemCommentMode({
      item,
      excerpt: target ? itemExcerpt(item, target.label) : "",
      unsentDrafts,
@@ -2029,10 +2038,10 @@ index 0000000000000000000000000000000000000000..ddebed458e583c453f55ebbc09dcd9e8
 +  };
 +}
 diff --git a/web/src/index.css b/web/src/index.css
-index 4431dff42f61ede228dae201a60f4510db38cbdf..1c7cedc6500214405a61c4e0a1e7f6fb3eac3db1 100644
+index a65ab35d2a71b92f1c21fb6ec127ee56df38e122..be0a263aea51f90dec0f98f8152f36dd93c53093 100644
 --- a/web/src/index.css
 +++ b/web/src/index.css
-@@ -633,6 +633,32 @@
+@@ -645,6 +645,32 @@
        --composer-compact-end: 104px;
      }
  
@@ -2065,7 +2074,7 @@ index 4431dff42f61ede228dae201a60f4510db38cbdf..1c7cedc6500214405a61c4e0a1e7f6fb
      > [data-composer-input-area] {
        min-height: 0;
        padding: 16px 16px 8px;
-@@ -685,6 +711,31 @@
+@@ -697,6 +723,31 @@
        border-radius: 100%;
      }
  
@@ -2114,10 +2123,10 @@ index cb8c75beba844022e351c8847d7507d9063d3caa..15fdf813a5d177b630340373ddc42066
  export function saveItemCommentDraft(sessionId: string, draft: ItemCommentDraft): void {
    const previous = getItemCommentState(sessionId).drafts.find((d) => d.id === draft.id);
 diff --git a/web/src/pages/ChatPage.composer.test.tsx b/web/src/pages/ChatPage.composer.test.tsx
-index c85ccbdcf0fd157bdf67e66e435336b47fa928bc..4f8b067acf29a3a871012447d4c82b51c0fd924f 100644
+index cec9017a45c21767a583078d5dcdb2b28165b5a1..4752f4be1e179c39299ce3eb8d93217072db9ce7 100644
 --- a/web/src/pages/ChatPage.composer.test.tsx
 +++ b/web/src/pages/ChatPage.composer.test.tsx
-@@ -1076,13 +1076,13 @@ describe("Composer item comments", () => {
+@@ -1091,13 +1091,13 @@ describe("Composer item comments", () => {
  
      expect(screen.queryByTestId("item-comment-mode")).toBeNull();
      expect(textarea()).toHaveValue("Half-typed message");
@@ -2135,7 +2144,7 @@ index c85ccbdcf0fd157bdf67e66e435336b47fa928bc..4f8b067acf29a3a871012447d4c82b51
      fireEvent.click(within(tray).getByRole("button", { name: "Show comment drafts" }));
      expect(screen.getByTestId("item-comment-draft-row").textContent).toContain(
        "Use the account's zone.",
-@@ -1117,21 +1117,23 @@ describe("Composer item comments", () => {
+@@ -1132,21 +1132,23 @@ describe("Composer item comments", () => {
      expect(screen.queryByRole("region", { name: "Q2 text" })).toBeNull();
    });
  
@@ -2167,7 +2176,7 @@ index c85ccbdcf0fd157bdf67e66e435336b47fa928bc..4f8b067acf29a3a871012447d4c82b51
    });
  
    it("leaves comment mode on Escape and keeps what was typed as a draft", async () => {
-@@ -1162,7 +1164,7 @@ describe("Composer item comments", () => {
+@@ -1177,7 +1179,7 @@ describe("Composer item comments", () => {
      fireEvent.click(screen.getByRole("button", { name: "Save comment" }));
      fireEvent.change(textarea(), { target: { value: "Thanks." } });
  
@@ -2176,7 +2185,7 @@ index c85ccbdcf0fd157bdf67e66e435336b47fa928bc..4f8b067acf29a3a871012447d4c82b51
  
      await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
      const [text, files] = onSend.mock.calls[0];
-@@ -1198,18 +1200,126 @@ describe("Composer item comments", () => {
+@@ -1213,18 +1215,126 @@ describe("Composer item comments", () => {
        getItemCommentState("conv_comments").drafts.filter((d) => !d.submissionId);
      const composerSend = () =>
        within(screen.getByTestId("composer-action-row")).getByRole("button", { name: /^Send/ });
@@ -2307,7 +2316,7 @@ index c85ccbdcf0fd157bdf67e66e435336b47fa928bc..4f8b067acf29a3a871012447d4c82b51
  
        fireEvent.keyDown(textarea(), { key: "Enter" });
  
-@@ -1237,7 +1347,7 @@ describe("Composer item comments", () => {
+@@ -1252,7 +1362,7 @@ describe("Composer item comments", () => {
        );
        saveDraft("d1", "R1", "Batch it.");
        const send = composerSend();
@@ -2316,7 +2325,30 @@ index c85ccbdcf0fd157bdf67e66e435336b47fa928bc..4f8b067acf29a3a871012447d4c82b51
        expect(send).toBeEnabled();
  
        fireEvent.click(send);
-@@ -1329,6 +1439,7 @@ describe("Composer item comments", () => {
+@@ -1286,6 +1396,22 @@ describe("Composer item comments", () => {
+       ]);
+     });
+ 
++    it("interrupts the turn for the comment message on Mod+Alt+Enter", async () => {
++      const onSend = vi.fn();
++      render(<Composer {...composerProps({ onSend, isWorking: true, status: "streaming" })} />);
++      saveDraft("d1", "R1", "Batch it.");
++
++      fireEvent.keyDown(textarea(), { key: "Enter", metaKey: true, altKey: true });
++
++      await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
++      expect(onSend.mock.calls[0]).toEqual([
++        ["Comments on 1 item:", "#### [R1] R1 title", "Batch it."].join("\n\n"),
++        undefined,
++        undefined,
++        { queue: false, interrupt: true },
++      ]);
++    });
++
+     it("folds attached file review comments into the General section", async () => {
+       const onSend = vi.fn();
+       render(
+@@ -1344,6 +1470,7 @@ describe("Composer item comments", () => {
          saveDraft("d1", "R1", "Batch it.");
          fireEvent.change(textarea(), { target: { value: command } });
          expect(composerSend()).toHaveAccessibleName("Send");
@@ -2324,7 +2356,7 @@ index c85ccbdcf0fd157bdf67e66e435336b47fa928bc..4f8b067acf29a3a871012447d4c82b51
  
          fireEvent.keyDown(textarea(), { key: "Enter" });
  
-@@ -1339,46 +1450,12 @@ describe("Composer item comments", () => {
+@@ -1354,46 +1481,12 @@ describe("Composer item comments", () => {
        },
      );
  
@@ -2372,10 +2404,10 @@ index c85ccbdcf0fd157bdf67e66e435336b47fa928bc..4f8b067acf29a3a871012447d4c82b51
  
        fireEvent.keyDown(textarea(), { key: "Enter" });
 diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
-index 47c7c3c9cd157ca1647528782a3d8aea01e64ae7..66b810ee794a589a8f657a95ea9cb7f1719b2145 100644
+index f34512d7d243ac408fc7407fd616fd7c2e24ba32..a9923e436b7a4b89b1dc3cedf96f3827320a9573 100644
 --- a/web/src/pages/ChatPage.tsx
 +++ b/web/src/pages/ChatPage.tsx
-@@ -88,6 +88,7 @@ import { DesignOutboxStrip } from "@/components/BrowserPane/designTools/LazyDesi
+@@ -97,6 +97,7 @@ import { DesignOutboxStrip } from "@/components/BrowserPane/designTools/LazyDesi
  import {
    ItemCommentModeHeader,
    ItemCommentTray,
@@ -2383,7 +2415,7 @@ index 47c7c3c9cd157ca1647528782a3d8aea01e64ae7..66b810ee794a589a8f657a95ea9cb7f1
    itemCommentSendLabel,
  } from "@/components/composer/ItemCommentTray";
  import { useItemCommentMode, type ComposerContent } from "@/hooks/useItemCommentMode";
-@@ -3804,10 +3805,6 @@ function ComposerImpl(
+@@ -3860,10 +3861,6 @@ function ComposerImpl(
    // A new comment being written goes out with the drafts if they're sent first.
    const composingCommentLabel =
      commentTarget && !commentTarget.draftId && hasDraft ? commentTarget.label : null;
@@ -2394,7 +2426,7 @@ index 47c7c3c9cd157ca1647528782a3d8aea01e64ae7..66b810ee794a589a8f657a95ea9cb7f1
    const showCommentTray =
      commentMode.unsentDrafts.length > 0 || commentMode.sendingElsewhere.length > 0;
    const commentSendDisabledReason =
-@@ -3825,15 +3822,25 @@ function ComposerImpl(
+@@ -3881,15 +3878,25 @@ function ComposerImpl(
      !commentTarget &&
      commentMode.unsentDrafts.length > 0 &&
      !sendsWithoutCommentDrafts(fullText, slashCommandNames);
@@ -2423,7 +2455,7 @@ index 47c7c3c9cd157ca1647528782a3d8aea01e64ae7..66b810ee794a589a8f657a95ea9cb7f1
  
    // Restore the text (and attachments) of a send that failed, so the user can
    // fix and resend instead of retyping. The composer is empty in the normal
-@@ -4731,21 +4738,20 @@ function ComposerImpl(
+@@ -4816,40 +4823,35 @@ function ComposerImpl(
    };
  
    /**
@@ -2434,7 +2466,7 @@ index 47c7c3c9cd157ca1647528782a3d8aea01e64ae7..66b810ee794a589a8f657a95ea9cb7f1
 +   * any file review comments as its General section.
     */
 -  const sendCommentDrafts = (withMessage = true, queue = false): Promise<void> => {
-+  const sendCommentDrafts = (queue = false): Promise<void> => {
++  const sendCommentDrafts = (options?: ComposerSendOptions): Promise<void> => {
      setCommandError(null);
      const hasAuthoredText =
        !!draft.text.trim() || draft.quotes.some((quote) => quote.before.trim());
@@ -2444,13 +2476,15 @@ index 47c7c3c9cd157ca1647528782a3d8aea01e64ae7..66b810ee794a589a8f657a95ea9cb7f1
          ? formatLocalReviewComments(localReviewComments, { includeInstruction: !hasAuthoredText })
          : "";
      const reviewSessionId = conversationId;
-     return commentMode
+-    return commentMode
 -      .submitComments({ withMessage, appendGeneral: reviewContext, ...(queue ? { queue } : {}) })
-+      .submitComments({ appendGeneral: reviewContext, ...(queue ? { queue } : {}) })
-       .then((sent) => {
-         if (sent && reviewContext && reviewSessionId) clearLocalReviewContexts(reviewSessionId);
-       });
-@@ -4753,17 +4759,15 @@ function ComposerImpl(
+-      .then((sent) => {
+-        if (sent && reviewContext && reviewSessionId) clearLocalReviewContexts(reviewSessionId);
+-      });
++    return commentMode.submitComments({ appendGeneral: reviewContext, ...options }).then((sent) => {
++      if (sent && reviewContext && reviewSessionId) clearLocalReviewContexts(reviewSessionId);
++    });
+   };
  
    /**
     * Sends what the composer holds. Outside comment mode the unsent comment
@@ -2462,6 +2496,7 @@ index 47c7c3c9cd157ca1647528782a3d8aea01e64ae7..66b810ee794a589a8f657a95ea9cb7f1
    const submit = ({
      resetNativeInputSession = false,
      queue = false,
+     interrupt = false,
 -    withCommentDrafts = true,
      command,
    }: {
@@ -2470,7 +2505,7 @@ index 47c7c3c9cd157ca1647528782a3d8aea01e64ae7..66b810ee794a589a8f657a95ea9cb7f1
      /**
       * Run this slash command instead of the draft, such as one chosen from a
       * menu; only the command path reads it, never the plain-message send.
-@@ -4779,7 +4783,7 @@ function ComposerImpl(
+@@ -4865,7 +4867,7 @@ function ComposerImpl(
      }
      const trimmed = (command ?? fullText).trim();
      // A command chosen from a menu runs on its own, without the comment drafts.
@@ -2479,16 +2514,25 @@ index 47c7c3c9cd157ca1647528782a3d8aea01e64ae7..66b810ee794a589a8f657a95ea9cb7f1
      // Allow send if there's text, attached files, "@"-tagged paths, or comment drafts.
      if (
        (!trimmed &&
-@@ -4839,7 +4843,7 @@ function ComposerImpl(
+@@ -4939,7 +4941,7 @@ function ComposerImpl(
  
      if (withDrafts) {
        setMention(null);
 -      return sendCommentDrafts(true, queue);
-+      return sendCommentDrafts(queue);
++      return sendCommentDrafts(interrupt ? { interrupt } : queue ? { queue } : undefined);
      }
  
      // Generic `/side <question>` forks server-side on the source's host and seeds the child's
-@@ -5475,15 +5479,6 @@ function ComposerImpl(
+@@ -5314,7 +5316,7 @@ function ComposerImpl(
+     // Mod+Alt+Enter stops the running turn and sends the draft first; idle, it just sends.
+     if (conversationId !== null && !hasPendingElicitation && shouldInterruptAndSendFromKeyboard) {
+       e.preventDefault();
+-      if (!mentionListingPending) submit({ interrupt: true });
++      if (!mentionListingPending) void submit({ interrupt: true });
+       return;
+     }
+     // "@"-mention menu navigation (shared useMentionBrowser) — mutually
+@@ -5641,15 +5643,6 @@ function ComposerImpl(
            drafts={commentMode.unsentDrafts}
            editingDraftId={commentTarget?.draftId ?? null}
            composingLabel={composingCommentLabel}
@@ -2504,7 +2548,7 @@ index 47c7c3c9cd157ca1647528782a3d8aea01e64ae7..66b810ee794a589a8f657a95ea9cb7f1
            onEdit={commentMode.editDraft}
            onDelete={commentMode.deleteDraft}
            onDiscardAll={commentMode.discardAll}
-@@ -6008,6 +6003,15 @@ function ComposerImpl(
+@@ -6196,6 +6189,15 @@ function ComposerImpl(
                              : (sendDisabledReason ?? sendBlockedReason ?? undefined)
                          }
                          label={showInterruptButton ? "Interrupt" : sendLabel}

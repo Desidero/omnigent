@@ -1,7 +1,7 @@
 # palette-new-chat-in-project
 
 Needs: none
-Covers: 1e5685b24fe0c356
+Covers: 3f4c16847d209747
 
 Typing in the ⌘K command palette lists a "New chat in <project>" row for every
 project; choosing one opens the new-session composer with that project's
@@ -14,14 +14,9 @@ the QuickPick one (`quick_pick_palette`).
   [#11394](https://github.com/omnigent-ai/omnigent/pull/11394) (draft, written
   before the QuickPick palette existed); its issue
   [#4409](https://github.com/omnigent-ai/omnigent/issues/4409) was closed by the
-  stale bot. Upstream's draft
-  [#14806](https://github.com/omnigent-ai/omnigent/pull/14806) (not ours) adds
-  "New session in <name>" to QuickPick for the project in view only, as a
-  registry command under **Project**. The two do not share code: this series
-  lists every project, only while typing, in its own group, and touches none of
-  the files that draft adds. If it merges, leave the project in view to its row
-  (skip that project here) and take its `newSessionInProjectPath` in place of
-  `newChatInProjectPath`.
+  stale bot. Upstream's
+  [#14806](https://github.com/omnigent-ai/omnigent/pull/14806) (not ours),
+  "New session in <name>" for the project in view only, was closed unmerged.
 
 ## Must hold
 

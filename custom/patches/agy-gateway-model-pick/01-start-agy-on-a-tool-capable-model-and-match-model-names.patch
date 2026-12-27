@@ -31,15 +31,15 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  5 files changed, 118 insertions(+), 4 deletions(-)
 
 diff --git a/docs/native-agy-gateways.md b/docs/native-agy-gateways.md
-index 0c9792c3822c91aa537b997093aad6439e5dc5e6..1f1a116c2aa440a3daff0f8d2181b6c4778caa3d 100644
+index 17318dfb0761b9e53e8868152d15251d4eb2d108..3e392932d54bfa8820e160afc56e896239f65d18 100644
 --- a/docs/native-agy-gateways.md
 +++ b/docs/native-agy-gateways.md
-@@ -144,9 +144,16 @@ reach a Databricks session:
- | Variable | Value |
+@@ -152,9 +152,16 @@ reach a Databricks session:
  |---|---|
  | `AGY_LLM_GATEWAY_URL`, `AGY_LLM_GATEWAY_API_KEY` | The adapter's local URL and its per-session key, sent as `Authorization: Bearer`. |
--| `AGY_LLM_GATEWAY_MODELS` | The discovered Gemini model services in agy's spelling, newest first: `system.ai.gemini-3-8-flash` becomes `gemini-3.8-flash`. Ambiguous spellings are left out. |
-+| `AGY_LLM_GATEWAY_MODELS` | The discovered Gemini model services in agy's spelling, newest first: `system.ai.gemini-3-8-flash` becomes `gemini-3.8-flash`. agy starts on the first one when the session names no model. Ambiguous spellings are left out, and so are services whose listing reports `function_calling: false` (image models), since they cannot run an agent turn. |
+ | `AGY_LLM_GATEWAY_WIRE_PROTOCOL` | `genai`. |
+-| `AGY_LLM_GATEWAY_MODELS` | The discovered Gemini model services in agy's spelling, newest first: `system.ai.gemini-3-8-flash` becomes `gemini-3.8-flash`, with the `-preview` suffix where agy only knows the model by that name. Image models and ambiguous spellings are left out. |
++| `AGY_LLM_GATEWAY_MODELS` | The discovered Gemini model services in agy's spelling, newest first: `system.ai.gemini-3-8-flash` becomes `gemini-3.8-flash`, with the `-preview` suffix where agy only knows the model by that name. agy starts on the first one when the session names no model. Ambiguous spellings are left out, and so are image models and services whose listing reports `function_calling: false`, since they cannot run an agent turn. |
  | `AGY_LLM_GATEWAY_TIER_PRO`, `_FLASH`, `_FLASH_LITE` | The newest served model of that kind. A missing kind takes the nearest served kind (Flash ↔ Flash-Lite, then Pro), else the newest model. agy runs background work, including Auto mode's command reviewer, on these tiers. |
  
 +A session's model is matched to these names before agy starts: the exact name,
@@ -53,7 +53,7 @@ index 0c9792c3822c91aa537b997093aad6439e5dc5e6..1f1a116c2aa440a3daff0f8d2181b6c4
  left from an earlier API-key launch is removed on resume.
  
 diff --git a/omnigent/harnesses/antigravity_native/gateway.py b/omnigent/harnesses/antigravity_native/gateway.py
-index 28ea6e5e8a5553fe51bb656f5e0678587e8cb123..eee4ed6fb78caded9d92590b11753c1ee9957eca 100644
+index 1680be710f4e021e77d19f58007c012ea7da4160..271169a7b8a0bd8122b1652f01d74874862e1713 100644
 --- a/omnigent/harnesses/antigravity_native/gateway.py
 +++ b/omnigent/harnesses/antigravity_native/gateway.py
 @@ -12,7 +12,7 @@ import secrets
@@ -65,7 +65,7 @@ index 28ea6e5e8a5553fe51bb656f5e0678587e8cb123..eee4ed6fb78caded9d92590b11753c1e
  from urllib.parse import urlsplit
  
  import httpx
-@@ -101,6 +101,45 @@ def agy_model_names(available: Iterable[str]) -> tuple[str, ...]:
+@@ -114,6 +114,45 @@ def agy_model_names(available: Iterable[str]) -> tuple[str, ...]:
      return tuple(sorted(routable, key=_natural_model_key, reverse=True))
  
  
@@ -111,7 +111,7 @@ index 28ea6e5e8a5553fe51bb656f5e0678587e8cb123..eee4ed6fb78caded9d92590b11753c1e
  def _model_kind(name: str) -> str | None:
      if "-flash-lite" in name:
          return "flash-lite"
-@@ -208,6 +247,7 @@ async def run(profile: str, argv: list[str]) -> int:
+@@ -222,6 +261,7 @@ async def run(profile: str, argv: list[str]) -> int:
              "The selected Databricks profile exposes no Gemini model services.",
              code=ErrorCode.INVALID_INPUT,
          )
@@ -149,7 +149,7 @@ index 8d66b16b63f3c67f549b18e8c9223859c09e8525..c0bc478ce40ccf15d3ec11bba0289335
          models = _list_model_service_ids(
              client,
 diff --git a/tests/harnesses/antigravity_native/test_antigravity_native_gateway.py b/tests/harnesses/antigravity_native/test_antigravity_native_gateway.py
-index 99bbc6225acd56e79214d520144d7862d3a2fd8d..e0903625581f33421f672c5848e1ca3a86d07edf 100644
+index 796dcc13cd94e38139bc7a61f19586628488120a..38d909a290b0c170c054528af8e9aedb4a79208b 100644
 --- a/tests/harnesses/antigravity_native/test_antigravity_native_gateway.py
 +++ b/tests/harnesses/antigravity_native/test_antigravity_native_gateway.py
 @@ -15,13 +15,16 @@ from types import SimpleNamespace
@@ -169,7 +169,7 @@ index 99bbc6225acd56e79214d520144d7862d3a2fd8d..e0903625581f33421f672c5848e1ca3a
      wrap_agy_gateway_launch,
  )
  from omnigent.inner.credential_proxy import DatabricksProfileTokenProvider
-@@ -116,6 +119,51 @@ def test_gateway_environment_lists_served_models_and_tiers(served, models, tiers
+@@ -137,6 +140,51 @@ def test_gateway_environment_lists_served_models_and_tiers(served, models, tiers
      assert agy_model_names(("system.ai.gemini-3-8-flash", "databricks-gemini-3-8-flash")) == ()
  
  
@@ -194,7 +194,7 @@ index 99bbc6225acd56e79214d520144d7862d3a2fd8d..e0903625581f33421f672c5848e1ca3a
 +        # A kind takes its newest model, never a different kind of the same version.
 +        ("flash", "gemini-3.8-flash"),
 +        ("flash-lite", "gemini-3.8-flash-lite"),
-+        ("pro", "gemini-3.1-pro"),
++        ("pro", "gemini-3.1-pro-preview"),
 +        ("carbon", "gemini-4-carbon"),
 +    ],
 +)

@@ -26,16 +26,16 @@ Signed-off-by: Desidero <desidero@gmail.com>
 ---
  docs/open-items.md                            | 25 +++++---
  feature-map/open-items.md                     |  5 +-
- .../blocks/ChatMarkdown.storedItems.test.tsx  | 64 ++++++++++++++++++-
- web/src/components/blocks/ChatMarkdown.tsx    | 34 +++++-----
+ .../blocks/ChatMarkdown.storedItems.test.tsx  | 60 ++++++++++++++++++-
+ web/src/components/blocks/ChatMarkdown.tsx    | 34 ++++++-----
  web/src/components/chat/ItemReplyBox.tsx      |  9 ++-
- .../components/chat/ItemReplyCloseToggle.tsx  | 41 ++++++++++++
- .../chat/StoredOpenItemsPanel.test.tsx        | 44 +++++++++----
+ .../components/chat/ItemReplyCloseToggle.tsx  | 41 +++++++++++++
+ .../chat/StoredOpenItemsPanel.test.tsx        | 44 ++++++++++----
  .../components/chat/StoredOpenItemsPanel.tsx  | 36 ++++-------
  web/src/hooks/useItemCommentMode.test.tsx     |  2 +-
  web/src/hooks/useItemCommentMode.ts           |  8 +--
  web/src/lib/itemCommentDrafts.ts              |  2 -
- 11 files changed, 201 insertions(+), 69 deletions(-)
+ 11 files changed, 198 insertions(+), 68 deletions(-)
  create mode 100644 web/src/components/chat/ItemReplyCloseToggle.tsx
 
 diff --git a/docs/open-items.md b/docs/open-items.md
@@ -110,7 +110,7 @@ index cfce09e60fba4bbae8419e9bad6ef1a57a31f510..b7abb3139d8c7a464d0aa9647e326b42
  - Native approval: `tests/native/test_unprompted_tools.py::test_the_open_items_tools_run_unprompted`, and the Codex approval tables in `tests/harnesses/codex_native/app_server/test_session_profiles.py`.
  - Instruction text: `tests/runtime/test_prompt.py::test_stored_items_guidance_follows_the_open_items_tool_group`, `::test_stored_items_guidance_names_the_tools_and_never_strikes_labels`.
 diff --git a/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx b/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx
-index 561d15d081ed68b90b3b3764e2f875c5b1b4a9b4..785373a4dea022f20553dad62de5145719a9f37e 100644
+index ad784ca60142d9ece79da29d288e32c6fc462472..785373a4dea022f20553dad62de5145719a9f37e 100644
 --- a/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx
 @@ -1,5 +1,6 @@
@@ -142,15 +142,7 @@ index 561d15d081ed68b90b3b3764e2f875c5b1b4a9b4..785373a4dea022f20553dad62de51457
  });
  
  const DEFINING: ItemLabelSource = {
-@@ -139,11 +144,66 @@ describe("a stored item's chip", () => {
-     );
-     const context = screen.getByTestId("item-chat-context") as HTMLDetailsElement;
-     expect(context.open).toBe(false);
--    expect(summary.compareDocumentPosition(context) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-+    expect(
-+      summary.compareDocumentPosition(context) & Node.DOCUMENT_POSITION_FOLLOWING,
-+    ).toBeTruthy();
-     expect(context.textContent).toContain("In the conversation · Agent");
+@@ -146,6 +151,59 @@ describe("a stored item's chip", () => {
      expect(context.textContent).toContain("for you to read");
    });
  
@@ -211,10 +203,10 @@ index 561d15d081ed68b90b3b3764e2f875c5b1b4a9b4..785373a4dea022f20553dad62de51457
      const index = mergeStoredOpenItems(chatIndex(), [storedItem("Q1"), storedItem("R1")]);
      renderChip("Recap: [Q1].", index);
 diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
-index c159194633324408bbe1b7adcc5fc3e38abdb3f9..a1ffdcb1cafc6de7d133a709f77dd5781f95491c 100644
+index ed53215813ebc4b576ecc6bca2c823e1bfb55f4f..60c4245fa815328b93d103e4691445e2fa56ee39 100644
 --- a/web/src/components/blocks/ChatMarkdown.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.tsx
-@@ -106,6 +106,7 @@ import {
+@@ -110,6 +110,7 @@ import {
    useItemCommentState,
  } from "@/lib/itemCommentDrafts";
  import { ItemReplyBox, type ItemReplyBoxHandle } from "@/components/chat/ItemReplyBox";
@@ -222,7 +214,7 @@ index c159194633324408bbe1b7adcc5fc3e38abdb3f9..a1ffdcb1cafc6de7d133a709f77dd578
  import { getCurrentAuthorId } from "@/lib/identity";
  import { SessionImage } from "@/components/SessionImage";
  import { Button } from "@/components/ui/button";
-@@ -1326,8 +1327,8 @@ function RecordChatItem({ item, sessionId }: { item: ItemLabelEntry; sessionId:
+@@ -1316,8 +1317,8 @@ function RecordChatItem({ item, sessionId }: { item: ItemLabelEntry; sessionId:
   * then its replies and resolution, each once, then the chat block it came up
   * in, folded. A label only in the chat shows its defining block, the comments
   * sent on it (with the agent's reply to each) and how the chat closed it.
@@ -233,7 +225,7 @@ index c159194633324408bbe1b7adcc5fc3e38abdb3f9..a1ffdcb1cafc6de7d133a709f77dd578
   */
  function ItemLabelPreview({
    item,
-@@ -1364,6 +1365,21 @@ function ItemLabelPreview({
+@@ -1354,6 +1355,21 @@ function ItemLabelPreview({
      // Before the popover's own autofocus, which then leaves focus here.
      if (focusReply) replyBox.current?.focus({ preventScroll: true });
    }, [focusReply]);
@@ -255,7 +247,7 @@ index c159194633324408bbe1b7adcc5fc3e38abdb3f9..a1ffdcb1cafc6de7d133a709f77dd578
    return (
      <div
        className="flex flex-col gap-2"
-@@ -1474,19 +1490,7 @@ function ItemLabelPreview({
+@@ -1464,19 +1480,7 @@ function ItemLabelPreview({
            )}
          </div>
        )}
@@ -505,10 +497,10 @@ index b3d6ac80d77064b53c5c734ccb4569569692b554..05c57ef82a42f2343ca94b25db5a1aa0
      composer = { text: "Use the account's zone.", files: [], mentions: [], sessions: [] };
      act(() => result.current.saveComment());
 diff --git a/web/src/hooks/useItemCommentMode.ts b/web/src/hooks/useItemCommentMode.ts
-index c366ac89a14cb4df3e6c63a803379741a75f02ed..81cde0db67c83f61ccbe48ee965670586dddcdb1 100644
+index eedc3e69d4e5846312f3aaca6aeb6888c81d6ba2..08325a8efa17380b688ab07431da5ad458b2b716 100644
 --- a/web/src/hooks/useItemCommentMode.ts
 +++ b/web/src/hooks/useItemCommentMode.ts
-@@ -291,12 +291,12 @@ export function useItemCommentMode({
+@@ -289,12 +289,12 @@ export function useItemCommentMode({
              (d) => d.id === next.draftId && !d.submissionId,
            )
          : undefined;

@@ -55,6 +55,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  omnigent/server/schemas.py                    |  12 +-
  omnigent/tools/builtins/spawn.py              |   9 +-
  omnigent/util/reasoning_effort.py             |  65 ++++++++-
+ openapi.json                                  |   6 +-
  .../app_server/test_reasoning_effort.py       |  77 +++++++++++
  .../test_codex_native_side_chat.py            |  37 +++++
  tests/inner/test_codex_executor.py            |  90 +++++++++++++
@@ -76,10 +77,10 @@ Signed-off-by: Desidero <desidero@gmail.com>
  web/src/lib/sessionCapabilities.test.ts       |   2 +
  web/src/lib/sessionCapabilities.ts            |   2 +
  web/src/shell/NewChatDialog.tsx               |   5 +-
- 38 files changed, 919 insertions(+), 72 deletions(-)
+ 39 files changed, 922 insertions(+), 75 deletions(-)
 
 diff --git a/docs/AGENT_YAML_SPEC.md b/docs/AGENT_YAML_SPEC.md
-index 3a86d90f6fe5defa12a2a21aeeb7253503b508f9..708095658216aa85167ee8444cd3ffb314d27ec9 100644
+index 4bfb06618d0ae60b9d382d5d35c1732785770674..85ad36174e5a74abc28c1cd1a2473df215445316 100644
 --- a/docs/AGENT_YAML_SPEC.md
 +++ b/docs/AGENT_YAML_SPEC.md
 @@ -99,6 +99,18 @@ launch. The older `llm.reasoning_effort` is still accepted as a back-compat alia
@@ -102,7 +103,7 @@ index 3a86d90f6fe5defa12a2a21aeeb7253503b508f9..708095658216aa85167ee8444cd3ffb3
  only to Cursor's own backend and has no custom API base-URL, so the Databricks
  gateway / `auth.type: databricks` does not apply. Authenticate it with
 diff --git a/feature-map/composer.md b/feature-map/composer.md
-index 0924904f66e5fd989127982e72bbd4738442edc9..8ebcb96fe62299657c04d3daf033f9ece881953e 100644
+index 16e2c2bb072ced99192e9a633b27a3e1d990485c..80149b43644e0479c3e7101bae580b37b44455e8 100644
 --- a/feature-map/composer.md
 +++ b/feature-map/composer.md
 @@ -104,7 +104,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
@@ -118,7 +119,7 @@ index 0924904f66e5fd989127982e72bbd4738442edc9..8ebcb96fe62299657c04d3daf033f9ec
  - `side-chat-settings`: the side-chat model/effort pill uses the same catalog
    and capability rules. Draft selections apply when the child is created;
    live selections update that child's session. A live Claude picker follows
-@@ -618,7 +622,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
+@@ -673,7 +677,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
    opening the menu; the draft and focus stay put.
  - For a custom `claude-sdk` or `codex` agent session, open configuration and
    pick an effort rung; the ladder is the harness's declared family (anthropic
@@ -131,10 +132,10 @@ index 0924904f66e5fd989127982e72bbd4738442edc9..8ebcb96fe62299657c04d3daf033f9ec
    Claude SDK `/compact` still operates on the existing client's context.
    `/effort default` restores the harness's default. This is the in-session
 diff --git a/feature-map/native-harnesses.md b/feature-map/native-harnesses.md
-index 6120b8f3e550ceaf782a73910590c312095bc40f..af317f945eb401c4c45f76481583406f2d476e1f 100644
+index 5e921a28891618e0a01c618ab558a7450ee0c067..a6ba86ab75db92172ea4ade38df278e6d4ab403e 100644
 --- a/feature-map/native-harnesses.md
 +++ b/feature-map/native-harnesses.md
-@@ -1061,6 +1061,15 @@ Cross-harness journeys:
+@@ -1116,6 +1116,15 @@ Cross-harness journeys:
    still use it and retry the write until a terminal switch rewrites the config.
    Routed switches and turns read the same record
    (`tests/harnesses/codex_native/test_codex_native_hook.py::test_routed_model_switch_keeps_an_effort_whose_config_write_failed`).
@@ -151,7 +152,7 @@ index 6120b8f3e550ceaf782a73910590c312095bc40f..af317f945eb401c4c45f76481583406f
    `tests/server/integration/test_codex_effort_forward_failure.py::test_rejected_reset_returns_error_and_preserves_applied_settings`,
    `tests/server/integration/test_codex_effort_forward_failure.py::test_rejected_change_preserves_concurrent_selection_and_sibling_settings`,
 diff --git a/omnigent/harness_capabilities.py b/omnigent/harness_capabilities.py
-index fccaedb6599f60e0a1457287c490d7c09e7457f4..1241698e14f1d49d7ef7727b62d5199c2962e416 100644
+index c01703307e24d4303851c3df8e3f13e2ce9168a9..f915b44763af587537ffd3d907042ab863b5b45e 100644
 --- a/omnigent/harness_capabilities.py
 +++ b/omnigent/harness_capabilities.py
 @@ -58,6 +58,9 @@ class EffortFamily(str, Enum):
@@ -165,10 +166,10 @@ index fccaedb6599f60e0a1457287c490d7c09e7457f4..1241698e14f1d49d7ef7727b62d5199c
      # (Sol reaches ``ultra``); the SDK codex wire caps at ``xhigh``.
      CODEX_NATIVE = "codex-native"
 diff --git a/omnigent/harness_plugins.py b/omnigent/harness_plugins.py
-index f08ce9ecfb9c1e9c4a046e63fac01ab039613b24..62fbff8bd54ff8f2f5e85f4010abbfd03fdcf19d 100644
+index e85565094cca162e03d90e78b14ee6d04bd49e0c..e80babab5dbca13dbbc3f54d29d9a29273b77fa1 100644
 --- a/omnigent/harness_plugins.py
 +++ b/omnigent/harness_plugins.py
-@@ -617,7 +617,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
+@@ -647,7 +647,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
          _IM.CLI_SUBPROCESS,
          _EL.JSONRPC,
          _RS.WARM_REATTACH,
@@ -178,7 +179,7 @@ index f08ce9ecfb9c1e9c4a046e63fac01ab039613b24..62fbff8bd54ff8f2f5e85f4010abbfd0
          _AU.OMNIGENT_CREDENTIAL,
          subagents=False,
 diff --git a/omnigent/harnesses/codex_native/app_server.py b/omnigent/harnesses/codex_native/app_server.py
-index 43f47e968afa5280703dc723943bf4813dd7c73f..a8e116d9963de2832c073c9d02d765eba328a920 100644
+index 4ac56c90360d7e21dee70fefb11a0df7aa044a82..39cdbe311ec917cdb8646727780a9294ed1b3de7 100644
 --- a/omnigent/harnesses/codex_native/app_server.py
 +++ b/omnigent/harnesses/codex_native/app_server.py
 @@ -132,8 +132,11 @@ from omnigent.process_logging import (
@@ -289,10 +290,10 @@ index 43f47e968afa5280703dc723943bf4813dd7c73f..a8e116d9963de2832c073c9d02d765eb
  
  
 diff --git a/omnigent/harnesses/codex_native/side_chat.py b/omnigent/harnesses/codex_native/side_chat.py
-index 6cb808c90d9cc403a04f8e7c20242af070383637..92c8db5963a554c00b35e108311a29886fe8b677 100644
+index 20e61284699ac58e64e8b15ef4f93307aca24e0a..4916b8bf10e8af79e6aea27d0191da7687fe48e9 100644
 --- a/omnigent/harnesses/codex_native/side_chat.py
 +++ b/omnigent/harnesses/codex_native/side_chat.py
-@@ -426,7 +426,14 @@ async def fork_ephemeral_side_thread(
+@@ -549,7 +549,14 @@ async def _inject_side_boundary(
  
  
  class SideChatEffortUnavailable(ValueError):
@@ -308,7 +309,7 @@ index 6cb808c90d9cc403a04f8e7c20242af070383637..92c8db5963a554c00b35e108311a2988
  
  
  async def _resolve_side_effort(
-@@ -437,7 +444,10 @@ async def _resolve_side_effort(
+@@ -560,7 +567,10 @@ async def _resolve_side_effort(
      transport: str | None,
  ) -> str:
      """Resolve effort against the live thread when no model override was saved."""
@@ -320,7 +321,7 @@ index 6cb808c90d9cc403a04f8e7c20242af070383637..92c8db5963a554c00b35e108311a2988
  
      if model is None:
          response = await codex_client.request(
-@@ -448,11 +458,18 @@ async def _resolve_side_effort(
+@@ -571,11 +581,18 @@ async def _resolve_side_effort(
          actual_model = thread.get("model") if isinstance(thread, dict) else None
          model = actual_model if isinstance(actual_model, str) and actual_model else None
      try:
@@ -344,7 +345,7 @@ index 6cb808c90d9cc403a04f8e7c20242af070383637..92c8db5963a554c00b35e108311a2988
  
  async def submit_side_turn(
 diff --git a/omnigent/inner/codex_executor.py b/omnigent/inner/codex_executor.py
-index a540b066f4da68c068a5ff3037df6b21438b81bc..49a0b2fad9866b571a664fcfbe79b7fb18d48a90 100644
+index 9bdbae0d639499b9d32b7ad39c67dcab8d6da6e3..017ccd5e05c300319dd3c3d7b7b637ae9f5007cf 100644
 --- a/omnigent/inner/codex_executor.py
 +++ b/omnigent/inner/codex_executor.py
 @@ -81,7 +81,14 @@ from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
@@ -363,7 +364,7 @@ index a540b066f4da68c068a5ff3037df6b21438b81bc..49a0b2fad9866b571a664fcfbe79b7fb
  
  from . import _proc
  from ._subprocess_lifecycle import (
-@@ -4331,29 +4338,63 @@ class _CodexAppServerSession:
+@@ -4347,29 +4354,63 @@ class _CodexAppServerSession:
              if phase == "final_answer":
                  return final_response
  
@@ -444,7 +445,7 @@ index a540b066f4da68c068a5ff3037df6b21438b81bc..49a0b2fad9866b571a664fcfbe79b7fb
          raise RuntimeError(
              f"Cannot restore Codex default reasoning effort for {self._thread_model!r}: "
              "the app-server did not provide a default. Select an explicit effort or "
-@@ -4440,6 +4481,16 @@ class _CodexAppServerSession:
+@@ -4459,6 +4500,16 @@ class _CodexAppServerSession:
              self._last_turn_usage = None
  
          assert self.thread_id is not None
@@ -462,10 +463,10 @@ index a540b066f4da68c068a5ff3037df6b21438b81bc..49a0b2fad9866b571a664fcfbe79b7fb
          goal_objective = _goal_objective_from_content(latest_user_content)
          if goal_objective is not None:
 diff --git a/omnigent/repl/_repl.py b/omnigent/repl/_repl.py
-index 8050119eda67f0cfaa6c3cceee761e7da38097f6..7e48b6bfb30772e998bcbf0456f7fc3c8875ac1c 100644
+index 7ec27b2e499bb790a38c95a86d6a290f8a8f0d96..a564f35127d89c0fccd58948bddc28256ac56ec6 100644
 --- a/omnigent/repl/_repl.py
 +++ b/omnigent/repl/_repl.py
-@@ -5168,7 +5168,17 @@ async def _cmd_theme(
+@@ -5170,7 +5170,17 @@ async def _cmd_theme(
      host.output(_build_preview(selected.name))
  
  
@@ -484,7 +485,7 @@ index 8050119eda67f0cfaa6c3cceee761e7da38097f6..7e48b6bfb30772e998bcbf0456f7fc3c
  _EFFORT_CLEAR_ALIASES = {"default", "off", "reset"}
  
  
-@@ -5235,7 +5245,7 @@ async def _cmd_effort(
+@@ -5237,7 +5247,7 @@ async def _cmd_effort(
              Text.from_markup(
                  "  [bold red]Invalid effort: "
                  f"{value} · expected none, minimal, low, medium, high, "
@@ -494,10 +495,10 @@ index 8050119eda67f0cfaa6c3cceee761e7da38097f6..7e48b6bfb30772e998bcbf0456f7fc3c
          )
          return
 diff --git a/omnigent/runner/app.py b/omnigent/runner/app.py
-index dbcd8d4f10b582e6aba740b2ef94fb4f4c4fac75..fc1402bb4298f4007f7690f3f8d91c0d8ec891e9 100644
+index e9d3aa11fb51aeb9bb83db8b9fd1267e1cac6194..6bbb605e0c97cfdc6b61bd37a447282618468a8c 100644
 --- a/omnigent/runner/app.py
 +++ b/omnigent/runner/app.py
-@@ -8894,12 +8894,13 @@ def create_runner_app(
+@@ -9998,12 +9998,13 @@ def create_runner_app(
                          "detail": _rpc_message,
                      },
                  )
@@ -513,7 +514,7 @@ index dbcd8d4f10b582e6aba740b2ef94fb4f4c4fac75..fc1402bb4298f4007f7690f3f8d91c0d
                              "Could not resolve the side chat's default effort. "
                              "Select an explicit effort and retry."
                          ),
-@@ -9445,6 +9446,18 @@ def create_runner_app(
+@@ -10626,6 +10627,18 @@ def create_runner_app(
                      # Confirm the refusal was not kept, so the server may roll it back.
                      return _acknowledge_settings_rollback(response)
                  return response
@@ -533,7 +534,7 @@ index dbcd8d4f10b582e6aba740b2ef94fb4f4c4fac75..fc1402bb4298f4007f7690f3f8d91c0d
              # forwarded turn body (see ``_turn_reasoning``).
              if effort:
 diff --git a/omnigent/runner/native_controls.py b/omnigent/runner/native_controls.py
-index eecd63fabc1ed54c6cf76f03ed113d44f8f7c1e0..77bdf403523a0e359312a8c7af174a4be7764f95 100644
+index 103a8a59d69f7934ba3dff4bd6cd4bd6d5d553bd..0bf6a0e90f55fb67f2860bc38f6a34eb7c868f03 100644
 --- a/omnigent/runner/native_controls.py
 +++ b/omnigent/runner/native_controls.py
 @@ -552,7 +552,7 @@ def build_native_controls(
@@ -592,10 +593,10 @@ index eecd63fabc1ed54c6cf76f03ed113d44f8f7c1e0..77bdf403523a0e359312a8c7af174a4b
              update_pending = False
              try:
 diff --git a/omnigent/server/API.md b/omnigent/server/API.md
-index b281c039153a11e5a9bbeeb852c20b8ab7ce9bc5..69e605607d0158f3e643c7a0b6c254278078a36e 100644
+index 1a95dd5eb9b927405d0d5ef67dcdc6888fa70a7c..7c378b703af1ef1f730667ba923b3d90fe608711 100644
 --- a/omnigent/server/API.md
 +++ b/omnigent/server/API.md
-@@ -570,7 +570,7 @@ Request parts:
+@@ -576,7 +576,7 @@ Request parts:
  
    metadata (JSON string, required)
      Session metadata. Shape matches `SessionCreateMetadata`:
@@ -624,10 +625,10 @@ index a6759bfa1a7cfc54709ef59e1da65e4d1c260332..ff2da2c9b44d388572b3dcbbe3a34587
  GET /v1/sessions/{session_id}/codex_goal
  ```
 diff --git a/omnigent/server/routes/sessions/routes_core.py b/omnigent/server/routes/sessions/routes_core.py
-index 0810534091f552a5776ffcddc0cc9704d983ed4b..5e191fbc6002d67bb4937fa7cd59494e8dafafb9 100644
+index 4eb9958571af512f8cde3c7729804e28b083a150..44fc6c2e4eba300a176c19a961daf8f4b0ea8dbf 100644
 --- a/omnigent/server/routes/sessions/routes_core.py
 +++ b/omnigent/server/routes/sessions/routes_core.py
-@@ -887,6 +887,16 @@ def _unsupported_model_detail(result: _RunnerForwardResult | None) -> str | None
+@@ -941,6 +941,16 @@ def _unsupported_model_detail(result: _RunnerForwardResult | None) -> str | None
      return detail if isinstance(detail, str) and detail else "This terminal cannot use that model."
  
  
@@ -644,7 +645,7 @@ index 0810534091f552a5776ffcddc0cc9704d983ed4b..5e191fbc6002d67bb4937fa7cd59494e
  @dataclasses.dataclass(frozen=True)
  class _SessionBatchReads:
      """Per-batch enrichment reads behind one ``GET /sessions`` page."""
-@@ -5794,12 +5804,29 @@ def register_core_routes(
+@@ -6167,12 +6177,29 @@ def register_core_routes(
                      began=began,
                      saved=saved,
                  )
@@ -675,10 +676,10 @@ index 0810534091f552a5776ffcddc0cc9704d983ed4b..5e191fbc6002d67bb4937fa7cd59494e
              if not combined_model_forward:
                  _model_forward = await _forward_session_change_to_runner(
 diff --git a/omnigent/server/schemas.py b/omnigent/server/schemas.py
-index deb136b746ec6af60999e265bad23815f40938dc..5d4521e5e0a9d2af4823fe8b67edea4221c9b38c 100644
+index 3d7daaaef362f79ec5a03e233c01ad468b629e41..2cb374857d8bdb0cc27fb8ba51b4a4f255d56c43 100644
 --- a/omnigent/server/schemas.py
 +++ b/omnigent/server/schemas.py
-@@ -2083,8 +2083,8 @@ class SessionCreateMetadata(_SandboxProfileSelection):
+@@ -2132,8 +2132,8 @@ class SessionCreateMetadata(_SandboxProfileSelection):
      :param reasoning_effort: Optional per-session reasoning-effort
          hint. Accepted metadata values are ``"none"``,
          ``"minimal"``, ``"low"``, ``"medium"``, ``"high"``,
@@ -689,7 +690,7 @@ index deb136b746ec6af60999e265bad23815f40938dc..5d4521e5e0a9d2af4823fe8b67edea42
          default.
      :param model_override: Optional per-session LLM model override, e.g.
          ``"databricks-claude-sonnet-4-6"``; the same session-level field as
-@@ -2500,8 +2500,8 @@ class SessionResponse(BaseModel):
+@@ -2553,8 +2553,8 @@ class SessionResponse(BaseModel):
          non-managed or non-resumable hosts.
      :param reasoning_effort: Per-session reasoning-effort hint.
          Accepted metadata values are ``"none"``, ``"minimal"``,
@@ -700,7 +701,7 @@ index deb136b746ec6af60999e265bad23815f40938dc..5d4521e5e0a9d2af4823fe8b67edea42
          turn executes. ``None`` means use the agent default.
      :param items: Committed conversation items in chronological
          order. Empty for a freshly created session.
-@@ -2822,8 +2822,8 @@ class UpdateSessionRequest(BaseModel):
+@@ -2880,8 +2880,8 @@ class UpdateSessionRequest(BaseModel):
          labels; keys not present are left untouched.
      :param reasoning_effort: Per-session reasoning-effort hint.
          Accepted metadata values are ``"none"``, ``"minimal"``,
@@ -712,10 +713,10 @@ index deb136b746ec6af60999e265bad23815f40938dc..5d4521e5e0a9d2af4823fe8b67edea42
          the session override. ``None`` leaves unchanged.
      :param model_override: Per-session LLM model override, e.g.
 diff --git a/omnigent/tools/builtins/spawn.py b/omnigent/tools/builtins/spawn.py
-index 5885c392c1ba58527284ffd85f97e9c65089513c..55fcf0eaf370490a4c577ec3920d7feda157fe04 100644
+index b69edf7281e42d85b4c30de67ec11c7cc0ea00df..6d71de2f44a298d388955e3fd8e0166aa9f2b372 100644
 --- a/omnigent/tools/builtins/spawn.py
 +++ b/omnigent/tools/builtins/spawn.py
-@@ -388,6 +388,7 @@ def _build_sys_session_send_schema(
+@@ -389,6 +389,7 @@ def _build_sys_session_send_schema(
                                              "xhigh",
                                              "max",
                                              "ultra",
@@ -723,7 +724,7 @@ index 5885c392c1ba58527284ffd85f97e9c65089513c..55fcf0eaf370490a4c577ec3920d7fed
                                          ],
                                          "description": (
                                              "Optional reasoning level for the "
-@@ -395,7 +396,9 @@ def _build_sys_session_send_schema(
+@@ -396,7 +397,9 @@ def _build_sys_session_send_schema(
                                              "only when this send CREATES the "
                                              "session; unsupported harness/value "
                                              "combinations are rejected. Omitted = "
@@ -734,7 +735,7 @@ index 5885c392c1ba58527284ffd85f97e9c65089513c..55fcf0eaf370490a4c577ec3920d7fed
                                          ),
                                      },
                                      "file_ids": {
-@@ -1165,12 +1168,14 @@ class SysSessionCreateTool(Tool):
+@@ -1170,12 +1173,14 @@ class SysSessionCreateTool(Tool):
                                  "xhigh",
                                  "max",
                                  "ultra",
@@ -863,6 +864,37 @@ index b4faab2a682c5c86c165e46ab2a66fcd520e2414..3e29247b090644d7ad5fb8fd67413973
  # Some models served through a harness reject the harness's full effort ladder.
  # GLM on the codex/Responses wire accepts only up to ``high`` (no ``xhigh``), so
  # a user default of ``xhigh``/``max`` 400s the turn. Map such a model to the
+diff --git a/openapi.json b/openapi.json
+index b3e9a3356aa195fd13b6b3a7619bc521f148a28d..3079807a63089123315530bcb15d6841f4be6f46 100644
+--- a/openapi.json
++++ b/openapi.json
+@@ -10672,7 +10672,7 @@
+               }
+             ],
+             "default": null,
+-            "description": "Optional per-session reasoning-effort hint. Accepted metadata values are `\"none\"`, `\"minimal\"`, `\"low\"`, `\"medium\"`, `\"high\"`, `\"xhigh\"`, `\"max\"`, and `\"ultra\"`. Provider-specific support is validated when a turn executes. `None` means use the agent default.",
++            "description": "Optional per-session reasoning-effort hint. Accepted metadata values are `\"none\"`, `\"minimal\"`, `\"low\"`, `\"medium\"`, `\"high\"`, `\"xhigh\"`, `\"max\"`, `\"ultra\"`, and Codex's `\"persistent\"`. Provider-specific support is validated when a turn executes. `None` means use the agent default.",
+             "title": "Reasoning Effort"
+           },
+           "sandbox_profile_id": {
+@@ -14774,7 +14774,7 @@
+                 "type": "null"
+               }
+             ],
+-            "description": "Per-session reasoning-effort hint. Accepted metadata values are `\"none\"`, `\"minimal\"`, `\"low\"`, `\"medium\"`, `\"high\"`, `\"xhigh\"`, and `\"max\"`. Provider-specific support is validated when a turn executes. `None` means use the agent default.",
++            "description": "Per-session reasoning-effort hint. Accepted metadata values are `\"none\"`, `\"minimal\"`, `\"low\"`, `\"medium\"`, `\"high\"`, `\"xhigh\"`, `\"max\"`, `\"ultra\"`, and Codex's `\"persistent\"`. Provider-specific support is validated when a turn executes. `None` means use the agent default.",
+             "title": "Reasoning Effort"
+           },
+           "root_conversation_id": {
+@@ -18172,7 +18172,7 @@
+                 "type": "null"
+               }
+             ],
+-            "description": "Per-session reasoning-effort hint. Accepted metadata values are `\"none\"`, `\"minimal\"`, `\"low\"`, `\"medium\"`, `\"high\"`, `\"xhigh\"`, and `\"max\"`. Provider-specific support is validated when a turn executes. Clear aliases such as `\"default\"` remove the session override. `None` leaves unchanged.",
++            "description": "Per-session reasoning-effort hint. Accepted metadata values are `\"none\"`, `\"minimal\"`, `\"low\"`, `\"medium\"`, `\"high\"`, `\"xhigh\"`, `\"max\"`, `\"ultra\"`, and Codex's `\"persistent\"`. Provider-specific support is validated when a turn executes. Clear aliases such as `\"default\"` remove the session override. `None` leaves unchanged.",
+             "title": "Reasoning Effort"
+           },
+           "runner_id": {
 diff --git a/tests/harnesses/codex_native/app_server/test_reasoning_effort.py b/tests/harnesses/codex_native/app_server/test_reasoning_effort.py
 index 3514621178686e0d58eb85a6872e0ed6f904b2a2..27c9b37bfeab0685e621a9fbfc75c0cfe964c87a 100644
 --- a/tests/harnesses/codex_native/app_server/test_reasoning_effort.py
@@ -952,13 +984,13 @@ index 3514621178686e0d58eb85a6872e0ed6f904b2a2..27c9b37bfeab0685e621a9fbfc75c0cf
      client = AsyncMock(spec=app_server.CodexAppServerClient)
      client.request.side_effect = [
 diff --git a/tests/harnesses/codex_native/test_codex_native_side_chat.py b/tests/harnesses/codex_native/test_codex_native_side_chat.py
-index 022543099bd2a49d3ceb3275358c7a801132f093..607e54c493129d5c70d7cf69b2fe65acaea72849 100644
+index 236abf8c17c76e6f08e87caf86d026efaa7a328d..0418a5c0362728802d6d10a2a93b6927baeac2d0 100644
 --- a/tests/harnesses/codex_native/test_codex_native_side_chat.py
 +++ b/tests/harnesses/codex_native/test_codex_native_side_chat.py
-@@ -1163,3 +1163,40 @@ def test_old_side_chat_forwarder_cannot_unregister_its_replacement(tmp_path: Pat
-     side_chat.unregister_side_chat_forwarder(tmp_path, old)
-     assert side_chat._side_chat_forwarders[tmp_path].codex_client is replacement
-     side_chat.unregister_side_chat_forwarder(tmp_path, replacement)
+@@ -1889,3 +1889,40 @@ async def test_cancelled_resume_joins_restamp_before_next_recovery(
+     assert records[1:] == local_records[1:]
+     assert records[-1]["payload"]["info"]["total_token_usage"] == usage
+     assert read_child_usage_baselines(tmp_path)[thread_id] == (4, 2, 1)
 +
 +
 +@pytest.mark.asyncio
@@ -997,7 +1029,7 @@ index 022543099bd2a49d3ceb3275358c7a801132f093..607e54c493129d5c70d7cf69b2fe65ac
 +        },
 +    )
 diff --git a/tests/inner/test_codex_executor.py b/tests/inner/test_codex_executor.py
-index 53f91e110b5865fbd0c616e4972c5be691664411..f641214a0401b9acf480e6ff1c60789bec7044d6 100644
+index f7d7de20a797b7da20301345b34a62e6b0db2634..450d253ae17e2ac42d66bd7ba3c80f3ff4ee6550 100644
 --- a/tests/inner/test_codex_executor.py
 +++ b/tests/inner/test_codex_executor.py
 @@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, Mock, patch
@@ -1105,10 +1137,10 @@ index 53f91e110b5865fbd0c616e4972c5be691664411..f641214a0401b9acf480e6ff1c60789b
          """Failed resets must not start with stale effort or mark Default applied."""
  
 diff --git a/tests/runner/test_app_sessions_native_events_lifecycle.py b/tests/runner/test_app_sessions_native_events_lifecycle.py
-index 18bc2d22cb21adaf0019dac90f147b4b5304e30d..80c917e9dee29c10fbd33561b703d36c701628f9 100644
+index 60eab5f90397ef40c3c118e7099890b456cebd23..d5e8ff0644a8b0a72b730e735c6f5a00f1009849 100644
 --- a/tests/runner/test_app_sessions_native_events_lifecycle.py
 +++ b/tests/runner/test_app_sessions_native_events_lifecycle.py
-@@ -336,6 +336,48 @@ async def test_codex_native_reset_without_a_current_model_is_rejected_before_con
+@@ -338,6 +338,48 @@ async def test_codex_native_reset_without_a_current_model_is_rejected_before_con
      assert codex_native_bridge.read_codex_config_effort(bridge_dir) == "xhigh"
  
  
@@ -1157,7 +1189,7 @@ index 18bc2d22cb21adaf0019dac90f147b4b5304e30d..80c917e9dee29c10fbd33561b703d36c
  @pytest.mark.asyncio
  @pytest.mark.parametrize("stalled", ["connect", "update", "resume", "retry", "close"])
  async def test_codex_native_settings_update_times_out_and_releases_the_lock(
-@@ -576,6 +618,91 @@ async def test_codex_native_model_switch_inherits_an_effort_whose_config_write_f
+@@ -578,6 +620,91 @@ async def test_codex_native_model_switch_inherits_an_effort_whose_config_write_f
      assert codex_native_bridge.read_codex_config_effort(bridge_dir) == expected_config_effort
  
  
@@ -1357,10 +1389,10 @@ index e10b36d0ef17ce29855759c4110ae99ed19612cc..f7f7c6d7d3a15fdc144ef5083a1fc1be
      ("attempted", "newer_effort"),
      [("default", None), ("default", "high"), ("high", "high")],
 diff --git a/tests/server/integration/test_sessions_endpoints.py b/tests/server/integration/test_sessions_endpoints.py
-index 820e71eced44b27b898f9e043db6d4038249b160..ed2047dbb41dc5343e05204d7b83bd41c1b43ae0 100644
+index d0c798064c53af38129a6c3deb0f54240f82359b..1d6b64cf54730c7c859fddc118054a669a028993 100644
 --- a/tests/server/integration/test_sessions_endpoints.py
 +++ b/tests/server/integration/test_sessions_endpoints.py
-@@ -10808,6 +10808,44 @@ async def test_patch_model_override_surfaces_a_refused_native_forward(
+@@ -11016,6 +11016,44 @@ async def test_patch_model_override_surfaces_a_refused_native_forward(
      assert "did not confirm the switch" in errors[0]["error"]["message"]
  
  
@@ -1406,10 +1438,10 @@ index 820e71eced44b27b898f9e043db6d4038249b160..ed2047dbb41dc5343e05204d7b83bd41
      client: httpx.AsyncClient,
      monkeypatch: pytest.MonkeyPatch,
 diff --git a/tests/test_harness_capabilities.py b/tests/test_harness_capabilities.py
-index 9823b2bff74fa3b3913980d01bfdfcd326fc61cb..d57aa6fe48356546a2c9888530953cf921aa60bf 100644
+index 56368c7d3a22ef91d9622465ea7393f8615e5357..3533e730c1077fcc08332d415924e8e8b9f6cbd8 100644
 --- a/tests/test_harness_capabilities.py
 +++ b/tests/test_harness_capabilities.py
-@@ -122,13 +122,13 @@ def test_p0_bench_harnesses_declare_interrupt_and_streaming() -> None:
+@@ -153,13 +153,13 @@ def test_p0_bench_harnesses_declare_interrupt_and_streaming() -> None:
  
  def test_pi_harnesses_declare_the_pi_effort_family() -> None:
      """Both pi harnesses advertise pi's 7-level ladder, not "no effort knob"."""
@@ -1766,10 +1798,10 @@ index ba3cf3d2b8f6b4a91decd83e5138e6f7b2572868..be26c7d6a986a2d95c084f5ad58eb049
    copilot: ["low", "medium", "high", "xhigh"],
    pi: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
 diff --git a/web/src/shell/NewChatDialog.tsx b/web/src/shell/NewChatDialog.tsx
-index add8bae039a31a2a0be27885639c261336ee4377..f11220c0a77ed25b1ce3d0ddf43da6176dfefe74 100644
+index dd6077d474d296860a763dc0e745b1552626f991..469345fc41a07dd7600348c482981d40b8bb20b1 100644
 --- a/web/src/shell/NewChatDialog.tsx
 +++ b/web/src/shell/NewChatDialog.tsx
-@@ -64,6 +64,8 @@ import { useComposerConfigCycleHotkeys } from "@/hooks/useComposerConfigCycleHot
+@@ -78,6 +78,8 @@ import { useComposerConfigCycleHotkeys } from "@/hooks/useComposerConfigCycleHot
  import { buildFusionSections } from "@/components/composer/fusionSections";
  import {
    compactModelTriggerLabel,
@@ -1778,7 +1810,7 @@ index add8bae039a31a2a0be27885639c261336ee4377..f11220c0a77ed25b1ce3d0ddf43da617
    nativeModelTooltip,
    normalizeEffortLabel,
  } from "@/lib/composerModelLabel";
-@@ -4562,7 +4564,7 @@ function NewChatLandingContent({
+@@ -4868,7 +4870,7 @@ function NewChatLandingContent({
    const pickerEffortOptions = sandboxDefaultModelsEnabled
      ? sandboxEffortLevels(pickerModelOptions, pickedModel).map((value) => ({
          value,
@@ -1787,7 +1819,7 @@ index add8bae039a31a2a0be27885639c261336ee4377..f11220c0a77ed25b1ce3d0ddf43da617
        }))
      : (nativeEffortOptions(selectedNativeHarness, pickerModelOptions, pickedModel) ?? []);
    const rememberPickerOptions = (harness: string, options: HarnessOptions) => {
-@@ -4782,6 +4784,7 @@ function NewChatLandingContent({
+@@ -5088,6 +5090,7 @@ function NewChatLandingContent({
                disabled: routingOn,
                onSelect: () => selectPickerEffort(option.value),
                testId: `new-chat-landing-agent-effort-${option.value}`,

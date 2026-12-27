@@ -21,29 +21,29 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
  docs/session-journal.md                       |  2 +-
- omnigent/server/routes/_agent_origin.py       | 27 +++++++++++++++++++
- omnigent/server/workflows.py                  | 12 +++++++++
- .../test_scheduled_tasks_routes.py            | 26 ++++++++++++++++++
- 4 files changed, 66 insertions(+), 1 deletion(-)
+ omnigent/server/routes/_agent_origin.py       | 27 +++++++++
+ omnigent/server/workflows.py                  | 12 ++++
+ .../test_scheduled_tasks_routes.py            | 57 +++++++++++++++----
+ 4 files changed, 86 insertions(+), 12 deletions(-)
 
 diff --git a/docs/session-journal.md b/docs/session-journal.md
-index d8f29522ec5ca984e8ac45f8bda25aa2f057c28c..8df484147b37440aa4cd0f362005a6f388bfa940 100644
+index 3191ac92c117754769397c06bb11bf5ac06036c4..31edb35b939e07b247a0ddbb0f4efc6a5e0c6148 100644
 --- a/docs/session-journal.md
 +++ b/docs/session-journal.md
 @@ -123,7 +123,7 @@ spec can drop it with `tool_groups.journal: false` (see
  | `sys_journal_write_status(status, step?, text?)`                    | Records a step's status. `step` may be left out when the plan has one step. Every status needs every step it depends on to be done first; otherwise the write fails with `step_not_ready`, naming them.                                                                         |
  | `sys_journal_write_note(body, step?)`                               | Adds a note.                                                                                                                                                                                                                                                                    |
  | `sys_workflow_request_input(step, questions)`                      | Asks the user about a task in the current plan and waits a few minutes for the answer. It marks the task `needs_input` with the first question, raises the questions as an elicitation in the Inbox with the options as buttons, and returns `{answered, answers}`, or `{answered: false, still_open: true}` when no answer came in time; a later answer reaches the session as a message. |
--| `sys_workflow_save(name, description, steps)` | Saves a reusable workflow for the session's owner through `POST /v1/workflows`, and returns `{id, name}`, or `name_taken`. The session's current plan is then written again naming the workflow, with no new chat line. The `save-workflow` skill says how to make the steps generic. A save from a session shared with edit access is refused. |
-+| `sys_workflow_save(name, description, steps)` | Saves a reusable workflow for the session's owner through `POST /v1/workflows`, and returns `{id, name}`, or `name_taken`. The session's current plan is then written again naming the workflow, with no new chat line. The `save-workflow` skill says how to make the steps generic. A save from a session shared with edit access is refused. Automations load a workflow's steps when they run, so workflows follow the same rule for a runner that names no calling session: its create, change or delete of a workflow is refused while any open session it serves is shared with edit access. |
+-| `sys_workflow_save(name, description, steps)` | Saves a reusable workflow for the session's owner through `POST /v1/workflows`, and returns `{id, name}`, or `name_taken`. The session's current plan is then written again naming the workflow, with no new chat line. The `save-workflow` skill says how to make the steps generic. A save from a session shared with edit or comment access is refused. |
++| `sys_workflow_save(name, description, steps)` | Saves a reusable workflow for the session's owner through `POST /v1/workflows`, and returns `{id, name}`, or `name_taken`. The session's current plan is then written again naming the workflow, with no new chat line. The `save-workflow` skill says how to make the steps generic. A save from a session shared with edit or comment access is refused. Automations load a workflow's steps when they run, so workflows follow the same rule for a runner that names no calling session: its create, change or delete of a workflow is refused while any open session it serves is shared with edit or comment access. |
  | `sys_workflow_load(workflow)` | Loads one of the owner's saved workflows by ID or name, with its steps. A name with no exact match returns `workflow_not_found` with the closest names. |
  | `sys_workflow_list(cursor?, limit?)` | Lists the owner's saved workflows by name, 20 at a time unless `limit` says otherwise (at most 50): each one's ID, name and the start of its description, without steps. `next_cursor` pages to the rest. |
  
 diff --git a/omnigent/server/routes/_agent_origin.py b/omnigent/server/routes/_agent_origin.py
-index 1e85c68523ed096c1988ccdf989f34ab611c23ba..74823207efd61216372291f861da4c72628c1812 100644
+index 0ee8f4bbe305328aa0ccacbd0aa22caca424b14a..e78941258d56e3812f5063b016e63c9360227432 100644
 --- a/omnigent/server/routes/_agent_origin.py
 +++ b/omnigent/server/routes/_agent_origin.py
-@@ -424,6 +424,33 @@ def require_agent_origin(
+@@ -441,6 +441,33 @@ def require_agent_origin(
      return verified_id
  
  
@@ -78,7 +78,7 @@ index 1e85c68523ed096c1988ccdf989f34ab611c23ba..74823207efd61216372291f861da4c72
      request: Request,
      target_id: str,
 diff --git a/omnigent/server/workflows.py b/omnigent/server/workflows.py
-index 45639dcef9983946bf5a74a613cdb31ec6f9acf1..f381bab876afa70eece0db70faeb6ffc11b59425 100644
+index 43659ae8f434ccf3c7704a3632f88d09a30dfe6d..66d4a773aca8573ee25f902d9555380b38dae9e9 100644
 --- a/omnigent/server/workflows.py
 +++ b/omnigent/server/workflows.py
 @@ -39,6 +39,7 @@ from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
@@ -108,10 +108,77 @@ index 45639dcef9983946bf5a74a613cdb31ec6f9acf1..f381bab876afa70eece0db70faeb6ffc
  
      @router.get("/workflows", response_model=WorkflowList)
 diff --git a/tests/server/integration/test_scheduled_tasks_routes.py b/tests/server/integration/test_scheduled_tasks_routes.py
-index 3131007353d4edad892888791dcd472a17780ea7..894e6d5d2213634215e93815d772681fdd514a89 100644
+index 1f77f63b6c227c13f179e27e02bec577d17e639d..9087d1bff2dc1162ccd0e29511a7a495af2bb506 100644
 --- a/tests/server/integration/test_scheduled_tasks_routes.py
 +++ b/tests/server/integration/test_scheduled_tasks_routes.py
-@@ -8254,6 +8254,32 @@ async def test_agents_reach_another_sessions_timers_only_from_private_sessions(
+@@ -1944,8 +1944,9 @@ async def test_project_owner_flag_keeps_the_collaborators_unsafe_mode_refusal(
+                 headers=headers,
+                 json={"permission_mode": "bypassPermissions"},
+             )
+-    assert response.status_code == 400, response.text
+-    assert "skips approval" in response.text
++    # The shared project's editors can add input to the source, so its mode is never read.
++    assert response.status_code == 403, response.text
++    assert "not shared with edit or comment access" in response.text
+ 
+ 
+ @pytest.mark.parametrize(
+@@ -9863,11 +9864,12 @@ async def test_role_automation_authority_grid(
+     assert deleted.status_code == (403 if read_only else 200), deleted.text
+     assert tasks.get(task_id) == (before_delete if read_only else None)
+     if factory_on and mode_case == "safe" and caller == "role" and target in {"own", "clone"}:
+-        # Updates and deletes refresh project activation under the lock.
++        # Updates and deletes refresh project activation under the lock. Each request also
++        # reads the project and its role once to refuse a source its sharing opens to others.
+         for reads, project_count, identity_count in (
+-            (create_reads, 1, 2 if target == "clone" else 1),
+-            (update_reads, 2, 2),
+-            (delete_reads, 2, 2),
++            (create_reads, 2, 3 if target == "clone" else 2),
++            (update_reads, 3, 3),
++            (delete_reads, 3, 3),
+         ):
+             assert sum("FROM projects" in sql for sql in reads) == project_count
+             assert sum("FROM project_identities" in sql for sql in reads) == identity_count
+@@ -9951,7 +9953,10 @@ async def test_role_automation_update_reuses_project_before_locked_refresh(
+     if update_kind == "clone_prompt":
+         target = created.json()["source_session_id"]
+         assert conversations.get_conversation(target).labels[PROJECT_IDENTITY_LABEL_KEY] == role
+-    assert sum("FROM projects" in sql for sql in create_reads) == (project_case != "unowned")
++    # With Factory on, the source's sharing is read before the project the task is filed in.
++    assert sum("FROM projects" in sql for sql in create_reads) == (
++        0 if project_case == "unowned" else 1 + factory_on
++    )
+     project_reads = []
+     target_reads = []
+     target_label_keys = []
+@@ -9994,7 +9999,8 @@ async def test_role_automation_update_reuses_project_before_locked_refresh(
+             )
+     finally:
+         event.remove(database, "before_cursor_execute", record_project_read)
+-    expected_status = {"same": 200, "different": 403, "unowned": 404}[project_case]
++    # A source in another person's project is refused before the project is looked up.
++    expected_status = {"same": 200, "different": 403, "unowned": 403}[project_case]
+     assert updated.status_code == expected_status, updated.text
+     if project_case == "same":
+         assert updated.json()["project_id"] == project
+@@ -10004,9 +10010,12 @@ async def test_role_automation_update_reuses_project_before_locked_refresh(
+         )
+         assert target_reads == [False, True], target_reads
+         assert all(set(AUTOMATION_SOURCE_LABEL_KEYS) <= keys for keys in target_label_keys)
+-    expected_reads = (
+-        [False, False] if project_case != "same" else [False, True] if factory_on else [False]
+-    )
++    # With Factory on, the first read checks the source's sharing.
++    expected_reads = {
++        "same": [False, False, True] if factory_on else [False],
++        "different": [False, False, False],
++        "unowned": [False],
++    }[project_case]
+     assert project_reads == expected_reads, project_reads
+     assert sum("FROM projects" in sql for sql in update_reads) == len(project_reads)
+ 
+@@ -10603,6 +10612,32 @@ async def test_agents_reach_another_sessions_timers_only_from_private_sessions(
          assert reached.status_code == 201, reached.text
  
  

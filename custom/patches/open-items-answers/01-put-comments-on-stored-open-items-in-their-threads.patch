@@ -46,7 +46,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  docs/chat-item-labels.md                      |   8 +-
  docs/open-items.md                            |  31 +++
  feature-map/open-items.md                     |   4 +
- .../blocks/ChatMarkdown.storedItems.test.tsx  | 179 +++++++++++++
+ .../blocks/ChatMarkdown.storedItems.test.tsx  | 181 +++++++++++++
  web/src/components/blocks/ChatMarkdown.tsx    | 149 ++++++++++-
  .../chat/StoredOpenItemsPanel.test.tsx        |  64 +++++
  .../components/chat/StoredOpenItemsPanel.tsx  |  36 +++
@@ -59,7 +59,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  web/src/lib/openItemAnswers.test.ts           | 251 ++++++++++++++++++
  web/src/lib/openItemAnswers.ts                | 238 +++++++++++++++++
  web/src/pages/ChatPage.tsx                    |   7 +
- 16 files changed, 1326 insertions(+), 16 deletions(-)
+ 16 files changed, 1328 insertions(+), 16 deletions(-)
  create mode 100644 web/src/components/blocks/ChatMarkdown.storedItems.test.tsx
  create mode 100644 web/src/lib/openItemAnswers.test.ts
  create mode 100644 web/src/lib/openItemAnswers.ts
@@ -146,10 +146,10 @@ index 54a0f7f7cd56c751f784ab8477fa16532054ea2f..cfce09e60fba4bbae8419e9bad6ef1a5
  - Instruction text: `tests/runtime/test_prompt.py::test_stored_items_guidance_follows_the_open_items_tool_group`, `::test_stored_items_guidance_names_the_tools_and_never_strikes_labels`.
 diff --git a/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx b/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..561d15d081ed68b90b3b3764e2f875c5b1b4a9b4
+index 0000000000000000000000000000000000000000..ad784ca60142d9ece79da29d288e32c6fc462472
 --- /dev/null
 +++ b/web/src/components/blocks/ChatMarkdown.storedItems.test.tsx
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,181 @@
 +// A stored item's chip previews the stored item and its thread, each reply once,
 +// never sentences found in the chat; a label only in the chat offers Record.
 +
@@ -291,7 +291,9 @@ index 0000000000000000000000000000000000000000..561d15d081ed68b90b3b3764e2f875c5
 +    );
 +    const context = screen.getByTestId("item-chat-context") as HTMLDetailsElement;
 +    expect(context.open).toBe(false);
-+    expect(summary.compareDocumentPosition(context) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++    expect(
++      summary.compareDocumentPosition(context) & Node.DOCUMENT_POSITION_FOLLOWING,
++    ).toBeTruthy();
 +    expect(context.textContent).toContain("In the conversation · Agent");
 +    expect(context.textContent).toContain("for you to read");
 +  });
@@ -330,19 +332,19 @@ index 0000000000000000000000000000000000000000..561d15d081ed68b90b3b3764e2f875c5
 +  });
 +});
 diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
-index 52779540efc32d833af681c13585478df485f23d..c159194633324408bbe1b7adcc5fc3e38abdb3f9 100644
+index 5451f6e6b11c6c78449995c31e0059a2be571422..ed53215813ebc4b576ecc6bca2c823e1bfb55f4f 100644
 --- a/web/src/components/blocks/ChatMarkdown.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.tsx
-@@ -76,7 +76,7 @@ import { useThrottledValue } from "@/hooks/useThrottledValue";
- import { withBasePath } from "@/lib/basePath";
- import { copyText } from "@/lib/clipboard";
+@@ -78,7 +78,7 @@ import {
+   withProjectSliceKey,
+ } from "@/lib/projectUrl";
  import { absoluteWorkspacePath } from "@/lib/composerContext";
 -import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
 +import { followLinkWithPopupFallback, parseHttpUrl } from "@/lib/openLinkInApp";
+ import { IN_APP_SPACE_OPEN, sameServerSpacePath } from "@/spaces/ui/spaceNavigation";
+ import { isPlainSpaceClick } from "@/spaces/ui/useOpenSpaceInPlace";
  import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
- import {
-   isPinned,
-@@ -108,10 +108,21 @@ import {
+@@ -112,10 +112,21 @@ import {
  import { ItemReplyBox, type ItemReplyBoxHandle } from "@/components/chat/ItemReplyBox";
  import { getCurrentAuthorId } from "@/lib/identity";
  import { SessionImage } from "@/components/SessionImage";
@@ -364,7 +366,7 @@ index 52779540efc32d833af681c13585478df485f23d..c159194633324408bbe1b7adcc5fc3e3
  import { cn } from "@/lib/utils";
  import {
    parseMentionPillTitle,
-@@ -1216,10 +1227,107 @@ export function ItemLabelDefinition({ item }: { item: ItemLabelEntry }) {
+@@ -1206,10 +1217,107 @@ export function ItemLabelDefinition({ item }: { item: ItemLabelEntry }) {
    );
  }
  
@@ -475,7 +477,7 @@ index 52779540efc32d833af681c13585478df485f23d..c159194633324408bbe1b7adcc5fc3e3
   */
  function ItemLabelPreview({
    item,
-@@ -1232,6 +1340,7 @@ function ItemLabelPreview({
+@@ -1222,6 +1330,7 @@ function ItemLabelPreview({
    focusReply?: boolean;
  }) {
    const { label, source, closedBy, comments } = item;
@@ -483,7 +485,7 @@ index 52779540efc32d833af681c13585478df485f23d..c159194633324408bbe1b7adcc5fc3e3
    // Only mounted inside a transcript, which always sits under a router.
    const [, setSearchParams] = useSearchParams();
    const sessionId = useContext(ItemLabelSessionContext);
-@@ -1270,7 +1379,7 @@ function ItemLabelPreview({
+@@ -1260,7 +1369,7 @@ function ItemLabelPreview({
        <div className={POPOVER_META_CLASS}>
          <span>
            <span className="font-mono font-medium text-foreground">{label}</span>
@@ -492,7 +494,7 @@ index 52779540efc32d833af681c13585478df485f23d..c159194633324408bbe1b7adcc5fc3e3
          </span>
          <button
            type="button"
-@@ -1280,8 +1389,25 @@ function ItemLabelPreview({
+@@ -1270,8 +1379,25 @@ function ItemLabelPreview({
            Show in conversation
          </button>
        </div>
@@ -520,7 +522,7 @@ index 52779540efc32d833af681c13585478df485f23d..c159194633324408bbe1b7adcc5fc3e3
          <section aria-label="Comments" className={POPOVER_SECTION_CLASS}>
            <div className="text-xs font-medium text-muted-foreground">
              Comments ({comments.length})
-@@ -1322,7 +1448,14 @@ function ItemLabelPreview({
+@@ -1312,7 +1438,14 @@ function ItemLabelPreview({
            )}
          </section>
        )}
@@ -1196,7 +1198,7 @@ index 4e81fb3c6e973bd3eba99ca231aabd3be69bfc3a..b3d6ac80d77064b53c5c734ccb456956
      const { result } = renderCommentMode();
      comment(result, "R1", "Batch it.");
 diff --git a/web/src/hooks/useItemCommentMode.ts b/web/src/hooks/useItemCommentMode.ts
-index 68b6d0e2e2edc972a2971bd6f607faeb1881f2c9..c366ac89a14cb4df3e6c63a803379741a75f02ed 100644
+index 73c5de7040b0dc5e4e0dbdb9a0d3877ef0b7a5df..eedc3e69d4e5846312f3aaca6aeb6888c81d6ba2 100644
 --- a/web/src/hooks/useItemCommentMode.ts
 +++ b/web/src/hooks/useItemCommentMode.ts
 @@ -44,6 +44,13 @@ import {
@@ -1222,7 +1224,7 @@ index 68b6d0e2e2edc972a2971bd6f607faeb1881f2c9..c366ac89a14cb4df3e6c63a803379741
  }
  
  interface UseItemCommentModeOptions {
-@@ -216,6 +225,7 @@ export function useItemCommentMode({
+@@ -214,6 +223,7 @@ export function useItemCommentMode({
  
    const state = useItemCommentState(sessionId);
    const labelOrder = useItemLabelOrder(sessionId);
@@ -1230,7 +1232,7 @@ index 68b6d0e2e2edc972a2971bd6f607faeb1881f2c9..c366ac89a14cb4df3e6c63a803379741
    const request = useItemCommentRequest(enabled ? sessionId : null);
  
    useEffect(() => {
-@@ -256,7 +266,10 @@ export function useItemCommentMode({
+@@ -254,7 +264,10 @@ export function useItemCommentMode({
          size: file.size,
        })),
        createdAt: existing?.createdAt ?? Date.now(),
@@ -1241,7 +1243,7 @@ index 68b6d0e2e2edc972a2971bd6f607faeb1881f2c9..c366ac89a14cb4df3e6c63a803379741
      return true;
    }, [sessionId]);
  
-@@ -278,7 +291,18 @@ export function useItemCommentMode({
+@@ -276,7 +289,18 @@ export function useItemCommentMode({
              (d) => d.id === next.draftId && !d.submissionId,
            )
          : undefined;
@@ -1261,7 +1263,7 @@ index 68b6d0e2e2edc972a2971bd6f607faeb1881f2c9..c366ac89a14cb4df3e6c63a803379741
        setTarget(nextTarget);
        targetRef.current = nextTarget;
        io.current.write({
-@@ -438,12 +462,17 @@ export function useItemCommentMode({
+@@ -436,12 +460,17 @@ export function useItemCommentMode({
            { prefix: "general", names: general.files.map(attachmentFilename) },
          ]);
          const groups = new Map<string, ItemCommentGroup & { comments: ItemCommentBody[] }>();
@@ -1280,7 +1282,7 @@ index 68b6d0e2e2edc972a2971bd6f607faeb1881f2c9..c366ac89a14cb4df3e6c63a803379741
              comments: [],
            };
            const comment = draftComment(draft, io.current.expandMentions);
-@@ -477,6 +506,7 @@ export function useItemCommentMode({
+@@ -475,6 +504,7 @@ export function useItemCommentMode({
          const submission: ItemCommentSubmission = {
            id: newItemCommentDraftId(),
            text: message,
@@ -1288,7 +1290,7 @@ index 68b6d0e2e2edc972a2971bd6f607faeb1881f2c9..c366ac89a14cb4df3e6c63a803379741
            ...(general.text.trim() !== ""
              ? {
                  general: {
-@@ -488,6 +518,8 @@ export function useItemCommentMode({
+@@ -486,6 +516,8 @@ export function useItemCommentMode({
                }
              : {}),
          };
@@ -1297,7 +1299,7 @@ index 68b6d0e2e2edc972a2971bd6f607faeb1881f2c9..c366ac89a14cb4df3e6c63a803379741
          if (general.files.length > 0) generalFilesBySubmission.set(submission.id, general.files);
          markItemCommentsSubmitted(
            sessionId,
-@@ -596,6 +628,29 @@ export function useItemCommentMode({
+@@ -595,6 +627,29 @@ export function useItemCommentMode({
      /** The item being commented on, when the transcript has loaded its definition. */
      item,
      excerpt: target ? itemExcerpt(item, target.label) : "",
@@ -1886,10 +1888,10 @@ index 0000000000000000000000000000000000000000..345b717211e741c4e7a928cc04b61c8a
 +  for (const listener of closableListeners) listener();
 +}
 diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
-index 66b810ee794a589a8f657a95ea9cb7f1719b2145..2ff11e406fe01ffa49dd0e4998b69d7f93a999ce 100644
+index a9923e436b7a4b89b1dc3cedf96f3827320a9573..ba02804b70628413ccdc1b1137b60c2d65fe50c8 100644
 --- a/web/src/pages/ChatPage.tsx
 +++ b/web/src/pages/ChatPage.tsx
-@@ -5479,6 +5479,9 @@ function ComposerImpl(
+@@ -5643,6 +5643,9 @@ function ComposerImpl(
            drafts={commentMode.unsentDrafts}
            editingDraftId={commentTarget?.draftId ?? null}
            composingLabel={composingCommentLabel}
@@ -1899,7 +1901,7 @@ index 66b810ee794a589a8f657a95ea9cb7f1719b2145..2ff11e406fe01ffa49dd0e4998b69d7f
            onEdit={commentMode.editDraft}
            onDelete={commentMode.deleteDraft}
            onDiscardAll={commentMode.discardAll}
-@@ -5736,6 +5739,10 @@ function ComposerImpl(
+@@ -5917,6 +5920,10 @@ function ComposerImpl(
                    item={commentMode.item}
                    excerpt={commentMode.excerpt}
                    editing={commentTarget.draftId !== null}

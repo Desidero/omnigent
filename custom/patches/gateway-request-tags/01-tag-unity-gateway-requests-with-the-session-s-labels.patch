@@ -40,7 +40,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 (cherry picked from commit 4bc2be0e9857e5cfabe3cbf23de8ad134b40f3e5)
 ---
  docs/databricks.md                            |  30 +++++
- omnigent/databricks_ai_gateway.py             | 113 +++++++++++++++++-
+ omnigent/databricks_ai_gateway.py             | 116 +++++++++++++++++-
  omnigent/harnesses/claude_native/main.py      |  45 ++++++-
  omnigent/harnesses/codex_native/app_server.py |   9 ++
  omnigent/harnesses/codex_native/main.py       |   4 +
@@ -48,7 +48,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  omnigent/inner/claude_sdk_executor.py         |   9 ++
  omnigent/inner/codex_executor.py              |  22 +++-
  omnigent/inner/pi_executor.py                 |  26 +++-
- omnigent/runner/app.py                        |  61 ++++++++++
+ omnigent/runner/app.py                        |  61 +++++++++
  omnigent/runner/native/orchestration.py       |  13 +-
  tests/cli/test_host_daemon_env.py             |   1 +
  .../app_server/test_launch_config.py          |  28 +++++
@@ -60,7 +60,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../runner/test_codex_native_launch_config.py |   2 +
  tests/runner/test_runner_dispatch.py          |  45 +++++++
  tests/test_databricks_ai_gateway.py           | 106 ++++++++++++++++
- 21 files changed, 625 insertions(+), 23 deletions(-)
+ 21 files changed, 628 insertions(+), 23 deletions(-)
 
 diff --git a/docs/databricks.md b/docs/databricks.md
 index d234a1a3beb85d48a13a787ec544202db04c68b4..8091d70713e96e789cd92e599a4e0f890ac62697 100644
@@ -111,7 +111,7 @@ index d234a1a3beb85d48a13a787ec544202db04c68b4..8091d70713e96e789cd92e599a4e0f89
  ---
  
 diff --git a/omnigent/databricks_ai_gateway.py b/omnigent/databricks_ai_gateway.py
-index dea5ef60b8d8cfff92c655b0bb3fcc72423ab536..3d7d09a301b0321fd05ed21ae8fbda717bdb0304 100644
+index dea5ef60b8d8cfff92c655b0bb3fcc72423ab536..fe7e0a79b6b35d5f65762738b1fac3356af1fbf4 100644
 --- a/omnigent/databricks_ai_gateway.py
 +++ b/omnigent/databricks_ai_gateway.py
 @@ -6,7 +6,8 @@ whether a resolved harness launch is gateway-backed. Keeping one predicate here
@@ -124,7 +124,7 @@ index dea5ef60b8d8cfff92c655b0bb3fcc72423ab536..3d7d09a301b0321fd05ed21ae8fbda71
  """
  
  from __future__ import annotations
-@@ -387,3 +388,113 @@ def with_gateway_attribution_lines(
+@@ -387,3 +388,116 @@ def with_gateway_attribution_lines(
          f"{name}: {value}" for name, value in attributed if name.lower() in replaced_headers
      )
      return "\n".join(lines)
@@ -154,10 +154,13 @@ index dea5ef60b8d8cfff92c655b0bb3fcc72423ab536..3d7d09a301b0321fd05ed21ae8fbda71
 +
 +def _is_internal_label_key(key: str) -> bool:
 +    """Whether *key* is an Omnigent-owned label rather than one a user set."""
-+    from omnigent.stores.conversation_store import PROJECT_LABEL_KEY
++    from omnigent.stores.conversation_store import RETIRED_PROJECT_LABEL_KEY
 +    from omnigent.util.cost_plan import COST_CONTROL_LABEL_NAMESPACE
 +
-+    return key.startswith(("omnigent.", COST_CONTROL_LABEL_NAMESPACE)) or key == PROJECT_LABEL_KEY
++    return (
++        key.startswith(("omnigent.", COST_CONTROL_LABEL_NAMESPACE))
++        or key == RETIRED_PROJECT_LABEL_KEY
++    )
 +
 +
 +def gateway_request_tags(session_id: str, labels: Mapping[str, str] | None) -> dict[str, str]:
@@ -239,10 +242,10 @@ index dea5ef60b8d8cfff92c655b0bb3fcc72423ab536..3d7d09a301b0321fd05ed21ae8fbda71
 +    lines.append(f"{REQUEST_TAGS_HEADER}: {tags_value}")
 +    return "\n".join(lines)
 diff --git a/omnigent/harnesses/claude_native/main.py b/omnigent/harnesses/claude_native/main.py
-index bf567e3d2aaf5c000593c41c97dffb0be48a69ba..f57ebdaa7ed0fdd2a4558a1ad03eafedf260a98d 100644
+index 6f1f1d7ee72e1e1a2f076888a58853bde3d3a3aa..e2b8075a2db1c3e8640af7a449c7e5bdc9524397 100644
 --- a/omnigent/harnesses/claude_native/main.py
 +++ b/omnigent/harnesses/claude_native/main.py
-@@ -91,9 +91,11 @@ from omnigent.cli_invocation import cli_invocation
+@@ -93,9 +93,11 @@ from omnigent.cli_invocation import cli_invocation
  from omnigent.conversation_browser import conversation_url, open_conversation_link_if_enabled
  from omnigent.databricks_ai_gateway import (
      CLAUDE_CODE_AGENT,
@@ -254,7 +257,7 @@ index bf567e3d2aaf5c000593c41c97dffb0be48a69ba..f57ebdaa7ed0fdd2a4558a1ad03eafed
  )
  from omnigent.entities.conversation import external_item_id
  from omnigent.entities.session_resources import terminal_resource_id
-@@ -759,6 +761,39 @@ def claude_config_with_routed_arms_pinned(
+@@ -795,6 +797,39 @@ def claude_config_with_routed_arms_pinned(
      return replace(claude_config, env=env)
  
  
@@ -294,7 +297,7 @@ index bf567e3d2aaf5c000593c41c97dffb0be48a69ba..f57ebdaa7ed0fdd2a4558a1ad03eafed
  def claude_config_with_launch_model_pinned(
      claude_config: ClaudeNativeUcodeConfig | None,
      launch_model: str | None,
-@@ -5807,6 +5842,8 @@ async def _prepare_claude_terminal(
+@@ -5888,6 +5923,8 @@ async def _prepare_claude_terminal(
          # single ``cold_resumed`` flag covers both.
          cold_resumed = False
          bridge_id: str | None = None
@@ -303,7 +306,7 @@ index bf567e3d2aaf5c000593c41c97dffb0be48a69ba..f57ebdaa7ed0fdd2a4558a1ad03eafed
          if session_id is not None:
              record_startup_event("session_resolved", session_id=session_id)
          if session_id is None:
-@@ -5837,13 +5874,13 @@ async def _prepare_claude_terminal(
+@@ -5918,13 +5955,13 @@ async def _prepare_claude_terminal(
                  startup_progress=startup_progress,
                  progress_message="Loading Claude session...",
              )
@@ -319,7 +322,7 @@ index bf567e3d2aaf5c000593c41c97dffb0be48a69ba..f57ebdaa7ed0fdd2a4558a1ad03eafed
              _mark_startup_step(
                  startup_profiler,
                  "checking existing terminal",
-@@ -5931,7 +5968,9 @@ async def _prepare_claude_terminal(
+@@ -6012,7 +6049,9 @@ async def _prepare_claude_terminal(
              (*cold_resume_args, *claude_args),
              command=command,
              bridge_dir=bridge_dir,
@@ -331,7 +334,7 @@ index bf567e3d2aaf5c000593c41c97dffb0be48a69ba..f57ebdaa7ed0fdd2a4558a1ad03eafed
          )
          record_startup_event("terminal_available", session_id=session_id)
 diff --git a/omnigent/harnesses/codex_native/app_server.py b/omnigent/harnesses/codex_native/app_server.py
-index 43f47e968afa5280703dc723943bf4813dd7c73f..f77c447447ed84fa6108914d82dabf37553e9a72 100644
+index 4ac56c90360d7e21dee70fefb11a0df7aa044a82..b99ff81d6306bd70ad6b48e41c94a9a9f6f1c97c 100644
 --- a/omnigent/harnesses/codex_native/app_server.py
 +++ b/omnigent/harnesses/codex_native/app_server.py
 @@ -44,6 +44,7 @@ if TYPE_CHECKING:
@@ -342,7 +345,7 @@ index 43f47e968afa5280703dc723943bf4813dd7c73f..f77c447447ed84fa6108914d82dabf37
  from omnigent.debug_logging import debug_event
  from omnigent.errors import ErrorCode, OmnigentError
  from omnigent.harnesses.codex_egress import CertificateFailure, detect_certificate_failure
-@@ -4504,6 +4505,7 @@ def build_codex_native_server(
+@@ -4547,6 +4548,7 @@ def build_codex_native_server(
      reconcile_process_registry: bool = True,
      terminal_launch_args: Sequence[str] = (),
      active_harnesses: Collection[str] | None = None,
@@ -350,7 +353,7 @@ index 43f47e968afa5280703dc723943bf4813dd7c73f..f77c447447ed84fa6108914d82dabf37
  ) -> CodexNativeAppServer:
      """
      Build a configured native Codex app-server process wrapper.
-@@ -4562,6 +4564,9 @@ def build_codex_native_server(
+@@ -4605,6 +4607,9 @@ def build_codex_native_server(
      :param terminal_launch_args: Original CLI options used to select the Codex
          config-file profile (distinct from the Databricks routing profile)
          and the ``--add-dir`` roots the app-server owns.
@@ -360,7 +363,7 @@ index 43f47e968afa5280703dc723943bf4813dd7c73f..f77c447447ed84fa6108914d82dabf37
      :returns: Configured app-server process wrapper.
      :raises ImportError: If no Codex CLI is available.
      :raises OSError: If Databricks routing was requested but no
-@@ -4577,6 +4582,10 @@ def build_codex_native_server(
+@@ -4620,6 +4625,10 @@ def build_codex_native_server(
              "nvm-managed bin dir), set OMNIGENT_CODEX_PATH=/path/to/codex."
          )
      env = _clean_codex_env()
@@ -372,10 +375,10 @@ index 43f47e968afa5280703dc723943bf4813dd7c73f..f77c447447ed84fa6108914d82dabf37
      pinned_model = model
      if profile is not None:
 diff --git a/omnigent/harnesses/codex_native/main.py b/omnigent/harnesses/codex_native/main.py
-index 6a8bac314fc7e4bd5a7e66f987abbcc212b8bffb..9e90fcf8b0892a32276d3e0dee5d4ea9fe35ff50 100644
+index fc298cf1759847681be9db6fee6cb43c9a06f92f..00d20959a09797fde50bb60b17f9b401c2786fba 100644
 --- a/omnigent/harnesses/codex_native/main.py
 +++ b/omnigent/harnesses/codex_native/main.py
-@@ -1179,6 +1179,8 @@ async def _prepare_codex_terminal(
+@@ -1199,6 +1199,8 @@ async def _prepare_codex_terminal(
      async with open_server_client(base_url, headers=headers, timeout=timeout) as client:
          bridge_id: str
          thread_id: str | None = None
@@ -384,7 +387,7 @@ index 6a8bac314fc7e4bd5a7e66f987abbcc212b8bffb..9e90fcf8b0892a32276d3e0dee5d4ea9
          if session_id is None:
              if session_bundle is None:
                  raise click.ClickException("Creating a Codex session requires a session bundle.")
-@@ -1197,6 +1199,7 @@ async def _prepare_codex_terminal(
+@@ -1217,6 +1219,7 @@ async def _prepare_codex_terminal(
                      f"Conversation {session_id!r} is not a codex-native session."
                  )
              bridge_id = str(labels.get(CODEX_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id)
@@ -392,7 +395,7 @@ index 6a8bac314fc7e4bd5a7e66f987abbcc212b8bffb..9e90fcf8b0892a32276d3e0dee5d4ea9
              existing_terminal = await _find_running_codex_terminal(client, session_id)
              external_session_id = payload.get("external_session_id")
              thread_id = external_session_id if isinstance(external_session_id, str) else None
-@@ -1277,6 +1280,7 @@ async def _prepare_codex_terminal(
+@@ -1297,6 +1300,7 @@ async def _prepare_codex_terminal(
              ap_auth_headers=headers,
              developer_instructions=developer_instructions,
              terminal_launch_args=codex_args,
@@ -401,10 +404,10 @@ index 6a8bac314fc7e4bd5a7e66f987abbcc212b8bffb..9e90fcf8b0892a32276d3e0dee5d4ea9
          app_server.listen_url = codex_ws_url
          event_client: CodexAppServerClient | None = None
 diff --git a/omnigent/host/connect.py b/omnigent/host/connect.py
-index 5e2fa4ad72e4ce57ee4052a64b662b794bc1eb85..a693942435870ebb9c394ef607eead5d9fd2420b 100644
+index 9937b814a9d5c45ae49a68752bae8b81b355caf2..71c3b63e1552d0952e0f04169cf84afc3f79afdd 100644
 --- a/omnigent/host/connect.py
 +++ b/omnigent/host/connect.py
-@@ -920,6 +920,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
+@@ -956,6 +956,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
          "OMNIGENT_POLICY_UNAVAILABLE_ACTION",
          # The refused-tunnel backoff base, so the host's runners follow the same schedule.
          TUNNEL_AUTH_RETRY_BASE_ENV_VAR,
@@ -414,7 +417,7 @@ index 5e2fa4ad72e4ce57ee4052a64b662b794bc1eb85..a693942435870ebb9c394ef607eead5d
          # cli_auth.databricks_request_headers into every client→server connection
          # so a request pins to a specific server instance/replica. Must reach the
 diff --git a/omnigent/inner/claude_sdk_executor.py b/omnigent/inner/claude_sdk_executor.py
-index adaf3808f178e37f299f215707ffc7e22f10ea35..1521484949c86987c5f7607e8de8983bc3c28b29 100644
+index a9432cde0bbf4746149ec7eceecefb9029daf448..5d6f6e341e79d89453480aeda91231a60a8a0a98 100644
 --- a/omnigent/inner/claude_sdk_executor.py
 +++ b/omnigent/inner/claude_sdk_executor.py
 @@ -60,9 +60,12 @@ from omnigent._platform import IS_WINDOWS, resolve_cli_binary, stable_user_id
@@ -430,7 +433,7 @@ index adaf3808f178e37f299f215707ffc7e22f10ea35..1521484949c86987c5f7607e8de8983b
  )
  from omnigent.inner import _proc
  from omnigent.inner.bundle_skills import (
-@@ -2288,6 +2291,12 @@ def _resolve_gateway_env(
+@@ -2268,6 +2271,12 @@ def _resolve_gateway_env(
              via_ug=is_ug_route(base_url),
              client_surface=harness_client_surface(),
          )
@@ -444,7 +447,7 @@ index adaf3808f178e37f299f215707ffc7e22f10ea35..1521484949c86987c5f7607e8de8983b
          gateway_env["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] = "1"
      return gateway_env
 diff --git a/omnigent/inner/codex_executor.py b/omnigent/inner/codex_executor.py
-index a540b066f4da68c068a5ff3037df6b21438b81bc..f15c61e8f6feac5450b73386a87aeb89df0fd154 100644
+index 9bdbae0d639499b9d32b7ad39c67dcab8d6da6e3..fa89f7d331e73f649f3fe389a5486fc6938b8247 100644
 --- a/omnigent/inner/codex_executor.py
 +++ b/omnigent/inner/codex_executor.py
 @@ -47,6 +47,7 @@ from omnigent.databricks_ai_gateway import (
@@ -455,7 +458,7 @@ index a540b066f4da68c068a5ff3037df6b21438b81bc..f15c61e8f6feac5450b73386a87aeb89
      is_databricks_ai_gateway_url,
      with_gateway_attribution,
  )
-@@ -1501,7 +1502,8 @@ def materialize_codex_provider_config(
+@@ -1503,7 +1504,8 @@ def materialize_codex_provider_config(
      Built-in provider tables (e.g. ``[model_providers.amazon-bedrock]``) stay
      untouched: Codex rejects unsupported fields there by discarding the whole config.
      Custom providers on a Databricks Unity Gateway also get the gateway's
@@ -465,7 +468,7 @@ index a540b066f4da68c068a5ff3037df6b21438b81bc..f15c61e8f6feac5450b73386a87aeb89
  
      :param codex_home: Private session ``CODEX_HOME`` directory.
      :param config_overrides: Pending Codex config override strings.
-@@ -1687,6 +1689,14 @@ def materialize_codex_provider_config(
+@@ -1689,6 +1691,14 @@ def materialize_codex_provider_config(
                  },
                  **attribution_headers,
              }
@@ -480,7 +483,7 @@ index a540b066f4da68c068a5ff3037df6b21438b81bc..f15c61e8f6feac5450b73386a87aeb89
  
      _write_private_config(codex_home, tomlkit.dumps(document))
      return argv_overrides
-@@ -2083,14 +2093,16 @@ def codex_extended_catalog_requested(env: Mapping[str, str] | None = None) -> bo
+@@ -2085,14 +2095,16 @@ def codex_extended_catalog_requested(env: Mapping[str, str] | None = None) -> bo
  
  
  #: Omnigent's own per-session signals for a codex launch: the subagent-router
@@ -502,13 +505,13 @@ index a540b066f4da68c068a5ff3037df6b21438b81bc..f15c61e8f6feac5450b73386a87aeb89
  
  
 diff --git a/omnigent/inner/pi_executor.py b/omnigent/inner/pi_executor.py
-index 8cec77697e2df77cb2139bb20e57a0c70ac4ef60..54163a2d6fbc73bc1b223dea22a3bd762557472d 100644
+index 091e4848e21102e4837f41792728b07b3893ff6b..24c8232746878720e1c97702d5a4548e5f9da161 100644
 --- a/omnigent/inner/pi_executor.py
 +++ b/omnigent/inner/pi_executor.py
-@@ -57,7 +57,12 @@ from importlib.resources import files
- from typing import Any, NotRequired, Protocol, TypeAlias, TypedDict, cast
+@@ -57,7 +57,12 @@ from typing import Any, NotRequired, Protocol, TypeAlias, TypedDict, cast
  from urllib.parse import urlparse as _urlparse
  
+ from omnigent._platform import IS_WINDOWS
 -from omnigent.databricks_ai_gateway import PI_AGENT, gateway_attribution_headers, is_ug_route
 +from omnigent.databricks_ai_gateway import (
 +    PI_AGENT,
@@ -519,7 +522,7 @@ index 8cec77697e2df77cb2139bb20e57a0c70ac4ef60..54163a2d6fbc73bc1b223dea22a3bd76
  from omnigent.debug_logging import debug_event
  from omnigent.harnesses.pi_native.credentials import (
      _databricks_workspace_url_for_gateway,
-@@ -1059,11 +1064,20 @@ def _build_models_json(
+@@ -1114,11 +1119,20 @@ def _build_models_json(
              provider["models"] = [*provider["models"], entry]
      for provider_config in config["providers"].values():
          if _is_databricks_ai_gateway_url(provider_config["baseUrl"]):
@@ -546,18 +549,18 @@ index 8cec77697e2df77cb2139bb20e57a0c70ac4ef60..54163a2d6fbc73bc1b223dea22a3bd76
  
  
 diff --git a/omnigent/runner/app.py b/omnigent/runner/app.py
-index dbcd8d4f10b582e6aba740b2ef94fb4f4c4fac75..74a329a202a24a7352b2e0832e3ab20fe9a7da15 100644
+index e9d3aa11fb51aeb9bb83db8b9fd1267e1cac6194..a88036323be88a656e77edc018c5dc84fb411907 100644
 --- a/omnigent/runner/app.py
 +++ b/omnigent/runner/app.py
-@@ -43,6 +43,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
- from pydantic import TypeAdapter, ValidationError
- 
- from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
+@@ -47,6 +47,7 @@ from omnigent.automation_permissions import (
+     FACTORY_ROLE_AUTOMATION_HEADER,
+     FACTORY_ROLE_AUTOMATION_KEY,
+ )
 +from omnigent.databricks_ai_gateway import gateway_request_tags_enabled, gateway_request_tags_env
  from omnigent.debug_logging import (
      debug_event,
      phase_scope,
-@@ -3656,6 +3657,13 @@ def create_runner_app(
+@@ -4233,6 +4234,13 @@ def create_runner_app(
                          content={"error": error, "detail": error["message"]},
                      )
                  raise
@@ -571,7 +574,7 @@ index dbcd8d4f10b582e6aba740b2ef94fb4f4c4fac75..74a329a202a24a7352b2e0832e3ab20f
              if spawn_env is None:
                  spawn_env = await _resolve_native_spawn_env(
                      harness_name,
-@@ -7520,6 +7528,13 @@ def create_runner_app(
+@@ -8519,6 +8527,13 @@ def create_runner_app(
              except ValueError as exc:
                  return _copy_on_write_setup_failure(conv_id, exc)
  
@@ -585,7 +588,7 @@ index dbcd8d4f10b582e6aba740b2ef94fb4f4c4fac75..74a329a202a24a7352b2e0832e3ab20f
          if spawn_env is None:
              spawn_env = await _resolve_native_spawn_env(
                  harness_name,
-@@ -11403,6 +11418,52 @@ def _build_spawn_env_from_spec(
+@@ -12680,6 +12695,52 @@ def _build_spawn_env_from_spec(
      return env
  
  
@@ -639,10 +642,10 @@ index dbcd8d4f10b582e6aba740b2ef94fb4f4c4fac75..74a329a202a24a7352b2e0832e3ab20f
  
  
 diff --git a/omnigent/runner/native/orchestration.py b/omnigent/runner/native/orchestration.py
-index c4b06dd1eb4f660c107f2d9f07188605e8b257e9..3cb7fd436375306ef1aa6e01492bb162f601adfb 100644
+index ff79c6808d91817f6a6d3f964f968ca210a0a265..602448ec29cc6ea2bab73fcde970d5152b072c3c 100644
 --- a/omnigent/runner/native/orchestration.py
 +++ b/omnigent/runner/native/orchestration.py
-@@ -834,6 +834,7 @@ class _CodexNativeLaunchConfig:
+@@ -837,6 +837,7 @@ class _CodexNativeLaunchConfig:
          reads. A session the forwarder rotated onto carries the original
          session's id here. ``None`` when unlabelled: the bridge is then keyed
          by the session id.
@@ -650,18 +653,18 @@ index c4b06dd1eb4f660c107f2d9f07188605e8b257e9..3cb7fd436375306ef1aa6e01492bb162
      """
  
      workspace: Path
-@@ -854,6 +855,7 @@ class _CodexNativeLaunchConfig:
-     #: The session is a child whose replies its parent receives, so one-time user
+@@ -858,6 +859,7 @@ class _CodexNativeLaunchConfig:
      #: offers are left to top-level sessions.
      has_parent: bool = False
+     reported_model: str | None = None
 +    labels: Mapping[str, str] = dataclasses.field(default_factory=dict)
  
  
  @dataclasses.dataclass(frozen=True)
-@@ -1754,6 +1756,11 @@ async def _codex_native_launch_config(
-         reasoning_effort=reasoning_effort,
+@@ -1823,6 +1825,11 @@ async def _codex_native_launch_config(
          bridge_id=bridge_id,
          has_parent=bool(snapshot.get("parent_session_id")),
+         reported_model=_snapshot_reported_model(snapshot),
 +        labels=(
 +            {str(key): str(value) for key, value in labels.items()}
 +            if isinstance(labels, dict)
@@ -670,7 +673,7 @@ index c4b06dd1eb4f660c107f2d9f07188605e8b257e9..3cb7fd436375306ef1aa6e01492bb162
      )
  
  
-@@ -6324,6 +6331,7 @@ async def _auto_create_codex_terminal(
+@@ -6625,6 +6632,7 @@ async def _auto_create_codex_terminal(
          terminal_launch_args=launch_config.terminal_launch_args or (),
          reasoning_effort=launch_config.reasoning_effort,
          model_catalog_rows=_fresh_codex_catalog,
@@ -678,15 +681,15 @@ index c4b06dd1eb4f660c107f2d9f07188605e8b257e9..3cb7fd436375306ef1aa6e01492bb162
          # Codex can show project-trust and legacy-model migration prompts before
          # creating a thread. This TUI runs detached for the web UI, so persist
          # the runner-owned acknowledgements in the private session config.
-@@ -10318,6 +10326,7 @@ async def _auto_create_claude_terminal(
-     from omnigent.harnesses.claude_native.main import (
+@@ -10729,6 +10737,7 @@ async def _auto_create_claude_terminal(
+         _merge_default_model_arg,
          _serves_canonical_anthropic_ids,
          build_native_claude_terminal_env,
 +        claude_config_with_gateway_request_tags,
          claude_config_with_launch_model_pinned,
          claude_config_with_routed_arms_pinned,
          resolve_claude_native_model_selection,
-@@ -11094,7 +11103,9 @@ async def _auto_create_claude_terminal(
+@@ -11650,7 +11659,9 @@ async def _auto_create_claude_terminal(
          # MCP schemas are loaded on demand.
          {
              **build_native_claude_terminal_env(
@@ -698,10 +701,10 @@ index c4b06dd1eb4f660c107f2d9f07188605e8b257e9..3cb7fd436375306ef1aa6e01492bb162
                  auto_compact_window=claude_window,
              ),
 diff --git a/tests/cli/test_host_daemon_env.py b/tests/cli/test_host_daemon_env.py
-index 101caf901d5f68891d6a07b237a61616c6d9939c..db0049684a3ca5aaee57001249d86e8e93f3fdee 100644
+index 118dd7c4e9483f3ad092d9b4910b287bb89c54a3..b2a42c69cca7c98b4d599bdd25561084235ac258 100644
 --- a/tests/cli/test_host_daemon_env.py
 +++ b/tests/cli/test_host_daemon_env.py
-@@ -235,6 +235,7 @@ def test_runner_env_explicit_proxy_passthrough_remains_available() -> None:
+@@ -243,6 +243,7 @@ def test_runner_env_explicit_proxy_passthrough_remains_available() -> None:
          ("OMNIGENT_FEATURES", "usage_page,claude_osc_status", True),
          ("OMNIGENT_FEATURES", "usage_page,-claude_osc_status", False),
          ("OMNIGENT_FEATURES", "-claude_osc_status,claude_osc_status", False),
@@ -749,10 +752,10 @@ index d4a7669fde33875ae118628ca7ce0a6b5a5e5dd0..26037a860a58c21855cf882bd8f92126
      tmp_path: Path,
      monkeypatch: pytest.MonkeyPatch,
 diff --git a/tests/inner/test_claude_sdk_executor.py b/tests/inner/test_claude_sdk_executor.py
-index 6b7662f01bb4d73b1ec1c6f095e6d60e49f2579a..b3e442c8bb9ef01b27887b4e766ef328e567f1df 100644
+index 85643abf4df048f257917a9ceeeb2d4e3c3e3cbf..8eb2b02bf1a2e4a3d2cf440adcc4e5b96820a662 100644
 --- a/tests/inner/test_claude_sdk_executor.py
 +++ b/tests/inner/test_claude_sdk_executor.py
-@@ -2331,6 +2331,31 @@ class TestResolveGatewayEnv(unittest.TestCase):
+@@ -2352,6 +2352,31 @@ class TestResolveGatewayEnv(unittest.TestCase):
          self.assertNotIn("CLAUDE_CODE_USE_GATEWAY", env)
          self.assertNotIn("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", env)
  
@@ -785,7 +788,7 @@ index 6b7662f01bb4d73b1ec1c6f095e6d60e49f2579a..b3e442c8bb9ef01b27887b4e766ef328
          from omnigent.inner.claude_sdk_executor import _resolve_gateway_env
          from omnigent.inner.databricks_executor import DatabricksCredentials
 diff --git a/tests/inner/test_codex_executor.py b/tests/inner/test_codex_executor.py
-index 53f91e110b5865fbd0c616e4972c5be691664411..b5b3e62323a26b42bc3f18d876682ca7aebb4856 100644
+index f7d7de20a797b7da20301345b34a62e6b0db2634..3ef8e07153e9ed73746a39934d7422d3e1a890fd 100644
 --- a/tests/inner/test_codex_executor.py
 +++ b/tests/inner/test_codex_executor.py
 @@ -5621,6 +5621,8 @@ def test_materialize_codex_provider_config_attributes_unity_gateway_providers(
@@ -828,10 +831,10 @@ index 53f91e110b5865fbd0c616e4972c5be691664411..b5b3e62323a26b42bc3f18d876682ca7
  # Tests for _to_codex_input_items — input_file → inline text conversion
  # ---------------------------------------------------------------------------
 diff --git a/tests/inner/test_pi_executor.py b/tests/inner/test_pi_executor.py
-index a6b3a29464c744a4fff5b1357289bab2dd7d2c86..ab80fe8b37b2016892e9e63916d3909763463566 100644
+index fdb152dd00dabe993097f47154aa3652e2e24bf2..391b12abd0e51c0d19cb9f2edaad0cf5cbcf4521 100644
 --- a/tests/inner/test_pi_executor.py
 +++ b/tests/inner/test_pi_executor.py
-@@ -4832,6 +4832,9 @@ def test_models_json_attributes_only_unity_gateway_providers(
+@@ -4814,6 +4814,9 @@ def test_models_json_attributes_only_unity_gateway_providers(
      """Providers on ``/ai-gateway/`` paths name Pi and Omnigent; serving endpoints don't."""
      monkeypatch.delenv("OMNIGENT_CI_PIPELINE", raising=False)
      monkeypatch.delenv("OMNIGENT_CI_CONTEXT", raising=False)
@@ -841,7 +844,7 @@ index a6b3a29464c744a4fff5b1357289bab2dd7d2c86..ab80fe8b37b2016892e9e63916d39097
      providers = _build_models_json("https://dbc-1.cloud.databricks.com", "tok")["providers"]
  
      attributed = {name for name, provider in providers.items() if "headers" in provider}
-@@ -4839,6 +4842,8 @@ def test_models_json_attributes_only_unity_gateway_providers(
+@@ -4821,6 +4824,8 @@ def test_models_json_attributes_only_unity_gateway_providers(
      assert providers["databricks-openai"]["headers"] == {
          "Databricks-Custom-Coding-Agent": "pi",
          "Databricks-Custom-Client-Surfaces": "omnigent",
@@ -979,7 +982,7 @@ index 81a2ec306aebbfe6608ca53681e60892a4d63c15..6290bbae09be5f7a843defb404c54281
      "subagent_started,turn_started",
      [(True, True), (True, False), (False, True), (False, False)],
 diff --git a/tests/runner/test_app_sessions_native_terminals_runtime.py b/tests/runner/test_app_sessions_native_terminals_runtime.py
-index 68cb28f5f22caa2a5f815dab94f5109fbbaca92a..eb57537b12e7815ea5ff651da0eb9e7d52fcc43c 100644
+index 29982d47f1ee073ed547172671e094b92986be3a..8cbb4614a03ab73194b372299c28e46d85ea573c 100644
 --- a/tests/runner/test_app_sessions_native_terminals_runtime.py
 +++ b/tests/runner/test_app_sessions_native_terminals_runtime.py
 @@ -603,9 +603,9 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
@@ -1025,7 +1028,7 @@ index 69247890a62ff5611839ee0ec8a60adfbb243b86..f395ae0d8ee2bc060f0574513cdb85f5
      assert cfg.routing_enabled is True
      assert cfg.turn_routing is True
 diff --git a/tests/runner/test_runner_dispatch.py b/tests/runner/test_runner_dispatch.py
-index 388687b6a60a4d65702a92344b5a24eb3848b32f..bfbf3613598b1ccf0839bb94c753b0726bbc1499 100644
+index 585b8a6dca50f1e8161107f1a8dcd1a9cf59bac7..7fe11c349b6414c073a9ad674398501da050208a 100644
 --- a/tests/runner/test_runner_dispatch.py
 +++ b/tests/runner/test_runner_dispatch.py
 @@ -47,6 +47,7 @@ import time
@@ -1044,7 +1047,7 @@ index 388687b6a60a4d65702a92344b5a24eb3848b32f..bfbf3613598b1ccf0839bb94c753b072
  )
  from omnigent.runner.policy_proxy import (
      _evaluate_policy_via_omnigent,
-@@ -2640,6 +2642,49 @@ def test_build_spawn_env_routes_hermes(tmp_path: Path, monkeypatch: pytest.Monke
+@@ -2645,6 +2647,49 @@ def test_build_spawn_env_routes_hermes(tmp_path: Path, monkeypatch: pytest.Monke
      assert overridden["HARNESS_HERMES_MODEL"] == "hermes-4-70b"
  
  

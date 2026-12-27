@@ -1,7 +1,7 @@
 # open-items-unread
 
 Needs: open-items-answers, open-items-filters
-Covers: 14fbe4d5b88a9406
+Covers: 183a6f28ba442b6d
 
 Shows when the agent has answered in an item's thread and you have not read
 it yet. The server keeps, per person and item, when they last saw the thread

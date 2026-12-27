@@ -1,7 +1,7 @@
 # sidebar-updated-filter
 
 Needs: none
-Covers: d4218a41129a238c
+Covers: 03bb9187ee190b92
 
 A sidebar filter for sessions updated recently (**Updated**: 24 hours, 3, 7
 or 30 days), with a chip beside the filter button while it is on.
@@ -9,14 +9,13 @@ or 30 days), with a chip beside the filter button while it is on.
 - **Turn on:** on by default; choose a window under **Updated** in the
   sidebar's filter menu. Saved per device.
 - **Docs:** [Sessions](../../feature-map/sessions.md) (`updated-filter`).
-- **Upstream:** not proposed yet; no pull request or pushed branch. Upstream's
-  filters behind `sidebar_saved_views` are not wired into the sidebar yet and
-  have no update-time field.
+- **Upstream:** not proposed yet; no pull request or pushed branch. Upstream
+  retired its unused `sidebar_saved_views` flag and has no update-time filter.
 
 ## Must hold
 
 - The filter menu offers Updated with Any time, Last 24 hours, Last 3 days, Last 7 days and Last 30 days, as rolling windows from now. With `sidebar_grouping_ui` on it is a submenu directly under Owner that shows the current window and, on phones, opens in place under a Back row; with the flag off it follows the Owner submenu and the Archived switch.
-- With a window chosen, the session lists and project folders show only sessions updated inside it. Pinned sessions and the open session always stay listed.
+- With a window chosen, the session lists and project folders, folders shared with you included, show only sessions updated inside it. Pinned sessions and the open session always stay listed.
 - A project folder with no match is hidden, except the folder the new-session composer targets and the folder of an open project home.
 - While the filter is on, the filter button is highlighted and a chip (24h, 3d, 7d, 30d) sits beside it; activating the chip clears the filter, and from the keyboard focus lands on the filter button.
 - The choice survives a reload (local storage key `omnigent:sidebar-focus`), and an unknown stored value reads as Any time.
