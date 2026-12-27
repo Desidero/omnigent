@@ -21,6 +21,7 @@ from omnigent.harnesses.codex_native.bridge import (
     read_bridge_state,
     write_bridge_state,
 )
+from omnigent.runner import background_work_reports
 from tests.harnesses.codex_native.forwarder._support import (
     _background_work_post,
     _deliver_to_parent,
@@ -1433,3 +1434,24 @@ async def test_rotation_stops_the_terminal_poll_of_the_old_thread(
     assert poll is not None
     with pytest.raises(asyncio.CancelledError):
         await poll
+
+
+@pytest.mark.asyncio
+async def test_a_goal_that_ends_while_a_timer_is_set_leaves_the_session_working(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The runner's timers and watches count too, and their end leaves a goal's flag."""
+    monkeypatch.setattr(background_work_reports, "_sources", {"harness": set(), "wakes": set()})
+    client = _RecordingClient()
+    state = fwd._CodexForwarderState()
+
+    background_work_reports.note_work("wakes", "conv_x", True)
+    await _deliver_to_parent(client, tmp_path, state, _goal_updated("active"))
+    await _deliver_to_parent(client, tmp_path, state, _goal_updated("complete"))
+    # What the runner reports when the last timer goes.
+    assert background_work_reports.note_work("wakes", "conv_x", False) is False
+    await _deliver_to_parent(client, tmp_path, state, _goal_updated("active"))
+    assert background_work_reports.note_work("wakes", "conv_x", False) is True
+    await _deliver_to_parent(client, tmp_path, state, _goal_updated("complete"))
+
+    assert client.posts == [_background_work_post(flag) for flag in (True, True, True, False)]

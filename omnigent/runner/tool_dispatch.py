@@ -3803,6 +3803,10 @@ _UNCONFIRMED_FIRST_TASK_GUIDANCE = (
     "inspect this session before continuing. Do not create a replacement; "
     "do not automatically resend the task."
 )
+_WORKER_NOTICES_GUIDANCE = (
+    "This session gets a message when the new one fails, waits for a person, has come to rest "
+    "after your work, or takes long to start or stop. End your turn; don't poll."
+)
 
 # sys_session_create argument -> session-create field, shared by the JSON
 # (agent_id) and multipart (config_path) creates so neither drops one.
@@ -4476,6 +4480,10 @@ async def _execute_session_create(
                     f"Session created, but its first task was refused or not confirmed "
                     f"({initial_message['error']}); {_UNCONFIRMED_FIRST_TASK_GUIDANCE}"
                 )
+        if data.get("notifies_creator") is not None:
+            handle["notifies_you"] = data["notifies_creator"]
+            if data["notifies_creator"] and "error" not in handle:
+                handle["next"] = _WORKER_NOTICES_GUIDANCE
         return json.dumps(handle)
     return await _finalize_created_session(
         data,

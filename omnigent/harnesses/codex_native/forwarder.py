@@ -98,6 +98,7 @@ from omnigent.native._native_supersession import (
     unfiled_clear_replacement_body,
 )
 from omnigent.process_logging import log_info_once
+from omnigent.runner.background_work_reports import note_work
 from omnigent.runner.launch_failure import is_codex_provider_auth_failure
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
@@ -4924,7 +4925,7 @@ async def _sync_background_work_running(
         if running != forwarder_state.posted_background_work_running and (
             running or not forwarder_state.goal_unknown
         ):
-            data["running"] = running
+            data["running"] = note_work("harness", session_id, running)
         if (
             tasks is not None
             and not forwarder_state.background_tasks_unsupported
@@ -5323,7 +5324,7 @@ async def _clear_superseded_background_work(
     async with forwarder_state.background_work_lock:
         data: _JsonObject = {}
         if forwarder_state.posted_background_work_running is True:
-            data["running"] = False
+            data["running"] = note_work("harness", session_id, False)
         if forwarder_state.posted_background_tasks:
             data["background_task_count"] = 0
         if not data:

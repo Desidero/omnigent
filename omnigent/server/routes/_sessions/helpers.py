@@ -12824,6 +12824,7 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
         SIDE_CHAT_SOURCE_LABEL_KEY,
         SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
+        WORKER_REQUEST_LABEL_PREFIX,
     )
 
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
@@ -12855,10 +12856,10 @@ def _reject_server_reserved_label_seed(
         # Clients copy a snapshot's labels on /clear; the server sets the window itself.
         del labels[AUTO_COMPACT_WINDOW_LABEL_KEY]
     for key in list(labels):
-        if key.startswith(LOOP_TIMER_LABEL_PREFIX):
+        if key.startswith((LOOP_TIMER_LABEL_PREFIX, WORKER_REQUEST_LABEL_PREFIX)):
             if not at_creation:
                 raise OmnigentError(
-                    "Loop labels are server-internal", code=ErrorCode.INVALID_INPUT
+                    f"label {key!r} is server-internal", code=ErrorCode.INVALID_INPUT
                 )
             # Native /clear may copy loop labels exposed by an older server.
             del labels[key]

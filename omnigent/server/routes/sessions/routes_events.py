@@ -1861,6 +1861,8 @@ def register_events_routes(
         :param http_status: The status the events route answers with; ``None`` for an
             event the server submits itself or its runner sends.
         """
+        notices = session_triggers.creator_notices() if body.type == "session_message" else None
+        accepted = await asyncio.to_thread(notices.sending, session_id) if notices else None
         with activity_log(
             "session.input",
             session_id=session_id,
@@ -1868,7 +1870,11 @@ def register_events_routes(
             request=request,
             body=body,
         ) as activity:
-            return await _submit_event(request, session_id, body, activity=activity, **options)
+            reply = await _submit_event(request, session_id, body, activity=activity, **options)
+        if accepted is not None and reply.get("queued") and not reply.get("rejected"):
+            source_id = cast(Request, request).headers[ORCHESTRATION_SOURCE_HEADER]
+            await asyncio.to_thread(accepted, source_id)
+        return reply
 
     async def _submit_event(
         request: Request | _RunnerEventContext | StartupInputContext,

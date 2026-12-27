@@ -68,6 +68,7 @@ class Feature(StrEnum):
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
     AUTOMATION_RANDOM_MINUTE = "automation_random_minute"
     SESSION_TIMERS = "session_timers"
+    CREATOR_NOTICES = "creator_notices"
     TIMER_IDENTITY_RETRIES = "timer_identity_retries"
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
@@ -419,6 +420,14 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.26.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.CREATOR_NOTICES,
+        # Before a rollback to a release without it, turn it off and wait five minutes.
+        description="Tell a session how those it created are doing; needs its timers and triggers",
+        owner="server",
+        review_by_release="0.34.0",
         frontend_visible=False,
     ),
     FeatureDefinition(
