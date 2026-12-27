@@ -1,0 +1,736 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Sat, 26 Dec 2026 16:48:18 +0000
+Subject: [PATCH] fix(web): show a space's link to tap where the app can't open
+ it
+
+client.navigation.openUrl reaches the web app as a message from the space's
+frame, after the click. In the iOS app nothing opened and nothing said so. As
+read from the code, the web view refuses a window a script opens without a
+gesture, and window.open with noopener answers null either way, so the space
+was told the link had opened. A browser's pop-up blocker is as silent.
+
+A browser now opens the tab so that a refusal is noticed. When it is refused,
+and always in the phone apps, a bar above the space shows the destination and
+the full address with Open and Copy address. A tap there is a real gesture on
+Omnigent's own page, which both apps hand to the system browser. The bar goes
+away once the page goes out of sight after that tap, or with its x. It takes
+the same gesture gate as before and holds one link at a time.
+
+- The phone apps don't try on their own first: Android's shell starts a
+  sign-in for another site's address without a gesture, and a scripted
+  same-tab link would replace the app for one on the server's own origin.
+- Android loads its server's own addresses, and those of the Databricks
+  workspace it is signed in to, in place of the app even from a tap, and signs
+  out on their /auth/logout. There the bar offers only Copy address, for every
+  workspace host, since the page can't tell which are the same workspace.
+- The bar comes before the space, so focus moves to it, and once dismissed to
+  the frame's container, where the gesture gate leaves it.
+- display "tab" for Omnigent's own pages used the same call. The phone apps
+  have no tabs, so they open those in place, with Back to the space.
+
+Not upstream yet: proposed from fix/space-links-phone; drop this copy once it merges.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ designs/SPACES.md                             |  10 ++
+ feature-map/sessions.md                       |   3 +
+ .../resources/skills/space/references/sdk.md  |   6 +-
+ web/src/lib/openLinkInApp.test.ts             |  25 +++
+ web/src/lib/openLinkInApp.ts                  |  19 ++-
+ web/src/spaces/host/SpaceFrame.test.tsx       | 158 ++++++++++++++++--
+ web/src/spaces/host/SpaceFrame.tsx            |  27 ++-
+ web/src/spaces/host/SpaceLinkBar.test.tsx     |  87 ++++++++++
+ web/src/spaces/host/SpaceLinkBar.tsx          | 128 ++++++++++++++
+ web/src/spaces/sdk/omnigentSdkTypes.ts        |   2 +
+ 10 files changed, 448 insertions(+), 17 deletions(-)
+ create mode 100644 web/src/spaces/host/SpaceLinkBar.test.tsx
+ create mode 100644 web/src/spaces/host/SpaceLinkBar.tsx
+
+diff --git a/designs/SPACES.md b/designs/SPACES.md
+index 9e246e0e63d5a5d2821e8a597837825a8c9e52c7..775a4fb900a59e381c48a40c99c648b881039c55 100644
+--- a/designs/SPACES.md
++++ b/designs/SPACES.md
+@@ -289,6 +289,16 @@ the SDK at any time, so the web app (`spaceGestureGate.ts`) reads only host-side
+   itself needs its own activation, and calls are spaced at least a second apart, which bounds
+   what one click can start; a later call after the frame is activated again is allowed.
+ 
++The call reaches the host as a message, after the click, so the browser may refuse the new tab a
++link needs. The phone apps' web views may drop it or load the link over the app, and never say
++which, so Omnigent doesn't try there. In both cases it shows the link in a bar of its own above
++the space (`SpaceLinkBar.tsx`), where the viewer's tap opens it. The bar names the destination,
++holds one link at a time and takes a gesture like any navigation, so a space can neither hide
++where a link goes nor stack bars over the page. Focus moves to its link and, once it is dismissed,
++to the frame's container, so the space's next call still needs a new gesture. The Android app
++loads its server's own addresses, and its Databricks workspace's, over itself even from a tap, so
++for those the bar only offers to copy the address.
++
+ A gesture lets space code open a page or queue one of its declared actions. A queued action
+ is sent to the viewer's own space session as a message saying which space asked and with what
+ params, which the session treats as a request to consider, not as instructions. A
+diff --git a/feature-map/sessions.md b/feature-map/sessions.md
+index 47c8f88335034f5066c6bcf4332483dc33c93dfe..4e7c16fa8d5c6414bbda9ea692550979d1e59eaf 100644
+--- a/feature-map/sessions.md
++++ b/feature-map/sessions.md
+@@ -990,6 +990,9 @@ the header menu), and each place is a separate entry point.
+   on a phone); answering there updates the session, the Inbox and the space at once, and an
+   answer given elsewhere closes the popover. Where was I shows **Awaiting response** and
+   **Answer** on its session cards, and on sessions in task rows and among the other sessions, while live status is on.
++  A web link in a space (`navigation.openUrl`) opens in a new tab. In the phone apps, or when the browser blocks
++  the tab, a bar above the space shows the address with **Open** and **Copy address**; it goes away once the
++  link opened, or with its ×.
+   The Spaces page lists the viewer's spaces and, with sharing, a **Shared with you** section
+   (where the server can't list shares, the shared spaces the viewer has opened); each
+   row's **⋯** menu has **Rename**, **Pin to sidebar** / **Unpin from sidebar** and
+diff --git a/omnigent/resources/skills/space/references/sdk.md b/omnigent/resources/skills/space/references/sdk.md
+index 2e327c49cead6ed0afc7343f08fc7af97a6f9e8d..23db2a66081f62f1f5c9377e6cffc579a8f1f924 100644
+--- a/omnigent/resources/skills/space/references/sdk.md
++++ b/omnigent/resources/skills/space/references/sdk.md
+@@ -485,9 +485,13 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
+   otherwise keep a retry timer.
+ - **Navigation.** Each navigation call must follow a click inside the app. `display` is `tab` (the default), `page`
+   (this tab, with Back returning to the app), or `panel` (beside this app, for `newSession` and `openSession` only).
++  The phone apps have no tabs, so `tab` opens Omnigent's own pages as `page` does there.
+   `newSession`'s prompt is a draft the viewer reads before sending. `newAutomation` always opens the create dialog.
+   `openUrl(url)` opens any external `https:` URL (without embedded credentials) in a new browser tab with
+-  `noopener,noreferrer`; non-`https:` schemes and relative URLs are refused.
++  `noopener,noreferrer`; non-`https:` schemes and relative URLs are refused. In the phone apps, and in a browser
++  that blocks the new tab, Omnigent shows the address above the space with **Open** and **Copy address** instead, for
++  the viewer to tap. The call resolves in both cases, so it doesn't tell the page whether the link opened; add no
++  fallback of your own.
+ - **Errors.** `error.code` is one of `SpaceWireErrorCode`: `CONFLICT`, `NOT_FOUND`, `PERMISSION_DENIED`,
+   `INVALID_ARGUMENT`, `UNSUPPORTED`, `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `REVISION_CHANGED` and others. Treat an
+   unknown code as a generic failure. `REVISION_CHANGED` means a new version was published: reload the page. Keep
+diff --git a/web/src/lib/openLinkInApp.test.ts b/web/src/lib/openLinkInApp.test.ts
+index 76113c708ac38321feb3265f21359c832251b2e0..0e48f3bc5f3fc7d7e09c9fec4f42c3a1573c2fa8 100644
+--- a/web/src/lib/openLinkInApp.test.ts
++++ b/web/src/lib/openLinkInApp.test.ts
+@@ -7,6 +7,7 @@ import {
+   maybeOpenLinkInApp,
+   onInAppLinkOpen,
+   openLink,
++  openLinkAfterClick,
+   openLinkInSidebar,
+   openLinkWithOutcome,
+   parseHttpUrl,
+@@ -399,6 +400,30 @@ describe("opening a link with its outcome", () => {
+   );
+ });
+ 
++describe("opening a link after its click", () => {
++  afterEach(() => {
++    delete (window as { omnigentNative?: unknown }).omnigentNative;
++  });
++
++  it("leaves it to the desktop shell, whatever the in-app browser preference", () => {
++    expect(openLinkAfterClick(URL_)).toBe(true);
++    expect(window.open).toHaveBeenCalledWith(URL_, "_blank", "noopener,noreferrer");
++    expect(openOrNavigate).not.toHaveBeenCalled();
++  });
++
++  it("says so when a plain browser refuses the tab", () => {
++    delete (window as { omnigentDesktop?: unknown }).omnigentDesktop;
++    expect(openLinkAfterClick(URL_)).toBe(false);
++  });
++
++  it.each(["ios", "android"])("never tries from a script in the %s app", (kind) => {
++    delete (window as { omnigentDesktop?: unknown }).omnigentDesktop;
++    Object.assign(window, { omnigentNative: { kind } });
++    expect(openLinkAfterClick(URL_)).toBe(false);
++    expect(window.open).not.toHaveBeenCalled();
++  });
++});
++
+ it("opens a link in a new window unless the in-app browser takes it", () => {
+   openLink(CONV, URL_);
+   expect(window.open).not.toHaveBeenCalled();
+diff --git a/web/src/lib/openLinkInApp.ts b/web/src/lib/openLinkInApp.ts
+index b7f2a9acd5c6aca3f3b83ec0d014b1dfe338b93a..77d52e32f13bdcf979ccb5b9a79b854d482cbf6b 100644
+--- a/web/src/lib/openLinkInApp.ts
++++ b/web/src/lib/openLinkInApp.ts
+@@ -7,7 +7,13 @@ import type { MouseEvent } from "react";
+ import { showToast } from "@/components/ui/toast";
+ import { AGENT_BROWSER_TAB_ID, browserViewId } from "./browserTabs";
+ import { effectiveDefaultBrowser, openLinkInChromeBrowser } from "./chromeBrowserLinks";
+-import { isNativeShell, supportsBrowser, type BrowserHostOptions } from "./nativeBridge";
++import {
++  isAndroidShell,
++  isIOSShell,
++  isNativeShell,
++  supportsBrowser,
++  type BrowserHostOptions,
++} from "./nativeBridge";
+ import { fetchSessionHostId } from "./fetchSessionHostId";
+ import { previewHostOptions, withPreviewHostRetry } from "./previewHostOptions";
+ import { randomUUID } from "./randomUUID";
+@@ -171,6 +177,17 @@ export function openLinkWithOutcome(
+   }
+ }
+ 
++/**
++ * Open `href` in a new tab for a request that reaches the page after its click, as a space's does
++ * from its frame. False when the browser refused it, and always in the phone apps, whose web views
++ * may drop a script's new window, or load it over the app, and never say which. The caller must
++ * then show a link to tap.
++ */
++export function openLinkAfterClick(href: string): boolean {
++  if (isIOSShell() || isAndroidShell()) return false;
++  return openLinkWithOutcome(undefined, href) !== "blocked";
++}
++
+ /**
+  * Open an http(s) `href` in the default browser the user chose, when that is in the app: the
+  * session's Chrome browser tab, else an in-app browser tab. Returns true when routed (the caller
+diff --git a/web/src/spaces/host/SpaceFrame.test.tsx b/web/src/spaces/host/SpaceFrame.test.tsx
+index 0ba68ad3e85b05d2939fc8c57e6cb629b71dcf8b..012d70a5df68c9c1062fb5f447a8cac46dc53734 100644
+--- a/web/src/spaces/host/SpaceFrame.test.tsx
++++ b/web/src/spaces/host/SpaceFrame.test.tsx
+@@ -7,7 +7,7 @@ import {
+   waitFor,
+   within,
+ } from "@testing-library/react";
+-import { MemoryRouter } from "react-router-dom";
++import { MemoryRouter, useLocation } from "react-router-dom";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ 
+ import {
+@@ -148,11 +148,16 @@ function queriedProject(path: string): string | null {
+   return new URL(path, "https://omnigent.example.com").searchParams.get("project_id");
+ }
+ 
++function ShownPath() {
++  return <output data-testid="location">{useLocation().pathname}</output>;
++}
++
+ function renderFrame(info: ServerInfo | "loading" = "loading") {
+   const view = render(
+     <CapabilitiesProvider info={info}>
+       <MemoryRouter>
+         <SpaceFrame app={APP} content={CONTENT} onRevisionChanged={() => {}} />
++        <ShownPath />
+       </MemoryRouter>
+     </CapabilitiesProvider>,
+   );
+@@ -953,8 +958,26 @@ describe("SpaceFrame", () => {
+     afterEach(() => {
+       Reflect.deleteProperty(navigator, "userActivation");
+       delete window.__OMNIGENT_BASE_PATH__;
++      vi.restoreAllMocks();
+     });
+ 
++    /** Lets new tabs open, and lists where each is led. */
++    function allowTabs() {
++      const led: { href: string; rel: string }[] = [];
++      vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
++        this: HTMLAnchorElement,
++      ) {
++        led.push({ href: this.href, rel: this.rel });
++      });
++      const opened = vi
++        .spyOn(window, "open")
++        .mockImplementation(
++          () =>
++            ({ opener: window, document: document.implementation.createHTMLDocument("") }) as never,
++        );
++      return { opened, led };
++    }
++
+     function connectAndClick(info?: ServerInfo) {
+       const view = renderFrame(info);
+       const frameWindow = view.frame().contentWindow as Window;
+@@ -1071,29 +1094,139 @@ describe("SpaceFrame", () => {
+ 
+     it("opens a page in a new tab under the deployment's base path", () => {
+       window.__OMNIGENT_BASE_PATH__ = "/app";
+-      const opened = vi.spyOn(window, "open").mockImplementation(() => null);
++      const { led } = allowTabs();
+       const { call } = connectAndClick();
+ 
+       call("navigation.v1.openSession", { sessionId: "s2", display: "tab" });
+ 
+-      expect(opened).toHaveBeenCalledWith(
+-        `${window.location.origin}/app/c/s2`,
+-        "_blank",
+-        "noopener,noreferrer",
++      expect(led).toEqual([
++        { href: `${window.location.origin}/app/c/s2`, rel: "noopener noreferrer" },
++      ]);
++      expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
++    });
++
++    it("offers a link to tap when the browser blocks the new tab, for one request at a time", () => {
++      vi.spyOn(window, "open").mockImplementation(() => null);
++      const now = vi.spyOn(Date, "now").mockReturnValue(10_000);
++      const { call, port, frame } = connectAndClick();
++      const answer = () => port.postMessage.mock.calls.at(-1)?.[0];
++
++      call("navigation.v1.openUrl", { url: "https://example.com/docs?page=2" });
++      expect(answer()).toMatchObject({ ok: true, result: { opened: true } });
++      const link = screen.getByRole("link", { name: "Open example.com" });
++      expect(link).toHaveAttribute("href", "https://example.com/docs?page=2");
++      expect(link).toHaveAttribute("target", "_blank");
++      expect(link).toHaveAttribute("rel", "noopener noreferrer");
++
++      // Without another click in the space, it can't change the bar.
++      now.mockReturnValue(12_000);
++      call("navigation.v1.openUrl", { url: "https://example.com/second" });
++      expect(answer()).toMatchObject({ ok: false, error: { code: "PERMISSION_DENIED" } });
++      expect(screen.getByRole("link", { name: "Open example.com" })).toBe(link);
++
++      act(() => frame().focus());
++      call("navigation.v1.openUrl", { url: "https://example.com/second" });
++      expect(screen.getByRole("link", { name: "Open example.com" })).toHaveAttribute(
++        "href",
++        "https://example.com/second",
+       );
++
++      // The next request that opens takes the bar with it.
++      allowTabs();
++      now.mockReturnValue(14_000);
++      act(() => frame().focus());
++      call("navigation.v1.openUrl", { url: "https://example.com/third" });
++      expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
++    });
++
++    it("moves focus to the link, and to the frame's container once it is dismissed", () => {
++      vi.spyOn(window, "open").mockImplementation(() => null);
++      const now = vi.spyOn(Date, "now").mockReturnValue(10_000);
++      const { call, port, frame } = connectAndClick();
++      const answer = () => port.postMessage.mock.calls.at(-1)?.[0];
++      const refused = { ok: false, error: { code: "PERMISSION_DENIED" } };
++
++      call("navigation.v1.openUrl", { url: "https://example.com/docs" });
++      expect(screen.getByRole("link", { name: "Open example.com" })).toHaveFocus();
++      now.mockReturnValue(12_000);
++      call("navigation.v1.openUrl", { url: "https://example.com/second" });
++      expect(answer()).toMatchObject(refused);
++
++      const dismiss = screen.getByRole("button", { name: "Dismiss link" });
++      fireEvent.pointerDown(dismiss);
++      fireEvent.click(dismiss);
++      expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
++      expect(frame().parentElement).toHaveFocus();
++
++      // Dismissing it is no click in the space; the next one is.
++      now.mockReturnValue(14_000);
++      call("navigation.v1.openUrl", { url: "https://example.com/second" });
++      expect(answer()).toMatchObject(refused);
++      act(() => frame().focus());
++      call("navigation.v1.openUrl", { url: "https://example.com/second" });
++      expect(answer()).toMatchObject({ ok: true });
++    });
++
++    it("takes the link away when the space is parked", () => {
++      vi.spyOn(window, "open").mockImplementation(() => null);
++      const { call, rerender } = connectAndClick();
++      call("navigation.v1.openUrl", { url: "https://example.com/docs" });
++      expect(screen.getByRole("link", { name: "Open example.com" })).toBeInTheDocument();
++
++      for (const parked of [true, false]) {
++        rerender(
++          <CapabilitiesProvider info="loading">
++            <MemoryRouter>
++              <SpaceFrame
++                app={APP}
++                content={CONTENT}
++                parked={parked}
++                onRevisionChanged={() => {}}
++              />
++            </MemoryRouter>
++          </CapabilitiesProvider>,
++        );
++        expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
++      }
++    });
++
++    describe.each(["ios", "android"])("in the %s app", (kind) => {
++      beforeEach(() => vi.stubGlobal("omnigentNative", { kind }));
++
++      it("leaves a web link for the viewer to tap", () => {
++        const { opened } = allowTabs();
++        const { call } = connectAndClick();
++
++        call("navigation.v1.openUrl", { url: "https://example.com/docs" });
++
++        expect(opened).not.toHaveBeenCalled();
++        expect(screen.getByRole("link", { name: "Open example.com" })).toHaveAttribute(
++          "href",
++          "https://example.com/docs",
++        );
++      });
++
++      it("opens a session in place, since the app has no tabs", () => {
++        const { opened } = allowTabs();
++        const { call } = connectAndClick();
++
++        call("navigation.v1.openSession", { sessionId: "s2", display: "tab" });
++
++        expect(opened).not.toHaveBeenCalled();
++        expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
++        expect(screen.getByTestId("location")).toHaveTextContent("/c/s2");
++      });
+     });
+ 
+     it("opens an external https URL in a new tab on a click inside the space, and refuses without a gesture or in preview", () => {
+-      const opened = vi.spyOn(window, "open").mockImplementation(() => null);
++      const { opened, led } = allowTabs();
+       const { call, port } = connectAndClick();
+ 
+       // With a fresh gesture: opens in a new tab with noopener,noreferrer.
+       call("navigation.v1.openUrl", { url: "https://example.com/docs?page=2" });
+-      expect(opened).toHaveBeenCalledWith(
+-        "https://example.com/docs?page=2",
+-        "_blank",
+-        "noopener,noreferrer",
+-      );
++      expect(led).toEqual([
++        { href: "https://example.com/docs?page=2", rel: "noopener noreferrer" },
++      ]);
+       expect(port.postMessage.mock.calls.at(-1)?.[0]).toMatchObject({
+         ok: true,
+         result: { opened: true },
+@@ -1140,6 +1273,7 @@ describe("SpaceFrame", () => {
+         );
+       });
+       expect(opened).not.toHaveBeenCalled();
++      expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
+       expect(port.postMessage.mock.calls.at(-1)?.[0]).toMatchObject({
+         id: "r-preview",
+         ok: false,
+diff --git a/web/src/spaces/host/SpaceFrame.tsx b/web/src/spaces/host/SpaceFrame.tsx
+index bbc6dc880dea997220ad1293c830c33c4942281b..b8e44b1ba06a74ede627c9a71cd219198f6ec660 100644
+--- a/web/src/spaces/host/SpaceFrame.tsx
++++ b/web/src/spaces/host/SpaceFrame.tsx
+@@ -29,6 +29,8 @@ import { SidebarDataContext } from "@/hooks/useSidebarData";
+ import { cn } from "@/lib/utils";
+ import { withBasePath } from "@/lib/basePath";
+ import { getOmnigentSpaceFrame, getThemeRoots } from "@/lib/host";
++import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
++import { openLinkAfterClick } from "@/lib/openLinkInApp";
+ import { UI_FONT_SIZE_MOBILE_QUERY } from "@/lib/uiFontPreferences";
+ import { collectInboxItems, type InboxItem } from "@/lib/inbox";
+ import { randomUUID } from "@/lib/randomUUID";
+@@ -88,6 +90,7 @@ import {
+ } from "../ui/CreateSpaceAutomationDialog";
+ import type { SpaceGestureGate } from "./spaceGestureGate";
+ import { createSpaceGestureGate } from "./spaceGestureGate";
++import { SpaceLinkBar } from "./SpaceLinkBar";
+ import {
+   spaceSessionStarting,
+   onSpaceSessionStarting,
+@@ -680,6 +683,14 @@ export function SpaceFrame({
+   navigationRef.current = { navigate, rebasePath, automationsEnabled };
+   const goTo = useCallback((path: string) => navigationRef.current.navigate(path), []);
+ 
++  // A link the space asked for that needs a tap on Omnigent's own page to open.
++  const [linkToTap, setLinkToTap] = useState<string | null>(null);
++  const closeLinkBar = useCallback(() => {
++    setLinkToTap(null);
++    // Back to where the gesture gate left it, so the space's next request needs a new click.
++    frameHostRef.current?.focus({ preventScroll: true });
++  }, []);
++
+   const openPage = useCallback(
+     (request: SpacePageRequest) => {
+       // Where automations are off, New automation could never save.
+@@ -690,6 +701,10 @@ export function SpaceFrame({
+       if (!claimGesture()) {
+         return false;
+       }
++      setLinkToTap(null);
++      const openTab = (href: string) => {
++        if (!openLinkAfterClick(href)) setLinkToTap(href);
++      };
+       const current = { id: latestRef.current.app.id, name: latestRef.current.app.name };
+       let path: string;
+       let createSessionMenu = false;
+@@ -721,7 +736,7 @@ export function SpaceFrame({
+           });
+           return true;
+         case "openUrl":
+-          window.open(request.url, "_blank", "noopener,noreferrer");
++          openTab(request.url);
+           return true;
+         case "openSession":
+           if (request.display === "panel") {
+@@ -736,10 +751,11 @@ export function SpaceFrame({
+           path = spaceSessionUrl(request.sessionId);
+           break;
+       }
+-      if (request.display === "tab") {
++      // The phone apps have no tabs: Omnigent's own pages open in place, with Back to the space.
++      if (request.display === "tab" && !isIOSShell() && !isAndroidShell()) {
+         // Under the deployment's base path too, which a new tab does not get from the router.
+         const href = withBasePath(navigationRef.current.rebasePath(path));
+-        window.open(new URL(href, window.location.origin).href, "_blank", "noopener,noreferrer");
++        openTab(new URL(href, window.location.origin).href);
+       } else {
+         navigationRef.current.navigate(path);
+         if (createSessionMenu) requestSpaceCreateSessionMenu(review);
+@@ -1505,6 +1521,7 @@ export function SpaceFrame({
+     setTicketsAccess(null);
+     consentWaitsRef.current.clear();
+     closePendingInput();
++    setLinkToTap(null);
+     setClosedReason("navigated");
+   }, [closePendingInput]);
+ 
+@@ -1645,6 +1662,7 @@ export function SpaceFrame({
+       leavingRef.current = new AbortController();
+       setSelection(null);
+       setAutomationDraft(null);
++      setLinkToTap(null);
+       closePendingInput();
+     } else if (wasParked && !preview && bridgeRef.current !== null) {
+       noteSpaceFrameConnected(latestRef.current.app.id);
+@@ -1736,6 +1754,9 @@ export function SpaceFrame({
+           </AlertDescription>
+         </Alert>
+       )}
++      {linkToTap !== null && (
++        <SpaceLinkBar key={linkToTap} href={linkToTap} onClose={closeLinkBar} />
++      )}
+       {/* Focus moves here after an action or navigation, so the next one needs a new click. */}
+       <div ref={frameHostRef} tabIndex={-1} className="flex min-h-0 flex-1 flex-col outline-none">
+         {closedReason !== "navigated" &&
+diff --git a/web/src/spaces/host/SpaceLinkBar.test.tsx b/web/src/spaces/host/SpaceLinkBar.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..be12e26c22f6bc0032a6beecce30f9b357b266ef
+--- /dev/null
++++ b/web/src/spaces/host/SpaceLinkBar.test.tsx
+@@ -0,0 +1,87 @@
++import { act, fireEvent, render, screen } from "@testing-library/react";
++import { afterEach, describe, expect, it, vi } from "vitest";
++
++import { copyText } from "@/lib/clipboard";
++
++import { SpaceLinkBar } from "./SpaceLinkBar";
++
++vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn(async () => {}) }));
++
++/** The Open link, named after where it goes. */
++const openLink = () => screen.queryByRole("link", { name: /^Open / });
++
++const HREF = "https://accounts.example.com.evil.test/sign-in?next=%2Fhome";
++
++function hidePage() {
++  vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
++  act(() => void document.dispatchEvent(new Event("visibilitychange")));
++}
++
++afterEach(() => {
++  vi.restoreAllMocks();
++  vi.unstubAllGlobals();
++});
++
++describe("SpaceLinkBar", () => {
++  it("shows the whole host and the full address of the link", () => {
++    render(<SpaceLinkBar href={HREF} onClose={() => {}} />);
++    expect(screen.getByText("accounts.example.com.evil.test")).toBeInTheDocument();
++    expect(screen.getByText(HREF)).toBeInTheDocument();
++    expect(
++      screen.getByRole("link", { name: "Open accounts.example.com.evil.test" }),
++    ).toHaveAttribute("href", HREF);
++  });
++
++  it("stays after a tap until the page goes out of sight, which is when the link opened", () => {
++    const onClose = vi.fn();
++    render(<SpaceLinkBar href={HREF} onClose={onClose} />);
++    const link = openLink()!;
++    link.addEventListener("click", (event) => event.preventDefault());
++    fireEvent.click(link);
++    expect(onClose).not.toHaveBeenCalled();
++    hidePage();
++    expect(onClose).toHaveBeenCalledTimes(1);
++  });
++
++  it("stays when the page goes out of sight before the link was tapped", () => {
++    const onClose = vi.fn();
++    render(<SpaceLinkBar href={HREF} onClose={onClose} />);
++    hidePage();
++    expect(onClose).not.toHaveBeenCalled();
++    fireEvent.click(screen.getByRole("button", { name: "Dismiss link" }));
++    expect(onClose).toHaveBeenCalledTimes(1);
++  });
++
++  it.each([
++    ["Copied", async () => {}],
++    ["Couldn’t copy", async () => Promise.reject(new Error("denied"))],
++  ])("copies the address and says %s", async (label, copy) => {
++    vi.mocked(copyText).mockImplementationOnce(copy);
++    render(<SpaceLinkBar href={HREF} onClose={() => {}} />);
++    fireEvent.click(screen.getByRole("button", { name: "Copy address" }));
++    expect(copyText).toHaveBeenCalledWith(HREF);
++    expect(await screen.findByRole("button", { name: label })).toBeInTheDocument();
++  });
++
++  // Any host on a workspace domain counts, so the public ones stand in for workspaces.
++  const OWN = "https://login.databricks.com";
++  it.each([
++    ["ios", "https://omnigent.example.com", "https://omnigent.example.com/auth/logout", true],
++    ["android", "https://omnigent.example.com", "https://omnigent.example.com/auth/logout", false],
++    ["android", "https://omnigent.example.com", OWN, true],
++    // Another address of the workspace the app is signed in to, as far as the page can tell.
++    ["ios", OWN, "https://azuredatabricks.net/auth/logout", true],
++    ["android", OWN, "https://azuredatabricks.net/auth/logout", false],
++    ["android", OWN, "https://accounts.cloud.databricks.com/omnigent", false],
++    ["android", OWN, "https://notdatabricks.com/", true],
++    ["android", OWN, "https://databricks.com.evil.test/", true],
++  ])("in the %s app on %s, offers to open %s: %s", (kind, server, href, offered) => {
++    vi.stubGlobal("omnigentNative", { kind });
++    vi.stubGlobal("location", new URL(server));
++    render(<SpaceLinkBar href={href} onClose={() => {}} />);
++    const copy = screen.getByRole("button", { name: "Copy address" });
++    expect(openLink() !== null).toBe(offered);
++    // Tab from the space would miss the bar, so focus starts on its first action.
++    expect(offered ? openLink() : copy).toHaveFocus();
++  });
++});
+diff --git a/web/src/spaces/host/SpaceLinkBar.tsx b/web/src/spaces/host/SpaceLinkBar.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..be422eea5ba7c8e0061171bfea52313dbc9170bc
+--- /dev/null
++++ b/web/src/spaces/host/SpaceLinkBar.tsx
+@@ -0,0 +1,128 @@
++import { useEffect, useRef, useState } from "react";
++import { XIcon } from "lucide-react";
++
++import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
++import { Button } from "@/components/ui/button";
++import { copyText } from "@/lib/clipboard";
++import { isAndroidShell } from "@/lib/nativeBridge";
++
++// The domains the Android app takes for a workspace (WORKSPACE_DOMAINS in its Origins.kt).
++const DATABRICKS_WORKSPACE_DOMAINS = ["databricks.com", "azuredatabricks.net"];
++
++function isDatabricksWorkspaceHost(hostname: string): boolean {
++  return DATABRICKS_WORKSPACE_DOMAINS.some(
++    (domain) => hostname === domain || hostname.endsWith(`.${domain}`),
++  );
++}
++
++/**
++ * Whether the Android app may load `url` in place of the whole app, or act on it as a sign-out:
++ * its server's own addresses, and any address of the workspace it is signed in to. The page can't
++ * tell which hosts are that workspace's, so every workspace host counts.
++ */
++function staysInAndroidApp(url: URL): boolean {
++  if (!isAndroidShell()) return false;
++  const { origin, hostname } = window.location;
++  return (
++    url.origin === origin ||
++    (isDatabricksWorkspaceHost(hostname) && isDatabricksWorkspaceHost(url.hostname))
++  );
++}
++
++/**
++ * A link a space asked for that Omnigent couldn't open on its own, for the viewer to tap. It says
++ * where the link goes, since the space chose it. Key it by `href`, so each link starts afresh.
++ */
++export function SpaceLinkBar({ href, onClose }: { href: string; onClose: () => void }) {
++  const url = new URL(href);
++  const copyOnly = staysInAndroidApp(url);
++
++  // The bar comes before the space, so Tab from the space would miss it.
++  const openRef = useRef<HTMLAnchorElement>(null);
++  const copyRef = useRef<HTMLButtonElement>(null);
++  useEffect(() => {
++    (openRef.current ?? copyRef.current)?.focus();
++  }, []);
++
++  // Nothing reports whether a tapped link opened. The page going out of sight does; until then
++  // the address stays here.
++  const tappedRef = useRef(false);
++  useEffect(() => {
++    const onVisibilityChange = () => {
++      if (tappedRef.current && document.visibilityState === "hidden") onClose();
++    };
++    document.addEventListener("visibilitychange", onVisibilityChange);
++    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
++  }, [onClose]);
++
++  const [copyResult, setCopyResult] = useState<"copied" | "failed" | null>(null);
++  const copy = () =>
++    copyText(href).then(
++      () => setCopyResult("copied"),
++      () => setCopyResult("failed"),
++    );
++
++  return (
++    <Alert className="sticky top-0 z-10 shrink-0 has-data-[slot=alert-action]:pr-2.5">
++      <AlertTitle className="pr-12">This space wants to open a link</AlertTitle>
++      <AlertDescription className="min-w-0">
++        {/* A long address scrolls here, so it can't push the buttons or the space off the screen.
++            The longest host name still fits on a phone, up to the domain it ends in. */}
++        <div className="max-h-48 overflow-y-auto break-all select-text">
++          <div className="font-medium text-foreground">{url.host}</div>
++          <div>{href}</div>
++        </div>
++        {copyOnly && <div>Copy the address and open it in your browser.</div>}
++      </AlertDescription>
++      <div className="mt-2 flex flex-wrap gap-2">
++        {!copyOnly && (
++          <Button
++            asChild
++            size="sm"
++            className="mobile-touch-target"
++            componentId="spaces.link_bar.open"
++          >
++            <a
++              ref={openRef}
++              href={href}
++              target="_blank"
++              rel="noopener noreferrer"
++              aria-label={`Open ${url.host}`}
++              onClick={() => {
++                tappedRef.current = true;
++              }}
++            >
++              Open
++            </a>
++          </Button>
++        )}
++        <Button
++          ref={copyRef}
++          size="sm"
++          variant="outline"
++          className="mobile-touch-target"
++          componentId="spaces.link_bar.copy"
++          onClick={() => void copy()}
++        >
++          {copyResult === "copied"
++            ? "Copied"
++            : copyResult === "failed"
++              ? "Couldn’t copy"
++              : "Copy address"}
++        </Button>
++      </div>
++      <AlertAction>
++        <Button
++          variant="ghost"
++          size="icon-sm"
++          className="mobile-touch-target"
++          aria-label="Dismiss link"
++          componentId="spaces.link_bar.dismiss"
++          onClick={onClose}
++        >
++          <XIcon />
++        </Button>
++      </AlertAction>
++    </Alert>
++  );
++}
+diff --git a/web/src/spaces/sdk/omnigentSdkTypes.ts b/web/src/spaces/sdk/omnigentSdkTypes.ts
+index aa17153e0872788783cbce7fbc7aae1150c5f01d..e9d6cd3dfaa81447189bf8fd670ba257e104b86f 100644
+--- a/web/src/spaces/sdk/omnigentSdkTypes.ts
++++ b/web/src/spaces/sdk/omnigentSdkTypes.ts
+@@ -315,6 +315,8 @@ export interface OmnigentNavigation {
+   /**
+    * Opens an external `https:` URL in a new browser tab (`noopener,noreferrer`) after a click
+    * inside the app. Non-`https:` schemes, relative URLs, and URLs with credentials are refused.
++   * In the phone apps, or when the browser blocks the tab, Omnigent shows the viewer the address
++   * with a link to tap instead, and the call still resolves.
+    */
+   openUrl: (url: string, options?: OmnigentCallOptions) => Promise<{ opened: true }>;
+ }
