@@ -44,6 +44,7 @@ from omnigent.debug_logging import debug_event
 from omnigent.entities import Conversation, ScheduledTask
 from omnigent.runtime import pending_elicitations
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.scheduled import worker_notices
 from omnigent.server.scheduled.schedule import (
     EVENT_TRIGGER_KEY_PREFIX,
     event_trigger_key,
@@ -559,6 +560,8 @@ class _Wiring:
     # Whether this recorder's executor delivers event runs grouped; None follows the
     # scheduler wake's answer, as a session plane does.
     groups_events: bool | None = None
+    # Whether sessions are told about the independent sessions they created.
+    notifies_creators: bool = False
 
 
 @dataclass(frozen=True)
@@ -616,6 +619,7 @@ def configure(
     is_enabled: Callable[[], bool] | None = None,
     listen_for_tickets: bool = True,
     groups_events: bool | None = None,
+    notifies_creators: bool = False,
 ) -> None:
     """Turn omnigent event triggers on with the server's stores, or off with ``None``.
 
@@ -662,6 +666,7 @@ def configure(
         is_enabled=is_enabled,
         unsubscribe_tickets=unsubscribe,
         groups_events=groups_events,
+        notifies_creators=notifies_creators,
     )
 
 
@@ -735,6 +740,14 @@ def enabled() -> bool:
     return wiring.is_enabled is None or wiring.is_enabled()
 
 
+def creator_notices() -> worker_notices.WorkerNotices | None:
+    """What tells sessions about the sessions they created, or ``None`` while that is off."""
+    wiring = _wiring
+    if wiring is None or not wiring.notifies_creators or not enabled():
+        return None
+    return worker_notices.WorkerNotices(wiring.scheduled_task_store, wiring.conversation_store)
+
+
 def invalidate_tasks() -> None:
     """Forget the current workspace's cached task list after this replica changed a task.
 
@@ -768,6 +781,10 @@ def notify(
     event = SessionEvent(
         type=event_type, session_id=session_id, occurrence=occurrence or uuid.uuid4().hex
     )
+    notices = creator_notices()
+    if notices is not None and event_type in worker_notices.EVENTS:
+        # Apart from the automations, so that neither can fail the other.
+        _submit(notices.observe, event_type, event.occurrence, session_id)
     return _submit(_record, event, conversation)
 
 

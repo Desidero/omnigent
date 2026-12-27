@@ -446,6 +446,9 @@ _LABEL_SWAP_ATTEMPTS = 5
 
 # Creation provenance only; this does not confer parentage or permissions.
 CREATED_BY_SESSION_LABEL_KEY = "omnigent.created_by_session_id"
+# Server-owned, on a session that created others: the request it has open with each of
+# them, by that session's ID.
+WORKER_REQUEST_LABEL_PREFIX = "omnigent.worker_request."
 # Server-owned: the project identity a session was started as. Forks don't copy it.
 PROJECT_IDENTITY_LABEL_KEY = "omnigent.project_identity_id"
 # Server-owned: creation has reserved the role but can still roll back.

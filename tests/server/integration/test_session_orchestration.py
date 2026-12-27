@@ -8,6 +8,7 @@ from uuid import uuid4
 import pytest
 
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
+from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.entities.scheduled_task import ScheduledTaskPolicy
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
@@ -30,6 +31,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_POLICIES_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    WORKER_REQUEST_LABEL_PREFIX,
     muted_label_key,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -1054,6 +1056,115 @@ async def test_private_sender_can_message_shared_receiver(
     store = SqlAlchemyConversationStore(db_uri)
     assert store.get_conversation(target["id"]).parent_conversation_id is None
     assert store.get_conversation(source["id"]).parent_conversation_id is None
+
+
+@pytest.fixture
+def creator_notices(db_uri):
+    """Creator notices on, as on a server with the feature."""
+    from omnigent.server.scheduled import session_triggers
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+
+    timers = SqlAlchemyScheduledTaskStore(db_uri)
+    timers.configure_dispatch(True)
+    stores = SqlAlchemyConversationStore(db_uri), SqlAlchemyPermissionStore(db_uri)
+    session_triggers.configure(timers, *stores, notifies_creators=True)
+    yield lambda: [task.session_id for task in timers.list(kinds=("timer",))]
+    session_triggers.configure(None)
+
+
+async def test_only_delivered_messages_open_and_answer_a_creators_request(
+    auth_client, peers, db_uri, monkeypatch, creator_notices
+):
+    from omnigent.server.routes.sessions import routes_events
+    from omnigent.server.scheduled.worker_notices import WorkerNotices
+
+    creator, worker, _ = peers
+    store = SqlAlchemyConversationStore(db_uri)
+    key = WORKER_REQUEST_LABEL_PREFIX + worker["id"]
+    store.set_labels(worker["id"], {CREATED_BY_SESSION_LABEL_KEY: creator["id"]})
+    worker_runner = _bind_runner(db_uri, worker["id"])
+
+    def request():
+        return store.get_labels(creator["id"], (key,)).get(key)
+
+    async def deny(*args, **kwargs):
+        return {"verdict": "deny", "reason": "Not now"}
+
+    async def reply():
+        headers = dict(auth_client.headers)
+        auth_client.headers.update(worker_runner)
+        result = await _send(auth_client, worker, creator, "Done")
+        auth_client.headers.update(headers)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(routes_events, "_evaluate_input_policy", deny)
+        assert (await _send(auth_client, creator, worker))["queued"] is False
+    assert (request(), creator_notices()) == (None, [])
+
+    def say(text):
+        data = MessageData(
+            role="assistant", agent="worker", content=[{"type": "output_text", "text": text}]
+        )
+        item = NewConversationItem(type="message", response_id=uuid4().hex, data=data)
+        return store.append(worker["id"], [item])[0].id
+
+    before = say("Ready")
+    accepted = WorkerNotices._accepted
+
+    def accepted_late(self, *args):
+        # The worker is faster than the note of its request.
+        say("Done")
+        accepted(self, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(WorkerNotices, "_accepted", accepted_late)
+        assert (await _send(auth_client, creator, worker))["queued"] is True
+    opened = request()
+    assert opened and before in opened.split()
+    assert creator_notices() == [creator["id"]]
+    # Neither shown to clients nor theirs to write.
+    shown = await auth_client.get(f"/v1/sessions/{creator['id']}")
+    assert key not in shown.text
+    written = await auth_client.patch(
+        f"/v1/sessions/{creator['id']}", json={"labels": {key: "1 ran "}}
+    )
+    assert written.status_code == 400, written.text
+    with monkeypatch.context() as patch:
+        patch.setattr(routes_events, "_evaluate_input_policy", deny)
+        assert (await reply())["queued"] is False
+    assert request() == opened
+    assert (await reply())["queued"] is True
+    # Open still, for a failure or a question, but its rest is no news anymore.
+    assert request().split()[0] == opened.split()[0]
+    assert "reported" in request()
+
+
+@pytest.mark.parametrize("notices", [True, False])
+async def test_creating_a_worker_says_whether_its_creator_will_hear(
+    auth_client, peers, db_uri, monkeypatch, request, notices
+):
+    from omnigent.server.routes.sessions import routes_core
+
+    if notices:
+        request.getfixturevalue("creator_notices")
+    monkeypatch.setattr(routes_core, "_run_managed_launch", AsyncMock())
+    creator, _, _ = peers
+    result = json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(
+                {"agent_id": creator["agent_id"], "placement": "managed", "message": "Fix it"}
+            ),
+            server_client=auth_client,
+            conversation_id=creator["id"],
+        )
+    )
+    labels = SqlAlchemyConversationStore(db_uri).get_conversation(creator["id"]).labels
+    key = WORKER_REQUEST_LABEL_PREFIX + result["conversation_id"]
+    assert (key in labels) is notices
+    assert result.get("notifies_you") is (True if notices else None)
+    assert ("don't poll" in result.get("next", "")) is notices
 
 
 @pytest.mark.parametrize(

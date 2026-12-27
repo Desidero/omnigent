@@ -3618,6 +3618,8 @@ def create_app(
             permission_store,
             factory_runtime=app_inst.state.factory,
             is_enabled=lambda: app_inst.state.feature_flags.enabled(Feature.SESSION_TRIGGERS),
+            notifies_creators=app_inst.state.session_timers_enabled
+            and app_inst.state.feature_flags.enabled(Feature.CREATOR_NOTICES),
         )
         if automations_enabled and scheduled_task_store is not None:
             from omnigent.server.scheduled.fire import (

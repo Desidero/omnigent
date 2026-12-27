@@ -960,6 +960,108 @@ whether new loops are enabled. Cancellation remains available when creation is o
   timer rows before the feature is turned on; turning it off stops new timers, while
   existing ones keep firing and can still be cancelled.
 
+## Notices to a creator
+
+A session that creates an independent session (`sys_session_create` with a placement
+other than `child`) is told how that worker does with the work its creator gave it.
+Nothing is set up or approved. It is off by default: turn on `creator_notices`, which needs
+`session_timers` and `session_triggers`. The create's reply says whether it applies
+(`notifies_creator`, `notifies_you` in the tool's result). To watch sessions it did not
+create, a session still needs an automation. The code is
+[worker_notices.py](worker_notices.py).
+
+**Requests.** A creator's delivered message, or a creation with a first task, opens one
+request per worker: the label `omnigent.worker_request.<worker>` on the creator. Only the
+server writes it, clients don't see it, policies can't write it and forks don't copy it.
+Once a request is closed, what others do in the worker is not told until the creator
+writes again.
+
+**What is told.** Each look finds the worker in one of these states:
+
+| State | Means | The creator is told | Then |
+| --- | --- | --- | --- |
+| queued | Its message still waits, or the worker neither ran nor wrote anything after it | after 15 minutes, once | stays open |
+| working | A turn is running | nothing | stays open |
+| asks | It waits for a person's answer or approval | after 2 minutes, once per question | stays open |
+| held | Its turn ended; background work, a sub-agent, its own worker, its own wake or a message to it is pending | after 30 minutes, once | stays open |
+| failed | Its turn failed | at the next look, once per failure | closes silently after a minute with nothing pending |
+| rest | None of the above | after 60 seconds without a turn or a new item | closes |
+
+A completed turn starts the 60 seconds of rest again. A worker that has written to its
+creator since the request is not told as at rest: that request closes silently. The 30
+minutes count from when work was first seen to outlast a turn, so a worker that keeps waking
+itself is told of as well. A failed worker with something pending becomes held, without
+being told again, and once another turn runs its finish is told too. A failure the session
+showed before the request doesn't count.
+
+A worker's own wake is its `sys_timer_set` timer, one-shot or repeating, its `/loop`, its
+`sys_watch_set` watch, or a pending reminder. A recurring automation in the worker doesn't
+count: it is a schedule of its own and would hold the finish back for ever. The runner keeps
+watches and timers under 2 minutes itself, and reports them to the server as background work
+(`external_background_work`) while they are set. So the session shows as working in the
+sidebar and asks before it is archived, and the setting that holds notifications for
+background work holds its own too. A server that finds the runner gone clears the report.
+
+**Looking.** While requests are open, the creator has one repeating
+[timer](#agent-timers), `Worker check`, whose ID follows from the creator and its owner.
+Each firing looks at what all its workers are doing now. It fires every 5 minutes, or 15
+seconds after a new request, after a worker's `turn.completed`, `turn.failed` or
+`input.requested`, and while a worker asks, has failed or is at rest. With no request left
+the timer is paused, unless one was opened at that moment. A worker has started once its
+agent wrote an item after the one that was its newest before the request was sent; at most
+20 items are read, and only until then.
+
+**Delivery.** What is ready goes out as one hidden message, sent like any timer's wake, so
+it starts a stopped creator and joins the turn of a busy one. The text is fixed: each
+worker's ID, its title as a quoted line, and its state; at most 50 workers, the rest
+follow. Everything is read again right before sending, including the creator's owner and
+whether it is archived; if the text differs from what the input policies saw, nothing is
+sent and the next look asks them about the new text. A creator hears only of workers its own
+current owner owns. After it changes hands nothing is told until the new owner's session
+asks something, which gives it a timer of the new owner's.
+A creator whose policy refuses isn't asked again about the same news. One that can't be
+reached, or whose policies couldn't be asked, is tried every 30 minutes and after each new
+event, and its news is dropped after a day.
+
+**Limits.**
+
+- A request is saved right after its message was accepted, and marked as told right after
+  the creator's runner took the notice. A server that dies in between loses the request, or
+  tells it twice; so does a send that reports an error after it arrived, or a write that
+  fails halfway through a batch.
+- Events only bring the next look forward, except that a failure is noted in the request,
+  since the worker's next turn clears it. If that event is lost and another turn follows,
+  only the finish is told. The last failure or question is remembered while the request is
+  open; an older one replayed after it is told again.
+- A failure or question that a look finds before its event arrives is told again when it does.
+- A turn that wrote nothing and began and ended between two looks isn't seen as a start.
+- A worker that writes "started" to its creator and later ends quietly is not told of.
+- A failed worker that someone starts again after its request closed is not told of.
+- A worker that never starts, loops for ever or keeps a server running is told of once; its
+  request stays open, at one look every 5 minutes.
+- A creator that comes back online can wait 30 minutes for its news.
+- Rare races remain. A worker's report that overtakes the note of its creator's message
+  doesn't hide its rest. A creator closed while it is being woken is still told. A server
+  that dies between saving a request and resuming the paused timer leaves it until the
+  creator's next one. When an owner loses all access to the creator, their timer's last
+  firing drops its new owner's requests as well.
+- A policy that raises an error is a refusal to the policy engine, and so here.
+- The runner has to have this feature too, or watches and short timers aren't seen. In a
+  Codex session started with `omnigent codex`, another process reports the harness's own
+  work and can overwrite the runner's report.
+- Paused timers are kept, and listed with `kind=all`.
+- A worker whose host died in the middle of a turn counts as working until its status
+  is corrected. A worker that goes on in a new session is followed only in the old one.
+- A creator that is a sub-agent or a side chat is told nothing, and one that goes on in a
+  new session leaves its requests behind. There is no opt-out per worker.
+- Every look reads all workers with an open request, and the owner of each it tells of.
+
+**Turning it off.** Nothing is recorded or promised. Each saved timer drops its creator's
+requests and deletes itself unsent the next time it fires. **Before rolling back to a
+server without this feature, turn `creator_notices` off and wait 5 minutes**, or 30 if some
+creator is unreachable: such a server would send the timer's bare first line at every
+firing. A paused timer never fires.
+
 ## Custom callbacks
 
 A deployment can replace parts of the scheduler by passing

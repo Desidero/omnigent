@@ -217,6 +217,7 @@ from omnigent.server.scheduled.telemetry import (
     start_fire_stage,
     startup_failure_stage,
 )
+from omnigent.server.scheduled.worker_notices import drop_requests, is_creator_check
 from omnigent.server.scheduled.workflow_automations import task_workflow_id
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.session_journal import (
@@ -3930,6 +3931,10 @@ async def _send_prompt(
         )
     with fire_stage("prompt_prepare", session_id=conv.id):
         agent_revision = await _agent_revision(deps, conv)
+    notices = session_triggers.creator_notices() if is_creator_check(task) else None
+    notice = await asyncio.to_thread(notices.check, task) if notices is not None else None
+    if notice is None and is_creator_check(task):
+        return
     with fire_stage("prompt_send", session_id=conv.id):
         progress = _PROMPT_SEND_PROGRESS.get()
         if progress is not None:
@@ -3956,6 +3961,8 @@ async def _send_prompt(
         )
         if result.accepted:
             log_prompt_sent(conv.id, dispatch_id=dispatch_id)
+            if notices is not None and notice is not None:
+                await asyncio.to_thread(notices.settle, notice)
         else:
             log_delivery(
                 "scheduled_run_prompt_not_accepted",
@@ -4722,6 +4729,9 @@ async def _check_timer_wake(deps: FireDeps, task: ScheduledTask, conv: Conversat
             artifact_store=deps.artifact_store,
         )
     except Exception as exc:
+        if is_creator_check(task):
+            # It is made again; recording each try as a refusal would fill the session.
+            raise
         # As for a message, a policy that can't be checked refuses the input.
         _logger.warning("Input policy evaluation failed for timer %s", task.id, exc_info=True)
         verdict = {"reason": f"Denied by policy (policy evaluation error: {type(exc).__name__})."}
@@ -4755,6 +4765,12 @@ async def _fire_timer(
     start_fire_stage("session_validation", session_id=session_id)
     conv = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
     problem = await _timer_session_problem(deps, task, conv)
+    notices = notice = None
+    if is_creator_check(task):
+        notices = session_triggers.creator_notices()
+        problem = problem or ("creator notices are off" if notices is None else None)
+        if problem is not None and conv is not None:
+            await asyncio.to_thread(drop_requests, deps.conversation_store, conv)
     if problem is not None:
         _logger.info("scheduled fire: timer %s stopped: %s", task.id, problem)
         await recorder.finish("skipped", error=problem, error_code="timer_session_unavailable")
@@ -4783,6 +4799,10 @@ async def _fire_timer(
             # Its tunnel is on neither route's replica, so wait for the next occurrence
             # rather than pass the firing back and forth.
             _logger.info("scheduled fire: timer %s was handed back already; skipped", task.id)
+            if notices is not None:
+                notice = await asyncio.to_thread(notices.check, task)
+                if notice is not None:
+                    await asyncio.to_thread(notices.settle, notice, sent=False)
             await recorder.finish(
                 "skipped",
                 conversation_id=conv.id,
@@ -4805,9 +4825,18 @@ async def _fire_timer(
             )
             await recorder.hand_back_timer_firing(route, due_at=due_at)
             return
+    if notices is not None:
+        notice = await asyncio.to_thread(notices.check, task)
+        if notice is None:
+            await recorder.finish("succeeded", conversation_id=conv.id)
+            return
+        task = notice.task
     try:
         await dispatch(conv, task)
     except TimerWakeRefused as refused:
+        if notices is not None and notice is not None:
+            # Asking the policy again would only record its refusal in the session again.
+            await asyncio.to_thread(notices.settle, notice)
         _logger.info("scheduled fire: a policy refused timer %s's wake: %s", task.id, refused)
         await recorder.finish(
             "skipped",
@@ -4828,6 +4857,8 @@ async def _fire_timer(
             # already on that route fails instead of handing back to itself.
             if recorder.follows_hand_back:
                 _logger.info("scheduled fire: timer %s was handed back already; skipped", task.id)
+                if notices is not None and notice is not None:
+                    await asyncio.to_thread(notices.settle, notice, sent=False)
                 await recorder.finish(
                     "skipped",
                     conversation_id=conv.id,
@@ -4839,6 +4870,8 @@ async def _fire_timer(
             await recorder.hand_back_timer_firing(exc.host_id, due_at=None)
             return
         _logger.exception("scheduled fire: timer %s could not wake session %s", task.id, conv.id)
+        if notices is not None and notice is not None:
+            await asyncio.to_thread(notices.settle, notice, sent=False)
         await recorder.finish(
             "failed",
             conversation_id=conv.id,

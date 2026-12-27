@@ -130,7 +130,7 @@ from omnigent.runner.background_titles import (
     generate_background_title as run_background_title,
 )
 from omnigent.runner.background_titles.service import BACKGROUND_TITLE_MAX_PROMPT_CHARS
-from omnigent.runner.background_work_reports import BackgroundWorkReporter
+from omnigent.runner.background_work_reports import BackgroundWorkReporter, note_work
 from omnigent.runner.bounded_queue import (
     EVENT_QUEUE_CAP,
     bounded_put,
@@ -1746,6 +1746,15 @@ def _harness_error_response_error(response: object) -> dict[str, str]:
 
 # Per-session timer registry. Keyed by session_id → {timer_id → Task}.
 _session_timers: dict[str, dict[str, asyncio.Task[None]]] = {}
+# Tells the server whether a session has background work. Set by create_runner_app.
+_background_reports: BackgroundWorkReporter | None = None
+
+
+def _report_wakes(session_id: str) -> None:
+    """Count the session's timers and watches as background work: it will go on by itself."""
+    running = note_work("wakes", session_id, bool(_session_timers.get(session_id)))
+    if _background_reports is not None:
+        _background_reports.report(session_id, running)
 
 
 def _has_live_async_tasks(
@@ -1775,6 +1784,7 @@ def register_timer(
     :param task: The asyncio.Task running the timer loop.
     """
     _session_timers.setdefault(session_id, {})[timer_id] = task
+    _report_wakes(session_id)
 
 
 def unregister_timer(session_id: str, timer_id: str) -> None:
@@ -1787,6 +1797,7 @@ def unregister_timer(session_id: str, timer_id: str) -> None:
     timers = _session_timers.get(session_id)
     if timers is not None:
         timers.pop(timer_id, None)
+    _report_wakes(session_id)
 
 
 def cancel_timer(session_id: str, timer_id: str) -> bool:
@@ -2908,8 +2919,10 @@ def create_runner_app(
         else:
             _sessions_with_background_shell.discard(session_id)
             _background_shell_pane_hold_since.pop(session_id, None)
-        background_reports.report(session_id, running)
+        background_reports.report(session_id, note_work("harness", session_id, running))
 
+    global _background_reports
+    _background_reports = background_reports
     resource_registry.set_session_background_publisher(_publish_session_background)
 
     def _format_terminal_command_for_failure(event: TerminalExitEvent) -> str:
@@ -11868,6 +11881,9 @@ def create_runner_app(
         # below (which skips native harnesses entirely).
         # A server that rejected the background flag may have been upgraded.
         background_reports.resume()
+        # A server that missed this runner for long dropped what it had been told.
+        for session_id in _session_timers:
+            _report_wakes(session_id)
         # A restarted server lost the ACP model lists it was sent.
         forget_acp_model_options()
         if resource_registry is not None:

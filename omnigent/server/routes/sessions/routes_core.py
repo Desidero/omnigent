@@ -2871,6 +2871,12 @@ def register_core_routes(
             # Stored and seeded: a failure from here leaves the session, unless it's a
             # role start's.
             activity.session_id, activity.result, activity.conversation = resp.id, resp, conv
+            if source is not None and (notices := session_triggers.creator_notices()) is not None:
+                resp.notifies_creator = await asyncio.to_thread(notices.can_tell, source.id)
+                if body.initial_input is not None:
+                    # Nothing runs there yet.
+                    accepted = await asyncio.to_thread(notices.sending, resp.id)
+                    await asyncio.to_thread(accepted, source.id)
             # Managed host: schedule a BACKGROUND sandbox provision bound
             # to this session and return immediately — provisioning takes
             # tens of seconds and must not block the create POST. The
