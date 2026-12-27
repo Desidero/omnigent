@@ -15,9 +15,8 @@ newest is sent. A sub-agent the server still sees working is no longer
 reported as failed because its start signal was lost.
 
 - **Turn on:** always on, no flag or setting.
-- **Known limits:** covers sub-agents only. A session started on its own and
-  watched by another is not covered yet, nor is a parent whose session has
-  stopped. Only Claude reports commands that still run, so a Codex sub-agent
+- **Known limits:** covers sub-agents only (for a session started on its own, see
+  `creator-event-triggers`), and not a parent whose session has stopped. Only Claude reports commands that still run, so a Codex sub-agent
   wakes its parent at once even with one running. Codex and SDK sub-agents are
   covered when they run in the parent's own runner. After a runner restart a
   result can arrive twice.
