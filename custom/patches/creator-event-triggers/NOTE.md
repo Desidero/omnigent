@@ -1,22 +1,21 @@
 # creator-event-triggers
 
 Needs: none
-Covers: 30e02d9e77e2389d
+Covers: 5ca7a0ae27d18bc0
 
-A session is told when an independent session it created comes to rest: finished,
-failed or waiting for an answer. Nothing is set up and nothing asks for approval.
-Before, it had to look for itself, and often noticed long after. The server saves a
-hidden one-shot session timer on the creator, so a notice survives a restart and
-starts a creator that has stopped. Several finishes arrive as one short message.
+A session is told how the independent sessions it created are doing: which failed, wait
+for a person, or came to rest after work it gave them. Nothing is set up and nothing asks
+for approval. Before, it had to look for itself, and often noticed long after. A creator's
+message opens a request per worker, a server-owned label on the creator; one hidden
+repeating session timer per creator looks at the workers' current state and sends one
+short message of fixed text. Lost or repeated events and restarts only change the timing.
 
 - **Turn on:** on by default where the `session_timers` and `session_triggers`
-  features are. A creator opts out per worker with `notify_creator: false` on
-  `sys_session_create`.
-- **Known limits:** a notice is lost if the server stops while sending it, and can
-  arrive twice if a send failed late. Creators that are sub-agents or side chats get
-  none. A finish waits at most 30 minutes for background work or the worker's own workers. When a person and the
-  creator both asked for something, the worker's own follow-up turns count for whoever
-  wrote last.
+  features are. Turned off, nothing is recorded or promised and a saved timer ends itself.
+- **Known limits:** a server that dies right after sending tells the creator twice. Any
+  message of a worker to its creator closes the request, a progress report too. Work that
+  never ends, such as a dev server left in the background, keeps a worker from being told
+  as at rest. Creators that are sub-agents or side chats are told nothing.
 - **Docs:** [notices to a creator](../../omnigent/server/scheduled/README.md#notices-to-a-creator)
   and [session-orchestration.md](../../feature-map/session-orchestration.md).
 - **Upstream:** not proposed yet. Related:
@@ -24,19 +23,22 @@ starts a creator that has stopped. Several finishes arrive as one short message.
 
 ## Must hold
 
-- A creator hears once of each finish of work it asked for, about a minute after the worker came to rest, unless the worker reported it itself.
-- Once its request was answered, turns that a person or another session starts in the worker send nothing until the creator writes again.
-- Failures and questions in work the creator waits for don't wait the minute.
+- A creator is told once per request: when the worker failed, or was at rest for a minute with nothing of its own still running, unless the worker messaged it first.
+- Once a request is closed, nothing that happens in the worker is told until the creator writes again.
+- A failure or a question doesn't wait the minute, and a failure is told even if a new turn has started.
+- The message holds no text a worker wrote except its title, quoted on one line.
+- Sessions nobody awaits cost no transcript read and no timer read at a turn's end.
 - Agents still can't create automations without the approval that needed before.
 
 ## Key code
 
-- `omnigent/server/scheduled/worker_notices.py`: `record`, `_creators_work`, `_state`, `send`
-- `omnigent/server/scheduled/session_triggers.py`: `_record`
-- `omnigent/server/scheduled/fire.py`: `_fire_timer`, `_defer_notice`
+- `omnigent/server/scheduled/worker_notices.py`: `_judge`, `check`, `message_accepted`, `observe`
+- `omnigent/server/scheduled/session_triggers.py`: `creator_notices`, `_record`
+- `omnigent/server/scheduled/fire.py`: `_fire_timer`, `_send_prompt`
+- `omnigent/server/routes/sessions/routes_events.py`: `_post_event_impl`
 
 ## Tests
 
 - `tests/server/scheduled/test_worker_notices.py`
-- `tests/runner/test_session_orchestration.py::test_create_sends_only_an_opt_out_of_creator_notices`
-- `tests/server/integration/test_session_orchestration.py::test_scheduled_origin_allows_new_controls_children_and_reads`
+- `tests/server/integration/test_session_orchestration.py::test_only_delivered_messages_open_and_close_a_creators_request`
+- `tests/server/integration/test_session_orchestration.py::test_creating_a_worker_says_whether_its_creator_will_hear`
