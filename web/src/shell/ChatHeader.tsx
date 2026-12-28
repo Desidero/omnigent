@@ -68,6 +68,7 @@ import { useFactoryFeature } from "@/projectHome/useFactoryProject";
 import { activeUiFeatureOverrides } from "@/lib/uiFeatureOverrides";
 import { openFeatureFlagsPicker } from "@/store/featureFlagsPicker";
 import { cn } from "@/lib/utils";
+import { PinnedSpacesButton } from "@/spaces/ui/PinnedSpacesButton";
 import { MOBILE_GLASS_SURFACE } from "./mobileGlass";
 import { TAB_BADGE_BASE } from "./railTabs";
 import { TerminalSplitControls } from "./TerminalSplitControls";
@@ -795,6 +796,7 @@ export function ChatHeader({
             <TooltipContent side="bottom">{overrideLabel}</TooltipContent>
           </Tooltip>
         )}
+        {isMobile && !settingsMode && <PinnedSpacesButton />}
         {isMobile && !settingsMode && (
           <MobileHeaderControlsSlot sessionId={conversationId ?? null} />
         )}
