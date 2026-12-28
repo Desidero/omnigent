@@ -80,7 +80,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  39 files changed, 922 insertions(+), 75 deletions(-)
 
 diff --git a/docs/AGENT_YAML_SPEC.md b/docs/AGENT_YAML_SPEC.md
-index 4bfb06618d0ae60b9d382d5d35c1732785770674..85ad36174e5a74abc28c1cd1a2473df215445316 100644
+index 7fff90fda47b674d8bca313d378f717ad7ea0468..b4e4e02f914eca4895df78594037762edfea1eda 100644
 --- a/docs/AGENT_YAML_SPEC.md
 +++ b/docs/AGENT_YAML_SPEC.md
 @@ -99,6 +99,18 @@ launch. The older `llm.reasoning_effort` is still accepted as a back-compat alia
@@ -99,9 +99,9 @@ index 4bfb06618d0ae60b9d382d5d35c1732785770674..85ad36174e5a74abc28c1cd1a2473df2
 +model changes. Other harnesses refuse it. Persistent turns can use many more
 +tokens than other efforts, so the effort hotkey never cycles onto it.
 +
- The `cursor` harness (Cursor's `cursor-agent`) is the exception: it talks
- only to Cursor's own backend and has no custom API base-URL, so the Databricks
- gateway / `auth.type: databricks` does not apply. Authenticate it with
+ ### OpenAI-compatible gateways and cost
+ 
+ `harness: openai-agents` reaches any OpenAI-compatible gateway (LiteLLM,
 diff --git a/feature-map/composer.md b/feature-map/composer.md
 index 16e2c2bb072ced99192e9a633b27a3e1d990485c..80149b43644e0479c3e7101bae580b37b44455e8 100644
 --- a/feature-map/composer.md
@@ -132,10 +132,10 @@ index 16e2c2bb072ced99192e9a633b27a3e1d990485c..80149b43644e0479c3e7101bae580b37
    Claude SDK `/compact` still operates on the existing client's context.
    `/effort default` restores the harness's default. This is the in-session
 diff --git a/feature-map/native-harnesses.md b/feature-map/native-harnesses.md
-index 5e921a28891618e0a01c618ab558a7450ee0c067..a6ba86ab75db92172ea4ade38df278e6d4ab403e 100644
+index 8c28eec4448bbc03450422e1bf2002a7e4dd2761..44f52eeecb7360b3645353c0c62af8837f1f75ba 100644
 --- a/feature-map/native-harnesses.md
 +++ b/feature-map/native-harnesses.md
-@@ -1116,6 +1116,15 @@ Cross-harness journeys:
+@@ -1124,6 +1124,15 @@ Cross-harness journeys:
    still use it and retry the write until a terminal switch rewrites the config.
    Routed switches and turns read the same record
    (`tests/harnesses/codex_native/test_codex_native_hook.py::test_routed_model_switch_keeps_an_effort_whose_config_write_failed`).
@@ -166,10 +166,10 @@ index c01703307e24d4303851c3df8e3f13e2ce9168a9..f915b44763af587537ffd3d907042ab8
      # (Sol reaches ``ultra``); the SDK codex wire caps at ``xhigh``.
      CODEX_NATIVE = "codex-native"
 diff --git a/omnigent/harness_plugins.py b/omnigent/harness_plugins.py
-index e85565094cca162e03d90e78b14ee6d04bd49e0c..e80babab5dbca13dbbc3f54d29d9a29273b77fa1 100644
+index 967039f9aac3228a4a078a4c161477489f1e66cd..6ca055f8b02dc872a5b36022b440df4ef4cd69df 100644
 --- a/omnigent/harness_plugins.py
 +++ b/omnigent/harness_plugins.py
-@@ -647,7 +647,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
+@@ -649,7 +649,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
          _IM.CLI_SUBPROCESS,
          _EL.JSONRPC,
          _RS.WARM_REATTACH,
@@ -463,10 +463,10 @@ index 9bdbae0d639499b9d32b7ad39c67dcab8d6da6e3..017ccd5e05c300319dd3c3d7b7b637ae
          goal_objective = _goal_objective_from_content(latest_user_content)
          if goal_objective is not None:
 diff --git a/omnigent/repl/_repl.py b/omnigent/repl/_repl.py
-index 7ec27b2e499bb790a38c95a86d6a290f8a8f0d96..a564f35127d89c0fccd58948bddc28256ac56ec6 100644
+index 234d701725734775893e73256d7ed89c848986a0..35fa7e74f5fda65b5d25d490d414cf4d3c857827 100644
 --- a/omnigent/repl/_repl.py
 +++ b/omnigent/repl/_repl.py
-@@ -5170,7 +5170,17 @@ async def _cmd_theme(
+@@ -5214,7 +5214,17 @@ async def _cmd_theme(
      host.output(_build_preview(selected.name))
  
  
@@ -485,7 +485,7 @@ index 7ec27b2e499bb790a38c95a86d6a290f8a8f0d96..a564f35127d89c0fccd58948bddc2825
  _EFFORT_CLEAR_ALIASES = {"default", "off", "reset"}
  
  
-@@ -5237,7 +5247,7 @@ async def _cmd_effort(
+@@ -5281,7 +5291,7 @@ async def _cmd_effort(
              Text.from_markup(
                  "  [bold red]Invalid effort: "
                  f"{value} · expected none, minimal, low, medium, high, "
@@ -495,10 +495,10 @@ index 7ec27b2e499bb790a38c95a86d6a290f8a8f0d96..a564f35127d89c0fccd58948bddc2825
          )
          return
 diff --git a/omnigent/runner/app.py b/omnigent/runner/app.py
-index e9d3aa11fb51aeb9bb83db8b9fd1267e1cac6194..6bbb605e0c97cfdc6b61bd37a447282618468a8c 100644
+index 54ea063d4333d202d46142e23a1a82bfb0ddb80f..5cc8d023a06d22f3cc850b56b283c7e05464206c 100644
 --- a/omnigent/runner/app.py
 +++ b/omnigent/runner/app.py
-@@ -9998,12 +9998,13 @@ def create_runner_app(
+@@ -10067,12 +10067,13 @@ def create_runner_app(
                          "detail": _rpc_message,
                      },
                  )
@@ -514,7 +514,7 @@ index e9d3aa11fb51aeb9bb83db8b9fd1267e1cac6194..6bbb605e0c97cfdc6b61bd37a4472826
                              "Could not resolve the side chat's default effort. "
                              "Select an explicit effort and retry."
                          ),
-@@ -10626,6 +10627,18 @@ def create_runner_app(
+@@ -10695,6 +10696,18 @@ def create_runner_app(
                      # Confirm the refusal was not kept, so the server may roll it back.
                      return _acknowledge_settings_rollback(response)
                  return response
@@ -625,11 +625,11 @@ index a6759bfa1a7cfc54709ef59e1da65e4d1c260332..ff2da2c9b44d388572b3dcbbe3a34587
  GET /v1/sessions/{session_id}/codex_goal
  ```
 diff --git a/omnigent/server/routes/sessions/routes_core.py b/omnigent/server/routes/sessions/routes_core.py
-index 4eb9958571af512f8cde3c7729804e28b083a150..44fc6c2e4eba300a176c19a961daf8f4b0ea8dbf 100644
+index 3ce1387bbe27caadd77ee10ebae2bf65de445760..934311169bb9f07fefeefbe26f84f262e9e6e658 100644
 --- a/omnigent/server/routes/sessions/routes_core.py
 +++ b/omnigent/server/routes/sessions/routes_core.py
-@@ -941,6 +941,16 @@ def _unsupported_model_detail(result: _RunnerForwardResult | None) -> str | None
-     return detail if isinstance(detail, str) and detail else "This terminal cannot use that model."
+@@ -967,6 +967,16 @@ class _SessionListCursorOptions(TypedDict, total=False):
+     cursor_grants: Mapping[str, BoundedSessionOwner]
  
  
 +def _refused_effort_detail(result: _RunnerForwardResult | None) -> str | None:
@@ -645,7 +645,7 @@ index 4eb9958571af512f8cde3c7729804e28b083a150..44fc6c2e4eba300a176c19a961daf8f4
  @dataclasses.dataclass(frozen=True)
  class _SessionBatchReads:
      """Per-batch enrichment reads behind one ``GET /sessions`` page."""
-@@ -6167,12 +6177,29 @@ def register_core_routes(
+@@ -6527,12 +6537,29 @@ def register_core_routes(
                      began=began,
                      saved=saved,
                  )
@@ -676,10 +676,10 @@ index 4eb9958571af512f8cde3c7729804e28b083a150..44fc6c2e4eba300a176c19a961daf8f4
              if not combined_model_forward:
                  _model_forward = await _forward_session_change_to_runner(
 diff --git a/omnigent/server/schemas.py b/omnigent/server/schemas.py
-index 3d7daaaef362f79ec5a03e233c01ad468b629e41..2cb374857d8bdb0cc27fb8ba51b4a4f255d56c43 100644
+index ce88e09a3efda54fcc4593d1128d86e0d88172c8..82abd4018a040194ade2c6bcffea691c04fc19f2 100644
 --- a/omnigent/server/schemas.py
 +++ b/omnigent/server/schemas.py
-@@ -2132,8 +2132,8 @@ class SessionCreateMetadata(_SandboxProfileSelection):
+@@ -2141,8 +2141,8 @@ class SessionCreateMetadata(_SandboxProfileSelection):
      :param reasoning_effort: Optional per-session reasoning-effort
          hint. Accepted metadata values are ``"none"``,
          ``"minimal"``, ``"low"``, ``"medium"``, ``"high"``,
@@ -690,7 +690,7 @@ index 3d7daaaef362f79ec5a03e233c01ad468b629e41..2cb374857d8bdb0cc27fb8ba51b4a4f2
          default.
      :param model_override: Optional per-session LLM model override, e.g.
          ``"databricks-claude-sonnet-4-6"``; the same session-level field as
-@@ -2553,8 +2553,8 @@ class SessionResponse(BaseModel):
+@@ -2562,8 +2562,8 @@ class SessionResponse(BaseModel):
          non-managed or non-resumable hosts.
      :param reasoning_effort: Per-session reasoning-effort hint.
          Accepted metadata values are ``"none"``, ``"minimal"``,
@@ -701,7 +701,7 @@ index 3d7daaaef362f79ec5a03e233c01ad468b629e41..2cb374857d8bdb0cc27fb8ba51b4a4f2
          turn executes. ``None`` means use the agent default.
      :param items: Committed conversation items in chronological
          order. Empty for a freshly created session.
-@@ -2880,8 +2880,8 @@ class UpdateSessionRequest(BaseModel):
+@@ -2889,8 +2889,8 @@ class UpdateSessionRequest(BaseModel):
          labels; keys not present are left untouched.
      :param reasoning_effort: Per-session reasoning-effort hint.
          Accepted metadata values are ``"none"``, ``"minimal"``,
@@ -865,7 +865,7 @@ index b4faab2a682c5c86c165e46ab2a66fcd520e2414..3e29247b090644d7ad5fb8fd67413973
  # GLM on the codex/Responses wire accepts only up to ``high`` (no ``xhigh``), so
  # a user default of ``xhigh``/``max`` 400s the turn. Map such a model to the
 diff --git a/openapi.json b/openapi.json
-index b3e9a3356aa195fd13b6b3a7619bc521f148a28d..3079807a63089123315530bcb15d6841f4be6f46 100644
+index 8bef0f56c6e43588dfb05c48ab899f0c138294c2..90f545f68a077afcca2e466d396aa79fa780f703 100644
 --- a/openapi.json
 +++ b/openapi.json
 @@ -10672,7 +10672,7 @@

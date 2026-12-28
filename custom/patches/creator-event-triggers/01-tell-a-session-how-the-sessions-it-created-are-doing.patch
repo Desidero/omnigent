@@ -46,7 +46,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  .../server/routes/sessions/routes_core.py     |    6 +
  .../server/routes/sessions/routes_events.py   |    8 +-
  omnigent/server/scheduled/README.md           |  102 ++
- omnigent/server/scheduled/fire.py             |   27 +
+ omnigent/server/scheduled/fire.py             |   29 +
  omnigent/server/scheduled/session_triggers.py |   17 +
  omnigent/server/scheduled/worker_notices.py   |  388 ++++++
  omnigent/server/schemas.py                    |    3 +
@@ -59,7 +59,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  tests/runner/test_background_work_reports.py  |  149 ++-
  .../integration/test_session_orchestration.py |  111 ++
  tests/server/scheduled/test_worker_notices.py | 1115 +++++++++++++++++
- 27 files changed, 2039 insertions(+), 16 deletions(-)
+ 27 files changed, 2041 insertions(+), 16 deletions(-)
  create mode 100644 omnigent/server/scheduled/worker_notices.py
  create mode 100644 tests/server/scheduled/test_worker_notices.py
 
@@ -151,7 +151,7 @@ index 1dc7ec791b8b3c7880396ee8d17ab7f1ff3f22ff..35fa78cf712bdce6094049f57eacba6e
                  f"label {key!r} is server-internal and cannot be set or cleared",
                  code=ErrorCode.INVALID_INPUT,
 diff --git a/omnigent/runner/app.py b/omnigent/runner/app.py
-index e9d3aa11fb51aeb9bb83db8b9fd1267e1cac6194..11b46658d6df0d54a85379c614c1fca96d7c21ed 100644
+index 54ea063d4333d202d46142e23a1a82bfb0ddb80f..4b1d0936c6f7c48f708068f02b6dc9d126f62857 100644
 --- a/omnigent/runner/app.py
 +++ b/omnigent/runner/app.py
 @@ -130,7 +130,7 @@ from omnigent.runner.background_titles import (
@@ -163,7 +163,7 @@ index e9d3aa11fb51aeb9bb83db8b9fd1267e1cac6194..11b46658d6df0d54a85379c614c1fca9
  from omnigent.runner.bounded_queue import (
      EVENT_QUEUE_CAP,
      bounded_put,
-@@ -1745,6 +1745,15 @@ def _harness_error_response_error(response: object) -> dict[str, str]:
+@@ -1746,6 +1746,15 @@ def _harness_error_response_error(response: object) -> dict[str, str]:
  
  # Per-session timer registry. Keyed by session_id → {timer_id → Task}.
  _session_timers: dict[str, dict[str, asyncio.Task[None]]] = {}
@@ -179,7 +179,7 @@ index e9d3aa11fb51aeb9bb83db8b9fd1267e1cac6194..11b46658d6df0d54a85379c614c1fca9
  
  
  def _has_live_async_tasks(
-@@ -1774,6 +1783,7 @@ def register_timer(
+@@ -1775,6 +1784,7 @@ def register_timer(
      :param task: The asyncio.Task running the timer loop.
      """
      _session_timers.setdefault(session_id, {})[timer_id] = task
@@ -187,7 +187,7 @@ index e9d3aa11fb51aeb9bb83db8b9fd1267e1cac6194..11b46658d6df0d54a85379c614c1fca9
  
  
  def unregister_timer(session_id: str, timer_id: str) -> None:
-@@ -1786,6 +1796,7 @@ def unregister_timer(session_id: str, timer_id: str) -> None:
+@@ -1787,6 +1797,7 @@ def unregister_timer(session_id: str, timer_id: str) -> None:
      timers = _session_timers.get(session_id)
      if timers is not None:
          timers.pop(timer_id, None)
@@ -195,7 +195,7 @@ index e9d3aa11fb51aeb9bb83db8b9fd1267e1cac6194..11b46658d6df0d54a85379c614c1fca9
  
  
  def cancel_timer(session_id: str, timer_id: str) -> bool:
-@@ -2907,8 +2918,10 @@ def create_runner_app(
+@@ -2908,8 +2919,10 @@ def create_runner_app(
          else:
              _sessions_with_background_shell.discard(session_id)
              _background_shell_pane_hold_since.pop(session_id, None)
@@ -207,7 +207,7 @@ index e9d3aa11fb51aeb9bb83db8b9fd1267e1cac6194..11b46658d6df0d54a85379c614c1fca9
      resource_registry.set_session_background_publisher(_publish_session_background)
  
      def _format_terminal_command_for_failure(event: TerminalExitEvent) -> str:
-@@ -11831,6 +11844,9 @@ def create_runner_app(
+@@ -11855,6 +11868,9 @@ def create_runner_app(
          # below (which skips native harnesses entirely).
          # A server that rejected the background flag may have been upgraded.
          background_reports.resume()
@@ -239,10 +239,10 @@ index a1bf1543bdc537dd481f8e72784084af04e8ccfc..288895ebd867a2db4c09b41e61b85f92
  class BackgroundWorkReporter:
      """Send each session's newest background-work flag, one request per session at a time."""
 diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
-index ec2a9542a6fa19150713798c2f3fe55845b4ba0c..d8b176c2f9fc0c63bae764b84f75bf0370741c25 100644
+index a6bd53b73d27ef0516f40c6b5454b361e99fe954..ec040dd75e994092411227c9da4321e5f3c90e7a 100644
 --- a/omnigent/runner/tool_dispatch.py
 +++ b/omnigent/runner/tool_dispatch.py
-@@ -3769,6 +3769,10 @@ _UNCONFIRMED_FIRST_TASK_GUIDANCE = (
+@@ -3803,6 +3803,10 @@ _UNCONFIRMED_FIRST_TASK_GUIDANCE = (
      "inspect this session before continuing. Do not create a replacement; "
      "do not automatically resend the task."
  )
@@ -253,7 +253,7 @@ index ec2a9542a6fa19150713798c2f3fe55845b4ba0c..d8b176c2f9fc0c63bae764b84f75bf03
  
  # sys_session_create argument -> session-create field, shared by the JSON
  # (agent_id) and multipart (config_path) creates so neither drops one.
-@@ -4442,6 +4446,10 @@ async def _execute_session_create(
+@@ -4476,6 +4480,10 @@ async def _execute_session_create(
                      f"Session created, but its first task was refused or not confirmed "
                      f"({initial_message['error']}); {_UNCONFIRMED_FIRST_TASK_GUIDANCE}"
                  )
@@ -265,10 +265,10 @@ index ec2a9542a6fa19150713798c2f3fe55845b4ba0c..d8b176c2f9fc0c63bae764b84f75bf03
      return await _finalize_created_session(
          data,
 diff --git a/omnigent/server/app.py b/omnigent/server/app.py
-index b64503e8487a2ca3ad47ddc3ab178567b638c8f5..ebb5ea111ed98ef8de455ec8a39c3baab8f57a70 100644
+index c1325edb814eeec890ad64c01e80f86619d36140..8c48189bb1766e58698b3c46a1e02bfdfccf19af 100644
 --- a/omnigent/server/app.py
 +++ b/omnigent/server/app.py
-@@ -3601,6 +3601,8 @@ def create_app(
+@@ -3617,6 +3617,8 @@ def create_app(
              permission_store,
              factory_runtime=app_inst.state.factory,
              is_enabled=lambda: app_inst.state.feature_flags.enabled(Feature.SESSION_TRIGGERS),
@@ -278,7 +278,7 @@ index b64503e8487a2ca3ad47ddc3ab178567b638c8f5..ebb5ea111ed98ef8de455ec8a39c3baa
          if automations_enabled and scheduled_task_store is not None:
              from omnigent.server.scheduled.fire import (
 diff --git a/omnigent/server/feature_flags.py b/omnigent/server/feature_flags.py
-index 54fc8f55b4ba9a183cb1d89c0133fe490a314065..790bec3137797719dade15c37dae76f2a66c746e 100644
+index 648519aee654127861f1de42aebc61f0f762cc92..d339e8c9db2f82c653a54942c2f726975cdcc6ef 100644
 --- a/omnigent/server/feature_flags.py
 +++ b/omnigent/server/feature_flags.py
 @@ -68,6 +68,7 @@ class Feature(StrEnum):
@@ -289,7 +289,7 @@ index 54fc8f55b4ba9a183cb1d89c0133fe490a314065..790bec3137797719dade15c37dae76f2
      TIMER_IDENTITY_RETRIES = "timer_identity_retries"
      SESSION_LOOPS = "session_loops"
      SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
-@@ -418,6 +419,14 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
+@@ -421,6 +422,14 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
          review_by_release="0.26.0",
          frontend_visible=False,
      ),
@@ -305,10 +305,10 @@ index 54fc8f55b4ba9a183cb1d89c0133fe490a314065..790bec3137797719dade15c37dae76f2
          feature=Feature.TIMER_IDENTITY_RETRIES,
          description=(
 diff --git a/omnigent/server/routes/_sessions/helpers.py b/omnigent/server/routes/_sessions/helpers.py
-index e4239ff1e54642937de90768dfd756a771a57563..8da81c73febebd41424fe91238040f95419cbc81 100644
+index e4b92b52731da44a202230f291041a14a972628b..99aa13745f0648aa403dd0f2d9152b42c942f0ed 100644
 --- a/omnigent/server/routes/_sessions/helpers.py
 +++ b/omnigent/server/routes/_sessions/helpers.py
-@@ -12721,6 +12721,7 @@ def _reject_server_reserved_label_seed(
+@@ -12824,6 +12824,7 @@ def _reject_server_reserved_label_seed(
          SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
          SIDE_CHAT_SOURCE_LABEL_KEY,
          SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
@@ -316,7 +316,7 @@ index e4239ff1e54642937de90768dfd756a771a57563..8da81c73febebd41424fe91238040f95
      )
  
      if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
-@@ -12752,10 +12753,10 @@ def _reject_server_reserved_label_seed(
+@@ -12855,10 +12856,10 @@ def _reject_server_reserved_label_seed(
          # Clients copy a snapshot's labels on /clear; the server sets the window itself.
          del labels[AUTO_COMPACT_WINDOW_LABEL_KEY]
      for key in list(labels):
@@ -330,10 +330,10 @@ index e4239ff1e54642937de90768dfd756a771a57563..8da81c73febebd41424fe91238040f95
              # Native /clear may copy loop labels exposed by an older server.
              del labels[key]
 diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
-index 923ee20d4f53e4507f0b1ac8472a312292b88b37..f6525a9316a42b0884cb2712e9a9a9e577e5a468 100644
+index 20714456858b3393945ba1dc9dac3e332b351fbc..5378e4781c350801a8646e03c5128808ed53a0b8 100644
 --- a/omnigent/server/routes/_sessions/orchestration.py
 +++ b/omnigent/server/routes/_sessions/orchestration.py
-@@ -562,6 +562,7 @@ from omnigent.stores.conversation_store import (
+@@ -566,6 +566,7 @@ from omnigent.stores.conversation_store import (
      SCHEDULED_TASK_LAUNCH_LABEL_KEY,
      SIDE_CHAT_LABEL_KEY,
      SIDE_CHAT_SOURCE_LABEL_KEY,
@@ -341,7 +341,7 @@ index 923ee20d4f53e4507f0b1ac8472a312292b88b37..f6525a9316a42b0884cb2712e9a9a9e5
      ConversationNotFoundError,
      NameAlreadyExistsError,
      SessionActivity,
-@@ -1611,6 +1612,7 @@ _VIEWER_FILTERED_LABEL_KEYS = frozenset(
+@@ -1628,6 +1629,7 @@ _VIEWER_FILTERED_LABEL_KEYS = frozenset(
  _VIEWER_FILTERED_LABEL_PREFIXES = (
      FAMILY_PIN_LABEL_PREFIX,
      LOOP_TIMER_LABEL_PREFIX,  # Server-owned and per user; clients must not copy these.
@@ -350,10 +350,10 @@ index 923ee20d4f53e4507f0b1ac8472a312292b88b37..f6525a9316a42b0884cb2712e9a9a9e5
      f"{PINNED_LABEL_KEY}.",
      f"{MUTED_LABEL_KEY}.",
 diff --git a/omnigent/server/routes/sessions/routes_core.py b/omnigent/server/routes/sessions/routes_core.py
-index 4eb9958571af512f8cde3c7729804e28b083a150..79734655cef8565dbd25ab3fd7da847c9a2845d4 100644
+index 3ce1387bbe27caadd77ee10ebae2bf65de445760..70305a075cb848ec06c6d3a1d8c8486515bcff8d 100644
 --- a/omnigent/server/routes/sessions/routes_core.py
 +++ b/omnigent/server/routes/sessions/routes_core.py
-@@ -2789,6 +2789,12 @@ def register_core_routes(
+@@ -2861,6 +2861,12 @@ def register_core_routes(
              # Stored and seeded: a failure from here leaves the session, unless it's a
              # role start's.
              activity.session_id, activity.result, activity.conversation = resp.id, resp, conv
@@ -367,7 +367,7 @@ index 4eb9958571af512f8cde3c7729804e28b083a150..79734655cef8565dbd25ab3fd7da847c
              # to this session and return immediately — provisioning takes
              # tens of seconds and must not block the create POST. The
 diff --git a/omnigent/server/routes/sessions/routes_events.py b/omnigent/server/routes/sessions/routes_events.py
-index a629ff737435bfbec4f9e23fc04b5b73ac8b0a47..c12f8fb15409f2c65c6ee47e94706b8c3329fc1e 100644
+index 30bae0671fe3d62ca6aa8f3facd0f5918cc1d14a..ef099bd805613b197e074ad4ada972257d69e5b7 100644
 --- a/omnigent/server/routes/sessions/routes_events.py
 +++ b/omnigent/server/routes/sessions/routes_events.py
 @@ -1861,6 +1861,8 @@ def register_events_routes(
@@ -393,10 +393,10 @@ index a629ff737435bfbec4f9e23fc04b5b73ac8b0a47..c12f8fb15409f2c65c6ee47e94706b8c
      async def _submit_event(
          request: Request | _RunnerEventContext | StartupInputContext,
 diff --git a/omnigent/server/scheduled/README.md b/omnigent/server/scheduled/README.md
-index 9404ab2b305c59b1b91a051e377366d6ee592a32..94e9df61cdf1fdd919e84640db7b84f2d14f12bd 100644
+index 013f4c5ba753b732d4a750830c724d95b5ede459..ba6f5f49a1d43d4df673ceee572f345dd5b8cf66 100644
 --- a/omnigent/server/scheduled/README.md
 +++ b/omnigent/server/scheduled/README.md
-@@ -950,6 +950,108 @@ whether new loops are enabled. Cancellation remains available when creation is o
+@@ -960,6 +960,108 @@ whether new loops are enabled. Cancellation remains available when creation is o
    timer rows before the feature is turned on; turning it off stops new timers, while
    existing ones keep firing and can still be cancelled.
  
@@ -506,10 +506,10 @@ index 9404ab2b305c59b1b91a051e377366d6ee592a32..94e9df61cdf1fdd919e84640db7b84f2
  
  A deployment can replace parts of the scheduler by passing
 diff --git a/omnigent/server/scheduled/fire.py b/omnigent/server/scheduled/fire.py
-index 98bd9684979cb2f1b457c3cc2c33ac708a6e634e..a9a4b26e011776766f4cdb94378a0c1f38a9f80b 100644
+index 9e3609a64a1dc05d8620cd2173f947d3bc643c25..c3ce0a71ffbb9e37f561a2aac1570bcda2c77521 100644
 --- a/omnigent/server/scheduled/fire.py
 +++ b/omnigent/server/scheduled/fire.py
-@@ -215,6 +215,7 @@ from omnigent.server.scheduled.telemetry import (
+@@ -217,6 +217,7 @@ from omnigent.server.scheduled.telemetry import (
      start_fire_stage,
      startup_failure_stage,
  )
@@ -517,7 +517,7 @@ index 98bd9684979cb2f1b457c3cc2c33ac708a6e634e..a9a4b26e011776766f4cdb94378a0c1f
  from omnigent.server.scheduled.workflow_automations import task_workflow_id
  from omnigent.server.schemas import SessionEventInput
  from omnigent.server.session_journal import (
-@@ -3926,6 +3927,10 @@ async def _send_prompt(
+@@ -3930,6 +3931,10 @@ async def _send_prompt(
          )
      with fire_stage("prompt_prepare", session_id=conv.id):
          agent_revision = await _agent_revision(deps, conv)
@@ -528,7 +528,7 @@ index 98bd9684979cb2f1b457c3cc2c33ac708a6e634e..a9a4b26e011776766f4cdb94378a0c1f
      with fire_stage("prompt_send", session_id=conv.id):
          progress = _PROMPT_SEND_PROGRESS.get()
          if progress is not None:
-@@ -3952,6 +3957,8 @@ async def _send_prompt(
+@@ -3956,6 +3961,8 @@ async def _send_prompt(
          )
          if result.accepted:
              log_prompt_sent(conv.id, dispatch_id=dispatch_id)
@@ -537,7 +537,7 @@ index 98bd9684979cb2f1b457c3cc2c33ac708a6e634e..a9a4b26e011776766f4cdb94378a0c1f
          else:
              log_delivery(
                  "scheduled_run_prompt_not_accepted",
-@@ -4658,6 +4665,9 @@ async def _check_timer_wake(deps: FireDeps, task: ScheduledTask, conv: Conversat
+@@ -4722,6 +4729,9 @@ async def _check_timer_wake(deps: FireDeps, task: ScheduledTask, conv: Conversat
              artifact_store=deps.artifact_store,
          )
      except Exception as exc:
@@ -547,7 +547,7 @@ index 98bd9684979cb2f1b457c3cc2c33ac708a6e634e..a9a4b26e011776766f4cdb94378a0c1f
          # As for a message, a policy that can't be checked refuses the input.
          _logger.warning("Input policy evaluation failed for timer %s", task.id, exc_info=True)
          verdict = {"reason": f"Denied by policy (policy evaluation error: {type(exc).__name__})."}
-@@ -4689,6 +4699,12 @@ async def _fire_timer(
+@@ -4755,6 +4765,12 @@ async def _fire_timer(
      start_fire_stage("session_validation", session_id=session_id)
      conv = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
      problem = await _timer_session_problem(deps, task, conv)
@@ -560,10 +560,10 @@ index 98bd9684979cb2f1b457c3cc2c33ac708a6e634e..a9a4b26e011776766f4cdb94378a0c1f
      if problem is not None:
          _logger.info("scheduled fire: timer %s stopped: %s", task.id, problem)
          await recorder.finish("skipped", error=problem, error_code="timer_session_unavailable")
-@@ -4713,9 +4729,18 @@ async def _fire_timer(
-         _logger.info("scheduled fire: timer %s follows its session to %s", task.id, conv.host_id)
-         await recorder.hand_back_timer_firing(conv.host_id)
-         return
+@@ -4805,9 +4821,18 @@ async def _fire_timer(
+             )
+             await recorder.hand_back_timer_firing(route, due_at=due_at)
+             return
 +    if notices is not None:
 +        notice = await asyncio.to_thread(notices.check, task)
 +        if notice is None:
@@ -579,9 +579,18 @@ index 98bd9684979cb2f1b457c3cc2c33ac708a6e634e..a9a4b26e011776766f4cdb94378a0c1f
          _logger.info("scheduled fire: a policy refused timer %s's wake: %s", task.id, refused)
          await recorder.finish(
              "skipped",
-@@ -4726,6 +4751,8 @@ async def _fire_timer(
-         return
-     except Exception:
+@@ -4828,6 +4853,8 @@ async def _fire_timer(
+             # already on that route fails instead of handing back to itself.
+             if recorder.follows_hand_back:
+                 _logger.info("scheduled fire: timer %s was handed back already; skipped", task.id)
++                if notices is not None and notice is not None:
++                    await asyncio.to_thread(notices.settle, notice, sent=False)
+                 await recorder.finish(
+                     "skipped",
+                     conversation_id=conv.id,
+@@ -4839,6 +4866,8 @@ async def _fire_timer(
+             await recorder.hand_back_timer_firing(exc.host_id, due_at=None)
+             return
          _logger.exception("scheduled fire: timer %s could not wake session %s", task.id, conv.id)
 +        if notices is not None and notice is not None:
 +            await asyncio.to_thread(notices.settle, notice, sent=False)
@@ -1046,10 +1055,10 @@ index 0000000000000000000000000000000000000000..c071c65fe515c5ace71bcb42d8833f50
 +            kind="timer",
 +        )
 diff --git a/omnigent/server/schemas.py b/omnigent/server/schemas.py
-index 3d7daaaef362f79ec5a03e233c01ad468b629e41..4a109b20c7685e157b71c3bcd4c8ece2890406ee 100644
+index ce88e09a3efda54fcc4593d1128d86e0d88172c8..c41f464d4b818e8b1d88338fa9e3d776f8f4d856 100644
 --- a/omnigent/server/schemas.py
 +++ b/omnigent/server/schemas.py
-@@ -2855,6 +2855,9 @@ class SessionResponse(BaseModel):
+@@ -2864,6 +2864,9 @@ class SessionResponse(BaseModel):
      # The session whose Workspace rail lists this one as a side chat; ``None``
      # otherwise, including side chats from before the rail was server-listed.
      side_chat_parent_id: str | None = None
@@ -1060,10 +1069,10 @@ index 3d7daaaef362f79ec5a03e233c01ad468b629e41..4a109b20c7685e157b71c3bcd4c8ece2
      # session's root can. ``None`` where the response doesn't compute it.
      side_chat_allowed: bool | None = None
 diff --git a/omnigent/stores/conversation_store/__init__.py b/omnigent/stores/conversation_store/__init__.py
-index d1ca803f0206262105074e99a834fc6858891401..0d75889685a97de8f5a8f0b10d92bdf76acd1f5e 100644
+index 03ad1c5e3b672eadf7392b470b4a06b1339f52a7..d8cabea843abb761f69d41c60a7c0c2d1a71497e 100644
 --- a/omnigent/stores/conversation_store/__init__.py
 +++ b/omnigent/stores/conversation_store/__init__.py
-@@ -399,6 +399,9 @@ _LABEL_SWAP_ATTEMPTS = 5
+@@ -446,6 +446,9 @@ _LABEL_SWAP_ATTEMPTS = 5
  
  # Creation provenance only; this does not confer parentage or permissions.
  CREATED_BY_SESSION_LABEL_KEY = "omnigent.created_by_session_id"
@@ -1074,18 +1083,18 @@ index d1ca803f0206262105074e99a834fc6858891401..0d75889685a97de8f5a8f0b10d92bdf7
  PROJECT_IDENTITY_LABEL_KEY = "omnigent.project_identity_id"
  # Server-owned: creation has reserved the role but can still roll back.
 diff --git a/omnigent/stores/conversation_store/sqlalchemy_store.py b/omnigent/stores/conversation_store/sqlalchemy_store.py
-index 4d867f9e8e9ceae2c50c4aa54c1ca5a5729e368b..663fbf17412f5cab0ab19f75b233559ac3998269 100644
+index 6bf453c326a875925f1c388d627ba912d7c44816..6649d7064d762baf7517e4c7d96304804ba1e0c5 100644
 --- a/omnigent/stores/conversation_store/sqlalchemy_store.py
 +++ b/omnigent/stores/conversation_store/sqlalchemy_store.py
-@@ -175,6 +175,7 @@ from omnigent.stores.conversation_store import (
+@@ -178,6 +178,7 @@ from omnigent.stores.conversation_store import (
      STARTUP_WITHDRAWN,
      STUCK_LABEL_KEY,
      STUCK_NOTIFIED_LABEL_KEY,
 +    WORKER_REQUEST_LABEL_PREFIX,
      BoundedSessionOwner,
+     CleanupArchivedLaunchError,
      ConcurrentLabelInsert,
-     ConversationAlreadyExistsError,
-@@ -11050,7 +11051,7 @@ class SqlAlchemyConversationStore(ConversationStore):
+@@ -11390,7 +11391,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                  and not key.startswith(f"{MUTED_LABEL_KEY}.")
                  and not key.startswith(FAMILY_PIN_LABEL_PREFIX)
                  # A loop's timer stays with its session; the fork has none.
@@ -1130,7 +1139,7 @@ index b69edf7281e42d85b4c30de67ec11c7cc0ea00df..beafd3d3f118d507641b44b1931e5b7c
          )
  
 diff --git a/openapi.json b/openapi.json
-index b3e9a3356aa195fd13b6b3a7619bc521f148a28d..4e7b323b427949d7edee8839224175b2e834022b 100644
+index 8bef0f56c6e43588dfb05c48ab899f0c138294c2..49a31751b2eec19b2d1452c63ac69d8805d21564 100644
 --- a/openapi.json
 +++ b/openapi.json
 @@ -14699,6 +14699,17 @@

@@ -1,7 +1,7 @@
 # admin-roster-ui
 
 Needs: none
-Covers: ab1d1544d9008503
+Covers: 529512847bb69cc1
 
 The config `admins:` roster names the first admins, and admins make or remove
 everyone else on Settings > Members, under header, OIDC or accounts sign-in.

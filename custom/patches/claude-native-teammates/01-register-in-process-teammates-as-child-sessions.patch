@@ -24,15 +24,15 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 Docs: none (fix: agent-team teammates appear as child sessions like other sub-agents; no setting)
 ---
- omnigent/harnesses/claude_native/forwarder.py |  71 ++++-
+ omnigent/harnesses/claude_native/forwarder.py |  74 +++++-
  .../forwarder/test_subagent_discovery.py      | 242 +++++++++++++++++-
- 2 files changed, 298 insertions(+), 15 deletions(-)
+ 2 files changed, 300 insertions(+), 16 deletions(-)
 
 diff --git a/omnigent/harnesses/claude_native/forwarder.py b/omnigent/harnesses/claude_native/forwarder.py
-index caf46d192b14a60ecbcba52105044bbb1c1a450d..82d9d9e09cd50d4e51b4fab0da3f99ce1344f0a3 100644
+index dabbd4683a1683b0115f8dd8a26144f79c1b67d2..a13b9200e0dd1941f51addb0f8ea80c7424f6b1a 100644
 --- a/omnigent/harnesses/claude_native/forwarder.py
 +++ b/omnigent/harnesses/claude_native/forwarder.py
-@@ -174,9 +174,12 @@ _SUBAGENT_HANDBACK_TOOL = "SubagentHandback"
+@@ -177,9 +177,12 @@ _SUBAGENT_HANDBACK_TOOL = "SubagentHandback"
  _SUBAGENT_INTERRUPT_PREFIX = "[Request interrupted by user"
  
  # Meta-file glob inside ``~/.claude/projects/<encoded>/<session>/subagents/``.
@@ -47,7 +47,7 @@ index caf46d192b14a60ecbcba52105044bbb1c1a450d..82d9d9e09cd50d4e51b4fab0da3f99ce
  # Claude's built-in sub-agent spawn tool; its tool-use id is the ``toolUseId``
  # stamped into each ``agent-<id>.meta.json``. Reuse the router's canonical set so
  # both the current ``Agent`` name and the still-supported ``Task`` alias match.
-@@ -2408,11 +2411,18 @@ class _SubagentMeta(TypedDict):
+@@ -2415,11 +2418,18 @@ class _SubagentMeta(TypedDict):
  
      agentType: str
      description: str
@@ -66,7 +66,7 @@ index caf46d192b14a60ecbcba52105044bbb1c1a450d..82d9d9e09cd50d4e51b4fab0da3f99ce
  def _read_subagent_meta(meta_path: Path) -> _SubagentMeta | None:
      """
      Read a Claude sub-agent's ``.meta.json`` file, validating the
-@@ -2422,9 +2432,15 @@ def _read_subagent_meta(meta_path: Path) -> _SubagentMeta | None:
+@@ -2429,9 +2439,15 @@ def _read_subagent_meta(meta_path: Path) -> _SubagentMeta | None:
      or malformed so the watcher can skip it gracefully and try again
      on the next tick.
  
@@ -84,7 +84,7 @@ index caf46d192b14a60ecbcba52105044bbb1c1a450d..82d9d9e09cd50d4e51b4fab0da3f99ce
      """
      try:
          raw = json.loads(meta_path.read_text(encoding="utf-8"))
-@@ -2438,7 +2454,15 @@ def _read_subagent_meta(meta_path: Path) -> _SubagentMeta | None:
+@@ -2445,7 +2461,15 @@ def _read_subagent_meta(meta_path: Path) -> _SubagentMeta | None:
          return None
      if not isinstance(description, str):
          return None
@@ -101,7 +101,7 @@ index caf46d192b14a60ecbcba52105044bbb1c1a450d..82d9d9e09cd50d4e51b4fab0da3f99ce
      if "toolUseId" in raw:
          tool_use_id = raw["toolUseId"]
          if not isinstance(tool_use_id, str) or not tool_use_id:
-@@ -2446,7 +2470,9 @@ def _read_subagent_meta(meta_path: Path) -> _SubagentMeta | None:
+@@ -2453,7 +2477,9 @@ def _read_subagent_meta(meta_path: Path) -> _SubagentMeta | None:
          meta["toolUseId"] = tool_use_id
      if "spawnDepth" in raw:
          spawn_depth = raw["spawnDepth"]
@@ -112,7 +112,7 @@ index caf46d192b14a60ecbcba52105044bbb1c1a450d..82d9d9e09cd50d4e51b4fab0da3f99ce
              return None
          meta["spawnDepth"] = spawn_depth
      if "parentAgentId" in raw:
-@@ -2459,7 +2485,12 @@ def _read_subagent_meta(meta_path: Path) -> _SubagentMeta | None:
+@@ -2466,7 +2492,12 @@ def _read_subagent_meta(meta_path: Path) -> _SubagentMeta | None:
          ):
              return None
          meta["parentAgentId"] = parent_agent_id
@@ -126,15 +126,17 @@ index caf46d192b14a60ecbcba52105044bbb1c1a450d..82d9d9e09cd50d4e51b4fab0da3f99ce
          return None
      return meta
  
-@@ -3396,21 +3427,37 @@ async def _forward_available_subagents(
-         if (sid := _subagent_id_from_meta_path(path)) not in updated.subagents
-         and start_retry_tracker.retry_delay_s(f"subagent_start:{sid}") is None
-     ]
+@@ -3540,22 +3571,39 @@ async def _forward_available_subagents(
+             reason=reason,
+         )
+ 
 +    candidate_metas: list[tuple[Path, _SubagentMeta]] = []
 +    for meta_path in candidate_meta_paths:
 +        meta = await asyncio.to_thread(_read_subagent_meta, meta_path)
-+        if meta is not None:
-+            candidate_metas.append((meta_path, meta))
++        if meta is None:
++            record_unresolved(meta_path, "unreadable_meta")
++            continue
++        candidate_metas.append((meta_path, meta))
      parents_by_tool_use = (
          await asyncio.to_thread(
              _subagent_parents_by_tool_use,
@@ -149,6 +151,7 @@ index caf46d192b14a60ecbcba52105044bbb1c1a450d..82d9d9e09cd50d4e51b4fab0da3f99ce
 -    for meta_path in candidate_meta_paths:
 -        meta = await asyncio.to_thread(_read_subagent_meta, meta_path)
 -        if meta is None:
+-            record_unresolved(meta_path, "unreadable_meta")
 -            continue
 +    for meta_path, meta in candidate_metas:
          tool_use_id = meta.get("toolUseId")
@@ -170,10 +173,10 @@ index caf46d192b14a60ecbcba52105044bbb1c1a450d..82d9d9e09cd50d4e51b4fab0da3f99ce
              parent_subagent_id = meta["parentAgentId"]
          elif meta.get("spawnDepth") == 1:
 diff --git a/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py b/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py
-index 0a73222174ff2c41cbe6acb64e7d20d458fe76e8..dcd76714a1b0d9e75174e0d900412d1205f5ed8e 100644
+index 2e589bed5ae10135ccad6f8130f3daec89720676..3f22340ef78869b04b773214777adf773c6072c5 100644
 --- a/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py
 +++ b/tests/harnesses/claude_native/forwarder/test_subagent_discovery.py
-@@ -178,6 +178,230 @@ async def test_a_rate_limited_registration_holds_back_its_siblings(
+@@ -183,6 +183,230 @@ async def test_a_rate_limited_registration_holds_back_its_siblings(
      }
  
  
@@ -404,7 +407,7 @@ index 0a73222174ff2c41cbe6acb64e7d20d458fe76e8..dcd76714a1b0d9e75174e0d900412d12
  async def test_subagent_watcher_posts_external_subagent_start_for_new_meta(
      tmp_path: Path,
  ) -> None:
-@@ -434,6 +658,7 @@ async def test_subagent_watcher_preserves_nested_parent_graph_across_restart(
+@@ -439,6 +663,7 @@ async def test_subagent_watcher_preserves_nested_parent_graph_across_restart(
          ({"parentAgentId": "parent"}, True),
          ({"toolUseId": "toolu_spawn"}, True),
          ({}, False),
@@ -412,7 +415,7 @@ index 0a73222174ff2c41cbe6acb64e7d20d458fe76e8..dcd76714a1b0d9e75174e0d900412d12
          ({"spawnDepth": 2}, False),
          ({"spawnDepth": True}, False),
          ({"spawnDepth": 1, "toolUseId": None}, False),
-@@ -720,8 +945,8 @@ async def test_subagent_watcher_skips_subagents_already_in_state(
+@@ -804,8 +1029,8 @@ async def test_subagent_watcher_skips_subagents_already_in_state(
      """
      On forwarder restart, sub-agents already in
      ``subagent_forwarder.json`` are NOT re-registered (no second
@@ -423,7 +426,7 @@ index 0a73222174ff2c41cbe6acb64e7d20d458fe76e8..dcd76714a1b0d9e75174e0d900412d12
      crash-loop would mint a new child Conversation per restart.
      """
      bridge_dir = tmp_path / "bridge"
-@@ -734,6 +959,11 @@ async def test_subagent_watcher_skips_subagents_already_in_state(
+@@ -818,6 +1043,11 @@ async def test_subagent_watcher_skips_subagents_already_in_state(
          description="post-restart sub-agent",
          tool_use_id="toolu_qqq",
      )
@@ -435,7 +438,7 @@ index 0a73222174ff2c41cbe6acb64e7d20d458fe76e8..dcd76714a1b0d9e75174e0d900412d12
      record_hook_event(
          bridge_dir,
          {
-@@ -753,7 +983,13 @@ async def test_subagent_watcher_skips_subagents_already_in_state(
+@@ -837,7 +1067,13 @@ async def test_subagent_watcher_skips_subagents_already_in_state(
                          "byte_offset": 0,
                          "last_activity_ts": None,
                          "last_status": None,

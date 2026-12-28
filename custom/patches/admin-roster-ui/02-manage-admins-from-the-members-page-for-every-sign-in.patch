@@ -53,7 +53,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  omnigent/server/app.py                        |  13 +-
  omnigent/server/routes/admin_roster.py        | 147 ++++++++++++
  omnigent/stores/permission_store/__init__.py  |  37 +++
- .../permission_store/sqlalchemy_store.py      |  40 ++-
+ .../permission_store/sqlalchemy_store.py      |  38 +++
  .../server/routes/test_admin_roster_routes.py | 227 ++++++++++++++++++
  tests/server/test_admin_list.py               |  15 ++
  web/src/lib/adminRosterApi.ts                 |  66 +++++
@@ -61,7 +61,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  web/src/pages/MembersPage.tsx                 | 191 +++++++++++++--
  .../pages/settings/search/catalog/members.ts  |  23 +-
  .../search/settingsPageAudit.test.tsx         |   4 +-
- 17 files changed, 1046 insertions(+), 52 deletions(-)
+ 17 files changed, 1045 insertions(+), 51 deletions(-)
  create mode 100644 docs/admins.md
  create mode 100644 omnigent/server/routes/admin_roster.py
  create mode 100644 tests/server/routes/test_admin_roster_routes.py
@@ -82,7 +82,7 @@ index 38955b5a7472e21932ef11db42da742f735a7180..1b5fb74f43a73c2d0839c998bcae5420
  Create-admin form? Pre-seed the admin password so first boot creates
  the admin directly:
 diff --git a/docs/DATA_DIR_LAYOUT.md b/docs/DATA_DIR_LAYOUT.md
-index b60c040485b743654c406ba94b9274d1b0c57530..7dc5576f2792b15c2a86c5820cfc734a57b83803 100644
+index 7da19c2361c338c7257bf62cb1c2429d3dcb0c0f..17da5673276e8c720f1a98c4f5de58a7a235961d 100644
 --- a/docs/DATA_DIR_LAYOUT.md
 +++ b/docs/DATA_DIR_LAYOUT.md
 @@ -45,7 +45,7 @@ directly instead of going through `data_dir()`.
@@ -334,10 +334,10 @@ index db1ca252fd419939df3fe28166768055b9056d26..a81ca89dc55a212ac5d898b67fcc690a
  
  def load_admin_list(extra: frozenset[str] = frozenset()) -> AdminList:
 diff --git a/omnigent/server/app.py b/omnigent/server/app.py
-index b64503e8487a2ca3ad47ddc3ab178567b638c8f5..333b96a6018ca10a0cf4ea0cf666b7022dfed27e 100644
+index c1325edb814eeec890ad64c01e80f86619d36140..e3173ff6c76b39d4edada63958bd39fbe368bfe9 100644
 --- a/omnigent/server/app.py
 +++ b/omnigent/server/app.py
-@@ -2927,7 +2927,8 @@ def create_app(
+@@ -2932,7 +2932,8 @@ def create_app(
      :param admins: Admin identities from the server config's
          ``admins:`` key, e.g. ``["alice@example.com"]``. Union'd with
          the runtime-editable ``<data_dir>/admins`` file; a matching
@@ -347,7 +347,7 @@ index b64503e8487a2ca3ad47ddc3ab178567b638c8f5..333b96a6018ca10a0cf4ea0cf666b702
      :param allowed_domains: Allowed email domains from the server
          config's ``allowed_domains:`` key (OIDC), e.g. ``["example.com"]``.
          Union'd with ``OMNIGENT_OIDC_ALLOWED_DOMAINS`` and the
-@@ -6283,6 +6284,16 @@ def create_app(
+@@ -6331,6 +6332,16 @@ def create_app(
          prefix="/v1",
          tags=["sharing"],
      )
@@ -518,13 +518,13 @@ index 0000000000000000000000000000000000000000..066ea0418247246b25ab857632c8ef0d
 +
 +    return router
 diff --git a/omnigent/stores/permission_store/__init__.py b/omnigent/stores/permission_store/__init__.py
-index f936171dbefb1bf5615735d35d64bcacf68a8446..f23e05823030d168342cd7ddb29b6350180db6d8 100644
+index 36e0967c1e3d7bdbbb26d5fba4c1cf2cdfbb8bc6..8b0ca6ed6760ae17dc169e1c4a06a481aafa28e0 100644
 --- a/omnigent/stores/permission_store/__init__.py
 +++ b/omnigent/stores/permission_store/__init__.py
 @@ -15,6 +15,7 @@ and so do spaces, keyed by ``space_id``, behind
  
  from abc import ABC, abstractmethod
- from collections.abc import Callable, Collection, Sequence
+ from collections.abc import Callable, Collection, Mapping, Sequence
 +from enum import Enum
  from typing import TypeVar
  
@@ -545,7 +545,7 @@ index f936171dbefb1bf5615735d35d64bcacf68a8446..f23e05823030d168342cd7ddb29b6350
  def read_all_grants(
      list_page: Callable[..., tuple[list[_Grant], str | None]], resource_id: str
  ) -> list[_Grant]:
-@@ -438,6 +448,33 @@ class PermissionStore(ABC):
+@@ -446,6 +456,33 @@ class PermissionStore(ABC):
          """
          ...
  
@@ -580,19 +580,10 @@ index f936171dbefb1bf5615735d35d64bcacf68a8446..f23e05823030d168342cd7ddb29b6350
      def check_access(
          self,
 diff --git a/omnigent/stores/permission_store/sqlalchemy_store.py b/omnigent/stores/permission_store/sqlalchemy_store.py
-index 7e7cbd762bac95169437e0b637b3cc9de6408ce0..ced62513062bafda7b8cc50a66146d03ef937ae5 100644
+index 48c6dd7dba0585df0e904bc03bcbac3baf499ef7..aef611d9d10170a188680247111b6c8f55b42483 100644
 --- a/omnigent/stores/permission_store/sqlalchemy_store.py
 +++ b/omnigent/stores/permission_store/sqlalchemy_store.py
-@@ -11,7 +11,7 @@ from dataclasses import dataclass
- from functools import partial
- from typing import TypeVar, cast
- 
--from sqlalchemy import String, case, delete, exists, func, literal, select, union_all, update
-+from sqlalchemy import String, case, delete, exists, func, literal, or_, select, union_all, update
- from sqlalchemy.dialects.mysql import insert as mysql_insert
- from sqlalchemy.dialects.postgresql import insert as pg_insert
- from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-@@ -69,6 +69,7 @@ from omnigent.stores.permission_store import (
+@@ -80,6 +80,7 @@ from omnigent.stores.permission_store import (
      MAX_GRANTS_PAGE_SIZE,
      MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE,
      MAX_SHARED_WORKFLOWS_PAGE_SIZE,
@@ -600,7 +591,7 @@ index 7e7cbd762bac95169437e0b637b3cc9de6408ce0..ced62513062bafda7b8cc50a66146d03
      PermissionStore,
      require_grantee_id_fits,
  )
-@@ -1302,6 +1303,43 @@ class SqlAlchemyPermissionStore(PermissionStore):
+@@ -1327,6 +1328,43 @@ class SqlAlchemyPermissionStore(PermissionStore):
          # this store's cache.
          self._invalidate_resolve_cache_all()
  

@@ -29,14 +29,13 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 Docs: none (dependency re-lock and a token-usage fix in the antigravity harness; no setting)
 ---
- omnigent/inner/antigravity_executor.py   |  9 ++++-
- tests/inner/test_antigravity_executor.py | 49 ++++++++++++++++++++++--
- uv.lock                                  | 14 +++----
- uv.toml                                  |  5 +--
- 4 files changed, 61 insertions(+), 16 deletions(-)
+ omnigent/inner/antigravity_executor.py   |  9 +++++-
+ tests/inner/test_antigravity_executor.py | 40 ++++++++++++++++++++++--
+ uv.lock                                  | 14 ++++-----
+ 3 files changed, 53 insertions(+), 10 deletions(-)
 
 diff --git a/omnigent/inner/antigravity_executor.py b/omnigent/inner/antigravity_executor.py
-index 5b76d3f47fd92aa7a1e7abf1896399c93166c40c..d747d8e8a713d5de1e545d2fc83b31ab0e007b41 100644
+index 496fe96e69a330fec681d09d9f5f8ddfdcdd352f..710d2328091333a841e98f905ca615d308fb02b8 100644
 --- a/omnigent/inner/antigravity_executor.py
 +++ b/omnigent/inner/antigravity_executor.py
 @@ -19,7 +19,9 @@ Streaming model:
@@ -50,10 +49,10 @@ index 5b76d3f47fd92aa7a1e7abf1896399c93166c40c..d747d8e8a713d5de1e545d2fc83b31ab
    task drives ``send()`` + ``receive_steps()`` and feeds a per-turn
    :class:`asyncio.Queue`; :meth:`run_turn` drains it and yields mapped events.
  - Tool *requests* derive from ``Step.tool_calls`` (deduped by call id); tool
-@@ -647,6 +649,11 @@ class AntigravityExecutor(Executor):
-                     )
-                     queue.put_nowait(ExecutorError(message=message, retryable=(status == "ERROR")))
+@@ -703,6 +705,11 @@ class AntigravityExecutor(Executor):
                      return
+             # A refusal the harness never reported as an ERROR step is still surfaced once.
+             self._flush_denied_tools(state)
 +            # Newer SDKs leave ``Step.usage_metadata`` unset and track usage on
 +            # the conversation, so prefer its per-turn total when it exposes one.
 +            turn_usage = getattr(conversation, "last_turn_usage", None)
@@ -63,29 +62,26 @@ index 5b76d3f47fd92aa7a1e7abf1896399c93166c40c..d747d8e8a713d5de1e545d2fc83b31ab
              # Consumer teardown; conversation.cancel() already requested by
              # interrupt_session, nothing to emit.
 diff --git a/tests/inner/test_antigravity_executor.py b/tests/inner/test_antigravity_executor.py
-index 33e9780795bd890cf12b27a36d0916e719d9492b..316fab2baf2b8d18e76f61cae62886531d1891b6 100644
+index ad6f7dee9db7c2fbf533574b1725e488d45e82d6..93271a06e8b8a9624a9a21a0b92288771a71716b 100644
 --- a/tests/inner/test_antigravity_executor.py
 +++ b/tests/inner/test_antigravity_executor.py
-@@ -168,11 +168,17 @@ _TurnAction = _YieldStep | _FireToolResult | _RaiseCancelled | _RaiseGeneric
- class _FakeConversation:
-     """Mirror of ``google.antigravity.conversation.Conversation`` (read paths)."""
- 
--    def __init__(self, hooks: list[Any], scripts: collections.deque[list[_TurnAction]]) -> None:
-+    def __init__(
-+        self,
-+        hooks: list[Any],
-+        scripts: collections.deque[list[_TurnAction]],
+@@ -181,6 +181,7 @@ class _FakeConversation:
+         hooks: list[Any],
+         policies: list[Any],
+         scripts: collections.deque[list[_TurnAction]],
 +        turn_usage: _FakeUsage | None = None,
-+    ) -> None:
+     ) -> None:
          self._hooks = hooks
-         self._scripts = scripts
-         self.sends: list[str] = []
+         self._policies = policies
+@@ -189,6 +190,7 @@ class _FakeConversation:
          self.cancel_called = 0
+         # (tool name, decision) per ask_user confirmation the SDK ran.
+         self.confirmations: list[tuple[str, bool]] = []
 +        self.last_turn_usage = turn_usage
  
      async def send(self, prompt: Any, **_kwargs: Any) -> None:
          self.sends.append(prompt)
-@@ -195,9 +201,16 @@ class _FakeConversation:
+@@ -221,12 +223,18 @@ class _FakeConversation:
  
  
  class _FakeAgent:
@@ -97,30 +93,32 @@ index 33e9780795bd890cf12b27a36d0916e719d9492b..316fab2baf2b8d18e76f61cae6288653
 +        turn_usage: _FakeUsage | None = None,
 +    ) -> None:
          self.config = config
--        self._conversation = _FakeConversation(list(getattr(config, "hooks", []) or []), scripts)
-+        self._conversation = _FakeConversation(
-+            list(getattr(config, "hooks", []) or []), scripts, turn_usage
-+        )
+         self._conversation = _FakeConversation(
+             list(getattr(config, "hooks", []) or []),
+             list(getattr(config, "policies", None) or []),
+             scripts,
++            turn_usage,
+         )
          self.closed = False
  
-     @property
-@@ -251,12 +264,15 @@ def _install_fake_sdk(
-     monkeypatch: pytest.MonkeyPatch,
+@@ -320,6 +328,7 @@ def _install_fake_sdk(
      *,
      scripts: list[list[_TurnAction]],
+     with_policy_module: bool = True,
 +    turn_usage: _FakeUsage | None = None,
  ) -> dict[str, Any]:
      """Patch ``_ensure_antigravity_sdk`` to return a fake module.
  
-     :param monkeypatch: pytest monkeypatch fixture.
-     :param scripts: One turn-script (list of actions) per ``receive_steps`` call,
+@@ -328,6 +337,8 @@ def _install_fake_sdk(
          consumed front-to-back across turns / agent rebuilds.
+     :param with_policy_module: Expose ``hooks.policy`` on the fake module; set
+         ``False`` to model an SDK build without the policy API.
 +    :param turn_usage: The conversation's ``last_turn_usage``, or ``None`` for an
 +        SDK that reports usage only on steps.
      :returns: A ``captured`` dict exposing the agents / configs built, so tests
          can assert on what the executor passed to the SDK.
      """
-@@ -276,7 +292,7 @@ def _install_fake_sdk(
+@@ -350,7 +361,7 @@ def _install_fake_sdk(
  
          @staticmethod
          def Agent(config: Any) -> _FakeAgent:
@@ -129,7 +127,7 @@ index 33e9780795bd890cf12b27a36d0916e719d9492b..316fab2baf2b8d18e76f61cae6288653
              captured["agents"].append(agent)
              captured["configs"].append(config)
              return agent
-@@ -369,6 +385,31 @@ async def test_streaming_maps_text_reasoning_and_usage(monkeypatch: pytest.Monke
+@@ -462,6 +473,31 @@ async def test_streaming_maps_text_reasoning_and_usage(monkeypatch: pytest.Monke
      }
  
  
@@ -162,35 +160,28 @@ index 33e9780795bd890cf12b27a36d0916e719d9492b..316fab2baf2b8d18e76f61cae6288653
      """``input_tokens`` excludes cached tokens so cache reads aren't billed twice.
  
 diff --git a/uv.lock b/uv.lock
-index 440013274c5e0ebf8e7d46ba2e387c783d102d4b..c806097a4bd2bc11c765cc285e60415112d31e93 100644
+index b2a742c55f5872ef8da279a850b9e1f1c9b42643..61e8cad22f8b6aa9428d37df5a3abaf08c4ad0c5 100644
 --- a/uv.lock
 +++ b/uv.lock
-@@ -40,7 +40,6 @@ exclude-newer-span = "P7D"
- 
- [options.exclude-newer-package]
- cwsandbox = "2026-06-12T00:00:00Z"
--google-antigravity = "2026-06-12T00:00:00Z"
- 
- [manifest]
- members = [
-@@ -1743,7 +1742,7 @@ wheels = [
+@@ -1742,7 +1742,7 @@ wheels = [
  
  [[package]]
  name = "google-antigravity"
--version = "0.1.2"
+-version = "0.1.20"
 +version = "0.1.23"
  source = { registry = "https://pypi.org/simple" }
  dependencies = [
      { name = "absl-py" },
-@@ -1755,11 +1754,12 @@ dependencies = [
+@@ -1754,12 +1754,12 @@ dependencies = [
      { name = "websockets" },
  ]
  wheels = [
--    { url = "https://files.pythonhosted.org/packages/03/d5/c6dc9b06d8248059c4ebba3489f620be1e53b03528f822c0fcf9b2dcc1bf/google_antigravity-0.1.2-py3-none-macosx_11_0_arm64.whl", hash = "sha256:129f370b44320aefc00999ccf7c97418cd40252c5d3c07c3569843224500ffc5", size = 30044136, upload-time = "2026-06-04T21:19:14.18Z" },
--    { url = "https://files.pythonhosted.org/packages/ca/b0/a2cd625471f365601f45315b21ec02c4f9499180c00a88544bb88be567ec/google_antigravity-0.1.2-py3-none-manylinux_2_17_aarch64.whl", hash = "sha256:e888b2aa0b39d4526eb4add020c6bd5c1a2bfc8e4a3e5c228fc1698af2de4011", size = 32525913, upload-time = "2026-06-04T21:19:17.176Z" },
--    { url = "https://files.pythonhosted.org/packages/73/af/36b933c23f9114c58185ea18c7c12ab40e862f06a3074bdcc6ab6208fcc6/google_antigravity-0.1.2-py3-none-manylinux_2_17_x86_64.whl", hash = "sha256:5e7a7d88f3f6401b8efbf45477184874c60e387990e9ddb52686aad0da0be5f2", size = 35584793, upload-time = "2026-06-04T21:19:20.61Z" },
--    { url = "https://files.pythonhosted.org/packages/77/e4/d51b1003c03a2acb35919bf1e681974ec584f4354d3529bcaa79856d3c1c/google_antigravity-0.1.2-py3-none-win_amd64.whl", hash = "sha256:000fc0d3c0ef35551c7fc683a090ff2a61a20c5fedaad4d5e482239499d63207", size = 34671491, upload-time = "2026-06-04T21:19:23.747Z" },
--    { url = "https://files.pythonhosted.org/packages/4f/c4/0acbd66d9150f25ab693c3bfa14d440c48fa1e6dd32cdfe243f901cc1b61/google_antigravity-0.1.2-py3-none-win_arm64.whl", hash = "sha256:40cc33c30469008ee3f78e6cc8130cff9ad4e1d66c0a82b59740965a901d8b62", size = 31367318, upload-time = "2026-06-04T21:19:26.763Z" },
+-    { url = "https://files.pythonhosted.org/packages/77/1c/115e346cf2b10eb9632e862de5e2a130fc7f33ac0a352558067e9e863617/google_antigravity-0.1.20-py3-none-macosx_11_0_arm64.whl", hash = "sha256:a9df0f117407a7d39c4a03de97f4e082e1c2f24650dcca876706c23574118159", size = 38385383, upload-time = "2026-09-27T22:19:21.628Z" },
+-    { url = "https://files.pythonhosted.org/packages/1d/b3/49c09f0645d6d9c08e559bbb0a5adc45d22e299c541439ff36b8d8ed869a/google_antigravity-0.1.20-py3-none-macosx_11_0_x86_64.whl", hash = "sha256:8beba12288733e9f3f53e11103318c86dbd6814115890b8767eb4b5976f363a6", size = 40737091, upload-time = "2026-09-27T22:19:24.774Z" },
+-    { url = "https://files.pythonhosted.org/packages/2a/b2/f0ebc284dbdf3217ed62abd3a6b290effa7ae025555512aa9700fd20bb22/google_antigravity-0.1.20-py3-none-manylinux_2_17_aarch64.musllinux_1_1_aarch64.whl", hash = "sha256:1583b59ab45952231403da823e706a91d67f827cb2fbf27f97c2b9a26a803f09", size = 39260558, upload-time = "2026-09-27T22:19:28.063Z" },
+-    { url = "https://files.pythonhosted.org/packages/a1/38/a93e755d9504455f29ec483cd24e60c790ca82101191fe663e546f48bea1/google_antigravity-0.1.20-py3-none-manylinux_2_17_x86_64.musllinux_1_1_x86_64.whl", hash = "sha256:ff95642ea4e0a65d6e8d8d8b991ce22868d04717005cdc4a60abf2a6af52c2fc", size = 43262816, upload-time = "2026-09-27T22:19:30.851Z" },
+-    { url = "https://files.pythonhosted.org/packages/38/86/cce6b1576170f80f746999659e405c82a79113945f48520f23d0099d9b48/google_antigravity-0.1.20-py3-none-win_amd64.whl", hash = "sha256:2c931b0a5cdd5c121a7ae663969ee9f9b9109fc219c71c56273a4d646e30c114", size = 44781977, upload-time = "2026-09-27T22:19:33.723Z" },
+-    { url = "https://files.pythonhosted.org/packages/7a/9d/6c5b1ee7512f86c089f6a2e46b46b2372d9fa713aedd1f0730e3d506b43f/google_antigravity-0.1.20-py3-none-win_arm64.whl", hash = "sha256:5138da9ec775f7c2c0ad13e0cd93949d76430fc2f972c4005dac16a29c065125", size = 40601510, upload-time = "2026-09-27T22:19:36.635Z" },
 +    { url = "https://files.pythonhosted.org/packages/78/1e/71a0db889bdc339ae2ddbf7875366959660dc108c803c6b17242fcca41bc/google_antigravity-0.1.23-py3-none-macosx_11_0_arm64.whl", hash = "sha256:92dc71a52afde0ff8424534e728cc6e168489773b61457b88dcd1c634af4ff6c", size = 40142117, upload-time = "2026-10-28T16:50:40.579Z" },
 +    { url = "https://files.pythonhosted.org/packages/fe/8d/2f489370d5c47c887ba5c9107f009f428eb6b7b9e2e5e96df0f4c8ace29c/google_antigravity-0.1.23-py3-none-macosx_11_0_x86_64.whl", hash = "sha256:5a99fd8993f13f03e43a7da9ba62b4114c05d952f6f933e86f33c3fc79e80b8e", size = 42390102, upload-time = "2026-10-28T16:50:44.189Z" },
 +    { url = "https://files.pythonhosted.org/packages/55/74/fe20c9b0301c9fd3fdaf4f4f92ed43fd3f1ab59c7c6b64ebbc793ec04578/google_antigravity-0.1.23-py3-none-manylinux_2_17_aarch64.musllinux_1_1_aarch64.whl", hash = "sha256:17b2d26575ef168bb3ccd74ddf39ebfe4c528ea426e4bedee8621ea7a41cf527", size = 41215880, upload-time = "2026-10-28T16:50:48.235Z" },
@@ -200,16 +191,3 @@ index 440013274c5e0ebf8e7d46ba2e387c783d102d4b..c806097a4bd2bc11c765cc285e604151
  ]
  
  [[package]]
-diff --git a/uv.toml b/uv.toml
-index 16b16c03c642aba073b5f818cd111cc1f4ab1b87..251fbc714b17189e74b2977014d32dffebee0cf8 100644
---- a/uv.toml
-+++ b/uv.toml
-@@ -25,7 +25,4 @@ exclude-newer = "P7D"
- # guards every other dependency):
- # - cwsandbox: first-party CoreWeave SDK pinned to an exact, tested version
- #   (the `cwsandbox` extra), published 2026-06-11. Drop once aged past P7D.
--# - google-antigravity: the SDK the `antigravity` harness drives (the
--#   `antigravity` extra in pyproject), published 2026-06-11. Drop once aged
--#   past P7D.
--exclude-newer-package = { cwsandbox = "2026-06-12T00:00:00Z", google-antigravity = "2026-06-12T00:00:00Z" }
-+exclude-newer-package = { cwsandbox = "2026-06-12T00:00:00Z" }

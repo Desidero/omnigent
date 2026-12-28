@@ -1,0 +1,273 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Mon, 28 Dec 2026 02:23:22 +0000
+Subject: [PATCH] fix(antigravity): apply policies and permission mode to shell
+ commands
+
+Upstream asks on an approval card before every run_command. Omnigent's
+tool_call policies were not consulted, so a DENY did not hold, and there was
+no way to run unattended. Policies now decide first, and permission_mode
+auto or bypassPermissions skips the card for what no policy objects to.
+
+Not upstream yet: not proposed.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ .../skills/antigravity-sdk-e2e-dev/SKILL.md   |  9 ++--
+ docs/AGENT_YAML_SPEC.md                       |  7 +++
+ omnigent/inner/antigravity_executor.py        | 37 +++++++++++++-
+ omnigent/inner/antigravity_harness.py         |  5 ++
+ omnigent/runtime/workflow.py                  |  4 ++
+ tests/inner/test_antigravity_executor.py      | 51 +++++++++++++++++++
+ tests/runtime/test_antigravity_spawn_env.py   |  8 +++
+ 7 files changed, 116 insertions(+), 5 deletions(-)
+
+diff --git a/.claude/skills/antigravity-sdk-e2e-dev/SKILL.md b/.claude/skills/antigravity-sdk-e2e-dev/SKILL.md
+index a461a5641116fff7d8e030f2feee06346ffaabfe..ecc43a7fa6a972d1cc3d53542ee35603152263d9 100644
+--- a/.claude/skills/antigravity-sdk-e2e-dev/SKILL.md
++++ b/.claude/skills/antigravity-sdk-e2e-dev/SKILL.md
+@@ -174,10 +174,11 @@ processes after teardown.
+ Several were merged as-is and have **fix PRs in flight (#276–#281)** — verify
+ against your checkout:
+ 
+-- **Native/built-in tools bypass the TOOL_CALL policy.** Only a
+-  `PostToolCallHook` (post-execution, can't block) was installed at merge, so a
+-  DENY/ASK guardrail doesn't gate the SDK's native shell/file tools before they
+-  run. Bridged `sys_*` tools route through the server. *(Fix: policy-enforcement PR.)*
++- **Native file tools bypass the TOOL_CALL policy.** The shell tool
++  (`run_command`) passes Omnigent policies, then asks on a card unless
++  `executor.config.permission_mode` is `auto` or `bypassPermissions`, but the
++  SDK's file tools (`create_file`, `edit_file`, …) still run ungated.
++  Bridged `sys_*` tools route through the server.
+ - **LLM_REQUEST / LLM_RESPONSE policies aren't evaluated** in `run_turn` (prompt-
+   deny / output-block silently ignored). *(Fix: policy-enforcement PR.)*
+ - **History on a fresh/rebuilt session.** The SDK has no history-injection API,
+diff --git a/docs/AGENT_YAML_SPEC.md b/docs/AGENT_YAML_SPEC.md
+index 7fff90fda47b674d8bca313d378f717ad7ea0468..8563589cbb7feaf068561d5ed157ba1d4d0733dd 100644
+--- a/docs/AGENT_YAML_SPEC.md
++++ b/docs/AGENT_YAML_SPEC.md
+@@ -150,6 +150,13 @@ executor:
+     api_key: ${GEMINI_API_KEY}     # or ANTIGRAVITY_API_KEY
+ ```
+ 
++The SDK's shell tool, `run_command`, asks on an approval card before each
++command. The agent's Omnigent policies come first, as a `tool_call` event named
++`run_command` with the SDK's own arguments: a DENY refuses the command without
++asking, and an ASK always asks. Set `executor.config.permission_mode` to `auto`
++or `bypassPermissions` to run commands no policy objects to without asking.
++The SDK's other built-in tools are not gated this way.
++
+ The native `antigravity-native` harness (aliases `agy-native`,
+ `native-antigravity`) launches the signed-in `agy` CLI instead and passes a
+ session or dispatch `model` straight to `agy --model`, so it accepts any id the
+diff --git a/omnigent/inner/antigravity_executor.py b/omnigent/inner/antigravity_executor.py
+index 496fe96e69a330fec681d09d9f5f8ddfdcdd352f..04a9b308e9b8e939709ceeb03f434cf86b3d96b8 100644
+--- a/omnigent/inner/antigravity_executor.py
++++ b/omnigent/inner/antigravity_executor.py
+@@ -132,6 +132,12 @@ ToolExecutor: TypeAlias = Callable[  # type: ignore[explicit-any]
+ ElicitationHandler: TypeAlias = Callable[  # type: ignore[explicit-any]
+     [str, dict[str, Any]], Awaitable[bool]
+ ]
++# Policy bridge the ExecutorAdapter wires in: ``(phase, data)`` to Omnigent's verdict.
++PolicyEvaluator: TypeAlias = Callable[  # type: ignore[explicit-any]
++    [str, dict[str, Any]], Awaitable[object]
++]
++# Permission modes that run a shell command no policy objects to without asking.
++_NO_PROMPT_PERMISSION_MODES = frozenset({"auto", "bypassPermissions"})
+ 
+ 
+ def _ensure_antigravity_sdk() -> ModuleType:
+@@ -368,6 +374,7 @@ class AntigravityExecutor(Executor):
+         project: str | None = None,
+         location: str | None = None,
+         retry_policy: RetryPolicy | None = None,
++        permission_mode: str | None = None,
+     ) -> None:
+         """Create an AntigravityExecutor.
+ 
+@@ -385,7 +392,10 @@ class AntigravityExecutor(Executor):
+             ``"us-central1"``. ``None`` unless *vertex* is set.
+         :param retry_policy: Optional retry policy, reserved for parity with
+             the other SDK executors. ``None`` uses defaults.
++        :param permission_mode: ``"auto"`` or ``"bypassPermissions"`` runs a shell
++            command no policy objects to without asking; anything else asks first.
+         """
++        self._permission_mode = permission_mode
+         self._model_override = model
+         self._api_key = api_key
+         self._vertex = vertex
+@@ -399,6 +409,7 @@ class AntigravityExecutor(Executor):
+         # Set by the harness ExecutorAdapter when unset; the SDK's run_command
+         # confirmation is answered through this (Omnigent's approval card).
+         # Without it the confirmation fails closed.
++        self._policy_evaluator: PolicyEvaluator | None = None
+         self._elicitation_handler: ElicitationHandler | None = None
+ 
+     def supports_streaming(self) -> bool:
+@@ -1063,7 +1074,10 @@ class AntigravityExecutor(Executor):
+             # Lead with the command and cwd so the approval card's bounded preview shows them.
+             args = {key: args[key] for key in ("CommandLine", "Cwd") if key in args} | args
+             handler = self._elicitation_handler
+-            if handler is None:
++            verdict = await self._shell_command_verdict(name, args)
++            if verdict is not None:
++                allowed = verdict
++            elif handler is None:
+                 logger.warning(
+                     "Antigravity asked to confirm %s but no elicitation handler is wired; denying",
+                     name,
+@@ -1081,6 +1095,27 @@ class AntigravityExecutor(Executor):
+ 
+         return _confirm
+ 
++    async def _shell_command_verdict(self, name: str, args: ToolArgs) -> bool | None:
++        """Decide a shell command by Omnigent's policies, then the permission mode.
++
++        ``None`` leaves it to the user. An evaluator error or unknown verdict refuses it."""
++        action = "POLICY_ACTION_UNSPECIFIED"
++        if self._policy_evaluator is not None:
++            try:
++                verdict = await self._policy_evaluator(
++                    "PHASE_TOOL_CALL", {"name": name, "arguments": args}
++                )
++            except Exception:
++                logger.exception("Antigravity %s policy evaluation failed; denying", name)
++                return False
++            action = getattr(verdict, "action", "")
++        if action == "POLICY_ACTION_ASK":
++            return None
++        if action not in ("POLICY_ACTION_ALLOW", "POLICY_ACTION_UNSPECIFIED"):
++            logger.info("Omnigent policy refused Antigravity %s: %s", name, action)
++            return False
++        return True if self._permission_mode in _NO_PROMPT_PERMISSION_MODES else None
++
+     def _build_sdk_tools(self, tools: list[ToolSpec]) -> list[SDKTool]:
+         """Build SDK tools (plain callables) from Omnigent tool specs.
+ 
+diff --git a/omnigent/inner/antigravity_harness.py b/omnigent/inner/antigravity_harness.py
+index a2767af8cd04bac16b7c473a407363a468267ec6..7660d56201785b2b1d5aaf1ece9f987fc126d1e0 100644
+--- a/omnigent/inner/antigravity_harness.py
++++ b/omnigent/inner/antigravity_harness.py
+@@ -27,6 +27,9 @@ Env vars read at startup:
+   e.g. ``"my-gcp-project"``.
+ - ``HARNESS_ANTIGRAVITY_LOCATION``: GCP region for the Vertex AI path,
+   e.g. ``"us-central1"``.
++- ``HARNESS_ANTIGRAVITY_PERMISSION_MODE``: ``executor.config.permission_mode``.
++  ``auto`` and ``bypassPermissions`` run a shell command no policy objects to
++  without asking; unset or anything else asks on an approval card.
+ - ``HARNESS_ANTIGRAVITY_OS_ENV``: JSON-encoded OS environment policy.
+   Requested sandbox restrictions are rejected because the SDK cannot enforce them.
+ """
+@@ -54,6 +57,7 @@ _ENV_VERTEX = "HARNESS_ANTIGRAVITY_VERTEX"
+ _ENV_PROJECT = "HARNESS_ANTIGRAVITY_PROJECT"
+ _ENV_LOCATION = "HARNESS_ANTIGRAVITY_LOCATION"
+ _ENV_OS_ENV = "HARNESS_ANTIGRAVITY_OS_ENV"
++_ENV_PERMISSION_MODE = "HARNESS_ANTIGRAVITY_PERMISSION_MODE"
+ 
+ # Truthy spellings accepted for the boolean Vertex flag.
+ _TRUTHY = frozenset({"1", "true", "yes", "on"})
+@@ -75,6 +79,7 @@ def _build_antigravity_executor() -> Executor:
+         vertex=os.environ.get(_ENV_VERTEX, "").strip().lower() in _TRUTHY,
+         project=os.environ.get(_ENV_PROJECT) or None,
+         location=os.environ.get(_ENV_LOCATION) or None,
++        permission_mode=os.environ.get(_ENV_PERMISSION_MODE, "").strip() or None,
+     )
+ 
+ 
+diff --git a/omnigent/runtime/workflow.py b/omnigent/runtime/workflow.py
+index 98f19bf7165de4a2718b09355aa5799bdda24828..128e521e344688aa9e67e4494318bff6eae5e809 100644
+--- a/omnigent/runtime/workflow.py
++++ b/omnigent/runtime/workflow.py
+@@ -2802,6 +2802,10 @@ def _build_antigravity_spawn_env(spec: AgentSpec) -> dict[str, str]:
+         location = config.get("location")
+         if location:
+             env["HARNESS_ANTIGRAVITY_LOCATION"] = str(location)
++    # Permission stance for the SDK's shell tool; unset, each command asks.
++    permission_mode = config.get("permission_mode")
++    if permission_mode is not None:
++        env["HARNESS_ANTIGRAVITY_PERMISSION_MODE"] = str(permission_mode)
+ 
+     return env
+ 
+diff --git a/tests/inner/test_antigravity_executor.py b/tests/inner/test_antigravity_executor.py
+index ad6f7dee9db7c2fbf533574b1725e488d45e82d6..a727a6764f7016a0189719f1f271e86ee85dc436 100644
+--- a/tests/inner/test_antigravity_executor.py
++++ b/tests/inner/test_antigravity_executor.py
+@@ -1566,6 +1566,57 @@ async def test_user_denied_run_command_is_a_tool_error_not_a_turn_failure(
+     assert not any(isinstance(e, ExecutorError) for e in events)
+ 
+ 
++@pytest.mark.parametrize(
++    ("mode", "action", "asks", "runs"),
++    [
++        ("auto", None, False, True),
++        ("bypassPermissions", "POLICY_ACTION_ALLOW", False, True),
++        ("auto", "POLICY_ACTION_ASK", True, True),
++        ("auto", "POLICY_ACTION_DENY", False, False),
++        ("auto", "POLICY_ACTION_NEW", False, False),
++        ("auto", RuntimeError("policy service down"), False, False),
++        (None, "POLICY_ACTION_UNSPECIFIED", True, True),
++        ("default", "POLICY_ACTION_DENY", False, False),
++    ],
++)
++@pytest.mark.asyncio
++async def test_run_command_follows_policies_then_permission_mode(
++    monkeypatch: pytest.MonkeyPatch,
++    mode: str | None,
++    action: str | Exception | None,
++    asks: bool,
++    runs: bool,
++) -> None:
++    """A policy DENY or ASK holds in every mode; ``auto`` skips the card otherwise."""
++    script: list[_TurnAction] = [_ConfirmRunCommand(_RUN_COMMAND), _text_step("ok")]
++    captured = _install_fake_sdk(monkeypatch, scripts=[script])
++    executor = AntigravityExecutor(permission_mode=mode)
++    asked: list[str] = []
++    evaluated: list[tuple[str, dict[str, Any]]] = []
++
++    async def _approve(tool_name: str, tool_input: dict[str, Any]) -> bool:
++        asked.append(tool_name)
++        return True
++
++    async def _evaluate(phase: str, data: dict[str, Any]) -> object:
++        evaluated.append((phase, data))
++        if isinstance(action, Exception):
++            raise action
++        return SimpleNamespace(action=action)
++
++    executor._elicitation_handler = _approve
++    if action is not None:
++        executor._policy_evaluator = _evaluate
++
++    await _drain(executor, [{"role": "user", "content": "run ls", "session_id": "s1"}])
++
++    assert captured["agents"][0].conversation.confirmations == [("run_command", runs)]
++    assert asked == (["run_command"] if asks else [])
++    if action is not None:
++        arguments = {"CommandLine": "ls", "Cwd": "/work"}
++        assert evaluated == [("PHASE_TOOL_CALL", {"name": "run_command", "arguments": arguments})]
++
++
+ async def _broken_bridge(tool_name: str, tool_input: dict[str, Any]) -> bool:
+     raise RuntimeError("elicitation transport down")
+ 
+diff --git a/tests/runtime/test_antigravity_spawn_env.py b/tests/runtime/test_antigravity_spawn_env.py
+index ef8b89d08a95c990a82ff2b23b2f4556bd705b19..e86e09193a54e5129235e4a0680a2865da3d56b7 100644
+--- a/tests/runtime/test_antigravity_spawn_env.py
++++ b/tests/runtime/test_antigravity_spawn_env.py
+@@ -195,6 +195,14 @@ def test_vertex_config_threads_project_and_location() -> None:
+     assert env["HARNESS_ANTIGRAVITY_LOCATION"] == "us-central1"
+ 
+ 
++@pytest.mark.parametrize("mode", [None, "default"])
++def test_permission_mode_threads_into_env_var(mode: str | None) -> None:
++    """``executor.config.permission_mode`` reaches the wrap; unset, the wrap default applies."""
++    config_extra = {} if mode is None else {"permission_mode": mode}
++    env = _build_antigravity_spawn_env(_make_spec(config_extra=config_extra))
++    assert env.get("HARNESS_ANTIGRAVITY_PERMISSION_MODE") == mode
++
++
+ def test_databricks_auth_ignored_with_warning(caplog: pytest.LogCaptureFixture) -> None:
+     """``DatabricksAuth`` is unsupported: no env var emitted, and a warning logged."""
+     with caplog.at_level(logging.WARNING, logger=wf.__name__):
