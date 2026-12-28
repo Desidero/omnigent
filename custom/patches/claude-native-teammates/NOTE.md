@@ -1,7 +1,7 @@
 # claude-native-teammates
 
 Needs: none
-Covers: f594c36bd8cafcc8
+Covers: 2caa538cf9873b1c
 
 Claude Code agent-team teammates show up as child sessions titled
 "<name>: <description>", and their deliveries no longer appear as raw

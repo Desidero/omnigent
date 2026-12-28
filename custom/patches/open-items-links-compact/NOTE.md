@@ -1,7 +1,7 @@
 # open-items-links-compact
 
 Needs: chat-item-labels
-Covers: 95ec4dc2c6fb081a
+Covers: 195fb8d822b3b129
 
 The Open items bar of `chat-item-labels` becomes a compact button in the
 session header, beside Agent info, with the number of open items as a badge;

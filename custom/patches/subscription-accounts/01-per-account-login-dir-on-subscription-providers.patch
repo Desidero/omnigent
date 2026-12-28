@@ -39,7 +39,7 @@ Docs: none (documented with its series in docs/providers.md)
  omnigent/host/connect.py                      |   7 +
  omnigent/inner/codex_executor.py              | 109 ++++++--
  omnigent/onboarding/configure_models.py       |  14 +-
- omnigent/onboarding/harness_install.py        |  44 +++-
+ omnigent/onboarding/harness_install.py        |  48 +++-
  omnigent/onboarding/harness_readiness.py      |  28 ++
  omnigent/onboarding/provider_config.py        |  53 +++-
  omnigent/onboarding/subscription_accounts.py  | 194 ++++++++++++++
@@ -50,7 +50,7 @@ Docs: none (documented with its series in docs/providers.md)
  tests/onboarding/test_harness_install.py      |   2 +-
  .../onboarding/test_subscription_accounts.py  | 241 ++++++++++++++++++
  tests/runtime/test_provider_spawn_env.py      |  59 +++++
- 18 files changed, 955 insertions(+), 56 deletions(-)
+ 18 files changed, 959 insertions(+), 56 deletions(-)
  create mode 100644 omnigent/onboarding/subscription_accounts.py
  create mode 100644 tests/onboarding/test_subscription_accounts.py
 
@@ -168,7 +168,7 @@ index da292e395557bcfb62fabb8dc95c2295165f60f6..a289abfd4d9782c5263740a6992b6381
      # we say so, since the standalone login may persist (and be re-detected).
      _remove_credential(provider)
 diff --git a/omnigent/harnesses/claude_native/main.py b/omnigent/harnesses/claude_native/main.py
-index 6f1f1d7ee72e1e1a2f076888a58853bde3d3a3aa..1f61889cbaf359338d014d5c100ebacd437a2245 100644
+index c39687dd926f9da3d5e2019226bf7e6b2a8bf248..94af5c9651f6d4e819522be19a28e6b0b806fd15 100644
 --- a/omnigent/harnesses/claude_native/main.py
 +++ b/omnigent/harnesses/claude_native/main.py
 @@ -27,6 +27,7 @@ import threading
@@ -179,7 +179,7 @@ index 6f1f1d7ee72e1e1a2f076888a58853bde3d3a3aa..1f61889cbaf359338d014d5c100ebacd
  from omnigent.llms.adapters._content import redact_binary_payloads
  from omnigent.runtime.tool_result_replay import (
      blocks_from_parsed_list,
-@@ -1937,6 +1938,10 @@ def run_claude_native(
+@@ -1938,6 +1939,10 @@ def run_claude_native(
      # the in-process claude-sdk harness. ``use_claude_config`` forces the
      # CLI's own ~/.claude config (skips all of it).
      startup_profiler.mark("resolving claude config")
@@ -190,7 +190,7 @@ index 6f1f1d7ee72e1e1a2f076888a58853bde3d3a3aa..1f61889cbaf359338d014d5c100ebacd
      claude_config = None if use_claude_config else resolve_native_claude_config(spec=None)
      startup_profiler.mark(
          "claude config resolved",
-@@ -4193,7 +4198,7 @@ def resolve_native_claude_config(
+@@ -4194,7 +4199,7 @@ def resolve_native_claude_config(
          load_config,
      )
      from omnigent.runtime.workflow import _load_global_auth, _resolve_provider_for_build
@@ -199,7 +199,7 @@ index 6f1f1d7ee72e1e1a2f076888a58853bde3d3a3aa..1f61889cbaf359338d014d5c100ebacd
  
      inference_config = load_runtime_inference_config(load_config())
      binding = binding_for_harness(inference_config, "claude-native")
-@@ -4220,6 +4225,14 @@ def resolve_native_claude_config(
+@@ -4221,6 +4226,14 @@ def resolve_native_claude_config(
          entry = _resolve_provider_for_build(
              spec, harness_type="claude-sdk", actual_harness="claude-native"
          )
@@ -286,10 +286,10 @@ index fc298cf1759847681be9db6fee6cb43c9a06f92f..62f2ad6c4908a91b3a27f9e1c127d924
          raise click.ClickException(
              "Codex requires a resolved Omnigent server URL. The CLI should call "
 diff --git a/omnigent/host/connect.py b/omnigent/host/connect.py
-index 9937b814a9d5c45ae49a68752bae8b81b355caf2..47e05eb364479614844aee380876a398744e216a 100644
+index 69e7c998cef56e727b533af47dbb9dd2f9cf8978..8989d3744e9aa0b8777cf3c38d9915b2b7324302 100644
 --- a/omnigent/host/connect.py
 +++ b/omnigent/host/connect.py
-@@ -2585,6 +2585,13 @@ class HostProcess:
+@@ -2593,6 +2593,13 @@ class HostProcess:
                      frame, f"Cannot install session inference config: {exc}"
                  )
              env["OMNIGENT_INFERENCE_CONFIG"] = str(inference_path)
@@ -507,10 +507,10 @@ index 5d34e0ecd749e90423780d8408868fbde51b6429..33706ff0c437311032886b4f77e8ad1a
  
  def build_cli_config_provider_entry(
 diff --git a/omnigent/onboarding/harness_install.py b/omnigent/onboarding/harness_install.py
-index ca2f3c322f881506165ae22bbdf7196918cc82cf..fdd6f5e50f5149b37a2fd7ff4236720589ebb536 100644
+index 6d6cc76a0c335c875e800a9930f51474ddb97c53..ccea9b577e467b616c3b010855d315358aaf8ce2 100644
 --- a/omnigent/onboarding/harness_install.py
 +++ b/omnigent/onboarding/harness_install.py
-@@ -47,6 +47,7 @@ import tempfile
+@@ -48,6 +48,7 @@ import tempfile
  import threading
  import time
  from collections import deque
@@ -518,20 +518,19 @@ index ca2f3c322f881506165ae22bbdf7196918cc82cf..fdd6f5e50f5149b37a2fd7ff42367205
  from pathlib import Path
  from typing import Any, NamedTuple
  from urllib.parse import urlparse
-@@ -932,7 +933,7 @@ READINESS_CLI_PROBE_TIMEOUT_S = 10.0
+@@ -933,7 +934,7 @@ READINESS_CLI_PROBE_TIMEOUT_S = 10.0
  # Cache successful probes to limit subprocess churn during readiness checks.
  # Launchers can delegate to an updated executable without changing themselves.
  _VERSION_PROBE_CACHE: dict[tuple[str, int, int], tuple[str, float]] = {}
--_LOGIN_PROBE_CACHE: dict[tuple[str, str], float] = {}
+-_LOGIN_PROBE_CACHE: dict[tuple[str, str] | tuple[str, str, str], float] = {}
 +_LOGIN_PROBE_CACHE: dict[tuple[str, ...], float] = {}
  _PROBE_CACHE_LOCK = threading.Lock()
  # ponytail: a 60s TTL bounds staleness without tracking launcher dependencies.
  _VERSION_PROBE_CACHE_TTL_S = 60.0
-@@ -1491,7 +1492,22 @@ def install_harness_cli(key: str) -> bool:
+@@ -1492,8 +1493,22 @@ def install_harness_cli(key: str) -> bool:
      return try_install_harness_cli(key).installed
  
  
--def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S) -> bool:
 +def _subprocess_env(env: Mapping[str, str] | None) -> dict[str, str] | None:
 +    """Overlay *env* on this process's environment, or ``None`` to inherit it."""
 +    return {**os.environ, **env} if env else None
@@ -542,42 +541,48 @@ index ca2f3c322f881506165ae22bbdf7196918cc82cf..fdd6f5e50f5149b37a2fd7ff42367205
 +    return harness_cli_logged_in(key, env=env) if env else harness_cli_logged_in(key)
 +
 +
-+def harness_cli_logged_in(
+ def harness_cli_logged_in(
+-    key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S, *, isolated_agy: bool = False
 +    key: str,
 +    timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S,
 +    *,
++    isolated_agy: bool = False,
 +    env: Mapping[str, str] | None = None,
-+) -> bool:
+ ) -> bool:
      """Return whether the harness CLI itself reports a usable login.
  
-     Asks the CLI's own status command (``claude auth status`` /
-@@ -1518,6 +1534,8 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
-         ``"openai"`` (Codex), or ``"gemini"`` (Antigravity, via ``agy models``).
-     :param timeout: Seconds to wait for the status subprocess, e.g. ``10.0`` on
+@@ -1523,6 +1538,8 @@ def harness_cli_logged_in(
          the readiness path where a hung CLI must not stall the refresh.
+     :param isolated_agy: Check the native session's isolated Gemini login separately
+         from the user's default CLI login.
 +    :param env: Extra environment for the probe, e.g.
 +        ``{"CLAUDE_CONFIG_DIR": "/home/u/.claude-max2"}`` to check one account.
      :returns: ``True`` when the CLI reports a usable login; ``False`` when the
          key has no status command, the CLI binary is missing, the status
          process failed to spawn, or the CLI reports no login.
-@@ -1538,7 +1556,7 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
-     # are sticky, and the readiness loop re-probing a logged-in CLI every
+@@ -1544,7 +1561,12 @@ def harness_cli_logged_in(
      # refresh is the ambient storm. Negatives always re-probe so a login
      # made a moment ago is seen immediately.
--    cache_key = (key, binary)
-+    cache_key = (key, binary, *(f"{k}={v}" for k, v in sorted((env or {}).items())))
+     isolated_agy = isolated_agy and key == GEMINI_FAMILY
+-    cache_key = (key, binary, "isolated") if isolated_agy else (key, binary)
++    cache_key = (
++        key,
++        binary,
++        *(("isolated",) if isolated_agy else ()),
++        *(f"{k}={v}" for k, v in sorted((env or {}).items())),
++    )
      with _PROBE_CACHE_LOCK:
          if time.monotonic() < _LOGIN_PROBE_CACHE.get(cache_key, 0.0):
              return True
-@@ -1551,6 +1569,7 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
-             capture_output=True,
-             text=True,
-             cwd=probe_cwd,
-+            env=_subprocess_env(env),
-         )
+@@ -1569,6 +1591,7 @@ def harness_cli_logged_in(
+                 capture_output=True,
+                 text=True,
+                 cwd=probe_cwd,
++                env=_subprocess_env(env),
+             )
      except (OSError, subprocess.TimeoutExpired):
          return False
-@@ -1577,7 +1596,7 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
+@@ -1595,7 +1618,7 @@ def harness_cli_logged_in(
      return logged_in
  
  
@@ -586,7 +591,7 @@ index ca2f3c322f881506165ae22bbdf7196918cc82cf..fdd6f5e50f5149b37a2fd7ff42367205
      """Run the harness CLI's interactive subscription login; return logged-in state.
  
      Lets ``configure harnesses`` be the single place to sign in: when the user
-@@ -1591,6 +1610,8 @@ def harness_login(key: str) -> bool:
+@@ -1609,6 +1632,8 @@ def harness_login(key: str) -> bool:
  
      :param key: A harness family, ``"anthropic"`` (Claude), ``"openai"``
          (Codex), or ``"gemini"`` (Antigravity).
@@ -595,7 +600,7 @@ index ca2f3c322f881506165ae22bbdf7196918cc82cf..fdd6f5e50f5149b37a2fd7ff42367205
      :returns: ``True`` when the harness CLI is logged in after the attempt
          (including the already-logged-in short-circuit); ``False`` when the key
          has no login command, the CLI binary is missing, the login process
-@@ -1611,7 +1632,7 @@ def harness_login(key: str) -> bool:
+@@ -1629,7 +1654,7 @@ def harness_login(key: str) -> bool:
  
      def _logged_in() -> bool:
          # Genie has no status command; its onboarding writes the provider instead.
@@ -604,7 +609,7 @@ index ca2f3c322f881506165ae22bbdf7196918cc82cf..fdd6f5e50f5149b37a2fd7ff42367205
  
      if _logged_in():
          return True
-@@ -1643,9 +1664,10 @@ def harness_login(key: str) -> bool:
+@@ -1661,9 +1686,10 @@ def harness_login(key: str) -> bool:
                      stdout=tty_fd,
                      stderr=tty_fd,
                      cwd=cwd,
@@ -616,7 +621,7 @@ index ca2f3c322f881506165ae22bbdf7196918cc82cf..fdd6f5e50f5149b37a2fd7ff42367205
          finally:
              if tty_fd is not None:
                  os.close(tty_fd)
-@@ -1656,7 +1678,7 @@ def harness_login(key: str) -> bool:
+@@ -1674,7 +1700,7 @@ def harness_login(key: str) -> bool:
      return _logged_in()
  
  
@@ -625,7 +630,7 @@ index ca2f3c322f881506165ae22bbdf7196918cc82cf..fdd6f5e50f5149b37a2fd7ff42367205
      """Run the harness CLI's logout; return whether it is now logged out.
  
      Drives the harness's own logout command (``claude auth logout`` /
-@@ -1667,6 +1689,8 @@ def harness_logout(key: str) -> bool:
+@@ -1685,6 +1711,8 @@ def harness_logout(key: str) -> bool:
  
      :param key: A harness family, ``"anthropic"`` (Claude) or ``"openai"``
          (Codex).
@@ -634,7 +639,7 @@ index ca2f3c322f881506165ae22bbdf7196918cc82cf..fdd6f5e50f5149b37a2fd7ff42367205
      :returns: ``True`` when the harness CLI is logged out after the attempt;
          ``False`` when the key has no logout command, the binary is missing, the
          process failed to spawn, or a login still resolves afterward.
-@@ -1677,7 +1701,9 @@ def harness_logout(key: str) -> bool:
+@@ -1695,7 +1723,9 @@ def harness_logout(key: str) -> bool:
      if shutil.which(spec.binary) is None:
          return False
      try:
@@ -645,7 +650,7 @@ index ca2f3c322f881506165ae22bbdf7196918cc82cf..fdd6f5e50f5149b37a2fd7ff42367205
      except (OSError, subprocess.TimeoutExpired):
          return False
      # Drop cached logged-in verdicts so the confirmation below re-probes —
-@@ -1685,4 +1711,4 @@ def harness_logout(key: str) -> bool:
+@@ -1703,4 +1733,4 @@ def harness_logout(key: str) -> bool:
      with _PROBE_CACHE_LOCK:
          for cache_key in [k for k in _LOGIN_PROBE_CACHE if k[0] == key]:
              del _LOGIN_PROBE_CACHE[cache_key]
@@ -1260,10 +1265,10 @@ index f7d7de20a797b7da20301345b34a62e6b0db2634..b202d12259b806e1d39a35601447cc40
  
  @pytest.mark.parametrize(
 diff --git a/tests/onboarding/test_gemini_auth.py b/tests/onboarding/test_gemini_auth.py
-index 98e92151830c230e1a970cb1997b59fa7a97deeb..d3354c56702e579052fbb6e7fefd0e0499b1256c 100644
+index 275d1f73e5ae0c145e0930bcd7b894ddff64abfa..27f3373dee099dff33d3173eb02e358e4133a756 100644
 --- a/tests/onboarding/test_gemini_auth.py
 +++ b/tests/onboarding/test_gemini_auth.py
-@@ -238,6 +238,7 @@ def test_keyring_login_uses_bounded_cli_probe(
+@@ -269,6 +269,7 @@ def test_keyring_login_uses_bounded_cli_probe(
          capture_output=True,
          text=True,
          cwd=None,

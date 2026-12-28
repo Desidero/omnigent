@@ -46,7 +46,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
  docs/chat-item-labels.md                      |  49 +++
- omnigent/runtime/prompt.py                    |  41 +-
+ omnigent/runtime/prompt.py                    |  36 +-
  tests/e2e_ui/chat/test_item_label_chips.py    | 138 ++++++
  .../claude_native/test_claude_native.py       |  14 +-
  .../session/test_terminal_prepare.py          |   8 +-
@@ -56,19 +56,19 @@ Signed-off-by: Desidero <desidero@gmail.com>
  ...pp_sessions_native_terminals_autocreate.py |  37 +-
  ...t_app_sessions_native_terminals_runtime.py |   8 +-
  tests/runner/test_runner_dispatch.py          |   8 +-
- tests/runtime/test_prompt.py                  |  47 +-
+ tests/runtime/test_prompt.py                  |  49 ++-
  tests/spec/test_resolve_agent_bundle.py       |   8 +-
- .../blocks/ChatMarkdown.itemLabels.test.tsx   | 162 +++++++
- web/src/components/blocks/ChatMarkdown.tsx    | 256 +++++++++--
+ .../blocks/ChatMarkdown.itemLabels.test.tsx   | 193 +++++++++
+ web/src/components/blocks/ChatMarkdown.tsx    | 191 ++++++++-
  .../components/chat/OpenItemsPanel.test.tsx   | 128 ++++++
  web/src/components/chat/OpenItemsPanel.tsx    | 182 ++++++++
- web/src/components/chat/Transcript.tsx        | 317 +++++++-------
+ web/src/components/chat/Transcript.tsx        |  24 +-
  web/src/components/chat/chatBubbleParts.tsx   |  69 ++-
  web/src/hooks/useHoverPopover.test.tsx        | 130 ++++++
  web/src/hooks/useHoverPopover.ts              |  95 +++++
  web/src/lib/itemLabels.test.ts                | 276 ++++++++++++
  web/src/lib/itemLabels.ts                     | 403 ++++++++++++++++++
- 23 files changed, 2145 insertions(+), 271 deletions(-)
+ 23 files changed, 2001 insertions(+), 85 deletions(-)
  create mode 100644 docs/chat-item-labels.md
  create mode 100644 tests/e2e_ui/chat/test_item_label_chips.py
  create mode 100644 web/src/components/blocks/ChatMarkdown.itemLabels.test.tsx
@@ -135,10 +135,10 @@ index 0000000000000000000000000000000000000000..7d17b0fbb15e16807bee59f365bd3637
 +- **Open items:** a bar above the thread lists the open labels as chips.
 +  Expand it for every item with its title, closed ones under **Closed (N)**.
 diff --git a/omnigent/runtime/prompt.py b/omnigent/runtime/prompt.py
-index 0283584a28d4fef0aea80db931a88e244b4fb241..9cf8c7521a29511a78ab7c87f3289b5fbfd04be7 100644
+index 60492bdbec2da0dc8d99d0873dd88e3239a48512..82dc79ee2a044abe0ea57df9b141aec8ab614b45 100644
 --- a/omnigent/runtime/prompt.py
 +++ b/omnigent/runtime/prompt.py
-@@ -126,6 +126,32 @@ SIDE_REFERENCE_ONLY_INSTRUCTIONS = (
+@@ -135,6 +135,32 @@ SIDE_REFERENCE_ONLY_INSTRUCTIONS = (
      "for this side conversation. Only messages after this boundary are active."
  )
  
@@ -169,9 +169,9 @@ index 0283584a28d4fef0aea80db931a88e244b4fb241..9cf8c7521a29511a78ab7c87f3289b5f
 +)
 +
  
- def _framework_instructions_for(spec: AgentSpec) -> list[str]:
+ def is_git_checkout(path: Path) -> bool:
      """
-@@ -140,7 +166,9 @@ def _framework_instructions_for(spec: AgentSpec) -> list[str]:
+@@ -203,7 +229,9 @@ def _framework_instructions_for(spec: AgentSpec) -> list[str]:
      The embedded-browser priority guidance follows the ``browser_*``
      registration gate (``ToolManager._register_browser_tools``): every
      agent unless the spec sets ``tool_groups.browser: false``, in which
@@ -182,7 +182,7 @@ index 0283584a28d4fef0aea80db931a88e244b4fb241..9cf8c7521a29511a78ab7c87f3289b5f
  
      :param spec: The parsed AgentSpec.
      :returns: The applicable spec-level framework instructions.
-@@ -152,6 +180,7 @@ def _framework_instructions_for(spec: AgentSpec) -> list[str]:
+@@ -215,6 +243,7 @@ def _framework_instructions_for(spec: AgentSpec) -> list[str]:
      if spec.tool_groups.browser:
          instructions.append(EMBEDDED_BROWSER_PRIORITY_INSTRUCTION)
      instructions.append(WORKSPACE_IMAGE_INSTRUCTION)
@@ -190,30 +190,22 @@ index 0283584a28d4fef0aea80db931a88e244b4fb241..9cf8c7521a29511a78ab7c87f3289b5f
      return instructions
  
  
-@@ -300,19 +329,17 @@ def raw_author_instructions(spec: AgentSpec) -> str | None:
- 
- 
- def build_native_startup_instructions(spec: AgentSpec | None) -> str:
--    """Compose author text and stable image guidance for native session startup.
-+    """Compose author text and stable guidance for native session startup.
- 
-     Startup channels persist across turns, so they must not carry per-turn
-     framework metadata or guidance for tools the native harness does not expose.
- 
+@@ -376,12 +405,13 @@ def build_native_startup_instructions(
      :param spec: Resolved agent spec, or ``None`` when unavailable.
--    :returns: Author instructions followed by workspace-image guidance.
-+    :returns: Author instructions followed by workspace-image and item-label guidance.
+     :param link_rules: The user's chat link rules at launch.
+     :param git_workspace: The session's git checkout, or ``None`` outside one.
+-    :returns: Author instructions followed by workspace-image and chat-links
+-        guidance.
++    :returns: Author instructions followed by workspace-image, item-label and
++        chat-links guidance.
      """
      authored = raw_author_instructions(spec) if spec is not None else None
--    return (
--        append_framework_instructions(authored, (WORKSPACE_IMAGE_INSTRUCTION,))
--        or WORKSPACE_IMAGE_INSTRUCTION
--    )
-+    framework = (WORKSPACE_IMAGE_INSTRUCTION, ITEM_LABEL_INSTRUCTION)
-+    return append_framework_instructions(authored, framework) or "\n\n".join(framework)
- 
- 
- # Harnesses whose executor reads the wire ``instructions`` field itself, so
+     framework = (
+         WORKSPACE_IMAGE_INSTRUCTION,
++        ITEM_LABEL_INSTRUCTION,
+         *link_rule_instructions(link_rules, git_workspace),
+     )
+     return append_framework_instructions(authored, framework) or "\n\n".join(framework)
 diff --git a/tests/e2e_ui/chat/test_item_label_chips.py b/tests/e2e_ui/chat/test_item_label_chips.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..d4bb89de6735438a06e1e6413e3c197783361cd1
@@ -359,7 +351,7 @@ index 0000000000000000000000000000000000000000..d4bb89de6735438a06e1e6413e3c1977
 +    page.locator(_ASSISTANT).nth(1).get_by_role("button", name="Show item R1").click()
 +    expect(popover).to_contain_text("ON DELETE CASCADE")
 diff --git a/tests/harnesses/claude_native/test_claude_native.py b/tests/harnesses/claude_native/test_claude_native.py
-index 6bb8d6d72d62fa950bbfa1c0864d6e2341df6fe3..296879860fe6e693b100a51378961262faa4a283 100644
+index 0d5c265907a547ff26771cd45ef2b9cc17292ef3..ff353911a9756a1c3c6a263490c4e9cfc70ac349 100644
 --- a/tests/harnesses/claude_native/test_claude_native.py
 +++ b/tests/harnesses/claude_native/test_claude_native.py
 @@ -47,7 +47,11 @@ from omnigent.native import native_terminal
@@ -375,7 +367,7 @@ index 6bb8d6d72d62fa950bbfa1c0864d6e2341df6fe3..296879860fe6e693b100a51378961262
  from omnigent.spec import load_omnigent_yaml
  from omnigent.telemetry.request_headers import client_user_agent
  from omnigent.terminals.ws_common import (
-@@ -2248,6 +2252,7 @@ def test_run_with_local_server_threads_raw_instructions_to_prepare_terminal_fres
+@@ -2250,6 +2254,7 @@ def test_run_with_local_server_threads_raw_instructions_to_prepare_terminal_fres
      assert (
          "Claude Code is running in the session terminal" in launch_kwargs["append_system_prompt"]
      )
@@ -383,7 +375,7 @@ index 6bb8d6d72d62fa950bbfa1c0864d6e2341df6fe3..296879860fe6e693b100a51378961262
  
  
  def test_run_with_local_server_threads_raw_instructions_to_prepare_terminal_cold_resume(
-@@ -2337,6 +2342,7 @@ def test_run_with_local_server_threads_raw_instructions_to_prepare_terminal_cold
+@@ -2339,6 +2344,7 @@ def test_run_with_local_server_threads_raw_instructions_to_prepare_terminal_cold
      assert (
          "Claude Code is running in the session terminal" in launch_kwargs["append_system_prompt"]
      )
@@ -391,7 +383,7 @@ index 6bb8d6d72d62fa950bbfa1c0864d6e2341df6fe3..296879860fe6e693b100a51378961262
  
  
  def test_local_resume_does_not_print_redundant_resume_hint(
-@@ -7786,15 +7792,15 @@ def test_wrapper_spec_startup_instructions_resolves_prompt(tmp_path: Path) -> No
+@@ -7796,15 +7802,15 @@ def test_wrapper_spec_startup_instructions_resolves_prompt(tmp_path: Path) -> No
      result = claude_native._wrapper_spec_startup_instructions(spec_path)
      assert result is not None
      assert "Claude Code is running in the session terminal" in result
@@ -602,7 +594,7 @@ index b77dca8a9ac29f5abe95cc32f017361b04c41964..d2c667fe16949259687fc0bb8f1222c7
      assert resp.status_code == 200, resp.text
      assert resp.json()["name"] == "re-created", (
 diff --git a/tests/runner/test_app_sessions_native_terminals_autocreate.py b/tests/runner/test_app_sessions_native_terminals_autocreate.py
-index b6235c3349dd8360ba839810491d211fa414a02d..1a3a3c4c98ef4109ee03d668a98b50679693781f 100644
+index 67d623d1476f9f62930ff9a250652db4efcb7872..d7799d3e0b03cb6b66ab8b9afccc58984590e5f8 100644
 --- a/tests/runner/test_app_sessions_native_terminals_autocreate.py
 +++ b/tests/runner/test_app_sessions_native_terminals_autocreate.py
 @@ -85,7 +85,11 @@ from omnigent.runner.session_instructions import (
@@ -672,7 +664,7 @@ index b6235c3349dd8360ba839810491d211fa414a02d..1a3a3c4c98ef4109ee03d668a98b5067
      )
  
  
-@@ -4228,7 +4237,7 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
+@@ -4229,7 +4238,7 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
          # A fork's rebuild starts its own count.
          assert synth_costs == [None] * int(fork_carry_history)
  
@@ -681,7 +673,7 @@ index b6235c3349dd8360ba839810491d211fa414a02d..1a3a3c4c98ef4109ee03d668a98b5067
      # resumed conversation can replay its recorded system prompt, so a resume
      # gets the guidance through SessionStart instead of the flag.
      resumed = snapshot_external_id is not None and resume_transcript_available
-@@ -4238,9 +4247,9 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
+@@ -4239,9 +4248,9 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
      if resumed:
          assert "--append-system-prompt" not in launched_args
          assert "--append-system-prompt-file" not in launched_args
@@ -693,7 +685,7 @@ index b6235c3349dd8360ba839810491d211fa414a02d..1a3a3c4c98ef4109ee03d668a98b5067
          assert not startup_context.exists()
  
      permission_mode_index = launched_args.index("--permission-mode")
-@@ -7683,7 +7692,7 @@ async def test_auto_create_claude_terminal_registers_permission_hook(
+@@ -7684,7 +7693,7 @@ async def test_auto_create_claude_terminal_registers_permission_hook(
      # early no longer cascades into "no server running" (#540).
      assert spec.keep_alive_after_exit is True
      args = spec.args
@@ -702,7 +694,7 @@ index b6235c3349dd8360ba839810491d211fa414a02d..1a3a3c4c98ef4109ee03d668a98b5067
      settings = _load_claude_invocation_settings(args)
      assert "PermissionRequest" in settings["hooks"]
      permission_hook = settings["hooks"]["PermissionRequest"][0]["hooks"][0]
-@@ -7910,7 +7919,7 @@ async def test_a_routed_claude_native_launch_keeps_the_spawn_gate_and_the_pin(
+@@ -7911,7 +7920,7 @@ async def test_a_routed_claude_native_launch_keeps_the_spawn_gate_and_the_pin(
      )
      # A pinned session's spawns stay on the claude family, so it gets neither
      # the routed-spawn note nor the pre-approvals the cross-family hop needs.
@@ -711,7 +703,7 @@ index b6235c3349dd8360ba839810491d211fa414a02d..1a3a3c4c98ef4109ee03d668a98b5067
  
  
  async def test_an_auto_harness_launch_without_a_cost_control_stamp_is_still_routed(
-@@ -7939,7 +7948,9 @@ async def test_an_auto_harness_launch_without_a_cost_control_stamp_is_still_rout
+@@ -7940,7 +7949,9 @@ async def test_an_auto_harness_launch_without_a_cost_control_stamp_is_still_rout
      # The custom-slot pin tracks the launched 1M-capable Opus and carries [1m].
      assert spec.env["ANTHROPIC_CUSTOM_MODEL_OPTION"] == "databricks-claude-opus-4-7[1m]"
      # And the auto-harness extras, which only make sense alongside the router.
@@ -723,7 +715,7 @@ index b6235c3349dd8360ba839810491d211fa414a02d..1a3a3c4c98ef4109ee03d668a98b5067
      assert "mcp__omnigent__sys_session_create" in allowed
  
 diff --git a/tests/runner/test_app_sessions_native_terminals_runtime.py b/tests/runner/test_app_sessions_native_terminals_runtime.py
-index 29982d47f1ee073ed547172671e094b92986be3a..17e0ff79516bdf2406bc27a25d1dd21cf6e20961 100644
+index 753031a2c334152ac0ba871ed662b10f0e59106a..5117adb1a6d3366c814d8520c7a9694a1f34e90d 100644
 --- a/tests/runner/test_app_sessions_native_terminals_runtime.py
 +++ b/tests/runner/test_app_sessions_native_terminals_runtime.py
 @@ -50,7 +50,7 @@ from omnigent.runner.session_init_protocol import (
@@ -735,7 +727,7 @@ index 29982d47f1ee073ed547172671e094b92986be3a..17e0ff79516bdf2406bc27a25d1dd21c
  from omnigent.spec.types import AgentSpec, ExecutorSpec
  from omnigent.stores.conversation_store import CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY
  from omnigent.terminals import TerminalRegistry
-@@ -1011,7 +1011,8 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
+@@ -1018,7 +1018,8 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
      assert build_calls[0]["trust_project"] is True
      assert build_calls[0]["reconcile_process_registry"] is False
      assert build_calls[0]["developer_instructions"] == (
@@ -745,7 +737,7 @@ index 29982d47f1ee073ed547172671e094b92986be3a..17e0ff79516bdf2406bc27a25d1dd21c
      )
      # Persisted pass-through args must reach launch resolution (--profile layering).
      assert resolve_calls and all(
-@@ -2005,7 +2006,8 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
+@@ -2012,7 +2013,8 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
      )
      assert build_calls[0]["cwd"] != bundle_dir.resolve()  # never the spec-bundle dir
      assert build_calls[0]["developer_instructions"] == (
@@ -756,7 +748,7 @@ index 29982d47f1ee073ed547172671e094b92986be3a..17e0ff79516bdf2406bc27a25d1dd21c
  
      # Sandbox-override regression: the launched Codex terminal must inherit
 diff --git a/tests/runner/test_runner_dispatch.py b/tests/runner/test_runner_dispatch.py
-index 585b8a6dca50f1e8161107f1a8dcd1a9cf59bac7..df9a0c9a73cede5d26b9fb809cd9dce759b1c272 100644
+index 9e49b463989cfb9b5f9b7fd590559495ee196c82..eca84a809eb4a595f4415a24bec07057b58e4203 100644
 --- a/tests/runner/test_runner_dispatch.py
 +++ b/tests/runner/test_runner_dispatch.py
 @@ -102,6 +102,7 @@ from omnigent.runtime.harnesses._scaffold import ToolResultEvent as _ToolResultE
@@ -767,7 +759,7 @@ index 585b8a6dca50f1e8161107f1a8dcd1a9cf59bac7..df9a0c9a73cede5d26b9fb809cd9dce7
      WORKSPACE_IMAGE_INSTRUCTION,
  )
  from omnigent.server.schemas import CreateResponseRequest as _CreateResponseRequest
-@@ -14920,7 +14921,12 @@ _CONTRACT_MIRROR_LABELS = {"omnigent.wrapper": "claude-code-native-ui-subagent"}
+@@ -14928,7 +14929,12 @@ _CONTRACT_MIRROR_LABELS = {"omnigent.wrapper": "claude-code-native-ui-subagent"}
  def _contract_composed_instructions(*parts: str) -> str:
      """Compose expected author/request text with framework guidance."""
      return "\n\n".join(
@@ -782,7 +774,7 @@ index 585b8a6dca50f1e8161107f1a8dcd1a9cf59bac7..df9a0c9a73cede5d26b9fb809cd9dce7
  
  
 diff --git a/tests/runtime/test_prompt.py b/tests/runtime/test_prompt.py
-index a5b6d7ac0046aea1050c1d43bcb148b1ef921789..ed684b2de74b41ed0d95046fbf5c729d5ce70d77 100644
+index 4574b65bce7d2cbbec7807d7a6d8ae035d43ae80..cf53678e1e1f5e4f5b429f9b40b10efa1af49bc2 100644
 --- a/tests/runtime/test_prompt.py
 +++ b/tests/runtime/test_prompt.py
 @@ -3,6 +3,7 @@
@@ -790,10 +782,10 @@ index a5b6d7ac0046aea1050c1d43bcb148b1ef921789..ed684b2de74b41ed0d95046fbf5c729d
  import json
  import os
 +import re
+ from dataclasses import replace
  from pathlib import Path
  from types import SimpleNamespace
- from typing import cast
-@@ -17,6 +18,7 @@ from omnigent.runner.subagent_work import (
+@@ -19,6 +20,7 @@ from omnigent.runner.subagent_work import (
  from omnigent.runtime.mcp_tool_result import encode_mcp_image_result
  from omnigent.runtime.prompt import (
      EMBEDDED_BROWSER_PRIORITY_INSTRUCTION,
@@ -801,7 +793,7 @@ index a5b6d7ac0046aea1050c1d43bcb148b1ef921789..ed684b2de74b41ed0d95046fbf5c729d
      SUBAGENT_WAKE_NOTICE_INSTRUCTION,
      SUBAGENT_WAKE_NOTICE_SHAPE,
      WORKSPACE_IMAGE_INSTRUCTION,
-@@ -32,9 +34,9 @@ from omnigent.spec import AgentSpec
+@@ -36,9 +38,9 @@ from omnigent.spec import AgentSpec
  from omnigent.spec.types import SkillSpec
  from tests._image_fixtures import _TINY_PNG_BASE64
  
@@ -814,7 +806,7 @@ index a5b6d7ac0046aea1050c1d43bcb148b1ef921789..ed684b2de74b41ed0d95046fbf5c729d
  _SAMPLE_FRAMEWORK_INSTRUCTION = "Framework instruction for testing build_instructions_nullable."
  
  
-@@ -549,14 +551,15 @@ def test_subagent_wake_instruction_added_for_dispatching_agents(
+@@ -553,14 +555,15 @@ def test_subagent_wake_instruction_added_for_dispatching_agents(
      )
  
  
@@ -833,7 +825,7 @@ index a5b6d7ac0046aea1050c1d43bcb148b1ef921789..ed684b2de74b41ed0d95046fbf5c729d
      """
      authored = _spec("Agent prompt")
      assert build_instructions(authored, None, []) == (
-@@ -614,12 +617,9 @@ def test_browser_guidance_omitted_when_browser_group_disabled() -> None:
+@@ -618,12 +621,9 @@ def test_browser_guidance_omitted_when_browser_group_disabled() -> None:
      """
      spec = _spec("You are a helpful assistant.", browser=False)
      assert build_instructions_nullable(spec, None, []) == (
@@ -848,7 +840,7 @@ index a5b6d7ac0046aea1050c1d43bcb148b1ef921789..ed684b2de74b41ed0d95046fbf5c729d
  
  
  def test_browser_group_disabled_keeps_wake_notice_for_spawning_agent() -> None:
-@@ -627,18 +627,18 @@ def test_browser_group_disabled_keeps_wake_notice_for_spawning_agent() -> None:
+@@ -631,18 +631,18 @@ def test_browser_group_disabled_keeps_wake_notice_for_spawning_agent() -> None:
      wake notice still rides its own dispatch gate."""
      spec = _spec(None, spawn=True, browser=False)
      result = build_instructions_nullable(spec, None, [])
@@ -872,7 +864,7 @@ index a5b6d7ac0046aea1050c1d43bcb148b1ef921789..ed684b2de74b41ed0d95046fbf5c729d
  
  
  @pytest.mark.parametrize(
-@@ -662,7 +662,7 @@ def test_native_startup_instructions_keep_only_stable_image_guidance() -> None:
+@@ -666,7 +666,7 @@ def test_native_startup_instructions_keep_only_stable_image_guidance() -> None:
          (
              "claude-native",
              InstructionDelivery.AGENT_STARTUP_ADDITIVE,
@@ -881,10 +873,19 @@ index a5b6d7ac0046aea1050c1d43bcb148b1ef921789..ed684b2de74b41ed0d95046fbf5c729d
          ),
          ("cursor-native", InstructionDelivery.NOT_DELIVERED, None),
          # An in-process harness that declares no mode is still handed the instructions.
-@@ -725,3 +725,16 @@ def test_delivered_instructions_report_the_skill_listing_only_when_injected() ->
-     # A startup channel carries no listing whatever the turn's tools.
-     startup = compose_delivered_instructions(spec, "claude-native", tool_schemas=load_skill)
-     assert startup.skill_listing is None
+@@ -748,7 +748,7 @@ def test_native_startup_instructions_carry_link_rules_last() -> None:
+     """A native launch appends the chat-links instruction after the other framework text."""
+     workspace = GitWorkspace("github", "github.com")
+     text = build_native_startup_instructions(_spec("Agent prompt"), DEFAULT_LINK_RULES, workspace)
+-    assert text.startswith(f"Agent prompt\n\n{WORKSPACE_IMAGE_INSTRUCTION}")
++    assert text.startswith(f"Agent prompt\n\n{_STABLE_GUIDANCE}")
+     assert text.endswith("\n\n".join(link_rule_instructions(DEFAULT_LINK_RULES, workspace)))
+ 
+ 
+@@ -820,3 +820,16 @@ def test_git_wording_without_a_session_repository_keeps_github_references() -> N
+     assert _git_instruction(GitWorkspace(), only_azure) is None
+     azure = _git_instruction(GitWorkspace("azure_devops", "dev.azure.com"), only_azure)
+     assert azure is not None and "owner/repo#123" not in azure
 +
 +
 +def test_item_label_examples_match_the_chat_label_shape() -> None:
@@ -926,10 +927,10 @@ index 35d50f0e103d9a39c5bc200211680612adf2536b..3fda5ebbfefec3c6de001d6dc0dc9df6
          assert skill.name in prompt
 diff --git a/web/src/components/blocks/ChatMarkdown.itemLabels.test.tsx b/web/src/components/blocks/ChatMarkdown.itemLabels.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..57e24ef66227603143d69c6cb48ce29baa6996f6
+index 0000000000000000000000000000000000000000..9bb52ad2657c7484f70555711ac1290f69539e92
 --- /dev/null
 +++ b/web/src/components/blocks/ChatMarkdown.itemLabels.test.tsx
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,193 @@
 +// Item labels (`[Q2]`) in chat markdown: a later mention previews the block
 +// that defined the item (and how it was closed), the defining message shows a
 +// static badge, and a transcript not using labels keeps the text as written.
@@ -946,6 +947,7 @@ index 0000000000000000000000000000000000000000..57e24ef66227603143d69c6cb48ce29b
 +  type ItemLabelIndex,
 +  type ItemLabelSource,
 +} from "@/lib/itemLabels";
++import { compileLinkRules, type LinkRule, LinkRuleMatchersContext } from "@/lib/linkRules";
 +import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 +
 +afterEach(() => {
@@ -1015,6 +1017,36 @@ index 0000000000000000000000000000000000000000..57e24ef66227603143d69c6cb48ce29b
 +
 +    expect(await screen.findByText("Q2")).toBeTruthy();
 +    expect(screen.queryByRole("button", { name: /Show item/ })).toBeNull();
++  });
++
++  it("links the user's references after the labels have become chips", async () => {
++    const rule: LinkRule = {
++      name: "Questions",
++      kind: "url",
++      pattern: "Q{num}",
++      url: "https://q.example.com/{num}",
++      enabled: true,
++    };
++    const tree = (rules: LinkRule[]) => (
++      <QueryClientProvider client={client}>
++        <MemoryRouter>
++          <ItemLabelIndexContext.Provider value={INDEX}>
++            <ItemLabelMessageContext.Provider value="resp_later">
++              <LinkRuleMatchersContext.Provider value={compileLinkRules(rules, null)}>
++                <FilePathAwareMessageResponse>See [Q2] and Q7.</FilePathAwareMessageResponse>
++              </LinkRuleMatchersContext.Provider>
++            </ItemLabelMessageContext.Provider>
++          </ItemLabelIndexContext.Provider>
++        </MemoryRouter>
++      </QueryClientProvider>
++    );
++    const client = new QueryClient();
++    render(tree([rule]));
++
++    expect((await screen.findByText("Q7", { selector: "a" })).getAttribute("href")).toBe(
++      "https://q.example.com/7",
++    );
++    expect(screen.getByRole("button", { name: "Show item Q2" })).toBeTruthy();
 +  });
 +
 +  it("keeps the written text where no transcript index is available", async () => {
@@ -1093,7 +1125,7 @@ index 0000000000000000000000000000000000000000..57e24ef66227603143d69c6cb48ce29b
 +  });
 +});
 diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
-index aa6472170c2b047f328fa0cdd18c2f3b57ffa908..b3675a9899d59f50ddf8fe9ccb6b4c197bf297c5 100644
+index a7d225b5de268b8439a679e7ebaf63b66e41b1b2..4f54b23cebf471867a25b9294c1d51dba8cb2e2d 100644
 --- a/web/src/components/blocks/ChatMarkdown.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.tsx
 @@ -1,18 +1,19 @@
@@ -1119,7 +1151,7 @@ index aa6472170c2b047f328fa0cdd18c2f3b57ffa908..b3675a9899d59f50ddf8fe9ccb6b4c19
  import { cloneElement, createContext, useContext, useMemo, useState } from "react";
  import { createPortal } from "react-dom";
  import {
-@@ -57,6 +58,7 @@ import { ZoomableImage } from "@/components/ImageLightbox";
+@@ -58,6 +59,7 @@ import { ZoomableImage } from "@/components/ImageLightbox";
  import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
  import { VideoPlayer, type VideoPlayerProps } from "@/components/VideoPlayer";
  import { isRemoteVideoUrl, isVideoFile } from "@/lib/video";
@@ -1127,7 +1159,7 @@ index aa6472170c2b047f328fa0cdd18c2f3b57ffa908..b3675a9899d59f50ddf8fe9ccb6b4c19
  import { useThrottledValue } from "@/hooks/useThrottledValue";
  import { withBasePath } from "@/lib/basePath";
  import {
-@@ -78,6 +80,19 @@ import {
+@@ -79,7 +81,18 @@ import {
    unpinSessionLink,
    usePinnedSessionLinks,
  } from "@/lib/pinnedSessionLinks";
@@ -1141,13 +1173,20 @@ index aa6472170c2b047f328fa0cdd18c2f3b57ffa908..b3675a9899d59f50ddf8fe9ccb6b4c19
 +  type ItemLabelEntry,
 +  type ItemLabelSource,
 +} from "@/lib/itemLabels";
-+import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
+ import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
 +import { relativeTime } from "@/lib/relativeTime";
+ import {
+   LinkRuleMatchersContext,
+   SESSION_REFERENCE_HREF_PREFIX,
+@@ -88,6 +101,7 @@ import {
+   remarkLinkRules,
+   type ParkedReference,
+ } from "@/lib/linkRules";
 +import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
  import { cn } from "@/lib/utils";
  import {
    parseMentionPillTitle,
-@@ -1037,6 +1052,163 @@ function citesSamePlace(
+@@ -1047,6 +1061,151 @@ function citesSamePlace(
    );
  }
  
@@ -1296,8 +1335,19 @@ index aa6472170c2b047f328fa0cdd18c2f3b57ffa908..b3675a9899d59f50ddf8fe9ccb6b4c19
 +  );
 +}
 +
-+/** Routes item-label links to {@link ItemLabelChip} and every other link to {@link WorkspaceFileLink}. */
-+function ChatMarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
+ /**
+  * Reads a message as the link rules do: through the remark plugins that run
+  * before them. Null for text that renders as plain text instead.
+@@ -1094,8 +1253,18 @@ function SessionReferenceLink({ href, children }: { href: string; children: Reac
+   );
+ }
+ 
+-/** Routes session references to {@link SessionReferenceLink} and every other link to {@link WorkspaceFileLink}. */
++/**
++ * Routes item-label links to {@link ItemLabelChip}, session references to
++ * {@link SessionReferenceLink}, and every other link to {@link WorkspaceFileLink}.
++ */
+ function ChatMarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
 +  if (props.href?.startsWith(ITEM_LABEL_HREF_PREFIX)) {
 +    return (
 +      <ItemLabelChip label={props.href.slice(ITEM_LABEL_HREF_PREFIX.length)}>
@@ -1305,114 +1355,44 @@ index aa6472170c2b047f328fa0cdd18c2f3b57ffa908..b3675a9899d59f50ddf8fe9ccb6b4c19
 +      </ItemLabelChip>
 +    );
 +  }
-+  return <MarkdownLink {...props} />;
-+}
-+
- // Markdown images open in the shared lightbox on click, matching uploaded and
- // generated images. (Remote `src`s are still gated by Streamdown's image
- // security; this only adds the zoom affordance to whatever does render.)
-@@ -1236,7 +1408,7 @@ function SessionPillContent({
- const FILE_PATH_AWARE_COMPONENTS = {
-   inlineCode: WorkspacePathInlineCode,
-   img: ZoomableMarkdownImage,
--  a: MarkdownLink,
-+  a: ChatMarkdownLink,
- };
- 
- function LeadingCommandToken({ children }: WithHastNode<React.ComponentPropsWithoutRef<"kbd">>) {
-@@ -1542,6 +1714,8 @@ function remarkHtmlAsText() {
+   if (props.href?.startsWith(SESSION_REFERENCE_HREF_PREFIX)) {
+     return <SessionReferenceLink href={props.href}>{props.children}</SessionReferenceLink>;
+   }
+@@ -1607,10 +1776,11 @@ function remarkHtmlAsText() {
   * `<pre>` wrapper and Shiki highlighting. Overriding `code` here would replace
   * block rendering too, stripping `<pre>` and collapsing whitespace.
   *
-+ * Item labels (`[Q3]`) become {@link ItemLabelChip}s via `remarkItemLabels`.
-+ *
+- * The user's link rules (from {@link LinkRuleMatchersContext}) link the
+- * references left in plain text. They also read what the built-in pull
+- * request links parked: `PR #12` and `owner/repo#12` are theirs, and a bare
+- * `#12` no rule matches stays with the built-in links.
++ * Item labels (`[Q3]`) become {@link ItemLabelChip}s via `remarkItemLabels`;
++ * after them, the user's link rules (from {@link LinkRuleMatchersContext})
++ * link the references left in plain text. They also read what the built-in
++ * pull request links parked: `PR #12` and `owner/repo#12` are theirs, and a
++ * bare `#12` no rule matches stays with the built-in links.
+  *
   * When `breaks` is set, single newlines render as `<br>` (remark-breaks)
   * instead of collapsing to spaces per CommonMark. Used for user bubbles
-  * (people type multi-line messages without blank-line paragraph separators)
-@@ -1597,50 +1771,42 @@ export function FilePathAwareMessageResponse({
-   const [videoRow, setVideoRow] = useState<HTMLElement | null>(null);
-   const personMentionMarker = useMemo(() => `${PERSON_MENTION_TITLE_PREFIX}${randomUUID()}:`, []);
- 
--  // Extend (don't replace) Streamdown's defaults so remark-gfm survives. With
--  // no option set we pass `undefined` so Streamdown uses its defaults unchanged.
-+  // Extend (don't replace) Streamdown's defaults so remark-gfm survives.
-   const remarkPlugins = useMemo(
--    () =>
--      breaks ||
--      literalHtml ||
--      linkPullRequestRefs ||
--      ticketProjectId ||
--      mentionForms.length > 0 ||
--      leadingCommand !== undefined
-+    () => [
-+      ...Object.values(defaultRemarkPlugins),
-+      // Before the leading command split: PR and label splitting rebuild text nodes,
-+      // which would drop its `kbd` tag, and their new nodes have no source position.
-+      ...(linkPullRequestRefs
-+        ? [
-+            [
-+              remarkPullRequestRefs,
-+              {
-+                ...(typeof linkPullRequestRefs === "object" ? linkPullRequestRefs : {}),
-+                ...(mentionForms.length > 0
-+                  ? { protectedRanges: ticketMentionMatcher(mentionForms) }
-+                  : {}),
-+              },
-+            ] as [typeof remarkPullRequestRefs, PullRequestRefOptions],
-+          ]
-+        : []),
-+      ...(mentionForms.length > 0
+@@ -1672,8 +1842,8 @@ export function FilePathAwareMessageResponse({
+   const pluginsBeforeRules = useMemo(
+     (): PluggableList => [
+       ...Object.values(defaultRemarkPlugins),
+-      // Before the leading command split: PR and link-rule splitting rebuild text nodes,
+-      // which would drop its `kbd` tag, and their new nodes have no source position.
++      // Before the leading command split: PR, label and link-rule splitting rebuild text
++      // nodes, which would drop its `kbd` tag, and their new nodes have no source position.
+       ...(linkPullRequestRefs
          ? [
--            ...Object.values(defaultRemarkPlugins),
--            // Before the leading command split: PR splitting rebuilds text nodes, which
--            // would drop its `kbd` tag, and its new nodes have no source position.
--            ...(linkPullRequestRefs
--              ? [
--                  [
--                    remarkPullRequestRefs,
--                    {
--                      ...(typeof linkPullRequestRefs === "object" ? linkPullRequestRefs : {}),
--                      ...(mentionForms.length > 0
--                        ? { protectedRanges: ticketMentionMatcher(mentionForms) }
--                        : {}),
--                    },
--                  ] as [typeof remarkPullRequestRefs, PullRequestRefOptions],
--                ]
--              : []),
--            ...(mentionForms.length > 0
--              ? [
--                  [remarkPersonMentions, mentionForms, personMentionMarker] as [
--                    typeof remarkPersonMentions,
--                    readonly TicketMentionForm[],
--                    string,
--                  ],
--                ]
--              : []),
--            ...(ticketProjectId ? [remarkFactoryTicketReferences] : []),
--            ...(literalHtml ? [remarkHtmlAsText] : []),
--            ...(leadingCommand !== undefined
--              ? [[remarkLeadingCommand, leadingCommand] as [typeof remarkLeadingCommand, string]]
--              : []),
--            ...(breaks ? [remarkBreaks] : []),
-+            [remarkPersonMentions, mentionForms, personMentionMarker] as [
-+              typeof remarkPersonMentions,
-+              readonly TicketMentionForm[],
-+              string,
-+            ],
-           ]
--        : undefined,
-+        : []),
-+      ...(ticketProjectId ? [remarkFactoryTicketReferences] : []),
-+      ...(literalHtml ? [remarkHtmlAsText] : []),
+             [
+@@ -1698,6 +1868,7 @@ export function FilePathAwareMessageResponse({
+         : []),
+       ...(ticketProjectId ? [remarkFactoryTicketReferences] : []),
+       ...(literalHtml ? [remarkHtmlAsText] : []),
 +      remarkItemLabels,
-+      ...(leadingCommand !== undefined
-+        ? [[remarkLeadingCommand, leadingCommand] as [typeof remarkLeadingCommand, string]]
-+        : []),
-+      ...(breaks ? [remarkBreaks] : []),
-+    ],
-     [
-       breaks,
-       literalHtml,
+     ],
+     [literalHtml, linkPullRequestRefs, ticketProjectId, mentionForms, personMentionMarker],
+   );
 diff --git a/web/src/components/chat/OpenItemsPanel.test.tsx b/web/src/components/chat/OpenItemsPanel.test.tsx
 new file mode 100644
 index 0000000000000000000000000000000000000000..f52066696ec0c58c25b383b5ac1c3f8c6df738b0
@@ -1736,10 +1716,10 @@ index 0000000000000000000000000000000000000000..77a05f5690427b3656f637ae80a03073
 +  );
 +}
 diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
-index 097ce4e244c5c0ecc92b65f1cbc77210a9ea9d1c..b241239482e6430d2de104183b830b421b5b2c27 100644
+index 64669c540116e7075315cec0f04d5e2108516c12..54b688e76e6452f5a7c26c01c63658cef74a9c87 100644
 --- a/web/src/components/chat/Transcript.tsx
 +++ b/web/src/components/chat/Transcript.tsx
-@@ -61,12 +61,14 @@ import { showsUncommittedBelowReply } from "@/lib/factoryCardPins";
+@@ -61,6 +61,7 @@ import { showsUncommittedBelowReply } from "@/lib/factoryCardPins";
  import { useSearchParams } from "@/lib/routing";
  import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
  import { onFindOpened } from "@/lib/nativeBridge";
@@ -1747,14 +1727,15 @@ index 097ce4e244c5c0ecc92b65f1cbc77210a9ea9d1c..b241239482e6430d2de104183b830b42
  import { useMessageDeepLink } from "@/hooks/useMessageDeepLink";
  import { useMessageNavHotkeys } from "@/hooks/useMessageNavHotkeys";
  import { useUserMessageNav } from "@/hooks/useUserMessageNav";
- import { useQuickPickPaletteEnabled } from "@/shell/screenCommands/useQuickPickPaletteCommands";
+@@ -68,6 +69,7 @@ import { useQuickPickPaletteEnabled } from "@/shell/screenCommands/useQuickPickP
  import { ChatTasksPreview, hasTaskPreview } from "@/shell/ChatTasksPreview";
  import { setChatPaneTasksShown, useChatPaneTasksHost } from "@/shell/chatPaneToolbarHost";
+ import { LinkRulesScope } from "@/components/chat/LinkRulesScope";
 +import { OpenItemsPanel } from "@/components/chat/OpenItemsPanel";
  import {
    RunnerStartingIndicator,
    McpStartupIndicator,
-@@ -75,6 +77,7 @@ import {
+@@ -76,6 +78,7 @@ import {
  import { CHAT_COLUMN_WIDTH } from "@/pages/chatLayout";
  import {
    BubbleView,
@@ -1762,7 +1743,7 @@ index 097ce4e244c5c0ecc92b65f1cbc77210a9ea9d1c..b241239482e6430d2de104183b830b42
    HistoryAutoLoader,
    HistoryLoadingIndicator,
    JumpToTopButton,
-@@ -517,7 +520,12 @@ function TranscriptImpl({
+@@ -518,7 +521,12 @@ function TranscriptImpl({
  
    const showWorkingIndicator =
      !sandboxFailed && shouldShowWorkingIndicator(display.showsWorking, display.bubbles);
@@ -1776,340 +1757,43 @@ index 097ce4e244c5c0ecc92b65f1cbc77210a9ea9d1c..b241239482e6430d2de104183b830b42
    const empty = display.bubbles.length === 0 && !showWorkingIndicator && !display.mcpStartupActive;
    const emptyState =
      empty && !sandboxLaunching && !sandboxFailed ? (
-@@ -544,173 +552,182 @@ function TranscriptImpl({
+@@ -543,7 +551,7 @@ function TranscriptImpl({
+     ) : (
+       content
      );
-   return (
+-  return (
++  const transcript = (
      <TaskMarkersProvider value={taskMarkers}>
--      {/* Task preview pinned above the thread, or in the chat card's own toolbar row when it
-+      <ItemLabelIndexContext.Provider value={itemLabelIndex}>
-+        {/* Task preview pinned above the thread, or in the chat card's own toolbar row when it
+       {/* Task preview pinned above the thread, or in the chat card's own toolbar row when it
        has one. Sibling of the viewport (not an overlay) so it shrinks the scroll area rather than
-       covering messages. Self-hides with no tasks. */}
--      {conversationId &&
--        (tasksToolbarHost ? (
--          createPortal(
--            <ChatTasksPreview conversationId={conversationId} tasks={tasks} inToolbar />,
--            tasksToolbarHost,
--          )
--        ) : (
--          <ChatTasksPreview
--            conversationId={conversationId}
--            tasks={tasks}
--            className="mt-14 md:mt-12"
--          />
--        ))}
--      {/* Wrapper div gives us a ref to scope the SelectionPopup to the
-+        {conversationId &&
-+          (tasksToolbarHost ? (
-+            createPortal(
-+              <ChatTasksPreview conversationId={conversationId} tasks={tasks} inToolbar />,
-+              tasksToolbarHost,
-+            )
-+          ) : (
-+            <ChatTasksPreview
-+              conversationId={conversationId}
-+              tasks={tasks}
-+              className="mt-14 md:mt-12"
-+            />
-+          ))}
-+        {/* The first pinned row clears the header; chat-tasks-preview adds the
-+      native shells' safe-area shift (index.css). */}
-+        <OpenItemsPanel
-+          className={
-+            display.hasTasks && !tasksToolbarHost ? undefined : "chat-tasks-preview mt-14 md:mt-12"
-+          }
-+        />
-+        {/* Wrapper div gives us a ref to scope the SelectionPopup to the
-       conversation area without requiring Conversation to forward refs. */}
--      <div
--        ref={setConversationEl}
--        className="session-chat-transcript @container/chat relative flex min-h-0 flex-1 overflow-hidden"
--      >
--        <Conversation
--          onScroller={setScroller}
--          className={cn(
--            !isMobileViewport &&
--              (hasPinnedBanner ? "chat-scroll-composer-fade" : "chat-scroll-fade"),
--            "flex-1",
--          )}
-+        <div
-+          ref={setConversationEl}
-+          className="session-chat-transcript @container/chat relative flex min-h-0 flex-1 overflow-hidden"
-         >
--          <ConversationContent
--            scrollClassName="transcript-hide-native-scrollbar"
-+          <Conversation
-+            onScroller={setScroller}
-             className={cn(
--              "chat-conversation-content mx-auto w-full gap-4 px-4 pb-6 md:px-[clamp(0px,calc((var(--chat-column-width)+3.5rem-100cqi)*0.5),1.75rem)]",
--              hasPinnedBanner ? "pt-4" : "pt-20",
--              // In a chat pane, the panes view and the pane's strip already clear the header.
--              "in-data-chat-pane-body-host:pt-4",
--              CHAT_COLUMN_WIDTH,
-+              !isMobileViewport &&
-+                (hasPinnedBanner ? "chat-scroll-composer-fade" : "chat-scroll-fade"),
-+              "flex-1",
-             )}
-           >
--            <HistoryAutoLoader
--              scrollElement={scroller?.el ?? null}
--              rowCount={display.streamBubbles.length}
--            />
--            {empty ? (
--              sandboxLaunching || sandboxFailed ? (
--                <>
--                  {withSessionIdentity(null)}
--                  <RunnerStartingIndicator variant="hero" />
--                </>
-+            <ConversationContent
-+              scrollClassName="transcript-hide-native-scrollbar"
-+              className={cn(
-+                "chat-conversation-content mx-auto w-full gap-4 px-4 pb-6 md:px-[clamp(0px,calc((var(--chat-column-width)+3.5rem-100cqi)*0.5),1.75rem)]",
-+                hasPinnedBanner ? "pt-4" : "pt-20",
-+                // In a chat pane, the panes view and the pane's strip already clear the header.
-+                "in-data-chat-pane-body-host:pt-4",
-+                CHAT_COLUMN_WIDTH,
-+              )}
-+            >
-+              <HistoryAutoLoader
-+                scrollElement={scroller?.el ?? null}
-+                rowCount={display.streamBubbles.length}
-+              />
-+              {empty ? (
-+                sandboxLaunching || sandboxFailed ? (
-+                  <>
-+                    {withSessionIdentity(null)}
-+                    <RunnerStartingIndicator variant="hero" />
-+                  </>
-+                ) : (
-+                  withSessionIdentity(emptyState)
-+                )
-               ) : (
--                withSessionIdentity(emptyState)
--              )
--            ) : (
--              <>
--                <FactoryTicketLinksProvider sessionId={display.conversationId}>
--                  <FactoryCardPinsProvider pins={factoryPins}>
--                    <VirtualBubbleList
--                      header={
--                        <>
--                          {withSessionIdentity(null)}
--                          {/* Older pages prepend here while their request is in flight. */}
--                          {display.loadingMoreHistory && <HistoryLoadingIndicator />}
--                        </>
--                      }
--                      bubbles={display.streamBubbles}
--                      scrollEl={scroller?.el ?? null}
--                      lastAssistantIndex={lastAssistantIndex}
--                      showsWorking={display.showsWorking}
--                      sessionIdle={sessionStatus === "idle"}
--                      conversationId={display.conversationId}
--                      hasTasks={display.hasTasks}
--                      loadingMoreHistory={display.loadingMoreHistory}
--                      disableVirtualization={disableVirtualization}
--                      recoveryDisabled={readOnly}
--                      messageId={messageId}
--                      onGeometryChange={onGeometryChange}
--                    />
--                    {/* The newest reply's waiting mandate proposal and team, pinned at its end. */}
--                    <PinnedFactoryCards pins={factoryPins} />
--                  </FactoryCardPinsProvider>
--                </FactoryTicketLinksProvider>
--                {/* Pending elicitation cards, floated to the bottom of the chat
-+                <>
-+                  <FactoryTicketLinksProvider sessionId={display.conversationId}>
-+                    <FactoryCardPinsProvider pins={factoryPins}>
-+                      <VirtualBubbleList
-+                        header={
-+                          <>
-+                            {withSessionIdentity(null)}
-+                            {/* Older pages prepend here while their request is in flight. */}
-+                            {display.loadingMoreHistory && <HistoryLoadingIndicator />}
-+                          </>
-+                        }
-+                        bubbles={display.streamBubbles}
-+                        scrollEl={scroller?.el ?? null}
-+                        lastAssistantIndex={lastAssistantIndex}
-+                        showsWorking={display.showsWorking}
-+                        sessionIdle={sessionStatus === "idle"}
-+                        conversationId={display.conversationId}
-+                        hasTasks={display.hasTasks}
-+                        loadingMoreHistory={display.loadingMoreHistory}
-+                        disableVirtualization={disableVirtualization}
-+                        recoveryDisabled={readOnly}
-+                        messageId={messageId}
-+                        onGeometryChange={onGeometryChange}
-+                      />
-+                      {/* The newest reply's waiting mandate proposal and team, pinned at its end. */}
-+                      <PinnedFactoryCards pins={factoryPins} />
-+                    </FactoryCardPinsProvider>
-+                  </FactoryTicketLinksProvider>
-+                  {/* Pending elicitation cards, floated to the bottom of the chat
-                 so an outstanding question stays in view. Newest renders last,
-                 nearest the composer. Above the Working… indicator. */}
--                {display.pendingElicitations.map((item) => (
--                  <Message
--                    key={item.elicitationId}
--                    from="assistant"
--                    className="max-w-full"
--                    data-testid="bottom-elicitation"
--                    data-message-id={item.elicitationId}
--                  >
--                    <MessageContent className="w-full">
--                      {/* Pending cards render ONLY here (stripPendingElicitations
-+                  {display.pendingElicitations.map((item) => (
-+                    <Message
-+                      key={item.elicitationId}
-+                      from="assistant"
-+                      className="max-w-full"
-+                      data-testid="bottom-elicitation"
-+                      data-message-id={item.elicitationId}
-+                    >
-+                      <MessageContent className="w-full">
-+                        {/* Pending cards render ONLY here (stripPendingElicitations
-                           lifts them out of the inline stream), so gating this one
-                           callsite covers every actionable approval. */}
--                      <ElicitationCard item={item} readOnly={readOnly} />
--                    </MessageContent>
--                  </Message>
--                ))}
--                {/* Working… shimmer, lit for the whole busy turn. */}
--                <WorkingIndicatorRow
--                  key={display.conversationId ?? "landing"}
--                  show={showWorkingIndicator}
--                />
--                {/* Managed-sandbox launch status; only when Working is absent. */}
--                {!showWorkingIndicator && <RunnerStartingIndicator variant="row" />}
--                {/* MCP-server startup band (codex-native); clears once the
-+                        <ElicitationCard item={item} readOnly={readOnly} />
-+                      </MessageContent>
-+                    </Message>
-+                  ))}
-+                  {/* Working… shimmer, lit for the whole busy turn. */}
-+                  <WorkingIndicatorRow
-+                    key={display.conversationId ?? "landing"}
-+                    show={showWorkingIndicator}
-+                  />
-+                  {/* Managed-sandbox launch status; only when Working is absent. */}
-+                  {!showWorkingIndicator && <RunnerStartingIndicator variant="row" />}
-+                  {/* MCP-server startup band (codex-native); clears once the
-                 round settles (failures stay in host logs, not the chat). */}
--                <McpStartupIndicator />
--              </>
--            )}
--            {/* Frames the initially loaded turn at the top of the viewport. */}
--            <LatestTurnSpacer
--              key={display.conversationId ?? "landing"}
--              scrollElement={scroller?.el ?? null}
-+                  <McpStartupIndicator />
-+                </>
-+              )}
-+              {/* Frames the initially loaded turn at the top of the viewport. */}
-+              <LatestTurnSpacer
-+                key={display.conversationId ?? "landing"}
-+                scrollElement={scroller?.el ?? null}
-+                conversationId={display.conversationId}
-+                blockCount={display.blockCount}
-+                committedUserIds={display.committedUserIds}
-+                anchorBubbles={display.streamBubbles}
-+                hasCommittedAnchor={display.hasCommittedAnchor}
-+                topGapPx={display.hasTasks ? 16 : undefined}
-+                measureRef={spacerMeasureRef}
-+                remeasureNonce={spacerMeasureNonce}
-+              />
-+            </ConversationContent>
-+            <TranscriptPaletteCommands
-               conversationId={display.conversationId}
--              blockCount={display.blockCount}
--              committedUserIds={display.committedUserIds}
--              anchorBubbles={display.streamBubbles}
--              hasCommittedAnchor={display.hasCommittedAnchor}
--              topGapPx={display.hasTasks ? 16 : undefined}
--              measureRef={spacerMeasureRef}
--              remeasureNonce={spacerMeasureNonce}
-+              bubbles={display.streamBubbles}
-+              messageNav={nav}
-             />
--          </ConversationContent>
--          <TranscriptPaletteCommands
--            conversationId={display.conversationId}
--            bubbles={display.streamBubbles}
--            messageNav={nav}
--          />
--          <ConversationScrollButton
--            className={
--              isMobileViewport
--                ? "bottom-[calc(var(--session-composer-height,0px)+1rem)]"
--                : undefined
--            }
--          />
--        </Conversation>
--        {/* Constant-height scrollbar. Sibling of Conversation so it escapes the
-+            <ConversationScrollButton
-+              className={
-+                isMobileViewport
-+                  ? "bottom-[calc(var(--session-composer-height,0px)+1rem)]"
-+                  : undefined
-+              }
-+            />
-+          </Conversation>
-+          {/* Constant-height scrollbar. Sibling of Conversation so it escapes the
-         chat-scroll-fade mask. */}
--        <TranscriptScrollbar scroller={scroller} topInset={display.hasTasks ? 12 : undefined} />
--        {/* Hover the top edge to reveal a pill that loads all older history. */}
--        <JumpToTopButton
--          containerEl={containerEl}
--          scroller={scroller}
--          hasMoreHistory={display.hasMoreHistory}
--        />
--        {/* Too-many-tabs and sandbox-launch warnings, siblings of Conversation. */}
--        <FloatingBannerStack>
--          <StreamBudgetBanner />
--          <SandboxActionBanner />
--        </FloatingBannerStack>
--        {/* Left-edge minimap: one tick per turn. Desktop-only. */}
--        {!isMobileViewport && (
--          <TranscriptTurnRail
--            conversationId={display.conversationId}
--            bubbles={display.bubbles}
--            hideSessionMessages={hideSessionMessages}
-+          <TranscriptScrollbar scroller={scroller} topInset={display.hasTasks ? 12 : undefined} />
-+          {/* Hover the top edge to reveal a pill that loads all older history. */}
-+          <JumpToTopButton
-+            containerEl={containerEl}
-+            scroller={scroller}
-             hasMoreHistory={display.hasMoreHistory}
--            loadingMoreHistory={display.loadingMoreHistory}
--            ensureItemVisible={ensureItemVisible}
--            activeTurnId={activeTurnId}
+@@ -561,6 +569,13 @@ function TranscriptImpl({
+             className="mt-14 md:mt-12"
            />
--        )}
--      </div>
-+          {/* Too-many-tabs and sandbox-launch warnings, siblings of Conversation. */}
-+          <FloatingBannerStack>
-+            <StreamBudgetBanner />
-+            <SandboxActionBanner />
-+          </FloatingBannerStack>
-+          {/* Left-edge minimap: one tick per turn. Desktop-only. */}
-+          {!isMobileViewport && (
-+            <TranscriptTurnRail
-+              conversationId={display.conversationId}
-+              bubbles={display.bubbles}
-+              hideSessionMessages={hideSessionMessages}
-+              hasMoreHistory={display.hasMoreHistory}
-+              loadingMoreHistory={display.loadingMoreHistory}
-+              ensureItemVisible={ensureItemVisible}
-+              activeTurnId={activeTurnId}
-+            />
-+          )}
-+        </div>
-+      </ItemLabelIndexContext.Provider>
+         ))}
++      {/* The first pinned row clears the header; chat-tasks-preview adds the
++      native shells' safe-area shift (index.css). */}
++      <OpenItemsPanel
++        className={
++          display.hasTasks && !tasksToolbarHost ? undefined : "chat-tasks-preview mt-14 md:mt-12"
++        }
++      />
+       {/* Wrapper div gives us a ref to scope the SelectionPopup to the
+       conversation area without requiring Conversation to forward refs. */}
+       <div
+@@ -717,6 +732,11 @@ function TranscriptImpl({
+       </div>
      </TaskMarkersProvider>
    );
++  return (
++    <ItemLabelIndexContext.Provider value={itemLabelIndex}>
++      {transcript}
++    </ItemLabelIndexContext.Provider>
++  );
  }
+ 
+ interface TranscriptTurnRailProps {
 diff --git a/web/src/components/chat/chatBubbleParts.tsx b/web/src/components/chat/chatBubbleParts.tsx
-index 26283cca2dbf2ec693019b8618266a4c3231b320..a9896065f03e7607146541a04b61182cc7115ce2 100644
+index 94d64089e83b518c81b1e4de60b5f75d42438c9c..b79c506905460a2006113a68febd3d80b56e77d1 100644
 --- a/web/src/components/chat/chatBubbleParts.tsx
 +++ b/web/src/components/chat/chatBubbleParts.tsx
 @@ -141,6 +141,15 @@ import { FailedAttachment, PendingAttachment } from "./PendingAttachment";

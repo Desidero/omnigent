@@ -49,10 +49,10 @@ index f7870b0e11ae7c2c0ff5f23b30c29307a94c1c80..391f9759b8751717b97f0f1a7b3885ef
  **New automation** starts with **Trigger type: Schedule**. Choose **Jira**, **Slack**, **GitHub**, **Linear**, **PagerDuty**, or **Google Calendar** in the same form to set up matching-item triggers (each option shows the service's logo); gallery templates preselect their integration. Choosing a type for the first time carries over your instructions. Switching back restores that type's draft until the dialog closes, including schedule settings and custom prompt edits. Integration choices require the same server capabilities as the template gallery. Existing automations keep their current editor.
  
 diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
-index 30447126634a0bee726e85ac4f13b8babcdd9424..cfe714248de14d204dcf6bef12d741ed653de4f7 100644
+index 97d0f7c0ec171f8129b101ae2580dea55fe91c58..30c9c6616222ebcad86d16a5e7e1092dbac32026 100644
 --- a/omnigent/runner/tool_dispatch.py
 +++ b/omnigent/runner/tool_dispatch.py
-@@ -5327,6 +5327,7 @@ async def _save_server_timer(
+@@ -5361,6 +5361,7 @@ async def _save_server_timer(
          resp = await server_client.post(
              f"{_session_url(conversation_id)}/timers",
              json=body,
@@ -60,7 +60,7 @@ index 30447126634a0bee726e85ac4f13b8babcdd9424..cfe714248de14d204dcf6bef12d741ed
              timeout=30.0,
          )
          if resp.status_code < 400:
-@@ -5534,7 +5535,9 @@ async def _execute_timer_cancel(
+@@ -5568,7 +5569,9 @@ async def _execute_timer_cancel(
          return json.dumps({"timer_id": timer_id, "status": "not_found"})
      try:
          resp = await server_client.delete(
@@ -153,12 +153,12 @@ index bc140a2b1eaaec456769ff03b300201f67ddbf66..0ee8f4bbe305328aa0ccacbd0aa22cac
 +        exempt=normalize_uuid(target_id),
 +    )
 diff --git a/omnigent/server/routes/scheduled_tasks.py b/omnigent/server/routes/scheduled_tasks.py
-index 05d6d2c283b2139884b7472b0cd03a0ac81c0f01..797653b88a15d16457e0d8bf3ea4d8320c5bbaa4 100644
+index 31040a1af8b36c1ce614098ffbd9219631478af7..032a702c688b81c9162671b237a70e87b926e138 100644
 --- a/omnigent/server/routes/scheduled_tasks.py
 +++ b/omnigent/server/routes/scheduled_tasks.py
-@@ -74,7 +74,10 @@ from omnigent.server.proactive_agent import (
-     is_proactive_task,
-     reject_proactive_agent_id,
+@@ -80,7 +80,10 @@ from omnigent.server.proactive_agent import (
+ from omnigent.server.project_session_cleanup import (
+     project_fence_options,
  )
 -from omnigent.server.routes._agent_origin import require_agent_origin
 +from omnigent.server.routes._agent_origin import (
@@ -168,7 +168,7 @@ index 05d6d2c283b2139884b7472b0cd03a0ac81c0f01..797653b88a15d16457e0d8bf3ea4d832
  from omnigent.server.routes._auth_helpers import require_access_and_level, require_user
  from omnigent.server.routes._host_launch import resolve_host_owner
  from omnigent.server.routes._session_create_validation import (
-@@ -4128,6 +4131,18 @@ def create_scheduled_tasks_router(
+@@ -4145,6 +4148,18 @@ def create_scheduled_tasks_router(
              raise OmnigentError("Session not found", code=ErrorCode.NOT_FOUND)
          return (None if user_id == RESERVED_USER_LOCAL else user_id), conv
  
@@ -187,15 +187,15 @@ index 05d6d2c283b2139884b7472b0cd03a0ac81c0f01..797653b88a15d16457e0d8bf3ea4d832
      # A session remembers its running /loop in a label holding its timer's id,
      # changed by compare-and-swap, so clients arming or stopping at once, on any
      # replica, agree on which loop runs without listing timers.
-@@ -4271,6 +4286,7 @@ def create_scheduled_tasks_router(
+@@ -4288,6 +4303,7 @@ def create_scheduled_tasks_router(
              return JSONResponse(
                  {"durable": False, "reason": "a timer set in a collaborator's turn isn't saved"}
              )
 +        await asyncio.to_thread(_require_timer_source, request, user_id, conv)
          agent_id = conv.agent_id
-         interval = max(1, math.ceil(seconds))
-         fire_at = math.ceil(time.time() + seconds)
-@@ -4403,7 +4419,8 @@ def create_scheduled_tasks_router(
+         from omnigent.server.scheduled.fire import timer_route_host_id
+ 
+@@ -4427,7 +4443,8 @@ def create_scheduled_tasks_router(
          """
          if origin != "loop":
              raise OmnigentError("origin must be 'loop'", code=ErrorCode.INVALID_INPUT)
@@ -205,7 +205,7 @@ index 05d6d2c283b2139884b7472b0cd03a0ac81c0f01..797653b88a15d16457e0d8bf3ea4d832
          label = LOOP_TIMER_LABEL_KEY
          # Clear the label only while it still names the loop read, then cancel that loop;
          # an arm that moved the label meanwhile keeps its loop and the stop looks again.
-@@ -4456,6 +4473,7 @@ def create_scheduled_tasks_router(
+@@ -4480,6 +4497,7 @@ def create_scheduled_tasks_router(
          if origin not in (None, "loop"):
              raise OmnigentError("origin must be 'loop'", code=ErrorCode.INVALID_INPUT)
          user_id, conv = await _timer_session(request, session_id)
@@ -259,10 +259,10 @@ index 3def785d56d250ff4de49ed7e88347eeb1ce1170..64d81c2c5edd57afb195987f9df44c54
  
  @pytest.mark.asyncio
 diff --git a/tests/server/integration/test_scheduled_tasks_routes.py b/tests/server/integration/test_scheduled_tasks_routes.py
-index fa58707e9b2dbbf6486450fac8a481c2d51232ec..1f77f63b6c227c13f179e27e02bec577d17e639d 100644
+index fb38118aa8cd649b45a2add0747be54ffee1d8a0..8e8c80a308311a4d172b339db12cea53cbebd925 100644
 --- a/tests/server/integration/test_scheduled_tasks_routes.py
 +++ b/tests/server/integration/test_scheduled_tasks_routes.py
-@@ -10546,6 +10546,63 @@ async def test_runners_naming_no_session_change_automations_only_when_theirs_are
+@@ -10550,6 +10550,63 @@ async def test_runners_naming_no_session_change_automations_only_when_theirs_are
      assert states == ([] if allowed else ["active"])
  
  

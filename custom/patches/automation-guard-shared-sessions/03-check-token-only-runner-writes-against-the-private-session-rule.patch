@@ -21,10 +21,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
  docs/session-journal.md                       |  2 +-
- omnigent/server/routes/_agent_origin.py       | 27 +++++++++
+ omnigent/server/routes/_agent_origin.py       | 27 ++++++++
  omnigent/server/workflows.py                  | 12 ++++
- .../test_scheduled_tasks_routes.py            | 57 +++++++++++++++----
- 4 files changed, 86 insertions(+), 12 deletions(-)
+ .../test_scheduled_tasks_routes.py            | 62 +++++++++++++++----
+ 4 files changed, 89 insertions(+), 14 deletions(-)
 
 diff --git a/docs/session-journal.md b/docs/session-journal.md
 index 3191ac92c117754769397c06bb11bf5ac06036c4..31edb35b939e07b247a0ddbb0f4efc6a5e0c6148 100644
@@ -108,7 +108,7 @@ index 43659ae8f434ccf3c7704a3632f88d09a30dfe6d..66d4a773aca8573ee25f902d9555380b
  
      @router.get("/workflows", response_model=WorkflowList)
 diff --git a/tests/server/integration/test_scheduled_tasks_routes.py b/tests/server/integration/test_scheduled_tasks_routes.py
-index 1f77f63b6c227c13f179e27e02bec577d17e639d..9087d1bff2dc1162ccd0e29511a7a495af2bb506 100644
+index 8e8c80a308311a4d172b339db12cea53cbebd925..54f984dfcf39db27f2089ad1c52b3531c821afc7 100644
 --- a/tests/server/integration/test_scheduled_tasks_routes.py
 +++ b/tests/server/integration/test_scheduled_tasks_routes.py
 @@ -1944,8 +1944,9 @@ async def test_project_owner_flag_keeps_the_collaborators_unsafe_mode_refusal(
@@ -127,32 +127,37 @@ index 1f77f63b6c227c13f179e27e02bec577d17e639d..9087d1bff2dc1162ccd0e29511a7a495
      assert deleted.status_code == (403 if read_only else 200), deleted.text
      assert tasks.get(task_id) == (before_delete if read_only else None)
      if factory_on and mode_case == "safe" and caller == "role" and target in {"own", "clone"}:
--        # Updates and deletes refresh project activation under the lock.
-+        # Updates and deletes refresh project activation under the lock. Each request also
-+        # reads the project and its role once to refuse a source its sharing opens to others.
+-        # Copies pre-check admission, then lock it; updates/deletes refresh activation.
++        # Copies pre-check admission, then lock it; updates/deletes refresh activation. Each
++        # request also reads the project and its role once to refuse a source open to others.
          for reads, project_count, identity_count in (
--            (create_reads, 1, 2 if target == "clone" else 1),
+-            (create_reads, 3 if target == "clone" else 1, 2 if target == "clone" else 1),
 -            (update_reads, 2, 2),
 -            (delete_reads, 2, 2),
-+            (create_reads, 2, 3 if target == "clone" else 2),
++            (create_reads, 4 if target == "clone" else 2, 3 if target == "clone" else 2),
 +            (update_reads, 3, 3),
 +            (delete_reads, 3, 3),
          ):
              assert sum("FROM projects" in sql for sql in reads) == project_count
              assert sum("FROM project_identities" in sql for sql in reads) == identity_count
-@@ -9951,7 +9953,10 @@ async def test_role_automation_update_reuses_project_before_locked_refresh(
+@@ -9951,9 +9953,13 @@ async def test_role_automation_update_reuses_project_before_locked_refresh(
      if update_kind == "clone_prompt":
          target = created.json()["source_session_id"]
          assert conversations.get_conversation(target).labels[PROJECT_IDENTITY_LABEL_KEY] == role
--    assert sum("FROM projects" in sql for sql in create_reads) == (project_case != "unowned")
-+    # With Factory on, the source's sharing is read before the project the task is filed in.
-+    assert sum("FROM projects" in sql for sql in create_reads) == (
-+        0 if project_case == "unowned" else 1 + factory_on
-+    )
+-    # A fenced copy pre-checks admission, then locks the project before insertion.
+-    expected_create_reads = int(project_case != "unowned") + 2 * int(
+-        factory_on and update_kind == "clone_prompt"
++    # A fenced copy pre-checks admission, then locks the project before insertion. With
++    # Factory on, the source's sharing is read before the project the task is filed in.
++    owned = project_case != "unowned"
++    expected_create_reads = (
++        int(owned)
++        + int(owned and factory_on)
++        + 2 * int(factory_on and update_kind == "clone_prompt")
+     )
+     assert sum("FROM projects" in sql for sql in create_reads) == expected_create_reads
      project_reads = []
-     target_reads = []
-     target_label_keys = []
-@@ -9994,7 +9999,8 @@ async def test_role_automation_update_reuses_project_before_locked_refresh(
+@@ -9998,7 +10004,8 @@ async def test_role_automation_update_reuses_project_before_locked_refresh(
              )
      finally:
          event.remove(database, "before_cursor_execute", record_project_read)
@@ -162,7 +167,7 @@ index 1f77f63b6c227c13f179e27e02bec577d17e639d..9087d1bff2dc1162ccd0e29511a7a495
      assert updated.status_code == expected_status, updated.text
      if project_case == "same":
          assert updated.json()["project_id"] == project
-@@ -10004,9 +10010,12 @@ async def test_role_automation_update_reuses_project_before_locked_refresh(
+@@ -10008,9 +10015,12 @@ async def test_role_automation_update_reuses_project_before_locked_refresh(
          )
          assert target_reads == [False, True], target_reads
          assert all(set(AUTOMATION_SOURCE_LABEL_KEYS) <= keys for keys in target_label_keys)
@@ -178,7 +183,7 @@ index 1f77f63b6c227c13f179e27e02bec577d17e639d..9087d1bff2dc1162ccd0e29511a7a495
      assert project_reads == expected_reads, project_reads
      assert sum("FROM projects" in sql for sql in update_reads) == len(project_reads)
  
-@@ -10603,6 +10612,32 @@ async def test_agents_reach_another_sessions_timers_only_from_private_sessions(
+@@ -10607,6 +10617,32 @@ async def test_agents_reach_another_sessions_timers_only_from_private_sessions(
          assert reached.status_code == 201, reached.text
  
  
