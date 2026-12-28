@@ -330,7 +330,7 @@ describe("startSpaceBridge", () => {
     );
   });
 
-  it("reports a published revision change once and refuses later calls", async () => {
+  it("reports a published revision change once and leaves later calls to the server", async () => {
     const onRevisionChanged = vi.fn<() => void>();
     const callRpc = vi.fn<CallRpc>().mockRejectedValue(
       new SpaceApiError({
@@ -340,7 +340,8 @@ describe("startSpaceBridge", () => {
         details: { reason: "REVISION_CHANGED", published_revision: "rev-2" },
       }),
     );
-    const { port } = start({ callRpc, onRevisionChanged });
+    const openPage = vi.fn(() => true);
+    const { port } = start({ callRpc, onRevisionChanged, openPage });
 
     port.fromFrame(request("r1", "data.v1.get", { collection: "cards", id: "c1" }));
     await waitFor(() =>
@@ -351,12 +352,56 @@ describe("startSpaceBridge", () => {
     );
     port.fromFrame(request("r2", "data.v1.get", { collection: "cards", id: "c1" }));
 
-    expect(port.responseFor("r2")).toMatchObject({
-      ok: false,
-      error: { code: "REVISION_CHANGED" },
-    });
+    await waitFor(() =>
+      expect(port.responseFor("r2")).toMatchObject({
+        ok: false,
+        error: { code: "REVISION_CHANGED" },
+      }),
+    );
     expect(onRevisionChanged).toHaveBeenCalledTimes(1);
-    expect(callRpc).toHaveBeenCalledTimes(1);
+
+    // Only the server knows which collections stayed the same: what the viewer typed is saved.
+    callRpc.mockResolvedValueOnce({ id: "n1", version: "v1", value: { text: "typed" } });
+    port.fromFrame(
+      request("w1", "data.v1.create", {
+        collection: "notes",
+        value: { text: "typed" },
+        operationId: "op-1",
+      }),
+    );
+    await waitFor(() => expect(port.responseFor("w1")).toMatchObject({ ok: true }));
+
+    port.fromFrame(request("r3", "navigation.v1.openUrl", { url: "https://example.com/" }));
+    port.fromFrame(request("r4", "navigation.v1.openSession", { sessionId: "conv_1" }));
+    await waitFor(() => expect(port.responseFor("r4")).toMatchObject({ ok: true }));
+    expect(port.responseFor("r3")).toMatchObject({ ok: true });
+    expect(openPage).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops reading the viewer's sessions once a newer revision is out, but still saves", async () => {
+    const read = vi.fn(async () => []);
+    const callRpc = vi.fn<CallRpc>().mockResolvedValue({ id: "c1", version: "v1", value: {} });
+    const { port, bridge } = start({
+      callRpc,
+      context: { ...CONTEXT, capabilities: ["data.read", "data.write", "sessions.read"] },
+      pendingInput: { read, show: async () => ({ token: "t" }) },
+    });
+    port.fromFrame(request("s1", "sessions.v1.pendingInput", { subscribe: true }));
+    await waitFor(() => expect(port.responseFor("s1")).toMatchObject({ ok: true }));
+    const events = () =>
+      port.posted.filter((m) => (m as { event?: string }).event === "sessions.pendingInput");
+
+    bridge.setSuperseded();
+    bridge.setPendingInput([{ sessionId: "s", kind: "question", since: 1, count: 1 } as never]);
+    expect(events()).toHaveLength(0);
+    port.fromFrame(request("s2", "sessions.v1.pendingInput", {}));
+    expect(port.responseFor("s2")).toMatchObject({ error: { code: "REVISION_CHANGED" } });
+    expect(read).toHaveBeenCalledTimes(1);
+
+    port.fromFrame(
+      request("w1", "data.v1.create", { collection: "cards", value: {}, operationId: "op-1" }),
+    );
+    await waitFor(() => expect(port.responseFor("w1")).toMatchObject({ ok: true }));
   });
 
   it("passes through a server error code it does not know instead of mapping the status", async () => {
