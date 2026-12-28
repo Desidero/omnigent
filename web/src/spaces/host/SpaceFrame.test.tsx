@@ -547,6 +547,61 @@ describe("SpaceFrame", () => {
     expect(FakeMessageChannel.created.at(-1)?.port1).toBe(port);
   });
 
+  it.each([
+    {
+      outcome: "work",
+      status: 200,
+      answer: { result: { id: "c1", version: "v1", value: {} }, published_revision: "rev-2" },
+      expected: { ok: true },
+    },
+    {
+      outcome: "fail for a reason of their own",
+      status: 403,
+      answer: {
+        error: { code: "PERMISSION_DENIED", message: "No", details: { newer_revision: "rev-2" } },
+      },
+      expected: { ok: false, error: expect.objectContaining({ code: "PERMISSION_DENIED" }) },
+    },
+  ])("tells the page around it once that a newer revision is out, when its calls $outcome", async ({
+    status,
+    answer,
+    expected,
+  }) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify(answer), {
+            status,
+            headers: { "Content-Type": "application/json" },
+          }),
+      ),
+    );
+    const onRevisionChanged = vi.fn();
+    const view = render(
+      <MemoryRouter>
+        <SpaceFrame app={APP} content={CONTENT} onRevisionChanged={onRevisionChanged} />
+      </MemoryRouter>,
+    );
+    const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+    const frameWindow = frame.contentWindow as Window;
+    vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+    greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+    const port = FakeMessageChannel.created.at(-1)?.port1 as FakeMessageChannel["port1"];
+    const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+    for (const id of ["r1", "r2"]) {
+      const params = { collection: "cards", id: "c1" };
+      const data = { v: 1, kind: "request", id, method: "data.v1.get", params, deadlineMs: 5_000 };
+      act(() => onMessage(new MessageEvent("message", { data })));
+      await waitFor(() =>
+        expect(port.postMessage.mock.calls.map(([message]) => message)).toContainEqual(
+          expect.objectContaining({ kind: "response", id, ...expected }),
+        ),
+      );
+    }
+    expect(onRevisionChanged).toHaveBeenCalledTimes(1);
+  });
+
   describe("watch cache hand-off", () => {
     const frameContext: SpaceWatchCacheContext = {
       origin: window.location.origin,

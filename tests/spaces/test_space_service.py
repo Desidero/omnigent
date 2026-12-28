@@ -173,6 +173,71 @@ def test_revision_publication_preserves_data_and_requires_latest_publication_ver
         service.publish(app["id"], {"revision_id": competing["id"], "if_version": app["version"]})
 
 
+def test_a_replaced_page_keeps_saving_to_collections_the_new_revision_left_as_they_were(
+    spaces: Fixture,
+) -> None:
+    service = spaces.service()
+    app = publish_board(service)
+    unique = {"name": "one_title", "kind": "unique", "collection": "cards", "fields": ["title"]}
+
+    def publish(current: dict, **changes: object) -> dict:
+        body = {
+            "html": "<main>Synthetic new look</main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read", "data.write"],
+            "collections": {**CARDS, "drafts": {"type": "object"}},
+            **changes,
+        }
+        revision = service.create_revision(app["id"], body)
+        return service.publish(
+            app["id"], {"revision_id": revision["id"], "if_version": current["version"]}
+        )
+
+    def page(shown: dict, method: str, **params: object) -> object:
+        """The call the page of *shown*, the space as it was then, makes."""
+        body = {**params, "collection": "cards"}
+        revision_id = shown["published_revision"]
+        return service.rpc_answer(app["id"], revision_id, f"data.v1.{method}", body)["result"]
+
+    newer = publish(app)
+    # The page that was open before still saves what its viewer typed, and learns of the new one.
+    typed = page(app, "create", id="c1", value={"title": "Typed"}, operation_id="op-1")
+    assert page(newer, "get", id="c1") == typed
+    answer = service.rpc_answer(
+        app["id"], app["published_revision"], "data.v1.list", {"collection": "cards"}
+    )
+    assert answer["published_revision"] == newer["published_revision"]
+    current = service.rpc_answer(
+        app["id"], newer["published_revision"], "data.v1.list", {"collection": "cards"}
+    )
+    assert current == {"result": answer["result"]}
+    assert "cursor" in page(app, "changes")
+
+    # The published revision's approvals and rules hold for every page.
+    read_only = publish(newer, capabilities=["data.read"])
+    assert page(app, "get", id="c1") == typed
+    with pytest.raises(SpaceError) as denied:
+        page(app, "create", id="c2", value={"title": "No"}, operation_id="op-2")
+    assert denied.value.code == "PERMISSION_DENIED"
+    ruled = publish(read_only, constraints=[unique])
+    with pytest.raises(ConstraintViolation):
+        page(app, "create", id="c3", value={"title": "Typed"}, operation_id="op-3")
+    # What the new rule allows is saved: the page isn't refused because a rule was added.
+    page(app, "create", id="c4", value={"title": "Other"}, operation_id="op-4")
+
+    # Only a collection the published revision no longer has is refused.
+    dropped = publish(ruled, collections={"notes": {"type": "object"}})
+    with pytest.raises(Conflict) as gone:
+        page(app, "get", id="c1")
+    assert gone.value.details == {  # type: ignore[attr-defined]
+        "reason": "REVISION_CHANGED",
+        "published_revision": dropped["published_revision"],
+    }
+    # A caller that is no page, such as the update socket, keeps to the published revision.
+    with pytest.raises(Conflict):
+        rpc(service, ruled, "get", id="c1")
+
+
 def test_publishing_a_new_revision_of_a_live_space_without_its_version_says_so(
     spaces: Fixture,
 ) -> None:
