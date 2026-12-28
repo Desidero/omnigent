@@ -28,6 +28,7 @@ import {
   openSpaceSession,
   quoteInSpaceSession,
   requestSpaceAction,
+  spaceActionMessage,
   spaceSelectionQuote,
   mayHaveBeenDelivered,
 } from "./spaceSession";
@@ -1155,6 +1156,14 @@ describe("space session", () => {
     });
   });
 
+  it("leaves the version out once a session has taken the action up", () => {
+    const entry = { id: "act1", version: "v2", action: "run_card", params: {} };
+    expect(spaceActionMessage({ ...entry, state: "queued" })).toContain('"version":"v2"');
+    expect(spaceActionMessage({ ...entry, state: "done" })).toBe(
+      'Space action\n{"action_id":"act1","action":"run_card","params":{}}',
+    );
+  });
+
   it("queues the action and posts it to the viewer's space session, without opening the pane", async () => {
     server.use(
       rest.post(`${API}/app-1/actions`, (_req, res, ctx) => res(ctx.status(201), ctx.json(ENTRY))),
@@ -1182,7 +1191,7 @@ describe("space session", () => {
     expect(receipt).toEqual({ actionId: "act1", delivery: "sent" });
     expect(sendUserMessage).toHaveBeenCalledWith(
       "s_1",
-      'Space action\n{"action_id":"act1","action":"run_card","params":{"cardId":"c1"}}',
+      'Space action\n{"action_id":"act1","version":"v1","action":"run_card","params":{"cardId":"c1"}}',
     );
     // The session works without the viewer leaving the space.
     expect(navigate).not.toHaveBeenCalled();
@@ -1235,7 +1244,7 @@ describe("space session", () => {
     const prompt = link.searchParams.get("prompt") ?? "";
     expect(
       prompt.endsWith(
-        'Space action\n{"action_id":"act1","action":"run_card","params":{"cardId":"c1"}}',
+        'Space action\n{"action_id":"act1","version":"v1","action":"run_card","params":{"cardId":"c1"}}',
       ),
     ).toBe(true);
   });
@@ -1458,7 +1467,7 @@ describe("space session", () => {
     expect(prompt.split("\n\n")[0].length).toBeLessThan(400);
     expect(
       prompt.endsWith(
-        'Space action\n{"action_id":"act1","action":"run_card","params":{"cardId":"c1"}}',
+        'Space action\n{"action_id":"act1","version":"v1","action":"run_card","params":{"cardId":"c1"}}',
       ),
     ).toBe(true);
 
