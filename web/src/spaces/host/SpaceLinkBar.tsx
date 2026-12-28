@@ -33,19 +33,24 @@ function staysInAndroidApp(url: URL): boolean {
  * A link a space asked for that Omnigent couldn't open on its own, for the viewer to tap. It says
  * where the link goes, since the space chose it. Key it by `href`, so each link starts afresh.
  *
+ * `inAppPath` is set for a page of this app: Open shows it here, through `onOpenInApp`.
  * `takeFocus` is for a link the viewer just clicked: one that comes unasked leaves focus alone.
  */
 export function SpaceLinkBar({
   href,
+  inAppPath = null,
+  onOpenInApp,
   takeFocus = true,
   onClose,
 }: {
   href: string;
+  inAppPath?: string | null;
+  onOpenInApp?: (path: string) => void;
   takeFocus?: boolean;
   onClose: () => void;
 }) {
   const url = new URL(href);
-  const copyOnly = staysInAndroidApp(url);
+  const copyOnly = inAppPath === null && staysInAndroidApp(url);
 
   // The bar comes before the space, so Tab from the space would miss it.
   const openRef = useRef<HTMLAnchorElement>(null);
@@ -98,7 +103,13 @@ export function SpaceLinkBar({
               target="_blank"
               rel="noopener noreferrer"
               aria-label={`Open ${url.host}`}
-              onClick={() => {
+              onClick={(event) => {
+                if (inAppPath !== null && onOpenInApp) {
+                  event.preventDefault();
+                  onClose();
+                  onOpenInApp(inAppPath);
+                  return;
+                }
                 tappedRef.current = true;
               }}
             >

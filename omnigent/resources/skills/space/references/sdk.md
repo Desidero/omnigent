@@ -493,7 +493,8 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   `openUrl(url)` opens any external `https:` URL (without embedded credentials) in a new browser tab with
   `noopener,noreferrer`; non-`https:` schemes and relative URLs are refused. In the phone apps, in a browser
   that blocks the new tab, and when Omnigent can't tell that the viewer clicked, it shows the address above the space
-  with **Open** and **Copy address** instead (in the Android app, for its own server's addresses, only **Copy address**), for the viewer to tap. The call resolves in all these cases, so it doesn't tell the page whether the link opened; add no
+  with **Open** and **Copy address** instead (in the Android app, for its own server's addresses, only **Copy address**), for the viewer to tap. In the phone and desktop apps, the address of a space on the
+  same server (`https://<server>/space/<id>`) opens in the app, as `page` does. The call resolves in all these cases, so it doesn't tell the page whether the link opened; add no
   fallback of your own.
 - **Errors.** `error.code` is one of `SpaceWireErrorCode`: `CONFLICT`, `NOT_FOUND`, `PERMISSION_DENIED`,
   `INVALID_ARGUMENT`, `UNSUPPORTED`, `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `REVISION_CHANGED` and others. Treat an

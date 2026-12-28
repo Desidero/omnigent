@@ -29,7 +29,7 @@ import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { cn } from "@/lib/utils";
 import { withBasePath } from "@/lib/basePath";
 import { getOmnigentSpaceFrame, getThemeRoots } from "@/lib/host";
-import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
+import { isAndroidShell, isElectronShell, isIOSShell } from "@/lib/nativeBridge";
 import { openLinkAfterClick } from "@/lib/openLinkInApp";
 import { UI_FONT_SIZE_MOBILE_QUERY } from "@/lib/uiFontPreferences";
 import { collectInboxItems, type InboxItem } from "@/lib/inbox";
@@ -92,6 +92,7 @@ import type { SpaceGestureGate } from "./spaceGestureGate";
 import { createSpaceGestureGate } from "./spaceGestureGate";
 import { SpaceActionBar } from "./SpaceActionBar";
 import { SpaceLinkBar } from "./SpaceLinkBar";
+import { sameServerSpacePath } from "../ui/spaceNavigation";
 import {
   spaceSessionStarting,
   onSpaceSessionStarting,
@@ -242,6 +243,15 @@ const SPACE_RELAY_SCRIPT = `(function () {
     }
   });
 })();`;
+
+/**
+ * The app path of a link to a space on this server, in the apps, whose new windows go to the system
+ * browser. Null for any other link, and in a browser, which opens a space in a tab of its own.
+ */
+function inAppSpacePath(href: string, rebasePath: (path: string) => string): string | null {
+  if (!isIOSShell() && !isAndroidShell() && !isElectronShell()) return null;
+  return sameServerSpacePath(href, rebasePath);
+}
 
 function escapeAttribute(value: string): string {
   return value
@@ -818,9 +828,12 @@ export function SpaceFrame({
             ...(request.schedule ? { schedule: request.schedule } : {}),
           });
           return true;
-        case "openUrl":
-          openTab(request.url);
+        case "openUrl": {
+          const inAppPath = inAppSpacePath(request.url, navigationRef.current.rebasePath);
+          if (inAppPath) navigationRef.current.navigate(inAppPath);
+          else openTab(request.url);
           return true;
+        }
         case "openSession":
           if (request.display === "panel") {
             // The session opens with this space in its side panel, linked there first (the
@@ -1857,6 +1870,8 @@ export function SpaceFrame({
             <SpaceLinkBar
               key={tapBar.href}
               href={tapBar.href}
+              inAppPath={inAppSpacePath(tapBar.href, rebasePath)}
+              onOpenInApp={goTo}
               takeFocus={tapBar.clicked}
               onClose={() => answerTapBar(tapBar)}
             />
