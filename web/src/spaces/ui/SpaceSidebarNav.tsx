@@ -110,6 +110,14 @@ export function useFullScreenSpaceId(): string | null {
   return inRail ?? (newSessionMaximized ? startId : null);
 }
 
+/** Tells whether a space is the one on screen: its own page, or filling a session's. */
+export function useIsCurrentSpace(): (spaceId: string) => boolean {
+  const { pathname } = useLocation();
+  const rebasePath = useRebasePath();
+  const fullScreenId = useFullScreenSpaceId();
+  return (spaceId) => rebasePath(spaceBoardPath(spaceId)) === pathname || fullScreenId === spaceId;
+}
+
 /**
  * The state of a pinned space's session, at the end of its row where a session's row has its
  * own: working, waiting for an answer, failed, or with messages the viewer hasn't seen.
@@ -390,6 +398,7 @@ export function SpaceSidebarNav({
   const { pathname, search } = useLocation();
   const rebasePath = useRebasePath();
   const fullScreenId = useFullScreenSpaceId();
+  const isCurrent = useIsCurrentSpace();
   useLinkedSpacesSync();
   // The session whose chat is on screen: not one a space covers, where new messages go unseen.
   const routeSessionId = sessionIdFromPath(pathname, rebasePath("/c/"));
@@ -410,8 +419,6 @@ export function SpaceSidebarNav({
   const { open: openInPlace, openingId } = useOpenSpaceInPlace();
   if (!enabled || hidden) return null;
   const pinned = shelf.data?.pinned ?? [];
-  const isCurrent = (pinId: string) =>
-    rebasePath(spaceBoardPath(pinId)) === pathname || fullScreenId === pinId;
   const current = pinned.find((pin) => isCurrent(pin.id)) ?? null;
   const spaceCurrent = (active || fullScreenId !== null) && current === null;
   const rowProps = { isCurrent, openSessionId, onNavigate, openInPlace, openingId };
