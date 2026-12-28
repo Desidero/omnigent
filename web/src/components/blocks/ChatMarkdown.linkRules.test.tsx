@@ -2,6 +2,7 @@
 // file links have taken theirs, and text in links, code and
 // code blocks is never rewritten.
 
+import { noteSpaceFrameOnScreen, takeSpaceItem } from "@/spaces/host/spaceItemLinks";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
@@ -17,6 +18,7 @@ import {
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 
+const SPACE_ID = "0ded7cd7b17f4bebbc64d1655069f938";
 const JIRA: LinkRule = {
   name: "Jira",
   kind: "url",
@@ -274,6 +276,28 @@ describe("chat link rules", () => {
     expect(link.getAttribute("href")).toBe("/c/abc123def?message=resp_9");
     fireEvent.click(link);
     expect(screen.getByTestId("location").textContent).toBe("/c/abc123def?message=resp_9");
+  });
+
+  it.each([
+    [`See space:${SPACE_ID}/N7 for context.`, `space:${SPACE_ID}/N7`, "?item=n7"],
+    [`See [N7](space:${SPACE_ID}/n7).`, "N7", "?item=n7"],
+    [`See [the list](space:${SPACE_ID}).`, "the list", ""],
+  ])("opens a space reference in the app: %s", async (markdown, text, query) => {
+    renderMarkdown(markdown, [SESSION_RULE]);
+    const link = await screen.findByText(text, { selector: "a" });
+    expect(link.getAttribute("href")).toBe(`${window.location.origin}/space/${SPACE_ID}${query}`);
+    fireEvent.click(link);
+    expect(screen.getByTestId("location").textContent).toBe(`/space/${SPACE_ID}${query}`);
+  });
+
+  it("opens a space reference's item without leaving the page when the space is on screen", async () => {
+    const leave = noteSpaceFrameOnScreen(SPACE_ID);
+    renderMarkdown(`See [N7](space:${SPACE_ID}/n7).`, [SESSION_RULE]);
+    const before = screen.getByTestId("location").textContent;
+    fireEvent.click(await screen.findByText("N7", { selector: "a" }));
+    expect(screen.getByTestId("location").textContent).toBe(before);
+    expect(takeSpaceItem(SPACE_ID)).toBe("n7");
+    leave();
   });
 
   it("keeps a hand-written session href as text where no rules apply", async () => {

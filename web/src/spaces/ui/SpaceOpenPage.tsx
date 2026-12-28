@@ -17,6 +17,7 @@ import {
   spaceOpensFullScreen,
   withSpaceFullScreen,
 } from "@/lib/spaceRailTabs";
+import { SPACE_ITEM_PARAM, parseSpaceItem, requestSpaceItem } from "@/spaces/host/spaceItemLinks";
 import { startSpaceOpen } from "./openSpace";
 import { onSpaceOpenStart } from "./useOpenSpaceInPlace";
 import { SpaceUnavailable } from "./SpaceUnavailable";
@@ -66,6 +67,21 @@ export function SpaceOpenPage() {
   );
   loadedRowsRef.current = loadedRows;
 
+  // The item the link names waits for the space's frame; a link without one drops an older wait.
+  const item = parseSpaceItem(new URLSearchParams(location.search).get(SPACE_ITEM_PARAM));
+  const openedRef = useRef(false);
+  useEffect(() => {
+    openedRef.current = false;
+    requestSpaceItem(spaceId, item);
+  }, [spaceId, item, location.key]);
+  // Left before the space opened: the link was given up.
+  useEffect(
+    () => () => {
+      if (!openedRef.current) requestSpaceItem(spaceId, null);
+    },
+    [spaceId],
+  );
+
   const data = space.data;
   const error = space.isError ? space.error : openError;
   const failed = error !== undefined;
@@ -93,7 +109,9 @@ export function SpaceOpenPage() {
     const { atKnownSession, done } = startSpaceOpen(
       data,
       (url) => {
-        if (!cancelled && !superseded()) go(url);
+        if (cancelled || superseded()) return;
+        openedRef.current = true;
+        go(url);
       },
       {
         fullScreen,

@@ -102,6 +102,7 @@ are three kinds:
 | `url` | The rule's `pattern` | The rule's `url` template, filled from the match |
 | `git` | `issue #123`, `PR #123`, the provider's `!123` and `owner/repo#123` (not a bare `#123`) | The issue or pull request on the host, in sessions whose repository is there (see [Git references](#git-references)) |
 | `session` | `session:<session id>` and `session:<session id>/<message id>` | That Omnigent session, scrolled to the message |
+| `session` | `space:<space id>` and `space:<space id>/<record id>`, also as a Markdown link's address: `[N7](space:<space id>/n7)` | That space, at the record when its page supports it |
 
 The `git` and `session` kinds take no `pattern` or `url`. A `git` rule's
 `provider` is `github`, `gitlab` or `azure_devops`, and its `host` is a bare

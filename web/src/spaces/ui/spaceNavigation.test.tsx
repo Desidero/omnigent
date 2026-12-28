@@ -100,6 +100,24 @@ describe("the space page a chat link opens on this server", () => {
     expect(sameServerSpacePath(href, (path) => path)).toBeNull();
   });
 
+  it("keeps the item a link names, in the page's own and an embedding host's links", () => {
+    const own = (path: string) => path;
+    expect(sameServerSpacePath(`${origin}/space/space_1?item=N7`, own)).toBe(
+      "/space/space_1?item=n7",
+    );
+    expect(sameServerSpacePath(`${origin}/space/space_1?item=n7&sidebar=open`, own)).toBeNull();
+    expect(sameServerSpacePath(`${origin}/space/space_1?item=..%2Fx`, own)).toBeNull();
+    setOmnigentHostConfig({
+      transformShareLink: (path) => `https://host.example.com/embed#${path}`,
+    });
+    expect(
+      sameServerSpacePath(
+        "https://host.example.com/embed#/omnigent/space/space_1?item=n7",
+        mounted,
+      ),
+    ).toBe("/space/space_1?item=n7");
+  });
+
   it("reads a link under the deployment base path, not one beside it", () => {
     window.__OMNIGENT_BASE_PATH__ = "/proxy/6767";
     expect(sameServerSpacePath(`${origin}/proxy/6767/space/space_1`, (path) => path)).toBe(

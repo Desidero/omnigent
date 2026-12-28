@@ -17,6 +17,7 @@ import { useLocation, useNavigate } from "@/lib/routing";
 import { spaceOpensFullScreen, withSpaceFullScreen } from "@/lib/spaceRailTabs";
 import type { Space } from "@/spaces/api/spaceApi";
 import { spaceBoardPath } from "@/spaces/host/spacePages";
+import { requestSpaceItem } from "@/spaces/host/spaceItemLinks";
 import { startSpaceOpen } from "./openSpace";
 import { IN_APP_SPACE_OPEN, appPathFromUrl } from "./spaceNavigation";
 import { ensureSpace } from "./spaceQueries";
@@ -105,6 +106,7 @@ export function useOpenSpaceInPlace(): {
     (spaceOrId: Space | string) => {
       const spaceId = typeof spaceOrId === "string" ? spaceOrId : spaceOrId.id;
       const token = ++latestOpen;
+      requestSpaceItem(spaceId, null);
       for (const listener of startListeners) listener();
       // On a phone a space always fills the screen, so its own page's opening screen is where
       // it renders; the menu closes as the open starts, and a row's spinner would go unseen.

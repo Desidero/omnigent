@@ -193,6 +193,8 @@ export interface SpaceBridge {
    * still go through, as they do for a frame on a surface that is not showing it.
    */
   setHidden: (hidden: boolean) => void;
+  /** Asks the page to open the item a link named; a page that connects its listener later still gets it. */
+  openItem: (item: string) => void;
   /**
    * Whether the frame is parked, kept running off screen by the frame cache. While it is, any call
    * the frame makes is refused: a parked space reads and writes nothing.
@@ -1395,6 +1397,15 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         kind: "event",
         event: "ui.visibility",
         hidden,
+      });
+    },
+    openItem: (item) => {
+      if (closed) return;
+      port.postMessage({
+        v: SPACE_PROTOCOL_VERSION,
+        kind: "event",
+        event: "navigation.openItem",
+        item,
       });
     },
     setParked: (parked) => {
