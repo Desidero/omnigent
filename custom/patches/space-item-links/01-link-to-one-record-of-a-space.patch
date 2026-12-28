@@ -1,0 +1,983 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Mon, 28 Dec 2026 22:28:11 +0000
+Subject: [PATCH] feat(spaces): link to one record of a space
+
+A link could only open a space, so pointing someone at one item meant naming it and
+letting them look for it. `/space/<id>?item=<record id>` now opens the space at that
+record, in place when the space is already on screen, and `space:<id>/<record id>`
+does the same in chat, as text or as a Markdown link's address. The page hears of it
+through `client.navigation.onOpenItem`; a page that doesn't listen just opens.
+
+The item waits, for at most a minute, for a page of that space on screen. A link
+opens in place only when there is one; otherwise it opens the space.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ docs/chat-link-rules.md                       |  1 +
+ feature-map/sessions.md                       |  3 +
+ .../resources/skills/space/references/sdk.md  |  6 ++
+ omnigent/spaces/service.py                    |  3 +-
+ .../blocks/ChatMarkdown.linkRules.test.tsx    | 24 +++++++
+ web/src/components/blocks/ChatMarkdown.tsx    | 22 +++++-
+ web/src/lib/linkRules.ts                      | 37 ++++++++++
+ web/src/spaces/host/SpaceFrame.test.tsx       | 26 +++++++
+ web/src/spaces/host/SpaceFrame.tsx            | 29 +++++++-
+ web/src/spaces/host/spaceBridge.ts            | 11 +++
+ web/src/spaces/host/spaceItemLinks.test.ts    | 60 ++++++++++++++++
+ web/src/spaces/host/spaceItemLinks.ts         | 68 +++++++++++++++++++
+ web/src/spaces/host/spacePages.ts             |  8 ++-
+ .../sdk/omnigentSdkRuntimeSource.test.ts      | 14 ++++
+ .../spaces/sdk/omnigentSdkRuntimeSource.ts    | 37 ++++++++++
+ web/src/spaces/sdk/omnigentSdkTypes.ts        |  6 ++
+ web/src/spaces/sdk/spaceProtocol.ts           |  9 +++
+ web/src/spaces/ui/SpaceOpenPage.test.tsx      | 24 +++++++
+ web/src/spaces/ui/SpaceOpenPage.tsx           | 20 +++++-
+ web/src/spaces/ui/spaceNavigation.test.tsx    | 18 +++++
+ web/src/spaces/ui/spaceNavigation.ts          | 25 +++++--
+ web/src/spaces/ui/spaceReference.ts           | 19 ++++++
+ web/src/spaces/ui/useOpenSpaceInPlace.ts      |  2 +
+ 23 files changed, 457 insertions(+), 15 deletions(-)
+ create mode 100644 web/src/spaces/host/spaceItemLinks.test.ts
+ create mode 100644 web/src/spaces/host/spaceItemLinks.ts
+ create mode 100644 web/src/spaces/ui/spaceReference.ts
+
+diff --git a/docs/chat-link-rules.md b/docs/chat-link-rules.md
+index 80b8f7d1d3f9076d72c644d9bc2a1a23388b0f23..daa54ef5d9b724d70d1ba42225849410a10be4dd 100644
+--- a/docs/chat-link-rules.md
++++ b/docs/chat-link-rules.md
+@@ -102,6 +102,7 @@ are three kinds:
+ | `url` | The rule's `pattern` | The rule's `url` template, filled from the match |
+ | `git` | `issue #123`, `PR #123`, the provider's `!123` and `owner/repo#123` (not a bare `#123`) | The issue or pull request on the host, in sessions whose repository is there (see [Git references](#git-references)) |
+ | `session` | `session:<session id>` and `session:<session id>/<message id>` | That Omnigent session, scrolled to the message |
++| `session` | `space:<space id>` and `space:<space id>/<record id>`, also as a Markdown link's address: `[N7](space:<space id>/n7)` | That space, at the record when its page supports it |
+ 
+ The `git` and `session` kinds take no `pattern` or `url`. A `git` rule's
+ `provider` is `github`, `gitlab` or `azure_devops`, and its `host` is a bare
+diff --git a/feature-map/sessions.md b/feature-map/sessions.md
+index 057bf8199924f9130221fb7d7ac943b335bc899e..728a009ccdb940bcfce07fbe49b0c40ab603552e 100644
+--- a/feature-map/sessions.md
++++ b/feature-map/sessions.md
+@@ -1048,6 +1048,9 @@ in `tests/server/routes/test_spaces_owner_cache.py` and
+ `web/src/spaces/host/spacePushSocket.test.ts` drive each close code without a
+ browser.
+ 
++- A link can name one record of a space: `/space/<id>?item=<record id>`, or `space:<id>/<record id>` in a chat
++  message. It opens the space at that record when the space's page supports it, in place when the space is
++  already on screen.
+ - Factory Lead or role chat header → **View board** opens the project's board.
+   It is icon-only on phones; ordinary chats do not show it.
+ - For an opted-in Factory project on a ticket-capable server, open
+diff --git a/omnigent/resources/skills/space/references/sdk.md b/omnigent/resources/skills/space/references/sdk.md
+index ce11e0e9716438e694d2cfa3a241b92b63423534..a6dd8f906e621286948d26f23efd5bd3e0a8ee30 100644
+--- a/omnigent/resources/skills/space/references/sdk.md
++++ b/omnigent/resources/skills/space/references/sdk.md
+@@ -192,6 +192,7 @@ export interface OmnigentNavigation {
+     options?: OmnigentCallOptions,
+   ) => Promise<{ opened: true }>;
+   openUrl: (url: string, options?: OmnigentCallOptions) => Promise<{ opened: true }>;
++  onOpenItem: (listener: (id: string) => void) => () => void;
+ }
+ ```
+ ### Actions
+@@ -496,6 +497,11 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
+   with **Open** and **Copy address** instead (in the Android app, for its own server's addresses, only **Copy address**), for the viewer to tap. In the phone and desktop apps, the address of a space on the
+   same server (`https://<server>/space/<id>`) opens in the app, as `page` does. The call resolves in all these cases, so it doesn't tell the page whether the link opened; add no
+   fallback of your own.
++- **Links to one record.** `https://<server>/space/<id>?item=<record id>`, or `[N7](space:<id>/n7)` in chat, opens the
++  space at that record. The page does the showing: `client.navigation.onOpenItem?.((id) => { ... })` calls the listener
++  with the record's ID, once for the link that opened the page and again for each link while it is open. The collection
++  is not named. The records may still be loading, so keep the ID and show the record once it is there; say so when it
++  does not exist. Without a listener the link just opens the space.
+ - **Errors.** `error.code` is one of `SpaceWireErrorCode`: `CONFLICT`, `NOT_FOUND`, `PERMISSION_DENIED`,
+   `INVALID_ARGUMENT`, `UNSUPPORTED`, `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `REVISION_CHANGED` and others. Treat an
+   unknown code as a generic failure. `REVISION_CHANGED` means a new version was published: reload the page. Keep
+diff --git a/omnigent/spaces/service.py b/omnigent/spaces/service.py
+index cd1e8ce0b620c7480ab4beb0ec19341018968dd9..ea4d3c74980cd6f873522d85afa96df51016b0d3 100644
+--- a/omnigent/spaces/service.py
++++ b/omnigent/spaces/service.py
+@@ -200,7 +200,8 @@ MAX_PROGRESS_IDS = 20
+ # What ``describe`` tells an agent to do next; the ``space`` skill has the details.
+ _NEXT_STEPS = (
+     "Load the space skill and follow it: it says how to handle 'Space action' messages, "
+-    "read and change records with sys_space_records, and change or publish this space."
++    "read and change records with sys_space_records, and change or publish this space. "
++    "To link a record in chat, write [its name](space:<space id>/<record id>)."
+ )
+ _NEXT_STEPS_UNPUBLISHED = (
+     "Nothing is published yet. Load the space skill and follow it to build this space: "
+diff --git a/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx b/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
+index 027a2490d7b0566e986aab3feb6c8868b3d20706..c7eab23a352e4e9a3e1f923ef6f41da15c454439 100644
+--- a/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
++++ b/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
+@@ -2,6 +2,7 @@
+ // file links have taken theirs, and text in links, code and
+ // code blocks is never rewritten.
+ 
++import { noteSpaceFrameOnScreen, takeSpaceItem } from "@/spaces/host/spaceItemLinks";
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+ import { MemoryRouter, useLocation } from "react-router-dom";
+@@ -17,6 +18,7 @@ import {
+ import { FileViewerContext } from "@/shell/FileViewerContext";
+ import { FilePathAwareMessageResponse } from "./ChatMarkdown";
+ 
++const SPACE_ID = "0ded7cd7b17f4bebbc64d1655069f938";
+ const JIRA: LinkRule = {
+   name: "Jira",
+   kind: "url",
+@@ -276,6 +278,28 @@ describe("chat link rules", () => {
+     expect(screen.getByTestId("location").textContent).toBe("/c/abc123def?message=resp_9");
+   });
+ 
++  it.each([
++    [`See space:${SPACE_ID}/N7 for context.`, `space:${SPACE_ID}/N7`, "?item=n7"],
++    [`See [N7](space:${SPACE_ID}/n7).`, "N7", "?item=n7"],
++    [`See [the list](space:${SPACE_ID}).`, "the list", ""],
++  ])("opens a space reference in the app: %s", async (markdown, text, query) => {
++    renderMarkdown(markdown, [SESSION_RULE]);
++    const link = await screen.findByText(text, { selector: "a" });
++    expect(link.getAttribute("href")).toBe(`${window.location.origin}/space/${SPACE_ID}${query}`);
++    fireEvent.click(link);
++    expect(screen.getByTestId("location").textContent).toBe(`/space/${SPACE_ID}${query}`);
++  });
++
++  it("opens a space reference's item without leaving the page when the space is on screen", async () => {
++    const leave = noteSpaceFrameOnScreen(SPACE_ID);
++    renderMarkdown(`See [N7](space:${SPACE_ID}/n7).`, [SESSION_RULE]);
++    const before = screen.getByTestId("location").textContent;
++    fireEvent.click(await screen.findByText("N7", { selector: "a" }));
++    expect(screen.getByTestId("location").textContent).toBe(before);
++    expect(takeSpaceItem(SPACE_ID)).toBe("n7");
++    leave();
++  });
++
+   it("keeps a hand-written session href as text where no rules apply", async () => {
+     const { container } = render(
+       <MemoryRouter>
+diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
+index a7d225b5de268b8439a679e7ebaf63b66e41b1b2..c4167a0afd1a98517a2b07fa0008b7ba371e5e43 100644
+--- a/web/src/components/blocks/ChatMarkdown.tsx
++++ b/web/src/components/blocks/ChatMarkdown.tsx
+@@ -69,6 +69,8 @@ import { absoluteWorkspacePath } from "@/lib/composerContext";
+ import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
+ import { IN_APP_SPACE_OPEN, sameServerSpacePath } from "@/spaces/ui/spaceNavigation";
+ import { isPlainSpaceClick } from "@/spaces/ui/useOpenSpaceInPlace";
++import { openItemInShownSpace } from "@/spaces/host/spaceItemLinks";
++import { spaceReferenceTarget } from "@/spaces/ui/spaceReference";
+ import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
+ import {
+   isPinned,
+@@ -83,6 +85,7 @@ import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
+ import {
+   LinkRuleMatchersContext,
+   SESSION_REFERENCE_HREF_PREFIX,
++  SPACE_REFERENCE_HREF_PREFIX,
+   useLinkRulesKey,
+   parseSessionReference,
+   remarkLinkRules,
+@@ -454,7 +457,8 @@ function ServerSpaceLink({
+         onClick?.(event);
+         if (isPlainSpaceClick(event)) {
+           event.preventDefault();
+-          navigate(path, { state: IN_APP_SPACE_OPEN });
++          // Beside the space already, a link to one of its items leaves this page as it is.
++          if (!openItemInShownSpace(path)) navigate(path, { state: IN_APP_SPACE_OPEN });
+         } else if (props.target === "_blank" && props.href) {
+           followLinkWithPopupFallback(event, props.href, conversationId);
+         }
+@@ -465,6 +469,19 @@ function ServerSpaceLink({
+   );
+ }
+ 
++/** A `space:<id>` or `space:<id>/<item>` reference: opens the space in the app, at the item. */
++function SpaceReferenceLink({ href, children }: { href: string; children: React.ReactNode }) {
++  const linkRulesActive = useContext(LinkRuleMatchersContext).length > 0;
++  const rebasePath = useRebasePath();
++  const target = spaceReferenceTarget(href, rebasePath);
++  if (!linkRulesActive || target === null) return children;
++  return (
++    <ServerSpaceLink {...target} conversationId={undefined}>
++      {children}
++    </ServerSpaceLink>
++  );
++}
++
+ function ChatLinkPin({
+   href,
+   conversationId,
+@@ -1180,6 +1197,9 @@ export function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<
+ function MarkdownLinkContent(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
+   const ticketReference = ticketReferenceFromHref(props.href);
+   if (ticketReference) return <FactoryTicketLink reference={ticketReference} />;
++  if (props.href?.startsWith(SPACE_REFERENCE_HREF_PREFIX)) {
++    return <SpaceReferenceLink href={props.href}>{props.children}</SpaceReferenceLink>;
++  }
+   const personName = trustedPersonMentionName(props);
+   if (personName !== null) {
+     const node = props.node as { properties?: Record<string, unknown> } | undefined;
+diff --git a/web/src/lib/linkRules.ts b/web/src/lib/linkRules.ts
+index 8d1e76995f66bb127d84355c6d81f95804a3322e..032c70bb3f927fec2aeb600c28006b06c6a24a77 100644
+--- a/web/src/lib/linkRules.ts
++++ b/web/src/lib/linkRules.ts
+@@ -80,6 +80,8 @@ const ALPHANUMERIC = /^[A-Za-z0-9]$/;
+ 
+ /** Fragment href a session reference carries from the remark pass to the link renderer. */
+ export const SESSION_REFERENCE_HREF_PREFIX = "#omnigent-session-";
++/** The same for a reference to a space, or to one item in it. */
++export const SPACE_REFERENCE_HREF_PREFIX = "#omnigent-space-";
+ 
+ export class LinkRuleError extends Error {}
+ 
+@@ -469,6 +471,15 @@ export interface LinkMatcher {
+    * of different rules from sharing a processor.
+    */
+   source?: string;
++  /** The href for a Markdown link's own address, `[text](address)`, when the rule takes it. */
++  address?: (url: string) => string | null;
++}
++
++const SPACE_REFERENCE = String.raw`space:([0-9a-f]{32})(?:/([A-Za-z0-9][A-Za-z0-9_-]{0,63}))?`;
++const SPACE_ADDRESS = new RegExp(`^${SPACE_REFERENCE}$`);
++
++function spaceReferenceHref(spaceId: string, item: string | undefined): string {
++  return `${SPACE_REFERENCE_HREF_PREFIX}${spaceId}${item ? `/${item}` : ""}`;
+ }
+ 
+ const SESSION_REFERENCE = String.raw`session:([A-Za-z0-9_-]{6,64})(?:/([A-Za-z0-9_-]{1,128}))?`;
+@@ -715,6 +726,15 @@ export function compileLinkRules(
+         href: (match) =>
+           `${SESSION_REFERENCE_HREF_PREFIX}${match[2]}${match[3] ? `/${match[3]}` : ""}`,
+       });
++      matchers.push({
++        name: rule.name,
++        regex: bounded(SPACE_REFERENCE),
++        href: (match) => spaceReferenceHref(match[2], match[3]),
++        address: (url) => {
++          const match = SPACE_ADDRESS.exec(url);
++          return match ? spaceReferenceHref(match[1], match[2]) : null;
++        },
++      });
+     } else {
+       const compiled = compileLinkPattern(rule.pattern);
+       const template = rule.url ?? "";
+@@ -952,6 +972,15 @@ function splitRun(
+   return parts;
+ }
+ 
++/** `url`, or the href of the rule that takes it as a link's address. */
++function linkAddress(url: string, matchers: readonly LinkMatcher[]): string {
++  for (const matcher of matchers) {
++    const href = matcher.address?.(url);
++    if (href) return href;
++  }
++  return url;
++}
++
+ function linkify(node: MdastNode, matchers: readonly LinkMatcher[], parked: ParkedReference): void {
+   if (!node.children || SKIPPED_PARENTS.has(node.type)) return;
+   const children: MdastNode[] = [];
+@@ -966,6 +995,7 @@ function linkify(node: MdastNode, matchers: readonly LinkMatcher[], parked: Park
+       continue;
+     }
+     endRun();
++    if (child.type === "link" && child.url) child.url = linkAddress(child.url, matchers);
+     linkify(child, matchers, parked);
+     children.push(child);
+   }
+@@ -1000,3 +1030,10 @@ export function parseSessionReference(
+   if (messageId !== undefined && !/^[A-Za-z0-9_-]{1,128}$/.test(messageId)) return null;
+   return { sessionId, messageId: messageId ?? null };
+ }
++
++/** Split a space reference href into the space and the optional item. */
++export function parseSpaceReference(href: string): { spaceId: string; item: string | null } | null {
++  if (!href.startsWith(SPACE_REFERENCE_HREF_PREFIX)) return null;
++  const match = SPACE_ADDRESS.exec(`space:${href.slice(SPACE_REFERENCE_HREF_PREFIX.length)}`);
++  return match ? { spaceId: match[1], item: match[2]?.toLowerCase() ?? null } : null;
++}
+diff --git a/web/src/spaces/host/SpaceFrame.test.tsx b/web/src/spaces/host/SpaceFrame.test.tsx
+index 63c0e051f0b7d6ac59c145021f95094c50f1ebdb..f1693badcc1802a6702722f360a1664f63738f9e 100644
+--- a/web/src/spaces/host/SpaceFrame.test.tsx
++++ b/web/src/spaces/host/SpaceFrame.test.tsx
+@@ -34,6 +34,7 @@ import {
+ } from "../sdk/spaceProtocol";
+ import * as spaceApi from "../api/spaceApi";
+ import { FRAME_ERROR_THROTTLE_MS } from "./spaceFrameErrors";
++import { openItemInShownSpace, requestSpaceItem } from "./spaceItemLinks";
+ import {
+   setEmbedRoot,
+   setEmbedScopeRoot,
+@@ -2670,6 +2671,31 @@ describe("SpaceFrame", () => {
+     }
+     const connections = () => spaceCount(useSpaceRailRequest.getState().frameConnections, "app-1");
+ 
++    it("opens the item a link named once the frame is on screen, and each later one", async () => {
++      const { connect, park } = parkable();
++      requestSpaceItem("app-1", "n7");
++      const port = connect();
++      const items = () =>
++        port.postMessage.mock.calls
++          .map(([message]) => message as { event?: string; item?: string })
++          .filter((message) => message.event === "navigation.openItem")
++          .map((message) => message.item);
++      expect(items()).toEqual(["n7"]);
++
++      requestSpaceItem("app-1", "n8");
++      await waitFor(() => expect(items()).toEqual(["n7", "n8"]));
++
++      // Off screen it leaves the item for whichever frame shows next.
++      park(true);
++      // A link in the chat then opens the space instead of asking a page nobody sees.
++      expect(openItemInShownSpace("/space/app-1?item=n9")).toBe(false);
++      requestSpaceItem("app-1", "n9");
++      await new Promise((resolve) => setTimeout(resolve, 5));
++      expect(items()).toHaveLength(2);
++      park(false);
++      expect(items()).toEqual(["n7", "n8", "n9"]);
++    });
++
+     it("makes the frame's polls wait while parked, and counts it as coming up when shown again", () => {
+       const { connect, park, visibility, frame } = parkable();
+       const port = connect();
+diff --git a/web/src/spaces/host/SpaceFrame.tsx b/web/src/spaces/host/SpaceFrame.tsx
+index c138c6427a0d77c88161de0eb388ac16eff6b01b..d96a80d14768681714870935f2367c46b72dd854 100644
+--- a/web/src/spaces/host/SpaceFrame.tsx
++++ b/web/src/spaces/host/SpaceFrame.tsx
+@@ -91,6 +91,12 @@ import {
+ import type { SpaceGestureGate } from "./spaceGestureGate";
+ import { createSpaceGestureGate } from "./spaceGestureGate";
+ import { SpaceActionBar } from "./SpaceActionBar";
++import {
++  noteSpaceFrameOnScreen,
++  onSpaceItemRequest,
++  openItemInShownSpace,
++  takeSpaceItem,
++} from "./spaceItemLinks";
+ import { SpaceLinkBar } from "./SpaceLinkBar";
+ import { sameServerSpacePath } from "../ui/spaceNavigation";
+ import {
+@@ -829,6 +835,8 @@ export function SpaceFrame({
+           });
+           return true;
+         case "openUrl": {
++          const spacePath = sameServerSpacePath(request.url, navigationRef.current.rebasePath);
++          if (spacePath && openItemInShownSpace(spacePath)) return true;
+           const inAppPath = inAppSpacePath(request.url, navigationRef.current.rebasePath);
+           if (inAppPath) navigationRef.current.navigate(inAppPath);
+           else openTab(request.url);
+@@ -1403,6 +1411,16 @@ export function SpaceFrame({
+     settleTicketsAccess(allowed, !allowed);
+   };
+ 
++  // A link to one item in this space: the frame on screen takes it, and one that isn't leaves it.
++  const openWaitingItem = useCallback(() => {
++    const { app: shownApp, ticketsActive: active } = latestRef.current;
++    const bridge = bridgeRef.current;
++    if (preview || bridge === null || frameOffScreen(parkedRef.current, active)) return;
++    const item = takeSpaceItem(shownApp.id);
++    if (item !== null) bridge.openItem(item);
++  }, [preview]);
++  useEffect(() => onSpaceItemRequest(openWaitingItem), [openWaitingItem]);
++
+   const connect = useCallback(
+     (frameWindow: Window) => {
+       // A page that starts while parked would have its first reads refused, and nothing asks
+@@ -1587,6 +1605,7 @@ export function SpaceFrame({
+       onStartedRef.current?.();
+       // The context carries the same visibility; this keeps the polls waiting while it is off screen.
+       bridgeRef.current.setHidden(frameOffScreen(parkedRef.current, latest.ticketsActive));
++      openWaitingItem();
+       if (!preview) {
+         bridgeRef.current.setAgentStarting(spaceSessionStarting(latest.app.id));
+         noteSpaceFrameConnected(latest.app.id);
+@@ -1613,6 +1632,7 @@ export function SpaceFrame({
+       showSelection,
+       ticketReader,
+       askTicketsAccess,
++      openWaitingItem,
+     ],
+   );
+ 
+@@ -1753,7 +1773,10 @@ export function SpaceFrame({
+   useEffect(() => {
+     bridgeRef.current?.setHidden(offScreen);
+     pushRef.current?.setHidden(offScreen || documentHidden());
+-  }, [offScreen]);
++    openWaitingItem();
++  }, [offScreen, openWaitingItem]);
++  const takesItems = !preview && !offScreen;
++  useEffect(() => (takesItems ? noteSpaceFrameOnScreen(app.id) : undefined), [takesItems, app.id]);
+   // A backgrounded tab parks the update socket as an off-screen frame does.
+   useEffect(() => {
+     const onVisibilityChange = () => pushRef.current?.setHidden(offScreen || documentHidden());
+@@ -1871,7 +1894,9 @@ export function SpaceFrame({
+               key={tapBar.href}
+               href={tapBar.href}
+               inAppPath={inAppSpacePath(tapBar.href, rebasePath)}
+-              onOpenInApp={goTo}
++              onOpenInApp={(path) => {
++                if (!openItemInShownSpace(path)) goTo(path);
++              }}
+               takeFocus={tapBar.clicked}
+               onClose={() => answerTapBar(tapBar)}
+             />
+diff --git a/web/src/spaces/host/spaceBridge.ts b/web/src/spaces/host/spaceBridge.ts
+index 5089ee6c0865fcee54a23fb56fb52a0c4939d87f..5d9f583eaa79e8931bfb624f02aab20a9030e006 100644
+--- a/web/src/spaces/host/spaceBridge.ts
++++ b/web/src/spaces/host/spaceBridge.ts
+@@ -193,6 +193,8 @@ export interface SpaceBridge {
+    * still go through, as they do for a frame on a surface that is not showing it.
+    */
+   setHidden: (hidden: boolean) => void;
++  /** Asks the page to open the item a link named; a page that connects its listener later still gets it. */
++  openItem: (item: string) => void;
+   /**
+    * Whether the frame is parked, kept running off screen by the frame cache. While it is, any call
+    * the frame makes is refused: a parked space reads and writes nothing.
+@@ -1397,6 +1399,15 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+         hidden,
+       });
+     },
++    openItem: (item) => {
++      if (closed) return;
++      port.postMessage({
++        v: SPACE_PROTOCOL_VERSION,
++        kind: "event",
++        event: "navigation.openItem",
++        item,
++      });
++    },
+     setParked: (parked) => {
+       if (closed) return;
+       frameParked = parked;
+diff --git a/web/src/spaces/host/spaceItemLinks.test.ts b/web/src/spaces/host/spaceItemLinks.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e7ffb0514476434e3f0859d3e7022997d6f8956d
+--- /dev/null
++++ b/web/src/spaces/host/spaceItemLinks.test.ts
+@@ -0,0 +1,60 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++import {
++  noteSpaceFrameOnScreen,
++  onSpaceItemRequest,
++  openItemInShownSpace,
++  parseSpaceItem,
++  requestSpaceItem,
++  takeSpaceItem,
++} from "./spaceItemLinks";
++
++beforeEach(() => vi.useFakeTimers());
++afterEach(() => {
++  requestSpaceItem("board", null);
++  vi.useRealTimers();
++});
++
++describe("links to one item in a space", () => {
++  it("reads an item as the record ID it names", () => {
++    expect(parseSpaceItem("N7")).toBe("n7");
++    for (const value of [null, undefined, "", "a b", "-a", "../x", "a".repeat(65)]) {
++      expect(parseSpaceItem(value)).toBeNull();
++    }
++  });
++
++  it("gives the item to a frame of its own space, once", () => {
++    requestSpaceItem("board", "n7");
++    expect(takeSpaceItem("other")).toBeNull();
++    expect(takeSpaceItem("board")).toBe("n7");
++    expect(takeSpaceItem("board")).toBeNull();
++  });
++
++  it("forgets a waiting item when the space is opened without one", () => {
++    requestSpaceItem("board", "n7");
++    requestSpaceItem("board", null);
++    expect(takeSpaceItem("board")).toBeNull();
++  });
++
++  it("drops an item no frame took for a minute", () => {
++    requestSpaceItem("board", "n7");
++    vi.advanceTimersByTime(60_000);
++    expect(takeSpaceItem("board")).toBeNull();
++  });
++
++  it("opens the item in place only while its space is on screen", () => {
++    const asked = vi.fn();
++    const stop = onSpaceItemRequest(asked);
++    expect(openItemInShownSpace("/space/board?item=n7")).toBe(false);
++    const leave = noteSpaceFrameOnScreen("board");
++    expect(openItemInShownSpace("/space/board")).toBe(false);
++    expect(openItemInShownSpace("/space/other?item=n7")).toBe(false);
++    expect(openItemInShownSpace("/space/board?item=n7")).toBe(true);
++    vi.runAllTimers();
++    expect(asked).toHaveBeenCalled();
++    expect(takeSpaceItem("board")).toBe("n7");
++    leave();
++    expect(openItemInShownSpace("/space/board?item=n8")).toBe(false);
++    stop();
++  });
++});
+diff --git a/web/src/spaces/host/spaceItemLinks.ts b/web/src/spaces/host/spaceItemLinks.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d719bbb39caf85ff0a76271b82f2a8db8b6fa74
+--- /dev/null
++++ b/web/src/spaces/host/spaceItemLinks.ts
+@@ -0,0 +1,68 @@
++// Links to one item in a space (`/space/<id>?item=<record ID>`). The page a link opens and the
++// frame that shows the space are different parts of the app, so the item waits here until a frame
++// of its space is on screen to take it.
++/** The query parameter naming the item, on a space's own page. */
++export const SPACE_ITEM_PARAM = "item";
++
++const ITEM_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
++
++/** The record ID `value` names, which is always lowercase, or null when it can't be one. */
++export function parseSpaceItem(value: string | null | undefined): string | null {
++  const item = value?.toLowerCase() ?? "";
++  return ITEM_PATTERN.test(item) ? item : null;
++}
++
++/** A link not taken by then was given up: its space, shown much later, must not jump to it. */
++const WAIT_MS = 60_000;
++
++let waiting: { spaceId: string; item: string; until: number } | null = null;
++/** The spaces of the frames on screen, one entry per frame. */
++const framesOnScreen: string[] = [];
++const listeners = new Set<() => void>();
++
++/** Asks the space's page to open `item`; null forgets an item no frame has taken yet. */
++export function requestSpaceItem(spaceId: string, item: string | null): void {
++  waiting = item === null ? null : { spaceId, item, until: Date.now() + WAIT_MS };
++  if (waiting === null) return;
++  // Later, so a frame leaving the screen in this same update doesn't take it.
++  setTimeout(() => {
++    for (const listener of listeners) listener();
++  }, 0);
++}
++
++/** The item waiting for a frame of `spaceId`, given out once. */
++export function takeSpaceItem(spaceId: string): string | null {
++  if (waiting?.spaceId !== spaceId) return null;
++  const { item, until } = waiting;
++  waiting = null;
++  return Date.now() < until ? item : null;
++}
++
++/** Notes that a frame of `spaceId` is on screen; returns the function that ends it. */
++export function noteSpaceFrameOnScreen(spaceId: string): () => void {
++  framesOnScreen.push(spaceId);
++  return () => {
++    framesOnScreen.splice(framesOnScreen.indexOf(spaceId), 1);
++  };
++}
++
++/** Calls `listener` when an item starts waiting. */
++export function onSpaceItemRequest(listener: () => void): () => void {
++  listeners.add(listener);
++  return () => listeners.delete(listener);
++}
++
++/**
++ * Opens the item `path` names in its space without leaving the page, when that space is on screen.
++ * False when it isn't, or `path` names no item: the caller then opens the path.
++ */
++export function openItemInShownSpace(path: string): boolean {
++  const url = new URL(path, "http://app.invalid");
++  const segment = /^\/space\/([^/]+)\/?$/.exec(url.pathname)?.[1];
++  const item = parseSpaceItem(url.searchParams.get(SPACE_ITEM_PARAM));
++  if (segment === undefined || item === null) return false;
++  const spaceId = decodeURIComponent(segment);
++  if (!framesOnScreen.includes(spaceId)) return false;
++  requestSpaceItem(spaceId, item);
++  return true;
++}
+diff --git a/web/src/spaces/host/spacePages.ts b/web/src/spaces/host/spacePages.ts
+index 1f9290ce526fbc960ef6440e77a7d67faa0e662d..c630571eae7dce9c4055075053807b5ba58b5835 100644
+--- a/web/src/spaces/host/spacePages.ts
++++ b/web/src/spaces/host/spacePages.ts
+@@ -8,6 +8,7 @@
+ 
+ import { SPACE_FULL_SCREEN_PARAM } from "@/lib/spaceRailTabs";
+ import { SPACE_SKILL_INSTRUCTION } from "./spaceBuild";
++import { SPACE_ITEM_PARAM } from "./spaceItemLinks";
+ 
+ /**
+  * The viewer's prompt followed by a note that names the space and points to the space skill,
+@@ -25,9 +26,10 @@ export function composeSpaceContextPrompt(
+   ].join("\n");
+ }
+ 
+-/** A space's own page. New sessions started from it return under it. */
+-export function spaceBoardPath(appId: string): string {
+-  return `/space/${encodeURIComponent(appId)}`;
++/** A space's own page, at `item` when given. New sessions started from it return under it. */
++export function spaceBoardPath(appId: string, item?: string | null): string {
++  const path = `/space/${encodeURIComponent(appId)}`;
++  return item ? `${path}?${SPACE_ITEM_PARAM}=${encodeURIComponent(item)}` : path;
+ }
+ 
+ /**
+diff --git a/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts b/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts
+index 12beb0ae6c0ef1fb21270e12ee84f65e6adadb1f..d90afa688267410be65155237b137219af86f98d 100644
+--- a/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts
++++ b/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts
+@@ -1061,6 +1061,20 @@ describe("omnigent SDK runtime", () => {
+       expect(listsOf("cards").length).toBeGreaterThan(reads);
+     });
+ 
++    it("keeps the item a link named until the page listens, then passes on each later one", async () => {
++      await pushEvent({ event: "navigation.openItem", item: "n7" });
++      const opened: string[] = [];
++      const stop = client.navigation.onOpenItem((id) => opened.push(id));
++      expect(opened).toEqual([]);
++      await vi.advanceTimersByTimeAsync(0);
++      expect(opened).toEqual(["n7"]);
++      await pushEvent({ event: "navigation.openItem", item: "n8" });
++      expect(opened).toEqual(["n7", "n8"]);
++      stop();
++      await pushEvent({ event: "navigation.openItem", item: "n9" });
++      expect(opened).toEqual(["n7", "n8"]);
++    });
++
+     it("reads a watch created after push takes over from a page that started hidden", async () => {
+       await pushEvent({ event: "ui.visibility", hidden: true });
+       client.data.collection("cards").watch(() => undefined);
+diff --git a/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts b/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts
+index c897c1fce927c6305b318de788070f30d106ce3c..ef62da7f143660fd8a3a98b8cdc891383a7c24b2 100644
+--- a/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts
++++ b/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts
+@@ -209,6 +209,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+       setHostHidden(data.hidden);
+       return;
+     }
++    if (data.kind === 'event' && data.event === 'navigation.openItem' && typeof data.item === 'string') {
++      openItem(data.item);
++      return;
++    }
+     if (data.kind === 'event' && data.event === 'space.push' && typeof data.live === 'boolean') {
+       setPushLive(data.live);
+       return;
+@@ -458,6 +462,18 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+       try { listener(visible); } catch (error) { /* A failing listener can't stop the others. */ }
+     });
+   }
++  // The item a link named, kept until the page listens for it.
++  var itemListeners = [];
++  var waitingItem = null;
++  function openItem(item) {
++    if (itemListeners.length === 0) {
++      waitingItem = item;
++      return;
++    }
++    itemListeners.slice().forEach(function (listener) {
++      try { listener(item); } catch (error) { /* A failing listener can't stop the others. */ }
++    });
++  }
+   function setHostHidden(hidden) {
+     hostHidden = hidden;
+     applyVisibility();
+@@ -2043,6 +2059,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+     stopPendingInputChipObserverIfEmpty();
+     pendingInputListeners = [];
+     visibilityListeners = [];
++    itemListeners = [];
+     Array.from(watches).forEach(function (watch) {
+       watch.dispose();
+     });
+@@ -2362,6 +2379,26 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+         openUrl: function (url, options) {
+           return call('navigation.v1.openUrl', { url: url }, options);
+         },
++        // Calls listener(id) for the item a link named: the one waiting, then each later one.
++        onOpenItem: function (listener) {
++          if (typeof listener !== 'function') {
++            throw new OmnigentError('INVALID_ARGUMENT', 'onOpenItem needs a listener function');
++          }
++          itemListeners.push(listener);
++          Promise.resolve().then(function () {
++            if (waitingItem !== null && itemListeners.length > 0) {
++              var item = waitingItem;
++              waitingItem = null;
++              openItem(item);
++            }
++          });
++          return function () {
++            var index = itemListeners.indexOf(listener);
++            if (index !== -1) {
++              itemListeners.splice(index, 1);
++            }
++          };
++        },
+       }),
+       agent: Object.freeze({
+         request: function (action, params, options) {
+diff --git a/web/src/spaces/sdk/omnigentSdkTypes.ts b/web/src/spaces/sdk/omnigentSdkTypes.ts
+index 69e87cc2156eff10455e8b55b08c819ccae0be3b..6c6f7aef394bcb82d0322176800d9b0068ac112c 100644
+--- a/web/src/spaces/sdk/omnigentSdkTypes.ts
++++ b/web/src/spaces/sdk/omnigentSdkTypes.ts
+@@ -320,6 +320,12 @@ export interface OmnigentNavigation {
+    * resolves.
+    */
+   openUrl: (url: string, options?: OmnigentCallOptions) => Promise<{ opened: true }>;
++  /**
++   * Calls `listener(id)` with the record ID a link to this space names (`/space/<id>?item=<id>`):
++   * once for the link that opened the space, and for each one while it is open. The record may not
++   * be loaded yet, or may not exist. Returns an unsubscribe function. Absent on older hosts.
++   */
++  onOpenItem: (listener: (id: string) => void) => () => void;
+ }
+ 
+ /**
+diff --git a/web/src/spaces/sdk/spaceProtocol.ts b/web/src/spaces/sdk/spaceProtocol.ts
+index 04bb9913f3346508a439f408d5352d6e9c80c428..e454f9b597c6969a9d3724ddb14fab51d4a54909 100644
+--- a/web/src/spaces/sdk/spaceProtocol.ts
++++ b/web/src/spaces/sdk/spaceProtocol.ts
+@@ -449,11 +449,20 @@ export interface SpaceVisibilityMessage {
+   hidden: boolean;
+ }
+ 
++/** A link asked for one item of the space: `item` is the record ID it named. */
++export interface SpaceOpenItemMessage {
++  v: typeof SPACE_PROTOCOL_VERSION;
++  kind: "event";
++  event: "navigation.openItem";
++  item: string;
++}
++
+ export type SpaceHostMessage =
+   | SpaceInitMessage
+   | SpaceResponseMessage
+   | SpaceAgentStartingMessage
+   | SpaceVisibilityMessage
++  | SpaceOpenItemMessage
+   | SpacePendingInputEventMessage
+   | SpacePendingInputClosedMessage
+   | SpacePendingInputFocusMessage
+diff --git a/web/src/spaces/ui/SpaceOpenPage.test.tsx b/web/src/spaces/ui/SpaceOpenPage.test.tsx
+index 45c84a6f34ed5f7c4dc3bf93f478d767bff5fbbc..5c439c9c8252a3b2fa3e8fe4a88a6452891ad71d 100644
+--- a/web/src/spaces/ui/SpaceOpenPage.test.tsx
++++ b/web/src/spaces/ui/SpaceOpenPage.test.tsx
+@@ -14,6 +14,7 @@ import {
+   spaceOpensFullScreen,
+   useSpaceRailRequest,
+ } from "@/lib/spaceRailTabs";
++import { takeSpaceItem } from "@/spaces/host/spaceItemLinks";
+ import { SpaceOpenPage } from "./SpaceOpenPage";
+ import { sessionSpacesKey, spaceKey } from "./spaceQueries";
+ import { renderWithSpaces, spaceFixture } from "./testUtils";
+@@ -107,6 +108,29 @@ describe("a space's link", () => {
+     );
+   });
+ 
++  it("leaves the item its link names for the space's frame", async () => {
++    vi.mocked(getSpace).mockResolvedValue(BOARD);
++    vi.mocked(openSpaceFullScreen).mockImplementation(async (_space, navigate) =>
++      navigate("/c/conv_7"),
++    );
++    renderWithSpaces(<SpaceOpenPage />, { path: "/space/board?item=N7", route: "/space/:spaceId" });
++    await waitFor(() =>
++      expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7?space=board"),
++    );
++    expect(takeSpaceItem("board")).toBe("n7");
++  });
++
++  it("forgets the item when the viewer leaves before the space opens", async () => {
++    vi.mocked(getSpace).mockReturnValue(new Promise(() => {}));
++    const { unmount } = renderWithSpaces(<SpaceOpenPage />, {
++      path: "/space/board?item=n7",
++      route: "/space/:spaceId",
++    });
++    await screen.findByText("Opening space…");
++    unmount();
++    expect(takeSpaceItem("board")).toBeNull();
++  });
++
+   it("opens the space docked on a fresh tab when the viewer last viewed it docked, leaving the memory as it is", async () => {
+     rememberSpaceFullScreen("board", false);
+     const real = await vi.importActual<typeof SpaceSessionModule>("@/spaces/host/spaceSession");
+diff --git a/web/src/spaces/ui/SpaceOpenPage.tsx b/web/src/spaces/ui/SpaceOpenPage.tsx
+index de8c94a16c705f4e42ac64350392311803e57c7a..5e4f7868c805a6acf093680c1f9ad84e31d5edaa 100644
+--- a/web/src/spaces/ui/SpaceOpenPage.tsx
++++ b/web/src/spaces/ui/SpaceOpenPage.tsx
+@@ -17,6 +17,7 @@ import {
+   spaceOpensFullScreen,
+   withSpaceFullScreen,
+ } from "@/lib/spaceRailTabs";
++import { SPACE_ITEM_PARAM, parseSpaceItem, requestSpaceItem } from "@/spaces/host/spaceItemLinks";
+ import { startSpaceOpen } from "./openSpace";
+ import { onSpaceOpenStart } from "./useOpenSpaceInPlace";
+ import { SpaceUnavailable } from "./SpaceUnavailable";
+@@ -66,6 +67,21 @@ export function SpaceOpenPage() {
+   );
+   loadedRowsRef.current = loadedRows;
+ 
++  // The item the link names waits for the space's frame; a link without one drops an older wait.
++  const item = parseSpaceItem(new URLSearchParams(location.search).get(SPACE_ITEM_PARAM));
++  const openedRef = useRef(false);
++  useEffect(() => {
++    openedRef.current = false;
++    requestSpaceItem(spaceId, item);
++  }, [spaceId, item, location.key]);
++  // Left before the space opened: the link was given up.
++  useEffect(
++    () => () => {
++      if (!openedRef.current) requestSpaceItem(spaceId, null);
++    },
++    [spaceId],
++  );
++
+   const data = space.data;
+   const error = space.isError ? space.error : openError;
+   const failed = error !== undefined;
+@@ -93,7 +109,9 @@ export function SpaceOpenPage() {
+     const { atKnownSession, done } = startSpaceOpen(
+       data,
+       (url) => {
+-        if (!cancelled && !superseded()) go(url);
++        if (cancelled || superseded()) return;
++        openedRef.current = true;
++        go(url);
+       },
+       {
+         fullScreen,
+diff --git a/web/src/spaces/ui/spaceNavigation.test.tsx b/web/src/spaces/ui/spaceNavigation.test.tsx
+index 5edc655f9c036aa5e4471bec39318333c3f1baac..e42365688dd076353eefa46ac3abde3929317d1c 100644
+--- a/web/src/spaces/ui/spaceNavigation.test.tsx
++++ b/web/src/spaces/ui/spaceNavigation.test.tsx
+@@ -100,6 +100,24 @@ describe("the space page a chat link opens on this server", () => {
+     expect(sameServerSpacePath(href, (path) => path)).toBeNull();
+   });
+ 
++  it("keeps the item a link names, in the page's own and an embedding host's links", () => {
++    const own = (path: string) => path;
++    expect(sameServerSpacePath(`${origin}/space/space_1?item=N7`, own)).toBe(
++      "/space/space_1?item=n7",
++    );
++    expect(sameServerSpacePath(`${origin}/space/space_1?item=n7&sidebar=open`, own)).toBeNull();
++    expect(sameServerSpacePath(`${origin}/space/space_1?item=..%2Fx`, own)).toBeNull();
++    setOmnigentHostConfig({
++      transformShareLink: (path) => `https://host.example.com/embed#${path}`,
++    });
++    expect(
++      sameServerSpacePath(
++        "https://host.example.com/embed#/omnigent/space/space_1?item=n7",
++        mounted,
++      ),
++    ).toBe("/space/space_1?item=n7");
++  });
++
+   it("reads a link under the deployment base path, not one beside it", () => {
+     window.__OMNIGENT_BASE_PATH__ = "/proxy/6767";
+     expect(sameServerSpacePath(`${origin}/proxy/6767/space/space_1`, (path) => path)).toBe(
+diff --git a/web/src/spaces/ui/spaceNavigation.ts b/web/src/spaces/ui/spaceNavigation.ts
+index deb49859b43956baae28bf930abff285fc28eb3c..2af8ff321c3b19a99c90c26360bea26dba2d3eb5 100644
+--- a/web/src/spaces/ui/spaceNavigation.ts
++++ b/web/src/spaces/ui/spaceNavigation.ts
+@@ -6,6 +6,7 @@ import { withBasePath } from "@/lib/basePath";
+ import { getOmnigentTransformShareLink } from "@/lib/host";
+ import { useNavigate } from "@/lib/routing";
+ import { spaceBoardPath } from "@/spaces/host/spacePages";
++import { SPACE_ITEM_PARAM, parseSpaceItem } from "@/spaces/host/spaceItemLinks";
+ import type { SpaceNavigate } from "@/spaces/host/spaceSession";
+ 
+ /** Link state marking a space page opened from inside Omnigent. */
+@@ -93,8 +94,12 @@ export function spaceTemplateLink(
+   return transform ? transform(path) : `${window.location.origin}${withBasePath(path)}`;
+ }
+ 
+-export function spaceLink(spaceId: string, rebasePath: (path: string) => string): string {
+-  const path = rebasePath(spaceBoardPath(spaceId));
++export function spaceLink(
++  spaceId: string,
++  rebasePath: (path: string) => string,
++  item?: string | null,
++): string {
++  const path = rebasePath(spaceBoardPath(spaceId, item));
+   const transform = getOmnigentTransformShareLink();
+   return transform ? transform(path) : `${window.location.origin}${withBasePath(path)}`;
+ }
+@@ -103,7 +108,7 @@ export function spaceLink(spaceId: string, rebasePath: (path: string) => string)
+ const SPACE_LINK_SEGMENT = /\/space\/([^/?#]+)\/?(?:[?#]|$)/;
+ 
+ // The app path of the space page `href` opens when `spaceLink` wrote it for this server, else
+-// null: a link to a space on another server or workspace stays a link.
++// null: a link to a space on another server or workspace stays a link. It keeps the item the link names.
+ export function sameServerSpacePath(
+   href: string,
+   rebasePath: (path: string) => string,
+@@ -111,11 +116,17 @@ export function sameServerSpacePath(
+   try {
+     const link = new URL(href, window.location.href);
+     if (link.protocol !== "http:" && link.protocol !== "https:") return null;
+-    const segment =
+-      SPACE_LINK_SEGMENT.exec(link.hash)?.[1] ?? SPACE_LINK_SEGMENT.exec(link.pathname)?.[1];
++    const hashSegment = SPACE_LINK_SEGMENT.exec(link.hash)?.[1];
++    const segment = hashSegment ?? SPACE_LINK_SEGMENT.exec(link.pathname)?.[1];
+     if (!segment) return null;
+     const spaceId = decodeURIComponent(segment);
+-    const own = new URL(spaceLink(spaceId, rebasePath), window.location.href);
++    const linkQuery = hashSegment ? link.hash.split("?")[1] : link.search;
++    const written = new URLSearchParams(linkQuery).get(SPACE_ITEM_PARAM);
++    const item = parseSpaceItem(written);
++    const own = new URL(
++      spaceLink(spaceId, rebasePath, item === null ? null : written),
++      window.location.href,
++    );
+     const trim = (part: string) => part.replace(/\/+$/, "");
+     const query = (url: URL) => {
+       const params = new URLSearchParams(url.search);
+@@ -130,7 +141,7 @@ export function sameServerSpacePath(
+     ) {
+       return null;
+     }
+-    return spaceBoardPath(spaceId);
++    return spaceBoardPath(spaceId, item);
+   } catch {
+     return null;
+   }
+diff --git a/web/src/spaces/ui/spaceReference.ts b/web/src/spaces/ui/spaceReference.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b3b055c2b80345b05e66215e55003db399a24f5a
+--- /dev/null
++++ b/web/src/spaces/ui/spaceReference.ts
+@@ -0,0 +1,19 @@
++import { parseSpaceReference } from "@/lib/linkRules";
++import { spaceBoardPath } from "@/spaces/host/spacePages";
++
++import { spaceLink } from "./spaceNavigation";
++
++/** Where a chat's `space:<id>` or `space:<id>/<item>` reference leads, or null for another href. */
++export function spaceReferenceTarget(
++  href: string,
++  rebasePath: (path: string) => string,
++): { path: string; href: string; title: string } | null {
++  const reference = parseSpaceReference(href);
++  if (reference === null) return null;
++  const { spaceId, item } = reference;
++  return {
++    path: spaceBoardPath(spaceId, item),
++    href: spaceLink(spaceId, rebasePath, item),
++    title: item ? "Open the item in its space" : "Open the space",
++  };
++}
+diff --git a/web/src/spaces/ui/useOpenSpaceInPlace.ts b/web/src/spaces/ui/useOpenSpaceInPlace.ts
+index 16330a87170ca6647f796b9783e2c28950269045..f1684488627171fccc6ae069b301a773461738d9 100644
+--- a/web/src/spaces/ui/useOpenSpaceInPlace.ts
++++ b/web/src/spaces/ui/useOpenSpaceInPlace.ts
+@@ -17,6 +17,7 @@ import { useLocation, useNavigate } from "@/lib/routing";
+ import { spaceOpensFullScreen, withSpaceFullScreen } from "@/lib/spaceRailTabs";
+ import type { Space } from "@/spaces/api/spaceApi";
+ import { spaceBoardPath } from "@/spaces/host/spacePages";
++import { requestSpaceItem } from "@/spaces/host/spaceItemLinks";
+ import { startSpaceOpen } from "./openSpace";
+ import { IN_APP_SPACE_OPEN, appPathFromUrl } from "./spaceNavigation";
+ import { ensureSpace } from "./spaceQueries";
+@@ -105,6 +106,7 @@ export function useOpenSpaceInPlace(): {
+     (spaceOrId: Space | string) => {
+       const spaceId = typeof spaceOrId === "string" ? spaceOrId : spaceOrId.id;
+       const token = ++latestOpen;
++      requestSpaceItem(spaceId, null);
+       for (const listener of startListeners) listener();
+       // On a phone a space always fills the screen, so its own page's opening screen is where
+       // it renders; the menu closes as the open starts, and a row's spinner would go unseen.

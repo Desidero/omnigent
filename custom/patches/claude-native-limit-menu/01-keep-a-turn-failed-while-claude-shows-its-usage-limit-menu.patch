@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Mon, 28 Dec 2026 18:34:16 +0000
+Subject: [PATCH] fix(claude-native): keep a turn failed while Claude shows its
+ usage-limit menu
+
+When a turn hits a usage limit, Claude reports the error and then opens a menu
+("Stop and wait for limit to reset", ...). It reports that menu as blocked,
+which read as the turn running again, for as long as the menu stayed open. The
+session showed as working, and anything that waits for a turn to end waited.
+
+A blocked report after a failed turn no longer reopens it. Permission prompts
+still do, because a background agent can ask for one after the turn ended.
+
+Docs: none (fix)
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ .../harnesses/claude_native/program_status.py | 17 +++++-
+ omnigent/runner/resource_registry.py          |  6 +++
+ tests/runner/test_resource_registry.py        | 52 +++++++++++++++++++
+ 3 files changed, 74 insertions(+), 1 deletion(-)
+
+diff --git a/omnigent/harnesses/claude_native/program_status.py b/omnigent/harnesses/claude_native/program_status.py
+index 7a3a9aa0f3bafe7e205c6693079515d6245218fe..8477072affbfa0f6c022ed3466f439dd46b73c55 100644
+--- a/omnigent/harnesses/claude_native/program_status.py
++++ b/omnigent/harnesses/claude_native/program_status.py
+@@ -54,6 +54,7 @@ class ClaudeProgramStatusPoller:
+         on_failure: Callable[[str], None] | None = None,
+         clock: Callable[[], float] = time.monotonic,
+         background_agents_after_turn: Callable[[], bool] | None = None,
++        last_turn_failed: Callable[[], bool] | None = None,
+     ) -> None:
+         self._reader = reader
+         self._fallback = fallback
+@@ -67,6 +68,7 @@ class ClaudeProgramStatusPoller:
+         self._terminal_launch_id = terminal_launch_id
+         self._error_observed = False
+         self._turn_is_active = turn_is_active
++        self._last_turn_failed = last_turn_failed
+         self._turn_activity_epoch = turn_activity_epoch
+         self._on_failure = on_failure
+         self._error_activity_epoch: int | None = None
+@@ -163,7 +165,7 @@ class ClaudeProgramStatusPoller:
+                 self._holding_background_agents = holding
+                 # The StopFailure hook owns the failed edge and carries the API
+                 # error text; an error report here would fail the turn first, bare.
+-                if not is_error:
++                if not is_error and not self._is_menu_after_failed_turn(report):
+                     working = report.state in _RUNNING_STATES
+                     status = "waiting" if holding else "running" if working else "idle"
+                     publish = self._on_status if changed else self._on_replay
+@@ -183,6 +185,19 @@ class ClaudeProgramStatusPoller:
+             self._fail_if_hook_overdue(None)
+             self._fallback.tick()
+ 
++    def _is_menu_after_failed_turn(self, report: ProgramStatus) -> bool:
++        """Whether a blocked report is a menu Claude opened once its turn had failed.
++
++        At a usage limit Claude fails the turn, then shows its limit options. A
++        permission prompt still counts as work: a background agent may be asking.
++        """
++        return (
++            report.state == "blocked"
++            and report.kind != "permission"
++            and self._last_turn_failed is not None
++            and self._last_turn_failed()
++        )
++
+     def _fail_if_hook_overdue(self, report: ProgramStatus | None) -> None:
+         """Fail an error turn whose StopFailure hook is overdue, once.
+ 
+diff --git a/omnigent/runner/resource_registry.py b/omnigent/runner/resource_registry.py
+index d460001138dbd867d01fe248ff47bcb37098b4f5..f5b33e08b124ab0af16574939a8758a979b3d554 100644
+--- a/omnigent/runner/resource_registry.py
++++ b/omnigent/runner/resource_registry.py
+@@ -1028,6 +1028,11 @@ class SessionResourceRegistry:
+         with self._lock:
+             return session_id in self._active_session_turns
+ 
++    def session_last_turn_failed(self, session_id: str) -> bool:
++        """Whether the session's last turn failed and nothing has run since."""
++        with self._lock:
++            return self._last_session_status.get(session_id) == "failed"
++
+     def session_has_background_agents(self, session_id: str) -> bool:
+         """Whether a settled Claude turn still has a background agent working.
+ 
+@@ -2479,6 +2484,7 @@ class SessionResourceRegistry:
+                 turn_activity_epoch=lambda: self.session_activity_epoch(session_id),
+                 on_failure=on_failure,
+                 background_agents_after_turn=_background_agents_after_turn,
++                last_turn_failed=lambda: self.session_last_turn_failed(session_id),
+             )
+         return fallback
+ 
+diff --git a/tests/runner/test_resource_registry.py b/tests/runner/test_resource_registry.py
+index 36f14a83215e8f7b83abc23cad81468defb0a1c1..57569b09d4b9ba8c125dcb3a584c920cd27bf754 100644
+--- a/tests/runner/test_resource_registry.py
++++ b/tests/runner/test_resource_registry.py
+@@ -2002,6 +2002,58 @@ async def test_stop_leaving_a_background_agent_settles_a_busy_session(
+     assert not registry.session_has_background_agents(session_id)
+ 
+ 
++@pytest.mark.asyncio
++@pytest.mark.parametrize("error_reported", [True, False], ids=["error-then-menu", "menu-only"])
++async def test_usage_limit_menu_does_not_reopen_the_failed_turn(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_reported: bool
++) -> None:
++    """The limit options Claude opens after a turn hits its usage limit are not work.
++
++    The session stays failed, also after a reconnect. A permission prompt still reads
++    running, since a background agent can ask, and so does the next turn's dialog.
++    """
++    session_id = "conv_usage_limit"
++    report = tmp_path / "program-status.json"
++
++    def write_report(state: str, **fields: str) -> None:
++        status = {"state": state, "app": "claude-code", **fields}
++        report.write_text(json.dumps({"relay_pid": os.getpid(), "pid": 123, "status": status}))
++
++    write_report("working")
++    published: list[tuple[str, str | None]] = []
++    on_tick, _, registry, _ = await _observe_native_with_real_poller(
++        tmp_path, monkeypatch, session_id, program_status_path=report, published=published
++    )
++
++    async def tick() -> None:
++        on_tick()
++        await asyncio.sleep(0)
++
++    await tick()
++    assert published == [("running", None)]
++
++    if error_reported:
++        write_report("error", message="You've hit your weekly limit")
++        await tick()
++    registry.note_external_session_status(session_id, "failed")
++    write_report("blocked", message="dialog open")
++    await tick()
++    registry.resync_session_statuses()
++    await tick()
++    assert published == [("running", None)]
++    assert not registry.session_turn_is_active(session_id)
++
++    write_report("blocked", kind="permission", message="Bash")
++    await tick()
++    assert published[1:] == [("running", "Bash")]
++
++    registry.note_external_session_status(session_id, "failed")
++    registry.note_session_turn_started(session_id)
++    write_report("blocked", message="dialog open")
++    await tick()
++    assert published[2:] == [("running", "dialog open")]
++
++
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize(
+     ("claude_status", "waiting_for", "expected_reason"),
