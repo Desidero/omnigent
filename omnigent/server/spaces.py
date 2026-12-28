@@ -77,7 +77,7 @@ from omnigent.spaces.access import (
     account_space_registration,
     one_registration_read,
 )
-from omnigent.spaces.actions import ACTION_STATES
+from omnigent.spaces.actions import ACTION_STATE_FILTERS, ACTION_STATES
 from omnigent.spaces.constraints import ConstraintViolation
 from omnigent.spaces.documents import StoreLimits, WriteOutcome
 from omnigent.spaces.frame_errors import ReportRateLimiter, frame_error_fields
@@ -2540,17 +2540,34 @@ def create_spaces_router(
             "parameters": [
                 {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 50}},
                 {"name": "cursor", "in": "query", "schema": _STRING},
+                {
+                    "name": "state",
+                    "in": "query",
+                    "schema": {"type": "string", "enum": list(ACTION_STATE_FILTERS)},
+                },
+                {
+                    "name": "yours",
+                    "in": "query",
+                    "schema": {"type": "boolean", "default": False},
+                },
             ]
         },
     )
     async def list_actions(app_id: str, request: Request) -> Response:
-        """A page of the action ledger: ``{"items", "next_cursor"}``."""
+        """A page of the action ledger: ``{"items", "next_cursor"}``. ``state`` (``open``:
+        not reported finished) and ``yours`` narrow it; follow ``next_cursor`` to the end."""
         limit = _limit(request, 50)
         cursor = request.query_params.get("cursor")
+        state = request.query_params.get("state")
+        yours = request.query_params.get("yours", "false").lower()
+        if yours not in {"true", "false"}:
+            raise InvalidInput("yours must be true or false")
         return _json(
             await run(
                 request,
-                lambda service: service.list_actions(app_id, limit, cursor),
+                lambda service: service.list_actions(
+                    app_id, limit, cursor, state=state, yours=yours == "true"
+                ),
                 maintaining_home=True,
             )
         )

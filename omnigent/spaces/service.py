@@ -56,6 +56,8 @@ from omnigent.spaces.access import (
 )
 from omnigent.spaces.accounts import DeletedAccountSpaces
 from omnigent.spaces.actions import (
+    ACTION_STATE_FILTERS,
+    matches_state,
     validate_actions,
     validate_automation,
     validate_request,
@@ -3331,14 +3333,38 @@ class SpaceService:
             )
         return {"items": items}
 
-    def list_actions(self, app_id: str, limit: Any = 50, cursor: Any = None) -> dict:
+    def list_actions(
+        self,
+        app_id: str,
+        limit: Any = 50,
+        cursor: Any = None,
+        *,
+        state: Any = None,
+        yours: bool = False,
+    ) -> dict:
         """The space's whole ledger, readable by everyone who can read the space.
+
+        *state* (one of ``ACTION_STATE_FILTERS``) and *yours* narrow it; a narrowed page can
+        be short or empty and still continue, so follow ``next_cursor``.
 
         Each entry says whether the caller requested it (``yours``): only those are the
         caller's to carry out (see :meth:`update_action`).
         """
+        if state is not None and state not in ACTION_STATE_FILTERS:
+            raise InvalidInput(f"state must be one of {', '.join(ACTION_STATE_FILTERS)}")
         space, _ = self._resolve(app_id)
-        page = self._ledger(space).list("actions", limit, cursor).to_dict()
+
+        def keep(document: Document) -> bool:
+            return (state is None or matches_state(document.value, state)) and (
+                not yours or _requested_by_viewer(document.value, self.viewer)
+            )
+
+        narrowed = state is not None or yours
+        page = (
+            self._ledger(space)
+            .list("actions", limit, cursor, bulk=narrowed, keep=keep if narrowed else None)
+            .to_dict()
+        )
         for item in page["items"]:
             item["yours"] = _requested_by_viewer(item["value"], self.viewer)
         return page

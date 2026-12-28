@@ -19,7 +19,7 @@ import type { SpaceActionRequest, SpaceSelection } from "./spaceBridge";
 import { BridgeError } from "./spaceBridge";
 import { SPACE_SKILL_INSTRUCTION, spacePromptLabel } from "./spaceBuild";
 import { composeSpaceContextPrompt, spaceBoardNewSessionUrl, spaceSessionUrl } from "./spacePages";
-import type { Space } from "../api/spaceApi";
+import type { Space, SpaceActionRecord } from "../api/spaceApi";
 import {
   getHomeSpaceSession,
   getSpaceSession,
@@ -335,13 +335,20 @@ export function composeSpaceSessionPrompt(app: Pick<Space, "id" | "name">): stri
   ].join(" ");
 }
 
-/** The message that hands one ledger entry to the space session. */
+/**
+ * The message that hands one ledger entry to the space session. It carries the version only
+ * while nothing has taken the entry up: a session can finish an entry it read from the ledger
+ * before its message is sent, and must then look there instead of starting it again.
+ */
 export function spaceActionMessage(entry: {
   id: string;
+  version: string;
+  state: SpaceActionRecord["state"];
   action: string;
   params: Record<string, unknown>;
 }): string {
-  return `Space action\n${JSON.stringify({ action_id: entry.id, action: entry.action, params: entry.params })}`;
+  const version = entry.state === "queued" ? { version: entry.version } : {};
+  return `Space action\n${JSON.stringify({ action_id: entry.id, ...version, action: entry.action, params: entry.params })}`;
 }
 
 /** Forgets every session this tab was about to start for a space, and kept deliveries; for tests. */

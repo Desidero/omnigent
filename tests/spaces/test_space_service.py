@@ -4055,6 +4055,42 @@ def test_retrying_an_action_that_already_finished_returns_its_receipt_without_a_
     assert len(service.list_actions(app["id"])["items"]) == 2
 
 
+def test_the_ledger_can_be_narrowed_to_unfinished_actions(spaces: Fixture) -> None:
+    service = spaces.service()
+    app = publish_actions_board(service)
+    ids = []
+    for number, state in enumerate(["done", "running", "failed", "queued", "cancelled"]):
+        entry = service.request_action(
+            app["id"],
+            {
+                "action": "run_card",
+                "params": {"cardId": f"c{number}"},
+                "operation_id": f"r{number}",
+            },
+        )
+        ids.append(entry["id"])
+        service.update_action(
+            app["id"],
+            {
+                "id": entry["id"],
+                "if_version": entry["version"],
+                "operation_id": f"u{number}",
+                "state": state,
+            },
+        )
+
+    # The page fills past the finished ones, and its cursor continues after the last entry.
+    first = service.list_actions(app["id"], 1, state="open")
+    assert [item["id"] for item in first["items"]] == [ids[1]]
+    rest = service.list_actions(app["id"], 5, first["next_cursor"], state="open")
+    assert [item["id"] for item in rest["items"]] == [ids[3]] and rest["next_cursor"] is None
+    [failed] = service.list_actions(app["id"], state="failed")["items"]
+    assert failed["id"] == ids[2]
+    assert [item["id"] for item in service.list_actions(app["id"])["items"]] == ids
+    with pytest.raises(InvalidInput):
+        service.list_actions(app["id"], state="finished")
+
+
 def test_an_action_past_the_open_limit_is_refused_before_it_is_accepted(
     spaces: Fixture,
 ) -> None:
@@ -4213,6 +4249,8 @@ def test_the_owner_sees_an_editors_queued_action_but_only_the_editor_carries_it_
     [seen] = owner.list_actions(app["id"])["items"]
     assert seen["id"] == queued["id"] and seen["yours"] is False
     assert editor.list_actions(app["id"])["items"][0]["yours"] is True
+    assert owner.list_actions(app["id"], yours=True)["items"] == []
+    assert len(editor.list_actions(app["id"], yours=True)["items"]) == 1
 
     take = {"id": queued["id"], "if_version": queued["version"], "operation_id": "u"}
     with pytest.raises(SpaceError) as error:

@@ -17,6 +17,8 @@ comments.
 - **Action ledger.** A button in the space queues an action (name plus params). The web hands
   it to the viewer's *space session* as a message; the agent sets it running, done or failed.
   Progress is derived from the ledger and the state of the sessions doing the work.
+  Agents list only their own user's unfinished actions unless they ask for more; that filter uses
+  the recorded state, not the derived one, so interrupted work still shows.
 - **Comments.** Anchored to a selection in the space; agents list them and mark them addressed.
 - **Shelf.** Per user: pinned spaces (listed in the sidebar) and the spaces each session
   shows in its side panel. The session a person last opened a space in becomes their space
