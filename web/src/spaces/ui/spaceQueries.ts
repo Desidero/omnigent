@@ -37,7 +37,7 @@ import {
   requestSpaceRailTab,
   useSpaceRailRequest,
 } from "@/lib/spaceRailTabs";
-import { dropSpaceFrames } from "@/spaces/host/spaceFrameCache";
+import { dropSpaceFrames, spaceViewerKey } from "@/spaces/host/spaceFrameCache";
 import {
   onSessionSpacesChanged,
   onSpaceShownForActions,
@@ -79,7 +79,8 @@ export function permissionsKey({ permissions }: Space): string {
 
 // The content's capabilities are the viewer's, so access that changes loads it again.
 export function spaceContentKey(space: Space, revision: string) {
-  return [...SPACES_KEY, "content", space.id, revision, permissionsKey(space)] as const;
+  const viewer = `${permissionsKey(space)}:${spaceViewerKey(space)}`;
+  return [...SPACES_KEY, "content", space.id, revision, viewer] as const;
 }
 
 /** A space revision's published content, as its page loads it. */

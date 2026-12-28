@@ -47,6 +47,7 @@ import type {
   SpaceActionRequest,
   SpaceBridge,
   SpacePageRequest,
+  SpacePageStateReport,
   SpacePendingInputShowRequest,
   SpaceSelection,
 } from "./spaceBridge";
@@ -90,6 +91,7 @@ import {
 } from "../ui/CreateSpaceAutomationDialog";
 import type { SpaceGestureGate } from "./spaceGestureGate";
 import { createSpaceGestureGate } from "./spaceGestureGate";
+import { useSpaceComposerDock } from "@/lib/spaceComposerDock";
 import { SpaceActionBar } from "./SpaceActionBar";
 import {
   noteSpaceFrameOnScreen,
@@ -119,6 +121,7 @@ import type {
   SpaceFrameErrorCategory,
   SpaceInitContext,
   SpaceMethod,
+  SpacePageState,
   SpaceSessionListRequest,
   SpaceTheme,
 } from "../sdk/spaceProtocol";
@@ -414,6 +417,17 @@ export interface SpaceFrameProps {
    * nothing of it shows over the page the viewer is on.
    */
   parked?: boolean;
+  /**
+   * Starts out of sight, to take over from an older revision's page: it may read the space's
+   * records, and changes, opens or asks for nothing until it is shown.
+   */
+  standby?: boolean;
+  /** What the older revision's page handed over, for this one to take up. */
+  pageState?: SpacePageState;
+  /** The newer revision this page should hand its state to, once the viewer pauses. */
+  handOverTo?: string;
+  /** Told what the page says about both: it can (again each time the frame shows), its state, that it took one up, or a failure. */
+  onPageState?: (report: SpacePageStateReport) => void;
   /** Told when the frame's page can't be kept: it stopped, or never connected. */
   onStopped?: () => void;
   /** Told when the frame's page has connected, from when it can be kept. */
@@ -580,6 +594,10 @@ export function SpaceFrame({
   ticketsViewerId = null,
   ticketsActive,
   hostedComposer,
+  standby = false,
+  pageState,
+  handOverTo,
+  onPageState,
   parked = false,
   onStopped,
   onStarted,
@@ -595,6 +613,8 @@ export function SpaceFrame({
   const pendingHelloRef = useRef<unknown>(undefined);
   const bridgeRef = useRef<SpaceBridge | null>(null);
   const pushRef = useRef<SpacePushSubscription | null>(null);
+  /** The collections the page watches, for a push subscription that starts after its reads. */
+  const watchReadsRef = useRef(new Map<string, number>());
   // A document gets one port. A later load is a reload or a navigation away, which gets a fresh
   // document and nonce, so a page the frame navigated to can never take over the port.
   const handshakeDoneRef = useRef(false);
@@ -638,6 +658,7 @@ export function SpaceFrame({
     ticketsActive,
     homeProjectId: ticketsProject?.id,
     hostedComposer,
+    onPageState,
   });
   latestRef.current = {
     app,
@@ -650,7 +671,24 @@ export function SpaceFrame({
     ticketsActive,
     homeProjectId: ticketsProject?.id,
     hostedComposer,
+    onPageState,
   };
+  // Parked or not shown yet, nothing of the page shows over the app, and no link opens in it.
+  // A page that took over from another counts as shown only once its place is on screen.
+  const [staged, setStaged] = useState(!standby);
+  const offStage = parked || !staged;
+  const stagedRef = useRef(staged);
+  stagedRef.current = staged;
+  const offStageRef = useRef(offStage);
+  offStageRef.current = offStage;
+  // Whether the page said it can hand its state to a newer revision's page.
+  const [handsOver, setHandsOver] = useState(false);
+  // Whether the newer page has this one's state, so it would miss what is typed from now on.
+  const stateGivenRef = useRef(false);
+  // Whether the page was asked for it and hasn't been told that it stays.
+  const askedStateRef = useRef(false);
+  // The same as `stateGivenRef`, only until the page hears whether it stays.
+  const replacingRef = useRef(false);
   const onStoppedRef = useRef(onStopped);
   onStoppedRef.current = onStopped;
   const onStartedRef = useRef(onStarted);
@@ -763,7 +801,7 @@ export function SpaceFrame({
       tapBarRef.current === null &&
       Date.now() - tapBarClosedAtRef.current >= TAP_BAR_REST_MS &&
       !documentHidden() &&
-      !frameOffScreen(parkedRef.current, latestRef.current.ticketsActive),
+      !frameOffScreen(offStageRef.current, latestRef.current.ticketsActive),
     [],
   );
   /** The viewer's answer to sending `request`. The space's call gave up once `signal` aborts. */
@@ -949,7 +987,7 @@ export function SpaceFrame({
       const wanted = () =>
         mountedRef.current &&
         !leaving.signal.aborted &&
-        !frameOffScreen(parkedRef.current, latestRef.current.ticketsActive) &&
+        !frameOffScreen(offStageRef.current, latestRef.current.ticketsActive) &&
         hiddenCountRef.current === hidden;
       void quoteInSpaceSession(
         current,
@@ -1411,13 +1449,51 @@ export function SpaceFrame({
     settleTicketsAccess(allowed, !allowed);
   };
 
+  // Push delivers this space's changes once live. Until then, or with no owner key, the frame polls.
+  // A page not shown yet waits with it: the one on screen has the space's shared socket.
+  const startPush = useCallback(() => {
+    pushRef.current?.release();
+    pushRef.current = null;
+    if (preview || !stagedRef.current || bridgeRef.current === null) return;
+    pushRef.current = subscribeSpacePush(
+      latestRef.current.app.id,
+      {
+        revisionId: latestRef.current.content.revision_id,
+        hidden:
+          frameOffScreen(offStageRef.current, latestRef.current.ticketsActive) || documentHidden(),
+      },
+      {
+        onFrame: (frame) => {
+          const bridge = bridgeRef.current;
+          if (!bridge) return;
+          if (frame.kind === "snapshot") {
+            bridge.deliverSnapshot(frame.collections, frame.partial);
+          } else if (frame.kind === "changed") {
+            bridge.deliverChanges(Object.keys(frame.changed), false, frame.changed);
+          } else if (frame.kind === "resync") {
+            bridge.deliverChanges([], true);
+          }
+        },
+        onLive: (live) => bridgeRef.current?.setPushLive(live),
+      },
+    );
+    for (const [collection, limit] of watchReadsRef.current) {
+      pushRef.current?.watchCollection(collection, limit);
+    }
+  }, [preview]);
   // A link to one item in this space: the frame on screen takes it, and one that isn't leaves it.
   const openWaitingItem = useCallback(() => {
     const { app: shownApp, ticketsActive: active } = latestRef.current;
     const bridge = bridgeRef.current;
-    if (preview || bridge === null || frameOffScreen(parkedRef.current, active)) return;
+    // One that gave its state away leaves the item to whichever page stays.
+    if (preview || bridge === null || replacingRef.current) return;
+    if (frameOffScreen(offStageRef.current, active)) return;
     const item = takeSpaceItem(shownApp.id);
-    if (item !== null) bridge.openItem(item);
+    if (item === null) return;
+    // A state the page is sending just now would miss the item: ask for it again after.
+    if (askedStateRef.current) bridge.cancelPageState();
+    bridge.openItem(item);
+    if (askedStateRef.current) bridge.askPageState();
   }, [preview]);
   useEffect(() => onSpaceItemRequest(openWaitingItem), [openWaitingItem]);
 
@@ -1437,6 +1513,7 @@ export function SpaceFrame({
       const context: SpaceInitContext = {
         protocol: SPACE_PROTOCOL_VERSION,
         hidden: frameOffScreen(parkedRef.current, latest.ticketsActive),
+        ...(stagedRef.current ? {} : { standby: true }),
         theme: currentSpaceTheme(),
         app: { id: latest.app.id, name: latest.app.name },
         revisionId: latest.content.revision_id,
@@ -1460,6 +1537,7 @@ export function SpaceFrame({
         colorScheme: latest.colorScheme === "dark" ? "dark" : "light",
         ...(preview ? { preview: true } : {}),
       };
+      setHandsOver(false);
       // A preview has no project; its ticket calls are refused like any unbound space.
       const ticketsBoundTo = preview ? undefined : latest.ticketsProject;
       // The frame learns only that tickets can be read here, and only with the capability: project
@@ -1501,8 +1579,13 @@ export function SpaceFrame({
         port: channel.port1,
         context: cachedReads.length > 0 ? { ...context, cachedReads } : context,
         watchCache,
+        standby: !stagedRef.current,
         // The push subscription covers each collection the frame watches, so it can reconcile it.
-        onWatchRead: (collection, limit) => pushRef.current?.watchCollection(collection, limit),
+        onWatchRead: (collection, limit) => {
+          const known = watchReadsRef.current.get(collection) ?? 0;
+          watchReadsRef.current.set(collection, Math.max(limit, known));
+          pushRef.current?.watchCollection(collection, limit);
+        },
         callRpc: (method: SpaceMethod, params: Record<string, unknown>, signal: AbortSignal) =>
           preview
             ? previewRpc(method, params)
@@ -1523,6 +1606,17 @@ export function SpaceFrame({
         // A preview has no actions to follow.
         actionProgress: preview ? async () => [] : actionProgress,
         onSelection: preview ? undefined : showSelection,
+        onPageState: preview
+          ? undefined
+          : (report) => {
+              if (report.kind === "ready") setHandsOver(true);
+              else {
+                if (report.kind === "gone") setHandsOver(false);
+                stateGivenRef.current = report.kind === "state";
+                replacingRef.current = report.kind === "state";
+                latestRef.current.onPageState?.(report);
+              }
+            },
         listSessions: preview ? undefined : listSessions,
         tickets: preview
           ? undefined
@@ -1538,7 +1632,7 @@ export function SpaceFrame({
                   );
                 }
                 // A frame parked off screen reads nothing; a Home frame also waits for its Home tab.
-                const hidden = () => parkedRef.current || !latestRef.current.ticketsActive;
+                const hidden = () => offStageRef.current || !latestRef.current.ticketsActive;
                 if (hidden()) throw ticketsHiddenError(home !== undefined);
                 const homeName =
                   home !== undefined && projectId === home.id ? home.name : undefined;
@@ -1586,31 +1680,8 @@ export function SpaceFrame({
           }
         },
       });
-      // Push delivers this space's changes once live. Until then, or with no owner key, the frame polls.
-      pushRef.current?.release();
-      pushRef.current = preview
-        ? null
-        : subscribeSpacePush(
-            latest.app.id,
-            {
-              revisionId: latest.content.revision_id,
-              hidden: frameOffScreen(parkedRef.current, latest.ticketsActive) || documentHidden(),
-            },
-            {
-              onFrame: (frame) => {
-                const bridge = bridgeRef.current;
-                if (!bridge) return;
-                if (frame.kind === "snapshot") {
-                  bridge.deliverSnapshot(frame.collections, frame.partial);
-                } else if (frame.kind === "changed") {
-                  bridge.deliverChanges(Object.keys(frame.changed), false, frame.changed);
-                } else if (frame.kind === "resync") {
-                  bridge.deliverChanges([], true);
-                }
-              },
-              onLive: (live) => bridgeRef.current?.setPushLive(live),
-            },
-          );
+      watchReadsRef.current.clear();
+      startPush();
       onStartedRef.current?.();
       // The context carries the same visibility; this keeps the polls waiting while it is off screen.
       bridgeRef.current.setHidden(frameOffScreen(parkedRef.current, latest.ticketsActive));
@@ -1642,6 +1713,7 @@ export function SpaceFrame({
       ticketReader,
       askTicketsAccess,
       openWaitingItem,
+      startPush,
     ],
   );
 
@@ -1780,11 +1852,28 @@ export function SpaceFrame({
   // Off-screen frames pause SDK polls; parked frames also refuse calls.
   const offScreen = frameOffScreen(parked, ticketsActive);
   useEffect(() => {
+    if (staged || standby || offScreen) return undefined;
+    const stage = () => {
+      if (!documentHidden()) setStaged(true);
+    };
+    stage();
+    document.addEventListener("visibilitychange", stage);
+    return () => document.removeEventListener("visibilitychange", stage);
+  }, [staged, standby, offScreen]);
+  const wasStagedRef = useRef(staged);
+  useEffect(() => {
+    if (wasStagedRef.current || !staged) return;
+    wasStagedRef.current = true;
+    startPush();
+    bridgeRef.current?.endStandby();
+    openWaitingItem();
+  }, [staged, startPush, openWaitingItem]);
+  useEffect(() => {
     bridgeRef.current?.setHidden(offScreen);
     pushRef.current?.setHidden(offScreen || documentHidden());
     openWaitingItem();
   }, [offScreen, openWaitingItem]);
-  const takesItems = !preview && !offScreen;
+  const takesItems = !preview && staged && !offScreen;
   useEffect(() => (takesItems ? noteSpaceFrameOnScreen(app.id) : undefined), [takesItems, app.id]);
   // A backgrounded tab parks the update socket as an off-screen frame does.
   useEffect(() => {
@@ -1810,6 +1899,43 @@ export function SpaceFrame({
       noteSpaceFrameConnected(latestRef.current.app.id);
     }
   }, [parked, preview, closePendingInput, showTapBar]);
+  // What Omnigent opened over the page for it goes with the page, and what is typed there with it.
+  const composerOpen = useSpaceComposerDock((state) => state.open && state.spaceId === app.id);
+  const hostEditorOpen =
+    composerOpen ||
+    automationDraft !== null ||
+    shownPendingInput !== null ||
+    sessionsAccess !== null ||
+    ticketsAccess !== null;
+  useEffect(() => {
+    if (handsOver && !parked) onPageState?.({ kind: "ready" });
+  }, [handsOver, parked, onPageState]);
+  useEffect(() => {
+    if (!handsOver || parked || hostEditorOpen || handOverTo === undefined) return undefined;
+    stateGivenRef.current = false;
+    askedStateRef.current = true;
+    bridgeRef.current?.askPageState();
+    // Not wanted anymore: the page goes on. One that was replaced is gone by then.
+    return () => {
+      askedStateRef.current = false;
+      bridgeRef.current?.cancelPageState();
+      if (!replacingRef.current) return;
+      replacingRef.current = false;
+      // Later: a page that was replaced is gone by then, and the item is the other one's.
+      setTimeout(() => {
+        if (mountedRef.current) openWaitingItem();
+      }, 0);
+    };
+  }, [handsOver, parked, hostEditorOpen, handOverTo, openWaitingItem]);
+  // Opened after the page gave its state: it stays, or what is typed from here on would go.
+  useEffect(() => {
+    if (!hostEditorOpen || handOverTo === undefined || !stateGivenRef.current) return;
+    stateGivenRef.current = false;
+    latestRef.current.onPageState?.({ kind: "failed" });
+  }, [hostEditorOpen, handOverTo]);
+  useEffect(() => {
+    if (pageState !== undefined) bridgeRef.current?.givePageState(pageState);
+  }, [pageState]);
   useEffect(() => {
     if (closedReason !== null) onStoppedRef.current?.();
   }, [closedReason]);
@@ -1822,10 +1948,10 @@ export function SpaceFrame({
         commentsStacked && "max-md:min-h-0",
       )}
     >
-      {sessionId !== undefined && !preview && !parked && (
+      {sessionId !== undefined && !preview && !offStage && (
         <SpaceComposerPopover spaceId={app.id} sessionId={sessionId} areaRef={frameHostRef} />
       )}
-      {sessionId === undefined && hostedComposer !== undefined && !preview && !parked && (
+      {sessionId === undefined && hostedComposer !== undefined && !preview && !offStage && (
         <HostedSpaceComposerPopover
           spaceId={app.id}
           areaRef={frameHostRef}
@@ -1834,7 +1960,7 @@ export function SpaceFrame({
         />
       )}
       {/* A parked frame fetches nothing: its sessions' prompts load again once it shows. */}
-      {pendingInputActive && !preview && !parked && sidebar && (
+      {pendingInputActive && !preview && !offStage && sidebar && (
         <PendingApprovalsSource rows={sidebar.serverInboxRows} onChange={setPendingApprovals} />
       )}
       {shownPendingInput && (
@@ -1963,7 +2089,7 @@ export function SpaceFrame({
       )}
       <Dialog
         // Away from a Home space's Home tab, or while parked, the question waits, as a session's does.
-        open={ticketsAccess !== null && !parked && ticketsActive === true}
+        open={ticketsAccess !== null && !offStage && ticketsActive === true}
         onOpenChange={(open) => !open && settleTicketsAccess(false)}
       >
         <DialogContent
@@ -2020,7 +2146,7 @@ export function SpaceFrame({
       </Dialog>
       <Dialog
         // A parked frame's question waits, still open, for the viewer to come back to it.
-        open={sessionsAccess !== null && !parked}
+        open={sessionsAccess !== null && !offStage}
         onOpenChange={(open) => !open && settleSessionsAccess(false)}
       >
         <DialogContent

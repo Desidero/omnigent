@@ -904,6 +904,150 @@ describe("omnigent SDK runtime", () => {
     });
   });
 
+  it("waits with handing over while the viewer types, and gives the state to the next page", async () => {
+    vi.useFakeTimers();
+    try {
+      const listeners = new Map<string, () => void>();
+      const field = { tagName: "TEXTAREA" };
+      const page = {
+        visibilityState: "visible",
+        body: { inert: false },
+        activeElement: field as { tagName: string } | null,
+        hasFocus: () => focused,
+        addEventListener: (type: string, listener: () => void) => listeners.set(type, listener),
+        querySelector: () => dialog,
+      };
+      let dialog: object | null = {};
+      let focused = true;
+      const runtime = loadRuntime({ document: page as unknown as Document });
+      const { hostPort, client } = await connected(runtime);
+      const typed = () => {
+        const event = {
+          type: "keydown",
+          preventDefault: vi.fn(),
+          stopImmediatePropagation: vi.fn(),
+        };
+        runtime.dispatch("keydown", event);
+        return event.preventDefault.mock.calls.length === 0;
+      };
+      const states = () =>
+        requestsWithMethod(hostPort, "ui.v1.pageState").filter(
+          (request) => "state" in (request.params as object),
+        );
+      client.page.keepState({ save: () => "half written", restore: () => undefined });
+      hostPort.postMessage({ v: 1, kind: "event", event: "ui.handOver" });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(states()).toEqual([]);
+
+      // Leaving the field is a tap: the page keeps still until that tap is well over.
+      page.activeElement = null;
+      listeners.get("pointerdown")?.();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(states()).toEqual([]);
+      // A dialog of the page's own is something they are doing too.
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(states()).toEqual([]);
+      expect(typed()).toBe(true);
+      // Also one they left open to look at something else.
+      hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(states()).toEqual([]);
+      hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
+      dialog = null;
+      const button = { tagName: "BUTTON", focus: vi.fn() };
+      page.activeElement = button;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(states()).toHaveLength(1);
+
+      // What they typed from here on would be missing in the newer page, so it takes no input.
+      expect(page.body.inert).toBe(true);
+      expect(typed()).toBe(false);
+      // They went to type elsewhere in Omnigent: the page leaves the focus there.
+      focused = false;
+      hostPort.postMessage({ v: 1, kind: "event", event: "ui.handOver", cancelled: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.body.inert).toBe(false);
+      expect(button.focus).not.toHaveBeenCalled();
+      expect(typed()).toBe(true);
+
+      // With no answer it asks to stay. Until Omnigent has heard that, it may still be replaced,
+      // so it takes no input, however many calls it has open.
+      for (let count = 0; count < 8; count += 1) {
+        client.data
+          .collection("cards")
+          .get(`c${count}`)
+          .catch(() => undefined);
+      }
+      hostPort.postMessage({ v: 1, kind: "event", event: "ui.handOver" });
+      await vi.advanceTimersByTimeAsync(14_900);
+      expect(states()).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(100);
+      const asked = requestsWithMethod(hostPort, "ui.v1.pageState").at(-1);
+      expect(asked?.params).toEqual({ failed: true });
+      expect(page.body.inert).toBe(true);
+      // Nor when its own wait for that answer ends: only an answer tells that it stays.
+      await vi.advanceTimersByTimeAsync(15_250);
+      expect(page.body.inert).toBe(true);
+      const again = requestsWithMethod(hostPort, "ui.v1.pageState").at(-1);
+      expect(again).toMatchObject({ params: { failed: true } });
+      expect(again?.id).not.toBe(asked?.id);
+      respond(hostPort, { id: again?.id, ok: true, result: null });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.body.inert).toBe(false);
+
+      // A page that ends its client meanwhile says so, and still waits to hear that it stays.
+      hostPort.postMessage({ v: 1, kind: "event", event: "ui.handOver" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.body.inert).toBe(true);
+      client.dispose();
+      expect(requestsWithMethod(hostPort, "ui.v1.pageState").at(-1)?.params).toEqual({
+        gone: true,
+      });
+      expect(page.body.inert).toBe(true);
+      hostPort.postMessage({ v: 1, kind: "event", event: "ui.handOver", cancelled: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.body.inert).toBe(false);
+
+      // One whose `save` ends the client is not paused: nothing could tell it to go on.
+      const ending = await connected(loadRuntime({ document: page as unknown as Document }));
+      const save = () => {
+        ending.client.dispose();
+        return "half written";
+      };
+      ending.client.page.keepState({ save, restore: () => undefined });
+      ending.hostPort.postMessage({ v: 1, kind: "event", event: "ui.handOver" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.body.inert).toBe(false);
+
+      const { state } = states()[0].params as { state: unknown };
+      const next = await connected(loadRuntime());
+      const reports = () =>
+        requestsWithMethod(next.hostPort, "ui.v1.pageState").map((request) => request.params);
+      next.hostPort.postMessage({ v: 1, kind: "event", event: "ui.takeOver", state });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reports()).toEqual([{ failed: true }]);
+      const restore = vi.fn();
+      next.client.page.keepState({ save: () => null, restore });
+      next.hostPort.postMessage({ v: 1, kind: "event", event: "ui.takeOver", state });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(restore).toHaveBeenCalledExactlyOnceWith("half written");
+      expect(reports().slice(1)).toEqual([{}, { restored: true }]);
+      restore.mockImplementation(() => {
+        throw new Error("another shape");
+      });
+      next.hostPort.postMessage({ v: 1, kind: "event", event: "ui.takeOver", state });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reports().at(-1)).toEqual({ failed: true });
+      // One that is still waiting for something hasn't put the words back.
+      restore.mockImplementation(() => new Promise(() => undefined));
+      next.hostPort.postMessage({ v: 1, kind: "event", event: "ui.takeOver", state });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reports().slice(-2)).toEqual([{ failed: true }, { failed: true }]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   describe("host push", () => {
     let client: OmnigentClient;
     let hostPort: FakePort;
@@ -1073,6 +1217,77 @@ describe("omnigent SDK runtime", () => {
       stop();
       await pushEvent({ event: "navigation.openItem", item: "n9" });
       expect(opened).toEqual(["n7", "n8"]);
+    });
+
+    it("reads records before it is shown, and is visible only from then on", async () => {
+      const opening = connected(loadRuntime(), {
+        ...CONTEXT,
+        standby: true,
+        capabilities: ["data.read", "sessions.read"],
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      const page = await opening;
+      const seen: boolean[] = [];
+      page.client.ui.onVisibilityChange((visible) => seen.push(visible));
+      page.client.data.collection("cards").watch(() => undefined);
+      await vi.advanceTimersByTimeAsync(0);
+      // A watch asks for the changes first; a hidden page would not ask at all.
+      expect(requestsWithMethod(page.hostPort, "data.v1.changes")).toHaveLength(1);
+      expect(page.client.ui.visible).toBe(false);
+      // The viewer may type on in the older page for long. However many wait for that, the page
+      // can still report that it took over.
+      const failed = vi.fn();
+      for (let count = 0; count < 9; count += 1) page.client.sessions.list().catch(failed);
+      const sessions = () => requestsWithMethod(page.hostPort, "sessions.v1.list");
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(failed).not.toHaveBeenCalled();
+      expect(sessions()).toEqual([]);
+      page.client.page.keepState({ save: () => null, restore: () => undefined });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(requestsWithMethod(page.hostPort, "ui.v1.pageState")).toHaveLength(1);
+      page.hostPort.postMessage({ v: 1, kind: "event", event: "ui.shown" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.client.ui.visible).toBe(true);
+      expect(seen).toEqual([true]);
+      expect(sessions().length).toBeGreaterThan(0);
+    });
+
+    it("hands its state over once its changes are saved, and says when it can't", async () => {
+      const handOvers = () =>
+        requestsWithMethod(hostPort, "ui.v1.pageState").map((request) => request.params);
+      let state: unknown = { open: "n7", words: "half written" };
+      client.page.keepState({ save: () => state as never, restore: () => undefined });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(handOvers()).toEqual([{}]);
+
+      void client.data.collection("cards").create({ title: "Saving" });
+      await pushEvent({ event: "ui.handOver", attempt: 3 });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(handOvers()).toHaveLength(1);
+      const saving = requestsWithMethod(hostPort, "data.v1.create").at(-1);
+      respond(hostPort, { id: saving?.id, ok: true, result: { id: "c1", version: "1" } });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(handOvers().slice(1)).toEqual([
+        { state: { value: state, scrollX: 0, scrollY: 0 }, attempt: 3 },
+      ]);
+
+      // Too many calls at once is no reason to give up.
+      const sent = requestsWithMethod(hostPort, "ui.v1.pageState").at(-1);
+      const error = { code: "RESOURCE_EXHAUSTED", message: "Too many calls" };
+      respond(hostPort, { id: sent?.id, ok: false, error });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(handOvers()).toHaveLength(3);
+      expect(handOvers().at(-1)).toHaveProperty("state");
+
+      state = { broken: () => undefined };
+      await pushEvent({ event: "ui.handOver" });
+      expect(handOvers().at(-1)).toEqual({ failed: true });
+      // The host must hear of it, or it would wait with the newer page for good.
+      const failed = requestsWithMethod(hostPort, "ui.v1.pageState").at(-1);
+      respond(hostPort, { id: failed?.id, ok: false, error });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(handOvers()).toHaveLength(5);
+      expect(handOvers().at(-1)).toEqual({ failed: true });
     });
 
     it("reads a watch created after push takes over from a page that started hidden", async () => {

@@ -21,6 +21,7 @@ import type {
   SpaceResponseMessage,
   SpaceTheme,
   SpaceWireError,
+  SpacePageState,
 } from "../sdk/spaceProtocol";
 import {
   SPACE_LIMITS,
@@ -105,6 +106,10 @@ export interface StartSpaceBridgeOptions {
   ) => Promise<Record<string, unknown>>;
   /** Receives what the viewer selected in the space, or null once the selection is gone. */
   onSelection?: (selection: SpaceSelection | null) => void;
+  /** The page is not shown yet: until `endStandby` it reads records, and anything else fails. */
+  standby?: boolean;
+  /** Receives what the page says about handing its state to a newer revision's page. */
+  onPageState?: (report: SpacePageStateReport) => void;
   /** Reads action progress for `agent.v1.progress`: the given IDs, or the viewer's tracked actions. */
   actionProgress?: (actionIds: string[], signal: AbortSignal) => Promise<Record<string, unknown>[]>;
   /**
@@ -205,6 +210,14 @@ export interface SpaceBridge {
    * the frame makes is refused: a parked space reads and writes nothing.
    */
   setParked: (parked: boolean) => void;
+  /** The page is shown now: it may do all that a shown page may. */
+  endStandby: () => void;
+  /** Asks the page for what the viewer has in it, for a newer revision's page to take up. */
+  askPageState: () => void;
+  /** The page stays after all: it takes input again. */
+  cancelPageState: () => void;
+  /** Gives the page what an older revision's page handed over. */
+  givePageState: (state: SpacePageState) => void;
   /**
    * A newer revision is published. The server judges the frame's record calls and actions by it,
    * but the host answers for the viewer's sessions and tickets, which that revision may no longer
@@ -460,6 +473,36 @@ function finiteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
+/**
+ * What a page said with `ui.v1.pageState`: that it can hand over and take over, its state, that
+ * it took another page's state up, or that one of these failed.
+ */
+export type SpacePageStateReport =
+  | { kind: "ready" }
+  | { kind: "state"; state: SpacePageState }
+  | { kind: "restored" }
+  | { kind: "failed" }
+  /** The page ended its SDK client: it can't hand over anymore. */
+  | { kind: "gone" };
+
+/** Validates a `ui.v1.pageState` report. */
+export function toPageStateReport(params: Record<string, unknown>): SpacePageStateReport {
+  requireKeys(params, [], ["state", "attempt", "restored", "failed", "gone"]);
+  if (params.gone !== undefined) return { kind: "gone" };
+  if (params.failed !== undefined) return { kind: "failed" };
+  if (params.restored !== undefined) return { kind: "restored" };
+  if (params.state === undefined) return { kind: "ready" };
+  const state = params.state;
+  if (!isRecord(state) || !finiteNumber(state.scrollX) || !finiteNumber(state.scrollY)) {
+    throw new BridgeError("INVALID_ARGUMENT", "Invalid page state");
+  }
+  const { value, scrollX, scrollY } = state;
+  return {
+    kind: "state",
+    state: { value: value ?? null, scrollX: scrollX as number, scrollY: scrollY as number },
+  };
+}
+
 /** Validates a `ui.v1.selection` report. */
 export function toSelection(params: Record<string, unknown>): SpaceSelection | null {
   requireKeys(params, ["selection"], []);
@@ -701,6 +744,7 @@ export function toRpcParams(
     case "agent.v1.request":
     case "agent.v1.progress":
     case "ui.v1.selection":
+    case "ui.v1.pageState":
       throw new BridgeError("INTERNAL", "Navigation and action calls are handled by the host");
   }
 }
@@ -778,6 +822,7 @@ export function toSdkResult(method: SpaceMethod, result: unknown): unknown {
     case "agent.v1.request":
     case "agent.v1.progress":
     case "ui.v1.selection":
+    case "ui.v1.pageState":
       return result;
   }
 }
@@ -893,6 +938,15 @@ function keptParams(rpcParams: Record<string, unknown>): SpaceCachedRead["params
   };
 }
 
+/** A hand-over takes a handful of reports; a page that sends more isn't handed over. */
+const MAX_PAGE_STATES_PER_MINUTE = 60;
+
+/** What a page not shown yet may call besides reading records: none of it asks or changes anything. */
+const STANDBY_METHODS: ReadonlySet<SpaceMethod> = new Set<SpaceMethod>([
+  "agent.v1.progress",
+  "ui.v1.pageState",
+]);
+
 /** One call's deadline: held while the viewer decides, then running again from a fresh full deadline. */
 interface CallDeadline {
   hold: () => void;
@@ -909,6 +963,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
     requestAction,
     actionProgress,
     onSelection,
+    onPageState,
     listSessions,
     tickets,
     pendingInput,
@@ -922,6 +977,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
   const granted = new Set<SpaceCapability>(context.capabilities);
   const inFlight = new Map<string, AbortController>();
   const recentRequests: number[] = [];
+  const recentPageStates: number[] = [];
   let violations = 0;
   let closed = false;
   let revisionChanged = false;
@@ -985,6 +1041,10 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
   let frameHidden = false;
   // Whether the frame is parked, where its calls are refused.
   let frameParked = false;
+  let standby = options.standby === true;
+  let handOverAttempts = 0;
+  /** The request for the page's state that still stands. */
+  let openHandOver: number | undefined;
 
   function recordViolation(): void {
     violations += 1;
@@ -993,15 +1053,15 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
     }
   }
 
-  function withinRateBudget(): boolean {
+  function withinRateBudget(recent: number[], limit: number): boolean {
     const windowStart = now() - 60_000;
-    while (recentRequests.length > 0 && recentRequests[0] <= windowStart) {
-      recentRequests.shift();
+    while (recent.length > 0 && recent[0] <= windowStart) {
+      recent.shift();
     }
-    if (recentRequests.length >= SPACE_LIMITS.maxRequestsPerMinute) {
+    if (recent.length >= limit) {
       return false;
     }
-    recentRequests.push(now());
+    recent.push(now());
     return true;
   }
 
@@ -1099,6 +1159,21 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
           ok: true,
           result: { shown: Boolean(onSelection) },
         });
+        return;
+      }
+      if (message.method === "ui.v1.pageState") {
+        const report = toPageStateReport(message.params);
+        // Answered first: the report can end this page.
+        respond({
+          v: SPACE_PROTOCOL_VERSION,
+          kind: "response",
+          id: message.id,
+          ok: true,
+          result: null,
+        });
+        // The page went on after this state was taken: it would miss what they typed since.
+        if (report.kind === "state" && message.params.attempt !== openHandOver) return;
+        onPageState?.(report);
         return;
       }
       if (message.method === "agent.v1.progress") {
@@ -1312,7 +1387,8 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
       recordViolation();
       return;
     }
-    if (frameParked) {
+    const endsHandOver = message.method === "ui.v1.pageState" && message.params.gone !== undefined;
+    if (frameParked && !endsHandOver) {
       // A parked frame acts for no one: it reaches the server again once it shows.
       fail(message.id, { code: "UNAVAILABLE", message: "This space is not on screen." });
       return;
@@ -1325,6 +1401,12 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
       });
       return;
     }
+    if (standby && required !== "data.read" && !STANDBY_METHODS.has(message.method)) {
+      // Never kept for later: this page may be thrown away, and a change it makes on load would
+      // be made without the viewer, and again by the page that is shown in the end.
+      fail(message.id, { code: "UNAVAILABLE", message: "This page is not shown yet." });
+      return;
+    }
     if (superseded && (required === "sessions.read" || required === "tickets.read")) {
       fail(message.id, {
         code: "REVISION_CHANGED",
@@ -1332,11 +1414,19 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
       });
       return;
     }
-    if (inFlight.size >= SPACE_LIMITS.maxInFlightRequests || !withinRateBudget()) {
+    // Whether a page may be replaced must not wait for its reads: it has a budget of its own.
+    const handingOver = message.method === "ui.v1.pageState";
+    const allowed = handingOver
+      ? withinRateBudget(recentPageStates, MAX_PAGE_STATES_PER_MINUTE)
+      : inFlight.size < SPACE_LIMITS.maxInFlightRequests &&
+        withinRateBudget(recentRequests, SPACE_LIMITS.maxRequestsPerMinute);
+    if (!allowed) {
       fail(message.id, {
         code: "RESOURCE_EXHAUSTED",
         message: "Too many calls from this app.",
       });
+      // The page may be waiting for this one without taking input: it goes on instead.
+      if (handingOver) onPageState?.({ kind: "failed" });
       return;
     }
     const controller = new AbortController();
@@ -1422,6 +1512,36 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
     },
     setSuperseded: () => {
       superseded = true;
+    },
+    endStandby: () => {
+      if (closed || !standby) return;
+      standby = false;
+      port.postMessage({ v: SPACE_PROTOCOL_VERSION, kind: "event", event: "ui.shown" });
+    },
+    askPageState: () => {
+      if (closed) return;
+      handOverAttempts += 1;
+      openHandOver = handOverAttempts;
+      port.postMessage({
+        v: SPACE_PROTOCOL_VERSION,
+        kind: "event",
+        event: "ui.handOver",
+        attempt: openHandOver,
+      });
+    },
+    cancelPageState: () => {
+      openHandOver = undefined;
+      if (closed) return;
+      port.postMessage({
+        v: SPACE_PROTOCOL_VERSION,
+        kind: "event",
+        event: "ui.handOver",
+        cancelled: true,
+      });
+    },
+    givePageState: (state) => {
+      if (closed) return;
+      port.postMessage({ v: SPACE_PROTOCOL_VERSION, kind: "event", event: "ui.takeOver", state });
     },
     setParked: (parked) => {
       if (closed) return;

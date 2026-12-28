@@ -397,6 +397,11 @@ async def test_an_owner_builds_publishes_and_uses_a_space(
     assert set(space) >= {"viewer_principal_id", "published_revision", "version", "permissions"}
     assert "workspace_path" not in space and "anchor_ids" not in space
 
+    # The web app compares the two, to give a page's state only to the same account's next page.
+    content = (await client.get(f"{base}/content", headers=_as(ALICE))).json()
+    assert content["viewer_principal_id"] == space["viewer_principal_id"]
+    assert content["viewer_principal_id"] != content["viewer"]["id"]
+
     created = await client.post(
         f"{base}/rpc",
         json=_rpc(space, "create", value={"title": "Ship"}, operation_id="c1"),

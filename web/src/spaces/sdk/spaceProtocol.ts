@@ -117,8 +117,14 @@ export const SPACE_AGENT_METHODS = ["agent.v1.request", "agent.v1.progress"] as 
  * `ui.v1.selection` reports what the viewer selected in the space (or `null` once cleared), so
  * Omnigent can offer Reply and Ask in side chat for it, as in a session. The SDK sends it by
  * itself; spaces do not call it.
+ *
+ * `ui.v1.pageState` hands over what the viewer has in the page, for the page of a newer revision
+ * to take up. Without `state` it says that this page can give and take such a state; with it, it
+ * answers `ui.handOver`; `restored` answers `ui.takeOver`, and `failed` says that either went
+ * wrong. `attempt` repeats the number of the `ui.handOver` it answers, and `gone` says that the
+ * page dropped its client and can no longer hand over. The SDK sends it for `client.page.keepState`.
  */
-export const SPACE_UI_METHODS = ["ui.v1.selection"] as const;
+export const SPACE_UI_METHODS = ["ui.v1.selection", "ui.v1.pageState"] as const;
 
 export type SpaceDataMethod = (typeof SPACE_DATA_METHODS)[number];
 export type SpaceSessionMethod = (typeof SPACE_SESSION_METHODS)[number];
@@ -154,6 +160,7 @@ export const SPACE_METHOD_CAPABILITY: Record<SpaceMethod, SpaceCapability | null
   "agent.v1.request": null,
   "agent.v1.progress": null,
   "ui.v1.selection": null,
+  "ui.v1.pageState": null,
 };
 
 /** Methods with side effects. They are never retried automatically. */
@@ -291,6 +298,8 @@ export interface SpaceInitContext {
   preview?: boolean;
   /** Off screen when the frame connects; a later change follows as a `ui.visibility` event. Older hosts omit it. */
   hidden?: boolean;
+  /** The page is not shown yet: a newer revision's, started out of sight beside the older page. */
+  standby?: boolean;
   /** Watch reads an earlier frame of this app made in the same context; see `spaceWatchCache`. */
   cachedReads?: SpaceCachedRead[];
   /** The app's look when the frame connects; a change follows as a `ui.theme` event. Older hosts omit it. */
@@ -305,6 +314,13 @@ export interface SpaceInitContext {
    * itself. The viewer still decides per project; no project is named to the frame.
    */
   ticketProjectsAvailable?: boolean;
+}
+
+/** What a page handed over: the value its `save` returned, and where it was scrolled to. */
+export interface SpacePageState {
+  value: unknown;
+  scrollX: number;
+  scrollY: number;
 }
 
 /** The app's look as a frame applies it: its scheme and the values of the design tokens (`--omni-*`). */
@@ -438,6 +454,13 @@ export interface SpaceSessionsConsentMessage {
   pending: boolean;
 }
 
+/** A page started out of sight (`standby` in its context) is shown to the viewer now. */
+export interface SpaceShownMessage {
+  v: typeof SPACE_PROTOCOL_VERSION;
+  kind: "event";
+  event: "ui.shown";
+}
+
 /**
  * Whether Omnigent keeps the frame off screen (`hidden`), to show it again later without loading
  * it anew. While it does, the frame's polls wait; they run once it shows again.
@@ -457,7 +480,30 @@ export interface SpaceOpenItemMessage {
   item: string;
 }
 
+/**
+ * A newer revision's page is ready: this one answers with `ui.v1.pageState` once the viewer
+ * pauses, and takes no input from then on. With `cancelled` it stays after all, and goes on.
+ */
+export interface SpaceHandOverMessage {
+  v: typeof SPACE_PROTOCOL_VERSION;
+  kind: "event";
+  event: "ui.handOver";
+  cancelled?: boolean;
+  /** Which request this is. The state names it, so one sent before a cancel is not used after it. */
+  attempt?: number;
+}
+
+/** What the older revision's page handed over, for this one to take up before it is shown. */
+export interface SpaceTakeOverMessage {
+  v: typeof SPACE_PROTOCOL_VERSION;
+  kind: "event";
+  event: "ui.takeOver";
+  state: SpacePageState;
+}
+
 export type SpaceHostMessage =
+  | SpaceHandOverMessage
+  | SpaceTakeOverMessage
   | SpaceInitMessage
   | SpaceResponseMessage
   | SpaceAgentStartingMessage

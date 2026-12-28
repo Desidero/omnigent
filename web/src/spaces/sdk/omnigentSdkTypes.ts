@@ -476,6 +476,16 @@ export interface OmnigentWatch {
  */
 export type OmnigentRequirement = "write" | "own-write" | "action";
 
+export interface OmnigentPage {
+  /**
+   * Lets a newer version of this page load by itself while the viewer is in it. The new page starts
+   * out of sight. Once the viewer pauses, `save()` returns what they would lose (the open item, the
+   * tab, unsent text) as JSON, and the new page gets it in `restore(state)` and is shown. If
+   * either throws, this page stays. Both are synchronous. Absent on older hosts.
+   */
+  keepState: <T extends JsonValue>(keeper: { save: () => T; restore: (state: T) => void }) => void;
+}
+
 export interface OmnigentClient {
   readonly context: OmnigentClientContext;
   readonly capabilities: readonly SpaceCapability[];
@@ -488,6 +498,7 @@ export interface OmnigentClient {
   tickets: OmnigentTickets;
   sessions: OmnigentSessions;
   navigation: OmnigentNavigation;
+  page: OmnigentPage;
   agent: OmnigentAgent;
   ui: {
     readonly colorScheme: "light" | "dark";
