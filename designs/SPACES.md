@@ -272,6 +272,19 @@ and tells the viewer, who can reload it; it does not reload it on its own. A spa
 an agent working for someone who can publish it, so the risk is a page that an agent wrote
 in error or from untrusted input; review a space before granting it session access.
 
+## Publishing while the space is open
+
+A page that is open when a newer revision is published stays on screen once the viewer has
+used it, and must not cost them what they typed. Its record calls run under the published
+revision's approvals, scopes and rules, whichever revision they name, and are refused with
+`REVISION_CHANGED` only for a collection the published revision no longer has: the schema and
+scope of an existing collection never change. Its actions and links work as before. The
+answers name the published revision, so the web app offers to load it.
+
+The host answers for the viewer's sessions and tickets itself, so once it knows of the newer
+revision, which may no longer ask for them, the older page gets no more of those. The live
+update socket accepts only the published revision; the older page checks for changes instead.
+
 ## Actions need a gesture
 
 A frame call that acts for the viewer (an action request, a navigation) is allowed only right

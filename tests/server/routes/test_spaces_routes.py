@@ -514,12 +514,45 @@ async def test_the_frame_learns_when_the_published_revision_changed(
         json={"revision_id": revision.json()["id"], "if_version": space["version"]},
         headers=_as(ALICE),
     )
+    same = await client.post(f"{base}/rpc", json=_rpc(space, "get", id="x"), headers=_as(ALICE))
+    # Its collection is unchanged, so the open page is answered and told of the newer revision.
+    assert same.status_code == 200
+    assert same.json()["result"] is None
+    assert same.json()["published_revision"] == newer.json()["published_revision"]
+
+    # The newer revision has no data.write: the refusal keeps its own code and says so too.
+    denied = await client.post(
+        f"{base}/rpc",
+        json=_rpc(space, "create", id="x", value={}, operation_id="op-1"),
+        headers=_as(ALICE),
+    )
+    assert denied.status_code == 403
+    assert denied.json()["error"]["code"] == "PERMISSION_DENIED"
+    assert denied.json()["error"]["details"] == {
+        "newer_revision": newer.json()["published_revision"]
+    }
+
+    changed = await client.post(
+        f"{base}/revisions",
+        json={
+            "html": "<main>v3</main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read"],
+            "collections": {"notes": {"type": "object"}},
+        },
+        headers=_as(ALICE),
+    )
+    newest = await client.post(
+        f"{base}/publish",
+        json={"revision_id": changed.json()["id"], "if_version": newer.json()["version"]},
+        headers=_as(ALICE),
+    )
     stale = await client.post(f"{base}/rpc", json=_rpc(space, "get", id="x"), headers=_as(ALICE))
     assert stale.status_code == 409
     assert stale.json()["error"]["request_id"] == "req-1"
     assert stale.json()["error"]["details"] == {
         "reason": "REVISION_CHANGED",
-        "published_revision": newer.json()["published_revision"],
+        "published_revision": newest.json()["published_revision"],
     }
 
 
@@ -2292,12 +2325,12 @@ async def test_rpc_and_action_progress_polls_log_only_their_failures(
         headers=_as(ALICE),
     )
     assert undeclared.status_code == 400, undeclared.text
-    unknown_revision = await client.post(
+    dropped_collection = await client.post(
         f"{base}/rpc",
-        json=_rpc(space, "changes", revision="0" * 32),
+        json=_rpc(space, "changes", revision="0" * 32, collection="dropped"),
         headers=_as(ALICE),
     )
-    assert unknown_revision.status_code == 409, unknown_revision.text
+    assert dropped_collection.status_code == 409, dropped_collection.text
     progress = await client.get(f"{base}/actions/progress", headers=_as(ALICE))
     assert progress.status_code == 200, progress.text
     too_many = await client.get(
