@@ -61,11 +61,11 @@ Signed-off-by: Desidero <desidero@gmail.com>
  tests/runner/test_github_resource.py          |   42 +-
  tests/runner/test_gitlab_provider.py          |    2 +
  tests/runner/test_pr_resource_azure_devops.py |   10 +-
- .../blocks/ChatMarkdown.linkRules.test.tsx    |  435 +++++++
- web/src/components/blocks/ChatMarkdown.tsx    |  120 +-
+ .../blocks/ChatMarkdown.linkRules.test.tsx    |  397 +++++++
+ web/src/components/blocks/ChatMarkdown.tsx    |  188 +++-
  .../components/chat/LinkRulesScope.test.ts    |   69 ++
  web/src/components/chat/LinkRulesScope.tsx    |   88 ++
- web/src/components/chat/Transcript.tsx        |    3 +-
+ web/src/components/chat/Transcript.tsx        |   13 +-
  web/src/hooks/useLinkRules.ts                 |   14 +
  web/src/hooks/usePullRequests.ts              |    2 +
  web/src/lib/linkRules.test.ts                 |  489 ++++++++
@@ -78,7 +78,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  .../pages/settings/search/catalog/general.ts  |   52 +
  .../search/settingsPageAudit.test.tsx         |   52 +-
  .../search/settingsUnownedBaseline.ts         |    8 +
- 26 files changed, 3213 insertions(+), 34 deletions(-)
+ 26 files changed, 3217 insertions(+), 70 deletions(-)
  create mode 100644 web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
  create mode 100644 web/src/components/chat/LinkRulesScope.test.ts
  create mode 100644 web/src/components/chat/LinkRulesScope.tsx
@@ -90,7 +90,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  create mode 100644 web/src/pages/settings/LinkRulesSettingsGroup.tsx
 
 diff --git a/docs/chat-link-rules.md b/docs/chat-link-rules.md
-index a5a538db945f88705ec601e11f79d40c59749a59..8d442ba1d3b71c8c0c099476cdd2db6bde4168e3 100644
+index a5a538db945f88705ec601e11f79d40c59749a59..0e63c6e32556698af584782fb67ddf63f00ca124 100644
 --- a/docs/chat-link-rules.md
 +++ b/docs/chat-link-rules.md
 @@ -4,6 +4,93 @@ Link rules turn short references in chat messages, such as `BST-2135` or
@@ -115,8 +115,8 @@ index a5a538db945f88705ec601e11f79d40c59749a59..8d442ba1d3b71c8c0c099476cdd2db6b
 +
 +## In the chat
 +
-+Rules apply to agent and user messages alike, after item labels (`[Q2]`) and
-+file links have been found, and never inside links, inline code, code blocks
++Rules apply to agent and user messages alike, after file links
++have been found, and never inside links, inline code, code blocks
 +or raw HTML. Where two rules match overlapping text, the match that starts
 +first wins, then the rule listed first. A link's tooltip names its rule.
 +A bare `#1234` is not a rule's to link: it stays with Omnigent's built-in
@@ -457,12 +457,12 @@ index cfa3ecb3e0f76c280a633efffef4aa4b783aaf2b..8e442d6205425f672d42855a282f2f66
  
 diff --git a/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx b/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..edd1f9426dbb7a0fbbb452918464592a43fe2479
+index 0000000000000000000000000000000000000000..027a2490d7b0566e986aab3feb6c8868b3d20706
 --- /dev/null
 +++ b/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
-@@ -0,0 +1,435 @@
+@@ -0,0 +1,397 @@
 +// Link rules in chat markdown: references in plain text become links after
-+// item labels and file links have taken theirs, and text in links, code and
++// file links have taken theirs, and text in links, code and
 +// code blocks is never rewritten.
 +
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -470,13 +470,6 @@ index 0000000000000000000000000000000000000000..edd1f9426dbb7a0fbbb452918464592a
 +import { MemoryRouter, useLocation } from "react-router-dom";
 +import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 +import type { PullRequestInfo } from "@/hooks/usePullRequests";
-+import {
-+  ItemLabelIndexContext,
-+  ItemLabelMessageContext,
-+  ItemLabelSessionContext,
-+  buildItemLabelIndex,
-+  type ItemLabelSource,
-+} from "@/lib/itemLabels";
 +import {
 +  compileLinkRules,
 +  type LinkRule,
@@ -517,14 +510,6 @@ index 0000000000000000000000000000000000000000..edd1f9426dbb7a0fbbb452918464592a
 +  pullNumbers: new Set(),
 +};
 +
-+const DEFINING: ItemLabelSource = {
-+  messageId: "resp_1",
-+  role: "assistant",
-+  text: "[Q1] Should BST-1 ship? [Q2] Who reviews it?",
-+};
-+
-+const INDEX = buildItemLabelIndex([{ source: DEFINING, labels: ["Q1", "Q2"], struck: [] }]);
-+
 +beforeEach(() => {
 +  vi.stubGlobal(
 +    "fetch",
@@ -563,20 +548,11 @@ index 0000000000000000000000000000000000000000..edd1f9426dbb7a0fbbb452918464592a
 +  return (
 +    <QueryClientProvider client={client}>
 +      <MemoryRouter initialEntries={["/c/current"]}>
-+        <ItemLabelSessionContext.Provider value="current">
-+          <ItemLabelIndexContext.Provider value={INDEX}>
-+            <ItemLabelMessageContext.Provider value="resp_2">
-+              <LinkRuleMatchersContext.Provider value={matchers}>
-+                <FilePathAwareMessageResponse
-+                  breaks={breaks}
-+                  linkPullRequestRefs={linkPullRequestRefs}
-+                >
-+                  {markdown}
-+                </FilePathAwareMessageResponse>
-+              </LinkRuleMatchersContext.Provider>
-+            </ItemLabelMessageContext.Provider>
-+          </ItemLabelIndexContext.Provider>
-+        </ItemLabelSessionContext.Provider>
++        <LinkRuleMatchersContext.Provider value={matchers}>
++          <FilePathAwareMessageResponse breaks={breaks} linkPullRequestRefs={linkPullRequestRefs}>
++            {markdown}
++          </FilePathAwareMessageResponse>
++        </LinkRuleMatchersContext.Provider>
 +        <LocationProbe />
 +      </MemoryRouter>
 +    </QueryClientProvider>
@@ -621,11 +597,9 @@ index 0000000000000000000000000000000000000000..edd1f9426dbb7a0fbbb452918464592a
 +    expect(screen.getByText("BST-3 link").getAttribute("href")).toBe("https://example.com/other");
 +  });
 +
-+  it("runs after item labels and file links", async () => {
-+    renderMarkdown("[Q1] covers BST-5 and [notes](docs/BST-6.md).");
++  it("runs after file links", async () => {
++    renderMarkdown("BST-5 and [notes](docs/BST-6.md).");
 +    await screen.findByText("BST-5", { selector: "a" });
-+    // The label is still a chip, not a rule link.
-+    expect(screen.getByRole("button", { name: /Q1/ })).toBeTruthy();
 +    // The file link keeps its path; the rule doesn't relink its text.
 +    expect(linkFor("BST-6")).toBe(null);
 +  });
@@ -741,18 +715,6 @@ index 0000000000000000000000000000000000000000..edd1f9426dbb7a0fbbb452918464592a
 +    const paragraph = await screen.findByText(/Use color/);
 +    view.rerender(markdownTree(message, compileLinkRules([JIRA], GITHUB), client, false, true));
 +    expect(screen.getByText(/Use color/)).toBe(paragraph);
-+  });
-+
-+  it("keeps a message mounted when new rules match only an item label it already shows", async () => {
-+    const client = new QueryClient();
-+    const message = "See [Q3] for the open question.";
-+    const questions: LinkRule = { ...JIRA, pattern: "Q{num}", url: "https://q.example.com/{num}" };
-+    const view = render(markdownTree(message, [], client, false, true));
-+    const paragraph = await screen.findByText(/for the open question/);
-+    view.rerender(
-+      markdownTree(message, compileLinkRules([questions], GITHUB), client, false, true),
-+    );
-+    expect(screen.getByText(/for the open question/)).toBe(paragraph);
 +  });
 +
 +  it("follows new rules for a reference written with a Markdown escape", async () => {
@@ -897,10 +859,10 @@ index 0000000000000000000000000000000000000000..edd1f9426dbb7a0fbbb452918464592a
 +  });
 +});
 diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
-index ae1eb32d023831ca3e06f718e1529ec77abe7c91..6c132519119aa2dabf62d51e63e9e29d772e8655 100644
+index aa6472170c2b047f328fa0cdd18c2f3b57ffa908..50188c43cb4c7f2bad74ca58a3e8720be9a640be 100644
 --- a/web/src/components/blocks/ChatMarkdown.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.tsx
-@@ -30,9 +30,10 @@ import { defaultRemarkPlugins } from "streamdown";
+@@ -29,9 +29,10 @@ import { defaultRemarkPlugins } from "streamdown";
  import remarkBreaks from "remark-breaks";
  import remarkGfm from "remark-gfm";
  import remarkParse from "remark-parse";
@@ -912,10 +874,11 @@ index ae1eb32d023831ca3e06f718e1529ec77abe7c91..6c132519119aa2dabf62d51e63e9e29d
  import {
    parsePullRequestRefHref,
    pullRequestRefUrl,
-@@ -92,6 +93,14 @@ import {
- } from "@/lib/itemLabels";
- import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
- import { relativeTime } from "@/lib/relativeTime";
+@@ -78,6 +79,15 @@ import {
+   unpinSessionLink,
+   usePinnedSessionLinks,
+ } from "@/lib/pinnedSessionLinks";
++import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
 +import {
 +  LinkRuleMatchersContext,
 +  SESSION_REFERENCE_HREF_PREFIX,
@@ -924,14 +887,13 @@ index ae1eb32d023831ca3e06f718e1529ec77abe7c91..6c132519119aa2dabf62d51e63e9e29d
 +  remarkLinkRules,
 +  type ParkedReference,
 +} from "@/lib/linkRules";
- import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
  import { cn } from "@/lib/utils";
  import {
-@@ -1208,7 +1217,57 @@ function ItemLabelChip({ label, children }: { label: string; children: React.Rea
+   parseMentionPillTitle,
+@@ -1037,6 +1047,62 @@ function citesSamePlace(
    );
  }
  
--/** Routes item-label links to {@link ItemLabelChip} and every other link to {@link WorkspaceFileLink}. */
 +/**
 + * Reads a message as the link rules do: through the remark plugins that run
 + * before them. Null for text that renders as plain text instead.
@@ -979,80 +941,132 @@ index ae1eb32d023831ca3e06f718e1529ec77abe7c91..6c132519119aa2dabf62d51e63e9e29d
 +  );
 +}
 +
-+/**
-+ * Routes item-label links to {@link ItemLabelChip}, session references to
-+ * {@link SessionReferenceLink}, and every other link to {@link WorkspaceFileLink}.
-+ */
- function ChatMarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
-   if (props.href?.startsWith(ITEM_LABEL_HREF_PREFIX)) {
-     return (
-@@ -1217,6 +1276,9 @@ function ChatMarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a"
-       </ItemLabelChip>
-     );
-   }
++
++/** Routes session references to {@link SessionReferenceLink} and every other link to {@link WorkspaceFileLink}. */
++function ChatMarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
 +  if (props.href?.startsWith(SESSION_REFERENCE_HREF_PREFIX)) {
 +    return <SessionReferenceLink href={props.href}>{props.children}</SessionReferenceLink>;
 +  }
-   return <MarkdownLink {...props} />;
- }
++  return <MarkdownLink {...props} />;
++}
++
+ // Markdown images open in the shared lightbox on click, matching uploaded and
+ // generated images. (Remote `src`s are still gated by Streamdown's image
+ // security; this only adds the zoom affordance to whatever does render.)
+@@ -1236,7 +1302,7 @@ function SessionPillContent({
+ const FILE_PATH_AWARE_COMPONENTS = {
+   inlineCode: WorkspacePathInlineCode,
+   img: ZoomableMarkdownImage,
+-  a: MarkdownLink,
++  a: ChatMarkdownLink,
+ };
  
-@@ -1725,7 +1787,11 @@ function remarkHtmlAsText() {
+ function LeadingCommandToken({ children }: WithHastNode<React.ComponentPropsWithoutRef<"kbd">>) {
+@@ -1542,6 +1608,11 @@ function remarkHtmlAsText() {
   * `<pre>` wrapper and Shiki highlighting. Overriding `code` here would replace
   * block rendering too, stripping `<pre>` and collapsing whitespace.
   *
-- * Item labels (`[Q3]`) become {@link ItemLabelChip}s via `remarkItemLabels`.
-+ * Item labels (`[Q3]`) become {@link ItemLabelChip}s via `remarkItemLabels`;
-+ * after them, the user's link rules (from {@link LinkRuleMatchersContext})
-+ * link the references left in plain text. They also read what the built-in
-+ * pull request links parked: `PR #12` and `owner/repo#12` are theirs, and a
-+ * bare `#12` no rule matches stays with the built-in links.
-  *
++ * The user's link rules (from {@link LinkRuleMatchersContext}) link the
++ * references left in plain text. They also read what the built-in pull
++ * request links parked: `PR #12` and `owner/repo#12` are theirs, and a bare
++ * `#12` no rule matches stays with the built-in links.
++ *
   * When `breaks` is set, single newlines render as `<br>` (remark-breaks)
   * instead of collapsing to spaces per CommonMark. Used for user bubbles
-@@ -1781,13 +1847,14 @@ export function FilePathAwareMessageResponse({
+  * (people type multi-line messages without blank-line paragraph separators)
+@@ -1596,60 +1667,60 @@ export function FilePathAwareMessageResponse({
    }, [leadingCommand, componentOverrides]);
    const [videoRow, setVideoRow] = useState<HTMLElement | null>(null);
    const personMentionMarker = useMemo(() => `${PERSON_MENTION_TITLE_PREFIX}${randomUUID()}:`, []);
+-
+-  // Extend (don't replace) Streamdown's defaults so remark-gfm survives. With
+-  // no option set we pass `undefined` so Streamdown uses its defaults unchanged.
 +  const linkMatchers = useContext(LinkRuleMatchersContext);
- 
-   // Extend (don't replace) Streamdown's defaults so remark-gfm survives.
--  const remarkPlugins = useMemo(
--    () => [
++
++  // Extend (don't replace) Streamdown's defaults so remark-gfm survives.
 +  const pluginsBeforeRules = useMemo(
 +    (): PluggableList => [
-       ...Object.values(defaultRemarkPlugins),
--      // Before the leading command split: PR and label splitting rebuild text nodes,
--      // which would drop its `kbd` tag, and their new nodes have no source position.
-+      // Before the leading command split: PR, label and link-rule splitting rebuild text
-+      // nodes, which would drop its `kbd` tag, and their new nodes have no source position.
-       ...(linkPullRequestRefs
-         ? [
-             [
-@@ -1813,20 +1880,28 @@ export function FilePathAwareMessageResponse({
-       ...(ticketProjectId ? [remarkFactoryTicketReferences] : []),
-       ...(literalHtml ? [remarkHtmlAsText] : []),
-       remarkItemLabels,
++      ...Object.values(defaultRemarkPlugins),
++      // Before the leading command split: PR and link-rule splitting rebuild text nodes,
++      // which would drop its `kbd` tag, and their new nodes have no source position.
++      ...(linkPullRequestRefs
++        ? [
++            [
++              remarkPullRequestRefs,
++              {
++                ...(typeof linkPullRequestRefs === "object" ? linkPullRequestRefs : {}),
++                ...(mentionForms.length > 0
++                  ? { protectedRanges: ticketMentionMatcher(mentionForms) }
++                  : {}),
++              },
++            ] as [typeof remarkPullRequestRefs, PullRequestRefOptions],
++          ]
++        : []),
++      ...(mentionForms.length > 0
++        ? [
++            [remarkPersonMentions, mentionForms, personMentionMarker] as [
++              typeof remarkPersonMentions,
++              readonly TicketMentionForm[],
++              string,
++            ],
++          ]
++        : []),
++      ...(ticketProjectId ? [remarkFactoryTicketReferences] : []),
++      ...(literalHtml ? [remarkHtmlAsText] : []),
 +    ],
 +    [literalHtml, linkPullRequestRefs, ticketProjectId, mentionForms, personMentionMarker],
 +  );
 +  const readForLinkRules = useMemo(() => linkRulesReader(pluginsBeforeRules), [pluginsBeforeRules]);
-+  const remarkPlugins = useMemo(
+   const remarkPlugins = useMemo(
+-    () =>
+-      breaks ||
+-      literalHtml ||
+-      linkPullRequestRefs ||
+-      ticketProjectId ||
+-      mentionForms.length > 0 ||
+-      leadingCommand !== undefined
 +    () => [
 +      ...pluginsBeforeRules,
 +      ...(linkMatchers.length > 0
-+        ? [
+         ? [
+-            ...Object.values(defaultRemarkPlugins),
+-            // Before the leading command split: PR splitting rebuilds text nodes, which
+-            // would drop its `kbd` tag, and its new nodes have no source position.
+-            ...(linkPullRequestRefs
+-              ? [
+-                  [
+-                    remarkPullRequestRefs,
+-                    {
+-                      ...(typeof linkPullRequestRefs === "object" ? linkPullRequestRefs : {}),
+-                      ...(mentionForms.length > 0
+-                        ? { protectedRanges: ticketMentionMatcher(mentionForms) }
+-                        : {}),
+-                    },
+-                  ] as [typeof remarkPullRequestRefs, PullRequestRefOptions],
+-                ]
+-              : []),
+-            ...(mentionForms.length > 0
+-              ? [
+-                  [remarkPersonMentions, mentionForms, personMentionMarker] as [
+-                    typeof remarkPersonMentions,
+-                    readonly TicketMentionForm[],
+-                    string,
+-                  ],
+-                ]
+-              : []),
+-            ...(ticketProjectId ? [remarkFactoryTicketReferences] : []),
+-            ...(literalHtml ? [remarkHtmlAsText] : []),
+-            ...(leadingCommand !== undefined
+-              ? [[remarkLeadingCommand, leadingCommand] as [typeof remarkLeadingCommand, string]]
+-              : []),
+-            ...(breaks ? [remarkBreaks] : []),
 +            [remarkLinkRules, linkMatchers, parkedPullRequestRef] as [
 +              typeof remarkLinkRules,
 +              typeof linkMatchers,
 +              ParkedReference,
 +            ],
-+          ]
-+        : []),
-       ...(leadingCommand !== undefined
-         ? [[remarkLeadingCommand, leadingCommand] as [typeof remarkLeadingCommand, string]]
-         : []),
-       ...(breaks ? [remarkBreaks] : []),
-     ],
+           ]
+-        : undefined,
 -    [
 -      breaks,
 -      literalHtml,
@@ -1061,12 +1075,17 @@ index ae1eb32d023831ca3e06f718e1529ec77abe7c91..6c132519119aa2dabf62d51e63e9e29d
 -      mentionForms,
 -      personMentionMarker,
 -      leadingCommand,
--    ],
++        : []),
++      ...(leadingCommand !== undefined
++        ? [[remarkLeadingCommand, leadingCommand] as [typeof remarkLeadingCommand, string]]
++        : []),
++      ...(breaks ? [remarkBreaks] : []),
+     ],
 +    [breaks, pluginsBeforeRules, linkMatchers, leadingCommand],
    );
    const finalRehypePlugins = useMemo(
      () => [
-@@ -1868,6 +1943,12 @@ export function FilePathAwareMessageResponse({
+@@ -1691,6 +1762,12 @@ export function FilePathAwareMessageResponse({
      () => isString && isPathologicalText(throttledText),
      [isString, throttledText],
    );
@@ -1079,7 +1098,7 @@ index ae1eb32d023831ca3e06f718e1529ec77abe7c91..6c132519119aa2dabf62d51e63e9e29d
    if (pathological) {
      return <PlainTextFallback text={children as string} className={props.className} />;
    }
-@@ -1876,9 +1957,10 @@ export function FilePathAwareMessageResponse({
+@@ -1699,9 +1776,10 @@ export function FilePathAwareMessageResponse({
      <MessageVideoRowContext.Provider value={videoRow}>
        <div className="contents" onContextMenu={outputPathMenu.onContextMenu}>
          <MessageResponse
@@ -1263,26 +1282,33 @@ index 0000000000000000000000000000000000000000..02e55e65c27d10313a220c603d86adaf
 +  );
 +}
 diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
-index c5229f62f8f11e53f1140cd716aa7dfd70925422..cf58326979f1567c61e54a626d4e8d147fa07ad4 100644
+index e7fff52d35e93df7d918b295724ce199349dbc21..ea2999264fd83647d70f18f46879d81dc225f3b6 100644
 --- a/web/src/components/chat/Transcript.tsx
 +++ b/web/src/components/chat/Transcript.tsx
-@@ -73,6 +73,7 @@ import { useQuickPickPaletteEnabled } from "@/shell/screenCommands/useQuickPickP
+@@ -57,6 +57,7 @@ import { useUserMessageNav } from "@/hooks/useUserMessageNav";
+ import { useQuickPickPaletteEnabled } from "@/shell/screenCommands/useQuickPickPaletteCommands";
  import { ChatTasksPreview, hasTaskPreview } from "@/shell/ChatTasksPreview";
  import { setChatPaneTasksShown, useChatPaneTasksHost } from "@/shell/chatPaneToolbarHost";
- import { OpenItemsPanel } from "@/components/chat/OpenItemsPanel";
 +import { LinkRulesScope } from "@/components/chat/LinkRulesScope";
  import {
    RunnerStartingIndicator,
    McpStartupIndicator,
-@@ -855,7 +856,7 @@ function ItemLabelScope({
-   return (
-     <ItemLabelIndexContext.Provider value={index}>
-       <ItemLabelSessionContext.Provider value={sessionId}>
--        {children}
-+        <LinkRulesScope sessionId={sessionId}>{children}</LinkRulesScope>
-       </ItemLabelSessionContext.Provider>
-     </ItemLabelIndexContext.Provider>
+@@ -1709,4 +1710,14 @@ export function VirtualBubbleList({
    );
+ }
+ 
+-export const Transcript = memo(TranscriptImpl);
++/** {@link TranscriptImpl}, its references linked by the user's rules for the session. */
++function LinkedTranscript(props: TranscriptProps) {
++  const conversationId = useChatStore((s) => s.conversationId);
++  return (
++    <LinkRulesScope sessionId={conversationId}>
++      <TranscriptImpl {...props} />
++    </LinkRulesScope>
++  );
++}
++
++export const Transcript = memo(LinkedTranscript);
 diff --git a/web/src/hooks/useLinkRules.ts b/web/src/hooks/useLinkRules.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..94151ca2ce887f27a28f2e89db4c6d84f25bda55
@@ -1813,7 +1839,7 @@ index 0000000000000000000000000000000000000000..0102e0dcc3efd32c0e4513147ce4a8aa
 +});
 diff --git a/web/src/lib/linkRules.ts b/web/src/lib/linkRules.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..ecb12bd17934339b0c657c51735060cf918edb20
+index 0000000000000000000000000000000000000000..2b85d1ed2bcc52aa818f969a5e340eaf4784ae15
 --- /dev/null
 +++ b/web/src/lib/linkRules.ts
 @@ -0,0 +1,1002 @@
@@ -2682,7 +2708,7 @@ index 0000000000000000000000000000000000000000..ecb12bd17934339b0c657c51735060cf
 +  children?: MdastNode[];
 +}
 +
-+// Text under these nodes is already a link (including item-label chips and
++// Text under these nodes is already a link (including
 +// file links), code, or raw markup, so no rule rewrites it.
 +const SKIPPED_PARENTS = new Set([
 +  "link",
@@ -2793,7 +2819,7 @@ index 0000000000000000000000000000000000000000..ecb12bd17934339b0c657c51735060cf
 +}
 +
 +/**
-+ * Remark plugin applying link rules to text. It runs after item labels have
++ * Remark plugin applying link rules to text. It runs after file links have
 + * become links, and never touches links, code or raw HTML, except the
 + * references the built-in pull request links parked (`parked` says which).
 + */

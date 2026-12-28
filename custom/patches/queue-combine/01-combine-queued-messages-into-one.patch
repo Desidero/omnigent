@@ -33,24 +33,24 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- docs/QUEUE_STEER_DESIGN.md                    |  19 +++
- feature-map/composer.md                       |  21 +++
+ docs/QUEUE_STEER_DESIGN.md                    |  18 +++
+ feature-map/composer.md                       |  20 +++
  web/src/components/chat/SideChatPane.tsx      |   8 ++
- web/src/lib/messageQueue.test.ts              | 135 +++++++++++++++++-
- web/src/lib/messageQueue.ts                   | 123 ++++++++++++++++
+ web/src/lib/messageQueue.test.ts              | 130 +++++++++++++++++-
+ web/src/lib/messageQueue.ts                   | 120 ++++++++++++++++
  web/src/pages/ChatPage.tsx                    |  11 ++
  web/src/pages/QueuedMessagesStrip.stories.tsx |  14 ++
  web/src/pages/QueuedMessagesStrip.test.tsx    |  82 +++++++++++
- web/src/pages/QueuedMessagesStrip.tsx         |  70 ++++++++-
- web/src/store/chatStore.test.ts               | 124 ++++++++++++++++
+ web/src/pages/QueuedMessagesStrip.tsx         |  70 +++++++++-
+ web/src/store/chatStore.test.ts               | 124 +++++++++++++++++
  web/src/store/chatStore.ts                    |  28 ++++
- 11 files changed, 631 insertions(+), 4 deletions(-)
+ 11 files changed, 622 insertions(+), 3 deletions(-)
 
 diff --git a/docs/QUEUE_STEER_DESIGN.md b/docs/QUEUE_STEER_DESIGN.md
-index 2764f94bed2920396ad77fa129bca188dd0b845d..a59b4fbb1fb30b6260945564277acfa0f36dc617 100644
+index 2764f94bed2920396ad77fa129bca188dd0b845d..41f7f64633a0c1499248ddcfa8e099a59ba1414e 100644
 --- a/docs/QUEUE_STEER_DESIGN.md
 +++ b/docs/QUEUE_STEER_DESIGN.md
-@@ -53,6 +53,25 @@ message is only sent to the server when it's flushed or steered.
+@@ -53,6 +53,24 @@ message is only sent to the server when it's flushed or steered.
  | **Steer** | POST it now (jump the queue) — deliver mid-turn where the harness supports it |
  | **Reorder** | client-side drag (grip handle) to reorder the queue within a conversation |
  
@@ -66,9 +66,8 @@ index 2764f94bed2920396ad77fa129bca188dd0b845d..a59b4fbb1fb30b6260945564277acfa0
 +
 +Some messages are never combined and stay where they are: `!` shell commands,
 +`/`-led messages (commands, skills, and paths the harness reads first), `$`
-+skills on Codex, failed sends awaiting retry (the server may already hold
-+them), and item-comment messages (their drafts are tracked by the exact text
-+sent). Nothing moves across such a message, so Combine merges the runs on
++skills on Codex, and failed sends awaiting retry (the server may already hold
++them). Nothing moves across such a message, so Combine merges the runs on
 +either side of it separately; a change of agent also starts a new run. The
 +merge is a pure function over the queued messages (`combinedQueue` in
 +`web/src/lib/messageQueue.ts`).
@@ -77,10 +76,10 @@ index 2764f94bed2920396ad77fa129bca188dd0b845d..a59b4fbb1fb30b6260945564277acfa0
  
  Promote a message from the strip into a normal chat bubble **as soon as it is
 diff --git a/feature-map/composer.md b/feature-map/composer.md
-index 16e2c2bb072ced99192e9a633b27a3e1d990485c..98639189bd8cf8743339c6de54d7ebe5c573b9e7 100644
+index 16e2c2bb072ced99192e9a633b27a3e1d990485c..606de75c0965e534b5d5ffc5726e3b304483ff8c 100644
 --- a/feature-map/composer.md
 +++ b/feature-map/composer.md
-@@ -510,6 +510,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
+@@ -510,6 +510,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
    delivered when the agent is ready". It shows the same way after a reload or on
    another device, and becomes a normal message once the agent takes it. Stop
    removes it, except in native terminal sessions.
@@ -88,12 +87,11 @@ index 16e2c2bb072ced99192e9a633b27a3e1d990485c..98639189bd8cf8743339c6de54d7ebe5
 +  queue strip's header offers **Combine** (merge them into one message, texts
 +  joined by a blank line, attachments kept) and, where rows can be steered,
 +  **Send all** (combine, then steer the queue). `!` commands, `/`-led messages,
-+  Codex `$` skills, failed sends and item-comment messages stay separate and in
-+  place. Side-chat strips have the same actions.
++  Codex `$` skills and failed sends stay separate and in place. Side-chat strips have the same actions.
  - `host-offline-hold`: a message sent to a native session whose host is offline
    waits in the queue as "Waiting for host", ahead of other queued messages, and
    sends once the host reconnects; no failed turn is recorded.
-@@ -724,6 +730,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
+@@ -724,6 +729,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
  - Hover one of your sent messages and click Edit and resend (pencil) to copy
    its text into the message box, revise, and send it as a new message.
    Attachments stay on the original message.
@@ -105,7 +103,7 @@ index 16e2c2bb072ced99192e9a633b27a3e1d990485c..98639189bd8cf8743339c6de54d7ebe5
  - With the in-session message box empty, press Up to recall a previous prompt
    (or the last queued message). While writing a draft, Up stops at the top.
  - With a native session's host offline, send a message; it waits in the queue
-@@ -1497,6 +1508,16 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
+@@ -1497,6 +1507,16 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
    `test_steering_explanation_reveals_on_hover_and_restores_opacity_when_read`
    verifies opacity, hover/focus reveal, wrapping and right-edge alignment in
    light/dark narrow/wide chats, then full opacity when the message is read.
@@ -149,13 +147,12 @@ index e9245da7fec8a10ea2d12912294a0358e510e022..4f808c21ae18c63c00595ee752393939
            />
          </TooltipProvider>
 diff --git a/web/src/lib/messageQueue.test.ts b/web/src/lib/messageQueue.test.ts
-index 146d2fb338516c781fc8418ec0088e32c29f86d3..99cf675b5aa0985547d7adc754e8509540919c28 100644
+index 146d2fb338516c781fc8418ec0088e32c29f86d3..ff48e5c190011b83e45724823f013caaaf9fcba2 100644
 --- a/web/src/lib/messageQueue.test.ts
 +++ b/web/src/lib/messageQueue.test.ts
-@@ -1,7 +1,14 @@
+@@ -1,7 +1,13 @@
  // @vitest-environment node
  import { describe, expect, it } from "vitest";
-+import { buildItemCommentMessage } from "@/lib/itemComments";
 +import { readComposerDraft, serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
  import type { QueuedMessage } from "@/store/chatStore";
 -import { shouldQueueSend } from "./messageQueue";
@@ -168,7 +165,7 @@ index 146d2fb338516c781fc8418ec0088e32c29f86d3..99cf675b5aa0985547d7adc754e85095
  
  describe("shouldQueueSend", () => {
    const q = (conversationId: string): QueuedMessage => ({
-@@ -70,3 +77,129 @@ describe("shouldQueueSend", () => {
+@@ -70,3 +76,125 @@ describe("shouldQueueSend", () => {
      expect(shouldQueueSend("conv_a", "idle", "idle", [q("conv_a")], false, true)).toBe(false);
    });
  });
@@ -226,17 +223,13 @@ index 146d2fb338516c781fc8418ec0088e32c29f86d3..99cf675b5aa0985547d7adc754e85095
 +    ]);
 +  });
 +
-+  it("keeps Codex $skill messages, failed and rate-limited sends and item-comment messages separate", () => {
-+    const comments = buildItemCommentMessage([
-+      { label: "Q2", title: "Cutoff", comments: [{ text: "Use UTC.", attachments: [] }] },
-+    ]);
++  it("keeps Codex $skill messages, failed and rate-limited sends separate", () => {
 +    const skillPrefix = "$";
 +    expect(keepsQueuedMessageSeparate(queued("q_1", "$review now"), { skillPrefix })).toBe(true);
 +    expect(keepsQueuedMessageSeparate(queued("q_1", "$5 is fine"))).toBe(false);
 +    expect(keepsQueuedMessageSeparate(queued("q_1", "x", { requiresRetry: true }))).toBe(true);
 +    const rateLimit = { retries: 1, since: 0, resendAt: null, order: 1 };
 +    expect(keepsQueuedMessageSeparate(queued("q_1", "x", { rateLimit }))).toBe(true);
-+    expect(keepsQueuedMessageSeparate(queued("q_1", comments))).toBe(true);
 +    expect(keepsQueuedMessageSeparate(queued("q_1", "plain text"))).toBe(false);
 +  });
 +
@@ -299,16 +292,15 @@ index 146d2fb338516c781fc8418ec0088e32c29f86d3..99cf675b5aa0985547d7adc754e85095
 +  });
 +});
 diff --git a/web/src/lib/messageQueue.ts b/web/src/lib/messageQueue.ts
-index 6bbbe99190458dd7413b4b922ebf9cdc85d1ae27..1d272a7ad6c33b92d0f5c2f70aa3e55e5adf34b7 100644
+index 6bbbe99190458dd7413b4b922ebf9cdc85d1ae27..5ca6ed4f9d67688256b6a83b2c4db08676eb93ca 100644
 --- a/web/src/lib/messageQueue.ts
 +++ b/web/src/lib/messageQueue.ts
-@@ -1,3 +1,5 @@
-+import { parseItemCommentMessage } from "@/lib/itemComments";
+@@ -1,3 +1,4 @@
 +import { readComposerDraft, serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
  import type { SessionStatus } from "@/lib/types";
  import type { QueuedMessage } from "@/store/chatStore";
  
-@@ -36,3 +38,124 @@ export function shouldQueueSend(
+@@ -36,3 +37,122 @@ export function shouldQueueSend(
    if (alwaysSteer) return hasQueued;
    return isTurnBlockingSend(status, sessionStatus) || hasQueued;
  }
@@ -321,9 +313,8 @@ index 6bbbe99190458dd7413b4b922ebf9cdc85d1ae27..1d272a7ad6c33b92d0f5c2f70aa3e55e
 +
 +/**
 + * Whether a queued message has to be sent on its own: a `!` shell command, a
-+ * `/`-led command, skill or path (the harness reads the first text), a failed
-+ * send that may already be on the server, or an item-comment message, whose
-+ * comment tracking matches the exact text it was sent with.
++ * `/`-led command, skill or path (the harness reads the first text), or a failed
++ * send that may already be on the server.
 + */
 +export function keepsQueuedMessageSeparate(
 +  message: QueuedMessage,
@@ -336,8 +327,7 @@ index 6bbbe99190458dd7413b4b922ebf9cdc85d1ae27..1d272a7ad6c33b92d0f5c2f70aa3e55e
 +    lead.startsWith(skillPrefix) ||
 +    message.command !== undefined ||
 +    message.requiresRetry === true ||
-+    message.rateLimit !== undefined ||
-+    parseItemCommentMessage(message.text) !== null
++    message.rateLimit !== undefined
 +  );
 +}
 +
@@ -434,10 +424,10 @@ index 6bbbe99190458dd7413b4b922ebf9cdc85d1ae27..1d272a7ad6c33b92d0f5c2f70aa3e55e
 +  return combinedQueue(messages, options).length < messages.length;
 +}
 diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
-index a9923e436b7a4b89b1dc3cedf96f3827320a9573..6b84776faa51e3bbc15ca8f51e4aabf6cb94fad8 100644
+index 0579c16d5c7ff2c748d04ee845410ade714caa84..b61ae0da82f1d772cc4a0cd0793b165a55ec3843 100644
 --- a/web/src/pages/ChatPage.tsx
 +++ b/web/src/pages/ChatPage.tsx
-@@ -2882,6 +2882,7 @@ function ComposerImpl(
+@@ -2892,6 +2892,7 @@ function ComposerImpl(
    const reorderQueuedMessage = useChatStore((s) => s.reorderQueuedMessage);
    // A turn is running that Interrupt and send would stop (background work alone isn't one).
    const turnRunning = status === "streaming" || sessionStatus === "running";
@@ -445,7 +435,7 @@ index a9923e436b7a4b89b1dc3cedf96f3827320a9573..6b84776faa51e3bbc15ca8f51e4aabf6
    // Drain the queue whenever idle with a waiting head — level-triggered so a
    // message queued right after the turn ended (or after an SSE reconnect that
    // carries no fresh idle transition) still sends instead of stranding. Hold
-@@ -5686,6 +5687,16 @@ function ComposerImpl(
+@@ -5479,6 +5480,16 @@ function ComposerImpl(
            }
            interruptPending={stopRequested}
            onReorder={reorderQueuedMessage}
@@ -488,7 +478,7 @@ index 228e0ba553bbb96b812f6d249596fcd62bf3bfc5..8f7f4bf06d43bef8afbcd9894142e5a2
    args: {
      messages: Array.from({ length: 12 }, (_, index) =>
 diff --git a/web/src/pages/QueuedMessagesStrip.test.tsx b/web/src/pages/QueuedMessagesStrip.test.tsx
-index c431cb5a909e8d0d9bf6fc96dfaeb4329cc85382..733ad814196b4cc88d8914385360a4958ee8ec81 100644
+index 32d9ddefb2242d1dc195e66ad138ee0aa1825a08..b4982704781e9b61db11f1120a29fbafebf4922b 100644
 --- a/web/src/pages/QueuedMessagesStrip.test.tsx
 +++ b/web/src/pages/QueuedMessagesStrip.test.tsx
 @@ -2,6 +2,7 @@
@@ -499,7 +489,7 @@ index c431cb5a909e8d0d9bf6fc96dfaeb4329cc85382..733ad814196b4cc88d8914385360a495
  import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
  import { afterEach, describe, expect, it, vi } from "vitest";
  
-@@ -496,6 +497,87 @@ describe("QueuedMessagesStrip", () => {
+@@ -474,6 +475,87 @@ describe("QueuedMessagesStrip", () => {
      }
    });
  
@@ -588,10 +578,10 @@ index c431cb5a909e8d0d9bf6fc96dfaeb4329cc85382..733ad814196b4cc88d8914385360a495
      const { rerender } = render(
        <QueuedMessagesStrip messages={[msg("q_1", "first")]} onDelete={vi.fn()} onEdit={vi.fn()} />,
 diff --git a/web/src/pages/QueuedMessagesStrip.tsx b/web/src/pages/QueuedMessagesStrip.tsx
-index 7fe182112f7c769d7615965a99fed98ac2812841..92a6a0e07b5b9560092b3366b96c388b021df57c 100644
+index 1ae886ca4291465443a434d5e8dbf7ded58e6c71..db40e5499a5a46c0b40449e3094581acf696ce70 100644
 --- a/web/src/pages/QueuedMessagesStrip.tsx
 +++ b/web/src/pages/QueuedMessagesStrip.tsx
-@@ -18,13 +18,14 @@ import {
+@@ -18,18 +18,22 @@ import {
    ClockIcon,
    GripVerticalIcon,
    ImageIcon,
@@ -602,20 +592,19 @@ index 7fe182112f7c769d7615965a99fed98ac2812841..92a6a0e07b5b9560092b3366b96c388b
    ZapIcon,
  } from "lucide-react";
  
--import { useMemo } from "react";
 +import { useMemo, useRef } from "react";
- 
++
  import { ARROW_UP_KEY, KeyboardShortcutTooltip } from "@/components/KeyboardShortcut";
- import { itemLabelChipClass } from "@/components/blocks/ChatMarkdown";
-@@ -33,6 +34,7 @@ import { Button } from "@/components/ui/button";
+ import { Badge } from "@/components/ui/badge";
+ import { Button } from "@/components/ui/button";
  import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
  import { isRateLimitHeld, isRateLimitRefused, type QueuedMessage } from "@/store/chatStore";
  import { attachmentFilename } from "@/lib/attachments";
 +import { canCombineQueue } from "@/lib/messageQueue";
- import { summarizeItemCommentMessage } from "@/lib/itemComments";
  import { cn } from "@/lib/utils";
  
-@@ -42,6 +44,10 @@ const ACTION_BUTTON_CLASS =
+ /** Keep touch targets large without enlarging the visible glyphs. */
+@@ -38,6 +42,10 @@ const ACTION_BUTTON_CLASS =
  
  const ACTION_ICON_CLASS = "size-3.5 max-md:size-4";
  
@@ -626,7 +615,7 @@ index 7fe182112f7c769d7615965a99fed98ac2812841..92a6a0e07b5b9560092b3366b96c388b
  /**
   * Keep the dragged row vertical and inside the scrolling list, which would
   * otherwise clip it. A fixed-position overlay is avoided on purpose: Mobile
-@@ -95,6 +101,15 @@ interface QueuedMessagesStripProps {
+@@ -91,6 +99,15 @@ interface QueuedMessagesStripProps {
     * shows the ↑ hint; omit when the composer holds text, since ↑ then edits nothing.
     */
    arrowUpRecallQueueId?: string;
@@ -642,7 +631,7 @@ index 7fe182112f7c769d7615965a99fed98ac2812841..92a6a0e07b5b9560092b3366b96c388b
    /**
     * Layout class aligning the strip with the composer surface it docks
     * onto (its tuck only hides behind a surface at least as wide, so match
-@@ -350,7 +365,8 @@ function QueuedRow({
+@@ -327,7 +344,8 @@ function QueuedRow({
   *
   * Each row can be steered (sent now), sent after interrupting the running turn,
   * edited (pulled back into the composer), deleted, or — when `onReorder` is provided — dragged by its grip to reorder
@@ -652,7 +641,7 @@ index 7fe182112f7c769d7615965a99fed98ac2812841..92a6a0e07b5b9560092b3366b96c388b
   */
  export function QueuedMessagesStrip({
    messages,
-@@ -361,8 +377,12 @@ export function QueuedMessagesStrip({
+@@ -338,8 +356,12 @@ export function QueuedMessagesStrip({
    interruptPending = false,
    onReorder,
    arrowUpRecallQueueId,
@@ -665,7 +654,7 @@ index 7fe182112f7c769d7615965a99fed98ac2812841..92a6a0e07b5b9560092b3366b96c388b
    // Pointer sensors use activation constraints so pressing the grip does not
    // accidentally start a drag. KeyboardSensor keeps reordering operable
    // without a mouse or touch input.
-@@ -390,6 +410,8 @@ export function QueuedMessagesStrip({
+@@ -367,6 +389,8 @@ export function QueuedMessagesStrip({
    };
  
    const steerBlocked = messages.some((m) => m.waitingForHost || rateLimitResendAt(m) !== null);
@@ -674,7 +663,7 @@ index 7fe182112f7c769d7615965a99fed98ac2812841..92a6a0e07b5b9560092b3366b96c388b
    const rows = shown.map((message) => (
      <QueuedRow
        key={message.queueId}
-@@ -417,12 +439,54 @@ export function QueuedMessagesStrip({
+@@ -394,12 +418,54 @@ export function QueuedMessagesStrip({
          widthClassName,
        )}
      >

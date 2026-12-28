@@ -44,14 +44,14 @@ Signed-off-by: Desidero <desidero@gmail.com>
  docs/chat-item-labels.md                      |  19 +-
  tests/e2e_ui/chat/test_item_label_chips.py    |  16 +-
  web/src/components/chat/OpenItemsPanel.tsx    |  49 +++-
- .../chat/SessionItemsButton.test.tsx          | 256 ++++++++++++++++++
+ .../chat/SessionItemsButton.test.tsx          | 259 ++++++++++++++++++
  .../components/chat/SessionItemsButton.tsx    | 101 +++++++
- web/src/components/chat/Transcript.tsx        |  26 +-
+ web/src/components/chat/Transcript.tsx        |  24 +-
  web/src/hooks/useSheetAboveKeyboard.ts        |  40 +++
  web/src/shell/ChatHeader.test.tsx             |  18 ++
  web/src/shell/ChatHeader.tsx                  |   3 +
  web/src/shell/SessionItemsHeaderSlot.tsx      |  41 +++
- 10 files changed, 543 insertions(+), 26 deletions(-)
+ 10 files changed, 544 insertions(+), 26 deletions(-)
  create mode 100644 web/src/components/chat/SessionItemsButton.test.tsx
  create mode 100644 web/src/components/chat/SessionItemsButton.tsx
  create mode 100644 web/src/hooks/useSheetAboveKeyboard.ts
@@ -240,10 +240,10 @@ index fa90a49ca033aae6929add93951b05182b4f203b..7e52db24a01257c0a08a589b42e38a7f
            )}
 diff --git a/web/src/components/chat/SessionItemsButton.test.tsx b/web/src/components/chat/SessionItemsButton.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..5722a34c438807a5f580f37b07ce0c5f470414de
+index 0000000000000000000000000000000000000000..fa85ad8c719ac4b9bc8837e6fda3eabc705600d9
 --- /dev/null
 +++ b/web/src/components/chat/SessionItemsButton.test.tsx
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,259 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 +import { MemoryRouter } from "react-router-dom";
@@ -410,7 +410,10 @@ index 0000000000000000000000000000000000000000..5722a34c438807a5f580f37b07ce0c5f
 +    beforeEach(() => {
 +      viewport.mobile = true;
 +      vi.stubGlobal("innerHeight", 844);
-+      vi.stubGlobal("visualViewport", Object.assign(new EventTarget(), { offsetTop: 0, height: 844 }));
++      vi.stubGlobal(
++        "visualViewport",
++        Object.assign(new EventTarget(), { offsetTop: 0, height: 844 }),
++      );
 +      nativeViewport = { width: window.innerWidth, height: 844 };
 +      keyboardListeners = new Set();
 +      vi.stubGlobal("omnigentNative", {
@@ -608,7 +611,7 @@ index 0000000000000000000000000000000000000000..b9ef62dacce577374cf82388dafba69e
 +  );
 +}
 diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
-index c5229f62f8f11e53f1140cd716aa7dfd70925422..ae721046ad983bf5d4103dfc41b25622bf87c14c 100644
+index 10cc7accb719bbdd30105059609d1bde90b3aed5..65ac7fc4ef0a6e3b17afd136d07f78e1295acbdd 100644
 --- a/web/src/components/chat/Transcript.tsx
 +++ b/web/src/components/chat/Transcript.tsx
 @@ -70,6 +70,8 @@ import { useMessageDeepLink } from "@/hooks/useMessageDeepLink";
@@ -619,8 +622,8 @@ index c5229f62f8f11e53f1140cd716aa7dfd70925422..ae721046ad983bf5d4103dfc41b25622
 +import { useSessionItemsHeaderHost } from "@/shell/SessionItemsHeaderSlot";
  import { ChatTasksPreview, hasTaskPreview } from "@/shell/ChatTasksPreview";
  import { setChatPaneTasksShown, useChatPaneTasksHost } from "@/shell/chatPaneToolbarHost";
- import { OpenItemsPanel } from "@/components/chat/OpenItemsPanel";
-@@ -522,6 +524,8 @@ function TranscriptImpl({
+ import { LinkRulesScope } from "@/components/chat/LinkRulesScope";
+@@ -523,6 +525,8 @@ function TranscriptImpl({
      return () => window.removeEventListener("keydown", handler);
    }, [nav, registryMessageSteps]);
  
@@ -629,7 +632,7 @@ index c5229f62f8f11e53f1140cd716aa7dfd70925422..ae721046ad983bf5d4103dfc41b25622
    const showWorkingIndicator =
      !sandboxFailed && shouldShowWorkingIndicator(display.showsWorking, display.bubbles);
    const itemLabelIndex = useMemo(
-@@ -529,7 +533,7 @@ function TranscriptImpl({
+@@ -530,7 +534,7 @@ function TranscriptImpl({
      [display.bubbles],
    );
    const hasOpenItems = itemLabelIndex.enabled && itemLabelIndex.items.size > 0;
@@ -638,33 +641,31 @@ index c5229f62f8f11e53f1140cd716aa7dfd70925422..ae721046ad983bf5d4103dfc41b25622
    const empty = display.bubbles.length === 0 && !showWorkingIndicator && !display.mcpStartupActive;
    const emptyState =
      empty && !sandboxLaunching && !sandboxFailed ? (
-@@ -573,13 +577,19 @@ function TranscriptImpl({
-               className="mt-14 md:mt-12"
-             />
-           ))}
--        {/* The first pinned row clears the header; chat-tasks-preview adds the
+@@ -573,13 +577,17 @@ function TranscriptImpl({
+             className="mt-14 md:mt-12"
+           />
+         ))}
+-      {/* The first pinned row clears the header; chat-tasks-preview adds the
 -      native shells' safe-area shift (index.css). */}
--        <OpenItemsPanel
--          className={
--            display.hasTasks && !tasksToolbarHost ? undefined : "chat-tasks-preview mt-14 md:mt-12"
--          }
--        />
-+        {itemsHeaderHost ? (
-+          <SessionItemsButton host={itemsHeaderHost} />
-+        ) : (
-+          // The first pinned row clears the header; chat-tasks-preview adds the
-+          // native shells' safe-area shift (index.css).
-+          <OpenItemsPanel
-+            className={
-+              display.hasTasks && !tasksToolbarHost
-+                ? undefined
-+                : "chat-tasks-preview mt-14 md:mt-12"
-+            }
-+          />
-+        )}
-         {/* Wrapper div gives us a ref to scope the SelectionPopup to the
+-      <OpenItemsPanel
+-        className={
+-          display.hasTasks && !tasksToolbarHost ? undefined : "chat-tasks-preview mt-14 md:mt-12"
+-        }
+-      />
++      {itemsHeaderHost ? (
++        <SessionItemsButton host={itemsHeaderHost} />
++      ) : (
++        // The first pinned row clears the header; chat-tasks-preview adds the
++        // native shells' safe-area shift (index.css).
++        <OpenItemsPanel
++          className={
++            display.hasTasks && !tasksToolbarHost ? undefined : "chat-tasks-preview mt-14 md:mt-12"
++          }
++        />
++      )}
+       {/* Wrapper div gives us a ref to scope the SelectionPopup to the
        conversation area without requiring Conversation to forward refs. */}
-         <div
+       <div
 diff --git a/web/src/hooks/useSheetAboveKeyboard.ts b/web/src/hooks/useSheetAboveKeyboard.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..bcc12d4c3ff290d2e10bdffe00f2be2b4b432d78

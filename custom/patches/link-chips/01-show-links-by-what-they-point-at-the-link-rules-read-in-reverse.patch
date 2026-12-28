@@ -51,7 +51,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  web/src/components/blocks/ChatMarkdown.tsx    | 129 ++++++++-
  web/src/components/chat/LinkRulesScope.tsx    |  16 +-
  web/src/components/chat/LinkTarget.tsx        | 113 ++++++++
- .../chat/SessionItemsButton.test.tsx          |  62 ++++-
+ .../chat/SessionItemsButton.test.tsx          |  57 +++-
  .../components/chat/SessionItemsButton.tsx    |  13 +-
  .../chat/StoredOpenItemsPanel.test.tsx        |   3 +-
  .../components/chat/StoredOpenItemsPanel.tsx  |   8 +-
@@ -59,7 +59,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  web/src/lib/linkTargets.test.ts               | 246 ++++++++++++++++++
  web/src/lib/linkTargets.ts                    | 191 ++++++++++++++
  web/src/lib/sessionLinks.ts                   |   5 +-
- 18 files changed, 1132 insertions(+), 33 deletions(-)
+ 18 files changed, 1128 insertions(+), 32 deletions(-)
  create mode 100644 web/src/components/blocks/ChatMarkdown.linkChips.test.tsx
  create mode 100644 web/src/components/chat/LinkTarget.tsx
  create mode 100644 web/src/lib/linkTargets.test.ts
@@ -82,12 +82,12 @@ index 677b4811fba6a69a5f4e1806f566db5f3b135d2e..c96aaa2d89e57c86d308ac7376cd7fbf
    collected without the agent doing anything: one row per page, newest mention
    first, titled by the newest link text written for it. A link written as a
 diff --git a/docs/chat-link-rules.md b/docs/chat-link-rules.md
-index a220a36030126c371361aa4ab08df7d3e6d79473..de28ab9b502328291feedf235f1b7087ff038ed0 100644
+index 80b8f7d1d3f9076d72c644d9bc2a1a23388b0f23..e2221cfb820a654ab3aee0957bf18d01fe282b25 100644
 --- a/docs/chat-link-rules.md
 +++ b/docs/chat-link-rules.md
 @@ -25,7 +25,8 @@ rules, in every open session.
- Rules apply to agent and user messages alike, after item labels (`[Q2]`) and
- file links have been found, and never inside links, inline code, code blocks
+ Rules apply to agent and user messages alike, after file links
+ have been found, and never inside links, inline code, code blocks
  or raw HTML. Where two rules match overlapping text, the match that starts
 -first wins, then the rule listed first. A link's tooltip names its rule.
 +first wins, then the rule listed first. A link's tooltip names its rule and
@@ -357,10 +357,10 @@ index 0000000000000000000000000000000000000000..0403b2ba8fab1cf9525689cad22c7897
 +  });
 +});
 diff --git a/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx b/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
-index edd1f9426dbb7a0fbbb452918464592a43fe2479..04c08f619746777e97265f16f55f06992b948f9a 100644
+index 027a2490d7b0566e986aab3feb6c8868b3d20706..ae0eac8d9c12cc2a56159c15f1dd0ad727415851 100644
 --- a/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.linkRules.test.tsx
-@@ -308,7 +308,7 @@ describe("chat link rules", () => {
+@@ -270,7 +270,7 @@ describe("chat link rules", () => {
  
    it("opens a session reference in the app at the message", async () => {
      renderMarkdown("See session:abc123def/resp_9 for context.", [SESSION_RULE]);
@@ -803,7 +803,7 @@ index 0000000000000000000000000000000000000000..e576b5a4aaa728ef9bd7c49c0aad013c
 +  );
 +}
 diff --git a/web/src/components/chat/SessionItemsButton.test.tsx b/web/src/components/chat/SessionItemsButton.test.tsx
-index 8f1c2c5ed126a8a1cddcf34c21c1f331447dd3ec..b49b72481a00d429c9bfe7fb5f281a4c9f2f41e0 100644
+index 53e5c8181a19c6aabcd259d339cbacc4891ac5e8..b49b72481a00d429c9bfe7fb5f281a4c9f2f41e0 100644
 --- a/web/src/components/chat/SessionItemsButton.test.tsx
 +++ b/web/src/components/chat/SessionItemsButton.test.tsx
 @@ -17,6 +17,11 @@ import {
@@ -891,18 +891,6 @@ index 8f1c2c5ed126a8a1cddcf34c21c1f331447dd3ec..b49b72481a00d429c9bfe7fb5f281a4c
    it("says what Links collects while there are none, and omits the tracker without items", () => {
      renderButton([ITEMS, "Looking."]);
      expect(within(openPanel()).getByTestId("session-links").textContent).toContain("[L1]");
-@@ -212,7 +265,10 @@ describe("SessionItemsButton", () => {
-     beforeEach(() => {
-       viewport.mobile = true;
-       vi.stubGlobal("innerHeight", 844);
--      vi.stubGlobal("visualViewport", Object.assign(new EventTarget(), { offsetTop: 0, height: 844 }));
-+      vi.stubGlobal(
-+        "visualViewport",
-+        Object.assign(new EventTarget(), { offsetTop: 0, height: 844 }),
-+      );
-       nativeViewport = { width: window.innerWidth, height: 844 };
-       keyboardListeners = new Set();
-       vi.stubGlobal("omnigentNative", {
 diff --git a/web/src/components/chat/SessionItemsButton.tsx b/web/src/components/chat/SessionItemsButton.tsx
 index e93f0a447ee1fae4005c09781a4b200506a83e96..6378d059b633ef9ff6a6ee2b3f28291c739e32eb 100644
 --- a/web/src/components/chat/SessionItemsButton.tsx
@@ -990,7 +978,7 @@ index b8bfd8a0e897a616e827df61e22c39dfcd96b8d3..16d32710c48e1c487e39217c763129b3
              </li>
            ))}
 diff --git a/web/src/lib/linkRules.ts b/web/src/lib/linkRules.ts
-index ecb12bd17934339b0c657c51735060cf918edb20..7c83716dd67dfdd444065172f20eb861e4976775 100644
+index 8d1e76995f66bb127d84355c6d81f95804a3322e..5e101f4136a4e45d0104a5d7ceeb9cb84c8e12c7 100644
 --- a/web/src/lib/linkRules.ts
 +++ b/web/src/lib/linkRules.ts
 @@ -579,6 +579,102 @@ export function gitReferenceUrl(

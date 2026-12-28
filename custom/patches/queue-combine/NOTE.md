@@ -1,7 +1,7 @@
 # queue-combine
 
-Needs: chat-item-comments
-Covers: b260d195a6074a1c
+Needs: none
+Covers: 218b0882db18c985
 
 When two or more adjacent queued messages can merge, the queue strip offers
 **Combine** (one message: texts joined by a blank line, attachments kept) and,
@@ -15,12 +15,11 @@ chats have the same actions.
 ## Must hold
 
 - Combine merges each run of adjacent combinable messages of one conversation in queue order, in the first message's place; other conversations' entries keep their places.
-- `!` shell commands, `/`-led messages, Codex `$` skills, failed sends awaiting retry, messages a rate limit refused (they keep their own resend) and item-comment messages are never merged and nothing moves across them; a change of agent starts a new run.
+- `!` shell commands, `/`-led messages, Codex `$` skills, failed sends awaiting retry and messages a rate limit refused (they keep their own resend) are never merged and nothing moves across them; a change of agent starts a new run.
 - A merged message is a new submission: it gets a new idempotency id, is sent once under it, and the record kept for a reload holds it instead of the originals, so a reconnect or reload hands neither original back to the composer, and a reconnect after it was sent settles its one bubble from the item stored under the new id.
 - A merged message waits for the host if any part did, and a side chat's merged message stays out of the reload record.
 - Reply quotes stay editable when the merged text still reproduces them.
 - Send all is disabled while the queue waits for an offline host; Combine still works.
-- The item-comment rule is the only use of `chat-item-comments`: such a message's comment tracking matches the exact text it was sent with.
 
 ## Key code
 

@@ -81,7 +81,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 (cherry picked from commit f757c407a12081227a7e9eb0de906bc17dfa26a8)
 ---
+ docs/QUEUE_STEER_DESIGN.md                    |   5 +-
  docs/chat-item-labels.md                      |  66 ++
+ feature-map/composer.md                       |   3 +-
  omnigent/runtime/prompt.py                    |  12 +-
  tests/e2e_ui/chat/test_item_label_chips.py    | 160 ++++-
  .../blocks/ChatMarkdown.itemLabels.test.tsx   | 151 ++++-
@@ -102,11 +104,13 @@ Signed-off-by: Desidero <desidero@gmail.com>
  web/src/lib/itemComments.ts                   | 348 ++++++++++
  web/src/lib/itemLabels.test.ts                |  92 +++
  web/src/lib/itemLabels.ts                     | 122 +++-
+ web/src/lib/messageQueue.test.ts              |   7 +-
+ web/src/lib/messageQueue.ts                   |   9 +-
  web/src/pages/ChatPage.composer.test.tsx      | 370 +++++++++++
  web/src/pages/ChatPage.tsx                    | 456 ++++++++++---
  web/src/pages/QueuedMessagesStrip.test.tsx    |  22 +
- web/src/pages/QueuedMessagesStrip.tsx         |  29 +-
- 25 files changed, 4841 insertions(+), 183 deletions(-)
+ web/src/pages/QueuedMessagesStrip.tsx         |  27 +-
+ 29 files changed, 4856 insertions(+), 190 deletions(-)
  create mode 100644 web/src/components/chat/itemCommentActions.ts
  create mode 100644 web/src/components/composer/ItemCommentTray.test.tsx
  create mode 100644 web/src/components/composer/ItemCommentTray.tsx
@@ -119,6 +123,22 @@ Signed-off-by: Desidero <desidero@gmail.com>
  create mode 100644 web/src/lib/itemComments.test.ts
  create mode 100644 web/src/lib/itemComments.ts
 
+diff --git a/docs/QUEUE_STEER_DESIGN.md b/docs/QUEUE_STEER_DESIGN.md
+index 41f7f64633a0c1499248ddcfa8e099a59ba1414e..a59b4fbb1fb30b6260945564277acfa0f36dc617 100644
+--- a/docs/QUEUE_STEER_DESIGN.md
++++ b/docs/QUEUE_STEER_DESIGN.md
+@@ -65,8 +65,9 @@ shows **Combine** and, where rows can be steered, **Send all**:
+ 
+ Some messages are never combined and stay where they are: `!` shell commands,
+ `/`-led messages (commands, skills, and paths the harness reads first), `$`
+-skills on Codex, and failed sends awaiting retry (the server may already hold
+-them). Nothing moves across such a message, so Combine merges the runs on
++skills on Codex, failed sends awaiting retry (the server may already hold
++them), and item-comment messages (their drafts are tracked by the exact text
++sent). Nothing moves across such a message, so Combine merges the runs on
+ either side of it separately; a change of agent also starts a new run. The
+ merge is a pure function over the queued messages (`combinedQueue` in
+ `web/src/lib/messageQueue.ts`).
 diff --git a/docs/chat-item-labels.md b/docs/chat-item-labels.md
 index 0a646453b76da0326f4c46af7b8f2bf5e5caff9e..dffbf892fc99a75f9d41490cf57d98ce62a72ea0 100644
 --- a/docs/chat-item-labels.md
@@ -193,11 +213,25 @@ index 0a646453b76da0326f4c46af7b8f2bf5e5caff9e..dffbf892fc99a75f9d41490cf57d98ce
 +Sent comments are read back from the transcript, so they show on every device.
 +Drafts stay in this browser only (attachments included) and survive a reload;
 +a failed or cancelled send puts them back as drafts.
+diff --git a/feature-map/composer.md b/feature-map/composer.md
+index 606de75c0965e534b5d5ffc5726e3b304483ff8c..98639189bd8cf8743339c6de54d7ebe5c573b9e7 100644
+--- a/feature-map/composer.md
++++ b/feature-map/composer.md
+@@ -514,7 +514,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
+   queue strip's header offers **Combine** (merge them into one message, texts
+   joined by a blank line, attachments kept) and, where rows can be steered,
+   **Send all** (combine, then steer the queue). `!` commands, `/`-led messages,
+-  Codex `$` skills and failed sends stay separate and in place. Side-chat strips have the same actions.
++  Codex `$` skills, failed sends and item-comment messages stay separate and in
++  place. Side-chat strips have the same actions.
+ - `host-offline-hold`: a message sent to a native session whose host is offline
+   waits in the queue as "Waiting for host", ahead of other queued messages, and
+   sends once the host reconnects; no failed turn is recorded.
 diff --git a/omnigent/runtime/prompt.py b/omnigent/runtime/prompt.py
-index 9cf8c7521a29511a78ab7c87f3289b5fbfd04be7..6b9950e0ebb324f9dc97281d01e23c968e572b00 100644
+index 82dc79ee2a044abe0ea57df9b141aec8ab614b45..364537ea70935d9bf15fddf900d8eb72050617ee 100644
 --- a/omnigent/runtime/prompt.py
 +++ b/omnigent/runtime/prompt.py
-@@ -149,7 +149,17 @@ ITEM_LABEL_INSTRUCTION = (
+@@ -158,7 +158,17 @@ ITEM_LABEL_INSTRUCTION = (
      'rows as-is, per your answer"). Close each item once, as soon as it is '
      "settled. After that, write its label struck through whenever you mention it "
      "again; a plain mention reopens it. The chat UI pins a list of open items, so "
@@ -407,10 +441,10 @@ index d4bb89de6735438a06e1e6413e3c197783361cd1..7769081c819bb117c0b84140f0f3f9d1
 +            assert send_box["x"] + send_box["width"] <= tray_box["x"] + tray_box["width"]
 +            assert tray_box["x"] + tray_box["width"] <= width
 diff --git a/web/src/components/blocks/ChatMarkdown.itemLabels.test.tsx b/web/src/components/blocks/ChatMarkdown.itemLabels.test.tsx
-index 57e24ef66227603143d69c6cb48ce29baa6996f6..8ad97d4751527d12f9685d9549f25af3bacac881 100644
+index 9bb52ad2657c7484f70555711ac1290f69539e92..f9376977ac5f44426d4d706411f8f60ea6c1c77f 100644
 --- a/web/src/components/blocks/ChatMarkdown.itemLabels.test.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.itemLabels.test.tsx
-@@ -1,24 +1,37 @@
+@@ -1,15 +1,24 @@
 -// Item labels (`[Q2]`) in chat markdown: a later mention previews the block
 -// that defined the item (and how it was closed), the defining message shows a
 -// static badge, and a transcript not using labels keeps the text as written.
@@ -438,7 +472,8 @@ index 57e24ef66227603143d69c6cb48ce29baa6996f6..8ad97d4751527d12f9685d9549f25af3
    buildItemLabelIndex,
    type ItemLabelIndex,
    type ItemLabelSource,
- } from "@/lib/itemLabels";
+@@ -17,9 +26,13 @@ import {
+ import { compileLinkRules, type LinkRule, LinkRuleMatchersContext } from "@/lib/linkRules";
  import { FilePathAwareMessageResponse } from "./ChatMarkdown";
  
 +const SESSION_ID = "conv_1";
@@ -451,7 +486,7 @@ index 57e24ef66227603143d69c6cb48ce29baa6996f6..8ad97d4751527d12f9685d9549f25af3
  });
  
  const DEFINING: ItemLabelSource = {
-@@ -46,6 +59,15 @@ function LocationProbe() {
+@@ -47,6 +60,15 @@ function LocationProbe() {
    return <output data-testid="location">{useLocation().search}</output>;
  }
  
@@ -467,7 +502,7 @@ index 57e24ef66227603143d69c6cb48ce29baa6996f6..8ad97d4751527d12f9685d9549f25af3
  function renderMarkdown(markdown: string, messageId: string, index: ItemLabelIndex | null = INDEX) {
    const message = (
      <ItemLabelMessageContext.Provider value={messageId}>
-@@ -53,13 +75,16 @@ function renderMarkdown(markdown: string, messageId: string, index: ItemLabelInd
+@@ -54,13 +76,16 @@ function renderMarkdown(markdown: string, messageId: string, index: ItemLabelInd
      </ItemLabelMessageContext.Provider>
    );
    const tree: React.ReactNode = (
@@ -485,7 +520,7 @@ index 57e24ef66227603143d69c6cb48ce29baa6996f6..8ad97d4751527d12f9685d9549f25af3
        </MemoryRouter>
      </QueryClientProvider>,
    );
-@@ -78,11 +103,109 @@ describe("item labels in chat markdown", () => {
+@@ -79,11 +104,109 @@ describe("item labels in chat markdown", () => {
      expect(screen.getByTestId("location").textContent).toBe("?message=resp_defining");
    });
  
@@ -597,8 +632,8 @@ index 57e24ef66227603143d69c6cb48ce29baa6996f6..8ad97d4751527d12f9685d9549f25af3
 +    expect(getItemCommentState(SESSION_ID).drafts).toEqual([]);
    });
  
-   it("keeps the written text where no transcript index is available", async () => {
-@@ -132,23 +255,23 @@ describe("item labels in chat markdown", () => {
+   it("links the user's references after the labels have become chips", async () => {
+@@ -163,23 +286,23 @@ describe("item labels in chat markdown", () => {
  
    it("previews on a desktop mouse hover and stays open over the popover", async () => {
      stubHoverDevice();
@@ -630,7 +665,7 @@ index 57e24ef66227603143d69c6cb48ce29baa6996f6..8ad97d4751527d12f9685d9549f25af3
  
    it("does not preview on touch", async () => {
 diff --git a/web/src/components/blocks/ChatMarkdown.tsx b/web/src/components/blocks/ChatMarkdown.tsx
-index ae1eb32d023831ca3e06f718e1529ec77abe7c91..4c5b6522f104b3f5de20043b969ba802e5d81d4e 100644
+index 6c132519119aa2dabf62d51e63e9e29d772e8655..e7df40eb714146840714089a9288520b2a3b7f2f 100644
 --- a/web/src/components/blocks/ChatMarkdown.tsx
 +++ b/web/src/components/blocks/ChatMarkdown.tsx
 @@ -6,7 +6,8 @@
@@ -652,7 +687,7 @@ index ae1eb32d023831ca3e06f718e1529ec77abe7c91..4c5b6522f104b3f5de20043b969ba802
  } from "lucide-react";
  import { toast } from "sonner";
  import { defaultRemarkPlugins } from "streamdown";
-@@ -84,15 +87,29 @@ import {
+@@ -85,12 +88,25 @@ import {
    ITEM_LABEL_HREF_PREFIX,
    ItemLabelIndexContext,
    ItemLabelMessageContext,
@@ -677,12 +712,16 @@ index ae1eb32d023831ca3e06f718e1529ec77abe7c91..4c5b6522f104b3f5de20043b969ba802
 +import { Button } from "@/components/ui/button";
  import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
  import { relativeTime } from "@/lib/relativeTime";
+ import {
+@@ -102,6 +118,7 @@ import {
+   type ParkedReference,
+ } from "@/lib/linkRules";
  import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 +import { keyedAttachments } from "@/lib/blocks";
  import { cn } from "@/lib/utils";
  import {
    parseMentionPillTitle,
-@@ -1055,7 +1072,7 @@ function citesSamePlace(
+@@ -1064,7 +1081,7 @@ function citesSamePlace(
  const ITEM_LABEL_BADGE_CLASS =
    "inline-flex items-baseline rounded border border-border bg-muted px-1 font-mono text-[0.85em] leading-snug";
  const ITEM_LABEL_CLOSED_CLASS = "line-through opacity-60";
@@ -691,7 +730,7 @@ index ae1eb32d023831ca3e06f718e1529ec77abe7c91..4c5b6522f104b3f5de20043b969ba802
  const ITEM_LABEL_RECENT_CLASS = "border-warning/60 bg-warning/15";
  
  /**
-@@ -1071,23 +1088,126 @@ export function itemLabelChipClass(closed: boolean, recent = false): string {
+@@ -1080,23 +1097,126 @@ export function itemLabelChipClass(closed: boolean, recent = false): string {
    );
  }
  
@@ -826,7 +865,7 @@ index ae1eb32d023831ca3e06f718e1529ec77abe7c91..4c5b6522f104b3f5de20043b969ba802
    const closing = useMemo(
      () => (closedBy ? extractLabelSentence(closedBy.text, label) : null),
      [closedBy, label],
-@@ -1100,32 +1220,129 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
+@@ -1109,32 +1229,129 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
        return next;
      });
    };
@@ -966,7 +1005,7 @@ index ae1eb32d023831ca3e06f718e1529ec77abe7c91..4c5b6522f104b3f5de20043b969ba802
                onClick={() => showMessage(closedBy.messageId)}
              >
                Show
-@@ -1138,7 +1355,21 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
+@@ -1147,7 +1364,21 @@ function ItemLabelPreview({ item, onClose }: { item: ItemLabelEntry; onClose: ()
            )}
          </div>
        )}
@@ -989,7 +1028,7 @@ index ae1eb32d023831ca3e06f718e1529ec77abe7c91..4c5b6522f104b3f5de20043b969ba802
    );
  }
  
-@@ -1173,36 +1404,42 @@ export function ItemLabelPopover({
+@@ -1182,36 +1413,42 @@ export function ItemLabelPopover({
  }
  
  /**
@@ -1245,7 +1284,7 @@ index fa90a49ca033aae6929add93951b05182b4f203b..3017dcefd9e31189cbac7753a62a8a76
                  onRestore={() => restore(item.label)}
                />
 diff --git a/web/src/components/chat/Transcript.tsx b/web/src/components/chat/Transcript.tsx
-index c5229f62f8f11e53f1140cd716aa7dfd70925422..44136dbf97b01c70c553fd9020ab1b28b60ce1ec 100644
+index 10cc7accb719bbdd30105059609d1bde90b3aed5..65024e32d834411a32b678d6c40256f6fb7de299 100644
 --- a/web/src/components/chat/Transcript.tsx
 +++ b/web/src/components/chat/Transcript.tsx
 @@ -66,6 +66,7 @@ import {
@@ -1256,7 +1295,7 @@ index c5229f62f8f11e53f1140cd716aa7dfd70925422..44136dbf97b01c70c553fd9020ab1b28
  import { useMessageDeepLink } from "@/hooks/useMessageDeepLink";
  import { useMessageNavHotkeys } from "@/hooks/useMessageNavHotkeys";
  import { useUserMessageNav } from "@/hooks/useUserMessageNav";
-@@ -528,6 +529,11 @@ function TranscriptImpl({
+@@ -529,6 +530,11 @@ function TranscriptImpl({
      () => buildBubbleItemLabelIndex(display.bubbles),
      [display.bubbles],
    );
@@ -1268,7 +1307,7 @@ index c5229f62f8f11e53f1140cd716aa7dfd70925422..44136dbf97b01c70c553fd9020ab1b28
    const hasOpenItems = itemLabelIndex.enabled && itemLabelIndex.items.size > 0;
    const hasPinnedBanner = display.hasTasks || hasOpenItems;
    const empty = display.bubbles.length === 0 && !showWorkingIndicator && !display.mcpStartupActive;
-@@ -842,7 +848,7 @@ function TranscriptTurnRailContent({
+@@ -849,7 +855,7 @@ function TranscriptTurnRailContent({
    );
  }
  
@@ -1278,7 +1317,7 @@ index c5229f62f8f11e53f1140cd716aa7dfd70925422..44136dbf97b01c70c553fd9020ab1b28
    index,
    sessionId,
 diff --git a/web/src/components/chat/chatBubbleParts.tsx b/web/src/components/chat/chatBubbleParts.tsx
-index a9896065f03e7607146541a04b61182cc7115ce2..104f8db2f5dff5c7abe6725b55ee3eb2c0927323 100644
+index b79c506905460a2006113a68febd3d80b56e77d1..5e461c4d9ebafd09fc8a4586b7e43c9e341c2011 100644
 --- a/web/src/components/chat/chatBubbleParts.tsx
 +++ b/web/src/components/chat/chatBubbleParts.tsx
 @@ -144,12 +144,12 @@ import { buildMessageDeepLink } from "@/lib/messageDeepLink";
@@ -4848,6 +4887,66 @@ index b0e213f66d2edbc423801670c07f06b8ac19a701..b2491ec4a710966e9ef4ac1fdcac0386
    return Array.from(withoutInlineCode(line).matchAll(itemLabelPattern()), (match) => match[1]);
  }
  
+diff --git a/web/src/lib/messageQueue.test.ts b/web/src/lib/messageQueue.test.ts
+index ff48e5c190011b83e45724823f013caaaf9fcba2..300324f609e8b2ee3cc387f6df98a2ceaeccbeac 100644
+--- a/web/src/lib/messageQueue.test.ts
++++ b/web/src/lib/messageQueue.test.ts
+@@ -1,4 +1,5 @@
+ // @vitest-environment node
++import { buildItemCommentMessage } from "@/lib/itemComments";
+ import { describe, expect, it } from "vitest";
+ import { readComposerDraft, serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
+ import type { QueuedMessage } from "@/store/chatStore";
+@@ -130,13 +131,17 @@ describe("combinedQueue", () => {
+     ]);
+   });
+ 
+-  it("keeps Codex $skill messages, failed and rate-limited sends separate", () => {
++  it("keeps Codex $skill messages, failed and rate-limited sends and item-comment messages separate", () => {
++    const comments = buildItemCommentMessage([
++      { label: "Q2", title: "Cutoff", comments: [{ text: "Use UTC.", attachments: [] }] },
++    ]);
+     const skillPrefix = "$";
+     expect(keepsQueuedMessageSeparate(queued("q_1", "$review now"), { skillPrefix })).toBe(true);
+     expect(keepsQueuedMessageSeparate(queued("q_1", "$5 is fine"))).toBe(false);
+     expect(keepsQueuedMessageSeparate(queued("q_1", "x", { requiresRetry: true }))).toBe(true);
+     const rateLimit = { retries: 1, since: 0, resendAt: null, order: 1 };
+     expect(keepsQueuedMessageSeparate(queued("q_1", "x", { rateLimit }))).toBe(true);
++    expect(keepsQueuedMessageSeparate(queued("q_1", comments))).toBe(true);
+     expect(keepsQueuedMessageSeparate(queued("q_1", "plain text"))).toBe(false);
+   });
+ 
+diff --git a/web/src/lib/messageQueue.ts b/web/src/lib/messageQueue.ts
+index 5ca6ed4f9d67688256b6a83b2c4db08676eb93ca..1d272a7ad6c33b92d0f5c2f70aa3e55e5adf34b7 100644
+--- a/web/src/lib/messageQueue.ts
++++ b/web/src/lib/messageQueue.ts
+@@ -1,3 +1,4 @@
++import { parseItemCommentMessage } from "@/lib/itemComments";
+ import { readComposerDraft, serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
+ import type { SessionStatus } from "@/lib/types";
+ import type { QueuedMessage } from "@/store/chatStore";
+@@ -46,8 +47,9 @@ export interface CombineQueueOptions {
+ 
+ /**
+  * Whether a queued message has to be sent on its own: a `!` shell command, a
+- * `/`-led command, skill or path (the harness reads the first text), or a failed
+- * send that may already be on the server.
++ * `/`-led command, skill or path (the harness reads the first text), a failed
++ * send that may already be on the server, or an item-comment message, whose
++ * comment tracking matches the exact text it was sent with.
+  */
+ export function keepsQueuedMessageSeparate(
+   message: QueuedMessage,
+@@ -60,7 +62,8 @@ export function keepsQueuedMessageSeparate(
+     lead.startsWith(skillPrefix) ||
+     message.command !== undefined ||
+     message.requiresRetry === true ||
+-    message.rateLimit !== undefined
++    message.rateLimit !== undefined ||
++    parseItemCommentMessage(message.text) !== null
+   );
+ }
+ 
 diff --git a/web/src/pages/ChatPage.composer.test.tsx b/web/src/pages/ChatPage.composer.test.tsx
 index cd7e46b5c9369e960a4febc5f1af319f11afc0b3..cec9017a45c21767a583078d5dcdb2b28165b5a1 100644
 --- a/web/src/pages/ChatPage.composer.test.tsx
@@ -5244,7 +5343,7 @@ index cd7e46b5c9369e960a4febc5f1af319f11afc0b3..cec9017a45c21767a583078d5dcdb2b2
      const { editor } = await renderModelComposer();
      type(editor, "/model ");
 diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
-index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c2e24ba32 100644
+index e126ee8dedb40a90452831cfe2504c8b95416bf1..9956d30a876d23b32250ba3f242caf5e88837456 100644
 --- a/web/src/pages/ChatPage.tsx
 +++ b/web/src/pages/ChatPage.tsx
 @@ -3,6 +3,7 @@ import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/l
@@ -5314,7 +5413,7 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
  /**
   * A sent, queued or failed message as an editable composer draft: generated
   * session markers become tokens again and their tags come back with them.
-@@ -3184,6 +3207,9 @@ function ComposerImpl(
+@@ -3185,6 +3208,9 @@ function ComposerImpl(
    valueRef.current = fullText;
    const replyDraftRef = useRef(storedReplyDraft);
    replyDraftRef.current = storedReplyDraft;
@@ -5324,7 +5423,7 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
    // Guards against React StrictMode double-invoke in development:
    // setup → cleanup → setup runs cleanup before the user has touched
    // the input, which would delete the draft. Only save when the user
-@@ -3294,14 +3320,27 @@ function ComposerImpl(
+@@ -3295,14 +3321,27 @@ function ComposerImpl(
        textareaRef.current?.focus();
      }
  
@@ -5358,7 +5457,7 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
      };
    }, [conversationId, replaceText]);
  
-@@ -3346,13 +3385,24 @@ function ComposerImpl(
+@@ -3347,13 +3386,24 @@ function ComposerImpl(
    // rather than only learning about a draft when this composer unmounts.
    useEffect(() => {
      if (!conversationId || settledConversationId !== conversationId || !dirtyRef.current) return;
@@ -5390,7 +5489,7 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
    }, [conversationId, settledConversationId, fullText, files, storedReplyDraft]);
  
    const terminalPending = useChatStore((s) => s.terminalPending);
-@@ -3635,6 +3685,7 @@ function ComposerImpl(
+@@ -3636,6 +3686,7 @@ function ComposerImpl(
      attachMention,
      openMentionDir,
      mentionedSessions,
@@ -5398,7 +5497,7 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
      attachSession,
      attachPastedFiles,
      mentionedAttachments,
-@@ -3720,12 +3771,6 @@ function ComposerImpl(
+@@ -3721,12 +3772,6 @@ function ComposerImpl(
    });
    const hasDraft =
      fullText.trim().length > 0 || files.length > 0 || hasMentions || localReviewComments.length > 0;
@@ -5411,7 +5510,7 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
  
    // Drain externally-queued attachments (file viewer "Attach to agent") into
    // tagged items and inline tokens, deduping against what's already tagged,
-@@ -3763,6 +3808,89 @@ function ComposerImpl(
+@@ -3764,6 +3809,89 @@ function ComposerImpl(
      return () => useChatStore.getState().clearPendingComposerAttachments();
    }, [pendingComposerAttachments, editText]);
  
@@ -5501,7 +5600,7 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
    // Restore the text (and attachments) of a send that failed, so the user can
    // fix and resend instead of retyping. The composer is empty in the normal
    // case — `submit` clears it optimistically — so only fill it when the user
-@@ -3779,9 +3907,17 @@ function ComposerImpl(
+@@ -3780,9 +3908,17 @@ function ComposerImpl(
      // conversation's draft and wrongly conclude the user is mid-sentence,
      // dropping the failed message on the way back to the session it failed in.
      if (settledConversationId !== conversationId) return;
@@ -5520,7 +5619,7 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
      if (!failed) return;
      // The failed text carries expanded markers; bring its session tags back as tokens.
      const recalled = recallComposerDraft(failed.text, failed.replyDraft);
-@@ -3802,7 +3938,14 @@ function ComposerImpl(
+@@ -3803,7 +3939,14 @@ function ComposerImpl(
      dirtyRef.current = true;
      if (failed.files.length > 0) attachmentsRef.current.replaceFiles(failed.files);
      if (!isMobileRef.current) textareaRef.current?.focus();
@@ -5536,7 +5635,7 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
  
    // Retract a restored failed-send draft once its send proves delivered (its
    // committed item arrived over the stream or a reconnect snapshot). Edits win:
-@@ -4448,8 +4591,10 @@ function ComposerImpl(
+@@ -4449,8 +4592,10 @@ function ComposerImpl(
      text: value,
      draftKey: conversationId ?? null,
      rows: modelRows,
@@ -5547,7 +5646,7 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
        inputFocused &&
        !mentionOpen &&
        !mentionListingPending &&
-@@ -4670,28 +4815,68 @@ function ComposerImpl(
+@@ -4671,28 +4816,68 @@ function ComposerImpl(
      store.openSideChatWithDraft(pendingId, "", sourceId);
    };
  
@@ -5620,7 +5719,7 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
      )
        return;
      // Drafting while blocked: Enter and Mod+Enter land here too, so nothing sends until unblocked.
-@@ -4752,6 +4937,11 @@ function ComposerImpl(
+@@ -4753,6 +4938,11 @@ function ComposerImpl(
      // guard so guarded no-ops don't emit, matching the disabled Send button.
      trackClick("chat.composer.send", "button");
  
@@ -5632,7 +5731,7 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
      // Generic `/side <question>` forks server-side on the source's host and seeds the child's
      // composer (not sent) so it isn't fired at a still-launching runner; Codex forks natively.
      const openGenericSideChat = (question: string) => {
-@@ -5035,7 +5225,7 @@ function ComposerImpl(
+@@ -5036,7 +5226,7 @@ function ComposerImpl(
  
    const handleSubmit = (e: FormEvent) => {
      e.preventDefault();
@@ -5641,7 +5740,7 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
        onStop();
        return;
      }
-@@ -5094,16 +5284,31 @@ function ComposerImpl(
+@@ -5095,16 +5285,31 @@ function ComposerImpl(
      // Mod+Enter inverts Always steer mid-turn: with it on, the draft waits in the
      // queue; otherwise the draft joins the queue tail (or sends when idle) and the
      // whole queue is steered into the running turn.
@@ -5679,7 +5778,7 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
        return;
      }
      // Mod+Alt+Enter stops the running turn and sends the draft first; idle, it just sends.
-@@ -5141,6 +5346,12 @@ function ComposerImpl(
+@@ -5142,6 +5347,12 @@ function ComposerImpl(
        submit();
        return;
      }
@@ -5692,7 +5791,7 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
      // Esc closes slash-command output before it can reach the turn.
      if (e.key === "Escape" && commandError !== null) {
        e.preventDefault();
-@@ -5180,6 +5391,7 @@ function ComposerImpl(
+@@ -5181,6 +5392,7 @@ function ComposerImpl(
      // through wrapped entries. Modified arrows are hotkeys; an open /model list owns arrows.
      if (
        !modelStage.open &&
@@ -5700,7 +5799,7 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
        (draft.quotes.length === 0 || recallingRef.current) &&
        (e.key === "ArrowUp" || e.key === "ArrowDown") &&
        !e.metaKey &&
-@@ -5193,6 +5405,11 @@ function ComposerImpl(
+@@ -5194,6 +5406,11 @@ function ComposerImpl(
          // Empty-composer recall takes the last queued row before browsing history.
          if (composerEmptyForRecall) {
            const target = stripQueuedMessages.at(-1);
@@ -5712,7 +5811,7 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
            if (target !== undefined) {
              e.preventDefault();
              resetCursor();
-@@ -5419,6 +5636,27 @@ function ComposerImpl(
+@@ -5420,6 +5637,27 @@ function ComposerImpl(
        <div className={cn("mx-auto", COMPOSER_COLUMN_WIDTH)}>
          {/* Design tool requests still on their way to this session. */}
          <DesignOutboxStrip conversationId={conversationId} widthClassName="mx-3 w-auto" />
@@ -5740,7 +5839,7 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
          {/* Queued messages — peeks above the workspace bar like the
              sub-agent tray. Lists follow-ups held while the agent is busy;
              drains FIFO on idle. Scope to this conversation so a queue held
-@@ -5426,7 +5664,12 @@ function ComposerImpl(
+@@ -5427,7 +5665,12 @@ function ComposerImpl(
          <QueuedMessagesStrip
            messages={composerQueuedMessages}
            arrowUpRecallQueueId={arrowUpRecallQueueId}
@@ -5754,7 +5853,7 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
            onEdit={(queueId) => {
              // Pull the queued message back into the composer for editing:
              // replace the composer's text + attachments with the queued
-@@ -5434,6 +5677,11 @@ function ComposerImpl(
+@@ -5435,6 +5678,11 @@ function ComposerImpl(
              // Re-sending re-queues it (busy) or sends it (idle).
              const target = queuedMessages.find((m) => m.queueId === queueId);
              if (!target) return;
@@ -5766,7 +5865,7 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
              dequeueMessage(queueId);
              loadIntoComposer(target.text, target.files ?? [], { replyDraft: target.replyDraft });
            }}
-@@ -5466,7 +5714,7 @@ function ComposerImpl(
+@@ -5477,7 +5725,7 @@ function ComposerImpl(
                <ComposerWorkspaceBar
                  data-testid="composer-workspace-controls"
                  className={cn(
@@ -5775,7 +5874,7 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
                      "rounded-t-none border-t-0 border-border/50 before:pointer-events-none before:absolute before:inset-x-4 before:top-0 before:h-px before:bg-border/50 before:content-['']",
                  )}
                >
-@@ -5586,21 +5834,23 @@ function ComposerImpl(
+@@ -5597,21 +5845,23 @@ function ComposerImpl(
              : {}),
            placeholder: composerLockedByBtw
              ? "Side chat open — press Esc to close"
@@ -5814,7 +5913,7 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
            rows: 1,
            heightMode: draft.quotes.length > 0 && replyDocument === null ? "unbounded" : "compact",
            disabled: inputDisabled,
-@@ -5666,6 +5916,17 @@ function ComposerImpl(
+@@ -5677,6 +5927,17 @@ function ComposerImpl(
                    onChoose={modelStage.choose}
                  />
                )}
@@ -5832,7 +5931,7 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
                {/* Slash-command suggestions — floats above the composer box */}
                {slashCompletion.open && (
                  <SlashCommandMenu
-@@ -5896,46 +6157,65 @@ function ComposerImpl(
+@@ -5907,46 +6168,65 @@ function ComposerImpl(
                  onTranscript={handleVoiceTranscript}
                  onInterim={handleVoiceInterim}
                />
@@ -5937,10 +6036,10 @@ index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..f34512d7d243ac408fc7407fd616fd7c
            ),
            testId: "composer-action-row",
 diff --git a/web/src/pages/QueuedMessagesStrip.test.tsx b/web/src/pages/QueuedMessagesStrip.test.tsx
-index 32d9ddefb2242d1dc195e66ad138ee0aa1825a08..c431cb5a909e8d0d9bf6fc96dfaeb4329cc85382 100644
+index b4982704781e9b61db11f1120a29fbafebf4922b..733ad814196b4cc88d8914385360a4958ee8ec81 100644
 --- a/web/src/pages/QueuedMessagesStrip.test.tsx
 +++ b/web/src/pages/QueuedMessagesStrip.test.tsx
-@@ -6,6 +6,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
+@@ -7,6 +7,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
  import { afterEach, describe, expect, it, vi } from "vitest";
  
  import { TooltipProvider } from "@/components/ui/tooltip";
@@ -5948,7 +6047,7 @@ index 32d9ddefb2242d1dc195e66ad138ee0aa1825a08..c431cb5a909e8d0d9bf6fc96dfaeb432
  import type { QueuedMessage } from "@/store/chatStore";
  import {
    QueuedMessagesStrip,
-@@ -25,6 +26,27 @@ afterEach(() => {
+@@ -26,6 +27,27 @@ afterEach(() => {
  });
  
  describe("QueuedMessagesStrip", () => {
@@ -5977,15 +6076,12 @@ index 32d9ddefb2242d1dc195e66ad138ee0aa1825a08..c431cb5a909e8d0d9bf6fc96dfaeb432
      ["attachment only, named", "", "Screenshot 2026-09-18 at 11.49.24 AM.png"],
      ["attachment only, unnamed", "", ""],
 diff --git a/web/src/pages/QueuedMessagesStrip.tsx b/web/src/pages/QueuedMessagesStrip.tsx
-index 1ae886ca4291465443a434d5e8dbf7ded58e6c71..7fe182112f7c769d7615965a99fed98ac2812841 100644
+index db40e5499a5a46c0b40449e3094581acf696ce70..92a6a0e07b5b9560092b3366b96c388b021df57c 100644
 --- a/web/src/pages/QueuedMessagesStrip.tsx
 +++ b/web/src/pages/QueuedMessagesStrip.tsx
-@@ -24,12 +24,16 @@ import {
-   ZapIcon,
- } from "lucide-react";
+@@ -28,12 +28,14 @@ import {
+ import { useMemo, useRef } from "react";
  
-+import { useMemo } from "react";
-+
  import { ARROW_UP_KEY, KeyboardShortcutTooltip } from "@/components/KeyboardShortcut";
 +import { itemLabelChipClass } from "@/components/blocks/ChatMarkdown";
  import { Badge } from "@/components/ui/badge";
@@ -5993,11 +6089,12 @@ index 1ae886ca4291465443a434d5e8dbf7ded58e6c71..7fe182112f7c769d7615965a99fed98a
  import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
  import { isRateLimitHeld, isRateLimitRefused, type QueuedMessage } from "@/store/chatStore";
  import { attachmentFilename } from "@/lib/attachments";
+ import { canCombineQueue } from "@/lib/messageQueue";
 +import { summarizeItemCommentMessage } from "@/lib/itemComments";
  import { cn } from "@/lib/utils";
  
  /** Keep touch targets large without enlarging the visible glyphs. */
-@@ -163,6 +167,8 @@ function QueuedRow({
+@@ -180,6 +182,8 @@ function QueuedRow({
      setDropRef(node);
    };
    const hasText = message.text.trim().length > 0;
@@ -6006,7 +6103,7 @@ index 1ae886ca4291465443a434d5e8dbf7ded58e6c71..7fe182112f7c769d7615965a99fed98a
    const files = message.files ?? [];
    const attachmentNames = files.map(attachmentFilename);
    const AttachmentIcon = files.every((file) => file.type.startsWith("image/"))
-@@ -204,10 +210,27 @@ function QueuedRow({
+@@ -221,10 +225,27 @@ function QueuedRow({
          />
        )}
        <div className="flex min-w-0 flex-1 items-center gap-2 max-md:flex-col max-md:items-start max-md:gap-0.5">

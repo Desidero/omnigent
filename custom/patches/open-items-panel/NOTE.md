@@ -1,7 +1,7 @@
 # open-items-panel
 
 Needs: open-items-store, open-items-links-compact
-Covers: 7d807e2b5f9e7523
+Covers: 59d77ecd860628ac
 
 The Open items panel behind the session header's button, its badge and the
 chat's label chips read the session's stored open items, kept live by

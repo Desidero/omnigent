@@ -59,7 +59,7 @@ Signed-off-by: Desidero <desidero@gmail.com>
  omnigent/runner/pr_resource.py                |  90 +++++++++
  omnigent/runner/tool_dispatch.py              | 120 ++++++++++++
  omnigent/runtime/policies/builder.py          |  46 ++++-
- omnigent/runtime/prompt.py                    |  81 +++++++-
+ omnigent/runtime/prompt.py                    |  84 ++++++++-
  omnigent/spec/types.py                        |   2 +
  omnigent/tools/builtins/link_rules.py         |  98 ++++++++++
  omnigent/tools/builtins/web_fetch.py          |   1 +
@@ -73,7 +73,8 @@ Signed-off-by: Desidero <desidero@gmail.com>
  tests/server/test_proactive_agent.py          |   2 +
  tests/test_native_terminal.py                 |  26 +++
  tests/tools/test_manager.py                   |   6 +-
- 27 files changed, 1121 insertions(+), 31 deletions(-)
+ web/src/lib/linkRules.ts                      |  10 +-
+ 28 files changed, 1126 insertions(+), 39 deletions(-)
  create mode 100644 omnigent/tools/builtins/link_rules.py
  create mode 100644 tests/runner/test_link_rules_tool_dispatch.py
 
@@ -90,7 +91,7 @@ index 7fff90fda47b674d8bca313d378f717ad7ea0468..f5d5fc6fbe69f5d2eea56aa8342969bf
  
  Every group except `files` defaults to `true`, so omitting the block changes
 diff --git a/docs/chat-link-rules.md b/docs/chat-link-rules.md
-index 8d442ba1d3b71c8c0c099476cdd2db6bde4168e3..a220a36030126c371361aa4ab08df7d3e6d79473 100644
+index 0e63c6e32556698af584782fb67ddf63f00ca124..80b8f7d1d3f9076d72c644d9bc2a1a23388b0f23 100644
 --- a/docs/chat-link-rules.md
 +++ b/docs/chat-link-rules.md
 @@ -194,3 +194,53 @@ config); without them the defaults apply and can't be changed.
@@ -1039,7 +1040,7 @@ index 396d49f450a812242b32fe275c638d1dadb53a53..360f84920969667a2aa416a151cf51e5
              tool_name in SCHEDULED_TASK_APPROVAL_TOOLS and tool_name != "sys_scheduled_task_delete"
          )
 diff --git a/omnigent/runtime/prompt.py b/omnigent/runtime/prompt.py
-index 9cf8c7521a29511a78ab7c87f3289b5fbfd04be7..82dc79ee2a044abe0ea57df9b141aec8ab614b45 100644
+index 0283584a28d4fef0aea80db931a88e244b4fb241..60492bdbec2da0dc8d99d0873dd88e3239a48512 100644
 --- a/omnigent/runtime/prompt.py
 +++ b/omnigent/runtime/prompt.py
 @@ -7,6 +7,7 @@ import json
@@ -1065,7 +1066,7 @@ index 9cf8c7521a29511a78ab7c87f3289b5fbfd04be7..82dc79ee2a044abe0ea57df9b141aec8
  from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
  from omnigent.runtime.tool_result_replay import (
      image_omitted_placeholder,
-@@ -153,6 +162,60 @@ ITEM_LABEL_INSTRUCTION = (
+@@ -127,6 +136,60 @@ SIDE_REFERENCE_ONLY_INSTRUCTIONS = (
  )
  
  
@@ -1126,39 +1127,42 @@ index 9cf8c7521a29511a78ab7c87f3289b5fbfd04be7..82dc79ee2a044abe0ea57df9b141aec8
  def _framework_instructions_for(spec: AgentSpec) -> list[str]:
      """
      Framework instructions that apply to every turn of ``spec``.
-@@ -328,17 +391,29 @@ def raw_author_instructions(spec: AgentSpec) -> str | None:
+@@ -299,20 +362,29 @@ def raw_author_instructions(spec: AgentSpec) -> str | None:
      return None
  
  
 -def build_native_startup_instructions(spec: AgentSpec | None) -> str:
+-    """Compose author text and stable image guidance for native session startup.
 +def build_native_startup_instructions(
 +    spec: AgentSpec | None,
 +    link_rules: Sequence[LinkRule] = (),
 +    git_workspace: GitWorkspace | None = None,
 +) -> str:
-     """Compose author text and stable guidance for native session startup.
++    """Compose author text and stable guidance for native session startup.
  
      Startup channels persist across turns, so they must not carry per-turn
      framework metadata or guidance for tools the native harness does not expose.
 +    A link rule changed later reaches the agent on its next launch.
  
      :param spec: Resolved agent spec, or ``None`` when unavailable.
--    :returns: Author instructions followed by workspace-image and item-label guidance.
+-    :returns: Author instructions followed by workspace-image guidance.
 +    :param link_rules: The user's chat link rules at launch.
 +    :param git_workspace: The session's git checkout, or ``None`` outside one.
-+    :returns: Author instructions followed by workspace-image, item-label and
-+        chat-links guidance.
++    :returns: Author instructions followed by workspace-image and chat-links
++        guidance.
      """
      authored = raw_author_instructions(spec) if spec is not None else None
--    framework = (WORKSPACE_IMAGE_INSTRUCTION, ITEM_LABEL_INSTRUCTION)
+-    return (
+-        append_framework_instructions(authored, (WORKSPACE_IMAGE_INSTRUCTION,))
+-        or WORKSPACE_IMAGE_INSTRUCTION
 +    framework = (
 +        WORKSPACE_IMAGE_INSTRUCTION,
-+        ITEM_LABEL_INSTRUCTION,
 +        *link_rule_instructions(link_rules, git_workspace),
-+    )
-     return append_framework_instructions(authored, framework) or "\n\n".join(framework)
+     )
++    return append_framework_instructions(authored, framework) or "\n\n".join(framework)
  
  
+ # Harnesses whose executor reads the wire ``instructions`` field itself, so
 diff --git a/omnigent/spec/types.py b/omnigent/spec/types.py
 index bdd299961661abf3b7c2b95b1cbe00dc2f59af82..e18f82308e11ac0baced9a656f3296c089c8f535 100644
 --- a/omnigent/spec/types.py
@@ -1778,18 +1782,18 @@ index f8c4d4c643534f783cffac5e3505b6c601f1bf78..776377ab2bd9d8da5d710daae6ac9b78
  
      from omnigent.spec.types import FunctionPolicySpec
 diff --git a/tests/runtime/test_prompt.py b/tests/runtime/test_prompt.py
-index ed684b2de74b41ed0d95046fbf5c729d5ce70d77..cf53678e1e1f5e4f5b429f9b40b10efa1af49bc2 100644
+index a5b6d7ac0046aea1050c1d43bcb148b1ef921789..4574b65bce7d2cbbec7807d7a6d8ae035d43ae80 100644
 --- a/tests/runtime/test_prompt.py
 +++ b/tests/runtime/test_prompt.py
-@@ -4,6 +4,7 @@ import asyncio
+@@ -3,6 +3,7 @@
+ import asyncio
  import json
  import os
- import re
 +from dataclasses import replace
  from pathlib import Path
  from types import SimpleNamespace
  from typing import cast
-@@ -12,6 +13,7 @@ import pytest
+@@ -11,6 +12,7 @@ import pytest
  
  from omnigent.entities import ConversationItem, FunctionCallOutputData, MessageData
  from omnigent.harness_capabilities import InstructionDelivery
@@ -1797,7 +1801,7 @@ index ed684b2de74b41ed0d95046fbf5c729d5ce70d77..cf53678e1e1f5e4f5b429f9b40b10efa
  from omnigent.runner.subagent_work import (
      _format_subagent_wake_notice,
  )
-@@ -28,6 +30,8 @@ from omnigent.runtime.prompt import (
+@@ -26,6 +28,8 @@ from omnigent.runtime.prompt import (
      build_native_startup_instructions,
      compose_delivered_instructions,
      history_to_input_items,
@@ -1806,10 +1810,12 @@ index ed684b2de74b41ed0d95046fbf5c729d5ce70d77..cf53678e1e1f5e4f5b429f9b40b10efa
      raw_author_instructions,
  )
  from omnigent.spec import AgentSpec
-@@ -727,6 +731,97 @@ def test_delivered_instructions_report_the_skill_listing_only_when_injected() ->
+@@ -725,3 +729,94 @@ def test_delivered_instructions_report_the_skill_listing_only_when_injected() ->
+     # A startup channel carries no listing whatever the turn's tools.
+     startup = compose_delivered_instructions(spec, "claude-native", tool_schemas=load_skill)
      assert startup.skill_listing is None
- 
- 
++
++
 +def test_link_rule_instructions_name_each_enabled_syntax() -> None:
 +    """The chat-links instruction lists only enabled rules, and none means no text."""
 +    [instruction] = link_rule_instructions(DEFAULT_LINK_RULES)
@@ -1827,7 +1833,7 @@ index ed684b2de74b41ed0d95046fbf5c729d5ce70d77..cf53678e1e1f5e4f5b429f9b40b10efa
 +    """A native launch appends the chat-links instruction after the other framework text."""
 +    workspace = GitWorkspace("github", "github.com")
 +    text = build_native_startup_instructions(_spec("Agent prompt"), DEFAULT_LINK_RULES, workspace)
-+    assert text.startswith(f"Agent prompt\n\n{_STABLE_GUIDANCE}")
++    assert text.startswith(f"Agent prompt\n\n{WORKSPACE_IMAGE_INSTRUCTION}")
 +    assert text.endswith("\n\n".join(link_rule_instructions(DEFAULT_LINK_RULES, workspace)))
 +
 +
@@ -1899,11 +1905,6 @@ index ed684b2de74b41ed0d95046fbf5c729d5ce70d77..cf53678e1e1f5e4f5b429f9b40b10efa
 +    assert _git_instruction(GitWorkspace(), only_azure) is None
 +    azure = _git_instruction(GitWorkspace("azure_devops", "dev.azure.com"), only_azure)
 +    assert azure is not None and "owner/repo#123" not in azure
-+
-+
- def test_item_label_examples_match_the_chat_label_shape() -> None:
-     """Every example label must match the shape web/src/lib/itemLabels.ts renders as a chip."""
-     examples = re.findall(r"\[[^\]]*\]", ITEM_LABEL_INSTRUCTION)
 diff --git a/tests/server/test_proactive_agent.py b/tests/server/test_proactive_agent.py
 index ffda99d54e2f169f6b4a3019fb6b896478555492..90f5ce6dcb817fc602a83a15d6772f68a99b58f5 100644
 --- a/tests/server/test_proactive_agent.py
@@ -1982,3 +1983,31 @@ index f5a5b7cc38d6bee691a5f881ff60f645ab7b0f6c..6c84201743fec4e805b46de8def7521b
      assert not (gated & names)
      assert {
          "sys_session_list",
+diff --git a/web/src/lib/linkRules.ts b/web/src/lib/linkRules.ts
+index 2b85d1ed2bcc52aa818f969a5e340eaf4784ae15..8d1e76995f66bb127d84355c6d81f95804a3322e 100644
+--- a/web/src/lib/linkRules.ts
++++ b/web/src/lib/linkRules.ts
+@@ -863,8 +863,8 @@ interface MdastNode {
+   children?: MdastNode[];
+ }
+ 
+-// Text under these nodes is already a link (including
+-// file links), code, or raw markup, so no rule rewrites it.
++// Text under these nodes is already a link (including file links), code, or raw
++// markup, so no rule rewrites it.
+ const SKIPPED_PARENTS = new Set([
+   "link",
+   "linkReference",
+@@ -974,9 +974,9 @@ function linkify(node: MdastNode, matchers: readonly LinkMatcher[], parked: Park
+ }
+ 
+ /**
+- * Remark plugin applying link rules to text. It runs after file links have
+- * become links, and never touches links, code or raw HTML, except the
+- * references the built-in pull request links parked (`parked` says which).
++ * Remark plugin applying link rules to text. It never touches links, code or
++ * raw HTML, except the references the built-in pull request links parked
++ * (`parked` says which).
+  */
+ export function remarkLinkRules(
+   matchers: readonly LinkMatcher[],
