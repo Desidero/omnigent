@@ -23,17 +23,17 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
  designs/SPACES.md                             | 13 ++++
  .../resources/skills/space/references/sdk.md  |  9 ++-
- omnigent/server/spaces.py                     | 14 +++--
- omnigent/spaces/service.py                    | 30 ++++++++--
- tests/server/routes/test_spaces_routes.py     | 41 +++++++++++--
- tests/spaces/test_space_service.py            | 59 +++++++++++++++++--
- tests/spaces/test_space_viewer_scope.py       |  8 +++
+ omnigent/server/spaces.py                     | 14 ++--
+ omnigent/spaces/service.py                    | 38 +++++++++--
+ tests/server/routes/test_spaces_routes.py     | 41 ++++++++++--
+ tests/spaces/test_space_service.py            | 65 +++++++++++++++++++
+ tests/spaces/test_space_viewer_scope.py       | 12 +++-
  web/src/spaces/api/spaceApi.ts                |  8 +++
- web/src/spaces/host/SpaceFrame.test.tsx       | 55 +++++++++++++++++
+ web/src/spaces/host/SpaceFrame.test.tsx       | 55 ++++++++++++++++
  web/src/spaces/host/SpaceFrame.tsx            | 11 +++-
- web/src/spaces/host/spaceBridge.test.ts       | 59 ++++++++++++++++---
- web/src/spaces/host/spaceBridge.ts            | 31 +++++++---
- 12 files changed, 302 insertions(+), 36 deletions(-)
+ web/src/spaces/host/spaceBridge.test.ts       | 59 +++++++++++++++--
+ web/src/spaces/host/spaceBridge.ts            | 31 ++++++---
+ 12 files changed, 323 insertions(+), 33 deletions(-)
 
 diff --git a/designs/SPACES.md b/designs/SPACES.md
 index 9e246e0e63d5a5d2821e8a597837825a8c9e52c7..5c2221404c6614fb3101ff09ec0c37a1d3574e77 100644
@@ -122,24 +122,34 @@ index 8d304768897b8a9b3d2673282538d7fea9e3ad3e..c3a376973d115fbdd3698f644dd61ad3
                  payload["routing_key"] = _routing_key(app_id)
              encoded = canonical_bytes(payload)
 diff --git a/omnigent/spaces/service.py b/omnigent/spaces/service.py
-index cd1e8ce0b620c7480ab4beb0ec19341018968dd9..8ba6f10b63607b3f5ceedd11221fc308ce91beda 100644
+index cd1e8ce0b620c7480ab4beb0ec19341018968dd9..a39dd7326839a1b0e5a735cac247d7b26b47cd00 100644
 --- a/omnigent/spaces/service.py
 +++ b/omnigent/spaces/service.py
-@@ -3388,9 +3388,20 @@ class SpaceService:
+@@ -3387,10 +3387,31 @@ class SpaceService:
+ 
      def rpc(self, app_id: str, revision_id: Any, method: Any, params: Any) -> Any:
          """A data call from space code (or an agent's ``sys_space_records``); records'
-         authors come back as the space-scoped IDs its code sees as the viewer's."""
--        space, permissions, revision, publication = self._active(
--            app_id, _revision_id(revision_id), frontend=False
--        )
-+        return self.rpc_answer(app_id, revision_id, method, params)["result"]
+-        authors come back as the space-scoped IDs its code sees as the viewer's."""
++        authors come back as the space-scoped IDs its code sees as the viewer's.
++
++        :raises FrontendRevisionChanged: Another revision than *revision_id* is published.
++        """
++        return self._answer(app_id, revision_id, method, params, accept_older=False)["result"]
 +
 +    def rpc_answer(self, app_id: str, revision_id: Any, method: Any, params: Any) -> dict:
-+        """``{"result"}`` of :meth:`rpc`, with ``published_revision`` when *revision_id* is an
-+        older one: its page may still be on a viewer's screen, with what they typed in it."""
++        """``{"result"}`` of :meth:`rpc` for a page, with ``published_revision`` when *revision_id*
++        is an older one: that page may still be on a screen, with what the viewer typed in it."""
++        return self._answer(app_id, revision_id, method, params, accept_older=True)
++
++    def _answer(
++        self, app_id: str, revision_id: Any, method: Any, params: Any, *, accept_older: bool
++    ) -> dict:
 +        requested = _revision_id(revision_id)
 +        # Whatever page asks, the call runs under the published revision's rules and approvals.
-+        space, permissions, revision, publication = self._active(app_id, frontend=False)
+         space, permissions, revision, publication = self._active(
+-            app_id, _revision_id(revision_id), frontend=False
++            app_id, None if accept_older else requested, frontend=False
+         )
 +        superseded = requested != revision["id"]
 +        # A collection's schema and scope never change, so all an open page can lose is a
 +        # collection the published revision no longer has. Changed rules answer for themselves.
@@ -149,7 +159,7 @@ index cd1e8ce0b620c7480ab4beb0ec19341018968dd9..8ba6f10b63607b3f5ceedd11221fc308
          viewer_write = (
              method in DATA_WRITE_METHODS
              and isinstance(params, dict)
-@@ -3398,9 +3409,16 @@ class SpaceService:
+@@ -3398,9 +3419,16 @@ class SpaceService:
              and params["collection"] in revision.get("collection_scopes", {})
          )
          # Viewer records are in the viewer's own files.
@@ -237,34 +247,10 @@ index 57da5bcddf45ab823824dd633200efc492147039..d94f3a26690f610f8f99c9c5e2882cb6
      assert progress.status_code == 200, progress.text
      too_many = await client.get(
 diff --git a/tests/spaces/test_space_service.py b/tests/spaces/test_space_service.py
-index 0894be83520bdda9ff74f639145a33e102070eea..2896b9c141dd5ecc44f25428277c1ed3b338f624 100644
+index 0894be83520bdda9ff74f639145a33e102070eea..adbd6c03d47fd807fa181d2f6374809a9f16792b 100644
 --- a/tests/spaces/test_space_service.py
 +++ b/tests/spaces/test_space_service.py
-@@ -157,22 +157,73 @@ def test_revision_publication_preserves_data_and_requires_latest_publication_ver
-     service = spaces.service()
-     app = publish_board(service)
-     card = rpc(service, app, "create", id="kept", value={"title": "Keep"}, operation_id="c-kept")
--    revision = make_revision(service, app, CARDS)
--    updated_app = service.publish(
--        app["id"], {"revision_id": revision["id"], "if_version": app["version"]}
-+    dropped = make_revision(service, app, {"notes": {"type": "object"}})
-+    without_cards = service.publish(
-+        app["id"], {"revision_id": dropped["id"], "if_version": app["version"]}
-     )
-     with pytest.raises(Conflict) as stale:
-         rpc(service, app, "get", id="kept")
-     assert stale.value.details == {  # type: ignore[attr-defined]
-         "reason": "REVISION_CHANGED",
--        "published_revision": updated_app["published_revision"],
-+        "published_revision": without_cards["published_revision"],
-     }
-+    revision = make_revision(service, app, CARDS)
-+    updated_app = service.publish(
-+        app["id"], {"revision_id": revision["id"], "if_version": without_cards["version"]}
-+    )
-     assert rpc(service, updated_app, "get", id="kept") == card
-     competing = make_revision(service, app, {})
-     with pytest.raises(Conflict):
+@@ -173,6 +173,71 @@ def test_revision_publication_preserves_data_and_requires_latest_publication_ver
          service.publish(app["id"], {"revision_id": competing["id"], "if_version": app["version"]})
  
  
@@ -288,10 +274,16 @@ index 0894be83520bdda9ff74f639145a33e102070eea..2896b9c141dd5ecc44f25428277c1ed3
 +            app["id"], {"revision_id": revision["id"], "if_version": current["version"]}
 +        )
 +
++    def page(shown: dict, method: str, **params: object) -> object:
++        """The call the page of *shown*, the space as it was then, makes."""
++        body = {**params, "collection": "cards"}
++        revision_id = shown["published_revision"]
++        return service.rpc_answer(app["id"], revision_id, f"data.v1.{method}", body)["result"]
++
 +    newer = publish(app)
 +    # The page that was open before still saves what its viewer typed, and learns of the new one.
-+    typed = rpc(service, app, "create", id="c1", value={"title": "Typed"}, operation_id="op-1")
-+    assert rpc(service, newer, "get", id="c1") == typed
++    typed = page(app, "create", id="c1", value={"title": "Typed"}, operation_id="op-1")
++    assert page(newer, "get", id="c1") == typed
 +    answer = service.rpc_answer(
 +        app["id"], app["published_revision"], "data.v1.list", {"collection": "cards"}
 +    )
@@ -300,28 +292,55 @@ index 0894be83520bdda9ff74f639145a33e102070eea..2896b9c141dd5ecc44f25428277c1ed3
 +        app["id"], newer["published_revision"], "data.v1.list", {"collection": "cards"}
 +    )
 +    assert current == {"result": answer["result"]}
-+    assert "cursor" in rpc(service, app, "changes")
++    assert "cursor" in page(app, "changes")
 +
 +    # The published revision's approvals and rules hold for every page.
 +    read_only = publish(newer, capabilities=["data.read"])
-+    assert rpc(service, app, "get", id="c1") == typed
++    assert page(app, "get", id="c1") == typed
 +    with pytest.raises(SpaceError) as denied:
-+        rpc(service, app, "create", id="c2", value={"title": "No"}, operation_id="op-2")
++        page(app, "create", id="c2", value={"title": "No"}, operation_id="op-2")
 +    assert denied.value.code == "PERMISSION_DENIED"
-+    publish(read_only, constraints=[unique])
++    ruled = publish(read_only, constraints=[unique])
 +    with pytest.raises(ConstraintViolation):
-+        rpc(service, app, "create", id="c3", value={"title": "Typed"}, operation_id="op-3")
++        page(app, "create", id="c3", value={"title": "Typed"}, operation_id="op-3")
 +    # What the new rule allows is saved: the page isn't refused because a rule was added.
-+    rpc(service, app, "create", id="c4", value={"title": "Other"}, operation_id="op-4")
++    page(app, "create", id="c4", value={"title": "Other"}, operation_id="op-4")
++
++    # Only a collection the published revision no longer has is refused.
++    dropped = publish(ruled, collections={"notes": {"type": "object"}})
++    with pytest.raises(Conflict) as gone:
++        page(app, "get", id="c1")
++    assert gone.value.details == {  # type: ignore[attr-defined]
++        "reason": "REVISION_CHANGED",
++        "published_revision": dropped["published_revision"],
++    }
++    # A caller that is no page, such as the update socket, keeps to the published revision.
++    with pytest.raises(Conflict):
++        rpc(service, ruled, "get", id="c1")
 +
 +
  def test_publishing_a_new_revision_of_a_live_space_without_its_version_says_so(
      spaces: Fixture,
  ) -> None:
 diff --git a/tests/spaces/test_space_viewer_scope.py b/tests/spaces/test_space_viewer_scope.py
-index f8565a8cc22ad54b664fb3cf644bfb00f88463ca..7ca914064139f6fe5e76724596b9d629484c3c46 100644
+index f8565a8cc22ad54b664fb3cf644bfb00f88463ca..9caced7a13985a86375b5e6989b00ad152a05bfc 100644
 --- a/tests/spaces/test_space_viewer_scope.py
 +++ b/tests/spaces/test_space_viewer_scope.py
+@@ -45,12 +45,12 @@ def publish(service: SpaceService, **kwargs) -> dict:
+ 
+ 
+ def call(service: SpaceService, app: dict, method: str, collection: str, **params):
+-    return service.rpc(
++    return service.rpc_answer(
+         app["id"],
+         app["published_revision"],
+         "data.v1." + method,
+         {"collection": collection, **params},
+-    )
++    )["result"]
+ 
+ 
+ def listed(service: SpaceService, app: dict, collection: str) -> list:
 @@ -78,6 +78,14 @@ def test_each_viewer_reads_and_writes_only_their_own_viewer_records(spaces: Fixt
      with pytest.raises(SpaceError) as refused:
          call(reader, app, "create", "catalog", value={"title": "x"}, operation_id="r1")
