@@ -23,13 +23,30 @@ Not upstream yet: proposed from fix/agy-gateway-model-pick on top of fix/agy-dat
 Signed-off-by: mh-avant <87989871+mh-avant@users.noreply.github.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
+ docs/AGENT_YAML_SPEC.md                       |  3 +-
  docs/native-agy-gateways.md                   |  9 +++-
  .../harnesses/antigravity_native/gateway.py   | 42 +++++++++++++++-
  omnigent/models/databricks_model_discovery.py | 11 ++++-
+ omnigent/models/model_override.py             |  9 +++-
  .../test_antigravity_native_gateway.py        | 48 +++++++++++++++++++
  tests/test_databricks_model_discovery.py      | 12 +++++
- 5 files changed, 118 insertions(+), 4 deletions(-)
+ tests/test_model_override.py                  |  3 +-
+ 8 files changed, 129 insertions(+), 8 deletions(-)
 
+diff --git a/docs/AGENT_YAML_SPEC.md b/docs/AGENT_YAML_SPEC.md
+index 7fff90fda47b674d8bca313d378f717ad7ea0468..40f0b6e8ef1e7d92be3b46ebad295803e5b33390 100644
+--- a/docs/AGENT_YAML_SPEC.md
++++ b/docs/AGENT_YAML_SPEC.md
+@@ -156,7 +156,8 @@ session or dispatch `model` straight to `agy --model`, so it accepts any id the
+ CLI's `agy models` catalog lists — Gemini as well as the Claude / GPT ids the
+ account's separate quota offers. For `sys_session_send` dispatch overrides,
+ Omnigent rejects only Databricks-served ids (`system.ai.`, `databricks-` or
+-`databricks/` prefixes) for it, and never rewrites an agy id to a Databricks
++`databricks/` prefixes) for it, except served Gemini names
++(`system.ai.gemini-…`), which a Databricks profile matches to agy's, and never rewrites an agy id to a Databricks
+ spelling, even when a Databricks provider is the default. A Databricks profile
+ configured for native agy (`native_gemini: true`) serves only Gemini models,
+ under agy's names, not Claude / GPT ids.
 diff --git a/docs/native-agy-gateways.md b/docs/native-agy-gateways.md
 index 17318dfb0761b9e53e8868152d15251d4eb2d108..3e392932d54bfa8820e160afc56e896239f65d18 100644
 --- a/docs/native-agy-gateways.md
@@ -148,6 +165,33 @@ index 8d66b16b63f3c67f549b18e8c9223859c09e8525..c0bc478ce40ccf15d3ec11bba0289335
      with httpx.Client(transport=transport, timeout=_HTTP_TIMEOUT_S) as client:
          models = _list_model_service_ids(
              client,
+diff --git a/omnigent/models/model_override.py b/omnigent/models/model_override.py
+index ca76ac6d10eb42993248cd7031d0c5cdde06271b..bee8d9d13894f85ac25af99f4a9406d4a264308c 100644
+--- a/omnigent/models/model_override.py
++++ b/omnigent/models/model_override.py
+@@ -159,7 +159,8 @@ def model_family_mismatch(harness: str, model: str) -> str | None:
+     but accepts Gemini shapes and bare/ambiguous ids the SDK may honor.
+     The native ``antigravity-native`` harness rejects only Databricks-served
+     ids (:func:`is_databricks_model_id`): the agy CLI serves whatever its
+-    account's catalog lists, under agy's own model names.
++    account's catalog lists, under agy's own model names. A served Gemini
++    spelling passes, since a Databricks profile's gateway maps it to agy's.
+     Multi-model harnesses (pi, openai-agents) accept any validated id.
+ 
+     :param harness: Harness id from the sub-agent spec, alias or
+@@ -196,7 +197,11 @@ def model_family_mismatch(harness: str, model: str) -> str | None:
+             f"Databricks-gateway models; got {model!r}. Use a Gemini id "
+             "or the claude_code / codex / pi worker for those families."
+         )
+-    if canon in _ANTIGRAVITY_NATIVE_HARNESSES and is_databricks_model_id(model):
++    if (
++        canon in _ANTIGRAVITY_NATIVE_HARNESSES
++        and is_databricks_model_id(model)
++        and not lower.startswith("system.ai.gemini")
++    ):
+         return (
+             f"harness {canon!r} launches the agy CLI, which takes the ids `agy models` "
+             f"lists, not Databricks-served ids; got {model!r}. Use an agy model id, "
 diff --git a/tests/harnesses/antigravity_native/test_antigravity_native_gateway.py b/tests/harnesses/antigravity_native/test_antigravity_native_gateway.py
 index 796dcc13cd94e38139bc7a61f19586628488120a..38d909a290b0c170c054528af8e9aedb4a79208b 100644
 --- a/tests/harnesses/antigravity_native/test_antigravity_native_gateway.py
@@ -251,3 +295,24 @@ index c89a5aa40dbb33f3003d455a3bf5f2e6948bf5d2..1d49c450ee2d3ff5f1fe5906b6a4a6f8
          "system.ai.google-model-1",
          "system.ai.google-model-2",
          "system.ai.google-model-3",
+diff --git a/tests/test_model_override.py b/tests/test_model_override.py
+index b9f51ab2f2bb7abc7fda4f3aa3bad26a02011e33..b8d42ff36499e787890f2d46d98acd620a14a04f 100644
+--- a/tests/test_model_override.py
++++ b/tests/test_model_override.py
+@@ -180,6 +180,7 @@ class TestModelFamilyMismatch:
+             # The native agy CLI serves Claude/GPT ids from the account's own
+             # quota, so only the Gemini-API-key SDK harness is Gemini-only.
+             ("antigravity-native", "claude-sonnet-4-6"),
++            ("antigravity-native", "system.ai.gemini-3-8-flash"),
+             ("native-antigravity", "gpt-oss-120b-medium"),
+             ("kiro-native", "claude-sonnet-4.5"),
+             ("native-kiro", "gpt-5.4-mini"),
+@@ -225,7 +226,7 @@ class TestModelFamilyMismatch:
+             # The native agy CLI runs Claude/GPT ids but never a Databricks-served
+             # spelling, so every such prefix is rejected for it.
+             ("native-antigravity", "databricks-gpt-5-4", "not Databricks-served"),
+-            ("antigravity-native", "system.ai.gemini-3-8-flash", "not Databricks-served"),
++            ("antigravity-native", "system.ai.claude-opus-4-8", "not Databricks-served"),
+             ("agy-native", "databricks/databricks-gpt-5-4", "not Databricks-served"),
+         ],
+     )
