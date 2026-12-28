@@ -38,6 +38,8 @@ const mocks = vi.hoisted(() => ({
     name: string;
     icon?: string | null;
   }[],
+  spaces: [] as { id: string; name: string; shown: boolean }[],
+  revealSpace: vi.fn(() => Promise.resolve()),
   togglePinned: vi.fn(),
   togglePinnedAsync: vi.fn(() => Promise.resolve({})),
   rename: vi.fn(),
@@ -61,6 +63,12 @@ vi.mock("@/lib/scheduledTasksApi", async (importOriginal) => ({
   ...(await importOriginal<typeof ScheduledTasksApiModule>()),
   getScheduledTask: vi.fn(() => Promise.resolve({ id: "st_1", name: "Weekly rubric" })),
   deleteScheduledTask: vi.fn(() => Promise.resolve()),
+}));
+
+vi.mock("@/spaces/ui/spaceQueries", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  useSessionSpaceChoices: () => ({ data: mocks.spaces }),
+  useRevealSpaceInSession: () => mocks.revealSpace,
 }));
 
 vi.mock("@/hooks/useIsMobileViewport", () => ({
@@ -249,6 +257,7 @@ it("restores a labelled session's project action when Factory turns off live", (
 beforeEach(() => {
   setOmnigentHostConfig({});
   mocks.isMobile = false;
+  mocks.spaces = [];
   mocks.factoryAvailable = false;
   mocks.projects = [{ id: "project-1", name: "Sprint 42" }];
   vi.clearAllMocks();
@@ -710,6 +719,46 @@ describe("HeaderConversationMenu", () => {
     expect(screen.getByRole("textbox", { name: "Search or create project" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("menuitem", { name: "Sprint 42" }));
     expect(mocks.moveToProject).toHaveBeenCalledWith({ id: "conv-1", project: "Sprint 42" });
+  });
+
+  it("lists the spaces to show inside the menu on mobile, with a way back", () => {
+    mocks.isMobile = true;
+    mocks.spaces = [
+      { id: "space-1", name: "Main", shown: true },
+      { id: "space-2", name: "Release checklist", shown: false },
+    ];
+    renderMenu();
+    openMenu();
+
+    const showSpace = screen.getByTestId("header-show-space");
+    expect(showSpace).not.toHaveAttribute("aria-haspopup", "menu");
+    fireEvent.click(showSpace);
+
+    expect(screen.queryByTestId("header-rename-conversation")).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "Main" })).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("header-space-picker-back"));
+    expect(screen.getByTestId("header-rename-conversation")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("header-show-space"));
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Release checklist/ }));
+    expect(mocks.revealSpace).toHaveBeenCalledWith(mocks.spaces[1]);
+    expect(screen.queryByRole("menu")).toBeNull();
+
+    // Opened again, it starts from the actions.
+    openMenu();
+    expect(screen.getByTestId("header-rename-conversation")).toBeInTheDocument();
+  });
+
+  it("keeps the spaces in a submenu flyout on desktop", async () => {
+    mocks.spaces = [{ id: "space-1", name: "Main", shown: true }];
+    renderMenu();
+    openMenu();
+
+    const showSpace = screen.getByTestId("header-show-space");
+    expect(showSpace).toHaveAttribute("aria-haspopup", "menu");
+    fireEvent.click(showSpace);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Main" }));
+    expect(mocks.revealSpace).toHaveBeenCalledWith(mocks.spaces[0]);
   });
 
   it("opens the project picker as a submenu flyout on desktop and moves the session", async () => {

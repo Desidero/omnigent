@@ -159,6 +159,7 @@ export function HeaderConversationMenu({
   const deleteConversation = useStopAndDeleteConversation();
   const [menuOpen, setMenuOpen] = useState(false);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
+  const [spacePickerOpen, setSpacePickerOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteBranch, setDeleteBranch] = useState(false);
@@ -198,6 +199,7 @@ export function HeaderConversationMenu({
     previousConversationId.current = conversation.id;
     setMenuOpen(false);
     setProjectPickerOpen(false);
+    setSpacePickerOpen(false);
     setRenameOpen(false);
     setDeleteOpen(false);
     setDeleteBranch(false);
@@ -350,6 +352,21 @@ export function HeaderConversationMenu({
     onRun: runOpenSessionCommand,
   });
 
+  // Null while there is no space to show. The phone's picker and the desktop flyout share these.
+  const spaceItems = spaceChoices.data?.length
+    ? spaceChoices.data.map((space) => (
+        <DropdownMenuItem
+          key={space.id}
+          data-testid="header-show-space-item"
+          className={itemClass}
+          onSelect={() => void revealSpace(space)}
+        >
+          <span className="min-w-0 truncate">{space.name}</span>
+          {!space.shown && <span className="ml-auto pl-4 text-muted-foreground">Hidden</span>}
+        </DropdownMenuItem>
+      ))
+    : null;
+
   const mainItems = (
     <>
       {canAddAgent && (
@@ -425,26 +442,29 @@ export function HeaderConversationMenu({
           )}
         </SessionActionMenuItem>
       )}
-      {spaceChoices.data !== undefined && spaceChoices.data.length > 0 && (
-        <DropdownMenuSub>
-          <DropdownMenuSubTrigger data-testid="header-show-space" className="whitespace-nowrap">
+      {spaceItems &&
+        (isMobile ? (
+          // As with Move to project: no room for a side flyout, so the menu body swaps in place.
+          <DropdownMenuItem
+            data-testid="header-show-space"
+            className={cn("whitespace-nowrap", itemClass)}
+            onSelect={(event) => {
+              event.preventDefault();
+              setSpacePickerOpen(true);
+            }}
+          >
             <PanelsTopLeftIcon className="size-3.5" />
             Show space…
-          </DropdownMenuSubTrigger>
-          <DropdownMenuSubContent className="min-w-56">
-            {spaceChoices.data.map((space) => (
-              <DropdownMenuItem
-                key={space.id}
-                data-testid="header-show-space-item"
-                onSelect={() => void revealSpace(space)}
-              >
-                <span className="min-w-0 truncate">{space.name}</span>
-                {!space.shown && <span className="ml-auto pl-4 text-muted-foreground">Hidden</span>}
-              </DropdownMenuItem>
-            ))}
-          </DropdownMenuSubContent>
-        </DropdownMenuSub>
-      )}
+          </DropdownMenuItem>
+        ) : (
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger data-testid="header-show-space" className="whitespace-nowrap">
+              <PanelsTopLeftIcon className="size-3.5" />
+              Show space…
+            </DropdownMenuSubTrigger>
+            <DropdownMenuSubContent className="min-w-56">{spaceItems}</DropdownMenuSubContent>
+          </DropdownMenuSub>
+        ))}
       <DropdownMenuItem
         data-testid="header-export-conversation"
         className={itemClass}
@@ -582,7 +602,10 @@ export function HeaderConversationMenu({
         modal={!isMobile}
         onOpenChange={(open) => {
           setMenuOpen(open);
-          if (!open) setProjectPickerOpen(false);
+          if (!open) {
+            setProjectPickerOpen(false);
+            setSpacePickerOpen(false);
+          }
         }}
       >
         <DropdownMenuTrigger asChild>
@@ -606,7 +629,7 @@ export function HeaderConversationMenu({
             isMobile && "w-[calc(100vw-2rem)] max-w-[calc(100vw-2rem)]",
           )}
         >
-          {isMobile && !projectPickerOpen && (
+          {isMobile && !projectPickerOpen && !spacePickerOpen && (
             <SessionMenuHeader title={label} workingDirectory={workingDirectory} />
           )}
           {projectPickerOpen && canMoveProject ? (
@@ -624,6 +647,22 @@ export function HeaderConversationMenu({
               </DropdownMenuItem>
               <DropdownMenuSeparator />
               <ProjectPicker currentProject={currentProject} onSelect={handleProjectSelect} />
+            </>
+          ) : spacePickerOpen && spaceItems ? (
+            <>
+              <DropdownMenuItem
+                data-testid="header-space-picker-back"
+                className={itemClass}
+                onSelect={(event) => {
+                  event.preventDefault();
+                  setSpacePickerOpen(false);
+                }}
+              >
+                <ChevronLeftIcon className="size-3.5" />
+                Back
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              {spaceItems}
             </>
           ) : (
             mainItems
