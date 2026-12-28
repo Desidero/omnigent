@@ -176,10 +176,21 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     if (!data || typeof data !== 'object' || data.v !== PROTOCOL) {
       return;
     }
+    if (disposed) {
+      // Only a page disposed of while it handed over still listens: for whether it stays.
+      var stays = data.kind === 'event' ? data.event === 'ui.handOver' && data.cancelled === true
+        : data.kind === 'response' && data.id === goneReportId && data.ok === true;
+      if (stays) {
+        resumeInput();
+        port.close();
+      }
+      return;
+    }
     if (data.kind === 'init' && initContext === null && data.context && typeof data.context === 'object') {
       initContext = data.context;
       // Off screen at connect: nothing polls until the page shows.
       hostHidden = data.context.hidden === true;
+      notShown = data.context.standby === true;
       applyVisibility();
       seeds = Array.isArray(data.context.cachedReads) ? data.context.cachedReads.slice() : [];
       if (data.context.theme) {
@@ -209,8 +220,26 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       setHostHidden(data.hidden);
       return;
     }
+    if (data.kind === 'event' && data.event === 'ui.shown' && notShown) {
+      notShown = false;
+      runStageWaiters();
+      if (!pageHidden()) publishVisibility(true);
+      return;
+    }
     if (data.kind === 'event' && data.event === 'navigation.openItem' && typeof data.item === 'string') {
       openItem(data.item);
+      return;
+    }
+    if (data.kind === 'event' && data.event === 'ui.handOver') {
+      if (data.cancelled === true) resumeInput();
+      else {
+        handOverAttempt = data.attempt;
+        handOver();
+      }
+      return;
+    }
+    if (data.kind === 'event' && data.event === 'ui.takeOver') {
+      takeOver(data.state);
       return;
     }
     if (data.kind === 'event' && data.event === 'space.push' && typeof data.live === 'boolean') {
@@ -280,7 +309,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
 
   // Text the viewer selects, or an element they Alt+click, goes to Omnigent, which offers the
   // session's Reply and Ask in side chat for it. The nearest [data-omnigent-ref] names what was
-  // selected (with [data-omnigent-label]); \`occurrence\` tells repeated text in it apart.
+  // selected (with [data-omnigent-label]); occurrence tells repeated text in it apart.
   var lastSelection = null;
   var selectionTimer = null;
   // Whether the current pointer gesture has already reported the selection it left behind.
@@ -448,6 +477,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   // meanwhile, so a page nobody sees asks the server nothing, and all run once it shows again.
   // Hidden: off screen to the host, or a hidden document. Nothing polls while hidden.
   var hostHidden = false;
+  // Started out of sight, to take over from an older page: it reads records, and isn't visible yet.
+  var notShown = false;
+  var stageWaiters = [];
+  function runStageWaiters() {
+    var waiters = stageWaiters;
+    stageWaiters = [];
+    waiters.forEach(function (waiter) { waiter(); });
+  }
   var shownWaiters = [];
   function pageHidden() {
     return hostHidden || (typeof document !== 'undefined' && document.visibilityState === 'hidden');
@@ -455,7 +492,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var pageWasHidden = pageHidden();
   var visibilityListeners = [];
   function publishVisibility(visible) {
-    if (disposed) {
+    if (disposed || notShown) {
       return;
     }
     visibilityListeners.slice().forEach(function (listener) {
@@ -466,12 +503,201 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var itemListeners = [];
   var waitingItem = null;
   function openItem(item) {
+    stopScrollRestore();
     if (itemListeners.length === 0) {
       waitingItem = item;
       return;
     }
     itemListeners.slice().forEach(function (listener) {
       try { listener(item); } catch (error) { /* A failing listener can't stop the others. */ }
+    });
+  }
+
+  // A newer version of the page is ready. This one hands over what the viewer has in it, but only
+  // in a pause: never under their finger, while they type or select, or before a change is saved.
+  // From then on it takes no input, which the newer page would miss, unless it is told to go on.
+  var HAND_OVER_PAUSE_MS = 600;
+  var HAND_OVER_RETRY_MS = 250;
+  var HAND_OVER_LIMIT_MS = 15000;
+  var SCROLL_RESTORE_MS = 5000;
+  var pageKeeper = null;
+  var handOverTimer = null;
+  var handOverAttempt;
+  // Counts the steps of handing over, so an answer to an earlier one changes nothing.
+  var handOverStep = 0;
+  var reportTimer = null;
+  var pausedInput = null;
+  var goneReportId = null;
+  var lastInputAt = 0;
+  var scrollRestoreTimer = null;
+  function stopScrollRestore() {
+    clearTimeout(scrollRestoreTimer);
+    scrollRestoreTimer = null;
+  }
+  function noteInput() {
+    lastInputAt = Date.now();
+    stopScrollRestore();
+  }
+  // An open dialog holds what the viewer is doing, and takes input even in an inert page.
+  function modalOpen() {
+    if (typeof document === 'undefined' || !document.querySelector) return false;
+    try { return document.querySelector('dialog:modal') !== null; } catch (error) {
+      return document.querySelector('dialog[open]') !== null;
+    }
+  }
+  function viewerIsBusy() {
+    var changing = Array.from(pending.values()).some(function (entry) {
+      return entry.mutating || entry.method === 'agent.v1.request';
+    });
+    if (changing || pendingInputShown.size > 0) return true;
+    if (modalOpen()) return true;
+    if (pageHidden()) return false;
+    if (Date.now() - lastInputAt < HAND_OVER_PAUSE_MS) return true;
+    if (typeof document === 'undefined' || (document.hasFocus && !document.hasFocus())) return false;
+    var selected = window.getSelection ? window.getSelection() : null;
+    if (selected && !selected.isCollapsed) return true;
+    var active = document.activeElement;
+    return Boolean(active && (typedInput(active) || active.tagName === 'SELECT' || active.isContentEditable));
+  }
+  // Inert doesn't reach a dialog the page opens meanwhile, so the input itself is stopped too.
+  var INPUT_EVENTS = ['pointerdown', 'mousedown', 'touchstart', 'click', 'keydown', 'beforeinput',
+    'paste', 'cut', 'drop', 'focusin'];
+  function stopInput(event) {
+    if (event.type === 'focusin') {
+      if (event.target && event.target.blur) event.target.blur();
+      return;
+    }
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+  function pauseInput() {
+    if (typeof document === 'undefined' || !document.body) return;
+    var focused = !document.hasFocus || document.hasFocus();
+    pausedInput = { active: focused ? document.activeElement : null, wasInert: document.body.inert };
+    document.body.inert = true;
+    INPUT_EVENTS.forEach(function (type) {
+      window.addEventListener(type, stopInput, { capture: true, passive: false });
+    });
+  }
+  function resumeInput() {
+    handOverStep += 1;
+    clearTimeout(reportTimer);
+    clearTimeout(handOverTimer);
+    handOverTimer = null;
+    var paused = pausedInput;
+    pausedInput = null;
+    if (paused === null) return;
+    INPUT_EVENTS.forEach(function (type) {
+      window.removeEventListener(type, stopInput, { capture: true });
+    });
+    document.body.inert = paused.wasInert === true;
+    // Only a page that had the focus and still has it: the viewer may be typing outside it.
+    var focused = !document.hasFocus || document.hasFocus();
+    if (focused && paused.active && paused.active !== document.body && paused.active.focus) {
+      paused.active.focus({ preventScroll: true });
+    }
+  }
+  // Sent again while Omnigent takes no more calls. answered hears of anything else, unless the
+  // hand-over it belongs to is over. A parked page is asked again when it shows.
+  function reportPageState(params, answered) {
+    var step = handOverStep;
+    call('ui.v1.pageState', params, {}).then(function () { return null; }, function (error) {
+      return error;
+    }).then(function (error) {
+      if (disposed || step !== handOverStep) return;
+      if (error !== null && error.code === 'RESOURCE_EXHAUSTED') {
+        clearTimeout(reportTimer);
+        reportTimer = setTimeout(function () { reportPageState(params, answered); }, HAND_OVER_RETRY_MS);
+      } else if (answered) answered(error);
+    });
+  }
+  // The page takes input again only once Omnigent has confirmed this, or called the hand-over off:
+  // until then, the newer page may still replace it, without what is typed here from now on.
+  function pageStateFailed(reason, error) {
+    if (typeof console !== 'undefined') console.error('keepState: ' + reason, error || '');
+    sendPageStateFailed();
+  }
+  function sendPageStateFailed() {
+    clearTimeout(reportTimer);
+    handOverStep += 1;
+    reportPageState({ failed: true }, function (refusal) {
+      if (refusal === null) resumeInput();
+      else reportTimer = setTimeout(sendPageStateFailed, HAND_OVER_RETRY_MS);
+    });
+  }
+  function isPromise(value) {
+    return Boolean(value) && typeof value.then === 'function';
+  }
+  function handOver() {
+    resumeInput();
+    if (disposed || pageKeeper === null) return;
+    if (viewerIsBusy()) {
+      handOverTimer = setTimeout(handOver, HAND_OVER_RETRY_MS);
+      return;
+    }
+    var value;
+    try {
+      value = pageKeeper.save();
+    } catch (error) {
+      pageStateFailed('save failed', error);
+      return;
+    }
+    // save() may have ended the client: nothing would tell this page to take input again.
+    if (disposed) return;
+    if (value === undefined) value = null;
+    if (isPromise(value) || !isJsonDocumentValue(value)) {
+      pageStateFailed('save must return JSON');
+      return;
+    }
+    var state = { value: value, scrollX: window.scrollX || 0, scrollY: window.scrollY || 0 };
+    pauseInput();
+    // The host answers well before this: a page it forgot must not stay without input.
+    handOverTimer = setTimeout(function () { pageStateFailed('no answer'); }, HAND_OVER_LIMIT_MS);
+    // The input stays paused while it is sent again, so the state is still what the page holds.
+    reportPageState({ state: state, attempt: handOverAttempt }, function (error) {
+      if (error !== null) pageStateFailed(error.code === 'INVALID_ARGUMENT' ? 'the state is too large' : 'not handed over', error);
+    });
+  }
+  function takeOver(state) {
+    if (disposed || !state) return;
+    try {
+      if (pageKeeper === null) throw new Error('keepState was not called');
+      if (isPromise(pageKeeper.restore(state.value))) throw new Error('restore must be synchronous');
+    } catch (error) {
+      pageStateFailed('restore failed', error);
+      return;
+    }
+    restoreScroll(state);
+    reportPageState({ restored: true });
+  }
+  // The page is short until its records load, so the old position is set again until it holds.
+  function restoreScroll(state) {
+    if (!state.scrollX && !state.scrollY) return;
+    if (typeof document === 'undefined' || !document.documentElement || !window.scrollTo) return;
+    var until = Date.now() + SCROLL_RESTORE_MS;
+    var held = 0;
+    stopScrollRestore();
+    function again() {
+      window.scrollTo(state.scrollX, state.scrollY);
+      held = Math.abs(window.scrollY - state.scrollY) < 2 ? held + 1 : 0;
+      scrollRestoreTimer = held < 5 && Date.now() < until ? setTimeout(again, 100) : null;
+    }
+    again();
+  }
+  function keepState(context, keeper) {
+    if (!keeper || typeof keeper.save !== 'function' || typeof keeper.restore !== 'function') {
+      throw new OmnigentError('INVALID_ARGUMENT', 'keepState needs save and restore functions');
+    }
+    if (pageKeeper === null && typeof document !== 'undefined' && document.addEventListener) {
+      ['pointerdown', 'pointermove', 'pointerup', 'touchmove', 'wheel', 'keydown', 'input'].forEach(function (type) {
+        document.addEventListener(type, noteInput, { capture: true, passive: true });
+      });
+    }
+    pageKeeper = keeper;
+    if (context.preview === true) return;
+    // After the page's script has set itself up.
+    Promise.resolve().then(function () {
+      reportPageState({});
     });
   }
   function setHostHidden(hidden) {
@@ -532,14 +758,20 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         throw error;
       });
     }
-    var signal = options && options.signal;
+    return waitIn(shownWaiters, options && options.signal).then(function () {
+      return pollCall(method, params, options, watchRead, onSend);
+    });
+  }
+
+  // Settles once the page shows, for a call that waits in the list until then.
+  function waitIn(waiters, signal) {
     return new Promise(function (resolve, reject) {
-      // A poll cancelled while it waits (its watch was disposed) stops waiting then, rather
+      // A call cancelled while it waits (its watch was disposed) stops waiting then, rather
       // than being kept until the page shows.
       function cancelled() {
-        var at = shownWaiters.indexOf(shown);
+        var at = waiters.indexOf(shown);
         if (at !== -1) {
-          shownWaiters.splice(at, 1);
+          waiters.splice(at, 1);
         }
         reject(new OmnigentError('CANCELLED', 'The call was cancelled', false));
       }
@@ -553,13 +785,15 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         cancelled();
         return;
       }
-      shownWaiters.push(shown);
+      waiters.push(shown);
       if (signal) {
         signal.addEventListener('abort', cancelled);
       }
-    }).then(function () {
-      return pollCall(method, params, options, watchRead, onSend);
     });
+  }
+
+  function isSessionCall(method) {
+    return method.indexOf('sessions.v1.') === 0 || method.indexOf('tickets.v1.') === 0;
   }
 
   function call(method, params, options, operationId, watchRead) {
@@ -580,10 +814,18 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     if (options.signal && options.signal.aborted) {
       return rejected('CANCELLED', 'The call was cancelled', operationId);
     }
+    // Their answers can need the viewer, so they are asked for once the page is shown. They wait
+    // here, with no deadline and without taking up the calls the page may make meanwhile.
+    if (notShown && isSessionCall(method)) {
+      return waitIn(stageWaiters, options.signal).then(function () {
+        return call(method, params, options, operationId, watchRead);
+      });
+    }
     if (method === 'agent.v1.request' && agentStarting) {
       return rejected('UNAVAILABLE', 'Your space session is starting. Try again once it has.', operationId);
     }
-    if (pending.size >= LIMITS.maxInFlightRequests) {
+    // Whether a page may be replaced must not wait for its reads.
+    if (pending.size >= LIMITS.maxInFlightRequests && method !== 'ui.v1.pageState') {
       return rejected('RESOURCE_EXHAUSTED', 'Too many calls in flight', operationId);
     }
     if ((method === 'data.v1.create' || method === 'data.v1.replace') && !isJsonDocumentValue(params.value)) {
@@ -612,7 +854,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     return new Promise(function (resolve, reject) {
       var timer = null;
       var onAbort = null;
-      var sessionCall = method.indexOf('sessions.v1.') === 0 || method.indexOf('tickets.v1.') === 0;
+      var sessionCall = isSessionCall(method);
       var entry = {
         method: method,
         sessionCall: sessionCall,
@@ -2060,6 +2302,13 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     pendingInputListeners = [];
     visibilityListeners = [];
     itemListeners = [];
+    var couldHandOver = pageKeeper !== null;
+    pageKeeper = null;
+    // Each finds the client disposed, and says so.
+    runStageWaiters();
+    clearTimeout(handOverTimer);
+    clearTimeout(reportTimer);
+    stopScrollRestore();
     Array.from(watches).forEach(function (watch) {
       watch.dispose();
     });
@@ -2072,9 +2321,16 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       entry.reject(new OmnigentError('DISPOSED', 'The Omnigent client was disposed', false, entry.operationId));
     });
     window.removeEventListener('message', onWindowMessage);
-    if (port !== null) {
-      port.close();
+    if (port === null) return;
+    if (couldHandOver) {
+      goneReportId = 'gone_' + randomKey().slice(0, 8);
+      port.postMessage({
+        v: PROTOCOL, kind: 'request', id: goneReportId, method: 'ui.v1.pageState',
+        params: { gone: true }, deadlineMs: LIMITS.defaultDeadlineMs,
+      });
     }
+    // Without input, it waits to hear that it stays: the newer page may still replace it.
+    if (pausedInput === null) port.close();
   }
 
   // Keep marked controls disabled, with a reason, when the viewer lacks access.
@@ -2400,6 +2656,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           };
         },
       }),
+      page: Object.freeze({
+        keepState: function (keeper) {
+          keepState(context, keeper);
+        },
+      }),
       agent: Object.freeze({
         request: function (action, params, options) {
           // A retry passes the failed call's key (error.operationId, or its own
@@ -2461,7 +2722,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         },
         // Whether the page is on screen: false while Omnigent keeps it off screen or its tab is hidden.
         get visible() {
-          return !pageHidden();
+          return !notShown && !pageHidden();
         },
         // Calls listener(visible) when that changes, never for a repeat of the same state.
         onVisibilityChange: function (listener) {

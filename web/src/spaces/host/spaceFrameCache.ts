@@ -19,6 +19,8 @@ export interface CachedSpaceFrame {
   shown: boolean;
   /** The viewer has used its page (typed in it, say), so nothing may replace it unasked. */
   used: boolean;
+  /** Its page took over from an older revision's: its place may still say it is not shown yet. */
+  tookOver: boolean;
   /** Its page learned that a newer revision is published, which it is told only once. */
   revisionChanged: boolean;
 }
@@ -145,6 +147,7 @@ export function showSpaceFrame(
     stopped: false,
     gone: false,
     used: false,
+    tookOver: false,
     revisionChanged: false,
     hiddenAt: 0,
   };
@@ -156,6 +159,7 @@ export function showSpaceFrame(
 export function updateSpaceFrame(id: string, props: SpaceFrameProps): void {
   const current = records.find((record) => record.id === id);
   if (current === undefined || !current.shown) return;
+  if (current.tookOver) props = { ...props, standby: false };
   const names = Object.keys({ ...current.props, ...props }) as (keyof SpaceFrameProps)[];
   if (names.every((name) => Object.is(current.props[name], props[name]))) return;
   publish(records.map((record) => (record.id === id ? { ...record, props } : record)));
@@ -172,7 +176,9 @@ export function hideSpaceFrame(id: string): void {
   if (current === undefined || !current.shown) return;
   const duplicate = records.some((record) => record.id !== id && record.key === current.key);
   const { width, height } = current.host.getBoundingClientRect();
-  const keepable = current.started && !current.stopped && !current.gone && !duplicate;
+  // One not shown yet holds nothing of the viewer's, and must not push out one that does.
+  const keepable =
+    !current.props.standby && current.started && !current.stopped && !current.gone && !duplicate;
   if (!keepable || parking === null || !moveKeepingPage(parking, current.host)) {
     remove(new Set([id]));
     return;
@@ -188,6 +194,9 @@ export function hideSpaceFrame(id: string): void {
     props: {
       ...current.props,
       onAddComment: undefined,
+      onPageState: undefined,
+      handOverTo: undefined,
+      pageState: undefined,
       onRevisionChanged: () => {
         const kept = records.find((record) => record.id === id);
         if (kept?.used) kept.revisionChanged = true;
@@ -229,13 +238,43 @@ export function unmarkSpaceFramesUsed(key: string): void {
   }
 }
 
+/** The frames shown for `key` are done with: they go with their place, whatever they hold. */
+export function discardShownSpaceFrames(key: string): void {
+  for (const record of records) if (record.shown && record.key === key) record.gone = true;
+}
+
+/**
+ * The page of the frames shown for `key` took over what the one for `oldKey` held. In one step, so
+ * a place that goes before it has rendered this keeps the new page, and never neither.
+ */
+export function replaceShownSpaceFrames(oldKey: string, key: string): void {
+  publish(
+    records.map((record) => {
+      if (!record.shown) return record;
+      if (record.key === oldKey) return { ...record, used: false, gone: true };
+      if (record.key !== key) return record;
+      return {
+        ...record,
+        used: true,
+        tookOver: true,
+        props: { ...record.props, standby: false },
+      };
+    }),
+  );
+}
+
 type SpaceViewer = SpaceFrameProps["app"];
+
+/** The viewer's account: a login can be given to a new one. Older servers name only the login. */
+export function spaceViewerKey(space: SpaceViewer): string {
+  return space.viewer_principal_id ?? space.viewer_id;
+}
 
 /** Whether two reads of a space are for the same viewer with the same access. */
 export function sameSpaceViewer(left: SpaceViewer, right: SpaceViewer): boolean {
   const access = ({ permissions }: SpaceViewer) =>
     [permissions.read, permissions.write_data, permissions.publish, permissions.manage].join();
-  return left.viewer_id === right.viewer_id && access(left) === access(right);
+  return spaceViewerKey(left) === spaceViewerKey(right) && access(left) === access(right);
 }
 
 /**

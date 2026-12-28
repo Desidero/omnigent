@@ -461,6 +461,7 @@
         state.navigations.push({ method: method, params: clone(params), at: now() });
         return { result: { opened: true } };
       case 'ui.v1.selection':
+      case 'ui.v1.pageState':
         return { result: null };
       default:
         return failure('UNSUPPORTED', 'The preview host does not implement ' + method + '.');
