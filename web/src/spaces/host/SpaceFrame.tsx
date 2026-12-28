@@ -1458,6 +1458,14 @@ export function SpaceFrame({
       const cachedReads =
         watchCache?.cache.readsFor(watchCache.context, SPACE_CACHED_READS_MAX_BYTES) ?? [];
       const channel = new MessageChannel();
+      // Every answer to an outdated page says so; the page around the frame is told once.
+      let newerRevisionNoted = false;
+      const noteNewerRevision = () => {
+        if (newerRevisionNoted) return;
+        newerRevisionNoted = true;
+        bridgeRef.current?.setSuperseded();
+        latestRef.current.onRevisionChanged();
+      };
       bridgeRef.current = startSpaceBridge({
         port: channel.port1,
         context: cachedReads.length > 0 ? { ...context, cachedReads } : context,
@@ -1477,6 +1485,7 @@ export function SpaceFrame({
                   params,
                 },
                 signal,
+                noteNewerRevision,
               ),
         openPage: preview ? undefined : openPage,
         requestAction: preview ? undefined : requestAction,
@@ -1535,7 +1544,7 @@ export function SpaceFrame({
         pendingInput: preview ? undefined : { read: readPendingInput, show: showPendingInput },
         onRevisionChanged: () => {
           reportFrameError("revision_changed", "REVISION_CHANGED");
-          latestRef.current.onRevisionChanged();
+          noteNewerRevision();
         },
         onRpcFailed: (code) =>
           reportFrameError("rpc_failed", SPACE_ERROR_CODES.has(code) ? code : "other"),

@@ -3413,10 +3413,31 @@ class SpaceService:
 
     def rpc(self, app_id: str, revision_id: Any, method: Any, params: Any) -> Any:
         """A data call from space code (or an agent's ``sys_space_records``); records'
-        authors come back as the space-scoped IDs its code sees as the viewer's."""
+        authors come back as the space-scoped IDs its code sees as the viewer's.
+
+        :raises FrontendRevisionChanged: Another revision than *revision_id* is published.
+        """
+        return self._answer(app_id, revision_id, method, params, accept_older=False)["result"]
+
+    def rpc_answer(self, app_id: str, revision_id: Any, method: Any, params: Any) -> dict:
+        """``{"result"}`` of :meth:`rpc` for a page, with ``published_revision`` when *revision_id*
+        is an older one: that page may still be on a screen, with what the viewer typed in it."""
+        return self._answer(app_id, revision_id, method, params, accept_older=True)
+
+    def _answer(
+        self, app_id: str, revision_id: Any, method: Any, params: Any, *, accept_older: bool
+    ) -> dict:
+        requested = _revision_id(revision_id)
+        # Whatever page asks, the call runs under the published revision's rules and approvals.
         space, permissions, revision, publication = self._active(
-            app_id, _revision_id(revision_id), frontend=False
+            app_id, None if accept_older else requested, frontend=False
         )
+        superseded = requested != revision["id"]
+        # A collection's schema and scope never change, so all an open page can lose is a
+        # collection the published revision no longer has. Changed rules answer for themselves.
+        named = params.get("collection") if isinstance(params, dict) else None
+        if superseded and isinstance(named, str) and named not in revision["collections"]:
+            raise FrontendRevisionChanged(revision["id"])
         viewer_write = (
             method in DATA_WRITE_METHODS
             and isinstance(params, dict)
@@ -3424,9 +3445,16 @@ class SpaceService:
             and params["collection"] in revision.get("collection_scopes", {})
         )
         # Viewer records are in the viewer's own files.
-        with self._writing_own_files() if viewer_write else contextlib.nullcontext():
-            result = self._rpc(space, permissions, revision, publication, method, params)
-        return self._for_space_code(space, result)
+        try:
+            with self._writing_own_files() if viewer_write else contextlib.nullcontext():
+                result = self._rpc(space, permissions, revision, publication, method, params)
+        except Exception as error:
+            # A failed call tells the page around the frame about the newer revision as well.
+            if superseded:
+                error.newer_revision = revision["id"]  # type: ignore[attr-defined]
+            raise
+        answer = {"result": self._for_space_code(space, result)}
+        return {**answer, "published_revision": revision["id"]} if superseded else answer
 
     def _committed_hook(
         self, space: Space, revision: dict

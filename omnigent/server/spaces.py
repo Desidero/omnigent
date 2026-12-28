@@ -257,6 +257,8 @@ def space_failure(error: Exception, request_id: str | None = None) -> JSONRespon
     reason = details.get("reason") if details else None
     note(space_error_code=code, space_error_reason=reason if isinstance(reason, str) else None)
     payload: dict[str, Any] = {"code": code, "message": message, "request_id": request_id}
+    if newer_revision := getattr(error, "newer_revision", None):
+        details = {**(details or {}), "newer_revision": newer_revision}
     if details:
         payload["details"] = details
     return JSONResponse({"error": payload}, status_code=status, headers=headers)
@@ -2676,7 +2678,10 @@ def create_spaces_router(
     @router.post("/spaces/{app_id}/rpc")
     async def rpc(app_id: str, request: Request) -> Response:
         """The sandboxed frame's data bridge: ``{"protocol": 1, "request_id",
-        "revision_id", "method", "params"}`` answers ``{"result"}``."""
+        "revision_id", "method", "params"}`` answers ``{"result"}``, with ``published_revision``
+        when a newer revision is published. A page of an older one keeps every
+        collection the newer one still has, under the newer one's rules; a call on another
+        answers 409 ``REVISION_CHANGED``."""
         body = await _body(request, MAX_RPC_BYTES)
         request_id = body.get("request_id")
         if not isinstance(request_id, str) or not 1 <= len(request_id) <= 128:
@@ -2699,12 +2704,13 @@ def create_spaces_router(
                 request.state.space_release = None
                 await reservation(dropping=False)
         try:
-            result = await run(
+            payload: dict[str, Any] = await run(
                 request,
-                lambda service: service.rpc(app_id, body.get("revision_id"), method, params),
+                lambda service: service.rpc_answer(
+                    app_id, body.get("revision_id"), method, params
+                ),
                 maintaining_home=True,
             )
-            payload: dict[str, Any] = {"result": result}
             if space_owner_cache_enabled(request.app.state):
                 payload["routing_key"] = _routing_key(app_id)
             encoded = canonical_bytes(payload)

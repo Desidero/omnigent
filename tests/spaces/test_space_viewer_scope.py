@@ -45,12 +45,12 @@ def publish(service: SpaceService, **kwargs) -> dict:
 
 
 def call(service: SpaceService, app: dict, method: str, collection: str, **params):
-    return service.rpc(
+    return service.rpc_answer(
         app["id"],
         app["published_revision"],
         "data.v1." + method,
         {"collection": collection, **params},
-    )
+    )["result"]
 
 
 def listed(service: SpaceService, app: dict, collection: str) -> list:
@@ -78,6 +78,14 @@ def test_each_viewer_reads_and_writes_only_their_own_viewer_records(spaces: Fixt
     with pytest.raises(SpaceError) as refused:
         call(reader, app, "create", "catalog", value={"title": "x"}, operation_id="r1")
     assert refused.value.code == "PERMISSION_DENIED"
+    # A newer version published while the reader has the page open changes none of that.
+    newer = revision(owner, app)
+    owner.publish(app["id"], {"revision_id": newer["id"], "if_version": app["version"]})
+    call(reader, app, "create", "progress", id="c2", value={"state": "done"}, operation_id="p2")
+    assert [name for name, _ in listed(reader, app, "progress")] == ["c1", "c2"]
+    assert listed(owner, app, "progress") == [("c1", {"state": "done"})]
+    with pytest.raises(SpaceError):
+        call(reader, app, "create", "catalog", value={"title": "x"}, operation_id="r2")
     # The page a read-only viewer loads may write, so its own records can be saved.
     assert "data.write" in reader.content(app["id"])["capabilities"]
     assert reader.describe(app["id"])["collection_scopes"] == {"progress": "viewer"}

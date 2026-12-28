@@ -497,8 +497,13 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   fallback of your own.
 - **Errors.** `error.code` is one of `SpaceWireErrorCode`: `CONFLICT`, `NOT_FOUND`, `PERMISSION_DENIED`,
   `INVALID_ARGUMENT`, `UNSUPPORTED`, `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `REVISION_CHANGED` and others. Treat an
-  unknown code as a generic failure. `REVISION_CHANGED` means a new version was published: reload the page. Keep
-  `error.requestId` out of messages shown to people.
+  unknown code as a generic failure. `REVISION_CHANGED` means a new version dropped
+  the collection this call uses. Keep `error.requestId` out of messages shown to people.
+- **When a new version is published while the page is open.** A page the viewer has used stays on screen, and its
+  reads, writes, actions and links keep working for every collection the new version still has, under its rules.
+  The viewer's sessions and tickets are no longer readable from it. A call on another collection fails with
+  `REVISION_CHANGED`: keep what the viewer typed and say it was not saved. Never
+  clear a field before its write succeeds.
 
 ### Showing a write before it is saved
 
