@@ -1338,7 +1338,13 @@ describe("SpaceFrame", () => {
     });
 
     describe.each(["ios", "android"])("in the %s app", (kind) => {
-      beforeEach(() => vi.stubGlobal("omnigentNative", { kind }));
+      beforeEach(() => {
+        vi.stubGlobal("omnigentNative", { kind });
+        setOmnigentHostConfig({
+          transformShareLink: (path) => `https://omnigent.example.com${path}`,
+        });
+      });
+      afterEach(() => setOmnigentHostConfig({}));
 
       it("leaves a web link for the viewer to tap", () => {
         const { opened } = allowTabs();
@@ -1353,6 +1359,39 @@ describe("SpaceFrame", () => {
         );
       });
 
+      it("opens a link to a space on this server in place", () => {
+        const { opened } = allowTabs();
+        const { call } = connectAndClick();
+
+        call("navigation.v1.openUrl", { url: "https://omnigent.example.com/space/space_2" });
+
+        expect(opened).not.toHaveBeenCalled();
+        expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
+        expect(screen.getByTestId("location")).toHaveTextContent("/space/space_2");
+      });
+
+      it("opens such a link in place from the bar too, after a click it missed", () => {
+        const { opened } = allowTabs();
+        const { call } = connectAndClick();
+        fireEvent.touchStart(document.body);
+
+        call("navigation.v1.openUrl", { url: "https://omnigent.example.com/space/space_2" });
+        expect(screen.getByTestId("location")).not.toHaveTextContent("/space/space_2");
+        fireEvent.click(screen.getByRole("link", { name: /^Open / }));
+
+        expect(opened).not.toHaveBeenCalled();
+        expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
+        expect(screen.getByTestId("location")).toHaveTextContent("/space/space_2");
+      });
+
+      it("leaves a link to a space on another server for the viewer to tap", () => {
+        const { call } = connectAndClick();
+
+        call("navigation.v1.openUrl", { url: "https://example.com/space/space_2" });
+
+        expect(screen.getByRole("link", { name: "Open example.com" })).toBeInTheDocument();
+      });
+
       it("opens a session in place, since the app has no tabs", () => {
         const { opened } = allowTabs();
         const { call } = connectAndClick();
@@ -1363,6 +1402,27 @@ describe("SpaceFrame", () => {
         expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
         expect(screen.getByTestId("location")).toHaveTextContent("/c/s2");
       });
+    });
+
+    it.each([
+      { where: "a tab of its own in a browser", desktop: false },
+      { where: "place in the desktop app", desktop: true },
+    ])("opens a link to a space on this server in $where", ({ desktop }) => {
+      if (desktop) vi.stubGlobal("omnigentDesktop", { kind: "electron" });
+      setOmnigentHostConfig({
+        transformShareLink: (path) => `https://omnigent.example.com${path}`,
+      });
+      const { led } = allowTabs();
+      const { call } = connectAndClick();
+
+      call("navigation.v1.openUrl", { url: "https://omnigent.example.com/space/space_2" });
+
+      expect(led.map((link) => link.href)).toEqual(
+        desktop ? [] : ["https://omnigent.example.com/space/space_2"],
+      );
+      const shown = screen.getByTestId("location").textContent;
+      expect(shown === "/space/space_2").toBe(desktop);
+      setOmnigentHostConfig({});
     });
 
     it("opens an external https URL in a new tab on a click inside the space, and leaves it to tap without one", () => {
