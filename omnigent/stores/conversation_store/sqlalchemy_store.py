@@ -116,6 +116,7 @@ from omnigent.entities import (
     MessageData,
     NewConversationItem,
     PagedList,
+    SessionPermission,
     SlashCommandData,
     parse_item_data,
 )
@@ -155,6 +156,8 @@ from omnigent.stores.conversation_store import (
     MUTED_LABEL_KEY,
     PENDING_INPUT_RESPONSE_ID,
     PINNED_LABEL_KEY,
+    PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
+    PROJECT_CLEANUP_MEMBER_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     RETIRED_PROJECT_LABEL_KEY,
@@ -176,8 +179,10 @@ from omnigent.stores.conversation_store import (
     STUCK_LABEL_KEY,
     STUCK_NOTIFIED_LABEL_KEY,
     BoundedSessionOwner,
+    CleanupArchivedLaunchError,
     ConcurrentLabelInsert,
     ConversationAlreadyExistsError,
+    ConversationHostChangedError,
     ConversationNotFoundError,
     ConversationPlacement,
     ConversationStore,
@@ -190,15 +195,20 @@ from omnigent.stores.conversation_store import (
     LabelChange,
     LoopSessionSupersededError,
     ProfileHostBinding,
+    ProjectFence,
+    ProjectFenceOptions,
     ProjectTextRefreshPage,
     SessionActivity,
     SessionConnectivity,
+    SessionListCursor,
     SessionTodosUpdate,
     SpawnTreeUsage,
     StartupAttemptSuperseded,
     family_pinned_label_key,
     pending_input_is_waiting,
     pinned_label_key,
+    project_cleanup_certificate_project,
+    project_cleanup_launch_withdrawn,
     runner_seen_is_fresh,
 )
 from omnigent.stores.conversation_store.activity_error import (
@@ -232,6 +242,11 @@ from omnigent.stores.host_store import (
     host_has_bindings_in_session,
     host_is_live,
     lock_host_for_binding,
+)
+from omnigent.stores.project_store import ProjectAdmissionError, require_project_admission
+from omnigent.stores.project_store.sqlalchemy_store import (
+    decode_config,
+    require_project_for_filing,
 )
 from omnigent.stores.sandbox_profile_store import (
     PROFILE_LABEL_KEYS,
@@ -868,6 +883,38 @@ def _prepare_label_updates(updates: dict[str, str]) -> dict[str, str]:
     reject_recovery_labels(updates)
     # Clamp by characters, matching PostgreSQL ``VARCHAR(n)`` semantics.
     return {key: value[:LABEL_VALUE_MAX_LEN] for key, value in updates.items()}
+
+
+# Why a Factory bind is refused: cleanup archived the session, or its binding changed.
+_BIND_CLEANUP_ARCHIVED = "cleanup_archived"
+_BIND_CHANGED = "changed"
+
+
+def _factory_bind_refusal(
+    session: Session, conversation_id: str, *, launch_archived: bool, project_id: str
+) -> str | None:
+    """Why a Factory launch into *project_id* may not bind under the history lock, if so."""
+    row = session.get(
+        SqlConversation, (current_workspace_id(), conversation_id), with_for_update=True
+    )
+    if row is None:
+        return _BIND_CHANGED
+    if not row.archived:
+        return None
+    # A resume reads cleanup's certificate; any other launch reads cleanup's withdrawal.
+    key = (
+        PROJECT_CLEANUP_COMPLETED_LABEL_KEY if launch_archived else ROLE_LAUNCH_WITHDRAWN_LABEL_KEY
+    )
+    labels = _fetch_labels(session, conversation_id, keys=(key,))
+    # An owner's archive binds as on main. A resume is refused by a certificate from this
+    # project's cleanup; any other launch by cleanup's withdrawal for this session.
+    if launch_archived:
+        refused = project_cleanup_certificate_project(labels.get(key)) == project_id
+    else:
+        refused = labels.get(ROLE_LAUNCH_WITHDRAWN_LABEL_KEY) == project_cleanup_launch_withdrawn(
+            row.id
+        )
+    return _BIND_CLEANUP_ARCHIVED if refused else None
 
 
 def _upsert_labels(
@@ -2308,6 +2355,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         subagent_routing_override: str | None = None,
         harness_override: str | None = None,
         side_chat_parent_id: str | None = None,
+        *,
+        fence_project: ProjectFence = False,
     ) -> Conversation:
         """
         Create a new conversation in the database.
@@ -2494,6 +2543,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
             def insert_metadata(meta_sess: Session) -> SqlConversationMetadata:
+                if fence_project:
+                    require_project_for_filing(meta_sess, project_id, fence_project=fence_project)
                 lock_host_for_binding(meta_sess, host_id)
                 previous = (
                     meta_sess.get(SqlConversationMetadata, (current_workspace_id(), new_id))
@@ -2634,6 +2685,22 @@ class SqlAlchemyConversationStore(ConversationStore):
                 meta,
                 _fetch_labels(session, conversation_id, keys=label_keys),
             )
+
+    def get_session_list_cursor(self, conversation_id: str) -> SessionListCursor | None:
+        with self._conv_session("resolve_session_list_cursor") as session:
+            row = session.execute(
+                select(
+                    SqlConversation.id,
+                    SqlConversation.root_conversation_id,
+                    SqlConversation.created_at,
+                    SqlConversation.updated_at,
+                    self._tiebreaker_col,
+                ).where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id == conversation_id,
+                )
+            ).one_or_none()
+        return SessionListCursor(*row) if row is not None else None
 
     def get_parent_launch_context(self, parent: Conversation) -> tuple[Conversation, Agent | None]:
         """Read the inference snapshot and bound agent together using both primary keys."""
@@ -4212,7 +4279,13 @@ class SqlAlchemyConversationStore(ConversationStore):
         return families
 
     def add_new_sibling(
-        self, source_id: str, session_id: str, *, user_id: str | None, move_existing: bool = False
+        self,
+        source_id: str,
+        session_id: str,
+        *,
+        user_id: str | None,
+        move_existing: bool = False,
+        fence_project: ProjectFence = False,
     ) -> None:
         source = self.get_conversation(source_id)
         if source is None:
@@ -4283,6 +4356,10 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         def write(session: Session) -> None:
             leaving: list[str] = []
+            if fence_project:
+                require_project_for_filing(
+                    session, source.project_id, fence_project=fence_project, inherited=True
+                )
             lock_ids = {family_id}
             if move_existing:
                 lock_ids.update(
@@ -4300,6 +4377,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if source_meta is None or target_meta is None:
                 raise ConversationNotFoundError(source_id if source_meta is None else session_id)
+            # A moved source would admit under a project whose fence we did not lock.
+            if fence_project and source_meta.project_id != source.project_id:
+                raise OmnigentError("Sibling source changed projects", code=ErrorCode.CONFLICT)
             with self._profile_label_session(session) as labels_session:
                 source_row = labels_session.get(
                     SqlConversation, (current_workspace_id(), source_id), with_for_update=True
@@ -4401,12 +4481,22 @@ class SqlAlchemyConversationStore(ConversationStore):
             run_write_transaction(self._session_immediate, "copy_sibling_labels", finish_labels)
 
     def set_session_nest(
-        self, session_id: str, source_id: str | None, *, user_id: str | None
+        self,
+        session_id: str,
+        source_id: str | None,
+        *,
+        user_id: str | None,
+        fence_project: ProjectFence = False,
     ) -> None:
         if source_id == session_id:
             return
         if source_id is not None:
-            self.add_new_sibling(source_id, session_id, user_id=user_id, move_existing=True)
+            fence_options: ProjectFenceOptions = (
+                {"fence_project": fence_project} if fence_project else {}
+            )
+            self.add_new_sibling(
+                source_id, session_id, user_id=user_id, move_existing=True, **fence_options
+            )
             return
         source = self.get_conversation(session_id)
         if source is None:
@@ -4500,6 +4590,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         self,
         conversation_id: str,
         project_id: str | None,
+        *,
+        fence_project: ProjectFence = False,
     ) -> bool:
         """
         File a conversation into a first-class project (or unfile it).
@@ -4519,6 +4611,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         if source.family_id is None:
 
             def move_standalone(session: Session) -> bool:
+                if fence_project:
+                    require_project_for_filing(session, project_id, fence_project=fence_project)
                 result = session.execute(
                     update(SqlConversationMetadata)
                     .where(
@@ -4561,6 +4655,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
         def write(session: Session) -> bool:
+            if fence_project:
+                require_project_for_filing(session, project_id, fence_project=fence_project)
             self._lock_session_family(session, family_id)
             ids = family_members(session)
             with self._profile_label_session(session) as labels_session:
@@ -5015,29 +5111,58 @@ class SqlAlchemyConversationStore(ConversationStore):
         owner = self.get_session_owner_authority(conversation_id, owner_only=owner_only)
         return owner.user_id if owner is not None else None
 
-    def get_session_owner_bounded(self, conversation_id: str) -> BoundedSessionOwner:
+    def get_session_owner_bounded(
+        self,
+        conversation_id: str,
+        *,
+        include_grants: bool = False,
+        cursor_viewer: str | None = None,
+    ) -> BoundedSessionOwner:
         from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_PUBLIC
 
         max_grants = 100
+        grants_query = select(SqlSessionPermission.user_id, SqlSessionPermission.level)
+        if include_grants:
+            grants_query = grants_query.add_columns(
+                (SqlSessionPermission.user_id == cursor_viewer).label("viewer_matches"),
+                (SqlSessionPermission.user_id >= cursor_viewer).label("viewer_reached")
+                if cursor_viewer is not None
+                else literal(False).label("viewer_reached"),
+            )
         grants = (
-            select(SqlSessionPermission.user_id, SqlSessionPermission.level)
-            .where(SqlSessionPermission.workspace_id == current_workspace_id())
+            grants_query.where(SqlSessionPermission.workspace_id == current_workspace_id())
             .where(SqlSessionPermission.conversation_id == conversation_id)
             .order_by(SqlSessionPermission.user_id)
             .limit(max_grants + 1)
             .subquery()
         )
-        query = select(grants.c.user_id, grants.c.level, SqlUser.deleted_at).outerjoin(
+        query = (
+            select(grants, SqlUser.deleted_at)
+            if include_grants
+            else select(grants.c.user_id, grants.c.level, SqlUser.deleted_at)
+        ).outerjoin(
             SqlUser,
             and_(
                 SqlUser.workspace_id == current_workspace_id(),
                 SqlUser.id == grants.c.user_id,
             ),
         )
+        if include_grants:
+            query = query.order_by(grants.c.user_id)
         with self._session("select_session_owner_bounded") as session:
             rows = session.execute(query).all()
-        if len(rows) > max_grants:
-            return BoundedSessionOwner(user_id=None, complete=False)
+        snapshot = (
+            tuple(SessionPermission(row.user_id, conversation_id, row.level) for row in rows)
+            if include_grants
+            else None
+        )
+        complete = len(rows) <= max_grants
+        cursor_granted = None
+        if include_grants and cursor_viewer is not None:
+            if any(row.viewer_matches for row in rows):
+                cursor_granted = True
+            elif complete or any(row.viewer_reached for row in rows):
+                cursor_granted = False
         return BoundedSessionOwner(
             user_id=next(
                 (
@@ -5048,8 +5173,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                     and row.deleted_at is None
                 ),
                 None,
-            ),
-            complete=True,
+            )
+            if complete
+            else None,
+            complete=complete,
+            grants=snapshot,
+            cursor_viewer=cursor_viewer if include_grants else None,
+            cursor_granted=cursor_granted,
         )
 
     def get_session_owner_authority(
@@ -7220,6 +7350,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         pinned: bool = False,
         pinned_owner: str | None = None,
         title: str | None = None,
+        cursor_positions: Mapping[str, SessionListCursor] | None = None,
+        cursor_grants: Mapping[str, BoundedSessionOwner] | None = None,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
@@ -7329,6 +7461,15 @@ class SqlAlchemyConversationStore(ConversationStore):
         # prefetch fallback.
         acl_pushdown = needs_meta_filter and self._conv_engine is self._engine
 
+        # Callers that can resolve private cursors validate before split-DB prefetch.
+        cursor_viewer = accessible_by if accessible_by is not None else owned_by
+        if cursor_viewer is not None and cursor_positions is not None:
+            for cursor_id in (after, before):
+                if cursor_id:
+                    self._require_cursor_grant(
+                        cursor_id, cursor_viewer, snapshot=(cursor_grants or {}).get(cursor_id)
+                    )
+
         qualifying_ids: list[str] | None = None
         if needs_meta_filter and not acl_pushdown:
             # Pre-fetch permission-qualifying IDs from the Omnigent DB
@@ -7372,11 +7513,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                         accessible_set if accessible_set is not None else owned_set or set()
                     )
 
-        # A permission-scoped page only lists sessions the viewer has a grant
-        # on, so a cursor without one didn't come from a page. Resolving it
-        # anyway would reveal where that session sorts.
-        cursor_viewer = accessible_by if accessible_by is not None else owned_by
-        if cursor_viewer is not None:
+        # Preserve raw cursor validation after the split-DB prefetch.
+        if cursor_viewer is not None and cursor_positions is None:
             for cursor_id in (after, before):
                 if cursor_id:
                     self._require_cursor_grant(cursor_id, cursor_viewer)
@@ -7624,6 +7762,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     is_desc,
                     tiebreaker_col=self._tiebreaker_col,
                     forward=True,
+                    cursor_position=(cursor_positions or {}).get(after),
                 )
             if before:
                 stmt = self._apply_cursor(
@@ -7634,6 +7773,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     is_desc,
                     tiebreaker_col=self._tiebreaker_col,
                     forward=False,
+                    cursor_position=(cursor_positions or {}).get(before),
                 )
             stmt = stmt.order_by(
                 sort_fn(sort_col),
@@ -7685,7 +7825,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             has_more=has_more,
         )
 
-    def _require_cursor_grant(self, cursor_id: str, viewer: str) -> None:
+    def _require_cursor_grant(
+        self, cursor_id: str, viewer: str, *, snapshot: BoundedSessionOwner | None = None
+    ) -> None:
         """
         Reject a list cursor naming a session the viewer has no grant on.
 
@@ -7694,8 +7836,17 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         :param cursor_id: The ``after`` or ``before`` session ID.
         :param viewer: The user whose listing the cursor pages.
+        :param snapshot: A bounded scan with a database-collated cursor decision.
         :raises StaleCursorError: If the viewer has no grant on the session.
         """
+        if (
+            snapshot is not None
+            and snapshot.cursor_viewer == viewer
+            and snapshot.cursor_granted is not None
+        ):
+            if not snapshot.cursor_granted:
+                raise StaleCursorError(cursor_id)
+            return
         with self._session("authorize_session_list_cursor") as meta_sess:
             granted = meta_sess.execute(
                 select(SqlSessionPermission.conversation_id).where(
@@ -8019,6 +8170,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         is_desc: bool,
         tiebreaker_col: ColumnElement[Any],
         forward: bool,
+        cursor_position: SessionListCursor | None = None,
     ) -> Select[Any]:
         """
         Add a cursor-based WHERE clause to the query.
@@ -8046,21 +8198,28 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``__init__`` for the SQLite/non-SQLite choice.
         :param forward: ``True`` for ``after`` cursors, ``False`` for
             ``before`` cursors.
+        :param cursor_position: Ordering values already read for this request.
         :returns: The statement with the cursor WHERE clause applied.
         :raises StaleCursorError: If the cursor row no longer exists (it
             was deleted between two page fetches).
         """
         # Point lookup on the (workspace_id, id) key. For the non-SQLite id
         # tiebreaker this re-selects cursor_id; for SQLite it fetches rowid.
-        cursor_row = session.execute(
-            select(sort_col, tiebreaker_col).where(
-                SqlConversation.workspace_id == current_workspace_id(),
-                SqlConversation.id == cursor_id,
-            )
-        ).first()
-        if cursor_row is None:
-            raise StaleCursorError(cursor_id)
-        sort_val, tiebreaker_val = cursor_row
+        # The tiebreaker is a UUID string or a SQLite rowid, bound below by column kind.
+        tiebreaker_val: Any
+        if cursor_position is not None and cursor_position.id == cursor_id:
+            sort_val = getattr(cursor_position, sort_col.key)
+            tiebreaker_val = cursor_position.tiebreaker
+        else:
+            cursor_row = session.execute(
+                select(sort_col, tiebreaker_col).where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id == cursor_id,
+                )
+            ).first()
+            if cursor_row is None:
+                raise StaleCursorError(cursor_id)
+            sort_val, tiebreaker_val = cursor_row
         # "after" (forward=True) = further in sort direction;
         # "before" (forward=False) = opposite of sort direction.
         #
@@ -8394,6 +8553,62 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         return result.conversation if result is not None else None
 
+    def archive_conversation_if_project(
+        self,
+        conversation_id: str,
+        *,
+        expected_project_id: str,
+        return_transition: bool = False,
+    ) -> bool | None:
+        """Hold the metadata lock until the archive commits, including on split stores."""
+        now = now_epoch()
+
+        def write(metadata_session: Session) -> bool | None:
+            metadata = metadata_session.get(
+                SqlConversationMetadata,
+                (current_workspace_id(), conversation_id),
+                with_for_update=True,
+            )
+            if metadata is None or metadata.project_id != expected_project_id:
+                return None
+            with self._profile_label_session(
+                metadata_session, operation="archive_project_member"
+            ) as session:
+                row = session.get(
+                    SqlConversation,
+                    (current_workspace_id(), conversation_id),
+                    with_for_update=True,
+                )
+                if row is None:
+                    return None
+                transitioned = not row.archived
+                if transitioned:
+                    _upsert_labels(
+                        session,
+                        conversation_id,
+                        {
+                            ARCHIVED_AT_LABEL_KEY: str(now),
+                            ROLE_LAUNCH_WITHDRAWN_LABEL_KEY: project_cleanup_launch_withdrawn(
+                                row.id
+                            ),
+                        },
+                        now,
+                    )
+                    row.archived = True
+                    row.updated_at = now
+                recovery = _read_session_recovery(session, conversation_id)
+                if recovery is not None:
+                    _write_session_recovery(
+                        session, conversation_id, replace(recovery, phase="stopped")
+                    )
+                self._clear_stuck_tool_call_labels(conversation_id, session=session)
+            return transitioned
+
+        transitioned = run_write_transaction(
+            self._session_immediate, "archive_project_member", write
+        )
+        return transitioned if return_transition else transitioned is not None
+
     def archive_conversation_if_runner(
         self,
         conversation_id: str,
@@ -8635,7 +8850,39 @@ class SqlAlchemyConversationStore(ConversationStore):
             return None
         return self.get_conversation(conversation_id)
 
-    def set_runner_id(self, conversation_id: str, runner_id: str) -> bool:
+    def _live_binding_project(self, conversation: Conversation | None) -> str | None:
+        resolve = self.runner_binding_project
+        return resolve(conversation) if conversation is not None and resolve is not None else None
+
+    @contextmanager
+    def _runner_binding_scope(
+        self,
+        metadata: Session,
+        conversation_id: str,
+        project_id: str | None,
+        launch: Conversation | None,
+    ) -> Iterator[tuple[str | None, Session | None]]:
+        if project_id is None:
+            yield None, None
+            return
+        # History commits first. Cleanup's archive also locks metadata before history, so
+        # the metadata lock, held until the caller commits, keeps it and this bind in order.
+        with self._profile_label_session(metadata, operation="claim_factory_runner") as labels:
+            refusal = _factory_bind_refusal(
+                labels,
+                conversation_id,
+                launch_archived=launch is not None and launch.archived,
+                project_id=project_id,
+            )
+            yield refusal, labels
+
+    def set_runner_id(
+        self,
+        conversation_id: str,
+        runner_id: str,
+        *,
+        launch_binding: Conversation | None = None,
+    ) -> bool:
         """
         Pin a conversation to a runner via atomic
         ``UPDATE ... WHERE runner_id IS NULL``.
@@ -8656,9 +8903,19 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``False`` if the row was already pinned or doesn't
             exist.
         """
+        expected_project_id = self._live_binding_project(launch_binding)
+
         from sqlalchemy import update
 
         def write(session: Session) -> bool:
+            if expected_project_id is not None:
+                meta = session.get(
+                    SqlConversationMetadata,
+                    (current_workspace_id(), conversation_id),
+                    with_for_update=True,
+                )
+                if meta is None or meta.project_id != expected_project_id:
+                    return False
             stmt = (
                 update(SqlConversationMetadata)
                 .where(
@@ -8673,8 +8930,17 @@ class SqlAlchemyConversationStore(ConversationStore):
                     background_work_reported_at=None,
                 )
             )
-            result = cast(_RowCountResult, session.execute(stmt))
-            return result.rowcount == 1
+            if expected_project_id is not None:
+                stmt = stmt.where(SqlConversationMetadata.project_id == expected_project_id)
+            with self._runner_binding_scope(
+                session, conversation_id, expected_project_id, launch_binding
+            ) as (refusal, _labels):
+                if refusal == _BIND_CLEANUP_ARCHIVED:
+                    raise CleanupArchivedLaunchError(conversation_id)
+                if refusal is not None:
+                    return False
+                result = cast(_RowCountResult, session.execute(stmt))
+                return result.rowcount == 1
 
         return run_write_transaction(self._session_immediate, "set_runner_id", write)
 
@@ -8995,8 +9261,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         :returns: The updated :class:`Conversation`.
         :raises ConversationNotFoundError: If no conversation row
             exists for ``conversation_id``.
+        :raises ConversationHostChangedError: If *expected_binding* names a different host.
         :raises ValueError: If *expected_binding* or *expected_runner* no longer matches.
         """
+
+        previous = expected_binding or expected_runner
+        expected_project_id = self._live_binding_project(previous)
 
         def write(session: Session) -> SqlConversationMetadata:
             meta = session.get(
@@ -9008,32 +9278,42 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise ConversationNotFoundError(
                     f"conversation {conversation_id!r} does not exist",
                 )
-            if expected_binding is not None and (
-                meta.runner_id != expected_binding.runner_id
-                or meta.host_id != expected_binding.host_id
-            ):
+            if expected_binding is not None and meta.host_id != expected_binding.host_id:
+                raise ConversationHostChangedError(
+                    "The session binding changed; retry the request"
+                )
+            if expected_project_id is not None and meta.project_id != expected_project_id:
+                raise ValueError("The session binding changed; retry the request")
+            if expected_binding is not None and meta.runner_id != expected_binding.runner_id:
                 raise ValueError("The session binding changed; retry the request")
             if expected_runner is not None and meta.runner_id != expected_runner.runner_id:
                 raise ValueError("The session binding changed; retry the request")
-            if expected_runner_id is None:
-                _bind_runner(meta, runner_id)
-            else:
-                # The old runner's background work is not the new runner's to report.
-                reset = (
-                    {"background_work_running": None, "background_work_reported_at": None}
-                    if runner_id != expected_runner_id
-                    else {}
-                )
-                session.execute(
-                    update(SqlConversationMetadata)
-                    .where(
-                        SqlConversationMetadata.workspace_id == current_workspace_id(),
-                        SqlConversationMetadata.id == conversation_id,
-                        SqlConversationMetadata.runner_id == expected_runner_id,
+            with self._runner_binding_scope(
+                session, conversation_id, expected_project_id, previous
+            ) as (refusal, _labels):
+                if refusal is not None:
+                    raise ValueError(
+                        "The session binding or archive state changed; retry the request"
                     )
-                    .values(runner_id=runner_id, **reset)
-                )
-                session.refresh(meta)
+                if expected_runner_id is None:
+                    _bind_runner(meta, runner_id)
+                else:
+                    # The old runner's background work is not the new runner's to report.
+                    reset = (
+                        {"background_work_running": None, "background_work_reported_at": None}
+                        if runner_id != expected_runner_id
+                        else {}
+                    )
+                    session.execute(
+                        update(SqlConversationMetadata)
+                        .where(
+                            SqlConversationMetadata.workspace_id == current_workspace_id(),
+                            SqlConversationMetadata.id == conversation_id,
+                            SqlConversationMetadata.runner_id == expected_runner_id,
+                        )
+                        .values(runner_id=runner_id, **reset)
+                    )
+                    session.refresh(meta)
             return meta
 
         meta = run_write_transaction(self._session_immediate, "replace_runner_id", write)
@@ -9498,8 +9778,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         expected_runner_id: str | None,
         keep_hostless: bool = False,
         profile_snapshot: dict[str, Any] | None = None,
+        launch_binding: Conversation | None = None,
     ) -> None:
         """Validate the source before accepting labels and transferring its binding."""
+        expected_project_id = self._live_binding_project(launch_binding)
         host_id = uuid_to_bytes(host_id).hex()
 
         def write(session: Session) -> None:
@@ -9515,6 +9797,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise ConversationNotFoundError(f"conversation {conversation_id!r} does not exist")
             if meta.runner_id != expected_runner_id or meta.host_id not in (None, host_id):
                 raise ValueError("The session binding changed; retry the request")
+            if expected_project_id is not None and meta.project_id != expected_project_id:
+                raise ValueError("The session binding changed; retry the request")
             candidates = self._runner_binding_candidates(session, runner_id or expected_runner_id)
             source = next(
                 (
@@ -9528,16 +9812,26 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise ValueError(
                     "Bind the replacement session before detaching the managed runner"
                 )
-            if profile_snapshot is not None:
-                with self._profile_label_session(session) as labels:
-                    self._accept_profile_labels(labels, conversation_id, profile_snapshot)
-            if runner_id is not None and not keep_hostless:
-                meta.host_id, meta.workspace, meta.git_branch = (
-                    source.host_id,
-                    source.workspace,
-                    source.git_branch,
-                )
-            _bind_runner(meta, runner_id)
+            with self._runner_binding_scope(
+                session, conversation_id, expected_project_id, launch_binding
+            ) as (refusal, guarded_labels):
+                if refusal is not None:
+                    raise ValueError(
+                        "The session binding or archive state changed; retry the request"
+                    )
+                if profile_snapshot is not None and guarded_labels is not None:
+                    # A second immediate history transaction would wait on the guard's own.
+                    self._accept_profile_labels(guarded_labels, conversation_id, profile_snapshot)
+                elif profile_snapshot is not None:
+                    with self._profile_label_session(session) as labels:
+                        self._accept_profile_labels(labels, conversation_id, profile_snapshot)
+                if runner_id is not None and not keep_hostless:
+                    meta.host_id, meta.workspace, meta.git_branch = (
+                        source.host_id,
+                        source.workspace,
+                        source.git_branch,
+                    )
+                _bind_runner(meta, runner_id)
 
         run_write_transaction(self._session_immediate, "rotate_profiled_runner", write)
 
@@ -9582,7 +9876,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         expected_binding: ProfileHostBinding | None = None,
         replace_stale_runner: bool = False,
         expected_runner_id: str | None = None,
+        expected_host_id: str | None = None,
+        launch_binding: Conversation | None = None,
     ) -> ProfileHostBinding:
+        """Check a host pin under the metadata lock before accepting any profile labels."""
+        expected_project_id = self._live_binding_project(launch_binding)
         host_id = uuid_to_bytes(host_id).hex()
 
         def write(session: Session) -> ProfileHostBinding:
@@ -9594,6 +9892,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if meta is None:
                 raise ConversationNotFoundError(f"conversation {conversation_id!r} does not exist")
+            if expected_host_id is not None and meta.host_id != expected_host_id:
+                raise ConversationHostChangedError(
+                    "The session binding changed; retry the request"
+                )
             if not self._can_bind_profile_host(session, meta.host_id, host_id):
                 raise ValueError("The session binding changed; retry the request")
             if expected_runner_id is not None and (
@@ -9616,6 +9918,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                         "The previous runner is still connected; retry after disconnect"
                     )
             with self._profile_label_session(session) as labels:
+                if expected_project_id is not None:
+                    refusal = _factory_bind_refusal(
+                        labels,
+                        conversation_id,
+                        launch_archived=launch_binding is not None and launch_binding.archived,
+                        project_id=expected_project_id,
+                    )
+                    if meta.project_id != expected_project_id or refusal is not None:
+                        raise ValueError("The session binding or archive state changed; retry")
                 saved = profile_from_labels(
                     _fetch_labels(labels, conversation_id, keys=PROFILE_LABEL_KEYS)
                 )
@@ -9623,12 +9934,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if expected_binding is not None and previous != expected_binding:
                     raise ValueError("The session binding changed; retry the request")
                 self._accept_profile_labels(labels, conversation_id, snapshot)
-            if git_branch is not None or meta.host_id != host_id or meta.workspace != workspace:
-                meta.git_branch = git_branch
-            meta.host_id, meta.workspace = host_id, workspace
-            if runner_id is not None:
-                _bind_runner(meta, runner_id)
-                meta.runner_last_seen = None
+                if (
+                    git_branch is not None
+                    or meta.host_id != host_id
+                    or meta.workspace != workspace
+                ):
+                    meta.git_branch = git_branch
+                meta.host_id, meta.workspace = host_id, workspace
+                if runner_id is not None:
+                    _bind_runner(meta, runner_id)
+                    meta.runner_last_seen = None
             return previous
 
         return run_write_transaction(self._session_immediate, "bind_profiled_host", write)
@@ -9900,12 +10215,13 @@ class SqlAlchemyConversationStore(ConversationStore):
         git_branch: str | None = None,
         *,
         expected_runner_id: str | None = None,
+        expected_host_id: str | None = None,
     ) -> Conversation:
         """
         Set the host that launched (or should launch) the runner.
 
         Last-write-wins — mirrors :meth:`replace_runner_id` — unless
-        *expected_runner_id* is set.
+        an expected runner or host is set.
 
         ``workspace`` is updated together with ``host_id`` when
         provided so the row never violates
@@ -9931,11 +10247,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             supplied workspace changes.
         :param expected_runner_id: Bind only while the session's runner is
             still this one and it has no other host, checked under the row lock.
+        :param expected_host_id: Preserve a concurrent move by checking the locked host binding.
         :returns: The updated :class:`Conversation`.
         :raises ConversationNotFoundError: If no conversation row
             exists for ``conversation_id``.
-        :raises ValueError: If *expected_runner_id* is set and the session
-            has another runner or another host.
+        :raises ValueError: If an expected runner or host no longer matches the binding.
         :raises IntegrityError: If the resulting row violates
             ``ck_conversations_workspace_required_for_host`` (i.e.
             ``host_id`` is being set on a row with no ``workspace``
@@ -9952,6 +10268,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             if meta is None:
                 raise ConversationNotFoundError(
                     f"conversation {conversation_id!r} does not exist",
+                )
+            if expected_host_id is not None and meta.host_id != expected_host_id:
+                raise ConversationHostChangedError(
+                    "The session binding changed; retry the request"
                 )
             if expected_runner_id is not None and (
                 meta.runner_id != expected_runner_id
@@ -10078,6 +10398,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         host_id: str | None = None,
         inference_snapshot: dict[str, Any] | None = None,
         created_by: str | None = None,
+        fence_project: ProjectFence = False,
     ) -> CreatedSession:
         """
         Insert a conversation row and session-scoped agent.
@@ -10136,6 +10457,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``parent_conversation_id`` is set but no such
             conversation exists.
         """
+        fence_options: ProjectFenceOptions = (
+            {"fence_project": fence_project} if fence_project else {}
+        )
         return self._create_session_with_agent_with_id(
             generate_conversation_id(),
             agent_id=agent_id,
@@ -10155,6 +10479,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             host_id=host_id,
             inference_snapshot=inference_snapshot,
             created_by=created_by,
+            **fence_options,
         )
 
     def _create_session_with_agent_with_id(
@@ -10178,6 +10503,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         host_id: str | None = None,
         inference_snapshot: dict[str, Any] | None = None,
         created_by: str | None = None,
+        fence_project: ProjectFence = False,
     ) -> CreatedSession:
         """Body of :meth:`create_session_with_agent` under a caller-supplied
         ``conversation_id``. The public method generates a fresh id; this seam
@@ -10248,6 +10574,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         def insert_metadata(
             session: Session,
         ) -> tuple[SqlConversationMetadata, SqlAgent]:
+            if fence_project:
+                require_project_for_filing(session, project_id, fence_project=fence_project)
             lock_host_for_binding(session, host_id)
             agent_row = _new_session_agent_row(
                 created_by=created_by,
@@ -10324,6 +10652,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         side_chat_parent_id: str | None = None,
         forked_by_owner: bool | None = None,
         max_copied_items: int | None = None,
+        fence_project: ProjectFence = False,
     ) -> Conversation:
         """
         Deep-copy a conversation and its items into a new conversation.
@@ -10499,6 +10828,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             copy has more than *max_copied_items* items, if
             *before_item_id* names no source item, or if both are set.
         """
+        fence_options: ProjectFenceOptions = (
+            {"fence_project": fence_project} if fence_project else {}
+        )
         return self._fork_conversation_with_id(
             conversation_id or generate_conversation_id(),
             source_conversation_id,
@@ -10532,6 +10864,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             side_chat_parent_id=side_chat_parent_id,
             forked_by_owner=forked_by_owner,
             max_copied_items=max_copied_items,
+            **fence_options,
         )
 
     def _fork_conversation_with_id(
@@ -10569,6 +10902,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         side_chat_parent_id: str | None = None,
         forked_by_owner: bool | None = None,
         max_copied_items: int | None = None,
+        fence_project: ProjectFence = False,
     ) -> Conversation:
         """Body of :meth:`fork_conversation` under a caller-supplied
         ``conversation_id``. The public method generates a fresh id; this seam
@@ -10586,6 +10920,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             source_meta_ref: SqlConversationMetadata | None = meta_sess.get(
                 SqlConversationMetadata, (current_workspace_id(), source_conversation_id)
             )
+            if fence_project and project_id is not None:
+                project = meta_sess.get(SqlProject, (current_workspace_id(), project_id))
+                if project is None:
+                    raise ProjectAdmissionError("Project not found", code=ErrorCode.NOT_FOUND)
+                if not callable(fence_project) or fence_project(project.user_id):
+                    require_project_admission(decode_config(project.config))
 
         if copy_inference_snapshot:
             _validate_inference_snapshot(
@@ -11153,6 +11493,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             # only path that sets it, and only from an explicit request field.
             if extra_labels:
                 fork_labels.update(extra_labels)
+            # A continuation can retain placement, but it needs its own teardown proof.
+            fork_labels.pop(PROJECT_CLEANUP_MEMBER_LABEL_KEY, None)
+            fork_labels.pop(PROJECT_CLEANUP_COMPLETED_LABEL_KEY, None)
 
         def insert_ap(session: Session) -> SqlConversation:
             if (
@@ -11199,7 +11542,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         # Write fork metadata (and cloned agent if any) to the Omnigent DB.
         def insert_metadata(
             meta_sess: Session,
+            destination_project_id: str | None = project_id,
+            *,
+            check_admission: bool = True,
         ) -> SqlConversationMetadata:
+            if fence_project and check_admission:
+                require_project_for_filing(
+                    meta_sess, destination_project_id, fence_project=fence_project
+                )
             fork_meta = SqlConversationMetadata(
                 id=new_conv_id,
                 kind=encoded_default_kind,
@@ -11209,7 +11559,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     if source_meta_ref and copy_inference_snapshot
                     else None
                 ),
-                project_id=project_id,
+                project_id=destination_project_id,
                 side_chat_parent_id=side_chat_parent_id,
             )
             if continue_source:
@@ -11250,11 +11600,19 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             return fork_meta
 
-        fork_meta = run_write_transaction(
-            self._session_immediate,
-            "insert_fork_metadata",
-            insert_metadata,
-        )
+        try:
+            fork_meta = run_write_transaction(
+                self._session_immediate,
+                "insert_fork_metadata",
+                insert_metadata,
+            )
+        except ProjectAdmissionError:
+            # A destination refusal after copying must not discard the fork's history.
+            fork_meta = run_write_transaction(
+                self._session_immediate,
+                "insert_fork_metadata",
+                lambda session: insert_metadata(session, None, check_admission=False),
+            )
 
         return _to_conversation(new_conv, fork_meta, fork_labels)
 
