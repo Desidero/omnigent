@@ -34,6 +34,7 @@ import {
 } from "../sdk/spaceProtocol";
 import * as spaceApi from "../api/spaceApi";
 import { FRAME_ERROR_THROTTLE_MS } from "./spaceFrameErrors";
+import { openItemInShownSpace, requestSpaceItem } from "./spaceItemLinks";
 import {
   setEmbedRoot,
   setEmbedScopeRoot,
@@ -2669,6 +2670,31 @@ describe("SpaceFrame", () => {
       };
     }
     const connections = () => spaceCount(useSpaceRailRequest.getState().frameConnections, "app-1");
+
+    it("opens the item a link named once the frame is on screen, and each later one", async () => {
+      const { connect, park } = parkable();
+      requestSpaceItem("app-1", "n7");
+      const port = connect();
+      const items = () =>
+        port.postMessage.mock.calls
+          .map(([message]) => message as { event?: string; item?: string })
+          .filter((message) => message.event === "navigation.openItem")
+          .map((message) => message.item);
+      expect(items()).toEqual(["n7"]);
+
+      requestSpaceItem("app-1", "n8");
+      await waitFor(() => expect(items()).toEqual(["n7", "n8"]));
+
+      // Off screen it leaves the item for whichever frame shows next.
+      park(true);
+      // A link in the chat then opens the space instead of asking a page nobody sees.
+      expect(openItemInShownSpace("/space/app-1?item=n9")).toBe(false);
+      requestSpaceItem("app-1", "n9");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(items()).toHaveLength(2);
+      park(false);
+      expect(items()).toEqual(["n7", "n8", "n9"]);
+    });
 
     it("makes the frame's polls wait while parked, and counts it as coming up when shown again", () => {
       const { connect, park, visibility, frame } = parkable();

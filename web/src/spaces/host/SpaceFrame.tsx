@@ -91,6 +91,12 @@ import {
 import type { SpaceGestureGate } from "./spaceGestureGate";
 import { createSpaceGestureGate } from "./spaceGestureGate";
 import { SpaceActionBar } from "./SpaceActionBar";
+import {
+  noteSpaceFrameOnScreen,
+  onSpaceItemRequest,
+  openItemInShownSpace,
+  takeSpaceItem,
+} from "./spaceItemLinks";
 import { SpaceLinkBar } from "./SpaceLinkBar";
 import { sameServerSpacePath } from "../ui/spaceNavigation";
 import {
@@ -829,6 +835,8 @@ export function SpaceFrame({
           });
           return true;
         case "openUrl": {
+          const spacePath = sameServerSpacePath(request.url, navigationRef.current.rebasePath);
+          if (spacePath && openItemInShownSpace(spacePath)) return true;
           const inAppPath = inAppSpacePath(request.url, navigationRef.current.rebasePath);
           if (inAppPath) navigationRef.current.navigate(inAppPath);
           else openTab(request.url);
@@ -1403,6 +1411,16 @@ export function SpaceFrame({
     settleTicketsAccess(allowed, !allowed);
   };
 
+  // A link to one item in this space: the frame on screen takes it, and one that isn't leaves it.
+  const openWaitingItem = useCallback(() => {
+    const { app: shownApp, ticketsActive: active } = latestRef.current;
+    const bridge = bridgeRef.current;
+    if (preview || bridge === null || frameOffScreen(parkedRef.current, active)) return;
+    const item = takeSpaceItem(shownApp.id);
+    if (item !== null) bridge.openItem(item);
+  }, [preview]);
+  useEffect(() => onSpaceItemRequest(openWaitingItem), [openWaitingItem]);
+
   const connect = useCallback(
     (frameWindow: Window) => {
       // A page that starts while parked would have its first reads refused, and nothing asks
@@ -1587,6 +1605,7 @@ export function SpaceFrame({
       onStartedRef.current?.();
       // The context carries the same visibility; this keeps the polls waiting while it is off screen.
       bridgeRef.current.setHidden(frameOffScreen(parkedRef.current, latest.ticketsActive));
+      openWaitingItem();
       if (!preview) {
         bridgeRef.current.setAgentStarting(spaceSessionStarting(latest.app.id));
         noteSpaceFrameConnected(latest.app.id);
@@ -1613,6 +1632,7 @@ export function SpaceFrame({
       showSelection,
       ticketReader,
       askTicketsAccess,
+      openWaitingItem,
     ],
   );
 
@@ -1753,7 +1773,10 @@ export function SpaceFrame({
   useEffect(() => {
     bridgeRef.current?.setHidden(offScreen);
     pushRef.current?.setHidden(offScreen || documentHidden());
-  }, [offScreen]);
+    openWaitingItem();
+  }, [offScreen, openWaitingItem]);
+  const takesItems = !preview && !offScreen;
+  useEffect(() => (takesItems ? noteSpaceFrameOnScreen(app.id) : undefined), [takesItems, app.id]);
   // A backgrounded tab parks the update socket as an off-screen frame does.
   useEffect(() => {
     const onVisibilityChange = () => pushRef.current?.setHidden(offScreen || documentHidden());
@@ -1871,7 +1894,9 @@ export function SpaceFrame({
               key={tapBar.href}
               href={tapBar.href}
               inAppPath={inAppSpacePath(tapBar.href, rebasePath)}
-              onOpenInApp={goTo}
+              onOpenInApp={(path) => {
+                if (!openItemInShownSpace(path)) goTo(path);
+              }}
               takeFocus={tapBar.clicked}
               onClose={() => answerTapBar(tapBar)}
             />

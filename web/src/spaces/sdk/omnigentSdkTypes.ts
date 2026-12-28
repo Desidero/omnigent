@@ -320,6 +320,12 @@ export interface OmnigentNavigation {
    * resolves.
    */
   openUrl: (url: string, options?: OmnigentCallOptions) => Promise<{ opened: true }>;
+  /**
+   * Calls `listener(id)` with the record ID a link to this space names (`/space/<id>?item=<id>`):
+   * once for the link that opened the space, and for each one while it is open. The record may not
+   * be loaded yet, or may not exist. Returns an unsubscribe function. Absent on older hosts.
+   */
+  onOpenItem: (listener: (id: string) => void) => () => void;
 }
 
 /**

@@ -80,6 +80,8 @@ const ALPHANUMERIC = /^[A-Za-z0-9]$/;
 
 /** Fragment href a session reference carries from the remark pass to the link renderer. */
 export const SESSION_REFERENCE_HREF_PREFIX = "#omnigent-session-";
+/** The same for a reference to a space, or to one item in it. */
+export const SPACE_REFERENCE_HREF_PREFIX = "#omnigent-space-";
 
 export class LinkRuleError extends Error {}
 
@@ -469,6 +471,15 @@ export interface LinkMatcher {
    * of different rules from sharing a processor.
    */
   source?: string;
+  /** The href for a Markdown link's own address, `[text](address)`, when the rule takes it. */
+  address?: (url: string) => string | null;
+}
+
+const SPACE_REFERENCE = String.raw`space:([0-9a-f]{32})(?:/([A-Za-z0-9][A-Za-z0-9_-]{0,63}))?`;
+const SPACE_ADDRESS = new RegExp(`^${SPACE_REFERENCE}$`);
+
+function spaceReferenceHref(spaceId: string, item: string | undefined): string {
+  return `${SPACE_REFERENCE_HREF_PREFIX}${spaceId}${item ? `/${item}` : ""}`;
 }
 
 const SESSION_REFERENCE = String.raw`session:([A-Za-z0-9_-]{6,64})(?:/([A-Za-z0-9_-]{1,128}))?`;
@@ -715,6 +726,15 @@ export function compileLinkRules(
         href: (match) =>
           `${SESSION_REFERENCE_HREF_PREFIX}${match[2]}${match[3] ? `/${match[3]}` : ""}`,
       });
+      matchers.push({
+        name: rule.name,
+        regex: bounded(SPACE_REFERENCE),
+        href: (match) => spaceReferenceHref(match[2], match[3]),
+        address: (url) => {
+          const match = SPACE_ADDRESS.exec(url);
+          return match ? spaceReferenceHref(match[1], match[2]) : null;
+        },
+      });
     } else {
       const compiled = compileLinkPattern(rule.pattern);
       const template = rule.url ?? "";
@@ -952,6 +972,15 @@ function splitRun(
   return parts;
 }
 
+/** `url`, or the href of the rule that takes it as a link's address. */
+function linkAddress(url: string, matchers: readonly LinkMatcher[]): string {
+  for (const matcher of matchers) {
+    const href = matcher.address?.(url);
+    if (href) return href;
+  }
+  return url;
+}
+
 function linkify(node: MdastNode, matchers: readonly LinkMatcher[], parked: ParkedReference): void {
   if (!node.children || SKIPPED_PARENTS.has(node.type)) return;
   const children: MdastNode[] = [];
@@ -966,6 +995,7 @@ function linkify(node: MdastNode, matchers: readonly LinkMatcher[], parked: Park
       continue;
     }
     endRun();
+    if (child.type === "link" && child.url) child.url = linkAddress(child.url, matchers);
     linkify(child, matchers, parked);
     children.push(child);
   }
@@ -999,4 +1029,11 @@ export function parseSessionReference(
   if (!/^[A-Za-z0-9_-]{6,64}$/.test(sessionId ?? "")) return null;
   if (messageId !== undefined && !/^[A-Za-z0-9_-]{1,128}$/.test(messageId)) return null;
   return { sessionId, messageId: messageId ?? null };
+}
+
+/** Split a space reference href into the space and the optional item. */
+export function parseSpaceReference(href: string): { spaceId: string; item: string | null } | null {
+  if (!href.startsWith(SPACE_REFERENCE_HREF_PREFIX)) return null;
+  const match = SPACE_ADDRESS.exec(`space:${href.slice(SPACE_REFERENCE_HREF_PREFIX.length)}`);
+  return match ? { spaceId: match[1], item: match[2]?.toLowerCase() ?? null } : null;
 }

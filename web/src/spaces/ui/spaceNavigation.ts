@@ -6,6 +6,7 @@ import { withBasePath } from "@/lib/basePath";
 import { getOmnigentTransformShareLink } from "@/lib/host";
 import { useNavigate } from "@/lib/routing";
 import { spaceBoardPath } from "@/spaces/host/spacePages";
+import { SPACE_ITEM_PARAM, parseSpaceItem } from "@/spaces/host/spaceItemLinks";
 import type { SpaceNavigate } from "@/spaces/host/spaceSession";
 
 /** Link state marking a space page opened from inside Omnigent. */
@@ -93,8 +94,12 @@ export function spaceTemplateLink(
   return transform ? transform(path) : `${window.location.origin}${withBasePath(path)}`;
 }
 
-export function spaceLink(spaceId: string, rebasePath: (path: string) => string): string {
-  const path = rebasePath(spaceBoardPath(spaceId));
+export function spaceLink(
+  spaceId: string,
+  rebasePath: (path: string) => string,
+  item?: string | null,
+): string {
+  const path = rebasePath(spaceBoardPath(spaceId, item));
   const transform = getOmnigentTransformShareLink();
   return transform ? transform(path) : `${window.location.origin}${withBasePath(path)}`;
 }
@@ -103,7 +108,7 @@ export function spaceLink(spaceId: string, rebasePath: (path: string) => string)
 const SPACE_LINK_SEGMENT = /\/space\/([^/?#]+)\/?(?:[?#]|$)/;
 
 // The app path of the space page `href` opens when `spaceLink` wrote it for this server, else
-// null: a link to a space on another server or workspace stays a link.
+// null: a link to a space on another server or workspace stays a link. It keeps the item the link names.
 export function sameServerSpacePath(
   href: string,
   rebasePath: (path: string) => string,
@@ -111,11 +116,17 @@ export function sameServerSpacePath(
   try {
     const link = new URL(href, window.location.href);
     if (link.protocol !== "http:" && link.protocol !== "https:") return null;
-    const segment =
-      SPACE_LINK_SEGMENT.exec(link.hash)?.[1] ?? SPACE_LINK_SEGMENT.exec(link.pathname)?.[1];
+    const hashSegment = SPACE_LINK_SEGMENT.exec(link.hash)?.[1];
+    const segment = hashSegment ?? SPACE_LINK_SEGMENT.exec(link.pathname)?.[1];
     if (!segment) return null;
     const spaceId = decodeURIComponent(segment);
-    const own = new URL(spaceLink(spaceId, rebasePath), window.location.href);
+    const linkQuery = hashSegment ? link.hash.split("?")[1] : link.search;
+    const written = new URLSearchParams(linkQuery).get(SPACE_ITEM_PARAM);
+    const item = parseSpaceItem(written);
+    const own = new URL(
+      spaceLink(spaceId, rebasePath, item === null ? null : written),
+      window.location.href,
+    );
     const trim = (part: string) => part.replace(/\/+$/, "");
     const query = (url: URL) => {
       const params = new URLSearchParams(url.search);
@@ -130,7 +141,7 @@ export function sameServerSpacePath(
     ) {
       return null;
     }
-    return spaceBoardPath(spaceId);
+    return spaceBoardPath(spaceId, item);
   } catch {
     return null;
   }

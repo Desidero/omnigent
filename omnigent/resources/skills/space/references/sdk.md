@@ -192,6 +192,7 @@ export interface OmnigentNavigation {
     options?: OmnigentCallOptions,
   ) => Promise<{ opened: true }>;
   openUrl: (url: string, options?: OmnigentCallOptions) => Promise<{ opened: true }>;
+  onOpenItem: (listener: (id: string) => void) => () => void;
 }
 ```
 ### Actions
@@ -496,6 +497,11 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   with **Open** and **Copy address** instead (in the Android app, for its own server's addresses, only **Copy address**), for the viewer to tap. In the phone and desktop apps, the address of a space on the
   same server (`https://<server>/space/<id>`) opens in the app, as `page` does. The call resolves in all these cases, so it doesn't tell the page whether the link opened; add no
   fallback of your own.
+- **Links to one record.** `https://<server>/space/<id>?item=<record id>`, or `[N7](space:<id>/n7)` in chat, opens the
+  space at that record. The page does the showing: `client.navigation.onOpenItem?.((id) => { ... })` calls the listener
+  with the record's ID, once for the link that opened the page and again for each link while it is open. The collection
+  is not named. The records may still be loading, so keep the ID and show the record once it is there; say so when it
+  does not exist. Without a listener the link just opens the space.
 - **Errors.** `error.code` is one of `SpaceWireErrorCode`: `CONFLICT`, `NOT_FOUND`, `PERMISSION_DENIED`,
   `INVALID_ARGUMENT`, `UNSUPPORTED`, `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `REVISION_CHANGED` and others. Treat an
   unknown code as a generic failure. `REVISION_CHANGED` means a new version was published: reload the page. Keep

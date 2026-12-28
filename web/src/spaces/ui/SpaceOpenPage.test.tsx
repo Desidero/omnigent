@@ -14,6 +14,7 @@ import {
   spaceOpensFullScreen,
   useSpaceRailRequest,
 } from "@/lib/spaceRailTabs";
+import { takeSpaceItem } from "@/spaces/host/spaceItemLinks";
 import { SpaceOpenPage } from "./SpaceOpenPage";
 import { sessionSpacesKey, spaceKey } from "./spaceQueries";
 import { renderWithSpaces, spaceFixture } from "./testUtils";
@@ -105,6 +106,29 @@ describe("a space's link", () => {
       expect.any(Function),
       expect.objectContaining({ fullScreen: true }),
     );
+  });
+
+  it("leaves the item its link names for the space's frame", async () => {
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    vi.mocked(openSpaceFullScreen).mockImplementation(async (_space, navigate) =>
+      navigate("/c/conv_7"),
+    );
+    renderWithSpaces(<SpaceOpenPage />, { path: "/space/board?item=N7", route: "/space/:spaceId" });
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7?space=board"),
+    );
+    expect(takeSpaceItem("board")).toBe("n7");
+  });
+
+  it("forgets the item when the viewer leaves before the space opens", async () => {
+    vi.mocked(getSpace).mockReturnValue(new Promise(() => {}));
+    const { unmount } = renderWithSpaces(<SpaceOpenPage />, {
+      path: "/space/board?item=n7",
+      route: "/space/:spaceId",
+    });
+    await screen.findByText("Opening space…");
+    unmount();
+    expect(takeSpaceItem("board")).toBeNull();
   });
 
   it("opens the space docked on a fresh tab when the viewer last viewed it docked, leaving the memory as it is", async () => {
