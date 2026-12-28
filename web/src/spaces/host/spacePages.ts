@@ -8,6 +8,7 @@
 
 import { SPACE_FULL_SCREEN_PARAM } from "@/lib/spaceRailTabs";
 import { SPACE_SKILL_INSTRUCTION } from "./spaceBuild";
+import { SPACE_ITEM_PARAM } from "./spaceItemLinks";
 
 /**
  * The viewer's prompt followed by a note that names the space and points to the space skill,
@@ -25,9 +26,10 @@ export function composeSpaceContextPrompt(
   ].join("\n");
 }
 
-/** A space's own page. New sessions started from it return under it. */
-export function spaceBoardPath(appId: string): string {
-  return `/space/${encodeURIComponent(appId)}`;
+/** A space's own page, at `item` when given. New sessions started from it return under it. */
+export function spaceBoardPath(appId: string, item?: string | null): string {
+  const path = `/space/${encodeURIComponent(appId)}`;
+  return item ? `${path}?${SPACE_ITEM_PARAM}=${encodeURIComponent(item)}` : path;
 }
 
 /**

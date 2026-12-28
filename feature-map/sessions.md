@@ -1078,6 +1078,9 @@ in `tests/server/routes/test_spaces_owner_cache.py` and
 `web/src/spaces/host/spacePushSocket.test.ts` drive each close code without a
 browser.
 
+- A link can name one record of a space: `/space/<id>?item=<record id>`, or `space:<id>/<record id>` in a chat
+  message. It opens the space at that record when the space's page supports it, in place when the space is
+  already on screen.
 - Factory Lead or role chat header → **View board** opens the project's board.
   It is icon-only on phones; ordinary chats do not show it.
 - For an opted-in Factory project on a ticket-capable server, open

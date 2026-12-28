@@ -209,6 +209,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       setHostHidden(data.hidden);
       return;
     }
+    if (data.kind === 'event' && data.event === 'navigation.openItem' && typeof data.item === 'string') {
+      openItem(data.item);
+      return;
+    }
     if (data.kind === 'event' && data.event === 'space.push' && typeof data.live === 'boolean') {
       setPushLive(data.live);
       return;
@@ -456,6 +460,18 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     }
     visibilityListeners.slice().forEach(function (listener) {
       try { listener(visible); } catch (error) { /* A failing listener can't stop the others. */ }
+    });
+  }
+  // The item a link named, kept until the page listens for it.
+  var itemListeners = [];
+  var waitingItem = null;
+  function openItem(item) {
+    if (itemListeners.length === 0) {
+      waitingItem = item;
+      return;
+    }
+    itemListeners.slice().forEach(function (listener) {
+      try { listener(item); } catch (error) { /* A failing listener can't stop the others. */ }
     });
   }
   function setHostHidden(hidden) {
@@ -2043,6 +2059,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     stopPendingInputChipObserverIfEmpty();
     pendingInputListeners = [];
     visibilityListeners = [];
+    itemListeners = [];
     Array.from(watches).forEach(function (watch) {
       watch.dispose();
     });
@@ -2361,6 +2378,26 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         },
         openUrl: function (url, options) {
           return call('navigation.v1.openUrl', { url: url }, options);
+        },
+        // Calls listener(id) for the item a link named: the one waiting, then each later one.
+        onOpenItem: function (listener) {
+          if (typeof listener !== 'function') {
+            throw new OmnigentError('INVALID_ARGUMENT', 'onOpenItem needs a listener function');
+          }
+          itemListeners.push(listener);
+          Promise.resolve().then(function () {
+            if (waitingItem !== null && itemListeners.length > 0) {
+              var item = waitingItem;
+              waitingItem = null;
+              openItem(item);
+            }
+          });
+          return function () {
+            var index = itemListeners.indexOf(listener);
+            if (index !== -1) {
+              itemListeners.splice(index, 1);
+            }
+          };
         },
       }),
       agent: Object.freeze({

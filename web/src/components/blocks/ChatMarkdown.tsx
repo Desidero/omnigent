@@ -69,6 +69,8 @@ import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
 import { IN_APP_SPACE_OPEN, sameServerSpacePath } from "@/spaces/ui/spaceNavigation";
 import { isPlainSpaceClick } from "@/spaces/ui/useOpenSpaceInPlace";
+import { openItemInShownSpace } from "@/spaces/host/spaceItemLinks";
+import { spaceReferenceTarget } from "@/spaces/ui/spaceReference";
 import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
 import {
   isPinned,
@@ -83,6 +85,7 @@ import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
 import {
   LinkRuleMatchersContext,
   SESSION_REFERENCE_HREF_PREFIX,
+  SPACE_REFERENCE_HREF_PREFIX,
   useLinkRulesKey,
   parseSessionReference,
   remarkLinkRules,
@@ -454,7 +457,8 @@ function ServerSpaceLink({
         onClick?.(event);
         if (isPlainSpaceClick(event)) {
           event.preventDefault();
-          navigate(path, { state: IN_APP_SPACE_OPEN });
+          // Beside the space already, a link to one of its items leaves this page as it is.
+          if (!openItemInShownSpace(path)) navigate(path, { state: IN_APP_SPACE_OPEN });
         } else if (props.target === "_blank" && props.href) {
           followLinkWithPopupFallback(event, props.href, conversationId);
         }
@@ -462,6 +466,19 @@ function ServerSpaceLink({
     >
       {children}
     </a>
+  );
+}
+
+/** A `space:<id>` or `space:<id>/<item>` reference: opens the space in the app, at the item. */
+function SpaceReferenceLink({ href, children }: { href: string; children: React.ReactNode }) {
+  const linkRulesActive = useContext(LinkRuleMatchersContext).length > 0;
+  const rebasePath = useRebasePath();
+  const target = spaceReferenceTarget(href, rebasePath);
+  if (!linkRulesActive || target === null) return children;
+  return (
+    <ServerSpaceLink {...target} conversationId={undefined}>
+      {children}
+    </ServerSpaceLink>
   );
 }
 
@@ -1180,6 +1197,9 @@ export function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<
 function MarkdownLinkContent(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
   const ticketReference = ticketReferenceFromHref(props.href);
   if (ticketReference) return <FactoryTicketLink reference={ticketReference} />;
+  if (props.href?.startsWith(SPACE_REFERENCE_HREF_PREFIX)) {
+    return <SpaceReferenceLink href={props.href}>{props.children}</SpaceReferenceLink>;
+  }
   const personName = trustedPersonMentionName(props);
   if (personName !== null) {
     const node = props.node as { properties?: Record<string, unknown> } | undefined;
