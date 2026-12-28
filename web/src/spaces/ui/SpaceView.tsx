@@ -7,19 +7,24 @@ import { InfoIcon, Loader2Icon, TriangleAlertIcon } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 import { CommentsPanel } from "@/shell/CommentsPanel";
 import type { Space, SpaceContent } from "@/spaces/api/spaceApi";
 import { endSpaceOpening } from "@/lib/spaceRailTabs";
 import { CachedSpaceFrame } from "@/spaces/host/CachedSpaceFrame";
 import {
+  discardShownSpaceFrames,
   markSpaceFramesRevisionChanged,
   markSpaceFramesUsed,
+  replaceShownSpaceFrames,
+  spaceViewerKey,
   unmarkSpaceFramesUsed,
   usedSpaceFrameContent,
 } from "@/spaces/host/spaceFrameCache";
 import type { SpaceFrame, SpaceFrameProps } from "@/spaces/host/SpaceFrame";
 import { openSpaceSession } from "@/spaces/host/spaceSession";
-import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
+import type { SpacePageStateReport } from "@/spaces/host/spaceBridge";
+import { SPACE_SDK_VERSION, type SpacePageState } from "@/spaces/sdk/spaceProtocol";
 import { SpaceBuildingState } from "./SpaceBuildingState";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
 import { SpaceCommentsButton } from "./SpaceToolbar";
@@ -52,8 +57,50 @@ function previousRevisionOfSameSpace(space: Space) {
  * project's Home keeps a frame of its own, so one that may read tickets shows nowhere else.
  */
 function spaceFrameKey(space: Space, content: SpaceContent, ticketsProjectId?: string): string {
-  const key = `${space.id}:${content.revision_id}:${space.viewer_id}:${permissionsKey(space)}`;
+  const key = `${space.id}:${content.revision_id}:${spaceViewerKey(space)}:${permissionsKey(space)}`;
   return ticketsProjectId === undefined ? key : `${key}:home:${ticketsProjectId}`;
+}
+
+/** How long the viewer may go on in an outdated page before a notice says a newer one waits. */
+const HAND_OVER_NOTICE_MS = 5_000;
+/** How long the newer page may take to start, and to take the older one's state up. */
+const HAND_OVER_START_MS = 20_000;
+const HAND_OVER_TAKE_MS = 5_000;
+
+/**
+ * What the viewer let a page read of their sessions or tickets can be in its state. In another
+ * person's space that permission is for one version, so the next one isn't given the state.
+ */
+function mayHandOver(space: Space, content: SpaceContent): boolean {
+  return (
+    space.owner_id === space.viewer_id ||
+    !content.capabilities.some((name) => name === "sessions.read" || name === "tickets.read")
+  );
+}
+
+interface HandOver {
+  content: SpaceContent;
+  ready: boolean;
+  state?: SpacePageState;
+}
+
+/** Says that the newer version waits for the viewer to pause, once that takes a while. */
+function WaitingVersionNotice() {
+  const [shown, setShown] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setShown(true), HAND_OVER_NOTICE_MS);
+    return () => clearTimeout(timer);
+  }, []);
+  if (!shown) return null;
+  return (
+    <div
+      role="status"
+      className="flex shrink-0 items-center gap-2 border-b border-border bg-muted/40 px-3 py-1.5 text-sm text-muted-foreground"
+    >
+      <InfoIcon className="size-3.5 shrink-0" />A newer version loads when you finish typing. What
+      you wrote stays.
+    </div>
+  );
 }
 
 function PublishedSpace({
@@ -125,6 +172,71 @@ function PublishedSpace({
     if (state.used) setUsedContent((current) => current ?? shownRef.current);
     if (state.revisionChanged) setRevisionChanged(true);
   }, []);
+  // A page that can hand over what the viewer has in it is replaced without asking them. The
+  // newer version starts out of sight beside it, takes its state up, and only then is shown:
+  // until that worked, the old page is there with everything in it.
+  const [handsOver, setHandsOver] = useState<string>();
+  const [gaveUpOn, setGaveUpOn] = useState<string>();
+  const canHandOver =
+    usedContent !== undefined &&
+    handsOver === usedContent.revision_id &&
+    mayHandOver(space, usedContent);
+  const newer = useQuery({
+    ...spaceContentQuery(space, revision),
+    enabled: canHandOver && revision !== usedContent.revision_id,
+  });
+  const newerContent =
+    canHandOver && newer.data && newer.data.revision_id !== usedContent.revision_id
+      ? newer.data
+      : undefined;
+  // Each names who the server saw as the viewer when it was read. Signed in as someone else since,
+  // in another tab, this app learns that only with its next read of the space.
+  const viewerChanged =
+    newerContent !== undefined &&
+    (newerContent.viewer_principal_id === undefined ||
+      newerContent.viewer_principal_id !== usedContent?.viewer_principal_id);
+  const newerFits =
+    newerContent === undefined ||
+    (!viewerChanged &&
+      newerContent.sdk_version === SPACE_SDK_VERSION &&
+      newerContent.revision_id !== gaveUpOn);
+  const loadsByItself = canHandOver && newerFits && !newer.isError;
+  const standbyContent = loadsByItself ? newerContent : undefined;
+  // The hand-over under way: whether the newer page is ready to take over, then what it was given.
+  const [handOver, setHandOver] = useState<HandOver>();
+  const handOverRef = useRef(handOver);
+  const updateHandOver = useCallback((next: HandOver | undefined) => {
+    handOverRef.current = next;
+    setHandOver(next);
+  }, []);
+  // The old page goes on, with the notice that offers to reload it.
+  const giveUpHandOver = useCallback(() => {
+    const current = handOverRef.current;
+    if (current === undefined) return;
+    discardShownSpaceFrames(spaceFrameKey(space, current.content, ticketsProjectId));
+    setGaveUpOn(current.content.revision_id);
+    updateHandOver(undefined);
+  }, [space, ticketsProjectId, updateHandOver]);
+  const giveUpRef = useRef(giveUpHandOver);
+  giveUpRef.current = giveUpHandOver;
+  const standbyKey =
+    standbyContent && usedContent
+      ? `${spaceFrameKey(space, usedContent, ticketsProjectId)}>${spaceFrameKey(space, standbyContent, ticketsProjectId)}`
+      : undefined;
+  const standbyContentRef = useRef(standbyContent);
+  standbyContentRef.current = standbyContent;
+  useLayoutEffect(() => {
+    const next = standbyContentRef.current;
+    updateHandOver(standbyKey && next ? { content: next, ready: false } : undefined);
+  }, [standbyKey, updateHandOver]);
+  // The wait for the viewer's pause has no limit; the newer page's own two steps do.
+  const step = handOver && (handOver.state ? "take" : handOver.ready ? undefined : "start");
+  useEffect(() => {
+    if (step === undefined) return undefined;
+    const limit = step === "start" ? HAND_OVER_START_MS : HAND_OVER_TAKE_MS;
+    const timer = setTimeout(() => giveUpRef.current(), limit);
+    return () => clearTimeout(timer);
+  }, [step, standbyKey]);
   const pageFrameRef = useRef<HTMLDivElement>(null);
   // What the frame shows: the content the viewer has used, or else the query's, which is the
   // previous version while a new one loads.
@@ -136,6 +248,54 @@ function PublishedSpace({
     // The kept frame carries it: this page's own note goes when the viewer leaves.
     markSpaceFramesUsed(spaceFrameKey(space, content.data, ticketsProjectId));
   }, [content.data, usedContent, space, ticketsProjectId]);
+  const onPageState = useCallback(
+    (report: SpacePageStateReport) => {
+      const shown = shownRef.current;
+      if (report.kind === "ready") {
+        setHandsOver(shown?.revision_id);
+        // Also one the viewer only scrolled, which nothing else tells: it is never just replaced.
+        if (shown && mayHandOver(space, shown)) markPageUsed();
+        return;
+      }
+      if (report.kind === "gone") {
+        giveUpHandOver();
+        setHandsOver(undefined);
+        return;
+      }
+      const current = handOverRef.current;
+      if (current === undefined || !current.ready) return;
+      if (report.kind === "failed") giveUpHandOver();
+      else if (report.kind === "state" && current.state === undefined)
+        updateHandOver({ ...current, state: report.state });
+    },
+    [giveUpHandOver, markPageUsed, space, updateHandOver],
+  );
+  const onStandbyState = useCallback(
+    (report: SpacePageStateReport) => {
+      const current = handOverRef.current;
+      const shown = shownRef.current;
+      if (current === undefined || shown === undefined) return;
+      if (report.kind === "ready") updateHandOver({ ...current, ready: true });
+      else if (report.kind === "failed" || report.kind === "gone") giveUpHandOver();
+      else if (report.kind === "restored" && current.state !== undefined) {
+        const key = spaceFrameKey(space, shown, ticketsProjectId);
+        // It holds what the viewer typed, so it counts as used too.
+        replaceShownSpaceFrames(key, spaceFrameKey(space, current.content, ticketsProjectId));
+        updateHandOver(undefined);
+        setUsedContent(current.content);
+        setHandsOver(current.content.revision_id);
+        setRevisionChanged(false);
+      }
+    },
+    [giveUpHandOver, space, ticketsProjectId, updateHandOver],
+  );
+  // Told by an answer before the space's next poll: learn which revision is out now.
+  const learnNewer =
+    (canHandOver && revisionChanged && revision === usedContent.revision_id) || viewerChanged;
+  useEffect(() => {
+    if (learnNewer) onReloadSpace();
+    // Once per notice: `onReloadSpace` changes with every render of some callers.
+  }, [learnNewer]); // eslint-disable-line react-hooks/exhaustive-deps
   // Focus moving into the sandboxed frame blurs this window and leaves the frame as the active
   // element; focus events don't cross into this document, so that is how the page is seen used.
   useEffect(() => {
@@ -169,6 +329,8 @@ function PublishedSpace({
       />
     );
   }
+  const outdated =
+    usedContent !== undefined && (revisionChanged || revision !== usedContent.revision_id);
   if (shownContent === undefined) {
     return (
       <div className="flex min-h-60 flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
@@ -220,7 +382,8 @@ function PublishedSpace({
           </Button>
         </div>
       )}
-      {usedContent !== undefined && (revisionChanged || revision !== usedContent.revision_id) && (
+      {outdated && loadsByItself && handOver?.ready && <WaitingVersionNotice />}
+      {outdated && !loadsByItself && (
         <div
           role="status"
           className="flex shrink-0 items-center gap-2 border-b border-border bg-muted/40 px-3 py-2 text-ui"
@@ -245,22 +408,48 @@ function PublishedSpace({
           </Button>
         </div>
       )}
-      <div ref={pageFrameRef} className="flex min-h-0 flex-1 flex-col">
-        <CachedSpaceFrame
-          // A change to the viewer's access starts the page again, with what it may do now.
-          cacheKey={spaceFrameKey(space, shownContent, ticketsProjectId)}
-          app={space}
-          content={shownContent}
-          onRevisionChanged={onRevisionChanged}
-          onRestored={onRestored}
-          sessionId={sessionId}
-          onAddComment={onAddComment}
-          commentsStacked={commentsStacked}
-          ticketsProject={ticketsProject}
-          ticketsViewerId={ticketsViewerId}
-          ticketsActive={ticketsActive}
-          hostedComposer={hostedComposer}
-        />
+      <div ref={pageFrameRef} className="relative flex min-h-0 flex-1 flex-col">
+        {[shownContent, standbyContent].map((version) => {
+          if (version === undefined) return null;
+          const standby = version !== shownContent;
+          const cacheKey = spaceFrameKey(space, version, ticketsProjectId);
+          return (
+            // Keyed by the frame, so the page that takes over stays mounted as it is shown.
+            <div
+              key={cacheKey}
+              ref={(element) => {
+                // Set here: React 18 does not know the attribute.
+                element?.toggleAttribute("inert", standby);
+              }}
+              data-testid={standby ? "space-frame-standby" : undefined}
+              aria-hidden={standby || undefined}
+              className={cn(
+                "flex min-h-0 flex-1 flex-col",
+                standby && "pointer-events-none invisible absolute inset-0 overflow-hidden",
+              )}
+            >
+              <CachedSpaceFrame
+                // A change to the viewer's access starts the page again, with what it may do now.
+                cacheKey={cacheKey}
+                app={space}
+                content={version}
+                onRevisionChanged={standby ? onReloadSpace : onRevisionChanged}
+                onRestored={standby ? undefined : onRestored}
+                standby={standby}
+                pageState={standby ? handOver?.state : undefined}
+                handOverTo={!standby && handOver?.ready ? handOver.content.revision_id : undefined}
+                onPageState={standby ? onStandbyState : onPageState}
+                sessionId={sessionId}
+                onAddComment={onAddComment}
+                commentsStacked={commentsStacked}
+                ticketsProject={ticketsProject}
+                ticketsViewerId={ticketsViewerId}
+                ticketsActive={ticketsActive}
+                hostedComposer={hostedComposer}
+              />
+            </div>
+          );
+        })}
       </div>
     </div>
   );
@@ -369,9 +558,9 @@ export function SpaceView({
           )}
           {space.published_revision ? (
             <PublishedSpace
-              // A new revision of this space keeps its state; another space, or the viewer's
-              // changed access, starts afresh.
-              key={`${space.id}:${permissionsKey(space)}`}
+              // A new revision of this space keeps its state; another space or viewer, or the
+              // viewer's changed access, starts afresh.
+              key={`${space.id}:${spaceViewerKey(space)}:${permissionsKey(space)}`}
               space={space}
               revision={space.published_revision}
               sessionId={sessionId}

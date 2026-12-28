@@ -264,6 +264,13 @@ export interface OmnigentWatch {
 ```ts
 export type OmnigentRequirement = "write" | "own-write" | "action";
 
+export interface OmnigentPage {
+  keepState: <T extends JsonValue>(keeper: {
+    save: () => T;
+    restore: (state: T) => void;
+  }) => void;
+}
+
 export interface OmnigentClient {
   readonly context: OmnigentClientContext;
   readonly capabilities: readonly SpaceCapability[];
@@ -275,6 +282,7 @@ export interface OmnigentClient {
   tickets: OmnigentTickets;
   sessions: OmnigentSessions;
   navigation: OmnigentNavigation;
+  page: OmnigentPage;
   agent: OmnigentAgent;
   ui: {
     readonly colorScheme: "light" | "dark";
@@ -511,6 +519,29 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   The viewer's sessions and tickets are no longer readable from it. A call on another collection fails with
   `REVISION_CHANGED`: keep what the viewer typed and say it was not saved. Never
   clear a field before its write succeeds.
+- **Loading a new version without losing anything.** Without this, the viewer has to press Reload, which clears what
+  they typed. Call it once as the page's script starts, before waiting for records (a page that hasn't called it 20 s
+  after it started counts as one that can't):
+
+  ```js
+  client.page?.keepState({
+    save: () => ({ tab, open, drafts: Object.fromEntries(drafts) }),
+    restore: (state) => { tab = state.tab ?? tab; open = state.open ?? null; for (const [id, text] of Object.entries(state.drafts ?? {})) drafts.set(id, text); render(); },
+  });
+  ```
+
+  The newer version starts out of sight beside this page. Once the viewer isn't typing, selecting or saving, and no
+  modal `<dialog>` is open, `save()` runs here, the newer page gets that JSON (at most about 60 KB) in `restore(state)`, and is shown. If it doesn't call
+  `keepState`, or `save` or `restore` throws, this page stays with everything in it, and the viewer is offered Reload.
+  - Both are synchronous. `save` can also run while a field still has text and the viewer is elsewhere in Omnigent, so
+    read the fields themselves (or keep `drafts` current on every `input`), not what a timer or `blur` stores later.
+    `save` must not change the page, which may go on after it. Timers of this page can still fire once, then end.
+  - The newer page runs before anyone sees it, and may be thrown away. Until it is shown, `client.ui.visible` is false,
+    it can read records, its writes, actions and links fail with `UNAVAILABLE`, and reads of sessions and tickets wait.
+  - Return all they would miss: the open item, the tab, filters, unsent text. The page's own scroll position comes back
+    by itself; that of a scrolling pane inside it doesn't.
+  - `state` can come from any older version: read each field with a fallback, and throw rather than drop text you can't
+    place. Records may not have loaded yet.
 
 ### Showing a write before it is saved
 

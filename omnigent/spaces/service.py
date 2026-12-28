@@ -2779,6 +2779,8 @@ class SpaceService:
                 "id": self._space_user_id(space, self.viewer.user_id),
                 "display_name": self._shown_name(),
             },
+            # For the web app, which keeps it from space code.
+            "viewer_principal_id": self.viewer.key,
         }
 
     # -- who space code sees ---------------------------------------------------
