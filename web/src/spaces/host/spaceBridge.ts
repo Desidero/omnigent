@@ -146,6 +146,11 @@ export interface StartSpaceBridgeOptions {
   watchCache?: { cache: SpaceWatchCache; context: SpaceWatchCacheContext };
   /** Called with a watch's collection and list limit when the frame first reads it. */
   onWatchRead?: (collection: string, limit: number) => void;
+  /**
+   * Told once, when the server first refuses a call because a newer revision changed what it
+   * uses. Later calls still go out: the viewer may be using the page, and only the server knows
+   * which of its collections stayed the same.
+   */
   onRevisionChanged?: () => void;
   /** Receives the wire code of a data call the server refused or failed (not a revision change). */
   onRpcFailed?: (code: string) => void;
@@ -200,6 +205,12 @@ export interface SpaceBridge {
    * the frame makes is refused: a parked space reads and writes nothing.
    */
   setParked: (parked: boolean) => void;
+  /**
+   * A newer revision is published. The server judges the frame's record calls and actions by it,
+   * but the host answers for the viewer's sessions and tickets, which that revision may no longer
+   * ask for: the frame gets no more of those.
+   */
+  setSuperseded: () => void;
   /**
    * Whether the viewer's decision on letting the space see their sessions is open. While it is,
    * the deadlines of `sessions.v1.*` calls wait for it; the frame is told so it holds its own.
@@ -914,6 +925,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
   let violations = 0;
   let closed = false;
   let revisionChanged = false;
+  let superseded = false;
   // Whether the frame asked to be told of pending input changes, and what it was last told.
   let pendingInputSubscribed = false;
   let pendingInputSent = "";
@@ -1305,18 +1317,18 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
       fail(message.id, { code: "UNAVAILABLE", message: "This space is not on screen." });
       return;
     }
-    if (revisionChanged) {
-      fail(message.id, {
-        code: "REVISION_CHANGED",
-        message: "A newer revision of this app was published.",
-      });
-      return;
-    }
     const required = SPACE_METHOD_CAPABILITY[message.method];
     if (required !== null && !granted.has(required)) {
       fail(message.id, {
         code: "UNSUPPORTED",
         message: `This app revision does not have the ${required} capability.`,
+      });
+      return;
+    }
+    if (superseded && (required === "sessions.read" || required === "tickets.read")) {
+      fail(message.id, {
+        code: "REVISION_CHANGED",
+        message: "A newer version of this space was published. Reload it to see this again.",
       });
       return;
     }
@@ -1351,7 +1363,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
       });
     },
     setPendingInput: (items, answeredSessionIds = []) => {
-      if (closed || !pendingInputSubscribed) return;
+      if (closed || superseded || !pendingInputSubscribed) return;
       const key = pendingInputKey(items, answeredSessionIds);
       if (key === pendingInputSent) return;
       pendingInputSent = key;
@@ -1407,6 +1419,9 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         event: "navigation.openItem",
         item,
       });
+    },
+    setSuperseded: () => {
+      superseded = true;
     },
     setParked: (parked) => {
       if (closed) return;

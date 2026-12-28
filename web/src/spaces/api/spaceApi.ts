@@ -965,14 +965,22 @@ export async function callSpaceRpc(
   appId: string,
   rpc: SpaceRpcRequest,
   signal?: AbortSignal,
+  onNewerRevision?: () => void,
 ): Promise<unknown> {
   const body = await spaceRequest(appPath(appId, "/rpc"), {
     method: "POST",
     body: JSON.stringify(rpc),
     signal,
+  }).catch((error: unknown) => {
+    // Failed for a reason of its own, and a newer revision is published as well.
+    if (error instanceof SpaceApiError && isRecord(error.details) && error.details.newer_revision)
+      onNewerRevision?.();
+    throw error;
   });
   // An RPC answer names the owner of the space it was sent to, and no other space.
   if (isRecord(body)) noteRoutingKey(appId, body.routing_key);
+  // Answered, though a newer revision than the one that asked is published.
+  if (isRecord(body) && typeof body.published_revision === "string") onNewerRevision?.();
   return isRecord(body) ? body.result : undefined;
 }
 
