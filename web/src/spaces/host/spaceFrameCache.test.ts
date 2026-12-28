@@ -9,6 +9,7 @@ import {
   markSpaceFramesUsed,
   mountSpaceFrameParking,
   noteSpaceFrameStarted,
+  replaceShownSpaceFrames,
   resetSpaceFrameCache,
   showSpaceFrame,
   spaceFrameCacheReady,
@@ -70,6 +71,29 @@ describe("the space frame cache", () => {
     // Any other move reloads the frame, so nothing is kept there.
     expect(spaceFrameCacheReady()).toBe(false);
     stop();
+  });
+
+  it("keeps the page that took over, whatever its place still says, and not the one it replaced", () => {
+    const [oldPlace, place] = [slot(), slot()];
+    const older = showStarted("a:rev-1", oldPlace, propsFor("a"));
+    const standby = { ...propsFor("a"), standby: true };
+    const newer = showStarted("a:rev-2", place, standby);
+    replaceShownSpaceFrames("a:rev-1", "a:rev-2");
+    updateSpaceFrame(newer.id, { ...standby });
+    // The viewer leaves before the place could show it.
+    hideSpaceFrame(older.id);
+    hideSpaceFrame(newer.id);
+    expect(cachedSpaceFrames().map(({ key, used }) => [key, used])).toEqual([["a:rev-2", true]]);
+  });
+
+  it("keeps no page that was not shown yet, so it pushes out none with the viewer's input", () => {
+    for (const key of ["a", "b", "c"]) {
+      const place = slot();
+      hideSpaceFrame(showStarted(key, place, propsFor(key)).id);
+    }
+    const place = slot();
+    hideSpaceFrame(showStarted("d:rev-2", place, { ...propsFor("d"), standby: true }).id);
+    expect(cachedSpaceFrames().map(({ key }) => key)).toEqual(["a", "b", "c"]);
   });
 
   it("keeps a hidden frame at its size and hands the same one to the next place that asks", () => {

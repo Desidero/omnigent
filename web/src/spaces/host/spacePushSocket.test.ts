@@ -226,6 +226,26 @@ describe("SpacePushHub", () => {
     });
   });
 
+  it("asks for what the frames still there watch, not for what a frame that left did", () => {
+    const join = (revisionId: string) =>
+      hub.subscribe("app-1", { revisionId, hidden: false }, listenerLog().listener);
+    const older = join("r1");
+    lastSocket().open();
+    older?.watchCollection("cards", 50);
+    const newer = join("r2");
+    newer?.watchCollection("cards", 20);
+    older?.release();
+    newer?.watchCollection("notes", 20);
+    expect(lastSocket().subscribes().at(-1)).toEqual({
+      type: "subscribe",
+      revision_id: "r2",
+      collections: [
+        { name: "cards", limit: 20 },
+        { name: "notes", limit: 20 },
+      ],
+    });
+  });
+
   it("brings a parked space back for a visible frame that joins it", async () => {
     const hidden = hub.subscribe(
       "app-1",

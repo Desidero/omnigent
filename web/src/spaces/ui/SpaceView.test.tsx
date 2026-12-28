@@ -33,9 +33,12 @@ vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   createSpaceComment: vi.fn(),
 }));
 let frameProps: SpaceFrameProps | null = null;
+/** The props each revision's page got last, for a test with an old and a new page at once. */
+const pages = new Map<string, SpaceFrameProps>();
 vi.mock("@/spaces/host/SpaceFrame", () => ({
   SpaceFrame: (props: SpaceFrameProps) => {
     frameProps = props;
+    pages.set(props.content.revision_id, props);
     // Its page connects as it mounts, from when the frame cache keeps it.
     const { onStarted } = props;
     useEffect(() => onStarted?.(), [onStarted]);
@@ -78,6 +81,7 @@ function renderView(space = BOARD, onReloadSpace = vi.fn()) {
 
 beforeEach(() => {
   frameProps = null;
+  pages.clear();
   vi.mocked(getSpaceContent).mockResolvedValue({
     revision_id: "rev-1",
     html: "<p>board</p>",
@@ -289,6 +293,8 @@ describe("a space whose frame is kept when the viewer leaves", () => {
       },
     },
     { change: "identity", after: { ...BOARD, viewer_id: "someone-else@example.com" } },
+    // The same login, given to a new account.
+    { change: "account", after: { ...BOARD, viewer_principal_id: "principal-2" } },
   ])(
     "starts the page again, not the kept one, when the viewer's $change changed meanwhile",
     async ({ after }) => {
@@ -372,6 +378,211 @@ describe("a space beside a session", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Reload" }));
     expect(onReload).toHaveBeenCalledTimes(1);
+  });
+
+  describe("when a newer version is published and the page can hand over", () => {
+    const STATE = { value: { words: "half written" }, scrollX: 0, scrollY: 300 };
+    const publish = (
+      revision: string,
+      changes: Partial<Awaited<ReturnType<typeof getSpaceContent>>> = {},
+    ) =>
+      vi.mocked(getSpaceContent).mockResolvedValue({
+        revision_id: revision,
+        html: `<p>${revision}</p>`,
+        sdk_version: SPACE_SDK_VERSION,
+        capabilities: ["data.read"],
+        viewer_principal_id: "alice",
+        ...changes,
+      });
+    const view = (space: Space) => (
+      <SpaceView
+        space={space}
+        onReloadSpace={vi.fn()}
+        toolbarTarget={null}
+        renderToolbar={(commentsButton) => commentsButton}
+      />
+    );
+    const says = (
+      revision: string,
+      report: Parameters<NonNullable<SpaceFrameProps["onPageState"]>>[0],
+    ) => act(() => pages.get(revision)?.onPageState?.(report));
+    /** Shows rev-1, whose page can hand over, then has rev-2 published. */
+    const opened = async (space: Space = BOARD) => {
+      publish("rev-1", { capabilities: space === BOARD ? ["data.read"] : ["sessions.read"] });
+      const rendered = renderWithSpaces(view(space));
+      await screen.findByText("rev-1", { exact: false });
+      says("rev-1", { kind: "ready" });
+      publish("rev-2");
+      rendered.rerender(view({ ...space, published_revision: "rev-2" }));
+      return rendered;
+    };
+    const standby = () => screen.queryByTestId("space-frame-standby");
+    const keepsOldPage = () => {
+      expect(standby()).toBeNull();
+      expect(screen.getByTestId("space-frame")).toHaveTextContent("rev-1");
+      expect(pages.get("rev-1")?.handOverTo).toBeUndefined();
+      expect(screen.getByRole("button", { name: "Reload" })).toBeVisible();
+    };
+
+    it("shows the newer page once it took up what the viewer has in the old one", async () => {
+      const { rerender } = await opened();
+      await waitFor(() => expect(standby()).toHaveTextContent("rev-2"));
+      // Only a page that says it can take the state gets it, so the old one isn't asked yet.
+      expect(pages.get("rev-1")?.handOverTo).toBeUndefined();
+      says("rev-2", { kind: "ready" });
+      expect(pages.get("rev-1")?.handOverTo).toBe("rev-2");
+      expect(screen.queryByText(/New version available/)).toBeNull();
+
+      says("rev-1", { kind: "state", state: STATE });
+      expect(pages.get("rev-2")?.pageState).toEqual(STATE);
+      expect(screen.getAllByTestId("space-frame")).toHaveLength(2);
+      const newPage = standby()?.querySelector("input");
+      says("rev-2", { kind: "restored" });
+      expect(standby()).toBeNull();
+      expect(screen.getByTestId("space-frame")).toHaveTextContent("rev-2");
+      expect(screen.getByLabelText("Frame input")).toBe(newPage);
+      // Handed over once: nothing is left for a later page to get again.
+      expect(pages.get("rev-2")?.pageState).toBeUndefined();
+
+      // It holds what the viewer typed, and hands that over to the next version in turn.
+      publish("rev-3");
+      rerender(view({ ...BOARD, published_revision: "rev-3" }));
+      await waitFor(() => expect(standby()).toHaveTextContent("rev-3"));
+      expect(pages.get("rev-3")?.pageState).toBeUndefined();
+    });
+
+    it.each([
+      { problem: "can't take the state up", given: true, failing: "rev-2" },
+      { problem: "can't be given one", given: false, failing: "rev-1" },
+    ])("keeps the old page, going on, when the newer one $problem", async ({ given, failing }) => {
+      await opened();
+      await waitFor(() => expect(standby()).not.toBeNull());
+      says("rev-2", { kind: "ready" });
+      if (given) says("rev-1", { kind: "state", state: STATE });
+      says(failing, { kind: "failed" });
+      keepsOldPage();
+      // Too late: the viewer went on typing in the old page.
+      says("rev-2", { kind: "restored" });
+      keepsOldPage();
+    });
+
+    it("offers the reload for a page that can't hand over anymore", async () => {
+      const { rerender } = await opened();
+      await waitFor(() => expect(standby()).not.toBeNull());
+      says("rev-2", { kind: "ready" });
+      says("rev-1", { kind: "state", state: STATE });
+      says("rev-1", { kind: "gone" });
+      says("rev-2", { kind: "restored" });
+      keepsOldPage();
+      publish("rev-3");
+      rerender(view({ ...BOARD, published_revision: "rev-3" }));
+      await act(async () => {});
+      keepsOldPage();
+    });
+
+    it("keeps the old page when the newer one never says it can take over", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        await opened();
+        await waitFor(() => expect(standby()).not.toBeNull());
+        await act(() => vi.advanceTimersByTimeAsync(20_000));
+        keepsOldPage();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps the old page when the newer version can't be loaded", async () => {
+      publish("rev-1");
+      const { rerender } = renderWithSpaces(view(BOARD));
+      await screen.findByText("rev-1", { exact: false });
+      says("rev-1", { kind: "ready" });
+      vi.mocked(getSpaceContent).mockRejectedValue(new Error("offline"));
+      rerender(view({ ...BOARD, published_revision: "rev-2" }));
+      await screen.findByRole("button", { name: "Reload" });
+      keepsOldPage();
+    });
+
+    it("starts over with the version published meanwhile", async () => {
+      const { rerender } = await opened();
+      await waitFor(() => expect(standby()).not.toBeNull());
+      says("rev-2", { kind: "ready" });
+      publish("rev-3");
+      rerender(view({ ...BOARD, published_revision: "rev-3" }));
+      await waitFor(() => expect(standby()).toHaveTextContent("rev-3"));
+      expect(pages.get("rev-1")?.handOverTo).toBeUndefined();
+      says("rev-3", { kind: "ready" });
+      expect(pages.get("rev-1")?.handOverTo).toBe("rev-3");
+    });
+
+    it("gives nothing to another viewer's page", async () => {
+      const { rerender } = await opened();
+      await waitFor(() => expect(standby()).not.toBeNull());
+      says("rev-2", { kind: "ready" });
+      says("rev-1", { kind: "state", state: STATE });
+      pages.clear();
+      rerender(view({ ...BOARD, published_revision: "rev-2", viewer_id: "bob" }));
+      await waitFor(() => expect(pages.get("rev-2")).toBeDefined());
+      expect(pages.get("rev-2")?.pageState).toBeUndefined();
+      expect(standby()).toBeNull();
+    });
+
+    it("gives nothing to a version read as someone else, before the app knows of the sign-in", async () => {
+      const { rerender } = await opened();
+      publish("rev-3", { viewer_principal_id: "bob" });
+      rerender(view({ ...BOARD, published_revision: "rev-3" }));
+      await screen.findByRole("button", { name: "Reload" });
+      keepsOldPage();
+    });
+
+    it("asks first in another person's space whose page could read the viewer's sessions", async () => {
+      const theirs = { ...BOARD, owner_id: "someone-else" };
+      publish("rev-1", { capabilities: ["sessions.read"] });
+      const { rerender } = renderWithSpaces(view(theirs));
+      await screen.findByText("rev-1", { exact: false });
+      says("rev-1", { kind: "ready" });
+      await useFrame();
+      publish("rev-2");
+      rerender(view({ ...theirs, published_revision: "rev-2" }));
+      await screen.findByRole("button", { name: "Reload" });
+      keepsOldPage();
+    });
+
+    it("just updates such a page while the viewer has not used it", async () => {
+      await opened({ ...BOARD, owner_id: "someone-else" });
+      await screen.findByText("rev-2", { exact: false });
+      expect(screen.queryByRole("button", { name: "Reload" })).toBeNull();
+    });
+
+    it("keeps the old page for a viewer who leaves before the newer one took over", async () => {
+      const uninstall = installMoveBefore();
+      try {
+        publish("rev-1");
+        const place = (space: Space | null) => (
+          <>
+            <SpaceFrameCacheHost />
+            {space && view(space)}
+          </>
+        );
+        const { rerender } = renderWithSpaces(place(BOARD));
+        const field = await screen.findByLabelText("Frame input");
+        says("rev-1", { kind: "ready" });
+        const newer = { ...BOARD, published_revision: "rev-2" };
+        publish("rev-2");
+        rerender(place(newer));
+        await waitFor(() => expect(standby()).not.toBeNull());
+        says("rev-2", { kind: "ready" });
+        says("rev-1", { kind: "state", state: STATE });
+        rerender(place(null));
+        expect(pages.get("rev-1")?.handOverTo).toBeUndefined();
+        rerender(place(newer));
+        const shown = document.querySelector('[data-space-frame-slot=""]');
+        await waitFor(() => expect(shown?.contains(field)).toBe(true));
+      } finally {
+        resetSpaceFrameCache();
+        uninstall();
+      }
+    });
   });
 
   it("keeps the page the viewer is using, with its notice, when a refresh of it fails", async () => {

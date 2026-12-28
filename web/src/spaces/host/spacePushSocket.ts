@@ -172,6 +172,8 @@ export interface SpacePushHubOptions {
 interface Subscriber {
   readonly listener: SpacePushSubscriber;
   hidden: boolean;
+  /** The collections this frame watches, with their list limits. */
+  readonly collections: Map<string, number>;
 }
 
 interface Channel {
@@ -179,8 +181,6 @@ interface Channel {
   routingKey: string;
   revisionId: string;
   readonly subscribers: Set<Subscriber>;
-  /** The collections the frames watch, with their list limits, in the order they joined. */
-  readonly collections: Map<string, number>;
   socket: SpacePushSocket | null;
   /** Whether the open socket has sent its subscribe, so a new watch can send an updated one. */
   subscribed: boolean;
@@ -238,7 +238,6 @@ export class SpacePushHub {
         routingKey,
         revisionId: options.revisionId,
         subscribers: new Set(),
-        collections: new Map(),
         socket: null,
         subscribed: false,
         openedAt: null,
@@ -258,7 +257,7 @@ export class SpacePushHub {
       this.rekey(channel, routingKey);
     }
     const current = channel;
-    const subscriber: Subscriber = { listener, hidden: options.hidden };
+    const subscriber: Subscriber = { listener, hidden: options.hidden, collections: new Map() };
     current.subscribers.add(subscriber);
     // A new revision asks the open socket for a fresh subscribe, so the server knows the revision.
     const revisionChanged = current.revisionId !== options.revisionId;
@@ -282,11 +281,13 @@ export class SpacePushHub {
     return {
       watchCollection: (collection, limit) => {
         // The stream covers the largest limit any watch asks for, so a smaller watch never resubscribes.
-        const known = current.collections.get(collection);
-        if (!current.subscribers.has(subscriber) || (known !== undefined && known >= limit)) {
-          return;
-        }
-        current.collections.set(collection, limit);
+        if (!current.subscribers.has(subscriber)) return;
+        const known = this.collectionsOf(current).get(collection);
+        subscriber.collections.set(
+          collection,
+          Math.max(limit, subscriber.collections.get(collection) ?? 0),
+        );
+        if (known !== undefined && known >= limit) return;
         // An open socket takes the new set as a fresh subscribe; an unopened one sends it on open.
         if (current.socket !== null && current.subscribed) {
           current.socket.send(this.subscribeMessage(current));
@@ -318,8 +319,22 @@ export class SpacePushHub {
     };
   }
 
+  /** What the frames there are now watch: one that left no longer counts toward the limit. */
+  private collectionsOf(channel: Channel): Map<string, number> {
+    const collections = new Map<string, number>();
+    for (const subscriber of channel.subscribers) {
+      for (const [name, limit] of subscriber.collections) {
+        collections.set(name, Math.max(limit, collections.get(name) ?? 0));
+      }
+    }
+    return collections;
+  }
+
   private subscribeMessage(channel: Channel): string {
-    const collections = Array.from(channel.collections, ([name, limit]) => ({ name, limit }));
+    const collections = Array.from(this.collectionsOf(channel), ([name, limit]) => ({
+      name,
+      limit,
+    }));
     return JSON.stringify({
       type: "subscribe",
       revision_id: channel.revisionId,

@@ -69,6 +69,8 @@ export interface SpaceContent {
    * (never a login or email). Older servers omit it.
    */
   viewer?: { id: string; display_name: string | null };
+  /** The viewer's account, as `Space` names it: `viewer.id` is the same for a login used again. */
+  viewer_principal_id?: string;
   /** Collections where each viewer keeps their own records; older servers omit it. */
   collection_scopes?: Record<string, "viewer">;
   /** The automation the space suggests, which its menu's Create automation starts from. */
@@ -361,6 +363,9 @@ function parseContent(value: unknown): SpaceContent {
             display_name: typeof viewer.display_name === "string" ? viewer.display_name : null,
           },
         }
+      : {}),
+    ...(typeof value.viewer_principal_id === "string"
+      ? { viewer_principal_id: value.viewer_principal_id }
       : {}),
     ...(isRecord(value.collection_scopes)
       ? {

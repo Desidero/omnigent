@@ -52,7 +52,11 @@ import {
   spaceWatchCache,
   type SpaceWatchCacheContext,
 } from "./spaceWatchCache";
-import { resetSpaceComposerDock, useSpaceComposerDock } from "@/lib/spaceComposerDock";
+import {
+  openSpaceComposerDock,
+  resetSpaceComposerDock,
+  useSpaceComposerDock,
+} from "@/lib/spaceComposerDock";
 import { useSpaceComposerQuotes, type SpaceComposerQuote } from "@/lib/spaceComposerQuotes";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Conversation } from "@/hooks/useConversations";
@@ -562,44 +566,166 @@ describe("SpaceFrame", () => {
       },
       expected: { ok: false, error: expect.objectContaining({ code: "PERMISSION_DENIED" }) },
     },
-  ])("tells the page around it once that a newer revision is out, when its calls $outcome", async ({
-    status,
-    answer,
-    expected,
-  }) => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(
-        async () =>
-          new Response(JSON.stringify(answer), {
-            status,
-            headers: { "Content-Type": "application/json" },
-          }),
-      ),
-    );
-    const onRevisionChanged = vi.fn();
-    const view = render(
+  ])(
+    "tells the page around it once that a newer revision is out, when its calls $outcome",
+    async ({ status, answer, expected }) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(JSON.stringify(answer), {
+              status,
+              headers: { "Content-Type": "application/json" },
+            }),
+        ),
+      );
+      const onRevisionChanged = vi.fn();
+      const view = render(
+        <MemoryRouter>
+          <SpaceFrame app={APP} content={CONTENT} onRevisionChanged={onRevisionChanged} />
+        </MemoryRouter>,
+      );
+      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+      const frameWindow = frame.contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+      const port = FakeMessageChannel.created.at(-1)?.port1 as FakeMessageChannel["port1"];
+      const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+      for (const id of ["r1", "r2"]) {
+        const params = { collection: "cards", id: "c1" };
+        const data = {
+          v: 1,
+          kind: "request",
+          id,
+          method: "data.v1.get",
+          params,
+          deadlineMs: 5_000,
+        };
+        act(() => onMessage(new MessageEvent("message", { data })));
+        await waitFor(() =>
+          expect(port.postMessage.mock.calls.map(([message]) => message)).toContainEqual(
+            expect.objectContaining({ kind: "response", id, ...expected }),
+          ),
+        );
+      }
+      expect(onRevisionChanged).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("asks its page for what the viewer has in it, calls that off, and gives it another page's", async () => {
+    const onPageState = vi.fn();
+    const frameWith = (props: Partial<Parameters<typeof SpaceFrame>[0]>) => (
       <MemoryRouter>
-        <SpaceFrame app={APP} content={CONTENT} onRevisionChanged={onRevisionChanged} />
-      </MemoryRouter>,
+        <SpaceFrame
+          app={APP}
+          content={CONTENT}
+          onRevisionChanged={vi.fn()}
+          onPageState={onPageState}
+          {...props}
+        />
+      </MemoryRouter>
     );
+    const view = render(frameWith({ handOverTo: "rev-2" }));
     const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
     const frameWindow = frame.contentWindow as Window;
     vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
     greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
     const port = FakeMessageChannel.created.at(-1)?.port1 as FakeMessageChannel["port1"];
     const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
-    for (const id of ["r1", "r2"]) {
-      const params = { collection: "cards", id: "c1" };
-      const data = { v: 1, kind: "request", id, method: "data.v1.get", params, deadlineMs: 5_000 };
-      act(() => onMessage(new MessageEvent("message", { data })));
-      await waitFor(() =>
-        expect(port.postMessage.mock.calls.map(([message]) => message)).toContainEqual(
-          expect.objectContaining({ kind: "response", id, ...expected }),
-        ),
+    const says = (id: string, params: Record<string, unknown>) => {
+      const data = { v: 1, kind: "request", id, method: "ui.v1.pageState", params };
+      act(() => onMessage(new MessageEvent("message", { data: { ...data, deadlineMs: 5_000 } })));
+    };
+    const told = () =>
+      port.postMessage.mock.calls
+        .map(([message]) => message as Record<string, unknown>)
+        .filter(({ event }) => event === "ui.handOver" || event === "ui.takeOver");
+    // Not before the page said that it can.
+    expect(told()).toEqual([]);
+    says("r1", {});
+    expect(onPageState).toHaveBeenLastCalledWith({ kind: "ready" });
+    expect(told()).toEqual([{ v: 1, kind: "event", event: "ui.handOver", attempt: 1 }]);
+    const state = { value: { words: "half written" }, scrollX: 0, scrollY: 12 };
+    says("r2", { state, attempt: 1 });
+    expect(onPageState).toHaveBeenLastCalledWith({ kind: "state", state });
+
+    view.rerender(frameWith({ handOverTo: undefined }));
+    expect(told().at(-1)).toEqual({ v: 1, kind: "event", event: "ui.handOver", cancelled: true });
+    // What they type in Omnigent's own form over the page would go with it: the page stays.
+    act(() => openSpaceComposerDock("s1", APP.id, null));
+    expect(onPageState).toHaveBeenLastCalledWith({ kind: "state", state });
+    const before = told().length;
+    view.rerender(frameWith({ handOverTo: "rev-3" }));
+    expect(told()).toHaveLength(before);
+    act(() => resetSpaceComposerDock());
+    expect(told().at(-1)).toEqual({ v: 1, kind: "event", event: "ui.handOver", attempt: 2 });
+    // One sent before that call-off is from before what they typed since.
+    onPageState.mockClear();
+    says("late", { state, attempt: 1 });
+    expect(onPageState).not.toHaveBeenCalled();
+    // An item opened before the state came calls that off, so the state that counts has it.
+    const items = () =>
+      port.postMessage.mock.calls.filter(
+        ([message]) => (message as { event?: string }).event === "navigation.openItem",
+      ).length;
+    requestSpaceItem(APP.id, "n6");
+    await waitFor(() => expect(items()).toBe(1));
+    expect(
+      port.postMessage.mock.calls.slice(-3).map(([message]) => message as Record<string, unknown>),
+    ).toEqual([
+      expect.objectContaining({ event: "ui.handOver", cancelled: true }),
+      expect.objectContaining({ event: "navigation.openItem", item: "n6" }),
+      expect.objectContaining({ event: "ui.handOver", attempt: 3 }),
+    ]);
+    says("missed", { state, attempt: 2 });
+    expect(onPageState).not.toHaveBeenCalled();
+    // One asked for after it waits for whichever page stays.
+    says("r4", { state, attempt: 3 });
+    expect(openItemInShownSpace(`/space/${APP.id}?item=n7`)).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(items()).toBe(1);
+    // Opened once the newer page already has the state, a form ends the switch.
+    act(() => openSpaceComposerDock("s1", APP.id, null));
+    expect(onPageState).toHaveBeenLastCalledWith({ kind: "failed" });
+    expect(told().at(-1)).toEqual({ v: 1, kind: "event", event: "ui.handOver", cancelled: true });
+    await waitFor(() => expect(items()).toBe(2));
+    act(() => resetSpaceComposerDock());
+    view.rerender(frameWith({ pageState: state }));
+    expect(told().at(-1)).toEqual({ v: 1, kind: "event", event: "ui.takeOver", state });
+    says("r3", { restored: true });
+    expect(onPageState).toHaveBeenLastCalledWith({ kind: "restored" });
+  });
+
+  it("counts a page that took over as shown only once its place is on screen", () => {
+    const frameWith = (props: Partial<Parameters<typeof SpaceFrame>[0]>) => (
+      <MemoryRouter>
+        <SpaceFrame app={APP} content={CONTENT} onRevisionChanged={vi.fn()} {...props} />
+      </MemoryRouter>
+    );
+    const view = render(frameWith({ standby: true, ticketsActive: true }));
+    const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+    const frameWindow = frame.contentWindow as Window;
+    vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+    greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+    const port = FakeMessageChannel.created.at(-1)?.port1 as FakeMessageChannel["port1"];
+    const shown = () =>
+      port.postMessage.mock.calls.filter(
+        ([message]) => (message as { event?: string }).event === "ui.shown",
       );
-    }
-    expect(onRevisionChanged).toHaveBeenCalledTimes(1);
+    // The viewer went to another tab of the project before the page took over.
+    view.rerender(frameWith({ standby: true, ticketsActive: false }));
+    view.rerender(frameWith({ standby: false, ticketsActive: false }));
+    expect(shown()).toHaveLength(0);
+    // Nor while the browser's tab is in the background.
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    view.rerender(frameWith({ standby: false, ticketsActive: true }));
+    expect(shown()).toHaveLength(0);
+    visibility.mockRestore();
+    act(() => void document.dispatchEvent(new Event("visibilitychange")));
+    expect(shown()).toHaveLength(1);
+    view.rerender(frameWith({ standby: false, ticketsActive: false }));
+    view.rerender(frameWith({ standby: false, ticketsActive: true }));
+    expect(shown()).toHaveLength(1);
   });
 
   describe("watch cache hand-off", () => {

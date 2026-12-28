@@ -1467,6 +1467,70 @@ describe("startSpaceBridge", () => {
     expect(callRpc).toHaveBeenCalledTimes(1);
   });
 
+  it("lets a page not shown yet read records, and nothing else until it is shown", async () => {
+    const callRpc = vi.fn<CallRpc>().mockResolvedValue({ items: [], next_cursor: null });
+    const listSessions = vi.fn(() => new Promise<never>(() => undefined));
+    const context = {
+      ...CONTEXT,
+      capabilities: ["data.read" as const, "data.write" as const, "sessions.read" as const],
+    };
+    const { port, bridge } = start({ context, callRpc, listSessions, standby: true });
+
+    port.fromFrame(request("r1", "data.v1.list", { collection: "cards" }));
+    await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
+    // The page may be thrown away and loaded again: what it writes on load would be there twice.
+    port.fromFrame(
+      request("w1", "data.v1.create", { collection: "cards", value: {}, operationId: "op-w1" }),
+    );
+    port.fromFrame(request("n1", "navigation.v1.newSession", {}));
+    port.fromFrame(request("s1", "sessions.v1.list", {}));
+    for (const id of ["w1", "n1", "s1"]) {
+      expect(port.responseFor(id)).toMatchObject({ ok: false, error: { code: "UNAVAILABLE" } });
+    }
+    expect(callRpc).toHaveBeenCalledTimes(1);
+    expect(listSessions).not.toHaveBeenCalled();
+
+    bridge.endStandby();
+    expect(port.posted).toContainEqual({ v: 1, kind: "event", event: "ui.shown" });
+    port.fromFrame(request("s2", "sessions.v1.list", {}));
+    await waitFor(() => expect(listSessions).toHaveBeenCalledTimes(1));
+    port.fromFrame(
+      request("w2", "data.v1.create", { collection: "cards", value: {}, operationId: "op-w2" }),
+    );
+    await waitFor(() => expect(callRpc).toHaveBeenCalledTimes(2));
+  });
+
+  it("hears from a parked page that it can't hand over anymore", async () => {
+    const onPageState = vi.fn();
+    const { port, bridge } = start({ onPageState });
+    bridge.setParked(true);
+    port.fromFrame(request("p1", "ui.v1.pageState", {}));
+    port.fromFrame(request("p2", "ui.v1.pageState", { gone: true }));
+    expect(onPageState).toHaveBeenCalledExactlyOnceWith({ kind: "gone" });
+  });
+
+  it("hears a page's hand-over however many calls it made, and calls it off for one that keeps reporting", async () => {
+    const callRpc = vi.fn<CallRpc>().mockResolvedValue({ items: [], next_cursor: null });
+    const onPageState = vi.fn();
+    const { port } = start({ callRpc, onPageState });
+    const codeOf = (id: string) =>
+      (port.responseFor(id) as { error?: { code: string } } | undefined)?.error?.code;
+    for (let count = 0; count < 241; count += 1) {
+      port.fromFrame(request(`r${count}`, "data.v1.list", { collection: "cards" }));
+      // oxlint-disable-next-line no-await-in-loop -- each read frees its place for the next
+      await waitFor(() => expect(port.responseFor(`r${count}`)).toBeDefined(), { interval: 1 });
+    }
+    expect(codeOf("r240")).toBe("RESOURCE_EXHAUSTED");
+    port.fromFrame(request("p0", "ui.v1.pageState", {}));
+    expect(onPageState).toHaveBeenLastCalledWith({ kind: "ready" });
+
+    for (let count = 1; count <= 60; count += 1) {
+      port.fromFrame(request(`p${count}`, "ui.v1.pageState", {}));
+    }
+    expect(codeOf("p60")).toBe("RESOURCE_EXHAUSTED");
+    expect(onPageState).toHaveBeenLastCalledWith({ kind: "failed" });
+  });
+
   it("serves a frame that is off screen but not parked, so its own reads and writes still work", async () => {
     const callRpc = vi.fn<CallRpc>().mockResolvedValue({ items: [], next_cursor: null });
     const { port, bridge } = start({ callRpc });

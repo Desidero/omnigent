@@ -290,6 +290,26 @@ The host answers for the viewer's sessions and tickets itself, so once it knows 
 revision, which may no longer ask for them, the older page gets no more of those. The live
 update socket accepts only the published revision; the older page checks for changes instead.
 
+A page that calls `client.page.keepState({ save, restore })` lets the next revision replace it
+without a reload. The order makes sure one of the two pages always has what the viewer typed:
+
+1. The newer page starts out of sight beside the older one, which stays in use. It may read
+   records; its writes, actions and links are refused, since it may be thrown away, and its reads of
+   sessions and tickets, which may ask the viewer, wait. It has no live update socket yet.
+2. Once it says it can take over, the older page is asked. That waits until the viewer pauses, its
+   changes are saved, and neither a modal dialog of its own nor an Omnigent form or question is
+   open. Then it sends its state and
+   takes no more input.
+3. The newer page puts the state back and says so. Only then is it shown, and the older one removed.
+
+If a step fails or takes too long, the newer page is removed, the older one takes input again (only
+once the web app has confirmed that it stays), and
+the viewer is offered the reload. The web app holds the state only during these steps, and never
+gives it to another viewer's page, nor, in another person's space, from a page that could read the
+viewer's sessions or tickets, which they allowed for that revision only. Both revisions' content
+must name the same account (`viewer_principal_id`), since a sign-in as someone else in another tab reaches the app later.
+Each request for the state is numbered, so a state sent before the older page went on is not used.
+
 ## Actions need a gesture
 
 A frame call that acts for the viewer (an action request, a navigation) is allowed only right
