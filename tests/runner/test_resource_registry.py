@@ -2003,6 +2003,58 @@ async def test_stop_leaving_a_background_agent_settles_a_busy_session(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error_reported", [True, False], ids=["error-then-menu", "menu-only"])
+async def test_usage_limit_menu_does_not_reopen_the_failed_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_reported: bool
+) -> None:
+    """The limit options Claude opens after a turn hits its usage limit are not work.
+
+    The session stays failed, also after a reconnect. A permission prompt still reads
+    running, since a background agent can ask, and so does the next turn's dialog.
+    """
+    session_id = "conv_usage_limit"
+    report = tmp_path / "program-status.json"
+
+    def write_report(state: str, **fields: str) -> None:
+        status = {"state": state, "app": "claude-code", **fields}
+        report.write_text(json.dumps({"relay_pid": os.getpid(), "pid": 123, "status": status}))
+
+    write_report("working")
+    published: list[tuple[str, str | None]] = []
+    on_tick, _, registry, _ = await _observe_native_with_real_poller(
+        tmp_path, monkeypatch, session_id, program_status_path=report, published=published
+    )
+
+    async def tick() -> None:
+        on_tick()
+        await asyncio.sleep(0)
+
+    await tick()
+    assert published == [("running", None)]
+
+    if error_reported:
+        write_report("error", message="You've hit your weekly limit")
+        await tick()
+    registry.note_external_session_status(session_id, "failed")
+    write_report("blocked", message="dialog open")
+    await tick()
+    registry.resync_session_statuses()
+    await tick()
+    assert published == [("running", None)]
+    assert not registry.session_turn_is_active(session_id)
+
+    write_report("blocked", kind="permission", message="Bash")
+    await tick()
+    assert published[1:] == [("running", "Bash")]
+
+    registry.note_external_session_status(session_id, "failed")
+    registry.note_session_turn_started(session_id)
+    write_report("blocked", message="dialog open")
+    await tick()
+    assert published[2:] == [("running", "dialog open")]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("claude_status", "waiting_for", "expected_reason"),
     [

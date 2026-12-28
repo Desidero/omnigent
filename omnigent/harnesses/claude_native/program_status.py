@@ -54,6 +54,7 @@ class ClaudeProgramStatusPoller:
         on_failure: Callable[[str], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
         background_agents_after_turn: Callable[[], bool] | None = None,
+        last_turn_failed: Callable[[], bool] | None = None,
     ) -> None:
         self._reader = reader
         self._fallback = fallback
@@ -67,6 +68,7 @@ class ClaudeProgramStatusPoller:
         self._terminal_launch_id = terminal_launch_id
         self._error_observed = False
         self._turn_is_active = turn_is_active
+        self._last_turn_failed = last_turn_failed
         self._turn_activity_epoch = turn_activity_epoch
         self._on_failure = on_failure
         self._error_activity_epoch: int | None = None
@@ -163,7 +165,7 @@ class ClaudeProgramStatusPoller:
                 self._holding_background_agents = holding
                 # The StopFailure hook owns the failed edge and carries the API
                 # error text; an error report here would fail the turn first, bare.
-                if not is_error:
+                if not is_error and not self._is_menu_after_failed_turn(report):
                     working = report.state in _RUNNING_STATES
                     status = "waiting" if holding else "running" if working else "idle"
                     publish = self._on_status if changed else self._on_replay
@@ -182,6 +184,19 @@ class ClaudeProgramStatusPoller:
             self._last = None
             self._fail_if_hook_overdue(None)
             self._fallback.tick()
+
+    def _is_menu_after_failed_turn(self, report: ProgramStatus) -> bool:
+        """Whether a blocked report is a menu Claude opened once its turn had failed.
+
+        At a usage limit Claude fails the turn, then shows its limit options. A
+        permission prompt still counts as work: a background agent may be asking.
+        """
+        return (
+            report.state == "blocked"
+            and report.kind != "permission"
+            and self._last_turn_failed is not None
+            and self._last_turn_failed()
+        )
 
     def _fail_if_hook_overdue(self, report: ProgramStatus | None) -> None:
         """Fail an error turn whose StopFailure hook is overdue, once.

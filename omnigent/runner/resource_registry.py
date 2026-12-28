@@ -1028,6 +1028,11 @@ class SessionResourceRegistry:
         with self._lock:
             return session_id in self._active_session_turns
 
+    def session_last_turn_failed(self, session_id: str) -> bool:
+        """Whether the session's last turn failed and nothing has run since."""
+        with self._lock:
+            return self._last_session_status.get(session_id) == "failed"
+
     def session_has_background_agents(self, session_id: str) -> bool:
         """Whether a settled Claude turn still has a background agent working.
 
@@ -2479,6 +2484,7 @@ class SessionResourceRegistry:
                 turn_activity_epoch=lambda: self.session_activity_epoch(session_id),
                 on_failure=on_failure,
                 background_agents_after_turn=_background_agents_after_turn,
+                last_turn_failed=lambda: self.session_last_turn_failed(session_id),
             )
         return fallback
 
