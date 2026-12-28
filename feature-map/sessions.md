@@ -1035,6 +1035,9 @@ the header menu), and each place is a separate entry point.
   show it there. A hidden space comes back from the panel's **Open new** menu or the
   session header's **Show space…** (on a phone, a list inside that menu), both marked **Hidden** when hidden, and from the
   Spaces list or a `?space=` link, which shows it in that session again.
+- On a phone the top bar has a button for the viewer's pinned spaces, in a session and on
+  an open space. With one pinned it opens that space; with several it lists them, the open
+  one checked, and **All spaces**. It is absent with nothing pinned and on the only one.
 
 ## How to get to it (user POV)
 

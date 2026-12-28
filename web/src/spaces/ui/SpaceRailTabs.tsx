@@ -45,6 +45,7 @@ import {
   spaceIdFromRailKey,
   spaceRailKey,
 } from "@/spaces/host/spaceSession";
+import { PinnedSpacesButton } from "./PinnedSpacesButton";
 import { SpaceDescribeForm } from "./SpaceDescribeForm";
 import { SpaceTemplatesSection } from "./SpaceTemplateGallery";
 import { SpaceActions, SpaceName, SpacePinButton } from "./SpaceToolbar";
@@ -1142,6 +1143,7 @@ function SpaceMobileBody({ state }: { state: SpaceRailTabState }) {
           </div>,
           header.title,
         )}
+      {header?.actions && createPortal(<PinnedSpacesButton inSpaceBar />, header.actions)}
       {state.render(state.selected, { shown: state.mobileOpen, fullScreen: true, toolbar: slot })}
     </>
   );
@@ -1477,6 +1479,7 @@ export const SpaceNewSessionPanel = memo(function SpaceNewSessionPanel({
           </div>
         )}
         <div className="ml-auto flex shrink-0 items-center gap-1 pl-1">
+          {mobile && <PinnedSpacesButton inSpaceBar />}
           {panelMaximized ? (
             // Leaving full screen shows New session, so the button shows the harness New session
             // will start, in grey until it starts, with New session's controls in a popover.

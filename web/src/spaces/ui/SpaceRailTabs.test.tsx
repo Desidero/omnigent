@@ -806,6 +806,26 @@ describe("space tabs in a session's side panel", () => {
     expect(drawer).toHaveAttribute("data-state", "closed");
   });
 
+  it("switches to another pinned space from the bar of the one open on a phone", async () => {
+    vi.mocked(getSpaceShelf).mockResolvedValue({
+      pinned: [
+        { id: "1", name: "Board" },
+        { id: "2", name: "Photos" },
+      ],
+      hasOwned: true,
+    });
+    renderWithSpaces(<Rail conversationId="conv_1" mobile />);
+    await screen.findByRole("tab", { name: "Board" });
+    act(() => requestSpaceRailTab("conv_1", "space:1", { maximize: true }));
+    const drawer = await screen.findByTestId("space-panel-drawer");
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+    const bar = within(within(drawer).getByRole("banner"));
+    fireEvent.keyDown(await bar.findByRole("button", { name: "Pinned spaces" }), { key: "Enter" });
+    const menu = within(screen.getByRole("menu"));
+    expect(menu.getByRole("menuitem", { name: "Photos" })).toBeInTheDocument();
+    expect(menu.getByRole("menuitem", { current: "page" })).toHaveTextContent("Board");
+  });
+
   it("opens a phone ?space= URL without overwriting a remembered desktop docked mode", async () => {
     rememberSpaceFullScreen("1", false);
     renderWithSpaces(<Rail conversationId="conv_1" mobile />, { path: "/c/conv_1?space=1" });
