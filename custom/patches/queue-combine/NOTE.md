@@ -1,7 +1,7 @@
 # queue-combine
 
 Needs: none
-Covers: 218b0882db18c985
+Covers: 630cd50a1f4c1eac
 
 When two or more adjacent queued messages can merge, the queue strip offers
 **Combine** (one message: texts joined by a blank line, attachments kept) and,

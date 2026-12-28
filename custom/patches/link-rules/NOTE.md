@@ -1,7 +1,7 @@
 # link-rules
 
 Needs: codex-native-mode-instructions
-Covers: 03647d43e3fd5ae2
+Covers: 8eb7f6eb8f91aaa3
 
 Short references in chat messages (`BST-2135`, `PR #123`, `!123`,
 `owner/repo#123`, `session:<id>`) render as links, from rules each user sets in
