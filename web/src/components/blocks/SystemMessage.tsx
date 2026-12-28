@@ -5,6 +5,7 @@ import {
   BellIcon,
   CheckCircle2Icon,
   ChevronRightIcon,
+  EyeIcon,
   InfoIcon,
   TerminalIcon,
   type LucideIcon,
@@ -25,6 +26,7 @@ const KIND_ICON: Record<
   terminal_idle: TerminalIcon,
   interrupted: BanIcon,
   reminder: AlarmClockIcon,
+  trigger_events: EyeIcon,
   generic: InfoIcon,
 };
 
@@ -44,9 +46,9 @@ interface SystemMessageViewProps {
 
 /**
  * Centered, muted marker for runtime-injected `[System: ...]` user-role
- * messages (task completion, timer firings, terminal-idle events) and fired
- * reminders. The body — tool output, error+traceback, timer note, or the
- * reminder message — is collapsed by default and reveals on click.
+ * messages (task completion, timer firings, terminal-idle events), fired
+ * reminders and event-triggered automations. The body — tool output,
+ * error+traceback, timer note, reminder message, or the events and prompt — is collapsed by default and reveals on click.
  *
  * Sub-agent auto-wake notices are model-facing control traffic. They remain
  * in history so the parent agent drains its inbox, but the web UI hides them
@@ -66,7 +68,10 @@ export function SystemMessageView({ message }: SystemMessageViewProps) {
       label
     ) : (
       <>
-        <strong className="font-semibold">System:</strong> {label}
+        <strong className="font-semibold">
+          {message.kind === "trigger_events" ? "Watcher:" : "System:"}
+        </strong>{" "}
+        {label}
       </>
     );
 
