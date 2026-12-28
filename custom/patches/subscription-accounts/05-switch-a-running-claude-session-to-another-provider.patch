@@ -65,16 +65,16 @@ Docs: none (documented with its series in docs/providers.md)
  omnigent/server/API.md                        |   6 +
  omnigent/server/app.py                        |   5 +
  omnigent/server/routes/_sessions/helpers.py   |  64 ++
- .../server/routes/_sessions/orchestration.py  |  36 +-
+ .../server/routes/_sessions/orchestration.py  |  40 +-
  omnigent/server/routes/host_providers.py      |   4 +
  omnigent/server/routes/sessions/__init__.py   |  11 +
- .../server/routes/sessions/routes_core.py     |  76 +-
+ .../server/routes/sessions/routes_core.py     |  79 +-
  .../server/routes/sessions/routes_events.py   |  84 +-
- .../server/routes/sessions/routes_provider.py | 777 +++++++++++++++++
+ .../server/routes/sessions/routes_provider.py | 782 +++++++++++++++++
  omnigent/server/scheduled/fire.py             |  16 +
  omnigent/server/schemas.py                    |   5 +
  omnigent/server/startup_inputs.py             |   5 +
- openapi.json                                  | 138 ++++
+ openapi.json                                  | 138 +++
  .../forwarder/test_unforwarded_output.py      | 206 +++++
  tests/host/test_frames.py                     |   6 +-
  .../onboarding/test_subscription_accounts.py  |  27 +-
@@ -86,10 +86,11 @@ Docs: none (documented with its series in docs/providers.md)
  .../test_session_provider_switch_http.py      | 665 +++++++++++++++
  .../test_session_provider_switch_output.py    | 289 +++++++
  tests/server/routes/test_host_providers.py    |   5 +-
- .../routes/test_session_provider_switch.py    | 779 ++++++++++++++++++
+ .../routes/test_session_provider_switch.py    | 795 ++++++++++++++++++
  .../server/routes/test_subagent_block_wake.py |   1 +
  tests/server/scheduled/test_fire.py           |  71 ++
- 35 files changed, 3734 insertions(+), 50 deletions(-)
+ tests/server/test_session_wake.py             |  17 +
+ 36 files changed, 3779 insertions(+), 50 deletions(-)
  create mode 100644 omnigent/server/routes/sessions/routes_provider.py
  create mode 100644 tests/harnesses/claude_native/forwarder/test_unforwarded_output.py
  create mode 100644 tests/runner/test_unsent_output.py
@@ -722,21 +723,25 @@ index f532d03371c27323f56f8a2b0052c51339036f79..38ba0927955bb2e6af91736df61714de
      "_session_status_with_child_rollup",
      "_set_background_tasks",
 diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
-index e3ce96d30772f59cd209ade6ac524a3a89c85fe4..69d1e176b506392d569c21069f70d5b9f43e7ca7 100644
+index e3ce96d30772f59cd209ade6ac524a3a89c85fe4..b8608c5a7ef459f378fc2bbb398c45121e72147e 100644
 --- a/omnigent/server/routes/_sessions/orchestration.py
 +++ b/omnigent/server/routes/_sessions/orchestration.py
-@@ -8263,6 +8263,10 @@ async def ensure_runner_connected(
+@@ -8263,6 +8263,14 @@ async def ensure_runner_connected(
          if host_registry is None or host_registry.get(conv.host_id) is None:
              report(SessionWakeOutcome.HOST_NOT_READY)
              return None, conv
 +    from omnigent.server.routes.sessions.routes_provider import finish_switch_before_turn
 +
 +    conv = await finish_switch_before_turn(app_state, conv, conversation_store, runner_router)
++    if expected_host_id is not None and conv.host_id != expected_host_id:
++        # The session moved while the switch stopped its runner.
++        report(SessionWakeOutcome.HOST_CHANGED)
++        return None, conv
 +
      # Fast path: a live runner tunnel is already reachable.
      runner_client = await _get_runner_client(
          session_id,
-@@ -11547,6 +11551,11 @@ _dispatch_in_flight: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+@@ -11547,6 +11555,11 @@ _dispatch_in_flight: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
  _session_moves_in_flight: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
  
  
@@ -748,7 +753,7 @@ index e3ce96d30772f59cd209ade6ac524a3a89c85fe4..69d1e176b506392d569c21069f70d5b9
  @contextlib.contextmanager
  def _count_in_flight(
      counts: WorkspaceScopedCache[str, int], conversation_id: str
-@@ -11572,6 +11581,18 @@ def _mark_dispatch_in_flight(conversation_id: str) -> contextlib.AbstractContext
+@@ -11572,6 +11585,18 @@ def _mark_dispatch_in_flight(conversation_id: str) -> contextlib.AbstractContext
      return _count_in_flight(_dispatch_in_flight, conversation_id)
  
  
@@ -767,7 +772,7 @@ index e3ce96d30772f59cd209ade6ac524a3a89c85fe4..69d1e176b506392d569c21069f70d5b9
  def _mark_session_moving(conversation_id: str) -> contextlib.AbstractContextManager[None]:
      """
      Hold *conversation_id* as moving to another session until the block exits.
-@@ -11628,7 +11649,7 @@ async def _dispatch_session_event_to_runner(
+@@ -11628,7 +11653,7 @@ async def _dispatch_session_event_to_runner(
      session_id = kwargs.get("session_id", args[0] if args else None)
      if not isinstance(session_id, str):
          return await _facade._dispatch_session_event_to_runner(*args, factory=factory, **kwargs)
@@ -776,7 +781,7 @@ index e3ce96d30772f59cd209ade6ac524a3a89c85fe4..69d1e176b506392d569c21069f70d5b9
          return await _facade._dispatch_session_event_to_runner(*args, factory=factory, **kwargs)
  
  
-@@ -11753,6 +11774,7 @@ async def _dispatch_session_event_to_runner_impl(
+@@ -11753,6 +11778,7 @@ async def _dispatch_session_event_to_runner_impl(
      factory_live: bool | None = None,
      factory_project: Project | None = None,
      runs_genie: bool = False,
@@ -784,7 +789,7 @@ index e3ce96d30772f59cd209ade6ac524a3a89c85fe4..69d1e176b506392d569c21069f70d5b9
  ) -> _SessionEventDispatchResult:
      """
      Forward an item-event to the runner with harness-aware dispatch.
-@@ -11833,12 +11855,16 @@ async def _dispatch_session_event_to_runner_impl(
+@@ -11833,12 +11859,16 @@ async def _dispatch_session_event_to_runner_impl(
      :param native_terminal: The caller's per-request native-terminal check, so
          a message whose session it already resolved is not resolved again.
          ``None`` resolves it here.
@@ -801,7 +806,7 @@ index e3ce96d30772f59cd209ade6ac524a3a89c85fe4..69d1e176b506392d569c21069f70d5b9
      delegate_automation = False
      actor_factory_live = factory_live
      if (
-@@ -14930,6 +14956,7 @@ async def _wake_parent_for_blocked_child(
+@@ -14930,6 +14960,7 @@ async def _wake_parent_for_blocked_child(
              if parent_agent is not None
              else None,
              factory=None,
@@ -809,7 +814,7 @@ index e3ce96d30772f59cd209ade6ac524a3a89c85fe4..69d1e176b506392d569c21069f70d5b9
          )
      except (httpx.HTTPError, OmnigentError):
          _logger.warning(
-@@ -17664,6 +17691,12 @@ async def _create_session_from_existing_agent(
+@@ -17664,6 +17695,12 @@ async def _create_session_from_existing_agent(
              # Joined, so a create undone after a cancellation deletes these items too.
              await to_thread_joined(conversation_store.append, target.id, new_items)
          else:
@@ -822,7 +827,7 @@ index e3ce96d30772f59cd209ade6ac524a3a89c85fe4..69d1e176b506392d569c21069f70d5b9
              await _ensure_runner_relay_ready(
                  target.id,
                  target.runner_id,
-@@ -17723,6 +17756,7 @@ async def _create_session_from_existing_agent(
+@@ -17723,6 +17760,7 @@ async def _create_session_from_existing_agent(
                              agent.bundle_location, target.labels
                          ),
                          factory=factory,
@@ -882,10 +887,10 @@ index 5cf55beecea35e66eec472f6bcc6a82c0ceca2d7..4777c9db9cb0268dbc91c7c7fc2d095a
          router,
          conversation_store=conversation_store,
 diff --git a/omnigent/server/routes/sessions/routes_core.py b/omnigent/server/routes/sessions/routes_core.py
-index cfc1bed587713672df6d8a72b8bde9d6465ed03e..558e5058e495d8029a98288ad911425714ebecd8 100644
+index cfc1bed587713672df6d8a72b8bde9d6465ed03e..d1848f56536a6a12ebc52f4d73387fbee205f0fa 100644
 --- a/omnigent/server/routes/sessions/routes_core.py
 +++ b/omnigent/server/routes/sessions/routes_core.py
-@@ -767,28 +767,58 @@ async def _wake_runner_for_model_change(
+@@ -767,28 +767,61 @@ async def _wake_runner_for_model_change(
      runner_router: RunnerRouter | None,
  ) -> Conversation:
      """Restore a sleeping native session before applying an explicit model pick."""
@@ -909,6 +914,7 @@ index cfc1bed587713672df6d8a72b8bde9d6465ed03e..558e5058e495d8029a98288ad9114257
 +    *,
 +    offline_message: str,
 +    request: Request | None = None,
++    expected_host_id: str | None = None,
 +) -> Conversation:
 +    """Bring a native session's runner and terminal up if it is not running.
 +
@@ -918,6 +924,7 @@ index cfc1bed587713672df6d8a72b8bde9d6465ed03e..558e5058e495d8029a98288ad9114257
 +    :param runner_router: Routes requests to the session's runner.
 +    :param offline_message: Error message when the host is offline.
 +    :param request: The client's HTTP request, or ``None`` for a server-internal wake.
++    :param expected_host_id: Start the runner only while the session is on this host.
 +    :returns: The refreshed conversation.
 +    :raises OmnigentError: ``runner_unavailable`` when the host is offline or
 +        the terminal does not start.
@@ -933,6 +940,7 @@ index cfc1bed587713672df6d8a72b8bde9d6465ed03e..558e5058e495d8029a98288ad9114257
          runner_router=runner_router,
          raise_host_refusal=True,
          request=request,
++        expected_host_id=expected_host_id,
      )
      if runner_client is None:
 -        raise OmnigentError(
@@ -950,7 +958,7 @@ index cfc1bed587713672df6d8a72b8bde9d6465ed03e..558e5058e495d8029a98288ad9114257
          suppress_recovery_turn=True,
          require_success=True,
      )
-@@ -7301,6 +7331,32 @@ def register_core_routes(
+@@ -7301,6 +7334,32 @@ def register_core_routes(
              clear_override_model = False
              model_override_set = True
  
@@ -983,7 +991,7 @@ index cfc1bed587713672df6d8a72b8bde9d6465ed03e..558e5058e495d8029a98288ad9114257
          override_effort: str | None = None
          clear_override_effort = False
          if effort_set:
-@@ -7824,6 +7880,14 @@ def register_core_routes(
+@@ -7824,6 +7883,14 @@ def register_core_routes(
                  await _delete_unreturned_agent_copy(new_conv.id, fork_agent_id, clone_location)
              raise
  
@@ -1144,10 +1152,10 @@ index 30bae0671fe3d62ca6aa8f3facd0f5918cc1d14a..fb14a277be66c6491101be2561530a97
              factory_project=factory_project,
 diff --git a/omnigent/server/routes/sessions/routes_provider.py b/omnigent/server/routes/sessions/routes_provider.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..1d117ee0fa5005abb25f7f580c37126efd6be730
+index 0000000000000000000000000000000000000000..16faa90c9ca8a82f7da7d87019e1600d99ab3b10
 --- /dev/null
 +++ b/omnigent/server/routes/sessions/routes_provider.py
-@@ -0,0 +1,777 @@
+@@ -0,0 +1,782 @@
 +"""Switch a running session to another provider of its harness family.
 +
 +A session's provider is fixed in its runner's environment, so a switch saves
@@ -1497,13 +1505,18 @@ index 0000000000000000000000000000000000000000..1d117ee0fa5005abb25f7f580c37126e
 +                    _set_background_tasks(session_id, 0, None)
 +            if not _is_native_terminal_session(conv):
 +                return True
++            host_id = conv.host_id
 +            conv = await asyncio.to_thread(store.get_conversation, conv.id) or conv
++            if conv.host_id != host_id:
++                # Moved while its runner stopped; its new host starts it on the saved account.
++                return True
 +            await wake_native_runner(
 +                pending.app_state,
 +                conv,
 +                store,
 +                pending.runner_router,
 +                offline_message="The session host went offline during a provider switch.",
++                expected_host_id=host_id,
 +            )
 +        except Exception:
 +            _logger.warning(
@@ -3794,10 +3807,10 @@ index 9804d0669fa7f3e7a3106f5be44b011fd42d7bd4..54f7923546ecfb89eaedf4cf77adc20a
  
 diff --git a/tests/server/routes/test_session_provider_switch.py b/tests/server/routes/test_session_provider_switch.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..b576c25203354292fea7636444473bf915af4872
+index 0000000000000000000000000000000000000000..688041245977e3dec63a0a3384f1883f40682148
 --- /dev/null
 +++ b/tests/server/routes/test_session_provider_switch.py
-@@ -0,0 +1,779 @@
+@@ -0,0 +1,795 @@
 +"""A running session switches provider by restarting its runner, now or after its turn."""
 +
 +from __future__ import annotations
@@ -4019,6 +4032,22 @@ index 0000000000000000000000000000000000000000..b576c25203354292fea7636444473bf9
 +    assert len(calls["stop"]) == 3
 +    assert calls["wake"] == ["max2"]
 +    assert routes_provider._pending_switches == {}
++
++
++async def test_a_session_that_moves_during_its_restart_is_left_to_its_new_host(
++    calls: dict[str, list[Any]], monkeypatch: pytest.MonkeyPatch
++) -> None:
++    store = _Store(_conv(provider_override="max2"))
++    state = _app_state("max1")
++
++    async def move(*_a: Any) -> None:
++        store.conv = dataclasses.replace(store.conv, host_id="host-b", runner_id=None)
++
++    monkeypatch.setattr(routes_provider, "_wait_for_runner_exit", move)
++    conv = await routes_provider.finish_switch_before_turn(state, store.conv, store, None)  # type: ignore[arg-type]
++
++    assert calls["stop"] == [("conv_main", "host-a", "runner-1")]
++    assert (conv.host_id, calls["wake"]) == ("host-b", [])
 +
 +
 +@pytest.mark.parametrize("trigger", ["reconnect", "message", "same-account"])
@@ -4671,3 +4700,31 @@ index 2742b523d95692980d164e135d5271e685646987..dba0a1032c1018373bdaaf30d3fb98e4
  @pytest.mark.asyncio
  async def test_a_sandbox_continue_never_reaches_a_runner_outside_its_sandbox(
      monkeypatch: pytest.MonkeyPatch,
+diff --git a/tests/server/test_session_wake.py b/tests/server/test_session_wake.py
+index b061ebdfc5d94729f9bcdf5865e04106458c79bb..0e9215714ca59cc14d55cb21a851421713f4e8ef 100644
+--- a/tests/server/test_session_wake.py
++++ b/tests/server/test_session_wake.py
+@@ -452,6 +452,23 @@ async def test_expected_host_rejects_a_stale_callers_binding(
+         assert env.peer.started == []
+ 
+ 
++async def test_expected_host_rejects_a_move_during_an_account_switch(
++    db_uri: str, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """Restarting on another account takes time, in which the session can move."""
++    async with wake_environment(db_uri) as env:
++
++        async def switch(_state: Any, conv: Any, *_args: Any) -> Any:
++            env.store.set_host_id(conv.id, "b" * 32, workspace="/other")
++            return env.store.get_conversation(conv.id)
++
++        monkeypatch.setattr(
++            "omnigent.server.routes.sessions.routes_provider.finish_switch_before_turn", switch
++        )
++        assert await _start(env, "direct", expected_host_id=env.conv.host_id) == "host_changed"
++        assert env.peer.started == []
++
++
+ @pytest.mark.parametrize("api", ["direct", "background"])
+ async def test_runner_only_rejects_a_host_with_a_lingering_runner_registration(
+     db_uri: str, api: str

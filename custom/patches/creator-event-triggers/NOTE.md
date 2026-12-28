@@ -1,7 +1,7 @@
 # creator-event-triggers
 
 Needs: none
-Covers: e43f8108cd7acb19
+Covers: ca13a1c62fcf4371
 
 A session is told how the independent sessions it created are doing with the work it gave
 them: which failed, wait for a person, came to rest, haven't started, or have ended their

@@ -30,17 +30,18 @@ Signed-off-by: Desidero <desidero@gmail.com>
  docs/AGENT_YAML_SPEC.md                       |  11 +
  omnigent/runner/tool_dispatch.py              | 173 +++++++++++--
  omnigent/server/API.md                        |   4 +
- .../server/routes/sessions/routes_core.py     |   5 +
+ .../server/routes/sessions/routes_core.py     |   6 +
  .../stores/conversation_store/__init__.py     |   5 +
  .../conversation_store/sqlalchemy_store.py    |   5 +
  omnigent/tools/builtins/spawn.py              | 195 +++++++++++---
  openapi.json                                  |  18 ++
  tests/runner/test_runner_dispatch.py          | 237 ++++++++++++++++++
  .../integration/test_sessions_endpoints.py    |  22 ++
+ .../server/routes/test_agent_session_scope.py |   1 +
  tests/server/routes/test_sessions_crud.py     |  30 +++
  tests/stores/test_conversation_store.py       |  35 +++
  tests/tools/builtins/test_sys_session.py      | 113 ++++++++-
- 13 files changed, 794 insertions(+), 59 deletions(-)
+ 14 files changed, 796 insertions(+), 59 deletions(-)
 
 diff --git a/docs/AGENT_YAML_SPEC.md b/docs/AGENT_YAML_SPEC.md
 index 7fff90fda47b674d8bca313d378f717ad7ea0468..97f6822ce94aac63c831df2d9a95564115ddb8e4 100644
@@ -449,7 +450,7 @@ index 1a95dd5eb9b927405d0d5ef67dcdc6888fa70a7c..dad0c4b3e184365660ae21143d1d2ec3
  active sessions, `shared` lists accessible active sessions owned by someone
  else, `archived` lists accessible archived sessions, and `all` lists all
 diff --git a/omnigent/server/routes/sessions/routes_core.py b/omnigent/server/routes/sessions/routes_core.py
-index 3ce1387bbe27caadd77ee10ebae2bf65de445760..7b372004a082b5e668ed6c2105da093d7c15b16b 100644
+index 3ce1387bbe27caadd77ee10ebae2bf65de445760..5d53d56bcd0ca8f838ab9a3efea499539b30ddb3 100644
 --- a/omnigent/server/routes/sessions/routes_core.py
 +++ b/omnigent/server/routes/sessions/routes_core.py
 @@ -3929,6 +3929,7 @@ def register_core_routes(
@@ -470,7 +471,15 @@ index 3ce1387bbe27caadd77ee10ebae2bf65de445760..7b372004a082b5e668ed6c2105da093d
          :returns: A :class:`PaginatedList` of
              :class:`SessionListItem`.
          """
-@@ -4180,6 +4184,7 @@ def register_core_routes(
+@@ -4100,6 +4104,7 @@ def register_core_routes(
+                             pinned,
+                             expand_families,
+                             visibility,
++                            updated_after,
+                         ],
+                         separators=(",", ":"),
+                     ).encode()
+@@ -4180,6 +4185,7 @@ def register_core_routes(
                  # Pins are per-user: filter to the caller's own pin key.
                  pinned_owner=user_id,
                  **cursor_options,
@@ -1122,6 +1131,18 @@ index d0c798064c53af38129a6c3deb0f54240f82359b..4fa2312d9e661ca43052e8ea5b02e6ea
  async def test_list_sessions_deleted_cursor_returns_stale_cursor_400(
      client: httpx.AsyncClient,
  ) -> None:
+diff --git a/tests/server/routes/test_agent_session_scope.py b/tests/server/routes/test_agent_session_scope.py
+index 71dd39a408b57057b512cce23c94dd6a7452fbb3..d5a09f24dece5cf0b2d40db1129e6027d84efcc1 100644
+--- a/tests/server/routes/test_agent_session_scope.py
++++ b/tests/server/routes/test_agent_session_scope.py
+@@ -1467,6 +1467,7 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
+         (following, _as_user(BOB)),
+         ({**following, "order": "desc" if order == "asc" else "asc"}, headers),
+         ({**params, "before": forward["last_id"]}, headers),
++        ({**following, "updated_after": 0}, headers),
+     ):
+         invalid = await client.get("/v1/sessions", params=changed, headers=caller)
+         assert invalid.status_code == 400 and hidden not in invalid.text
 diff --git a/tests/server/routes/test_sessions_crud.py b/tests/server/routes/test_sessions_crud.py
 index ef9f54c4df8e04e77c966b0512f4abd42b807616..651447d37e1a56001b235c06f7d3a6cb35220e0a 100644
 --- a/tests/server/routes/test_sessions_crud.py

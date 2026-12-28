@@ -46,7 +46,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  .../server/routes/sessions/routes_core.py     |    6 +
  .../server/routes/sessions/routes_events.py   |    8 +-
  omnigent/server/scheduled/README.md           |  102 ++
- omnigent/server/scheduled/fire.py             |   29 +
+ omnigent/server/scheduled/fire.py             |   33 +
  omnigent/server/scheduled/session_triggers.py |   17 +
  omnigent/server/scheduled/worker_notices.py   |  388 ++++++
  omnigent/server/schemas.py                    |    3 +
@@ -58,8 +58,8 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  .../forwarder/test_background_work.py         |   22 +
  tests/runner/test_background_work_reports.py  |  149 ++-
  .../integration/test_session_orchestration.py |  111 ++
- tests/server/scheduled/test_worker_notices.py | 1115 +++++++++++++++++
- 27 files changed, 2041 insertions(+), 16 deletions(-)
+ tests/server/scheduled/test_worker_notices.py | 1134 +++++++++++++++++
+ 27 files changed, 2064 insertions(+), 16 deletions(-)
  create mode 100644 omnigent/server/scheduled/worker_notices.py
  create mode 100644 tests/server/scheduled/test_worker_notices.py
 
@@ -506,7 +506,7 @@ index 013f4c5ba753b732d4a750830c724d95b5ede459..ba6f5f49a1d43d4df673ceee572f345d
  
  A deployment can replace parts of the scheduler by passing
 diff --git a/omnigent/server/scheduled/fire.py b/omnigent/server/scheduled/fire.py
-index 9e3609a64a1dc05d8620cd2173f947d3bc643c25..c3ce0a71ffbb9e37f561a2aac1570bcda2c77521 100644
+index 9e3609a64a1dc05d8620cd2173f947d3bc643c25..0d7c3f6370ced865d787cde34e818aceb1898290 100644
 --- a/omnigent/server/scheduled/fire.py
 +++ b/omnigent/server/scheduled/fire.py
 @@ -217,6 +217,7 @@ from omnigent.server.scheduled.telemetry import (
@@ -560,7 +560,18 @@ index 9e3609a64a1dc05d8620cd2173f947d3bc643c25..c3ce0a71ffbb9e37f561a2aac1570bcd
      if problem is not None:
          _logger.info("scheduled fire: timer %s stopped: %s", task.id, problem)
          await recorder.finish("skipped", error=problem, error_code="timer_session_unavailable")
-@@ -4805,9 +4821,18 @@ async def _fire_timer(
+@@ -4783,6 +4799,10 @@ async def _fire_timer(
+             # Its tunnel is on neither route's replica, so wait for the next occurrence
+             # rather than pass the firing back and forth.
+             _logger.info("scheduled fire: timer %s was handed back already; skipped", task.id)
++            if notices is not None:
++                notice = await asyncio.to_thread(notices.check, task)
++                if notice is not None:
++                    await asyncio.to_thread(notices.settle, notice, sent=False)
+             await recorder.finish(
+                 "skipped",
+                 conversation_id=conv.id,
+@@ -4805,9 +4825,18 @@ async def _fire_timer(
              )
              await recorder.hand_back_timer_firing(route, due_at=due_at)
              return
@@ -579,7 +590,7 @@ index 9e3609a64a1dc05d8620cd2173f947d3bc643c25..c3ce0a71ffbb9e37f561a2aac1570bcd
          _logger.info("scheduled fire: a policy refused timer %s's wake: %s", task.id, refused)
          await recorder.finish(
              "skipped",
-@@ -4828,6 +4853,8 @@ async def _fire_timer(
+@@ -4828,6 +4857,8 @@ async def _fire_timer(
              # already on that route fails instead of handing back to itself.
              if recorder.follows_hand_back:
                  _logger.info("scheduled fire: timer %s was handed back already; skipped", task.id)
@@ -588,7 +599,7 @@ index 9e3609a64a1dc05d8620cd2173f947d3bc643c25..c3ce0a71ffbb9e37f561a2aac1570bcd
                  await recorder.finish(
                      "skipped",
                      conversation_id=conv.id,
-@@ -4839,6 +4866,8 @@ async def _fire_timer(
+@@ -4839,6 +4870,8 @@ async def _fire_timer(
              await recorder.hand_back_timer_firing(exc.host_id, due_at=None)
              return
          _logger.exception("scheduled fire: timer %s could not wake session %s", task.id, conv.id)
@@ -1506,10 +1517,10 @@ index 966449d336f73f360d758fbe3e0144ab41be20a0..1d0595a35a216bd12d128ca7463b823a
      [
 diff --git a/tests/server/scheduled/test_worker_notices.py b/tests/server/scheduled/test_worker_notices.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..d7780c3163b638c4957706aa6c66834e2d7c3973
+index 0000000000000000000000000000000000000000..513622ca76af14e34d229f2ce2daf98d2c885676
 --- /dev/null
 +++ b/tests/server/scheduled/test_worker_notices.py
-@@ -0,0 +1,1115 @@
+@@ -0,0 +1,1134 @@
 +"""Notices to a creator: what a session hears about the sessions it created.
 +
 +Events go through :func:`session_triggers.notify`, looks through the real scheduler,
@@ -1536,7 +1547,7 @@ index 0000000000000000000000000000000000000000..d7780c3163b638c4957706aa6c66834e
 +from omnigent.policy_label_guard import reject_policy_label_writes
 +from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER
 +from omnigent.server.routes import sessions as session_routes
-+from omnigent.server.scheduled import session_triggers, worker_notices
++from omnigent.server.scheduled import fire, session_triggers, worker_notices
 +from omnigent.server.scheduled.dispatch_scheduler import PersistentTaskScheduler
 +from omnigent.server.scheduled.fire import ClaimedRunExecutor
 +from omnigent.server.scheduled.schedule import timer_rule
@@ -2329,6 +2340,25 @@ index 0000000000000000000000000000000000000000..d7780c3163b638c4957706aa6c66834e
 +    assert list(fleet.open(top)) == [worker.id]
 +    await fleet.later(2 * 3600, 900)
 +    assert (fleet.open(top), fleet.timers()) == ({}, [])
++
++
++async def test_a_creator_on_neither_of_its_timer_s_routes_is_given_up(
++    fleet: _Fleet, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """No replica reaches the creator's host, so each firing goes back and is then skipped."""
++    monkeypatch.setattr(
++        fire,
++        "timer_fire_route_host_id",
++        lambda _hosts, _registry, _conv, claimed: HOST if claimed is None else None,
++    )
++    top = fleet.coordinator()
++    worker = fleet.worker(top)
++    fleet.ask(top, worker)
++    fleet.turn(worker, FAILED)
++    await fleet.later(DAY - 3600, 900)
++    assert list(fleet.open(top)) == [worker.id]
++    await fleet.later(4 * 3600, 900)
++    assert (fleet.wakes, fleet.open(top), fleet.timers()) == ([], {}, [])
 +
 +
 +async def test_a_request_opened_while_the_timer_stops_is_followed(
