@@ -134,6 +134,12 @@ ToolExecutor: TypeAlias = Callable[  # type: ignore[explicit-any]
 ElicitationHandler: TypeAlias = Callable[  # type: ignore[explicit-any]
     [str, dict[str, Any]], Awaitable[bool]
 ]
+# Policy bridge the ExecutorAdapter wires in: ``(phase, data)`` to Omnigent's verdict.
+PolicyEvaluator: TypeAlias = Callable[  # type: ignore[explicit-any]
+    [str, dict[str, Any]], Awaitable[object]
+]
+# Permission modes that run a shell command no policy objects to without asking.
+_NO_PROMPT_PERMISSION_MODES = frozenset({"auto", "bypassPermissions"})
 
 
 def _ensure_antigravity_sdk() -> ModuleType:
@@ -370,6 +376,7 @@ class AntigravityExecutor(Executor):
         project: str | None = None,
         location: str | None = None,
         retry_policy: RetryPolicy | None = None,
+        permission_mode: str | None = None,
     ) -> None:
         """Create an AntigravityExecutor.
 
@@ -387,7 +394,10 @@ class AntigravityExecutor(Executor):
             ``"us-central1"``. ``None`` unless *vertex* is set.
         :param retry_policy: Optional retry policy, reserved for parity with
             the other SDK executors. ``None`` uses defaults.
+        :param permission_mode: ``"auto"`` or ``"bypassPermissions"`` runs a shell
+            command no policy objects to without asking; anything else asks first.
         """
+        self._permission_mode = permission_mode
         self._model_override = model
         self._api_key = api_key
         self._vertex = vertex
@@ -401,6 +411,7 @@ class AntigravityExecutor(Executor):
         # Set by the harness ExecutorAdapter when unset; the SDK's run_command
         # confirmation is answered through this (Omnigent's approval card).
         # Without it the confirmation fails closed.
+        self._policy_evaluator: PolicyEvaluator | None = None
         self._elicitation_handler: ElicitationHandler | None = None
 
     def supports_streaming(self) -> bool:
@@ -1070,7 +1081,10 @@ class AntigravityExecutor(Executor):
             # Lead with the command and cwd so the approval card's bounded preview shows them.
             args = {key: args[key] for key in ("CommandLine", "Cwd") if key in args} | args
             handler = self._elicitation_handler
-            if handler is None:
+            verdict = await self._shell_command_verdict(name, args)
+            if verdict is not None:
+                allowed = verdict
+            elif handler is None:
                 logger.warning(
                     "Antigravity asked to confirm %s but no elicitation handler is wired; denying",
                     name,
@@ -1087,6 +1101,27 @@ class AntigravityExecutor(Executor):
             return allowed
 
         return _confirm
+
+    async def _shell_command_verdict(self, name: str, args: ToolArgs) -> bool | None:
+        """Decide a shell command by Omnigent's policies, then the permission mode.
+
+        ``None`` leaves it to the user. An evaluator error or unknown verdict refuses it."""
+        action = "POLICY_ACTION_UNSPECIFIED"
+        if self._policy_evaluator is not None:
+            try:
+                verdict = await self._policy_evaluator(
+                    "PHASE_TOOL_CALL", {"name": name, "arguments": args}
+                )
+            except Exception:
+                logger.exception("Antigravity %s policy evaluation failed; denying", name)
+                return False
+            action = getattr(verdict, "action", "")
+        if action == "POLICY_ACTION_ASK":
+            return None
+        if action not in ("POLICY_ACTION_ALLOW", "POLICY_ACTION_UNSPECIFIED"):
+            logger.info("Omnigent policy refused Antigravity %s: %s", name, action)
+            return False
+        return True if self._permission_mode in _NO_PROMPT_PERMISSION_MODES else None
 
     def _build_sdk_tools(self, tools: list[ToolSpec]) -> list[SDKTool]:
         """Build SDK tools (plain callables) from Omnigent tool specs.

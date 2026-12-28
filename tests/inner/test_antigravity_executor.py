@@ -1602,6 +1602,57 @@ async def test_user_denied_run_command_is_a_tool_error_not_a_turn_failure(
     assert not any(isinstance(e, ExecutorError) for e in events)
 
 
+@pytest.mark.parametrize(
+    ("mode", "action", "asks", "runs"),
+    [
+        ("auto", None, False, True),
+        ("bypassPermissions", "POLICY_ACTION_ALLOW", False, True),
+        ("auto", "POLICY_ACTION_ASK", True, True),
+        ("auto", "POLICY_ACTION_DENY", False, False),
+        ("auto", "POLICY_ACTION_NEW", False, False),
+        ("auto", RuntimeError("policy service down"), False, False),
+        (None, "POLICY_ACTION_UNSPECIFIED", True, True),
+        ("default", "POLICY_ACTION_DENY", False, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_run_command_follows_policies_then_permission_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str | None,
+    action: str | Exception | None,
+    asks: bool,
+    runs: bool,
+) -> None:
+    """A policy DENY or ASK holds in every mode; ``auto`` skips the card otherwise."""
+    script: list[_TurnAction] = [_ConfirmRunCommand(_RUN_COMMAND), _text_step("ok")]
+    captured = _install_fake_sdk(monkeypatch, scripts=[script])
+    executor = AntigravityExecutor(permission_mode=mode)
+    asked: list[str] = []
+    evaluated: list[tuple[str, dict[str, Any]]] = []
+
+    async def _approve(tool_name: str, tool_input: dict[str, Any]) -> bool:
+        asked.append(tool_name)
+        return True
+
+    async def _evaluate(phase: str, data: dict[str, Any]) -> object:
+        evaluated.append((phase, data))
+        if isinstance(action, Exception):
+            raise action
+        return SimpleNamespace(action=action)
+
+    executor._elicitation_handler = _approve
+    if action is not None:
+        executor._policy_evaluator = _evaluate
+
+    await _drain(executor, [{"role": "user", "content": "run ls", "session_id": "s1"}])
+
+    assert captured["agents"][0].conversation.confirmations == [("run_command", runs)]
+    assert asked == (["run_command"] if asks else [])
+    if action is not None:
+        arguments = {"CommandLine": "ls", "Cwd": "/work"}
+        assert evaluated == [("PHASE_TOOL_CALL", {"name": "run_command", "arguments": arguments})]
+
+
 async def _broken_bridge(tool_name: str, tool_input: dict[str, Any]) -> bool:
     raise RuntimeError("elicitation transport down")
 

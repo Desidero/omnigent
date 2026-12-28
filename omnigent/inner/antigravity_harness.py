@@ -27,6 +27,9 @@ Env vars read at startup:
   e.g. ``"my-gcp-project"``.
 - ``HARNESS_ANTIGRAVITY_LOCATION``: GCP region for the Vertex AI path,
   e.g. ``"us-central1"``.
+- ``HARNESS_ANTIGRAVITY_PERMISSION_MODE``: ``executor.config.permission_mode``.
+  ``auto`` and ``bypassPermissions`` run a shell command no policy objects to
+  without asking; unset or anything else asks on an approval card.
 - ``HARNESS_ANTIGRAVITY_OS_ENV``: JSON-encoded OS environment policy.
   Requested sandbox restrictions are rejected because the SDK cannot enforce them.
 """
@@ -54,6 +57,7 @@ _ENV_VERTEX = "HARNESS_ANTIGRAVITY_VERTEX"
 _ENV_PROJECT = "HARNESS_ANTIGRAVITY_PROJECT"
 _ENV_LOCATION = "HARNESS_ANTIGRAVITY_LOCATION"
 _ENV_OS_ENV = "HARNESS_ANTIGRAVITY_OS_ENV"
+_ENV_PERMISSION_MODE = "HARNESS_ANTIGRAVITY_PERMISSION_MODE"
 
 # Truthy spellings accepted for the boolean Vertex flag.
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -75,6 +79,7 @@ def _build_antigravity_executor() -> Executor:
         vertex=os.environ.get(_ENV_VERTEX, "").strip().lower() in _TRUTHY,
         project=os.environ.get(_ENV_PROJECT) or None,
         location=os.environ.get(_ENV_LOCATION) or None,
+        permission_mode=os.environ.get(_ENV_PERMISSION_MODE, "").strip() or None,
     )
 
 

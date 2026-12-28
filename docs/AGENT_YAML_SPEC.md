@@ -150,6 +150,13 @@ executor:
     api_key: ${GEMINI_API_KEY}     # or ANTIGRAVITY_API_KEY
 ```
 
+The SDK's shell tool, `run_command`, asks on an approval card before each
+command. The agent's Omnigent policies come first, as a `tool_call` event named
+`run_command` with the SDK's own arguments: a DENY refuses the command without
+asking, and an ASK always asks. Set `executor.config.permission_mode` to `auto`
+or `bypassPermissions` to run commands no policy objects to without asking.
+The SDK's other built-in tools are not gated this way.
+
 The native `antigravity-native` harness (aliases `agy-native`,
 `native-antigravity`) launches the signed-in `agy` CLI instead and passes a
 session or dispatch `model` straight to `agy --model`, so it accepts any id the
