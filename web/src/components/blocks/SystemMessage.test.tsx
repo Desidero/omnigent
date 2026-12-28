@@ -54,6 +54,23 @@ describe("SystemMessageView", () => {
     expect(container.textContent).toBe("");
   });
 
+  it("shows an automation's events as one line that opens the details", () => {
+    render(
+      <SystemMessageView
+        message={{
+          kind: "trigger_events",
+          label: "2 sessions stopped with an error",
+          body: "Photos stopped with an error\n\nTriage these events.",
+        }}
+      />,
+    );
+
+    const row = screen.getByRole("button", { name: "Watcher: 2 sessions stopped with an error" });
+    expect(screen.queryByText(/Triage these events/)).toBeNull();
+    fireEvent.click(row);
+    expect(screen.getByText(/Triage these events/)).toBeTruthy();
+  });
+
   it("renders a titled reminder as a muted row without the System prefix", () => {
     const at = nowEpochSeconds();
     render(
