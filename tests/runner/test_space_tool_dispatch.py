@@ -135,6 +135,30 @@ async def _call(client: httpx.AsyncClient, tool: str, call_id: str | None = None
 
 
 @pytest.mark.asyncio
+async def test_the_action_list_is_narrowed_even_when_an_older_server_ignores_the_filters() -> None:
+    ledger = [
+        {"id": "mine", "yours": True, "value": {"state": "running"}},
+        {"id": "finished", "yours": True, "value": {"state": "done"}},
+        {"id": "theirs", "yours": False, "value": {"state": "queued"}},
+    ]
+    transport = httpx.MockTransport(
+        lambda _request: httpx.Response(200, json={"items": ledger, "next_cursor": "more"})
+    )
+    async with httpx.AsyncClient(transport=transport, base_url="http://server") as client:
+
+        async def listed(**args) -> list[str]:
+            page = await _call(client, "sys_space_action_list", space_id="a" * 32, **args)
+            assert page["next_cursor"] == "more"
+            return [item["id"] for item in page["items"]]
+
+        assert await listed() == ["mine"]
+        assert await listed(state="all") == ["mine", "finished"]
+        assert await listed(yours=False) == ["mine", "theirs"]
+        refused = await _call(client, "sys_space_action_list", space_id="a" * 32, state="failed")
+        assert "state must be open or all" in refused["error"]
+
+
+@pytest.mark.asyncio
 async def test_an_agent_builds_a_space_and_works_with_its_records_and_actions(
     server: httpx.AsyncClient,
 ) -> None:
@@ -264,7 +288,13 @@ async def test_an_agent_builds_a_space_and_works_with_its_records_and_actions(
         state="done",
         summary="Shipped **it**",
     )
-    assert done["value"]["state"] == "done" and done["value"]["summary"] == "Shipped **it**"
+    assert done["state"] == "done" and set(done) == {"id", "state", "version"}
+    # Finished actions are listed only when asked for.
+    assert (await _call(server, "sys_space_action_list", space_id=space_id))["items"] == []
+    history = await _call(server, "sys_space_action_list", space_id=space_id, state="all")
+    [finished] = history["items"]
+    assert finished["version"] == done["version"]
+    assert finished["value"]["summary"] == "Shipped **it**"
 
     comment = await server.post(
         f"/v1/spaces/{space_id}/comments",

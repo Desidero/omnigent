@@ -22,6 +22,7 @@ import httpx
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.session_host import REQUEST_HOST_EXTENSION
+from omnigent.spaces.actions import FINISHED_ACTION_STATES
 from omnigent.stores.space_store import is_space_id
 from omnigent.tools.builtins.spaces import SPACE_RECORD_OPS, SPACE_TOOL_NAMES
 
@@ -291,8 +292,25 @@ async def _run(
     if tool_name == "sys_space_rename":
         return await server.call("PATCH", path, body={"name": args.get("name")})
     if tool_name == "sys_space_action_list":
-        query = {"limit": args.get("limit"), "cursor": args.get("cursor")}
-        return await server.call("GET", f"{path}/actions", params=query)
+        state = args.get("state") or "open"
+        if state not in ("open", "all"):
+            raise _ToolError("invalid_input: state must be open or all")
+        yours = args.get("yours")
+        query = {
+            "limit": args.get("limit"),
+            "cursor": args.get("cursor"),
+            "state": None if state == "all" else state,
+            "yours": "false" if yours is False else "true",
+        }
+        page = await server.call("GET", f"{path}/actions", params=query)
+        # Checked here too: an older server ignores the filters and returns the whole ledger.
+        page["items"] = [
+            item
+            for item in page["items"]
+            if (yours is False or item["yours"])
+            and (state == "all" or item["value"].get("state") not in FINISHED_ACTION_STATES)
+        ]
+        return page
     if tool_name == "sys_space_action_update":
         changes = {
             key: value for key, value in args.items() if key in {"state", "summary", "session_id"}
@@ -303,7 +321,13 @@ async def _run(
             **changes,
         }
         action = _segment(args.get("id"), "id")
-        return await server.call("PATCH", f"{path}/actions/{action}", body=body)
+        updated = await server.call("PATCH", f"{path}/actions/{action}", body=body)
+        # Not the whole entry: its params can be large, and the agent already has them.
+        return {
+            "id": updated["id"],
+            "state": updated["value"]["state"],
+            "version": updated["version"],
+        }
     if tool_name == "sys_space_comment_list":
         query = {
             "status": args.get("status"),

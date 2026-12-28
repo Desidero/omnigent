@@ -620,9 +620,18 @@ class ImmutableDocumentStore:
         return head.first_digest, revision.generation
 
     def list(
-        self, collection: str, limit: int = 100, cursor: str | None = None, *, bulk: bool = False
+        self,
+        collection: str,
+        limit: int = 100,
+        cursor: str | None = None,
+        *,
+        bulk: bool = False,
+        keep: Callable[[Document], bool] | None = None,
     ) -> DocumentPage:
         """One page of live documents in the order they were first created; not a snapshot.
+
+        With ``keep``, only the documents it accepts. The scan limit still applies, so a
+        page can be short or empty and continue.
 
         Walks the collection's order (``.order``), whose entries are addressed by number,
         so a page reads at most ``max_scan_per_list`` entries and their records however
@@ -674,6 +683,9 @@ class ImmutableDocumentStore:
                 and head.latest.kind not in _GONE
             ):
                 document = self._document(ref, head.latest)
+                if keep is not None and not keep(document):
+                    last += 1
+                    continue
                 item_bytes = _encoded_size(document.to_dict()) + 1  # +1 for the comma
                 if page_bytes + item_bytes > self._limits.max_page_bytes:
                     if not items:

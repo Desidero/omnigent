@@ -21,6 +21,9 @@ MAX_ACTIONS = 16
 MAX_ACTION_DESCRIPTION = 2000
 MAX_ACTION_SUMMARY = 4000
 ACTION_STATES = ("queued", "running", "done", "failed", "cancelled")
+FINISHED_ACTION_STATES = ("done", "failed", "cancelled")
+# What the ledger can be filtered by: one state, or every action not reported finished.
+ACTION_STATE_FILTERS = ("open", *ACTION_STATES)
 _IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _SESSION_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 MAX_AUTOMATION_NAME = 200
@@ -130,6 +133,16 @@ def validate_update(current: dict, body: dict) -> dict:
     if "session_id" in body:
         value["session_id"] = validate_session_id(body["session_id"], allow_none=True)
     return value
+
+
+def matches_state(value: Any, wanted: str) -> bool:
+    """Whether a ledger entry's recorded state passes a filter from ``ACTION_STATE_FILTERS``.
+
+    The recorded state, not the progress derived from sessions: an interrupted action is
+    still open here, so a restarted session finds it.
+    """
+    state = value.get("state") if isinstance(value, dict) else None
+    return state not in FINISHED_ACTION_STATES if wanted == "open" else state == wanted
 
 
 def validate_session_id(value: Any, *, allow_none: bool = False) -> str | None:

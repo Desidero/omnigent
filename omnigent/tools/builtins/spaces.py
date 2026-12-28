@@ -99,7 +99,7 @@ SysSpaceCreateTool = _space_tool(
 )
 SysSpaceListTool = _space_tool(
     "sys_space_list",
-    "List a page of the spaces your user owns.",
+    "List the spaces your user owns.",
     {
         "limit": {"type": "integer", "minimum": 1, "maximum": SPACE_LIST_PAGE_MAX},
         "cursor": _STRING,
@@ -120,10 +120,11 @@ SysSpaceRenameTool = _space_tool(
 )
 SysSpaceActionListTool = _space_tool(
     "sys_space_action_list",
-    "Read a page of a space's action ledger: each requested action's params, state, summary, "
-    "version, and whether you requested it (`yours`).",
+    "List your open actions (`state` all: any; `yours` false: everyone's).",
     {
         "space_id": _ID,
+        "state": {"type": "string", "enum": ["open", "all"]},
+        "yours": {"type": "boolean"},
         "limit": {"type": "integer", "minimum": 1, "maximum": SPACE_LIST_PAGE_MAX},
         "cursor": _STRING,
     },
