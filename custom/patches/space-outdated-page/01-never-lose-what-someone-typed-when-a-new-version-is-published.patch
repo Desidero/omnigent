@@ -1,0 +1,656 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Mon, 28 Dec 2026 19:38:02 +0000
+Subject: [PATCH] fix(spaces): never lose what someone typed when a new version
+ is published
+
+Once a newer version of a space was published, a page that was already open could do
+nothing: the server refused its next record call, and from then on the web app refused
+everything the page asked for, including saves, actions and links. Someone who had
+answered a list of questions could only reload, which cleared the answers.
+
+A new version keeps the collections people type into: an existing collection's schema
+can't change. So a call from the older page now runs under the published version's
+approvals and rules, and is refused only when that version dropped the collection. The
+answer names the published version, so the page around the frame still offers it. The
+web app leaves the decision to the server for each call, except for the viewer's
+sessions and tickets: it answers for those itself, so an older page gets no more of them.
+
+Not upstream yet: proposed from fix/space-outdated-page; drop this copy once it merges.
+
+Signed-off-by: Desidero <desidero@gmail.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ designs/SPACES.md                             | 13 ++++
+ .../resources/skills/space/references/sdk.md  |  9 ++-
+ omnigent/server/spaces.py                     | 14 ++--
+ omnigent/spaces/service.py                    | 38 +++++++++--
+ tests/server/routes/test_spaces_routes.py     | 41 ++++++++++--
+ tests/spaces/test_space_service.py            | 65 +++++++++++++++++++
+ tests/spaces/test_space_viewer_scope.py       | 12 +++-
+ web/src/spaces/api/spaceApi.ts                |  8 +++
+ web/src/spaces/host/SpaceFrame.test.tsx       | 55 ++++++++++++++++
+ web/src/spaces/host/SpaceFrame.tsx            | 11 +++-
+ web/src/spaces/host/spaceBridge.test.ts       | 59 +++++++++++++++--
+ web/src/spaces/host/spaceBridge.ts            | 31 ++++++---
+ 12 files changed, 323 insertions(+), 33 deletions(-)
+
+diff --git a/designs/SPACES.md b/designs/SPACES.md
+index 9e246e0e63d5a5d2821e8a597837825a8c9e52c7..5c2221404c6614fb3101ff09ec0c37a1d3574e77 100644
+--- a/designs/SPACES.md
++++ b/designs/SPACES.md
+@@ -270,6 +270,19 @@ and tells the viewer, who can reload it; it does not reload it on its own. A spa
+ an agent working for someone who can publish it, so the risk is a page that an agent wrote
+ in error or from untrusted input; review a space before granting it session access.
+ 
++## Publishing while the space is open
++
++A page that is open when a newer revision is published stays on screen once the viewer has
++used it, and must not cost them what they typed. Its record calls run under the published
++revision's approvals, scopes and rules, whichever revision they name, and are refused with
++`REVISION_CHANGED` only for a collection the published revision no longer has: the schema and
++scope of an existing collection never change. Its actions and links work as before. The
++answers name the published revision, so the web app offers to load it.
++
++The host answers for the viewer's sessions and tickets itself, so once it knows of the newer
++revision, which may no longer ask for them, the older page gets no more of those. The live
++update socket accepts only the published revision; the older page checks for changes instead.
++
+ ## Actions need a gesture
+ 
+ A frame call that acts for the viewer (an action request, a navigation) is allowed only right
+diff --git a/omnigent/resources/skills/space/references/sdk.md b/omnigent/resources/skills/space/references/sdk.md
+index 2e327c49cead6ed0afc7343f08fc7af97a6f9e8d..a3e9320d37aecca83c9bf301fbf7cf25914d7eaf 100644
+--- a/omnigent/resources/skills/space/references/sdk.md
++++ b/omnigent/resources/skills/space/references/sdk.md
+@@ -490,8 +490,13 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
+   `noopener,noreferrer`; non-`https:` schemes and relative URLs are refused.
+ - **Errors.** `error.code` is one of `SpaceWireErrorCode`: `CONFLICT`, `NOT_FOUND`, `PERMISSION_DENIED`,
+   `INVALID_ARGUMENT`, `UNSUPPORTED`, `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `REVISION_CHANGED` and others. Treat an
+-  unknown code as a generic failure. `REVISION_CHANGED` means a new version was published: reload the page. Keep
+-  `error.requestId` out of messages shown to people.
++  unknown code as a generic failure. `REVISION_CHANGED` means a new version dropped
++  the collection this call uses. Keep `error.requestId` out of messages shown to people.
++- **When a new version is published while the page is open.** A page the viewer has used stays on screen, and its
++  reads, writes, actions and links keep working for every collection the new version still has, under its rules.
++  The viewer's sessions and tickets are no longer readable from it. A call on another collection fails with
++  `REVISION_CHANGED`: keep what the viewer typed and say it was not saved. Never
++  clear a field before its write succeeds.
+ 
+ ### Showing a write before it is saved
+ 
+diff --git a/omnigent/server/spaces.py b/omnigent/server/spaces.py
+index 8d304768897b8a9b3d2673282538d7fea9e3ad3e..c3a376973d115fbdd3698f644dd61ad30b2c6ab0 100644
+--- a/omnigent/server/spaces.py
++++ b/omnigent/server/spaces.py
+@@ -257,6 +257,8 @@ def space_failure(error: Exception, request_id: str | None = None) -> JSONRespon
+     reason = details.get("reason") if details else None
+     note(space_error_code=code, space_error_reason=reason if isinstance(reason, str) else None)
+     payload: dict[str, Any] = {"code": code, "message": message, "request_id": request_id}
++    if newer_revision := getattr(error, "newer_revision", None):
++        details = {**(details or {}), "newer_revision": newer_revision}
+     if details:
+         payload["details"] = details
+     return JSONResponse({"error": payload}, status_code=status, headers=headers)
+@@ -2659,7 +2661,10 @@ def create_spaces_router(
+     @router.post("/spaces/{app_id}/rpc")
+     async def rpc(app_id: str, request: Request) -> Response:
+         """The sandboxed frame's data bridge: ``{"protocol": 1, "request_id",
+-        "revision_id", "method", "params"}`` answers ``{"result"}``."""
++        "revision_id", "method", "params"}`` answers ``{"result"}``, with ``published_revision``
++        when a newer revision is published. A page of an older one keeps every
++        collection the newer one still has, under the newer one's rules; a call on another
++        answers 409 ``REVISION_CHANGED``."""
+         body = await _body(request, MAX_RPC_BYTES)
+         request_id = body.get("request_id")
+         if not isinstance(request_id, str) or not 1 <= len(request_id) <= 128:
+@@ -2682,12 +2687,13 @@ def create_spaces_router(
+                 request.state.space_release = None
+                 await reservation(dropping=False)
+         try:
+-            result = await run(
++            payload: dict[str, Any] = await run(
+                 request,
+-                lambda service: service.rpc(app_id, body.get("revision_id"), method, params),
++                lambda service: service.rpc_answer(
++                    app_id, body.get("revision_id"), method, params
++                ),
+                 maintaining_home=True,
+             )
+-            payload: dict[str, Any] = {"result": result}
+             if space_owner_cache_enabled(request.app.state):
+                 payload["routing_key"] = _routing_key(app_id)
+             encoded = canonical_bytes(payload)
+diff --git a/omnigent/spaces/service.py b/omnigent/spaces/service.py
+index cd1e8ce0b620c7480ab4beb0ec19341018968dd9..a39dd7326839a1b0e5a735cac247d7b26b47cd00 100644
+--- a/omnigent/spaces/service.py
++++ b/omnigent/spaces/service.py
+@@ -3387,10 +3387,31 @@ class SpaceService:
+ 
+     def rpc(self, app_id: str, revision_id: Any, method: Any, params: Any) -> Any:
+         """A data call from space code (or an agent's ``sys_space_records``); records'
+-        authors come back as the space-scoped IDs its code sees as the viewer's."""
++        authors come back as the space-scoped IDs its code sees as the viewer's.
++
++        :raises FrontendRevisionChanged: Another revision than *revision_id* is published.
++        """
++        return self._answer(app_id, revision_id, method, params, accept_older=False)["result"]
++
++    def rpc_answer(self, app_id: str, revision_id: Any, method: Any, params: Any) -> dict:
++        """``{"result"}`` of :meth:`rpc` for a page, with ``published_revision`` when *revision_id*
++        is an older one: that page may still be on a screen, with what the viewer typed in it."""
++        return self._answer(app_id, revision_id, method, params, accept_older=True)
++
++    def _answer(
++        self, app_id: str, revision_id: Any, method: Any, params: Any, *, accept_older: bool
++    ) -> dict:
++        requested = _revision_id(revision_id)
++        # Whatever page asks, the call runs under the published revision's rules and approvals.
+         space, permissions, revision, publication = self._active(
+-            app_id, _revision_id(revision_id), frontend=False
++            app_id, None if accept_older else requested, frontend=False
+         )
++        superseded = requested != revision["id"]
++        # A collection's schema and scope never change, so all an open page can lose is a
++        # collection the published revision no longer has. Changed rules answer for themselves.
++        named = params.get("collection") if isinstance(params, dict) else None
++        if superseded and isinstance(named, str) and named not in revision["collections"]:
++            raise FrontendRevisionChanged(revision["id"])
+         viewer_write = (
+             method in DATA_WRITE_METHODS
+             and isinstance(params, dict)
+@@ -3398,9 +3419,16 @@ class SpaceService:
+             and params["collection"] in revision.get("collection_scopes", {})
+         )
+         # Viewer records are in the viewer's own files.
+-        with self._writing_own_files() if viewer_write else contextlib.nullcontext():
+-            result = self._rpc(space, permissions, revision, publication, method, params)
+-        return self._for_space_code(space, result)
++        try:
++            with self._writing_own_files() if viewer_write else contextlib.nullcontext():
++                result = self._rpc(space, permissions, revision, publication, method, params)
++        except Exception as error:
++            # A failed call tells the page around the frame about the newer revision as well.
++            if superseded:
++                error.newer_revision = revision["id"]  # type: ignore[attr-defined]
++            raise
++        answer = {"result": self._for_space_code(space, result)}
++        return {**answer, "published_revision": revision["id"]} if superseded else answer
+ 
+     def _committed_hook(
+         self, space: Space, revision: dict
+diff --git a/tests/server/routes/test_spaces_routes.py b/tests/server/routes/test_spaces_routes.py
+index 57da5bcddf45ab823824dd633200efc492147039..d94f3a26690f610f8f99c9c5e2882cb6efdce184 100644
+--- a/tests/server/routes/test_spaces_routes.py
++++ b/tests/server/routes/test_spaces_routes.py
+@@ -514,12 +514,45 @@ async def test_the_frame_learns_when_the_published_revision_changed(
+         json={"revision_id": revision.json()["id"], "if_version": space["version"]},
+         headers=_as(ALICE),
+     )
++    same = await client.post(f"{base}/rpc", json=_rpc(space, "get", id="x"), headers=_as(ALICE))
++    # Its collection is unchanged, so the open page is answered and told of the newer revision.
++    assert same.status_code == 200
++    assert same.json()["result"] is None
++    assert same.json()["published_revision"] == newer.json()["published_revision"]
++
++    # The newer revision has no data.write: the refusal keeps its own code and says so too.
++    denied = await client.post(
++        f"{base}/rpc",
++        json=_rpc(space, "create", id="x", value={}, operation_id="op-1"),
++        headers=_as(ALICE),
++    )
++    assert denied.status_code == 403
++    assert denied.json()["error"]["code"] == "PERMISSION_DENIED"
++    assert denied.json()["error"]["details"] == {
++        "newer_revision": newer.json()["published_revision"]
++    }
++
++    changed = await client.post(
++        f"{base}/revisions",
++        json={
++            "html": "<main>v3</main>",
++            "sdk_version": 1,
++            "capabilities": ["data.read"],
++            "collections": {"notes": {"type": "object"}},
++        },
++        headers=_as(ALICE),
++    )
++    newest = await client.post(
++        f"{base}/publish",
++        json={"revision_id": changed.json()["id"], "if_version": newer.json()["version"]},
++        headers=_as(ALICE),
++    )
+     stale = await client.post(f"{base}/rpc", json=_rpc(space, "get", id="x"), headers=_as(ALICE))
+     assert stale.status_code == 409
+     assert stale.json()["error"]["request_id"] == "req-1"
+     assert stale.json()["error"]["details"] == {
+         "reason": "REVISION_CHANGED",
+-        "published_revision": newer.json()["published_revision"],
++        "published_revision": newest.json()["published_revision"],
+     }
+ 
+ 
+@@ -2292,12 +2325,12 @@ async def test_rpc_and_action_progress_polls_log_only_their_failures(
+         headers=_as(ALICE),
+     )
+     assert undeclared.status_code == 400, undeclared.text
+-    unknown_revision = await client.post(
++    dropped_collection = await client.post(
+         f"{base}/rpc",
+-        json=_rpc(space, "changes", revision="0" * 32),
++        json=_rpc(space, "changes", revision="0" * 32, collection="dropped"),
+         headers=_as(ALICE),
+     )
+-    assert unknown_revision.status_code == 409, unknown_revision.text
++    assert dropped_collection.status_code == 409, dropped_collection.text
+     progress = await client.get(f"{base}/actions/progress", headers=_as(ALICE))
+     assert progress.status_code == 200, progress.text
+     too_many = await client.get(
+diff --git a/tests/spaces/test_space_service.py b/tests/spaces/test_space_service.py
+index 0894be83520bdda9ff74f639145a33e102070eea..adbd6c03d47fd807fa181d2f6374809a9f16792b 100644
+--- a/tests/spaces/test_space_service.py
++++ b/tests/spaces/test_space_service.py
+@@ -173,6 +173,71 @@ def test_revision_publication_preserves_data_and_requires_latest_publication_ver
+         service.publish(app["id"], {"revision_id": competing["id"], "if_version": app["version"]})
+ 
+ 
++def test_a_replaced_page_keeps_saving_to_collections_the_new_revision_left_as_they_were(
++    spaces: Fixture,
++) -> None:
++    service = spaces.service()
++    app = publish_board(service)
++    unique = {"name": "one_title", "kind": "unique", "collection": "cards", "fields": ["title"]}
++
++    def publish(current: dict, **changes: object) -> dict:
++        body = {
++            "html": "<main>Synthetic new look</main>",
++            "sdk_version": 1,
++            "capabilities": ["data.read", "data.write"],
++            "collections": {**CARDS, "drafts": {"type": "object"}},
++            **changes,
++        }
++        revision = service.create_revision(app["id"], body)
++        return service.publish(
++            app["id"], {"revision_id": revision["id"], "if_version": current["version"]}
++        )
++
++    def page(shown: dict, method: str, **params: object) -> object:
++        """The call the page of *shown*, the space as it was then, makes."""
++        body = {**params, "collection": "cards"}
++        revision_id = shown["published_revision"]
++        return service.rpc_answer(app["id"], revision_id, f"data.v1.{method}", body)["result"]
++
++    newer = publish(app)
++    # The page that was open before still saves what its viewer typed, and learns of the new one.
++    typed = page(app, "create", id="c1", value={"title": "Typed"}, operation_id="op-1")
++    assert page(newer, "get", id="c1") == typed
++    answer = service.rpc_answer(
++        app["id"], app["published_revision"], "data.v1.list", {"collection": "cards"}
++    )
++    assert answer["published_revision"] == newer["published_revision"]
++    current = service.rpc_answer(
++        app["id"], newer["published_revision"], "data.v1.list", {"collection": "cards"}
++    )
++    assert current == {"result": answer["result"]}
++    assert "cursor" in page(app, "changes")
++
++    # The published revision's approvals and rules hold for every page.
++    read_only = publish(newer, capabilities=["data.read"])
++    assert page(app, "get", id="c1") == typed
++    with pytest.raises(SpaceError) as denied:
++        page(app, "create", id="c2", value={"title": "No"}, operation_id="op-2")
++    assert denied.value.code == "PERMISSION_DENIED"
++    ruled = publish(read_only, constraints=[unique])
++    with pytest.raises(ConstraintViolation):
++        page(app, "create", id="c3", value={"title": "Typed"}, operation_id="op-3")
++    # What the new rule allows is saved: the page isn't refused because a rule was added.
++    page(app, "create", id="c4", value={"title": "Other"}, operation_id="op-4")
++
++    # Only a collection the published revision no longer has is refused.
++    dropped = publish(ruled, collections={"notes": {"type": "object"}})
++    with pytest.raises(Conflict) as gone:
++        page(app, "get", id="c1")
++    assert gone.value.details == {  # type: ignore[attr-defined]
++        "reason": "REVISION_CHANGED",
++        "published_revision": dropped["published_revision"],
++    }
++    # A caller that is no page, such as the update socket, keeps to the published revision.
++    with pytest.raises(Conflict):
++        rpc(service, ruled, "get", id="c1")
++
++
+ def test_publishing_a_new_revision_of_a_live_space_without_its_version_says_so(
+     spaces: Fixture,
+ ) -> None:
+diff --git a/tests/spaces/test_space_viewer_scope.py b/tests/spaces/test_space_viewer_scope.py
+index f8565a8cc22ad54b664fb3cf644bfb00f88463ca..9caced7a13985a86375b5e6989b00ad152a05bfc 100644
+--- a/tests/spaces/test_space_viewer_scope.py
++++ b/tests/spaces/test_space_viewer_scope.py
+@@ -45,12 +45,12 @@ def publish(service: SpaceService, **kwargs) -> dict:
+ 
+ 
+ def call(service: SpaceService, app: dict, method: str, collection: str, **params):
+-    return service.rpc(
++    return service.rpc_answer(
+         app["id"],
+         app["published_revision"],
+         "data.v1." + method,
+         {"collection": collection, **params},
+-    )
++    )["result"]
+ 
+ 
+ def listed(service: SpaceService, app: dict, collection: str) -> list:
+@@ -78,6 +78,14 @@ def test_each_viewer_reads_and_writes_only_their_own_viewer_records(spaces: Fixt
+     with pytest.raises(SpaceError) as refused:
+         call(reader, app, "create", "catalog", value={"title": "x"}, operation_id="r1")
+     assert refused.value.code == "PERMISSION_DENIED"
++    # A newer version published while the reader has the page open changes none of that.
++    newer = revision(owner, app)
++    owner.publish(app["id"], {"revision_id": newer["id"], "if_version": app["version"]})
++    call(reader, app, "create", "progress", id="c2", value={"state": "done"}, operation_id="p2")
++    assert [name for name, _ in listed(reader, app, "progress")] == ["c1", "c2"]
++    assert listed(owner, app, "progress") == [("c1", {"state": "done"})]
++    with pytest.raises(SpaceError):
++        call(reader, app, "create", "catalog", value={"title": "x"}, operation_id="r2")
+     # The page a read-only viewer loads may write, so its own records can be saved.
+     assert "data.write" in reader.content(app["id"])["capabilities"]
+     assert reader.describe(app["id"])["collection_scopes"] == {"progress": "viewer"}
+diff --git a/web/src/spaces/api/spaceApi.ts b/web/src/spaces/api/spaceApi.ts
+index a6cc4f17f024d1649bf0042304290722cd3eb36e..23cecafa4482f753db4decf9967c87d02bf295d1 100644
+--- a/web/src/spaces/api/spaceApi.ts
++++ b/web/src/spaces/api/spaceApi.ts
+@@ -965,14 +965,22 @@ export async function callSpaceRpc(
+   appId: string,
+   rpc: SpaceRpcRequest,
+   signal?: AbortSignal,
++  onNewerRevision?: () => void,
+ ): Promise<unknown> {
+   const body = await spaceRequest(appPath(appId, "/rpc"), {
+     method: "POST",
+     body: JSON.stringify(rpc),
+     signal,
++  }).catch((error: unknown) => {
++    // Failed for a reason of its own, and a newer revision is published as well.
++    if (error instanceof SpaceApiError && isRecord(error.details) && error.details.newer_revision)
++      onNewerRevision?.();
++    throw error;
+   });
+   // An RPC answer names the owner of the space it was sent to, and no other space.
+   if (isRecord(body)) noteRoutingKey(appId, body.routing_key);
++  // Answered, though a newer revision than the one that asked is published.
++  if (isRecord(body) && typeof body.published_revision === "string") onNewerRevision?.();
+   return isRecord(body) ? body.result : undefined;
+ }
+ 
+diff --git a/web/src/spaces/host/SpaceFrame.test.tsx b/web/src/spaces/host/SpaceFrame.test.tsx
+index 0ba68ad3e85b05d2939fc8c57e6cb629b71dcf8b..70fc7e068a4f27da561e578b0502ba9e8e174005 100644
+--- a/web/src/spaces/host/SpaceFrame.test.tsx
++++ b/web/src/spaces/host/SpaceFrame.test.tsx
+@@ -541,6 +541,61 @@ describe("SpaceFrame", () => {
+     expect(FakeMessageChannel.created.at(-1)?.port1).toBe(port);
+   });
+ 
++  it.each([
++    {
++      outcome: "work",
++      status: 200,
++      answer: { result: { id: "c1", version: "v1", value: {} }, published_revision: "rev-2" },
++      expected: { ok: true },
++    },
++    {
++      outcome: "fail for a reason of their own",
++      status: 403,
++      answer: {
++        error: { code: "PERMISSION_DENIED", message: "No", details: { newer_revision: "rev-2" } },
++      },
++      expected: { ok: false, error: expect.objectContaining({ code: "PERMISSION_DENIED" }) },
++    },
++  ])("tells the page around it once that a newer revision is out, when its calls $outcome", async ({
++    status,
++    answer,
++    expected,
++  }) => {
++    vi.stubGlobal(
++      "fetch",
++      vi.fn(
++        async () =>
++          new Response(JSON.stringify(answer), {
++            status,
++            headers: { "Content-Type": "application/json" },
++          }),
++      ),
++    );
++    const onRevisionChanged = vi.fn();
++    const view = render(
++      <MemoryRouter>
++        <SpaceFrame app={APP} content={CONTENT} onRevisionChanged={onRevisionChanged} />
++      </MemoryRouter>,
++    );
++    const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
++    const frameWindow = frame.contentWindow as Window;
++    vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
++    greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
++    const port = FakeMessageChannel.created.at(-1)?.port1 as FakeMessageChannel["port1"];
++    const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
++    for (const id of ["r1", "r2"]) {
++      const params = { collection: "cards", id: "c1" };
++      const data = { v: 1, kind: "request", id, method: "data.v1.get", params, deadlineMs: 5_000 };
++      act(() => onMessage(new MessageEvent("message", { data })));
++      await waitFor(() =>
++        expect(port.postMessage.mock.calls.map(([message]) => message)).toContainEqual(
++          expect.objectContaining({ kind: "response", id, ...expected }),
++        ),
++      );
++    }
++    expect(onRevisionChanged).toHaveBeenCalledTimes(1);
++  });
++
+   describe("watch cache hand-off", () => {
+     const frameContext: SpaceWatchCacheContext = {
+       origin: window.location.origin,
+diff --git a/web/src/spaces/host/SpaceFrame.tsx b/web/src/spaces/host/SpaceFrame.tsx
+index bbc6dc880dea997220ad1293c830c33c4942281b..4360f572682540e08b17d0753b0bfdd41d3573b1 100644
+--- a/web/src/spaces/host/SpaceFrame.tsx
++++ b/web/src/spaces/host/SpaceFrame.tsx
+@@ -1345,6 +1345,14 @@ export function SpaceFrame({
+       const cachedReads =
+         watchCache?.cache.readsFor(watchCache.context, SPACE_CACHED_READS_MAX_BYTES) ?? [];
+       const channel = new MessageChannel();
++      // Every answer to an outdated page says so; the page around the frame is told once.
++      let newerRevisionNoted = false;
++      const noteNewerRevision = () => {
++        if (newerRevisionNoted) return;
++        newerRevisionNoted = true;
++        bridgeRef.current?.setSuperseded();
++        latestRef.current.onRevisionChanged();
++      };
+       bridgeRef.current = startSpaceBridge({
+         port: channel.port1,
+         context: cachedReads.length > 0 ? { ...context, cachedReads } : context,
+@@ -1364,6 +1372,7 @@ export function SpaceFrame({
+                   params,
+                 },
+                 signal,
++                noteNewerRevision,
+               ),
+         openPage: preview ? undefined : openPage,
+         requestAction: preview ? undefined : requestAction,
+@@ -1422,7 +1431,7 @@ export function SpaceFrame({
+         pendingInput: preview ? undefined : { read: readPendingInput, show: showPendingInput },
+         onRevisionChanged: () => {
+           reportFrameError("revision_changed", "REVISION_CHANGED");
+-          latestRef.current.onRevisionChanged();
++          noteNewerRevision();
+         },
+         onRpcFailed: (code) =>
+           reportFrameError("rpc_failed", SPACE_ERROR_CODES.has(code) ? code : "other"),
+diff --git a/web/src/spaces/host/spaceBridge.test.ts b/web/src/spaces/host/spaceBridge.test.ts
+index bc05c083baff37b52f81e7b659bac2b3e98c03ac..91607e5f516c25fa5e8c88a9f3d09b9e8a29ddb8 100644
+--- a/web/src/spaces/host/spaceBridge.test.ts
++++ b/web/src/spaces/host/spaceBridge.test.ts
+@@ -330,7 +330,7 @@ describe("startSpaceBridge", () => {
+     );
+   });
+ 
+-  it("reports a published revision change once and refuses later calls", async () => {
++  it("reports a published revision change once and leaves later calls to the server", async () => {
+     const onRevisionChanged = vi.fn<() => void>();
+     const callRpc = vi.fn<CallRpc>().mockRejectedValue(
+       new SpaceApiError({
+@@ -340,7 +340,8 @@ describe("startSpaceBridge", () => {
+         details: { reason: "REVISION_CHANGED", published_revision: "rev-2" },
+       }),
+     );
+-    const { port } = start({ callRpc, onRevisionChanged });
++    const openPage = vi.fn(() => true);
++    const { port } = start({ callRpc, onRevisionChanged, openPage });
+ 
+     port.fromFrame(request("r1", "data.v1.get", { collection: "cards", id: "c1" }));
+     await waitFor(() =>
+@@ -351,12 +352,56 @@ describe("startSpaceBridge", () => {
+     );
+     port.fromFrame(request("r2", "data.v1.get", { collection: "cards", id: "c1" }));
+ 
+-    expect(port.responseFor("r2")).toMatchObject({
+-      ok: false,
+-      error: { code: "REVISION_CHANGED" },
+-    });
++    await waitFor(() =>
++      expect(port.responseFor("r2")).toMatchObject({
++        ok: false,
++        error: { code: "REVISION_CHANGED" },
++      }),
++    );
+     expect(onRevisionChanged).toHaveBeenCalledTimes(1);
+-    expect(callRpc).toHaveBeenCalledTimes(1);
++
++    // Only the server knows which collections stayed the same: what the viewer typed is saved.
++    callRpc.mockResolvedValueOnce({ id: "n1", version: "v1", value: { text: "typed" } });
++    port.fromFrame(
++      request("w1", "data.v1.create", {
++        collection: "notes",
++        value: { text: "typed" },
++        operationId: "op-1",
++      }),
++    );
++    await waitFor(() => expect(port.responseFor("w1")).toMatchObject({ ok: true }));
++
++    port.fromFrame(request("r3", "navigation.v1.openUrl", { url: "https://example.com/" }));
++    port.fromFrame(request("r4", "navigation.v1.openSession", { sessionId: "conv_1" }));
++    await waitFor(() => expect(port.responseFor("r4")).toMatchObject({ ok: true }));
++    expect(port.responseFor("r3")).toMatchObject({ ok: true });
++    expect(openPage).toHaveBeenCalledTimes(2);
++  });
++
++  it("stops reading the viewer's sessions once a newer revision is out, but still saves", async () => {
++    const read = vi.fn(async () => []);
++    const callRpc = vi.fn<CallRpc>().mockResolvedValue({ id: "c1", version: "v1", value: {} });
++    const { port, bridge } = start({
++      callRpc,
++      context: { ...CONTEXT, capabilities: ["data.read", "data.write", "sessions.read"] },
++      pendingInput: { read, show: async () => ({ token: "t" }) },
++    });
++    port.fromFrame(request("s1", "sessions.v1.pendingInput", { subscribe: true }));
++    await waitFor(() => expect(port.responseFor("s1")).toMatchObject({ ok: true }));
++    const events = () =>
++      port.posted.filter((m) => (m as { event?: string }).event === "sessions.pendingInput");
++
++    bridge.setSuperseded();
++    bridge.setPendingInput([{ sessionId: "s", kind: "question", since: 1, count: 1 } as never]);
++    expect(events()).toHaveLength(0);
++    port.fromFrame(request("s2", "sessions.v1.pendingInput", {}));
++    expect(port.responseFor("s2")).toMatchObject({ error: { code: "REVISION_CHANGED" } });
++    expect(read).toHaveBeenCalledTimes(1);
++
++    port.fromFrame(
++      request("w1", "data.v1.create", { collection: "cards", value: {}, operationId: "op-1" }),
++    );
++    await waitFor(() => expect(port.responseFor("w1")).toMatchObject({ ok: true }));
+   });
+ 
+   it("passes through a server error code it does not know instead of mapping the status", async () => {
+diff --git a/web/src/spaces/host/spaceBridge.ts b/web/src/spaces/host/spaceBridge.ts
+index 49cb13fed0a452f53ea5633e0b7b1e0c74d528bb..53410df2eae6eef9e543d135099f7c2779fd8fc3 100644
+--- a/web/src/spaces/host/spaceBridge.ts
++++ b/web/src/spaces/host/spaceBridge.ts
+@@ -142,6 +142,11 @@ export interface StartSpaceBridgeOptions {
+   watchCache?: { cache: SpaceWatchCache; context: SpaceWatchCacheContext };
+   /** Called with a watch's collection and list limit when the frame first reads it. */
+   onWatchRead?: (collection: string, limit: number) => void;
++  /**
++   * Told once, when the server first refuses a call because a newer revision changed what it
++   * uses. Later calls still go out: the viewer may be using the page, and only the server knows
++   * which of its collections stayed the same.
++   */
+   onRevisionChanged?: () => void;
+   /** Receives the wire code of a data call the server refused or failed (not a revision change). */
+   onRpcFailed?: (code: string) => void;
+@@ -194,6 +199,12 @@ export interface SpaceBridge {
+    * the frame makes is refused: a parked space reads and writes nothing.
+    */
+   setParked: (parked: boolean) => void;
++  /**
++   * A newer revision is published. The server judges the frame's record calls and actions by it,
++   * but the host answers for the viewer's sessions and tickets, which that revision may no longer
++   * ask for: the frame gets no more of those.
++   */
++  setSuperseded: () => void;
+   /**
+    * Whether the viewer's decision on letting the space see their sessions is open. While it is,
+    * the deadlines of `sessions.v1.*` calls wait for it; the frame is told so it holds its own.
+@@ -908,6 +919,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+   let violations = 0;
+   let closed = false;
+   let revisionChanged = false;
++  let superseded = false;
+   // Whether the frame asked to be told of pending input changes, and what it was last told.
+   let pendingInputSubscribed = false;
+   let pendingInputSent = "";
+@@ -1294,13 +1306,6 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+       fail(message.id, { code: "UNAVAILABLE", message: "This space is not on screen." });
+       return;
+     }
+-    if (revisionChanged) {
+-      fail(message.id, {
+-        code: "REVISION_CHANGED",
+-        message: "A newer revision of this app was published.",
+-      });
+-      return;
+-    }
+     const required = SPACE_METHOD_CAPABILITY[message.method];
+     if (required !== null && !granted.has(required)) {
+       fail(message.id, {
+@@ -1309,6 +1314,13 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+       });
+       return;
+     }
++    if (superseded && (required === "sessions.read" || required === "tickets.read")) {
++      fail(message.id, {
++        code: "REVISION_CHANGED",
++        message: "A newer version of this space was published. Reload it to see this again.",
++      });
++      return;
++    }
+     if (inFlight.size >= SPACE_LIMITS.maxInFlightRequests || !withinRateBudget()) {
+       fail(message.id, {
+         code: "RESOURCE_EXHAUSTED",
+@@ -1340,7 +1352,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+       });
+     },
+     setPendingInput: (items, answeredSessionIds = []) => {
+-      if (closed || !pendingInputSubscribed) return;
++      if (closed || superseded || !pendingInputSubscribed) return;
+       const key = pendingInputKey(items, answeredSessionIds);
+       if (key === pendingInputSent) return;
+       pendingInputSent = key;
+@@ -1388,6 +1400,9 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+         hidden,
+       });
+     },
++    setSuperseded: () => {
++      superseded = true;
++    },
+     setParked: (parked) => {
+       if (closed) return;
+       frameParked = parked;
