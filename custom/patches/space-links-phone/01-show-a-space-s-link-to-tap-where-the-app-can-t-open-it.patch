@@ -14,8 +14,20 @@ A browser now opens the tab so that a refusal is noticed. When it is refused,
 and always in the phone apps, a bar above the space shows the destination and
 the full address with Open and Copy address. A tap there is a real gesture on
 Omnigent's own page, which both apps hand to the system browser. The bar goes
-away once the page goes out of sight after that tap, or with its x. It takes
-the same gesture gate as before and holds one link at a time.
+away once the page goes out of sight after that tap, or with its x, and holds
+one link at a time.
+
+The gesture gate infers a click from focus and misses some real ones. A swipe on
+Omnigent's own page left focus in the space, so the next click there moved
+nothing the gate could see and was refused: a link did not open, and Send did
+not reach the session. Such a gesture now moves focus out of the frame.
+
+For clicks it still misses, a web link goes to the bar too, where the tap is a
+click it does see, and an action asks there with Send and Don't send, showing
+its name and params. Neither happens by itself or takes focus. There is one bar
+at a time, and a missed click can't bring one back for three seconds after it
+goes away, so a space can't swap a request under the viewer's finger. An action
+request waits 60 seconds by default, up from 15, to leave time to answer.
 
 - The phone apps don't try on their own first: Android's shell starts a
   sign-in for another site's address without a gesture, and a scripted
@@ -34,25 +46,43 @@ Not upstream yet: proposed from fix/space-links-phone; drop this copy once it me
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- designs/SPACES.md                             |  10 ++
+ designs/SPACES.md                             |  28 +-
  feature-map/sessions.md                       |   3 +
- .../resources/skills/space/references/sdk.md  |   6 +-
- web/src/lib/openLinkInApp.test.ts             |  25 +++
- web/src/lib/openLinkInApp.ts                  |  19 ++-
- web/src/spaces/host/SpaceFrame.test.tsx       | 158 ++++++++++++++++--
- web/src/spaces/host/SpaceFrame.tsx            |  27 ++-
- web/src/spaces/host/SpaceLinkBar.test.tsx     |  87 ++++++++++
- web/src/spaces/host/SpaceLinkBar.tsx          | 128 ++++++++++++++
- web/src/spaces/sdk/omnigentSdkTypes.ts        |   2 +
- 10 files changed, 448 insertions(+), 17 deletions(-)
+ .../resources/skills/space/references/sdk.md  |  11 +-
+ web/src/lib/openLinkInApp.test.ts             |  25 ++
+ web/src/lib/openLinkInApp.ts                  |  19 +-
+ web/src/spaces/host/SpaceActionBar.tsx        |  66 +++
+ web/src/spaces/host/SpaceFrame.test.tsx       | 392 ++++++++++++++++--
+ web/src/spaces/host/SpaceFrame.tsx            | 162 +++++++-
+ web/src/spaces/host/SpaceLinkBar.test.tsx     |  87 ++++
+ web/src/spaces/host/SpaceLinkBar.tsx          | 138 ++++++
+ web/src/spaces/host/spaceBridge.test.ts       |   1 +
+ web/src/spaces/host/spaceBridge.ts            |  13 +-
+ web/src/spaces/host/spaceGestureGate.test.ts  |  10 +-
+ web/src/spaces/host/spaceGestureGate.ts       |  12 +-
+ .../sdk/omnigentSdkRuntimeSource.test.ts      |   2 +
+ .../spaces/sdk/omnigentSdkRuntimeSource.ts    |   3 +-
+ web/src/spaces/sdk/omnigentSdkTypes.ts        |   5 +-
+ web/src/spaces/sdk/spaceProtocol.ts           |   2 +
+ 18 files changed, 920 insertions(+), 59 deletions(-)
+ create mode 100644 web/src/spaces/host/SpaceActionBar.tsx
  create mode 100644 web/src/spaces/host/SpaceLinkBar.test.tsx
  create mode 100644 web/src/spaces/host/SpaceLinkBar.tsx
 
 diff --git a/designs/SPACES.md b/designs/SPACES.md
-index 9e246e0e63d5a5d2821e8a597837825a8c9e52c7..775a4fb900a59e381c48a40c99c648b881039c55 100644
+index 9e246e0e63d5a5d2821e8a597837825a8c9e52c7..89a51f98ffa00cd7a973d9ffb08d7b6842cfb5bf 100644
 --- a/designs/SPACES.md
 +++ b/designs/SPACES.md
-@@ -289,6 +289,16 @@ the SDK at any time, so the web app (`spaceGestureGate.ts`) reads only host-side
+@@ -282,13 +282,39 @@ the SDK at any time, so the web app (`spaceGestureGate.ts`) reads only host-side
+ - The frame is the focused element. A click or Tab into the frame focuses it, a click elsewhere
+   moves focus away, and a cross-origin frame cannot take focus by script without a gesture.
+ - No gesture reached Omnigent's own document since the frame took focus, because some host
+-  controls keep focus where it was on mousedown.
++  controls keep focus where it was on mousedown, and so does a swipe. Such a gesture also moves
++  focus from the frame to its container, so the next click inside is one the host can see.
+ - The call falls in a rate-limited activation window, not a single-use gesture. The host can't see
+   clicks inside the frame, so after each decision it moves focus to the frame's container (Tab
+   goes back in), and the next gesture inside focuses the frame again. A frame that refocuses
    itself needs its own activation, and calls are spaced at least a second apart, which bounds
    what one click can start; a later call after the frame is activated again is allowed.
  
@@ -61,8 +91,23 @@ index 9e246e0e63d5a5d2821e8a597837825a8c9e52c7..775a4fb900a59e381c48a40c99c648b8
 +which, so Omnigent doesn't try there. In both cases it shows the link in a bar of its own above
 +the space (`SpaceLinkBar.tsx`), where the viewer's tap opens it. The bar names the destination,
 +holds one link at a time and takes a gesture like any navigation, so a space can neither hide
-+where a link goes nor stack bars over the page. Focus moves to its link and, once it is dismissed,
-+to the frame's container, so the space's next call still needs a new gesture. The Android app
++where a link goes nor stack bars over the page.
++
++These checks infer a click from focus, so they can still miss a real one. A web link refused for
++that would leave the viewer no way to open it, so it goes to the bar too: the tap there is a
++gesture the host does see. An action asks the same way, in a bar with **Send** and **Don't send**
++(`SpaceActionBar.tsx`) that shows its name and params in full, for viewers who can run it. The
++space's call waits for the answer up to its own deadline (60 seconds unless it sets one), and then
++the bar goes away unsent. What comes this way never opens or sends by itself and takes no focus.
++There is one bar at a time: a missed click can't replace it, nor bring one back for three seconds
++after it goes away for whatever reason, so a space can't swap a request under the viewer's finger;
++**Send** also waits half a second and answers only the request it shows. A click Omnigent does see in
++the space takes the bar's place. Meanwhile, and for everything else a space asks for without a
++gesture, the call is refused.
++
++After a click Omnigent saw, focus moves to the bar's link. Once either bar is closed it moves to
++the frame's container, unless the viewer has moved on to another field, so the space's next call
++still needs a new gesture. The Android app
 +loads its server's own addresses, and its Databricks workspace's, over itself even from a tap, so
 +for those the bar only offers to copy the address.
 +
@@ -70,24 +115,36 @@ index 9e246e0e63d5a5d2821e8a597837825a8c9e52c7..775a4fb900a59e381c48a40c99c648b8
  is sent to the viewer's own space session as a message saying which space asked and with what
  params, which the session treats as a request to consider, not as instructions. A
 diff --git a/feature-map/sessions.md b/feature-map/sessions.md
-index 47c8f88335034f5066c6bcf4332483dc33c93dfe..4e7c16fa8d5c6414bbda9ea692550979d1e59eaf 100644
+index 47c8f88335034f5066c6bcf4332483dc33c93dfe..96dc396dc2e800eb63508d1135ec53ee7407d912 100644
 --- a/feature-map/sessions.md
 +++ b/feature-map/sessions.md
 @@ -990,6 +990,9 @@ the header menu), and each place is a separate entry point.
    on a phone); answering there updates the session, the Inbox and the space at once, and an
    answer given elsewhere closes the popover. Where was I shows **Awaiting response** and
    **Answer** on its session cards, and on sessions in task rows and among the other sessions, while live status is on.
-+  A web link in a space (`navigation.openUrl`) opens in a new tab. In the phone apps, or when the browser blocks
-+  the tab, a bar above the space shows the address with **Open** and **Copy address**; it goes away once the
-+  link opened, or with its ×.
++  A web link in a space (`navigation.openUrl`) opens in a new tab. In the phone apps, when the browser blocks
++  the tab, or when Omnigent didn't recognize the click, a bar above the space shows the address with **Open** and **Copy address**; it goes away once the
++  link opened, or with its ×. An action whose click Omnigent didn't recognize shows above the space too, with **Send** and **Don't send**.
    The Spaces page lists the viewer's spaces and, with sharing, a **Shared with you** section
    (where the server can't list shares, the shared spaces the viewer has opened); each
    row's **⋯** menu has **Rename**, **Pin to sidebar** / **Unpin from sidebar** and
 diff --git a/omnigent/resources/skills/space/references/sdk.md b/omnigent/resources/skills/space/references/sdk.md
-index 2e327c49cead6ed0afc7343f08fc7af97a6f9e8d..23db2a66081f62f1f5c9377e6cffc579a8f1f924 100644
+index 2e327c49cead6ed0afc7343f08fc7af97a6f9e8d..3565014296f83b8bb46e92a6b428edec9c7b720c 100644
 --- a/omnigent/resources/skills/space/references/sdk.md
 +++ b/omnigent/resources/skills/space/references/sdk.md
-@@ -485,9 +485,13 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
+@@ -401,7 +401,10 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
+   (`DEADLINE_EXCEEDED`, or `UNAVAILABLE`), pass `idempotencyKey: error.operationId`: the server returns the
+   original result instead of applying the change twice. A fresh key is used per call by default.
+ - **Requesting an action.** `agent.request(action, params)` asks the viewer's space session to carry out an action
+-  the revision declares. It needs a click inside the app and Can edit access (`PERMISSION_DENIED` otherwise). It
++  the revision declares. It needs a click inside the app and Can edit access (`PERMISSION_DENIED` otherwise). When
++  Omnigent can't tell that the viewer clicked, it shows them the request above the space with **Send** and
++  **Don't send**, and the call waits for their answer until its `timeoutMs` (60 s by default): show it as being sent
++  meanwhile. If they don't send it, the call fails; offer to try again. It
+   resolves with a receipt: `delivery` is `sent`, `starting` (the viewer is starting their space session), or
+   `merged` (the same action with the same params was still open, and `actionId` is that one). Retry an unknown
+   outcome with `idempotencyKey: error.operationId`; the first receipt comes back even after the action finished.
+@@ -485,9 +488,13 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
    otherwise keep a retry timer.
  - **Navigation.** Each navigation call must follow a click inside the app. `display` is `tab` (the default), `page`
    (this tab, with Back returning to the app), or `panel` (beside this app, for `newSession` and `openSession` only).
@@ -95,9 +152,9 @@ index 2e327c49cead6ed0afc7343f08fc7af97a6f9e8d..23db2a66081f62f1f5c9377e6cffc579
    `newSession`'s prompt is a draft the viewer reads before sending. `newAutomation` always opens the create dialog.
    `openUrl(url)` opens any external `https:` URL (without embedded credentials) in a new browser tab with
 -  `noopener,noreferrer`; non-`https:` schemes and relative URLs are refused.
-+  `noopener,noreferrer`; non-`https:` schemes and relative URLs are refused. In the phone apps, and in a browser
-+  that blocks the new tab, Omnigent shows the address above the space with **Open** and **Copy address** instead, for
-+  the viewer to tap. The call resolves in both cases, so it doesn't tell the page whether the link opened; add no
++  `noopener,noreferrer`; non-`https:` schemes and relative URLs are refused. In the phone apps, in a browser
++  that blocks the new tab, and when Omnigent can't tell that the viewer clicked, it shows the address above the space
++  with **Open** and **Copy address** instead (in the Android app, for its own server's addresses, only **Copy address**), for the viewer to tap. The call resolves in all these cases, so it doesn't tell the page whether the link opened; add no
 +  fallback of your own.
  - **Errors.** `error.code` is one of `SpaceWireErrorCode`: `CONFLICT`, `NOT_FOUND`, `PERMISSION_DENIED`,
    `INVALID_ARGUMENT`, `UNSUPPORTED`, `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `REVISION_CHANGED` and others. Treat an
@@ -182,8 +239,80 @@ index b7f2a9acd5c6aca3f3b83ec0d014b1dfe338b93a..77d52e32f13bdcf979ccb5b9a79b854d
  /**
   * Open an http(s) `href` in the default browser the user chose, when that is in the app: the
   * session's Chrome browser tab, else an in-app browser tab. Returns true when routed (the caller
+diff --git a/web/src/spaces/host/SpaceActionBar.tsx b/web/src/spaces/host/SpaceActionBar.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..a49ae080867ca1bdc62a8a5e9feec404184c0840
+--- /dev/null
++++ b/web/src/spaces/host/SpaceActionBar.tsx
+@@ -0,0 +1,66 @@
++import { useEffect, useState } from "react";
++
++import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
++import { Button } from "@/components/ui/button";
++
++import type { SpaceActionRequest } from "./spaceBridge";
++
++// How long Send waits once the bar appears, so a tap meant for what was there before sends nothing.
++const SEND_DELAY_MS = 500;
++
++/**
++ * An action a space asked for without a click Omnigent saw, for the viewer to send or not. It
++ * shows everything the request says, since the space chose it, and takes no focus. Key it by
++ * request, so a press that began on one request's Send can't end on another's.
++ */
++export function SpaceActionBar({
++  request,
++  onSend,
++  onDismiss,
++}: {
++  request: SpaceActionRequest;
++  onSend: () => void;
++  onDismiss: () => void;
++}) {
++  const [ready, setReady] = useState(false);
++  useEffect(() => {
++    const timer = window.setTimeout(() => setReady(true), SEND_DELAY_MS);
++    return () => window.clearTimeout(timer);
++  }, []);
++
++  return (
++    <Alert className="sticky top-0 z-10 shrink-0">
++      <AlertTitle>This space wants to send its agent a request</AlertTitle>
++      <AlertDescription className="min-w-0">
++        <div>Omnigent didn’t recognize a click in the space, so it hasn’t been sent yet.</div>
++        {/* Long params scroll here, so they can't push the buttons or the space off the screen. */}
++        <div className="max-h-48 overflow-y-auto break-words whitespace-pre-wrap select-text">
++          <div className="font-medium text-foreground">{request.action}</div>
++          {Object.keys(request.params).length > 0 && (
++            <div>{JSON.stringify(request.params, null, 2)}</div>
++          )}
++        </div>
++      </AlertDescription>
++      <div className="mt-2 flex flex-wrap gap-2">
++        <Button
++          size="sm"
++          className="mobile-touch-target"
++          componentId="spaces.action_bar.send"
++          disabled={!ready}
++          onClick={onSend}
++        >
++          Send
++        </Button>
++        <Button
++          size="sm"
++          variant="outline"
++          className="mobile-touch-target"
++          componentId="spaces.action_bar.dismiss"
++          onClick={onDismiss}
++        >
++          Don’t send
++        </Button>
++      </div>
++    </Alert>
++  );
++}
 diff --git a/web/src/spaces/host/SpaceFrame.test.tsx b/web/src/spaces/host/SpaceFrame.test.tsx
-index 0ba68ad3e85b05d2939fc8c57e6cb629b71dcf8b..012d70a5df68c9c1062fb5f447a8cac46dc53734 100644
+index 0ba68ad3e85b05d2939fc8c57e6cb629b71dcf8b..f40c63a6acfc991c836d189a0b40e2004843dc4b 100644
 --- a/web/src/spaces/host/SpaceFrame.test.tsx
 +++ b/web/src/spaces/host/SpaceFrame.test.tsx
 @@ -7,7 +7,7 @@ import {
@@ -212,7 +341,202 @@ index 0ba68ad3e85b05d2939fc8c57e6cb629b71dcf8b..012d70a5df68c9c1062fb5f447a8cac4
        </MemoryRouter>
      </CapabilitiesProvider>,
    );
-@@ -953,8 +958,26 @@ describe("SpaceFrame", () => {
+@@ -755,6 +760,7 @@ describe("SpaceFrame", () => {
+       function startFrameAction(
+         ticketsProject?: { id: string; name: string },
+         withHostedComposer = false,
++        { clickSeen = true, deadlineMs = 5_000 } = {},
+       ) {
+         const view = render(
+           <MemoryRouter>
+@@ -773,30 +779,32 @@ describe("SpaceFrame", () => {
+         greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+         const port = FakeMessageChannel.created.at(-1)?.port1 as FakeMessageChannel["port1"];
+         const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+-        act(() => frame.focus());
+-        act(() => {
+-          onMessage(
+-            new MessageEvent("message", {
+-              data: {
+-                v: 1,
+-                kind: "request",
+-                id: "r1",
+-                method: "agent.v1.request",
+-                params: { action: "run_card", params: {} },
+-                deadlineMs: 5_000,
+-              },
+-            }),
+-          );
+-        });
+-        return { port, view, frame, onMessage };
++        const request = (id: string, card: string) =>
++          act(() => {
++            onMessage(
++              new MessageEvent("message", {
++                data: {
++                  v: 1,
++                  kind: "request",
++                  id,
++                  method: "agent.v1.request",
++                  params: { action: "run_card", params: { card } },
++                  deadlineMs,
++                },
++              }),
++            );
++          });
++        if (clickSeen) act(() => frame.focus());
++        request("r1", "first card");
++        return { port, view, frame, onMessage, request };
+       }
+ 
+       // The bridge's answer to the action's own request.
+-      async function receiptOf(port: FakeMessageChannel["port1"]) {
++      async function receiptOf(port: FakeMessageChannel["port1"], id = "r1") {
+         return waitFor(() => {
+           const found = port.postMessage.mock.calls
+             .map(([message]) => message as { kind: string; id: string; result?: unknown })
+-            .find((message) => message.kind === "response" && message.id === "r1");
++            .find((message) => message.kind === "response" && message.id === id);
+           expect(found).toBeDefined();
+           return found;
+         });
+@@ -834,6 +842,135 @@ describe("SpaceFrame", () => {
+         expect(lookups).toEqual(["project-1"]);
+       });
+ 
++      describe("when it missed the click", () => {
++        afterEach(() => vi.restoreAllMocks());
++        const missed = (deadlineMs?: number) =>
++          startFrameAction(undefined, false, { clickSeen: false, deadlineMs });
++        const sendButton = () => screen.queryByRole("button", { name: "Send" });
++        const readySendButton = async () => {
++          await waitFor(() => expect(sendButton()).toBeEnabled());
++          return sendButton() as HTMLElement;
++        };
++        const cancel = (onMessage: (event: MessageEvent) => void, id: string) =>
++          act(() => onMessage(new MessageEvent("message", { data: { v: 1, kind: "cancel", id } })));
++
++        it("shows the request and sends it once the viewer taps Send", async () => {
++          const { port, frame } = missed();
++          expect(screen.getByText(/"card": "first card"/)).toBeInTheDocument();
++          expect(sendButton()).not.toHaveFocus();
++          // A tap already on its way as the bar appears sends nothing.
++          fireEvent.click(sendButton()!);
++          expect(posted).toEqual([]);
++
++          fireEvent.click(await readySendButton());
++          expect(await receiptOf(port)).toMatchObject({
++            ok: true,
++            result: { actionId: "a1", delivery: "sent" },
++          });
++          expect(posted.map(({ path }) => path)).toEqual(["/v1/sessions/s_1/events"]);
++          expect(sendButton()).toBeNull();
++          expect(frame.parentElement).toHaveFocus();
++        });
++
++        it("sends nothing the viewer declines, and doesn't ask again right away", async () => {
++          const { port, request } = missed();
++          fireEvent.click(screen.getByRole("button", { name: "Don’t send" }));
++          expect(await receiptOf(port)).toMatchObject({
++            error: { code: "PERMISSION_DENIED", message: "You chose not to send it." },
++          });
++
++          request("r2", "second card");
++          expect(await receiptOf(port, "r2")).toMatchObject({
++            error: { message: expect.stringContaining("only right after a click in the space") },
++          });
++          expect(sendButton()).toBeNull();
++          expect(posted).toEqual([]);
++        });
++
++        it("keeps the request it shows, until a click it sees in the space sends another", async () => {
++          const { port, frame, request } = missed();
++          request("r2", "second card");
++          expect(await receiptOf(port, "r2")).toMatchObject({ ok: false });
++          expect(screen.getByText(/"card": "first card"/)).toBeInTheDocument();
++
++          act(() => frame.focus());
++          request("r3", "third card");
++          expect(await receiptOf(port)).toMatchObject({ error: { code: "CANCELLED" } });
++          expect(await receiptOf(port, "r3")).toMatchObject({ ok: true });
++          expect(sendButton()).toBeNull();
++          expect(posted).toHaveLength(1);
++        });
++
++        it("never sends a request the space put in place of the one being tapped", async () => {
++          const { port, onMessage, request } = missed();
++          const now = vi.spyOn(Date, "now");
++          const shown = await readySendButton();
++          fireEvent.pointerDown(shown);
++          cancel(onMessage, "r1");
++          request("r2", "second card");
++          fireEvent.pointerUp(shown);
++          fireEvent.click(shown);
++          expect(await receiptOf(port, "r2")).toMatchObject({ ok: false });
++          expect(sendButton()).toBeNull();
++
++          // Later it may ask, on a button of its own that waits before it sends.
++          now.mockReturnValue(Date.now() + 3_000);
++          request("r3", "third card");
++          expect(sendButton()).not.toBe(shown);
++          expect(sendButton()).toBeDisabled();
++          fireEvent.click(shown);
++          expect(posted).toEqual([]);
++        });
++
++        it("sends nothing once the request has expired, even before its timer has run", async () => {
++          const { port } = missed();
++          const button = await readySendButton();
++          vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5_000);
++          fireEvent.click(button);
++          expect(await receiptOf(port)).toMatchObject({ error: { code: "CANCELLED" } });
++          expect(posted).toEqual([]);
++        });
++
++        it("doesn't ask while the page is out of sight", async () => {
++          vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
++          const { port } = missed();
++          expect(sendButton()).toBeNull();
++          expect(await receiptOf(port)).toMatchObject({ error: { code: "PERMISSION_DENIED" } });
++        });
++
++        it("takes the question away once the space stops waiting", async () => {
++          const { request } = missed(100);
++          expect(sendButton()).toBeInTheDocument();
++          await waitFor(() => expect(sendButton()).toBeNull());
++          request("r2", "second card");
++          expect(sendButton()).toBeNull();
++          expect(posted).toEqual([]);
++        });
++
++        it("gives way to a link the viewer clicked, so only one bar shows", async () => {
++          vi.spyOn(window, "open").mockImplementation(() => null);
++          const { port, frame, onMessage } = missed();
++          act(() => frame.focus());
++          act(() =>
++            onMessage(
++              new MessageEvent("message", {
++                data: {
++                  v: 1,
++                  kind: "request",
++                  id: "link-1",
++                  method: "navigation.v1.openUrl",
++                  params: { url: "https://example.com/docs" },
++                  deadlineMs: 5_000,
++                },
++              }),
++            ),
++          );
++          expect(screen.getByRole("link", { name: "Open example.com" })).toBeInTheDocument();
++          expect(sendButton()).toBeNull();
++          expect(await receiptOf(port)).toMatchObject({ error: { code: "CANCELLED" } });
++        });
++      });
++
+       it("keeps Home Reply in place after routing an action to the router", async () => {
+         const { port, view, frame, onMessage } = startFrameAction(homeProject, true);
+         expect(await receiptOf(port)).toMatchObject({
+@@ -953,8 +1090,26 @@ describe("SpaceFrame", () => {
      afterEach(() => {
        Reflect.deleteProperty(navigator, "userActivation");
        delete window.__OMNIGENT_BASE_PATH__;
@@ -239,7 +563,7 @@ index 0ba68ad3e85b05d2939fc8c57e6cb629b71dcf8b..012d70a5df68c9c1062fb5f447a8cac4
      function connectAndClick(info?: ServerInfo) {
        const view = renderFrame(info);
        const frameWindow = view.frame().contentWindow as Window;
-@@ -1071,29 +1094,139 @@ describe("SpaceFrame", () => {
+@@ -1071,42 +1226,214 @@ describe("SpaceFrame", () => {
  
      it("opens a page in a new tab under the deployment's base path", () => {
        window.__OMNIGENT_BASE_PATH__ = "/app";
@@ -291,8 +615,10 @@ index 0ba68ad3e85b05d2939fc8c57e6cb629b71dcf8b..012d70a5df68c9c1062fb5f447a8cac4
 +      act(() => frame().focus());
 +      call("navigation.v1.openUrl", { url: "https://example.com/third" });
 +      expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
-+    });
-+
+     });
+ 
+-    it("opens an external https URL in a new tab on a click inside the space, and refuses without a gesture or in preview", () => {
+-      const opened = vi.spyOn(window, "open").mockImplementation(() => null);
 +    it("moves focus to the link, and to the frame's container once it is dismissed", () => {
 +      vi.spyOn(window, "open").mockImplementation(() => null);
 +      const now = vi.spyOn(Date, "now").mockReturnValue(10_000);
@@ -319,6 +645,21 @@ index 0ba68ad3e85b05d2939fc8c57e6cb629b71dcf8b..012d70a5df68c9c1062fb5f447a8cac4
 +      act(() => frame().focus());
 +      call("navigation.v1.openUrl", { url: "https://example.com/second" });
 +      expect(answer()).toMatchObject({ ok: true });
++    });
++
++    it("leaves focus in a field the viewer moved on to when a tapped link goes away", () => {
++      vi.spyOn(window, "open").mockImplementation(() => null);
++      const { call } = connectAndClick();
++      render(<textarea aria-label="Composer" />);
++      call("navigation.v1.openUrl", { url: "https://example.com/docs" });
++      fireEvent.click(screen.getByRole("link", { name: "Open example.com" }));
++      screen.getByLabelText("Composer").focus();
++
++      vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
++      act(() => void document.dispatchEvent(new Event("visibilitychange")));
++
++      expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
++      expect(screen.getByLabelText("Composer")).toHaveFocus();
 +    });
 +
 +    it("takes the link away when the space is parked", () => {
@@ -370,10 +711,9 @@ index 0ba68ad3e85b05d2939fc8c57e6cb629b71dcf8b..012d70a5df68c9c1062fb5f447a8cac4
 +        expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
 +        expect(screen.getByTestId("location")).toHaveTextContent("/c/s2");
 +      });
-     });
- 
-     it("opens an external https URL in a new tab on a click inside the space, and refuses without a gesture or in preview", () => {
--      const opened = vi.spyOn(window, "open").mockImplementation(() => null);
++    });
++
++    it("opens an external https URL in a new tab on a click inside the space, and leaves it to tap without one", () => {
 +      const { opened, led } = allowTabs();
        const { call, port } = connectAndClick();
  
@@ -390,7 +730,68 @@ index 0ba68ad3e85b05d2939fc8c57e6cb629b71dcf8b..012d70a5df68c9c1062fb5f447a8cac4
        expect(port.postMessage.mock.calls.at(-1)?.[0]).toMatchObject({
          ok: true,
          result: { opened: true },
-@@ -1140,6 +1273,7 @@ describe("SpaceFrame", () => {
+       });
+ 
+-      // Without a fresh gesture: refused and nothing opens.
++      // Without a fresh gesture nothing opens by itself: the link waits for the viewer's tap.
+       opened.mockClear();
+       call("navigation.v1.openUrl", { url: "https://example.com/second" });
+       expect(opened).not.toHaveBeenCalled();
++      expect(led).toHaveLength(1);
++      expect(screen.getByRole("link", { name: "Open example.com" })).toHaveAttribute(
++        "href",
++        "https://example.com/second",
++      );
++    });
++
++    it("offers a link whose click it missed without taking focus, and not again right after it is closed", () => {
++      const { opened } = allowTabs();
++      const now = vi.spyOn(Date, "now").mockReturnValue(10_000);
++      const { call, port, frame } = connectAndClick();
++      const answer = () => port.postMessage.mock.calls.at(-1)?.[0];
++      const refused = { ok: false, error: { code: "PERMISSION_DENIED" } };
++      const link = () => screen.queryByRole("link", { name: "Open example.com" });
++      // The last gesture was on Omnigent's own page.
++      fireEvent.touchStart(document.body);
++      expect(document.activeElement).toBe(frame().parentElement);
++
++      call("navigation.v1.openUrl", { url: "https://example.com/docs" });
++      expect(answer()).toMatchObject({ ok: true, result: { opened: true } });
++      expect(opened).not.toHaveBeenCalled();
++      expect(link()).toHaveAttribute("href", "https://example.com/docs");
++      expect(link()).not.toHaveFocus();
++
++      // It can't swap the address while the viewer reaches for it.
++      now.mockReturnValue(20_000);
++      call("navigation.v1.openUrl", { url: "https://example.com/other" });
++      expect(answer()).toMatchObject(refused);
++      expect(link()).toHaveAttribute("href", "https://example.com/docs");
++
++      fireEvent.click(screen.getByRole("button", { name: "Dismiss link" }));
++      now.mockReturnValue(22_000);
++      call("navigation.v1.openUrl", { url: "https://example.com/other" });
++      expect(answer()).toMatchObject(refused);
++      expect(link()).toBeNull();
++      now.mockReturnValue(23_000);
++      call("navigation.v1.openUrl", { url: "https://example.com/other" });
++      expect(link()).toHaveAttribute("href", "https://example.com/other");
++    });
++
++    it("still refuses Omnigent's own pages when it saw no click", () => {
++      const { call, port } = connectAndClick();
++      fireEvent.touchStart(document.body);
++
++      call("navigation.v1.openSession", { sessionId: "s2", display: "page" });
++
+       expect(port.postMessage.mock.calls.at(-1)?.[0]).toMatchObject({
+         ok: false,
+         error: { code: "PERMISSION_DENIED" },
+       });
++      expect(screen.getByTestId("location")).not.toHaveTextContent("/c/s2");
+     });
+ 
+     it("refuses navigation.v1.openUrl in template preview mode", () => {
+@@ -1140,6 +1467,7 @@ describe("SpaceFrame", () => {
          );
        });
        expect(opened).not.toHaveBeenCalled();
@@ -399,7 +800,7 @@ index 0ba68ad3e85b05d2939fc8c57e6cb629b71dcf8b..012d70a5df68c9c1062fb5f447a8cac4
          id: "r-preview",
          ok: false,
 diff --git a/web/src/spaces/host/SpaceFrame.tsx b/web/src/spaces/host/SpaceFrame.tsx
-index bbc6dc880dea997220ad1293c830c33c4942281b..b8e44b1ba06a74ede627c9a71cd219198f6ec660 100644
+index bbc6dc880dea997220ad1293c830c33c4942281b..234e1002d51e6157ca1ea664a83a6dd9bb5b1b1c 100644
 --- a/web/src/spaces/host/SpaceFrame.tsx
 +++ b/web/src/spaces/host/SpaceFrame.tsx
 @@ -29,6 +29,8 @@ import { SidebarDataContext } from "@/hooks/useSidebarData";
@@ -411,41 +812,134 @@ index bbc6dc880dea997220ad1293c830c33c4942281b..b8e44b1ba06a74ede627c9a71cd21919
  import { UI_FONT_SIZE_MOBILE_QUERY } from "@/lib/uiFontPreferences";
  import { collectInboxItems, type InboxItem } from "@/lib/inbox";
  import { randomUUID } from "@/lib/randomUUID";
-@@ -88,6 +90,7 @@ import {
+@@ -88,6 +90,8 @@ import {
  } from "../ui/CreateSpaceAutomationDialog";
  import type { SpaceGestureGate } from "./spaceGestureGate";
  import { createSpaceGestureGate } from "./spaceGestureGate";
++import { SpaceActionBar } from "./SpaceActionBar";
 +import { SpaceLinkBar } from "./SpaceLinkBar";
  import {
    spaceSessionStarting,
    onSpaceSessionStarting,
-@@ -680,6 +683,14 @@ export function SpaceFrame({
+@@ -335,6 +339,28 @@ export function selectionPopupPosition(
+   };
+ }
+ 
++// How long after the bar closes a click Omnigent missed can't bring it back.
++const TAP_BAR_REST_MS = 3000;
++
++/** What the bar above the space waits for: a link to open, or an action to send. */
++type TapBar =
++  | {
++      kind: "link";
++      href: string;
++      /** Whether Omnigent saw the click that asked. */
++      clicked: boolean;
++    }
++  | {
++      kind: "action";
++      /** Tells one request's bar from the next one's. */
++      id: string;
++      request: SpaceActionRequest;
++      settle: (answer: SendAnswer) => void;
++    };
++
++/** The viewer's answer to an action's bar; `dropped` when it went away without one. */
++type SendAnswer = "send" | "declined" | "dropped";
++
+ export interface SpaceFrameProps {
+   app: Space;
+   /** Published content. Remount the frame (by `key`) when the revision changes. */
+@@ -680,6 +706,72 @@ export function SpaceFrame({
    navigationRef.current = { navigate, rebasePath, automationsEnabled };
    const goTo = useCallback((path: string) => navigationRef.current.navigate(path), []);
  
-+  // A link the space asked for that needs a tap on Omnigent's own page to open.
-+  const [linkToTap, setLinkToTap] = useState<string | null>(null);
-+  const closeLinkBar = useCallback(() => {
-+    setLinkToTap(null);
-+    // Back to where the gesture gate left it, so the space's next request needs a new click.
-+    frameHostRef.current?.focus({ preventScroll: true });
++  // The one bar above the space, for what needs a tap on Omnigent's own page. The ref is what
++  // requests in the same tick go by.
++  const [tapBar, setTapBar] = useState<TapBar | null>(null);
++  const tapBarRef = useRef<TapBar | null>(null);
++  const tapBarBoxRef = useRef<HTMLDivElement>(null);
++  const tapBarClosedAtRef = useRef(Number.NEGATIVE_INFINITY);
++  const showTapBar = useCallback((next: TapBar | null) => {
++    const previous = tapBarRef.current;
++    tapBarRef.current = next;
++    setTapBar(next);
++    if (previous === null) return;
++    // However it closed, or a space could swap what the viewer is about to tap.
++    tapBarClosedAtRef.current = Date.now();
++    if (previous.kind === "action") previous.settle("dropped");
 +  }, []);
++  /** Closes `bar` on the viewer's answer, unless it is no longer the one shown. */
++  const answerTapBar = useCallback(
++    (bar: TapBar, answer: SendAnswer = "dropped") => {
++      if (tapBarRef.current !== bar) return;
++      if (bar.kind === "action") bar.settle(answer);
++      showTapBar(null);
++      // Back to where the gesture gate left it, so the space's next request needs a new click.
++      // A field the viewer has moved on to keeps its focus.
++      const focused = document.activeElement;
++      if (
++        focused === null ||
++        focused === document.body ||
++        tapBarBoxRef.current?.contains(focused)
++      ) {
++        frameHostRef.current?.focus({ preventScroll: true });
++      }
++    },
++    [showTapBar],
++  );
++  // The gate can miss a real click. A request it refused may then wait for a tap on Omnigent's own
++  // page, a click it does see: one at a time, and only where the viewer is looking.
++  const canAskForTap = useCallback(
++    () =>
++      tapBarRef.current === null &&
++      Date.now() - tapBarClosedAtRef.current >= TAP_BAR_REST_MS &&
++      !documentHidden() &&
++      !frameOffScreen(parkedRef.current, latestRef.current.ticketsActive),
++    [],
++  );
++  /** The viewer's answer to sending `request`. The space's call gave up once `signal` aborts. */
++  const askToSend = useCallback(
++    (request: SpaceActionRequest, signal: AbortSignal) =>
++      new Promise<SendAnswer>((resolve) => {
++        const drop = () => {
++          if (tapBarRef.current === bar) showTapBar(null);
++        };
++        const bar: TapBar = {
++          kind: "action",
++          id: randomUUID(),
++          request,
++          settle: (answer) => {
++            signal.removeEventListener("abort", drop);
++            resolve(answer);
++          },
++        };
++        signal.addEventListener("abort", drop, { once: true });
++        showTapBar(bar);
++      }),
++    [showTapBar],
++  );
 +
    const openPage = useCallback(
      (request: SpacePageRequest) => {
        // Where automations are off, New automation could never save.
-@@ -690,6 +701,10 @@ export function SpaceFrame({
-       if (!claimGesture()) {
-         return false;
+@@ -688,8 +780,14 @@ export function SpaceFrame({
        }
-+      setLinkToTap(null);
+       // Without a click inside the space, the frame cannot open or replace pages.
+       if (!claimGesture()) {
+-        return false;
++        if (request.kind !== "openUrl" || !canAskForTap()) return false;
++        showTapBar({ kind: "link", href: request.url, clicked: false });
++        return true;
+       }
++      showTapBar(null);
 +      const openTab = (href: string) => {
-+        if (!openLinkAfterClick(href)) setLinkToTap(href);
++        if (!openLinkAfterClick(href)) showTapBar({ kind: "link", href, clicked: true });
 +      };
        const current = { id: latestRef.current.app.id, name: latestRef.current.app.name };
        let path: string;
        let createSessionMenu = false;
-@@ -721,7 +736,7 @@ export function SpaceFrame({
+@@ -721,7 +819,7 @@ export function SpaceFrame({
            });
            return true;
          case "openUrl":
@@ -454,7 +948,7 @@ index bbc6dc880dea997220ad1293c830c33c4942281b..b8e44b1ba06a74ede627c9a71cd21919
            return true;
          case "openSession":
            if (request.display === "panel") {
-@@ -736,10 +751,11 @@ export function SpaceFrame({
+@@ -736,26 +834,41 @@ export function SpaceFrame({
            path = spaceSessionUrl(request.sessionId);
            break;
        }
@@ -468,28 +962,99 @@ index bbc6dc880dea997220ad1293c830c33c4942281b..b8e44b1ba06a74ede627c9a71cd21919
        } else {
          navigationRef.current.navigate(path);
          if (createSessionMenu) requestSpaceCreateSessionMenu(review);
-@@ -1505,6 +1521,7 @@ export function SpaceFrame({
+       }
+       return true;
+     },
+-    [claimGesture],
++    [canAskForTap, claimGesture, showTapBar],
+   );
+ 
+   const requestAction = useCallback(
+-    async (request: SpaceActionRequest, signal: AbortSignal) => {
+-      if (!claimGesture()) {
+-        throw new BridgeError(
+-          "PERMISSION_DENIED",
+-          "Omnigent runs an action only right after a click in the space.",
+-        );
++    async (request: SpaceActionRequest, signal: AbortSignal, expiresAt: number) => {
++      if (claimGesture()) {
++        // The viewer clicked in the space again instead of answering the bar.
++        showTapBar(null);
++      } else {
++        // Someone who can't run actions is refused here, not asked first.
++        if (!latestRef.current.app.permissions.publish || signal.aborted || !canAskForTap()) {
++          throw new BridgeError(
++            "PERMISSION_DENIED",
++            "Omnigent runs an action only right after a click in the space.",
++          );
++        }
++        const answer = await askToSend(request, signal);
++        if (answer === "declined") {
++          throw new BridgeError("PERMISSION_DENIED", "You chose not to send it.");
++        }
++        // A page that was in the background may run its timers late, so the clock decides too.
++        if (answer === "dropped" || signal.aborted || Date.now() >= expiresAt) {
++          throw new BridgeError("CANCELLED", "It wasn't sent: nobody confirmed it.");
++        }
+       }
+       // Parking ends what the request would do next on screen (open New session and its menu),
+       // as leaving the space always did. The request itself stays queued for its session.
+@@ -779,7 +892,7 @@ export function SpaceFrame({
+         leaving.signal.removeEventListener("abort", stop);
+       }
+     },
+-    [claimGesture, goTo],
++    [askToSend, canAskForTap, claimGesture, goTo, showTapBar],
+   );
+ 
+   const [selection, setSelection] = useState<SpaceSelection | null>(null);
+@@ -1505,8 +1618,9 @@ export function SpaceFrame({
      setTicketsAccess(null);
      consentWaitsRef.current.clear();
      closePendingInput();
-+    setLinkToTap(null);
++    showTapBar(null);
      setClosedReason("navigated");
-   }, [closePendingInput]);
+-  }, [closePendingInput]);
++  }, [closePendingInput, showTapBar]);
  
-@@ -1645,6 +1662,7 @@ export function SpaceFrame({
+   const handleFrameMessage = useCallback(
+     (data: unknown) => {
+@@ -1645,11 +1759,12 @@ export function SpaceFrame({
        leavingRef.current = new AbortController();
        setSelection(null);
        setAutomationDraft(null);
-+      setLinkToTap(null);
++      showTapBar(null);
        closePendingInput();
      } else if (wasParked && !preview && bridgeRef.current !== null) {
        noteSpaceFrameConnected(latestRef.current.app.id);
-@@ -1736,6 +1754,9 @@ export function SpaceFrame({
+     }
+-  }, [parked, preview, closePendingInput]);
++  }, [parked, preview, closePendingInput, showTapBar]);
+   useEffect(() => {
+     if (closedReason !== null) onStoppedRef.current?.();
+   }, [closedReason]);
+@@ -1736,6 +1851,25 @@ export function SpaceFrame({
            </AlertDescription>
          </Alert>
        )}
-+      {linkToTap !== null && (
-+        <SpaceLinkBar key={linkToTap} href={linkToTap} onClose={closeLinkBar} />
++      {tapBar !== null && (
++        <div ref={tapBarBoxRef} className="contents">
++          {tapBar.kind === "link" ? (
++            <SpaceLinkBar
++              key={tapBar.href}
++              href={tapBar.href}
++              takeFocus={tapBar.clicked}
++              onClose={() => answerTapBar(tapBar)}
++            />
++          ) : (
++            <SpaceActionBar
++              key={tapBar.id}
++              request={tapBar.request}
++              onSend={() => answerTapBar(tapBar, "send")}
++              onDismiss={() => answerTapBar(tapBar, "declined")}
++            />
++          )}
++        </div>
 +      )}
        {/* Focus moves here after an action or navigation, so the next one needs a new click. */}
        <div ref={frameHostRef} tabIndex={-1} className="flex min-h-0 flex-1 flex-col outline-none">
@@ -589,10 +1154,10 @@ index 0000000000000000000000000000000000000000..be12e26c22f6bc0032a6beecce30f9b3
 +});
 diff --git a/web/src/spaces/host/SpaceLinkBar.tsx b/web/src/spaces/host/SpaceLinkBar.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..be422eea5ba7c8e0061171bfea52313dbc9170bc
+index 0000000000000000000000000000000000000000..c5d90cd7bf80e646035b2624a97f0a9c610a70fc
 --- /dev/null
 +++ b/web/src/spaces/host/SpaceLinkBar.tsx
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,138 @@
 +import { useEffect, useRef, useState } from "react";
 +import { XIcon } from "lucide-react";
 +
@@ -627,8 +1192,18 @@ index 0000000000000000000000000000000000000000..be422eea5ba7c8e0061171bfea52313d
 +/**
 + * A link a space asked for that Omnigent couldn't open on its own, for the viewer to tap. It says
 + * where the link goes, since the space chose it. Key it by `href`, so each link starts afresh.
++ *
++ * `takeFocus` is for a link the viewer just clicked: one that comes unasked leaves focus alone.
 + */
-+export function SpaceLinkBar({ href, onClose }: { href: string; onClose: () => void }) {
++export function SpaceLinkBar({
++  href,
++  takeFocus = true,
++  onClose,
++}: {
++  href: string;
++  takeFocus?: boolean;
++  onClose: () => void;
++}) {
 +  const url = new URL(href);
 +  const copyOnly = staysInAndroidApp(url);
 +
@@ -636,8 +1211,8 @@ index 0000000000000000000000000000000000000000..be422eea5ba7c8e0061171bfea52313d
 +  const openRef = useRef<HTMLAnchorElement>(null);
 +  const copyRef = useRef<HTMLButtonElement>(null);
 +  useEffect(() => {
-+    (openRef.current ?? copyRef.current)?.focus();
-+  }, []);
++    if (takeFocus) (openRef.current ?? copyRef.current)?.focus();
++  }, [takeFocus]);
 +
 +  // Nothing reports whether a tapped link opened. The page going out of sight does; until then
 +  // the address stays here.
@@ -721,16 +1296,178 @@ index 0000000000000000000000000000000000000000..be422eea5ba7c8e0061171bfea52313d
 +    </Alert>
 +  );
 +}
+diff --git a/web/src/spaces/host/spaceBridge.test.ts b/web/src/spaces/host/spaceBridge.test.ts
+index bc05c083baff37b52f81e7b659bac2b3e98c03ac..8bd72a25ccd3788c0d42aba20984f565fbcbba48 100644
+--- a/web/src/spaces/host/spaceBridge.test.ts
++++ b/web/src/spaces/host/spaceBridge.test.ts
+@@ -879,6 +879,7 @@ describe("startSpaceBridge", () => {
+       expect(requestAction).toHaveBeenCalledWith(
+         { action: "run_card", params: { cardId: "c1" } },
+         expect.any(AbortSignal),
++        expect.any(Number),
+       );
+       expect(port.responseFor("r1")).toEqual({
+         v: 1,
+diff --git a/web/src/spaces/host/spaceBridge.ts b/web/src/spaces/host/spaceBridge.ts
+index 49cb13fed0a452f53ea5633e0b7b1e0c74d528bb..5089ee6c0865fcee54a23fb56fb52a0c4939d87f 100644
+--- a/web/src/spaces/host/spaceBridge.ts
++++ b/web/src/spaces/host/spaceBridge.ts
+@@ -94,10 +94,14 @@ export interface StartSpaceBridgeOptions {
+    * Hands an `agent.v1.request` to the viewer's space session and resolves with what the frame
+    * receives. Throw a `BridgeError` to refuse it. Without it, action requests are refused.
+    */
+-  /** `signal` aborts when the frame cancels the call, so work not yet sent can stop. */
++  /**
++   * `signal` aborts when the frame cancels the call, so work not yet sent can stop. `expiresAt`
++   * (epoch milliseconds) is the call's deadline.
++   */
+   requestAction?: (
+     request: SpaceActionRequest,
+     signal: AbortSignal,
++    expiresAt: number,
+   ) => Promise<Record<string, unknown>>;
+   /** Receives what the viewer selected in the space, or null once the selection is gone. */
+   onSelection?: (selection: SpaceSelection | null) => void;
+@@ -1018,6 +1022,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+   }
+ 
+   async function run(message: SpaceRequestMessage, controller: AbortController): Promise<void> {
++    const receivedAt = Date.now();
+     const deadline = startDeadline(message, controller);
+     let mutated = false;
+     // Whether the server returned a result for this call, before the bridge converted it.
+@@ -1054,7 +1059,11 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+         if (!requestAction) {
+           throw new BridgeError("UNSUPPORTED", "This host cannot run space actions.");
+         }
+-        const outcome = await requestAction(actionRequest, controller.signal);
++        const outcome = await requestAction(
++          actionRequest,
++          controller.signal,
++          receivedAt + message.deadlineMs,
++        );
+         if (stillCurrent()) {
+           respond({
+             v: SPACE_PROTOCOL_VERSION,
+diff --git a/web/src/spaces/host/spaceGestureGate.test.ts b/web/src/spaces/host/spaceGestureGate.test.ts
+index 5dd9ca30fb95fad66b827b4fc607a7ef14e81d28..e07a0319ce2ae5ad2a7e4aed5db7a127160d0c85 100644
+--- a/web/src/spaces/host/spaceGestureGate.test.ts
++++ b/web/src/spaces/host/spaceGestureGate.test.ts
+@@ -75,15 +75,19 @@ describe.each<FrameFocusReport>(["focusin", "window blur"])("space gesture gate
+     gate.dispose();
+   });
+ 
+-  it("refuses a click elsewhere that kept focus in the space", () => {
+-    const { gate, gestureInFrame, hostButton, frame } = setUp();
++  it("refuses a click elsewhere that kept focus in the space, and sees the next one inside", () => {
++    const { gate, gestureInFrame, hostButton, frameHost } = setUp();
+     gestureInFrame();
+ 
+     // A host control that prevents focus changes on mousedown leaves focus in the frame.
+     hostButton.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+ 
+-    expect(document.activeElement).toBe(frame);
++    // Focus leaves the frame then, or the next click inside would move nothing the host can see.
++    expect(document.activeElement).toBe(frameHost);
+     expect(gate.claim()).toBe(false);
++
++    gestureInFrame();
++    expect(gate.claim()).toBe(true);
+     gate.dispose();
+   });
+ 
+diff --git a/web/src/spaces/host/spaceGestureGate.ts b/web/src/spaces/host/spaceGestureGate.ts
+index 3d5d5dc27ca8152aad0b5235bae683800084fd4f..f5c699da0a252848d9684932777f6a09723ba29e 100644
+--- a/web/src/spaces/host/spaceGestureGate.ts
++++ b/web/src/spaces/host/spaceGestureGate.ts
+@@ -15,7 +15,10 @@ export interface SpaceGestureGate {
+ }
+ 
+ export interface SpaceGestureGateOptions {
+-  /** Holds the space's frame element and nothing else. Focus moves here after each decision. */
++  /**
++   * Holds the space's frame element and nothing else. Focus moves here from the frame after each
++   * decision and on each gesture in Omnigent's own page.
++   */
+   frameHost: HTMLElement;
+   /** Whether the page has transient activation; `null` when the browser can't tell. */
+   hasActivation?: () => boolean | null;
+@@ -64,9 +67,14 @@ export function createSpaceGestureGate({
+   };
+   // Untrusted events count too: only Omnigent's own scripts can dispatch them in its document,
+   // and counting them only makes the gate stricter.
+-  const onHostGesture = () => {
++  const onHostGesture = (event: Event) => {
+     sequence += 1;
+     lastHostGesture = sequence;
++    // A swipe, or a control that keeps focus where it was, would leave focus in the frame, and the
++    // next click there would move nothing the host can see.
++    if (frameFocused() && !frameHost.contains(event.target as Node | null)) {
++      frameHost.focus({ preventScroll: true });
++    }
+   };
+ 
+   frameHost.addEventListener("focusin", onFocusIn);
+diff --git a/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts b/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts
+index 9521ea14cd8135894ca7292ccfab84b700806420..12beb0ae6c0ef1fb21270e12ee84f65e6adadb1f 100644
+--- a/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts
++++ b/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts
+@@ -545,6 +545,8 @@ describe("omnigent SDK runtime", () => {
+       expect(lastFrameMessage(hostPort)).toMatchObject({
+         method: "agent.v1.request",
+         params: { action: "run_card", params: { cardId: "c1" }, operationId: expect.any(String) },
++        // Long enough for the viewer to answer Omnigent's own Send button.
++        deadlineMs: 60_000,
+       });
+       respond(hostPort, {
+         id: lastRequestId(hostPort),
+diff --git a/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts b/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts
+index c6ff48c8341eeb527f9283973d5c905d026f37f1..c897c1fce927c6305b318de788070f30d106ce3c 100644
+--- a/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts
++++ b/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts
+@@ -575,7 +575,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+     }
+     requestCounter += 1;
+     var id = 'r' + requestCounter + '_' + randomKey().slice(0, 8);
+-    var deadlineMs = clamp(options.timeoutMs, LIMITS.defaultDeadlineMs, LIMITS.minDeadlineMs, LIMITS.maxDeadlineMs);
++    var defaultDeadlineMs = method === 'agent.v1.request' ? LIMITS.actionDeadlineMs : LIMITS.defaultDeadlineMs;
++    var deadlineMs = clamp(options.timeoutMs, defaultDeadlineMs, LIMITS.minDeadlineMs, LIMITS.maxDeadlineMs);
+     var message = { v: PROTOCOL, kind: 'request', id: id, method: method, params: params, deadlineMs: deadlineMs };
+     if (watchRead === true) {
+       // Tells the host this read belongs to a watch, whose result it may keep for a later frame.
 diff --git a/web/src/spaces/sdk/omnigentSdkTypes.ts b/web/src/spaces/sdk/omnigentSdkTypes.ts
-index aa17153e0872788783cbce7fbc7aae1150c5f01d..e9d6cd3dfaa81447189bf8fd670ba257e104b86f 100644
+index aa17153e0872788783cbce7fbc7aae1150c5f01d..69e87cc2156eff10455e8b55b08c819ccae0be3b 100644
 --- a/web/src/spaces/sdk/omnigentSdkTypes.ts
 +++ b/web/src/spaces/sdk/omnigentSdkTypes.ts
-@@ -315,6 +315,8 @@ export interface OmnigentNavigation {
+@@ -48,7 +48,7 @@ export interface OmnigentListPage<T extends JsonValue = JsonValue> {
+ 
+ export interface OmnigentCallOptions {
+   signal?: AbortSignal;
+-  /** Per-call deadline. Defaults to 15 s; clamped to 0.1–60 s. */
++  /** Per-call deadline. Defaults to 15 s, or 60 s for `agent.request`; clamped to 0.1–60 s. */
+   timeoutMs?: number;
+ }
+ 
+@@ -315,6 +315,9 @@ export interface OmnigentNavigation {
    /**
     * Opens an external `https:` URL in a new browser tab (`noopener,noreferrer`) after a click
     * inside the app. Non-`https:` schemes, relative URLs, and URLs with credentials are refused.
-+   * In the phone apps, or when the browser blocks the tab, Omnigent shows the viewer the address
-+   * with a link to tap instead, and the call still resolves.
++   * In the phone apps, when the browser blocks the tab, or when Omnigent can't tell that the
++   * viewer clicked, it shows them the address with a link to tap instead, and the call still
++   * resolves.
     */
    openUrl: (url: string, options?: OmnigentCallOptions) => Promise<{ opened: true }>;
  }
+diff --git a/web/src/spaces/sdk/spaceProtocol.ts b/web/src/spaces/sdk/spaceProtocol.ts
+index ff79e301b2cd3004727073355dcce7cdc87ffdc8..04bb9913f3346508a439f408d5352d6e9c80c428 100644
+--- a/web/src/spaces/sdk/spaceProtocol.ts
++++ b/web/src/spaces/sdk/spaceProtocol.ts
+@@ -27,6 +27,8 @@ export const SPACE_LIMITS = {
+   /** Malformed or out-of-budget messages tolerated before the host closes the port. */
+   maxProtocolViolations: 20,
+   defaultDeadlineMs: 15_000,
++  /** Default for an action request, which may wait for the viewer's tap on Send. */
++  actionDeadlineMs: 60_000,
+   maxDeadlineMs: 60_000,
+   minDeadlineMs: 100,
+   /** Ready handshake budget for `connect()`. */
