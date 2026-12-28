@@ -14313,6 +14313,7 @@ class _EditableComposer:
         box_rows: int | None = None,
         unavailable_clear_captures: int = 0,
         swallowed_enters: int = 0,
+        swallowed_as_newline: bool = False,
     ) -> None:
         """
         :param draft: Text the person left in the box.
@@ -14327,10 +14328,12 @@ class _EditableComposer:
             too tall for it scrolls the opening rule and glyph row off the top.
         :param box_rows: When set, the box wraps the draft at 24 columns and
             caps its height at this many rows, as Claude Code 2.1.332 does: a
-            taller draft keeps its end under a "↑ N more" opening rule.
+            taller draft keeps its end under a "↑ N more" opening rule. With
+            *visible_rows* as well, the pane cuts that capped box off at the bottom.
         :param unavailable_clear_captures: Captures that fail after clearing
             starts; readiness captures remain readable.
         :param swallowed_enters: Leading Enters ignored, leaving the draft in the box.
+        :param swallowed_as_newline: Whether those Enters add a line break to it.
         """
         self.text = draft
         self.cursor = cursor
@@ -14339,6 +14342,7 @@ class _EditableComposer:
         self._box_rows = box_rows
         self._unavailable_clear_captures = unavailable_clear_captures
         self._swallowed_enters = swallowed_enters
+        self._swallowed_as_newline = swallowed_as_newline
         self._clearing_started = False
         self.submitted: list[str] = []
         self._paste_buffer = ""
@@ -14376,6 +14380,8 @@ class _EditableComposer:
             self._insert(" ")
         elif args[0] == "send-keys" and args[-1] == "Enter" and self._swallowed_enters:
             self._swallowed_enters -= 1
+            if self._swallowed_as_newline:
+                self._insert("\n")
         elif args[0] == "send-keys" and args[-1] == "Enter":
             self.submitted.append(self.text)
             self.text, self.cursor = "", 0
@@ -14390,14 +14396,14 @@ class _EditableComposer:
             lines = [row for line in lines for row in textwrap.wrap(line, 24) or [""]]
         first, *rest = lines
         rows = [f"❯ {first}", *(f"  {row}" for row in rest)]
-        if self._visible_rows is not None and len(rows) >= self._visible_rows:
-            # The rows take every line the pane has: no closing rule.
-            clipped = "\n".join(rows[: self._visible_rows])
-            return f"⏺ done\n{self._RULE}\n{clipped}\n"
         opening = self._RULE
         if self._box_rows is not None and len(rows) > self._box_rows:
             hidden = len(rows) - self._box_rows
             opening, rows = f"─── ↑ {hidden} more {'─' * 16}", rows[hidden:]
+        if self._visible_rows is not None and len(rows) >= self._visible_rows:
+            # The rows take every line the pane has: no closing rule.
+            clipped = "\n".join(rows[: self._visible_rows])
+            return f"⏺ done\n{opening}\n{clipped}\n"
         screen = ["⏺ done", opening, *rows, self._RULE, "  ? for shortcuts"]
         if self._pane_rows is not None:
             screen = screen[-self._pane_rows :]
@@ -14660,6 +14666,7 @@ def test_a_draft_taller_than_the_pane_is_cleared_before_delivery(
 
 @pytest.mark.parametrize("swallowed_enters", [0, 1], ids=["accepted", "first-enter-swallowed"])
 @pytest.mark.parametrize("draft", ["", _TALL_DRAFT], ids=["empty-box", "leftover-draft"])
+@pytest.mark.parametrize("visible_rows", [None, 3], ids=["whole-box", "closing-rule-cut-off"])
 @pytest.mark.parametrize(
     "content",
     [
@@ -14675,6 +14682,7 @@ def test_a_message_overflowing_a_capped_input_box_is_delivered(
     draft: str,
     content: str,
     swallowed_enters: int,
+    visible_rows: int | None,
 ) -> None:
     """
     A message taller than the capped input box is submitted once its end shows.
@@ -14685,7 +14693,11 @@ def test_a_message_overflowing_a_capped_input_box_is_delivered(
     """
     bridge_dir = _picker_bridge_dir(tmp_path)
     composer = _EditableComposer(
-        draft, cursor=len(draft), box_rows=3, swallowed_enters=swallowed_enters
+        draft,
+        cursor=len(draft),
+        box_rows=3,
+        visible_rows=visible_rows,
+        swallowed_enters=swallowed_enters,
     )
     composer.install(monkeypatch)
     verified: list[bool] = []
@@ -15012,6 +15024,58 @@ def test_blank_rows_after_an_empty_glyph_row_count_as_a_cleared_box(
     assert sum(1 for send in sends if "-l" in send) == 1
 
 
+@pytest.mark.parametrize(
+    "above",
+    ["● done\n", "──────\n❯ previous message\n──────\n● done\n"],
+    ids=["transcript", "previous-frame"],
+)
+def test_composer_box_reads_a_capped_draft_cut_off_above_its_closing_rule(above: str) -> None:
+    """Claude Code 2.1.358 in an 11-row pane: the rows under the labelled rule are the draft's."""
+    pane = f"{above}─── ↑ 3 more ────────────────\n  step 9\n\n  step 11\n"
+
+    assert claude_native_bridge._composer_box(pane) == claude_native_bridge._ComposerBox(
+        ["  step 9", "", "  step 11"], framed=False
+    )
+    assert claude_native_bridge._draft_in_input_box(pane, "step 1 first", tail_needle="step 11")
+
+
+def test_a_capped_message_whose_end_is_cut_off_is_still_submitted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Neither end of the message shows, so it goes out unverified instead of timing out."""
+    composer = _EditableComposer("", cursor=0, box_rows=3, visible_rows=2)
+    composer.install(monkeypatch)
+    content = " ".join(f"step {number} of the message" for number in range(12))
+
+    inject_user_message(_picker_bridge_dir(tmp_path), content=content)
+
+    assert [text.strip() for text in composer.submitted] == [content]
+
+
+@pytest.mark.parametrize("as_newline", [False, True], ids=["ignored", "blank-rows-in-view"])
+def test_a_capped_message_whose_end_is_cut_off_is_reported_when_its_enter_is_swallowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, as_newline: bool
+) -> None:
+    """The draft stays in the box, where the next delivery clears it: the sender must hear of it."""
+    monkeypatch.setattr(claude_native_bridge, "_SUBMIT_VERIFY_TIMEOUT_S", 0.5)
+    composer = _EditableComposer(
+        "",
+        cursor=0,
+        box_rows=4,
+        visible_rows=2,
+        swallowed_enters=1,
+        swallowed_as_newline=as_newline,
+    )
+    composer.install(monkeypatch)
+    # The line break moves the two blank rows into view, with no text under the rule.
+    content = "\n".join([*(f"step {number}" for number in range(10)), "", "", "end"])
+
+    with pytest.raises(claude_native_bridge.ClaudeMessageNotAccepted, match="not delivered"):
+        inject_user_message(_picker_bridge_dir(tmp_path), content=content)
+
+    assert composer.submitted == []
+
+
 def test_composer_box_reads_a_draft_scrolled_past_the_top_of_the_pane() -> None:
     """Only the closing rule shows: the rows above it are the draft's, the glyph row is gone."""
     pane = "  step 9\n  step 10\n\n  step 12\n──────\n  paste again to expand\n"
@@ -15028,9 +15092,17 @@ def test_composer_box_reads_a_draft_scrolled_past_the_top_of_the_pane() -> None:
     [
         "● done\n  ⎿ output\n──────\n  ? for shortcuts\n",
         "  tool output\n  more output\n──────\n  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n",
+        "● done\n─── ↑ 3 more ────────────────\n  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n",
+        "  tool output\n  more output\n─── ↑ 3 more ────────────────\n",
         "\n".join(_REVERSE_SEARCH_PANE.splitlines()[:5]),
     ],
-    ids=["transcript-row-above", "dialog-below-the-rule", "clipped-history-search"],
+    ids=[
+        "transcript-row-above",
+        "dialog-below-the-rule",
+        "dialog-below-a-labelled-rule",
+        "nothing-below-a-labelled-rule",
+        "clipped-history-search",
+    ],
 )
 def test_composer_box_does_not_read_other_screens_as_a_scrolled_draft(pane: str) -> None:
     """A screen with transcript rows or a dialog under its rule is not a draft."""

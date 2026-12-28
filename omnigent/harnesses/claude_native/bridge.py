@@ -7559,7 +7559,16 @@ def _paste_and_submit(
     if not draft_seen:
         delivery_diagnostics.record_details(verification="unverified")
         # The draft was never observed, so its absence proves nothing —
-        # verification would trivially "pass". Submit blind as before.
+        # verification would trivially "pass". Submit blind as before, unless
+        # the box shows only the middle of a draft: it leaves with the Enter.
+        if _scrolled_box_rows(pane) is not None and not _scrolled_box_clears(
+            socket_path, tmux_target
+        ):
+            raise ClaudeMessageNotAccepted(
+                f"Claude Code did not accept the submitted message within "
+                f"{_SUBMIT_VERIFY_TIMEOUT_S}s (a draft taller than the input box is still in it). "
+                "The message was not delivered."
+            )
         return
     # Verify the submit took: a successful Enter clears the input box.
     # If the draft is still sitting there the Enter was swallowed into
@@ -10035,6 +10044,9 @@ def _composer_frame_rule_indices(lines: list[str]) -> list[int]:
     rules = list(starts)
     if len(rules) < 2:
         return rules
+    if _is_scrolled_box_rule(lines[rules[-1]]) and starts[rules[-1]] == min(starts.values()):
+        # Only an opening edge carries this label, so any frame above is an older one.
+        return [rules[-1]]
     frame_indent = min(starts[idx] for idx in rules[-2:])
     frame = [idx for idx in rules if starts[idx] == frame_indent]
     if _dialog_chrome_outside(lines, frame[0], frame[-1]):
@@ -10095,9 +10107,9 @@ def _composer_box(pane: str) -> _ComposerBox | None:
         first = _first_non_blank(lines, rules[-2] + 1, rules[-1])
         if first < rules[-1] and lines[first].strip()[:1] in _COMPOSER_MODE_GLYPHS:
             return _ComposerBox(lines[first : rules[-1]], framed=True)
-        scrolled = _scrolled_box_rows(pane)
-        if scrolled is not None:
-            return _ComposerBox(scrolled, framed=False)
+    scrolled = _scrolled_box_rows(pane)
+    if scrolled is not None:
+        return _ComposerBox(scrolled, framed=False)
     first = _first_non_blank(lines, rules[-1] + 1, len(lines))
     if first < len(lines) and lines[first].strip()[:1] in _COMPOSER_MODE_GLYPHS:
         return _ComposerBox(lines[first:], framed=False)
@@ -10136,7 +10148,7 @@ def _scrolled_draft_rows(lines: list[str], rules: list[int]) -> list[str] | None
     :param rules: Frame rule indices from :func:`_composer_frame_rule_indices`.
     :returns: The draft rows above the closing rule, e.g. ``["  step 9", "  step 10"]``.
     """
-    if len(rules) != 1:
+    if len(rules) != 1 or _is_scrolled_box_rule(lines[rules[0]]):
         return None
     rows = lines[: rules[0]]
     footer = [line for line in lines[rules[0] + 1 :] if line.strip()]
@@ -10157,20 +10169,56 @@ def _scrolled_box_rows(pane: str) -> list[str] | None:
 
     Claude Code caps the box's height. A taller draft keeps its end in view,
     scrolls the glyph row out of the box and labels the opening rule with the
-    hidden row count (:data:`_SCROLLED_BOX_LABEL_RE`).
+    hidden row count (:data:`_SCROLLED_BOX_LABEL_RE`). A short pane can cut the
+    box off above its closing rule; the draft then runs to the bottom of the pane.
 
     :param pane: Captured pane text from :func:`_capture_pane`.
-    :returns: The rows between the box's rules, e.g. ``["  step 9", "  step 10"]``.
+    :returns: The rows under the labelled rule, e.g. ``["  step 9", "  step 10"]``.
     """
     lines = pane.splitlines()
     rules = _composer_frame_rule_indices(lines)
-    if len(rules) < 2:
+    if not rules:
         return None
-    label = lines[rules[-2]].strip().strip(_TITLED_RULE_EDGE_GLYPHS).strip()
-    rows = lines[rules[-2] + 1 : rules[-1]]
-    if _SCROLLED_BOX_LABEL_RE.fullmatch(label) and any(row.strip() for row in rows):
-        return rows
-    return None
+    if _is_scrolled_box_rule(lines[rules[-1]]):
+        rows = lines[rules[-1] + 1 :]
+        # Without a closing rule, only indented rows with no selector are known to be a draft.
+        if any(
+            row.strip() and (not row.startswith("  ") or _CLAUDE_PROMPT_GLYPH in row)
+            for row in rows
+        ):
+            return None
+    elif len(rules) >= 2 and _is_scrolled_box_rule(lines[rules[-2]]):
+        rows = lines[rules[-2] + 1 : rules[-1]]
+    else:
+        return None
+    return rows if any(row.strip() for row in rows) else None
+
+
+def _scrolled_box_clears(socket_path: str, tmux_target: str) -> bool:
+    """
+    Wait for a height-capped draft to leave the input box after its submit Enter.
+
+    :param socket_path: Absolute path to the tmux socket.
+    :param tmux_target: tmux pane target string.
+    :returns: ``False`` when the box's rule still counts hidden rows at the end
+        of the submit budget, whatever the rows under it show.
+    """
+    deadline = time.monotonic() + _SUBMIT_VERIFY_TIMEOUT_S
+    while time.monotonic() < deadline:
+        time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
+        pane = _capture_pane(socket_path, tmux_target)
+        # An empty capture can be a repaint; it doesn't show that the draft left.
+        lines = pane.splitlines()
+        rules = _composer_frame_rule_indices(lines)[-2:]
+        if pane.strip() and not any(_is_scrolled_box_rule(lines[rule]) for rule in rules):
+            return True
+    return False
+
+
+def _is_scrolled_box_rule(line: str) -> bool:
+    """Return whether *line* is the ``↑ N more`` opening rule of a height-capped input box."""
+    label = line.strip().strip(_TITLED_RULE_EDGE_GLYPHS).strip()
+    return _SCROLLED_BOX_LABEL_RE.fullmatch(label) is not None
 
 
 def _clear_composer(socket_path: str, tmux_target: str, *, bridge_dir: Path) -> None:
