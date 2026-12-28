@@ -202,7 +202,8 @@ MAX_PROGRESS_IDS = 20
 # What ``describe`` tells an agent to do next; the ``space`` skill has the details.
 _NEXT_STEPS = (
     "Load the space skill and follow it: it says how to handle 'Space action' messages, "
-    "read and change records with sys_space_records, and change or publish this space."
+    "read and change records with sys_space_records, and change or publish this space. "
+    "To link a record in chat, write [its name](space:<space id>/<record id>)."
 )
 _NEXT_STEPS_UNPUBLISHED = (
     "Nothing is published yet. Load the space skill and follow it to build this space: "

@@ -1061,6 +1061,20 @@ describe("omnigent SDK runtime", () => {
       expect(listsOf("cards").length).toBeGreaterThan(reads);
     });
 
+    it("keeps the item a link named until the page listens, then passes on each later one", async () => {
+      await pushEvent({ event: "navigation.openItem", item: "n7" });
+      const opened: string[] = [];
+      const stop = client.navigation.onOpenItem((id) => opened.push(id));
+      expect(opened).toEqual([]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(opened).toEqual(["n7"]);
+      await pushEvent({ event: "navigation.openItem", item: "n8" });
+      expect(opened).toEqual(["n7", "n8"]);
+      stop();
+      await pushEvent({ event: "navigation.openItem", item: "n9" });
+      expect(opened).toEqual(["n7", "n8"]);
+    });
+
     it("reads a watch created after push takes over from a page that started hidden", async () => {
       await pushEvent({ event: "ui.visibility", hidden: true });
       client.data.collection("cards").watch(() => undefined);

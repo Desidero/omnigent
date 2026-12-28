@@ -449,11 +449,20 @@ export interface SpaceVisibilityMessage {
   hidden: boolean;
 }
 
+/** A link asked for one item of the space: `item` is the record ID it named. */
+export interface SpaceOpenItemMessage {
+  v: typeof SPACE_PROTOCOL_VERSION;
+  kind: "event";
+  event: "navigation.openItem";
+  item: string;
+}
+
 export type SpaceHostMessage =
   | SpaceInitMessage
   | SpaceResponseMessage
   | SpaceAgentStartingMessage
   | SpaceVisibilityMessage
+  | SpaceOpenItemMessage
   | SpacePendingInputEventMessage
   | SpacePendingInputClosedMessage
   | SpacePendingInputFocusMessage
