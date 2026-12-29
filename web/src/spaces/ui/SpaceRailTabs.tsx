@@ -1424,8 +1424,9 @@ export const SpaceNewSessionPanel = memo(function SpaceNewSessionPanel({
   };
   if (!panelMaximized && mobile) {
     // A phone has no room beside New session: a chip brings the space back over it.
+    // It sits below the 76px mobile header, whose controls stay when pages skip its clearance.
     return (
-      <div className="pointer-events-none absolute inset-x-0 top-[calc(var(--omnigent-header-height,3rem)+0.5rem)] z-30 flex justify-center px-4">
+      <div className="pointer-events-none absolute inset-x-0 top-[calc(max(0px,var(--omnigent-safe-top,0px)-0.5rem)+76px+0.5rem)] z-30 flex justify-center px-4">
         <Button
           type="button"
           variant="outline"
