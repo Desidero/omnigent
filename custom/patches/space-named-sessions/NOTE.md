@@ -1,7 +1,7 @@
 # space-named-sessions
 
 Needs: space-action-filter, space-hand-over, space-item-links
-Covers: 083b8255570e3233
+Covers: 40320f45da2939a6
 
 A space's page can send an action to several of the viewer's sessions by name,
 each with its own params, from one click. Before, everything went to the one
