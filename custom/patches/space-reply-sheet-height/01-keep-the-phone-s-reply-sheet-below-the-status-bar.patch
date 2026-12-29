@@ -1,0 +1,203 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Tue, 29 Dec 2026 14:58:00 +0000
+Subject: [PATCH] fix(spaces): keep the phone's reply sheet below the status
+ bar
+
+The sheet that Reply opens over a space on a phone grew with the draft and its attachments
+without a limit, so its top buttons could end up under the status bar. It now has the limit the
+desktop popover has, measured from the status bar down to the keyboard: the text and the
+attachments scroll, and Send stays in view. The sheet also left the home indicator's space
+twice.
+
+Docs: none (fix)
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../spaces/host/SpaceComposerPopover.test.tsx | 41 ++++++++++++++-
+ web/src/spaces/host/SpaceComposerPopover.tsx  | 51 ++++++++++++-------
+ 2 files changed, 73 insertions(+), 19 deletions(-)
+
+diff --git a/web/src/spaces/host/SpaceComposerPopover.test.tsx b/web/src/spaces/host/SpaceComposerPopover.test.tsx
+index 408db7ee5ab33a7d89dd26474de90571df0a3565..82237ef2c3d56da68abf5bc677b21fccd5701a73 100644
+--- a/web/src/spaces/host/SpaceComposerPopover.test.tsx
++++ b/web/src/spaces/host/SpaceComposerPopover.test.tsx
+@@ -191,11 +191,24 @@ describe("the session's composer over a full screen space", () => {
+     expect(useSpaceRailRequest.getState().exitFullScreen).toEqual({ conversationId: sessionId });
+   });
+ 
+-  it("caps the composer's quotes and attachments so Send stays in a short window, and settles", () => {
++  it.each([
++    ["in a short window", false],
++    ["below a phone's status bar and above its keyboard", true],
++  ])("caps the composer's quotes and attachments so Send stays %s, and settles", (_, phone) => {
+     onTestFinished(() => {
+       vi.restoreAllMocks();
+     });
+     fillScreen();
++    device.mobile = phone;
++    // The phone's sheet ends at 803, or 467 above the keyboard: 400 below the 59 tall status bar
++    // and the margin.
++    const setKeyboardHeight = phone ? stubIOSKeyboard() : null;
++    setKeyboardHeight?.(336);
++    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
++      this: HTMLElement,
++    ) {
++      return new DOMRect(0, 0, 390, 803 - (Number.parseInt(this.style.bottom, 10) || 0));
++    });
+     // A 416 tall space (400 of room inside its margins); the popover's fixed rows, Send among
+     // them, are 100 tall. The draft's text is 44 tall, in an input region with 16 of padding;
+     // its file and review-comment rows, one capped region, are 400. Capped elements shrink to
+@@ -257,6 +270,7 @@ describe("the session's composer over a full screen space", () => {
+     );
+     act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+     popover = screen.getByTestId("space-composer-popover");
++    if (phone) popover.style.scrollMarginTop = "59px";
+     // The session page's composer renders into the body: its text and its attachment region.
+     const body = screen.getByTestId("space-composer-popover-body");
+     const input = document.createElement("div");
+@@ -292,7 +306,14 @@ describe("the session's composer over a full screen space", () => {
+     expect(caps()).toBe("180px/164px/120px");
+     expect(heightOf(popover)).toBeLessThanOrEqual(400);
+     expect(popover).toHaveAttribute("data-composer-budget");
+-    expect(popover.style.top).toBe("8px");
++    if (!setKeyboardHeight) {
++      expect(popover.style.top).toBe("8px");
++      return;
++    }
++    // Without the keyboard the sheet gets its room back.
++    setKeyboardHeight(0);
++    expect(heightOf(popover)).toBeGreaterThan(400);
++    expect(heightOf(popover)).toBeLessThanOrEqual(736);
+   });
+ 
+   it("shows the composer's host, permission and harness controls in the phone sheet", () => {
+@@ -328,6 +349,8 @@ describe("the session's composer over a full screen space", () => {
+     const sheet = screen.getByRole("dialog");
+     expect(sheet.className).toContain("fixed inset-x-0 bottom-0");
+     expect(sheet.style.bottom).toBe("");
++    // The session page's composer leaves the home indicator's space, so the sheet doesn't.
++    expect(sheet.className).not.toContain("--omnigent-safe-bottom");
+ 
+     setKeyboardHeight(336);
+     expect(sheet.style.bottom).toBe("336px");
+@@ -336,6 +359,20 @@ describe("the session's composer over a full screen space", () => {
+   });
+ });
+ 
++it("leaves the home indicator's space under a composer shown outside a session, on a phone", () => {
++  device.mobile = true;
++  const area = createRef<HTMLDivElement>();
++  render(
++    <MemoryRouter>
++      <div ref={area}>
++        <HostedSpaceComposerPopover spaceId="g1" areaRef={area} Composer={() => <p>Composer</p>} />
++      </div>
++    </MemoryRouter>,
++  );
++  act(() => openSpaceComposerDock(sessionId, "g1", anchor));
++  expect(screen.getByRole("dialog").className).toContain("pb-(--omnigent-safe-bottom)");
++});
++
+ describe("moving the composer over the space", () => {
+   // jsdom lays nothing out: the space is 1000 × 700 and the popover 576 × 200.
+   let AREA = { width: 1000, height: 700 };
+diff --git a/web/src/spaces/host/SpaceComposerPopover.tsx b/web/src/spaces/host/SpaceComposerPopover.tsx
+index 2b39d267d6f9e39052027b71d93d5d51171fadc0..fbe7d9a9af9d6ff1336a33c6c6305de910092383 100644
+--- a/web/src/spaces/host/SpaceComposerPopover.tsx
++++ b/web/src/spaces/host/SpaceComposerPopover.tsx
+@@ -254,6 +254,15 @@ function SheetControls({ sessionId }: { sessionId: string }) {
+   );
+ }
+ 
++/** The room for the phone's sheet: from below the status bar down to the sheet's bottom edge. */
++function sheetRoom(sheet: HTMLElement): number {
++  // The sheet's scroll margin is the status bar's height, which a script can't read directly.
++  const top = Number.parseFloat(getComputedStyle(sheet).scrollMarginTop) || 0;
++  const visible = window.visualViewport;
++  const bottom = sheet.getBoundingClientRect().bottom;
++  return (visible ? Math.min(bottom, visible.height * (visible.scale || 1)) : bottom) - top;
++}
++
+ function PopoverFrame({
+   sessionId,
+   areaRef,
+@@ -318,7 +327,9 @@ function PopoverFrame({
+         ? { shown: input?.offsetHeight ?? 0, content: chrome + editor.scrollHeight }
+         : region(input);
+       const caps = spaceComposerScrollBudget(
+-        areaElement.clientHeight - 2 * SPACE_COMPOSER_MARGIN,
++        isMobile
++          ? sheetRoom(frame) - SPACE_COMPOSER_MARGIN
++          : areaElement.clientHeight - 2 * SPACE_COMPOSER_MARGIN,
+         frame.offsetHeight,
+         inputRegion,
+         region(attachments),
+@@ -342,12 +353,16 @@ function PopoverFrame({
+     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+     observer?.observe(areaElement);
+     observer?.observe(frame);
++    // The keyboard and turning the phone change the room without resizing the sheet.
++    const viewport = isMobile ? window.visualViewport : null;
++    viewport?.addEventListener("resize", measure);
+     return () => {
++      viewport?.removeEventListener("resize", measure);
+       frame.removeEventListener("input", measure);
+       mutations?.disconnect();
+       observer?.disconnect();
+     };
+-  }, [areaRef]);
++  }, [areaRef, isMobile, keyboardInset]);
+ 
+   useEffect(() => {
+     const closeOutside = (event: PointerEvent) => {
+@@ -423,7 +438,7 @@ function PopoverFrame({
+       role="dialog"
+       aria-label="Reply"
+       data-testid="space-composer-popover"
+-      data-composer-budget={!isMobile && budget ? "" : undefined}
++      data-composer-budget={budget ? "" : undefined}
+       onCompositionStart={() => {
+         composingRef.current = true;
+       }}
+@@ -439,25 +454,27 @@ function PopoverFrame({
+         closeSpaceComposerDock();
+       }}
+       style={
+-        isMobile
+-          ? keyboardInset > 0
+-            ? { bottom: keyboardInset }
+-            : undefined
+-          : ({
+-              left: position.left,
+-              top: position.top,
+-              width: Math.min(WIDTH, area.width - 16),
+-              ...(budget && {
+-                "--composer-input-max-height": `${budget.input}px`,
+-                "--composer-attachments-max-height": `${budget.attachments}px`,
+-                "--composer-editor-max-height": `${budget.editor}px`,
++        {
++          ...(isMobile
++            ? keyboardInset > 0 && { bottom: keyboardInset }
++            : {
++                left: position.left,
++                top: position.top,
++                width: Math.min(WIDTH, area.width - 16),
+               }),
+-            } as CSSProperties)
++          ...(budget && {
++            "--composer-input-max-height": `${budget.input}px`,
++            "--composer-attachments-max-height": `${budget.attachments}px`,
++            "--composer-editor-max-height": `${budget.editor}px`,
++          }),
++        } as CSSProperties
+       }
+       className={cn(
+         "z-30 flex flex-col rounded-xl border border-border bg-background shadow-lg",
++        // The session page's own composer clears the home indicator itself.
++        isMobile && hosted && "pb-(--omnigent-safe-bottom)",
+         isMobile
+-          ? "fixed inset-x-0 bottom-0 rounded-b-none border-x-0 border-b-0 pb-[var(--omnigent-safe-bottom)]"
++          ? "fixed inset-x-0 bottom-0 scroll-mt-(--omnigent-safe-top) rounded-b-none border-x-0 border-b-0"
+           : // No overflow clipping: the composer's slash and "@" menus open above it.
+             "absolute",
+       )}

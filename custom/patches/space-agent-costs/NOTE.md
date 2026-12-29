@@ -24,8 +24,8 @@ Uploading a revision warns when it can't be published or leaves out records.
 - `change` always sends a conditional replace, also when nothing would change: only then
   is a repeat recognised, and only one of two sessions gets a claim.
 - An operation ID the agent gives for `change` counts only within its session.
-- The runner reads and writes only `.html` files inside the session's workspace, never
-  through a symlink or a hard link.
+- The runner reads and writes only `.html` files inside the session's workspace; a symlink
+  that leads elsewhere is refused. A hard link is refused when read, replaced when written.
 - A check after a revision is saved never hides the revision's ID.
 - The tools' descriptions stay under the size in `test_space_skill.py`: every turn carries them.
 
