@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { type ReactNode, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
@@ -1669,6 +1671,48 @@ describe("the space beside New session", () => {
     expect(search.get("space_start")).toBe("1");
     expect(search.get("space")).toBe("1");
     expect(await screen.findByRole("dialog", { name: "Create session" })).toBeInTheDocument();
+  });
+
+  describe("on a phone", () => {
+    beforeEach(() => {
+      const desktopMatchMedia = window.matchMedia;
+      vi.stubGlobal("matchMedia", (query: string) => ({
+        ...desktopMatchMedia(query),
+        matches: query.includes("max-width"),
+      }));
+      vi.mocked(getSpace).mockResolvedValue(BOARD);
+    });
+    afterEach(() => vi.unstubAllGlobals());
+
+    it.each(["data-ios-native", "data-android-native"])(
+      "keeps the full screen space clear of the status bar (%s)",
+      async (shell) => {
+        renderWithSpaces(<SpaceNewSessionPanel active />, { path: "/?space_start=1&space=1" });
+        const panel = await screen.findByTestId("space-new-session-panel");
+        await waitFor(() => expect(panel).toHaveAttribute("data-maximized", "true"));
+        const css = readFileSync("src/index.css", "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+        const insetRule = [...css.matchAll(/([^{};]+)\{([^{}]*)\}/g)].find(
+          ([, selector, body]) =>
+            selector.includes(".mobile-panel-drawer") &&
+            body.includes("padding-top: var(--omnigent-safe-top)"),
+        );
+        const selector = insetRule![1].trim();
+        expect(panel.matches(selector)).toBe(false);
+        document.documentElement.setAttribute(shell, "");
+        onTestFinished(() => document.documentElement.removeAttribute(shell));
+
+        expect(panel.matches(selector)).toBe(true);
+      },
+    );
+
+    it("puts Show below the header even where pages skip the header's clearance", async () => {
+      renderWithSpaces(<SpaceNewSessionPanel active />, { path: "/?space_start=1" });
+      const row = (await screen.findByRole("button", { name: "Show Board" })).parentElement!;
+
+      expect(row.className).toContain("--omnigent-safe-top");
+      expect(row.className).toContain("+76px+");
+      expect(row.className).not.toContain("--omnigent-header-height");
+    });
   });
 
   describe("creating its session from the full screen space", () => {
