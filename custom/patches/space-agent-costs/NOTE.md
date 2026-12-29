@@ -9,7 +9,8 @@ instead of reading its HTML, and add a collection without sending the others.
 Uploading a revision warns when it can't be published or leaves out records.
 
 - **Turn on:** always on with spaces. Upgrade hosts: the runner does it, and
-  agents need the new space skill. The server needs nothing.
+  agents need the new space skill. An older server works too; a new one also says what
+  a refused ID may contain.
 - **Known limits:** a name that only an earlier version used, now with another schema, is
   refused at the publish, without a warning before. A repeated `change` is recognised
   among the record's last 16 changes.
