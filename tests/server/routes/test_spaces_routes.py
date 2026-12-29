@@ -2242,6 +2242,59 @@ async def test_an_agent_call_is_marked_and_bound_to_its_source_session(
     assert row["session_id"] == normalize_uuid(session.id)
 
 
+async def test_an_action_reaches_a_session_the_viewer_allowed_by_name(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    named, bobs = _own_session(stores), _own_session(stores, BOB)
+    space = await _published(client, actions=[_ACTION])
+    base = f"/v1/spaces/{space['id']}"
+    sessions = f"{base}/action-sessions"
+
+    asked = await client.get(sessions, params={"ids": f"{named},{bobs}"}, headers=_as(ALICE))
+    assert [(item["session_id"], item["available"]) for item in asked.json()["items"]] == [
+        (named, True),
+        (bobs, False),
+    ]
+    request = {
+        "action": "run_card",
+        "params": {"cardId": "c1"},
+        "operation_id": "r1",
+        "target_session_id": named,
+    }
+    refused = await client.post(f"{base}/actions", json=request, headers=_as(ALICE))
+    assert refused.status_code == 403, refused.text
+
+    body = {"session_ids": [named], "revision_id": space["published_revision"]}
+    allowed = await client.post(sessions, json=body, headers=_as(ALICE))
+    assert allowed.json()["items"][0]["allowed"] is True
+    queued = await client.post(f"{base}/actions", json=request, headers=_as(ALICE))
+    assert queued.status_code == 201, queued.text
+    assert queued.json()["sent_to"] is None
+    delivery = {"json": {"session_id": named}, "headers": _as(ALICE)}
+    delivered = await client.post(f"{base}/actions/{queued.json()['id']}/delivery", **delivery)
+    assert delivered.status_code == 200, delivered.text
+
+    # One its session refuses goes to the space session instead, and then only there.
+    other = await client.post(
+        f"{base}/actions",
+        json={**request, "params": {"cardId": "c2"}, "operation_id": "r2"},
+        headers=_as(ALICE),
+    )
+    action = f"{base}/actions/{other.json()['id']}"
+    attempt = {"session_id": named, "attempt": "try-1"}
+    started = await client.post(f"{action}/sending", json=attempt, headers=_as(ALICE))
+    assert (started.status_code, started.json().get("sent_to")) == (200, named), started.text
+    body = {"attempt": "try-1", "reason": "unreachable"}
+    handed = await client.post(f"{action}/hand-over", json=body, headers=_as(ALICE))
+    assert handed.status_code == 200, handed.text
+    assert handed.json()["value"]["taken_by"] == "space_session"
+    late = await client.post(f"{action}/delivery", **delivery)
+    assert late.status_code == 400, late.text
+
+    assert (await client.delete(sessions, headers=_as(ALICE))).json() == {"items": []}
+    assert (await client.get(sessions, headers=_as(ALICE))).json() == {"items": []}
+
+
 async def test_a_new_action_is_counted_once_and_its_states_are_recorded(
     client: httpx.AsyncClient,
     audit: _AuditRows,

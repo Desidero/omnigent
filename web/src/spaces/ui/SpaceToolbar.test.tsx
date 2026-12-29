@@ -3,7 +3,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { toast } from "sonner";
 
-import { copySpace, getSpaceShelf, pinSpace, renameSpace } from "@/spaces/api/spaceApi";
+import {
+  copySpace,
+  forgetSpaceActionSessions,
+  getSpaceActionSessions,
+  getSpaceShelf,
+  pinSpace,
+  renameSpace,
+} from "@/spaces/api/spaceApi";
 import { copyText } from "@/lib/clipboard";
 import {
   hasRememberedSpaceConsent,
@@ -17,6 +24,8 @@ import type * as SpaceApiModule from "@/spaces/api/spaceApi";
 vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SpaceApiModule>()),
   copySpace: vi.fn(),
+  forgetSpaceActionSessions: vi.fn(),
+  getSpaceActionSessions: vi.fn(() => Promise.resolve([])),
   getSpaceShelf: vi.fn(),
   pinSpace: vi.fn(),
   renameSpace: vi.fn(),
@@ -273,6 +282,24 @@ describe("Ask again in Space details", () => {
     fireEvent.click(within(tickets as HTMLElement).getByRole("button", { name: "Ask again" }));
     expect(within(tickets as HTMLElement).queryByRole("button", { name: "Ask again" })).toBeNull();
     expect(hasRememberedSpaceConsent("tickets", VIEWER, BOARD.id)).toBe(false);
+  });
+
+  it("lists the sessions the space may send to, and takes them back on Ask again", async () => {
+    vi.mocked(getSpaceActionSessions).mockResolvedValueOnce([
+      { id: "s_bough", title: "Bough", available: true, allowed: true },
+      { id: "0123456789abcdef", title: null, available: false, allowed: false },
+    ]);
+    vi.mocked(forgetSpaceActionSessions)
+      .mockRejectedValueOnce(new Error("busy"))
+      .mockResolvedValueOnce(undefined);
+    await openDetails();
+
+    const row = (await screen.findByText("Bough, Session 01234567")) as HTMLElement;
+    fireEvent.click(within(row).getByRole("button", { name: "Ask again" }));
+    expect(await within(row).findByRole("alert")).toHaveTextContent("Couldn’t save that");
+    fireEvent.click(within(row).getByRole("button", { name: "Ask again" }));
+    await waitFor(() => expect(screen.queryByText("Sends to")).toBeNull());
+    expect(forgetSpaceActionSessions).toHaveBeenLastCalledWith(BOARD.id);
   });
 
   it("says so when the browser refuses to forget the Allow, which this tab then stops using", async () => {

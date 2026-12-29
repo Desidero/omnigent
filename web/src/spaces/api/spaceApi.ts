@@ -711,6 +711,9 @@ export async function publishSpaceRevision(
   return parseSpace(body);
 }
 
+const HAND_OVER_REASONS = ["not_allowed", "refused", "unreachable"] as const;
+export type SpaceHandOverReason = (typeof HAND_OVER_REASONS)[number];
+
 /** One entry of a space's action ledger. */
 export interface SpaceActionRecord {
   id: string;
@@ -725,6 +728,12 @@ export interface SpaceActionRecord {
    * session was never started) needs its message sent again. Older servers omit it (false).
    */
   delivered: boolean;
+  /** For an action meant for a named session: who does it, that one or the space session. */
+  takenBy?: "session" | "space_session";
+  /** For one meant for a named session: the session that has its message, or may have it. */
+  sentTo?: string | null;
+  /** Why the space session does one meant for a named session. */
+  targetReason?: SpaceHandOverReason;
 }
 
 /**
@@ -747,23 +756,7 @@ export interface SpaceActionProgress {
   requestedAt: string | null;
 }
 
-/** Queues an action in the space's ledger; `operationId` makes a retry return the same entry. */
-export async function requestSpaceAction(
-  appId: string,
-  request: {
-    action: string;
-    params: Record<string, unknown>;
-    operationId: string;
-  },
-): Promise<SpaceActionRecord> {
-  const body = await spaceRequest(appPath(appId, "/actions"), {
-    method: "POST",
-    body: JSON.stringify({
-      action: request.action,
-      params: request.params,
-      operation_id: request.operationId,
-    }),
-  });
+function parseActionRecord(body: unknown): SpaceActionRecord {
   if (
     !isRecord(body) ||
     typeof body.id !== "string" ||
@@ -781,7 +774,89 @@ export async function requestSpaceAction(
     state: (value.state as SpaceActionRecord["state"]) ?? "queued",
     merged: body.merged === true,
     delivered: body.delivered === true,
+    ...(typeof value.target_session_id === "string"
+      ? {
+          takenBy: value.taken_by === "space_session" ? "space_session" : "session",
+          sentTo: typeof body.sent_to === "string" ? body.sent_to : null,
+          targetReason: HAND_OVER_REASONS.find((reason) => reason === value.target_reason),
+        }
+      : {}),
   };
+}
+
+/** Queues an action in the space's ledger; `operationId` makes a retry return the same entry. */
+export async function requestSpaceAction(
+  appId: string,
+  request: {
+    action: string;
+    params: Record<string, unknown>;
+    operationId: string;
+    /** The session it is meant for, and whether that one does it or the space session instead. */
+    target?: { sessionId: string; takenBy: "session" | "space_session"; revisionId: string };
+  },
+): Promise<SpaceActionRecord> {
+  const body = await spaceRequest(appPath(appId, "/actions"), {
+    method: "POST",
+    body: JSON.stringify({
+      action: request.action,
+      params: request.params,
+      operation_id: request.operationId,
+      ...(request.target === undefined
+        ? {}
+        : {
+            target_session_id: request.target.sessionId,
+            taken_by: request.target.takenBy,
+            revision_id: request.target.revisionId,
+          }),
+    }),
+  });
+  return parseActionRecord(body);
+}
+
+/**
+ * Records that an action meant for a named session is about to be posted to `sessionId`: until
+ * this `attempt` is refused there, no other session gets it. Rejects when another one may have it.
+ * Returns the action as it is now, for the message.
+ */
+export async function startSpaceActionSend(
+  appId: string,
+  actionId: string,
+  { sessionId, attempt, revisionId }: { sessionId: string; attempt: string; revisionId: string },
+): Promise<SpaceActionRecord> {
+  return parseActionRecord(
+    await spaceRequest(appPath(appId, `/actions/${encodeURIComponent(actionId)}/sending`), {
+      method: "POST",
+      body: JSON.stringify({ session_id: sessionId, attempt, revision_id: revisionId }),
+    }),
+  );
+}
+
+/** Takes back a `startSpaceActionSend` whose message the session refused. */
+export async function refusedSpaceActionSend(
+  appId: string,
+  actionId: string,
+  attempt: string,
+): Promise<SpaceActionRecord> {
+  return parseActionRecord(
+    await spaceRequest(appPath(appId, `/actions/${encodeURIComponent(actionId)}/sending`), {
+      method: "POST",
+      body: JSON.stringify({ attempt, refused: true }),
+    }),
+  );
+}
+
+/** Gives an action its named session can't take to the space session; `attempt` was refused. */
+export async function handOverSpaceAction(
+  appId: string,
+  actionId: string,
+  { attempt, reason }: { attempt?: string; reason: SpaceHandOverReason },
+): Promise<SpaceActionRecord> {
+  return parseActionRecord(
+    await spaceRequest(appPath(appId, `/actions/${encodeURIComponent(actionId)}/hand-over`), {
+      method: "POST",
+      body: JSON.stringify({ reason, ...(attempt === undefined ? {} : { attempt }) }),
+    }),
+  );
 }
 
 function parseActionProgress(value: unknown): SpaceActionProgress {
@@ -815,6 +890,67 @@ export async function getSpaceActionProgress(
     throw malformed("action progress");
   }
   return body.items.map(parseActionProgress);
+}
+
+/** A session a space may name for the viewer's actions. */
+export interface SpaceActionSession {
+  id: string;
+  /** Null when it has none, or isn't available. */
+  title: string | null;
+  /** Whether it is the viewer's own and can take this space's actions. */
+  available: boolean;
+  allowed: boolean;
+}
+
+function parseActionSessions(body: unknown): SpaceActionSession[] {
+  if (!isRecord(body) || !Array.isArray(body.items)) throw malformed("action sessions");
+  return body.items.map((item: unknown) => {
+    if (!isRecord(item) || typeof item.session_id !== "string") throw malformed("action sessions");
+    return {
+      id: item.session_id,
+      title: typeof item.title === "string" ? item.title : null,
+      available: item.available === true,
+      allowed: item.allowed === true,
+    };
+  });
+}
+
+/** Whether each of `ids` can take actions of the space's page at `revisionId`, and is allowed. */
+export async function checkSpaceActionSessions(
+  appId: string,
+  ids: string[],
+  revisionId: string,
+  signal?: AbortSignal,
+): Promise<SpaceActionSession[]> {
+  const query = `?ids=${ids.map(encodeURIComponent).join(",")}&revision_id=${encodeURIComponent(revisionId)}`;
+  return parseActionSessions(
+    await spaceRequest(appPath(appId, `/action-sessions${query}`), { signal }),
+  );
+}
+
+/** The sessions the viewer lets the space send to. */
+export async function getSpaceActionSessions(
+  appId: string,
+  signal?: AbortSignal,
+): Promise<SpaceActionSession[]> {
+  return parseActionSessions(await spaceRequest(appPath(appId, "/action-sessions"), { signal }));
+}
+
+/** Lets the space send the viewer's actions to these sessions, as revision `revisionId` asked. */
+export async function allowSpaceActionSessions(
+  appId: string,
+  sessionIds: string[],
+  revisionId: string,
+): Promise<void> {
+  await spaceRequest(appPath(appId, "/action-sessions"), {
+    method: "POST",
+    body: JSON.stringify({ session_ids: sessionIds, revision_id: revisionId }),
+  });
+}
+
+/** Takes back every session the viewer allowed the space, so it asks again. */
+export async function forgetSpaceActionSessions(appId: string): Promise<void> {
+  await spaceRequest(appPath(appId, "/action-sessions"), { method: "DELETE" });
 }
 
 /** Records that the viewer's action was posted into their space session, so its progress can be followed. */

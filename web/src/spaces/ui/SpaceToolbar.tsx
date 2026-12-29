@@ -40,7 +40,13 @@ import {
 } from "@/lib/permissionsApi";
 import { useRebasePath } from "@/lib/routing";
 import { cn } from "@/lib/utils";
-import type { Space, SpaceContent } from "@/spaces/api/spaceApi";
+import {
+  type Space,
+  type SpaceActionSession,
+  type SpaceContent,
+  forgetSpaceActionSessions,
+  getSpaceActionSessions,
+} from "@/spaces/api/spaceApi";
 import {
   type SpaceConsentKind,
   forgetSpaceConsentEverywhere,
@@ -273,6 +279,54 @@ function AskAgainButton({ kind, space }: { kind: SpaceConsentKind; space: Space 
   );
 }
 
+/** The sessions the viewer lets the space send to; nothing while there are none. */
+function AllowedSessionsRow({ space }: { space: Space }) {
+  const [sessions, setSessions] = useState<SpaceActionSession[]>([]);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!space.permissions.publish) return undefined;
+    const controller = new AbortController();
+    getSpaceActionSessions(space.id, controller.signal).then(
+      (found) => {
+        if (!controller.signal.aborted) setSessions(found);
+      },
+      // An older server has none.
+      () => undefined,
+    );
+    return () => controller.abort();
+  }, [space.id, space.permissions.publish]);
+  if (sessions.length === 0) return null;
+  return (
+    <>
+      <dt className="text-muted-foreground">Sends to</dt>
+      <dd className="m-0 min-w-0 break-words">
+        {sessions.map(({ id, title }) => title ?? `Session ${id.slice(0, 8)}`).join(", ")}
+        <Button
+          variant="ghost"
+          size="xs"
+          className="ml-1"
+          title="Ask again before this space sends to these sessions"
+          componentId="spaces.details.send_access_forget"
+          onClick={() => {
+            setFailed(false);
+            forgetSpaceActionSessions(space.id).then(
+              () => setSessions([]),
+              () => setFailed(true),
+            );
+          }}
+        >
+          Ask again
+        </Button>
+        {failed && (
+          <span role="alert" className="ml-1 text-destructive">
+            Couldn’t save that. Try again.
+          </span>
+        )}
+      </dd>
+    </>
+  );
+}
+
 /** The space's link, with Copy. */
 function SpaceLinkField({ spaceId }: { spaceId: string }) {
   const rebasePath = useRebasePath();
@@ -385,6 +439,7 @@ function SpaceDetailsDialog({
               </dd>
             </>
           )}
+          <AllowedSessionsRow space={space} />
         </dl>
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>

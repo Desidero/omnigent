@@ -417,11 +417,28 @@ class SessionStateReader:
         )
 
     def available(self, session_id: str) -> bool:
+        """Whether the session can be shown and takes messages: a closed one doesn't."""
+        if not self.can_show(session_id):
+            return False
+        conversation = self._conversations([session_id])[session_id]
+        return not is_session_closed(
+            conversation.labels, conversation.title, conversation_id=conversation.id
+        )
+
+    def can_show(self, session_id: str) -> bool:
         """Whether the session still exists, is not archived and the caller can read it."""
         if not self._can_read(session_id):
             return False
         conversation = self._conversations([session_id]).get(session_id)
         return conversation is not None and not getattr(conversation, "archived", False)
+
+    def title(self, session_id: str) -> str | None:
+        """The title of a session the caller can read, or ``None``."""
+        if not self._can_read(session_id):
+            return None
+        conversation = self._conversations([session_id]).get(session_id)
+        title = getattr(conversation, "title", None)
+        return title if isinstance(title, str) and title.strip() else None
 
     def takes_actions(self, session_id: str, *, checked_project_id: str | None = None) -> bool:
         """Whether the session is available and its agent could do the caller's actions."""

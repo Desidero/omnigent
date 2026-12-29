@@ -195,6 +195,14 @@ _SCHEMA_KEYS = frozenset(
 )
 # A viewer's actions whose progress the web app follows; older ones keep their ledger state.
 MAX_OPEN_ACTIONS = 10
+# Those sent to named sessions count apart, so a silent session can't block the space session.
+MAX_OPEN_SESSION_ACTIONS = 10
+# Why the space session gets an action meant for another session.
+HAND_OVER_REASONS = ("not_allowed", "refused", "unreachable")
+# How often a change to who does an action starts over because another one came first.
+_ACTION_TRIES = 5
+# The sessions a viewer lets one space send actions to; the oldest Allow goes first.
+MAX_ALLOWED_SESSIONS = 100
 # A request the web app has not delivered within this long (the viewer never started the
 # New session it opened) is no longer open.
 UNDELIVERED_TTL_S = 30 * 60
@@ -390,6 +398,49 @@ def _identifier(value: Any, label: str) -> str:
 def _reached_a_session(action: dict) -> bool:
     """Whether a session took this ledger entry: it left ``queued`` or names its session."""
     return action.get("state") != "queued" or bool(action.get("session_id"))
+
+
+def _target_of(action: Any) -> str | None:
+    """The session a ledger entry was requested for, or ``None`` for the space session."""
+    target = action.get("target_session_id") if isinstance(action, dict) else None
+    return target if isinstance(target, str) else None
+
+
+def _with_its_session(action: Any) -> bool:
+    """Whether the session a ledger entry was requested for is the one to do it, rather than
+    the space session in its place."""
+    return _target_of(action) is not None and action.get("taken_by") == "session"
+
+
+def _too_many_open(limit: int) -> CapacityExceeded:
+    return CapacityExceeded(
+        f"You already have {limit} actions open on this space; "
+        "ask again once one of them has finished",
+        details={"reason": "too_many_open_actions", "limit": limit},
+    )
+
+
+def _seen_by_others(action: dict) -> dict:
+    """A ledger entry's value for someone who didn't request it: not which of the requester's
+    sessions it names, or has."""
+    if _target_of(action) is None:
+        return action
+    private = {"target_session_id", "taken_by", "target_reason", "sending"}
+    return {key: value for key, value in action.items() if key not in private} | {
+        "session_id": None
+    }
+
+
+def _uses_the_space_session(record: dict, action: dict) -> bool:
+    """Whether an open action counts toward the space session's limit: also one just being
+    handed over, which only the viewer's *record* says yet."""
+    return record.get("handed_over") is True or not _with_its_session(action)
+
+
+def _got_it(action: dict) -> str | None:
+    """The session a delivered action's message was sent to, when its send was recorded."""
+    sending = action.get("sending")
+    return None if sending is None else sending["session_id"]
 
 
 def _operation_id(value: Any) -> str:
@@ -2248,13 +2299,17 @@ class SpaceService:
             "next_cursor": _encode_position(following) if following < len(shown) else None,
         }
 
-    def _require_session(self, session_id: str) -> None:
-        """Refuses a session the viewer cannot read, or one that is gone or archived.
+    def _require_session(self, session_id: str, *, to_show: bool = False) -> None:
+        """Refuses a session the viewer cannot read, or one that is gone, archived or, unless
+        it is only *to_show*, closed.
 
         Without a session reader (tests, or a server without sessions) any well-formed
         ID is taken.
         """
-        if self.sessions is not None and not self.sessions.available(session_id):
+        if self.sessions is None:
+            return
+        found = self.sessions.can_show if to_show else self.sessions.available
+        if not found(session_id):
             raise NotFound("Session not found")
 
     def link_session(self, app_id: str, session_id: str, body: dict) -> dict:
@@ -2276,7 +2331,7 @@ class SpaceService:
         current, shown, hidden = self._session_lists(session_id)
         if linked:
             space, permissions = self._resolve(app_id)
-            self._require_session(session_id)
+            self._require_session(session_id, to_show=True)
             # Showing it again keeps its place, so the session's tabs do not reorder.
             if app_id not in shown:
                 shown.append(app_id)
@@ -3042,6 +3097,136 @@ class SpaceService:
             )
         return self._register_space_session(space, session_id)
 
+    def _owns(self, space: Space) -> bool:
+        return owned_by(space, self.viewer.user_id, self.viewer.registration)
+
+    def _allowed_sessions(self, space: Space, revision_id: str) -> list[str]:
+        """The sessions the viewer lets this space send actions to, newest Allow last.
+
+        In a space the viewer owns an Allow covers its later revisions; in someone else's,
+        whose code others publish, only the revision it was given for.
+        """
+        current = self._own_session(space).get("allowed", "current")
+        owned = self._owns(space)
+        return [
+            entry["session_id"]
+            for entry in self._allowed_entries(current)
+            if owned or entry["revision_id"] == revision_id
+        ]
+
+    @staticmethod
+    def _allowed_entries(current: Any) -> list[dict]:
+        entries = current.value.get("sessions") if current is not None else None
+        if not isinstance(entries, list):
+            return []
+        return [
+            entry
+            for entry in entries
+            if isinstance(entry, dict)
+            and isinstance(entry.get("session_id"), str)
+            and isinstance(entry.get("revision_id"), str)
+        ]
+
+    def action_sessions(self, app_id: str, ids: Any = None, revision_id: Any = None) -> dict:
+        """Which sessions the viewer's actions on this space may go to by name.
+
+        With *ids*, one entry for each: its title, whether it can take actions of the page at
+        *revision_id* (the published one by default; ``available``) and whether the viewer
+        allowed it. Without, every one an Allow holds for, on a page of whatever revision.
+        """
+        space, permissions, revision, _ = self._active(app_id)
+        self._require(permissions, "publish")
+        asking = revision["id"] if revision_id is None else _revision_id(revision_id)
+        allowed = self._allowed_sessions(space, asking)
+        # An older page of someone else's space can't be allowed anything new.
+        can_ask = asking == revision["id"] or self._owns(space)
+        if ids is None:
+            # A page of an older revision may still be open, so its Allow can be taken back too.
+            entries = self._allowed_entries(self._own_session(space).get("allowed", "current"))
+            wanted = allowed = [entry["session_id"] for entry in entries]
+        else:
+            if not isinstance(ids, list) or len(ids) > MAX_OPEN_SESSION_ACTIONS:
+                raise InvalidInput(f"Ask for at most {MAX_OPEN_SESSION_ACTIONS} sessions")
+            wanted = [_session_id(value) for value in ids]
+        known = set(allowed)
+        items = []
+        for session_id in dict.fromkeys(wanted):
+            # The same check as for a space session: one of the viewer's own, not shared with
+            # edit or comment access. What is unavailable says no more about itself.
+            available = (can_ask or session_id in known) and self._takes_actions(session_id)
+            readable = self.sessions if available else None
+            title = readable.title(session_id) if readable is not None else None
+            items.append(
+                {
+                    "session_id": session_id,
+                    "title": title,
+                    "available": available,
+                    "allowed": available and session_id in known,
+                }
+            )
+        return {"items": items}
+
+    def allow_action_sessions(self, app_id: str, body: dict) -> dict:
+        """Records the viewer's Allow for the named sessions and the revision they saw.
+
+        :raises Conflict: Another revision was published since the viewer was asked.
+        """
+        space, permissions, revision, _ = self._active(app_id)
+        self._require(permissions, "publish")
+        ids = body.get("session_ids")
+        if not isinstance(ids, list) or not 0 < len(ids) <= MAX_OPEN_SESSION_ACTIONS:
+            raise InvalidInput(f"Name 1 to {MAX_OPEN_SESSION_ACTIONS} sessions")
+        session_ids = list(dict.fromkeys(_session_id(value) for value in ids))
+        asked = _revision_id(body.get("revision_id"))
+        if asked != revision["id"] and not self._owns(space):
+            raise Conflict("The space changed since; ask again", reason="REVISION_CHANGED")
+        for session_id in session_ids:
+            if not self._takes_actions(session_id):
+                raise NotFound("Session not found")
+        with self._lifecycle(space), self._writing_own_files():
+            store = self._own_session(space, writing=True)
+            current = store.get("allowed", "current")
+            kept = [
+                entry
+                for entry in self._allowed_entries(current)
+                if entry["session_id"] not in session_ids
+            ]
+            added = [
+                {"session_id": session_id, "revision_id": revision["id"]}
+                for session_id in session_ids
+            ]
+            self._save_allowed(store, current, [*kept, *added][-MAX_ALLOWED_SESSIONS:])
+        return self.action_sessions(app_id)
+
+    def forget_action_sessions(self, app_id: str) -> dict:
+        """Takes back every Allow, so the space asks again."""
+        space, _ = self._resolve(app_id)
+        with self._lifecycle(space), self._writing_own_files():
+            store = self._own_session(space, writing=True)
+            current = store.get("allowed", "current")
+            if self._allowed_entries(current):
+                self._save_allowed(store, current, [])
+        return {"items": []}
+
+    def _save_allowed(self, store: Any, current: Any, entries: list[dict]) -> None:
+        value = {"sessions": entries, "viewer": self.viewer.user_id}
+        version = current.version if current is not None else None
+        operation_id = "allowed-" + _digest([self.viewer.key, version, value])
+        if current is None:
+            store.create("allowed", "current", value, operation_id, self.viewer.user_id)
+        else:
+            store.replace("allowed", "current", value, version, operation_id, self.viewer.user_id)
+
+    def _require_allowed_target(self, space: Space, revision_id: str, session_id: str) -> None:
+        if session_id not in self._allowed_sessions(space, revision_id):
+            raise SpaceError(
+                "PERMISSION_DENIED", "You haven't allowed this space to send there", 403
+            )
+        if not self._takes_actions(session_id):
+            raise SpaceError(
+                "PERMISSION_DENIED", "That session can't do this space's actions", 403
+            )
+
     def _register_space_session(self, space: Space, session_id: str) -> dict:
         with self._lifecycle(space), self._writing_own_files():
             return self._register_space_session_locked(space, session_id)
@@ -3138,11 +3323,24 @@ class SpaceService:
         self, app_id: str, body: dict, *, outcome: WriteOutcome | None = None
     ) -> dict:
         """Request an action. With *outcome*, its ``created`` says whether this call made
-        the action; a retry or a join does not."""
+        the action; a retry or a join does not.
+
+        ``target_session_id`` names the session it is meant for. That session does it, which
+        needs the viewer's Allow (:meth:`allow_action_sessions`) for the page at ``revision_id``,
+        unless ``taken_by`` is ``space_session``: then their space session does it in its place.
+        A retry keeps what the entry says. Such a request is never joined to another, and its
+        answer has ``sent_to``: the session that has its message, or may have it."""
         space, permissions, revision, _ = self._active(app_id)
         self._require(permissions, "publish")
         operation_id = _operation_id(body.get("operation_id"))
         record_id = _digest([*self.viewer.principal, operation_id])
+        target = body.get("target_session_id")
+        if target is not None:
+            target = _session_id(target)
+        taken_by = body.get("taken_by", "session")
+        if taken_by not in ("session", "space_session"):
+            raise InvalidInput("taken_by must be session or space_session")
+        with_its_session = target is not None and taken_by == "session"
         ledger = self._ledger(space)
         # A retry is answered from what it first asked for, before the published revision
         # is consulted: a newer publication (even an HTML-only one) must not turn the
@@ -3154,14 +3352,20 @@ class SpaceService:
             )
         else:
             name, params = existing.value["action"], existing.value["params"]
-        digest = _digest([name, params])
+        if target is not None and with_its_session and existing is None:
+            asking = body.get("revision_id")
+            self._require_allowed_target(
+                space, revision["id"] if asking is None else _revision_id(asking), target
+            )
+        # A plain request never joins one meant for a named session.
+        digest = _digest([name, params] if target is None else [name, params, target])
         viewer = self._viewer_record(space)
         open_records = self._open_records(viewer)
         progress = self._progress(space, open_records)
         # Asking again for an action that is still open joins it instead of running it twice.
         # One never delivered (the viewer left the New session it opened) says so, so the
         # web app can hand it to a session again rather than wait for it.
-        for record in open_records if existing is None else ():
+        for record in open_records if existing is None and target is None else ():
             known = progress.get(str(record.get("id")))
             if (
                 known is not None
@@ -3180,16 +3384,20 @@ class SpaceService:
             if record.get("id") in progress
             and progress[record["id"]]["progress"].status in OPEN_STATUSES
         ]
+        if existing is not None:
+            with_its_session = _with_its_session(existing.value)
+        limit = MAX_OPEN_SESSION_ACTIONS if with_its_session else MAX_OPEN_ACTIONS
+        same_kind = sum(
+            _uses_the_space_session(record, progress[record["id"]]["document"].value)
+            != with_its_session
+            for record in still_open
+        )
 
         def refuse_if_full() -> None:
             # Refused before it is followed: the viewer record follows at most this many, and
             # an action it no longer follows could neither be delivered nor tracked.
-            if len(still_open) >= MAX_OPEN_ACTIONS:
-                raise CapacityExceeded(
-                    f"You already have {MAX_OPEN_ACTIONS} actions open on this space; "
-                    "ask again once one of them has finished",
-                    details={"reason": "too_many_open_actions", "limit": MAX_OPEN_ACTIONS},
-                )
+            if same_kind >= limit:
+                raise _too_many_open(limit)
 
         if existing is not None:
             document = existing
@@ -3204,6 +3412,11 @@ class SpaceService:
                 "requested_by": self.viewer.user_id,
                 "revision_id": revision["id"],
             }
+            if target is not None:
+                value.update(target_session_id=target, taken_by=taken_by)
+                own = viewer is not None and viewer.value.get("session_id") == target
+                if not with_its_session and not own:
+                    value["target_reason"] = "not_allowed"
             if self.viewer.registration is not None:
                 value["requester_registration"] = self.viewer.registration
             document = ledger.create(
@@ -3213,15 +3426,17 @@ class SpaceService:
         if existing is not None and not tracked and _reached_a_session(existing.value):
             # A retry of a request whose action a session took and that has since finished
             # (finished actions leave the viewer record): the first receipt, sent nowhere again.
-            return {**document.to_dict(), "merged": False, "delivered": True}
+            answer = {**document.to_dict(), "merged": False, "delivered": True}
+            return answer if target is None else {**answer, "sent_to": _got_it(existing.value)}
         if not tracked:
             # A retry whose first try never got followed counts against the limit too, so
             # following it never pushes out another open action.
             refuse_if_full()
             record = {"id": document.id, "digest": digest, "requested_at": int(time.time())}
-            # Bounded and stable per request: the caller's operation ID may already use the
-            # store's whole length limit.
-            self._save_viewer(space, viewer, [*still_open, record], f"open-{record_id}")
+            # Bounded: the caller's operation ID may already use the store's whole length limit.
+            # Per version, so a retry after the action left the record can put it back.
+            step = _digest([record_id, None if viewer is None else viewer.version])
+            self._save_viewer(space, viewer, [*still_open, record], f"open-{step}")
             delivered = False
         else:
             # A retry of this request: report the delivery its first attempt recorded.
@@ -3229,21 +3444,199 @@ class SpaceService:
                 record.get("id") == document.id and delivery_of(record) is not None
                 for record in open_records
             )
-        return {**document.to_dict(), "merged": False, "delivered": delivered}
+        answer = {**document.to_dict(), "merged": False, "delivered": delivered}
+        if target is None:
+            return answer
+        record = next((item for item in open_records if item.get("id") == document.id), None)
+        delivered = self._has_reached(document.value, record)
+        sending = self._sending(document.value)
+        maybe = None if sending is None else sending["session_id"]
+        return {
+            **answer,
+            "delivered": delivered,
+            "sent_to": _got_it(document.value) if delivered else maybe,
+        }
+
+    def send_action(self, app_id: str, action_id: str, body: dict) -> dict:
+        """Records that the web app is about to post an action meant for a named session.
+
+        ``{"session_id", "attempt", "revision_id"}``, before the message leaves: from then on
+        the action goes to no other session, unless this ``attempt`` is the only one and was
+        refused. That is told with ``{"attempt", "refused": true}``, or by handing the action
+        over (:meth:`hand_over_action`). Returns the action's new version, for the message.
+
+        :raises Conflict: Another session has it, or may have it.
+        """
+        space, permissions, revision, _ = self._active(app_id)
+        self._require(permissions, "publish")
+        action_id = _identifier(action_id, "action ID")
+        attempt = _operation_id(body.get("attempt"))
+        if body.get("refused") is True:
+
+            def forget(action: dict) -> dict:
+                self._require_only_attempt(action, attempt)
+                return {key: value for key, value in action.items() if key != "sending"}
+
+            return self._change_action(space, action_id, forget)
+        session_id = _session_id(body.get("session_id"))
+        asking = body.get("revision_id")
+        asking = revision["id"] if asking is None else _revision_id(asking)
+
+        def start(action: dict) -> dict:
+            sending = self._sending(action)
+            if sending is not None and sending["session_id"] != session_id:
+                raise Conflict("Another session may already have that action")
+            if _with_its_session(action):
+                if session_id != _target_of(action):
+                    raise Conflict("That action is for the session it names")
+                self._require_allowed_target(space, asking, session_id)
+            else:
+                viewer = self._viewer_record(space)
+                registered = None if viewer is None else viewer.value.get("session_id")
+                if sending is None and session_id != registered:
+                    raise Conflict("That action is for your registered space session")
+                # Checked each time: it may have been shared since.
+                if not self._takes_space_actions(space, permissions, session_id):
+                    raise SpaceError(
+                        "PERMISSION_DENIED", "That session can't do this space's actions", 403
+                    )
+            only = sending is None or (sending["attempt"] == attempt and not sending["shared"])
+            return {
+                **action,
+                "sending": {"session_id": session_id, "attempt": attempt, "shared": not only},
+            }
+
+        return self._change_action(space, action_id, start)
+
+    def hand_over_action(self, app_id: str, action_id: str, body: dict) -> dict:
+        """Gives an action its named session can't take to the viewer's space session.
+
+        ``{"attempt", "reason"}``: the attempt that was refused, if one was made
+        (:meth:`send_action`), and why (one of ``HAND_OVER_REASONS``).
+
+        :raises Conflict: Its session has it, or may have it.
+        """
+        space, permissions = self._resolve(app_id)
+        self._require(permissions, "publish")
+        action_id = _identifier(action_id, "action ID")
+        reason = body.get("reason")
+        if reason not in HAND_OVER_REASONS:
+            raise InvalidInput(f"reason must be one of {', '.join(HAND_OVER_REASONS)}")
+
+        def hand_over(action: dict) -> dict:
+            if not _with_its_session(action):
+                return action
+            self._require_only_attempt(action, body.get("attempt"))
+            kept = {key: value for key, value in action.items() if key != "sending"}
+            return {**kept, "taken_by": "space_session", "target_reason": reason}
+
+        return self._change_action(space, action_id, hand_over)
+
+    def _change_action(self, space: Space, action_id: str, change: Callable[[dict], dict]) -> dict:
+        """Replaces the viewer's own action, meant for a named session, with what *change* makes
+        of it. Who does it and who may have it are one value, replaced only at the version
+        *change* saw, so of a send and a hand-over at once only one gets through.
+
+        :raises Conflict: A session already has it.
+        """
+        ledger = self._ledger(space)
+        for tries_left in reversed(range(_ACTION_TRIES)):
+            entry = ledger.get("actions", action_id)
+            if (
+                entry is None
+                or _target_of(entry.value) is None
+                or not _requested_by_viewer(entry.value, self.viewer)
+            ):
+                raise NotFound("That action is not one of yours for a named session")
+            viewer = self._viewer_record(space)
+            records = self._open_records(viewer)
+            record = next((item for item in records if item.get("id") == action_id), None)
+            if record is None:
+                raise NotFound("That action is not one of your open actions")
+            if self._has_reached(entry.value, record):
+                raise Conflict("A session already has that action")
+            changed = change(entry.value)
+            # What a session that is gone got no longer counts as delivered.
+            dropped = {"session_id", "delivered_at", "delivery_sequence", "handed_over"}
+            noted = {key: value for key, value in record.items() if key not in dropped}
+            if _with_its_session(entry.value) and not _with_its_session(changed):
+                # Without its own place, kept from a hand-over that was interrupted.
+                self._require_room(space, [item for item in records if item is not record])
+                noted["handed_over"] = True
+            step = _digest([action_id, entry.version, viewer and viewer.version, changed])
+            try:
+                # The viewer's record first, at the version the limit was counted from: of two
+                # hand-overs at once, the second counts again.
+                if noted != record:
+                    records = [noted if item is record else item for item in records]
+                    self._save_viewer(space, viewer, records, f"dispatch-{step}")
+                if changed != entry.value:
+                    entry = ledger.replace(
+                        "actions",
+                        action_id,
+                        changed,
+                        entry.version,
+                        f"dispatch-{step}",
+                        self.viewer.user_id,
+                    )
+            except Conflict:
+                if tries_left == 0:
+                    raise
+                continue
+            sending = self._sending(changed)
+            sent_to = None if sending is None else sending["session_id"]
+            return {**entry.to_dict(), "sent_to": sent_to}
+        raise AssertionError("unreachable")
+
+    def _require_room(self, space: Space, records: list[dict]) -> None:
+        """Refuses a hand-over once the space session has as many open actions as it may."""
+        progress = self._progress(space, records)
+        taken = sum(
+            progress[record["id"]]["progress"].status in OPEN_STATUSES
+            and _uses_the_space_session(record, progress[record["id"]]["document"].value)
+            for record in records
+            if record.get("id") in progress
+        )
+        if taken >= MAX_OPEN_ACTIONS:
+            raise _too_many_open(MAX_OPEN_ACTIONS)
+
+    def _gone(self, session_id: str) -> bool:
+        return self.sessions is not None and not self.sessions.available(session_id)
+
+    def _has_reached(self, action: dict, record: dict | None) -> bool:
+        """Whether a session has an action meant for a named one: it took it, or was sent it
+        and is still there to do so."""
+        delivery = delivery_of(record)
+        return _reached_a_session(action) or (
+            delivery is not None and not self._gone(delivery.session_id)
+        )
+
+    def _sending(self, action: dict) -> dict | None:
+        """The send that may have reached a session, while that one can still do the action."""
+        sending = action.get("sending")
+        return None if sending is None or self._gone(sending["session_id"]) else sending
+
+    def _require_only_attempt(self, action: dict, attempt: Any) -> None:
+        """Refuses while a try other than *attempt* may have reached a session."""
+        sending = self._sending(action)
+        if sending is not None and (sending["shared"] or sending["attempt"] != attempt):
+            raise Conflict("A session may already have that action")
 
     def _requested_action(self, ledger: Any, record_id: str, body: dict) -> Any:
         """The ledger entry this operation ID already requested, if any.
 
-        :raises Conflict: ``operation_reuse`` when it asked for a different action or params.
+        :raises Conflict: ``operation_reuse`` when it asked for a different action, params or
+            session.
         """
         existing = ledger.get("actions", record_id)
         if existing is None:
             return None
         params = {} if body.get("params") is None else body.get("params")
-        if (existing.value.get("action"), existing.value.get("params")) != (
-            body.get("action"),
-            params,
-        ):
+        if (
+            existing.value.get("action"),
+            existing.value.get("params"),
+            _target_of(existing.value),
+        ) != (body.get("action"), params, body.get("target_session_id")):
             raise Conflict(
                 "operation_id was already used for a different request",
                 reason="operation_reuse",
@@ -3251,14 +3644,32 @@ class SpaceService:
         return existing
 
     def record_delivery(self, app_id: str, action_id: str, body: dict) -> dict:
-        """Records that the web app posted the viewer's action into their space session."""
+        """Records that the web app posted the viewer's action into their space session, or
+        into the session it was requested for.
+
+        One whose send was recorded (:meth:`send_action`) went to that session, whatever is
+        registered now.
+        """
         space, permissions = self._resolve(app_id)
         self._require(permissions, "publish")
         action_id = _identifier(action_id, "action ID")
         session_id = _session_id(body.get("session_id"))
         viewer = self._viewer_record(space)
-        if viewer is None or viewer.value.get("session_id") != session_id:
-            raise InvalidInput("Deliver actions only to your registered space session")
+        entry = self._ledger(space).get("actions", action_id)
+        action = {} if entry is None else entry.value
+        if sending := action.get("sending"):
+            expected = sending["session_id"]
+        elif _with_its_session(action):
+            expected = _target_of(action)
+        else:
+            expected = None if viewer is None else viewer.value.get("session_id")
+        if session_id != expected:
+            raise InvalidInput(
+                "Deliver actions only to your registered space session, "
+                "or the session they were requested for"
+            )
+        if _target_of(action) is not None and self._gone(session_id):
+            raise Conflict("That session is gone")
         if (
             self._is_home_delivery is not None
             and self._is_home_delivery(space.id, session_id)
@@ -3288,7 +3699,9 @@ class SpaceService:
                 "delivery_sequence": sequence,
             }
             open_records = [delivered if item is record else item for item in open_records]
-            self._save_viewer(space, viewer, open_records, f"deliver-{action_id}")
+            # Per version: an action that left the record and came back is recorded again.
+            step = _digest([action_id, viewer and viewer.version])
+            self._save_viewer(space, viewer, open_records, f"deliver-{step}")
         return self.action_progress(app_id, [action_id])
 
     def action_progress(self, app_id: str, ids: Any) -> dict:
@@ -3316,6 +3729,8 @@ class SpaceService:
                 items.append({"id": action_id, "status": "not_found"})
                 continue
             value = document.value
+            if not _requested_by_viewer(value, self.viewer):
+                value = _seen_by_others(value)
             progress = (
                 entry["progress"].to_dict()
                 if entry
@@ -3351,7 +3766,8 @@ class SpaceService:
         be short or empty and still continue, so follow ``next_cursor``.
 
         Each entry says whether the caller requested it (``yours``): only those are the
-        caller's to carry out (see :meth:`update_action`).
+        caller's to carry out (see :meth:`update_action`). Which session someone else named
+        or has it is left out.
         """
         if state is not None and state not in ACTION_STATE_FILTERS:
             raise InvalidInput(f"state must be one of {', '.join(ACTION_STATE_FILTERS)}")
@@ -3370,6 +3786,8 @@ class SpaceService:
         )
         for item in page["items"]:
             item["yours"] = _requested_by_viewer(item["value"], self.viewer)
+            if not item["yours"]:
+                item["value"] = _seen_by_others(item["value"])
         return page
 
     def update_action(self, app_id: str, body: dict) -> dict:

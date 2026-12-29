@@ -45,6 +45,7 @@ import {
 
 import type {
   SpaceActionRequest,
+  SpaceEachRequest,
   SpaceBridge,
   SpacePageRequest,
   SpacePageStateReport,
@@ -107,9 +108,10 @@ import {
   openSpaceInSession,
   quoteInSpaceSession,
   requestSpaceAction,
+  requestSpaceActionEach,
   spaceSelectionQuote,
 } from "./spaceSession";
-import type { Space, SpaceContent } from "../api/spaceApi";
+import type { Space, SpaceActionSession, SpaceContent } from "../api/spaceApi";
 import {
   callSpaceRpc,
   getSpaceActionProgress,
@@ -440,6 +442,28 @@ interface PendingConfirmation {
   scope: SpaceConsentScope | null;
 }
 
+/** A signal that aborts with either one. `AbortSignal.any` is missing on older iOS. */
+function untilEither(one: AbortSignal, other: AbortSignal) {
+  const either = new AbortController();
+  const stop = () => either.abort();
+  for (const signal of [one, other]) {
+    signal.addEventListener("abort", stop, { once: true });
+    if (signal.aborted) stop();
+  }
+  const release = () => [one, other].forEach((signal) => signal.removeEventListener("abort", stop));
+  return { signal: either.signal, release };
+}
+
+/** A question about sending the viewer's actions to these sessions of theirs. */
+interface SendAccessQuestion {
+  sessions: SpaceActionSession[];
+  /** Allowed before: they get theirs whatever the viewer answers. */
+  others: SpaceActionSession[];
+  /** `dropped` when it closed without the viewer's answer. */
+  answer: Promise<"allowed" | "declined" | "dropped">;
+  settle: (answer: "allowed" | "declined" | "dropped") => void;
+}
+
 /** A question about reading one project's tickets, with the project's name as the prompt shows it. */
 interface PendingTicketsAccess extends PendingConfirmation {
   projectId: string;
@@ -623,6 +647,10 @@ export function SpaceFrame({
   // The viewer's answer to letting this mount read their sessions, asked once per page load.
   const [sessionsAccess, setSessionsAccess] = useState<PendingConfirmation | null>(null);
   const sessionsAccessRef = useRef<Promise<boolean> | null>(null);
+  // The question about sending to named sessions, while it is open.
+  const [sendAccess, setSendAccess] = useState<SendAccessQuestion | null>(null);
+  const sendAccessRef = useRef<SendAccessQuestion | null>(null);
+  const declineSendAccessRef = useRef<HTMLButtonElement>(null);
   const declineSessionsAccessRef = useRef<HTMLButtonElement>(null);
   // The viewer's answers to reading each project's tickets, asked once per project and page load.
   // One question is open at a time; the others wait in arrival order.
@@ -637,7 +665,7 @@ export function SpaceFrame({
   });
   const declineTicketsAccessRef = useRef<HTMLButtonElement>(null);
   // The consent decisions open now; the calls they hold wait while any is open.
-  const consentWaitsRef = useRef(new Set<"sessions" | "tickets">());
+  const consentWaitsRef = useRef(new Set<"sessions" | "tickets" | "send">());
   // New automation the space opened, for the viewer to review and save.
   const [automationDraft, setAutomationDraft] = useState<SpaceAutomationDraft | null>(null);
   const [closedReason, setClosedReason] = useState<"protocol_violations" | "navigated" | null>(
@@ -907,7 +935,8 @@ export function SpaceFrame({
     [canAskForTap, claimGesture, showTapBar],
   );
 
-  const requestAction = useCallback(
+  /** Resolves once the viewer's click, or their Send in the bar, stands behind `request`. */
+  const confirmSend = useCallback(
     async (request: SpaceActionRequest, signal: AbortSignal, expiresAt: number) => {
       if (claimGesture()) {
         // The viewer clicked in the space again instead of answering the bar.
@@ -929,14 +958,16 @@ export function SpaceFrame({
           throw new BridgeError("CANCELLED", "It wasn't sent: nobody confirmed it.");
         }
       }
+    },
+    [askToSend, canAskForTap, claimGesture, showTapBar],
+  );
+
+  const requestAction = useCallback(
+    async (request: SpaceActionRequest, signal: AbortSignal, expiresAt: number) => {
+      await confirmSend(request, signal, expiresAt);
       // Parking ends what the request would do next on screen (open New session and its menu),
       // as leaving the space always did. The request itself stays queued for its session.
-      const leaving = leavingRef.current;
-      const whileShown = new AbortController();
-      const stop = () => whileShown.abort();
-      signal.addEventListener("abort", stop, { once: true });
-      leaving.signal.addEventListener("abort", stop, { once: true });
-      if (signal.aborted || leaving.signal.aborted) stop();
+      const whileShown = untilEither(signal, leavingRef.current.signal);
       try {
         return await requestSpaceAction(
           latestRef.current.app,
@@ -947,11 +978,10 @@ export function SpaceFrame({
           latestRef.current.homeProjectId,
         );
       } finally {
-        signal.removeEventListener("abort", stop);
-        leaving.signal.removeEventListener("abort", stop);
+        whileShown.release();
       }
     },
-    [askToSend, canAskForTap, claimGesture, goTo, showTapBar],
+    [confirmSend, goTo],
   );
 
   const [selection, setSelection] = useState<SpaceSelection | null>(null);
@@ -1019,12 +1049,15 @@ export function SpaceFrame({
   }, []);
 
   // Pauses the deadlines of the calls a consent decision holds, while any decision is open.
-  const setConsentWaiting = useCallback((kind: "sessions" | "tickets", waiting: boolean) => {
-    const waits = consentWaitsRef.current;
-    if (waiting) waits.add(kind);
-    else waits.delete(kind);
-    bridgeRef.current?.setConsentPending(waits.size > 0);
-  }, []);
+  const setConsentWaiting = useCallback(
+    (kind: "sessions" | "tickets" | "send", waiting: boolean) => {
+      const waits = consentWaitsRef.current;
+      if (waiting) waits.add(kind);
+      else waits.delete(kind);
+      bridgeRef.current?.setConsentPending(waits.size > 0);
+    },
+    [],
+  );
 
   // The scope a consent decision covers, from what is on screen now. Tickets name their project.
   const consentScopeFor = useCallback(
@@ -1062,6 +1095,78 @@ export function SpaceFrame({
     });
     return sessionsAccessRef.current;
   }, [consentScopeFor, setConsentWaiting]);
+
+  // Resolves with whether the space may send to these sessions of the viewer's. Only its own
+  // session gets requests without asking, so a space can't write into the others by itself.
+  const askSendAccess = useCallback(
+    async (
+      sessions: SpaceActionSession[],
+      others: SpaceActionSession[],
+      signal?: AbortSignal,
+    ): Promise<boolean> => {
+      // One question at a time: a second call takes the same answer, or asks after it.
+      while (sendAccessRef.current !== null) {
+        const open = sendAccessRef.current;
+        const answer = await open.answer;
+        const covered = new Set(open.sessions.map(({ id }) => id));
+        if (answer !== "dropped" && sessions.every(({ id }) => covered.has(id))) {
+          return answer === "allowed";
+        }
+      }
+      if (signal?.aborted) return false;
+      let resolveAnswer: (answer: "allowed" | "declined" | "dropped") => void = () => {};
+      const drop = () => question.settle("dropped");
+      const question: SendAccessQuestion = {
+        sessions,
+        others,
+        answer: new Promise((resolve) => {
+          resolveAnswer = resolve;
+        }),
+        settle: (answer) => {
+          if (sendAccessRef.current !== question) return;
+          sendAccessRef.current = null;
+          signal?.removeEventListener("abort", drop);
+          setSendAccess(null);
+          setConsentWaiting("send", false);
+          resolveAnswer(answer);
+        },
+      };
+      sendAccessRef.current = question;
+      signal?.addEventListener("abort", drop, { once: true });
+      setSendAccess(question);
+      setConsentWaiting("send", true);
+      return (await question.answer) === "allowed";
+    },
+    [setConsentWaiting],
+  );
+
+  const requestActionEach = useCallback(
+    async (request: SpaceEachRequest, signal: AbortSignal, expiresAt: number) => {
+      const shown = {
+        action: request.action,
+        params: {
+          requests: request.requests.map(({ sessionId, params }) => ({ sessionId, params })),
+        },
+      };
+      await confirmSend(shown, signal, expiresAt);
+      // Leaving the space keeps New session from opening; what goes to a session still goes.
+      const whileShown = untilEither(signal, leavingRef.current.signal);
+      try {
+        const outcomes = await requestSpaceActionEach(latestRef.current.app, request, goTo, {
+          revisionId: latestRef.current.content.revision_id,
+          allow: askSendAccess,
+          railSessionId: latestRef.current.sessionId,
+          signal,
+          whileShown: whileShown.signal,
+          homeProjectId: latestRef.current.homeProjectId,
+        });
+        return outcomes.map((outcome) => ({ ...outcome }));
+      } finally {
+        whileShown.release();
+      }
+    },
+    [askSendAccess, confirmSend, goTo],
+  );
 
   // Queues a question about a project's tickets; the first one in line is the one shown.
   // Keep questions in request order, whichever lookup finishes first. Calls wait only while
@@ -1603,6 +1708,7 @@ export function SpaceFrame({
               ),
         openPage: preview ? undefined : openPage,
         requestAction: preview ? undefined : requestAction,
+        requestActionEach: preview ? undefined : requestActionEach,
         // A preview has no actions to follow.
         actionProgress: preview ? async () => [] : actionProgress,
         onSelection: preview ? undefined : showSelection,
@@ -1708,6 +1814,7 @@ export function SpaceFrame({
       readPendingInput,
       reportFrameError,
       requestAction,
+      requestActionEach,
       showPendingInput,
       showSelection,
       ticketReader,
@@ -1726,6 +1833,7 @@ export function SpaceFrame({
     // A reloaded space asks again before it reads the viewer's sessions or tickets.
     sessionsAccessRef.current = null;
     setSessionsAccess(null);
+    sendAccessRef.current?.settle("dropped");
     ticketsQueueRef.current = [];
     ticketsAccessByProjectRef.current.clear();
     ticketsAskedProjectsRef.current.clear();
@@ -2138,6 +2246,68 @@ export function SpaceFrame({
               className="mobile-touch-target"
               componentId="spaces.tickets_access.allow"
               onClick={(event) => answerTicketsAccess(event, true)}
+            >
+              Allow
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog
+        open={sendAccess !== null && !offStage}
+        onOpenChange={(open) => !open && sendAccess?.settle("declined")}
+      >
+        <DialogContent
+          className="z-[51]"
+          showCloseButton={false}
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            declineSendAccessRef.current?.focus();
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>Let this space send to these sessions?</DialogTitle>
+            <DialogDescription>
+              {app.name} wants to send your request straight to:
+            </DialogDescription>
+          </DialogHeader>
+          <ul className="m-0 max-h-48 list-disc overflow-y-auto pl-5 text-ui">
+            {sendAccess?.sessions.map(({ id, title }) => (
+              <li key={id} className="break-words">
+                {title ?? "Untitled session"}{" "}
+                <span className="text-muted-foreground">({id.slice(0, 8)})</span>
+              </li>
+            ))}
+          </ul>
+          <p className="m-0 text-ui text-muted-foreground">
+            They get it as a message from you, now and whenever you send from this space. If you
+            don’t allow it, this space’s own session gets what was meant for them.
+            {sendAccess !== null && sendAccess.others.length > 0 && (
+              <>
+                {" "}
+                Sessions you allowed before get theirs either way:{" "}
+                {sendAccess.others
+                  .map(({ id, title }) => title ?? `session ${id.slice(0, 8)}`)
+                  .join(", ")}
+                .
+              </>
+            )}{" "}
+            In a space you own, Allow also covers new versions published by people who can edit it;
+            in anyone else’s, a new version asks again. You can take it back in Space details.
+          </p>
+          <DialogFooter>
+            <Button
+              ref={declineSendAccessRef}
+              variant="outline"
+              className="mobile-touch-target"
+              componentId="spaces.send_access.not_now"
+              onClick={() => sendAccess?.settle("declined")}
+            >
+              Not now
+            </Button>
+            <Button
+              className="mobile-touch-target"
+              componentId="spaces.send_access.allow"
+              onClick={() => sendAccess?.settle("allowed")}
             >
               Allow
             </Button>

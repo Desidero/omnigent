@@ -127,9 +127,15 @@ async def server(db_uri: str, tmp_path: Path) -> AsyncIterator[httpx.AsyncClient
         yield client
 
 
-async def _call(client: httpx.AsyncClient, tool: str, call_id: str | None = None, **args) -> dict:
+async def _call(
+    client: httpx.AsyncClient,
+    tool: str,
+    call_id: str | None = None,
+    session: str = SESSION,
+    **args,
+) -> dict:
     output = await execute_space_tool(
-        tool, json.dumps(args), server_client=client, conversation_id=SESSION, call_id=call_id
+        tool, json.dumps(args), server_client=client, conversation_id=session, call_id=call_id
     )
     return json.loads(output)
 
@@ -279,12 +285,24 @@ async def test_an_agent_builds_a_space_and_works_with_its_records_and_actions(
     action = request.json()
     ledger = await _call(server, "sys_space_action_list", space_id=space_id)
     assert [item["id"] for item in ledger["items"]] == [action["id"]]
+    # Two sessions starting the same action, under the operation ID both would choose.
+    claim = {
+        "space_id": space_id,
+        "id": action["id"],
+        "if_version": action["version"],
+        "state": "running",
+        "operation_id": f"running-{action['id']}",
+    }
+    running = await _call(server, "sys_space_action_update", **claim)
+    assert await _call(server, "sys_space_action_update", **claim) == running
+    late = await _call(server, "sys_space_action_update", session=OTHER_SESSION, **claim)
+    assert late["error"]["code"] == "CONFLICT"
     done = await _call(
         server,
         "sys_space_action_update",
         space_id=space_id,
         id=action["id"],
-        if_version=action["version"],
+        if_version=running["version"],
         state="done",
         summary="Shipped **it**",
     )

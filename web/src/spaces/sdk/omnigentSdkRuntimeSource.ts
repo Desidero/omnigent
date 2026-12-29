@@ -793,7 +793,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   }
 
   function isSessionCall(method) {
-    return method.indexOf('sessions.v1.') === 0 || method.indexOf('tickets.v1.') === 0;
+    return method.indexOf('sessions.v1.') === 0 || method.indexOf('tickets.v1.') === 0 ||
+      method === 'agent.v1.requestEach';
   }
 
   function call(method, params, options, operationId, watchRead) {
@@ -833,7 +834,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     }
     requestCounter += 1;
     var id = 'r' + requestCounter + '_' + randomKey().slice(0, 8);
-    var defaultDeadlineMs = method === 'agent.v1.request' ? LIMITS.actionDeadlineMs : LIMITS.defaultDeadlineMs;
+    var defaultDeadlineMs = method === 'agent.v1.request' || method === 'agent.v1.requestEach' ? LIMITS.actionDeadlineMs : LIMITS.defaultDeadlineMs;
     var deadlineMs = clamp(options.timeoutMs, defaultDeadlineMs, LIMITS.minDeadlineMs, LIMITS.maxDeadlineMs);
     var message = { v: PROTOCOL, kind: 'request', id: id, method: method, params: params, deadlineMs: deadlineMs };
     if (watchRead === true) {
@@ -2687,6 +2688,34 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
                 return watchActions(watched.listener, { actionIds: [actionId], intervalMs: watched.options.intervalMs });
               },
             }));
+          });
+        },
+        requestEach: function (action, requests, options) {
+          var max = LIMITS.maxTargetedRequests;
+          if (!Array.isArray(requests) || requests.length === 0 || requests.length > max) {
+            throw new OmnigentError('INVALID_ARGUMENT', 'requestEach needs 1-' + max + ' requests');
+          }
+          var sent = requests.map(function (request) {
+            if (!request || request.idempotencyKey === undefined) {
+              throw new OmnigentError('INVALID_ARGUMENT', 'Each request needs an idempotencyKey');
+            }
+            return {
+              sessionId: request.sessionId,
+              params: request.params || {},
+              operationId: operationIdFrom(request),
+            };
+          });
+          var submitted = call('agent.v1.requestEach', { action: action, requests: sent }, options);
+          lastActionSubmittedAt = Date.now();
+          wakeActionWatches();
+          return submitted.then(function (result) {
+            return result.items.map(function (item) {
+              if (item.delivery === 'sent' || item.delivery === 'merged') {
+                rememberDelivery(item.actionId);
+                Array.from(actionWatches).forEach(function (watch) { watch.delivered(item.actionId); });
+              }
+              return Object.freeze(item);
+            });
           });
         },
         progress: function (actionIds, options) {

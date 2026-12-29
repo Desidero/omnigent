@@ -57,6 +57,12 @@ export interface SpaceActionRequest {
   operationId?: string;
 }
 
+/** An action the viewer asks several of their sessions to carry out, each with its own params. */
+export interface SpaceEachRequest {
+  action: string;
+  requests: { sessionId: string; params: Record<string, unknown>; operationId: string }[];
+}
+
 /** An Omnigent page a navigation call asks the host to open. */
 export type SpacePageRequest =
   | { kind: "newSession"; prompt: string; display: SpaceNavigationDisplay }
@@ -104,6 +110,12 @@ export interface StartSpaceBridgeOptions {
     signal: AbortSignal,
     expiresAt: number,
   ) => Promise<Record<string, unknown>>;
+  /** The same for `agent.v1.requestEach`; resolves with one result per request. */
+  requestActionEach?: (
+    request: SpaceEachRequest,
+    signal: AbortSignal,
+    expiresAt: number,
+  ) => Promise<Record<string, unknown>[]>;
   /** Receives what the viewer selected in the space, or null once the selection is gone. */
   onSelection?: (selection: SpaceSelection | null) => void;
   /** The page is not shown yet: until `endStandby` it reads records, and anything else fails. */
@@ -457,6 +469,57 @@ export function toActionRequest(params: Record<string, unknown>): SpaceActionReq
   return { action, params: actionParams, operationId };
 }
 
+// Leaves room for the suffix a request gets when the space session takes it instead.
+const MAX_EACH_OPERATION_ID_LENGTH = SPACE_LIMITS.maxOperationIdLength - 8;
+
+/** Validates an `agent.v1.requestEach` call: one action, and each session once. */
+export function toEachRequest(params: Record<string, unknown>): SpaceEachRequest {
+  requireKeys(params, ["action", "requests"], []);
+  const items = params.requests;
+  if (
+    !Array.isArray(items) ||
+    items.length === 0 ||
+    items.length > SPACE_LIMITS.maxTargetedRequests
+  ) {
+    throw new BridgeError(
+      "INVALID_ARGUMENT",
+      `"requests" must be 1 to ${SPACE_LIMITS.maxTargetedRequests} requests`,
+    );
+  }
+  let action = "";
+  const requests = items.map((item: unknown) => {
+    if (!isRecord(item)) {
+      throw new BridgeError("INVALID_ARGUMENT", "Each request must be an object");
+    }
+    requireKeys(item, ["sessionId", "operationId"], ["params"]);
+    const { sessionId } = item;
+    if (typeof sessionId !== "string" || !SESSION_ID.test(sessionId)) {
+      throw new BridgeError("INVALID_ARGUMENT", '"sessionId" must be a session ID');
+    }
+    const checked = toActionRequest({
+      action: params.action,
+      params: item.params ?? {},
+      operationId: item.operationId,
+    });
+    const operationId = checked.operationId ?? "";
+    if (operationId.length > MAX_EACH_OPERATION_ID_LENGTH) {
+      throw new BridgeError(
+        "INVALID_ARGUMENT",
+        `"idempotencyKey" must be at most ${MAX_EACH_OPERATION_ID_LENGTH} characters here`,
+      );
+    }
+    action = checked.action;
+    return { sessionId, params: checked.params, operationId };
+  });
+  if (
+    new Set(requests.map(({ sessionId }) => sessionId)).size < requests.length ||
+    new Set(requests.map(({ operationId }) => operationId)).size < requests.length
+  ) {
+    throw new BridgeError("INVALID_ARGUMENT", "Name each session, and each idempotencyKey, once");
+  }
+  return { action, requests };
+}
+
 /** The longest selected text a space reports; the frame cuts a longer selection to this. */
 export const SELECTION_TEXT_LIMIT = 4000;
 
@@ -742,6 +805,7 @@ export function toRpcParams(
     case "navigation.v1.newAutomation":
     case "navigation.v1.openUrl":
     case "agent.v1.request":
+    case "agent.v1.requestEach":
     case "agent.v1.progress":
     case "ui.v1.selection":
     case "ui.v1.pageState":
@@ -820,6 +884,7 @@ export function toSdkResult(method: SpaceMethod, result: unknown): unknown {
     case "navigation.v1.newAutomation":
     case "navigation.v1.openUrl":
     case "agent.v1.request":
+    case "agent.v1.requestEach":
     case "agent.v1.progress":
     case "ui.v1.selection":
     case "ui.v1.pageState":
@@ -961,6 +1026,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
     callRpc,
     openPage,
     requestAction,
+    requestActionEach,
     actionProgress,
     onSelection,
     onPageState,
@@ -1066,11 +1132,12 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
   }
 
   // A call's deadline. A session or ticket call's deadline does not run while the viewer decides
-  // whether the space may see their sessions or tickets: the call waits for that decision.
+  // whether the space may see their sessions or tickets, or send to them: it waits for that.
   function startDeadline(message: SpaceRequestMessage, controller: AbortController): CallDeadline {
     const consentCall =
       (SPACE_SESSION_METHODS as readonly string[]).includes(message.method) ||
-      isSpaceTicketMethod(message.method);
+      isSpaceTicketMethod(message.method) ||
+      message.method === "agent.v1.requestEach";
     let timer: ReturnType<typeof setTimeout> | undefined;
     let stopped = false;
     const disarm = () => {
@@ -1145,6 +1212,27 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
             id: message.id,
             ok: true,
             result: outcome,
+          });
+        }
+        return;
+      }
+      if (message.method === "agent.v1.requestEach") {
+        const eachRequest = toEachRequest(message.params);
+        if (!requestActionEach) {
+          throw new BridgeError("UNSUPPORTED", "This host cannot run space actions.");
+        }
+        const items = await requestActionEach(
+          eachRequest,
+          controller.signal,
+          receivedAt + message.deadlineMs,
+        );
+        if (stillCurrent()) {
+          respond({
+            v: SPACE_PROTOCOL_VERSION,
+            kind: "response",
+            id: message.id,
+            ok: true,
+            result: { items },
           });
         }
         return;

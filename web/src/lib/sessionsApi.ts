@@ -2405,12 +2405,14 @@ export function sendUserMessage(
   sessionId: string,
   text: string,
   workflowRunId?: string,
+  opts?: Parameters<typeof postEvent>[2],
 ): Promise<PostEventResponse> {
-  return postEvent(sessionId, {
+  const event = {
     type: "message",
     data: { role: "user", content: [{ type: "input_text", text }] },
     ...(workflowRunId ? { workflow_run_id: workflowRunId } : {}),
-  });
+  } as const;
+  return opts === undefined ? postEvent(sessionId, event) : postEvent(sessionId, event, opts);
 }
 
 /** Reconnect or relaunch the existing runner without replaying user input. */
