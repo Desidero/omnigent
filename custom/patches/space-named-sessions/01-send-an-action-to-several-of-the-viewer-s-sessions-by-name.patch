@@ -22,25 +22,25 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  designs/SPACES.md                             |  24 +
  omnigent/resources/skills/space/SKILL.md      |  24 +-
  .../skills/space/references/named-sessions.md |  47 ++
- .../resources/skills/space/references/sdk.md  |  36 +-
+ .../resources/skills/space/references/sdk.md  |  37 +-
  .../skills/space/scripts/fake_host.js         |  21 +
  omnigent/runner/space_tools.py                |   8 +-
  omnigent/server/spaces.py                     |  86 ++-
  omnigent/spaces/progress.py                   |  17 +
- omnigent/spaces/service.py                    | 474 ++++++++++++-
+ omnigent/spaces/service.py                    | 476 ++++++++++++-
  openapi.json                                  | 319 ++++++++-
  tests/runner/test_space_tool_dispatch.py      |  24 +-
  tests/server/routes/test_spaces_routes.py     |  53 ++
  tests/spaces/test_space_preview.py            |  23 +
- tests/spaces/test_space_progress.py           | 575 +++++++++++++++-
+ tests/spaces/test_space_progress.py           | 577 +++++++++++++++-
  tests/spaces/test_space_skill.py              |   1 +
  web/src/lib/sessionsApi.ts                    |   6 +-
- web/src/spaces/api/spaceApi.ts                | 170 ++++-
+ web/src/spaces/api/spaceApi.ts                | 173 ++++-
  web/src/spaces/host/SpaceFrame.test.tsx       | 160 ++++-
  web/src/spaces/host/SpaceFrame.tsx            | 206 +++++-
  web/src/spaces/host/spaceBridge.test.ts       |  76 +-
  web/src/spaces/host/spaceBridge.ts            |  92 ++-
- web/src/spaces/host/spaceSession.test.ts      | 647 +++++++++++++++++-
+ web/src/spaces/host/spaceSession.test.ts      | 652 +++++++++++++++++-
  web/src/spaces/host/spaceSession.ts           | 546 ++++++++++++++-
  web/src/spaces/host/spaceTickets.ts           |   2 +-
  .../sdk/omnigentSdkRuntimeSource.test.ts      |  28 +
@@ -49,7 +49,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  web/src/spaces/sdk/spaceProtocol.ts           |  14 +-
  web/src/spaces/ui/SpaceToolbar.test.tsx       |  29 +-
  web/src/spaces/ui/SpaceToolbar.tsx            |  57 +-
- 30 files changed, 3716 insertions(+), 125 deletions(-)
+ 30 files changed, 3729 insertions(+), 125 deletions(-)
  create mode 100644 omnigent/resources/skills/space/references/named-sessions.md
 
 diff --git a/designs/SPACES.md b/designs/SPACES.md
@@ -188,7 +188,7 @@ index 0000000000000000000000000000000000000000..655389d89dde13924e3edf43da0a7675
 +- `taken_by` `session`: with the session it names, or on its way there. Unless you are that
 +  session, leave it alone, also when it is `queued`. If it stays open for long, tell the person.
 diff --git a/omnigent/resources/skills/space/references/sdk.md b/omnigent/resources/skills/space/references/sdk.md
-index fde0f591a9fde49d3042838ab45dee4e263638a6..c106abb88a75cbcf1fb19998d8cb4016dc71a62e 100644
+index fde0f591a9fde49d3042838ab45dee4e263638a6..d273f9df916a3d371abfcb4992c2fca44f129e46 100644
 --- a/omnigent/resources/skills/space/references/sdk.md
 +++ b/omnigent/resources/skills/space/references/sdk.md
 @@ -210,6 +210,20 @@ export interface OmnigentActionReceipt {
@@ -224,7 +224,7 @@ index fde0f591a9fde49d3042838ab45dee4e263638a6..c106abb88a75cbcf1fb19998d8cb4016
    progress: (
      actionIds?: string[],
      options?: OmnigentCallOptions,
-@@ -417,8 +436,21 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
+@@ -417,8 +436,22 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
    resolves with a receipt: `delivery` is `sent`, `starting` (the viewer is starting their space session), or
    `merged` (the same action with the same params was still open, and `actionId` is that one). Retry an unknown
    outcome with `idempotencyKey: error.operationId`; the first receipt comes back even after the action finished.
@@ -236,7 +236,8 @@ index fde0f591a9fde49d3042838ab45dee4e263638a6..c106abb88a75cbcf1fb19998d8cb4016
 +  isn't allowed, is gone or can't take messages now goes to the space session instead. Save what is sent in records
 +  first, a few at a time, and let `params` name them, so either session can finish it. One click covers one call,
 +  for about 5 seconds: a later one, after slow saves or a retry of the page's own, waits for the viewer's **Send**
-+  as above, so give what is left a button instead of sending it again by itself. It resolves with one receipt per
++  as above, or fails with `PERMISSION_DENIED` at once when Omnigent can't ask now. So give what is left a button
++  instead of sending it again by itself. It resolves with one receipt per
 +  request, in order: `delivery` as above or `failed`, `deliveredTo` `session` or `space_session` (the one that has
 +  it), and `error` (`code`, `message`, `mayHaveArrived`). `idempotencyKey` (at most 120 characters) names the
 +  request for good: use the record's ID, and to try again after a failure or a timeout, repeat the call with the
@@ -309,7 +310,7 @@ index f1236d4d29f1f8909e01fa9117258b1c78eaf025..d9db78673337d2ef420860720bf75ac7
          }
          action = _segment(args.get("id"), "id")
 diff --git a/omnigent/server/spaces.py b/omnigent/server/spaces.py
-index 9b5fa3f3189bb097647019a02ab55e07fca3b655..80134a4c33de1fc57cfdef055b26e94a93d79dba 100644
+index 9b5fa3f3189bb097647019a02ab55e07fca3b655..89178595c9d0f2a97b293a567c61a1918dcfbc5b 100644
 --- a/omnigent/server/spaces.py
 +++ b/omnigent/server/spaces.py
 @@ -2536,6 +2536,46 @@ def create_spaces_router(
@@ -328,7 +329,7 @@ index 9b5fa3f3189bb097647019a02ab55e07fca3b655..80134a4c33de1fc57cfdef055b26e94a
 +    async def action_sessions(app_id: str, request: Request) -> Response:
 +        """The sessions the caller lets this space send actions to by name, or, for
 +        ``?ids=a,b``, whether each can take them (``available``) and is ``allowed``, for the
-+        page at ``revision_id`` (the published one by default)."""
++        page at ``revision_id`` (the published one by default), or is ``gone``."""
 +        named = request.query_params.get("ids")
 +        ids = None if named is None else [value for value in named.split(",") if value]
 +        asking = request.query_params.get("revision_id")
@@ -459,7 +460,7 @@ index c942dde608e247606f490f6aec3e06b6ff91b9f1..26a6f581395c72b650065be3aede495d
          """Whether the session is available and its agent could do the caller's actions."""
          if not self.available(session_id):
 diff --git a/omnigent/spaces/service.py b/omnigent/spaces/service.py
-index 4f15b63822444d9127c3da06924334aba66096c1..7dba966863f3900340ea120f0fe83f19697fa395 100644
+index 4f15b63822444d9127c3da06924334aba66096c1..f7b9847ca584228e2f85e99bf01aa6cdfdb32555 100644
 --- a/omnigent/spaces/service.py
 +++ b/omnigent/spaces/service.py
 @@ -195,6 +195,14 @@ _SCHEMA_KEYS = frozenset(
@@ -557,7 +558,7 @@ index 4f15b63822444d9127c3da06924334aba66096c1..7dba966863f3900340ea120f0fe83f19
              # Showing it again keeps its place, so the session's tabs do not reorder.
              if app_id not in shown:
                  shown.append(app_id)
-@@ -3042,6 +3097,136 @@ class SpaceService:
+@@ -3042,6 +3097,138 @@ class SpaceService:
              )
          return self._register_space_session(space, session_id)
  
@@ -595,8 +596,9 @@ index 4f15b63822444d9127c3da06924334aba66096c1..7dba966863f3900340ea120f0fe83f19
 +        """Which sessions the viewer's actions on this space may go to by name.
 +
 +        With *ids*, one entry for each: its title, whether it can take actions of the page at
-+        *revision_id* (the published one by default; ``available``) and whether the viewer
-+        allowed it. Without, every one an Allow holds for, on a page of whatever revision.
++        *revision_id* (the published one by default; ``available``), whether the viewer
++        allowed it, and whether it is ``gone``, so that what it got no longer counts. Without,
++        every one an Allow holds for, on a page of whatever revision.
 +        """
 +        space, permissions, revision, _ = self._active(app_id)
 +        self._require(permissions, "publish")
@@ -626,6 +628,7 @@ index 4f15b63822444d9127c3da06924334aba66096c1..7dba966863f3900340ea120f0fe83f19
 +                    "title": title,
 +                    "available": available,
 +                    "allowed": available and session_id in known,
++                    "gone": self._gone(session_id),
 +                }
 +            )
 +        return {"items": items}
@@ -694,7 +697,7 @@ index 4f15b63822444d9127c3da06924334aba66096c1..7dba966863f3900340ea120f0fe83f19
      def _register_space_session(self, space: Space, session_id: str) -> dict:
          with self._lifecycle(space), self._writing_own_files():
              return self._register_space_session_locked(space, session_id)
-@@ -3138,11 +3323,24 @@ class SpaceService:
+@@ -3138,11 +3325,24 @@ class SpaceService:
          self, app_id: str, body: dict, *, outcome: WriteOutcome | None = None
      ) -> dict:
          """Request an action. With *outcome*, its ``created`` says whether this call made
@@ -720,7 +723,7 @@ index 4f15b63822444d9127c3da06924334aba66096c1..7dba966863f3900340ea120f0fe83f19
          ledger = self._ledger(space)
          # A retry is answered from what it first asked for, before the published revision
          # is consulted: a newer publication (even an HTML-only one) must not turn the
-@@ -3154,14 +3352,20 @@ class SpaceService:
+@@ -3154,14 +3354,20 @@ class SpaceService:
              )
          else:
              name, params = existing.value["action"], existing.value["params"]
@@ -743,7 +746,7 @@ index 4f15b63822444d9127c3da06924334aba66096c1..7dba966863f3900340ea120f0fe83f19
              known = progress.get(str(record.get("id")))
              if (
                  known is not None
-@@ -3180,16 +3384,20 @@ class SpaceService:
+@@ -3180,16 +3386,20 @@ class SpaceService:
              if record.get("id") in progress
              and progress[record["id"]]["progress"].status in OPEN_STATUSES
          ]
@@ -770,7 +773,7 @@ index 4f15b63822444d9127c3da06924334aba66096c1..7dba966863f3900340ea120f0fe83f19
  
          if existing is not None:
              document = existing
-@@ -3204,6 +3412,11 @@ class SpaceService:
+@@ -3204,6 +3414,11 @@ class SpaceService:
                  "requested_by": self.viewer.user_id,
                  "revision_id": revision["id"],
              }
@@ -782,7 +785,7 @@ index 4f15b63822444d9127c3da06924334aba66096c1..7dba966863f3900340ea120f0fe83f19
              if self.viewer.registration is not None:
                  value["requester_registration"] = self.viewer.registration
              document = ledger.create(
-@@ -3213,15 +3426,17 @@ class SpaceService:
+@@ -3213,15 +3428,17 @@ class SpaceService:
          if existing is not None and not tracked and _reached_a_session(existing.value):
              # A retry of a request whose action a session took and that has since finished
              # (finished actions leave the viewer record): the first receipt, sent nowhere again.
@@ -804,7 +807,7 @@ index 4f15b63822444d9127c3da06924334aba66096c1..7dba966863f3900340ea120f0fe83f19
              delivered = False
          else:
              # A retry of this request: report the delivery its first attempt recorded.
-@@ -3229,21 +3444,199 @@ class SpaceService:
+@@ -3229,21 +3446,199 @@ class SpaceService:
                  record.get("id") == document.id and delivery_of(record) is not None
                  for record in open_records
              )
@@ -1010,7 +1013,7 @@ index 4f15b63822444d9127c3da06924334aba66096c1..7dba966863f3900340ea120f0fe83f19
              raise Conflict(
                  "operation_id was already used for a different request",
                  reason="operation_reuse",
-@@ -3251,14 +3644,32 @@ class SpaceService:
+@@ -3251,14 +3646,32 @@ class SpaceService:
          return existing
  
      def record_delivery(self, app_id: str, action_id: str, body: dict) -> dict:
@@ -1046,7 +1049,7 @@ index 4f15b63822444d9127c3da06924334aba66096c1..7dba966863f3900340ea120f0fe83f19
          if (
              self._is_home_delivery is not None
              and self._is_home_delivery(space.id, session_id)
-@@ -3288,7 +3699,9 @@ class SpaceService:
+@@ -3288,7 +3701,9 @@ class SpaceService:
                  "delivery_sequence": sequence,
              }
              open_records = [delivered if item is record else item for item in open_records]
@@ -1057,7 +1060,7 @@ index 4f15b63822444d9127c3da06924334aba66096c1..7dba966863f3900340ea120f0fe83f19
          return self.action_progress(app_id, [action_id])
  
      def action_progress(self, app_id: str, ids: Any) -> dict:
-@@ -3316,6 +3729,8 @@ class SpaceService:
+@@ -3316,6 +3731,8 @@ class SpaceService:
                  items.append({"id": action_id, "status": "not_found"})
                  continue
              value = document.value
@@ -1066,7 +1069,7 @@ index 4f15b63822444d9127c3da06924334aba66096c1..7dba966863f3900340ea120f0fe83f19
              progress = (
                  entry["progress"].to_dict()
                  if entry
-@@ -3351,7 +3766,8 @@ class SpaceService:
+@@ -3351,7 +3768,8 @@ class SpaceService:
          be short or empty and still continue, so follow ``next_cursor``.
  
          Each entry says whether the caller requested it (``yours``): only those are the
@@ -1076,7 +1079,7 @@ index 4f15b63822444d9127c3da06924334aba66096c1..7dba966863f3900340ea120f0fe83f19
          """
          if state is not None and state not in ACTION_STATE_FILTERS:
              raise InvalidInput(f"state must be one of {', '.join(ACTION_STATE_FILTERS)}")
-@@ -3370,6 +3786,8 @@ class SpaceService:
+@@ -3370,6 +3788,8 @@ class SpaceService:
          )
          for item in page["items"]:
              item["yours"] = _requested_by_viewer(item["value"], self.viewer)
@@ -1086,7 +1089,7 @@ index 4f15b63822444d9127c3da06924334aba66096c1..7dba966863f3900340ea120f0fe83f19
  
      def update_action(self, app_id: str, body: dict) -> dict:
 diff --git a/openapi.json b/openapi.json
-index dc20855fd617db4c7b6b8bb24a3892f2fddaeaa1..fca694c8cd8c2cf2e2d61f18a2b240fb25867aa3 100644
+index dc20855fd617db4c7b6b8bb24a3892f2fddaeaa1..6220a8f2f9952eda181fe9b298cc6ee6c4dd53d2 100644
 --- a/openapi.json
 +++ b/openapi.json
 @@ -33082,6 +33082,164 @@
@@ -1134,7 +1137,7 @@ index dc20855fd617db4c7b6b8bb24a3892f2fddaeaa1..fca694c8cd8c2cf2e2d61f18a2b240fb
 +        ]
 +      },
 +      "get": {
-+        "description": "The sessions the caller lets this space send actions to by name, or, for\n`?ids=a,b`, whether each can take them (`available`) and is `allowed`, for the\npage at `revision_id` (the published one by default).",
++        "description": "The sessions the caller lets this space send actions to by name, or, for\n`?ids=a,b`, whether each can take them (`available`) and is `allowed`, for the\npage at `revision_id` (the published one by default), or is `gone`.",
 +        "operationId": "action_sessions_v1_spaces__app_id__action_sessions_get",
 +        "parameters": [
 +          {
@@ -1590,7 +1593,7 @@ index cb917cf026d74a97741721eb1a0afa74c0d7ca12..0e2b5b743fab79c09bd065d62c123cb6
      """A missing file, malformed JSON or a non-numeric width exits 2 with one message, with no
      traceback and no output directory. A failed check exits 1."""
 diff --git a/tests/spaces/test_space_progress.py b/tests/spaces/test_space_progress.py
-index 8cd8cda731e4572a33d8549a93cbdee408c8e932..a77f9907ea76a1d93dae34d4efc20a8f36f23a42 100644
+index 8cd8cda731e4572a33d8549a93cbdee408c8e932..48b2b80443b3e01c94a846209e804189e9a8ea77 100644
 --- a/tests/spaces/test_space_progress.py
 +++ b/tests/spaces/test_space_progress.py
 @@ -17,9 +17,14 @@ from omnigent.spaces.progress import (
@@ -1627,7 +1630,7 @@ index 8cd8cda731e4572a33d8549a93cbdee408c8e932..a77f9907ea76a1d93dae34d4efc20a8f
          )
  
      def set(self, session_id: str, **changes: Any) -> None:
-@@ -865,3 +872,565 @@ def test_an_action_with_an_operation_id_at_the_length_limit_is_tracked_and_deliv
+@@ -865,3 +872,567 @@ def test_an_action_with_an_operation_id_at_the_length_limit_is_tracked_and_deliv
      assert replay["id"] == action["id"]
      assert replay["delivered"] is True
      assert [item["id"] for item in service.list_actions(app["id"])["items"]] == [action["id"]]
@@ -1664,9 +1667,10 @@ index 8cd8cda731e4572a33d8549a93cbdee408c8e932..a77f9907ea76a1d93dae34d4efc20a8f
 +    spaces: Fixture, clock: dict
 +) -> None:
 +    service, app, conversations = named_sessions_board(spaces)
++    unasked = {"available": True, "allowed": False, "gone": False}
 +    assert service.action_sessions(app["id"], ["s_one", "s_two"])["items"] == [
-+        {"session_id": "s_one", "title": "Session one", "available": True, "allowed": False},
-+        {"session_id": "s_two", "title": None, "available": True, "allowed": False},
++        {"session_id": "s_one", "title": "Session one", **unasked},
++        {"session_id": "s_two", "title": None, **unasked},
 +    ]
 +    with pytest.raises(SpaceError) as refused:
 +        ask_session(service, app, "s_one")
@@ -2031,7 +2035,7 @@ index 8cd8cda731e4572a33d8549a93cbdee408c8e932..a77f9907ea76a1d93dae34d4efc20a8f
 +    conversations.set("s_space", labels={"omnigent.closed": "true"})
 +    assert service.get_space_session(app["id"])["session_id"] is None
 +    closed = service.action_sessions(app["id"], ["s_space"])["items"][0]
-+    assert closed["available"] is False
++    assert (closed["available"], closed["gone"]) == (False, True)
 +    # It can still show the space beside its history.
 +    linked = service.link_session(app["id"], "s_space", {"linked": True, "handles_actions": False})
 +    assert [item["id"] for item in linked["items"]] == [app["id"]]
@@ -2103,7 +2107,7 @@ index 8cd8cda731e4572a33d8549a93cbdee408c8e932..a77f9907ea76a1d93dae34d4efc20a8f
 +) -> None:
 +    hidden: set[str] = {"s_two"}
 +    service, app, _ = named_sessions_board(spaces, lambda session_id: session_id not in hidden)
-+    unavailable = {"title": None, "available": False, "allowed": False}
++    unavailable = {"title": None, "available": False, "allowed": False, "gone": True}
 +    assert service.action_sessions(app["id"], ["s_two", "s_made_up"])["items"] == [
 +        {"session_id": "s_two", **unavailable},
 +        {"session_id": "s_made_up", **unavailable},
@@ -2153,9 +2157,10 @@ index 8cd8cda731e4572a33d8549a93cbdee408c8e932..a77f9907ea76a1d93dae34d4efc20a8f
 +    with pytest.raises(SpaceError):
 +        ask_session(editor, app, "s_one", "c3", revision_id=old)
 +    asked = editor.action_sessions(app["id"], ["s_one", "s_two"], old)["items"]
-+    assert [(item["available"], item["allowed"]) for item in asked] == [
-+        (False, False),
-+        (True, True),
++    # The first can't be asked from there, but it isn't gone: what it got still counts.
++    assert [(item["available"], item["allowed"], item["gone"]) for item in asked] == [
++        (False, False, False),
++        (True, True, False),
 +    ]
 +    # A question answered after the page changed was about other code.
 +    with pytest.raises(Conflict) as changed:
@@ -2227,7 +2232,7 @@ index 89ffe1a4bab206974e20f6403d762028dd8f2db2..187c2be9506dba394dd636131af5ba28
  
  /** Reconnect or relaunch the existing runner without replaying user input. */
 diff --git a/web/src/spaces/api/spaceApi.ts b/web/src/spaces/api/spaceApi.ts
-index 1b60141bbc8e75f9d31e46229cfc0d1f91305bea..3a8bc22695abd4b7a2e1213b542dc1c432d6678b 100644
+index 1b60141bbc8e75f9d31e46229cfc0d1f91305bea..28fb9899bbb31fb4018aa2d9517f89edc3b4a5db 100644
 --- a/web/src/spaces/api/spaceApi.ts
 +++ b/web/src/spaces/api/spaceApi.ts
 @@ -711,6 +711,9 @@ export async function publishSpaceRevision(
@@ -2370,7 +2375,7 @@ index 1b60141bbc8e75f9d31e46229cfc0d1f91305bea..3a8bc22695abd4b7a2e1213b542dc1c4
  function parseActionProgress(value: unknown): SpaceActionProgress {
    if (!isRecord(value) || typeof value.id !== "string" || typeof value.status !== "string") {
      throw malformed("action progress");
-@@ -817,6 +892,67 @@ export async function getSpaceActionProgress(
+@@ -817,6 +892,70 @@ export async function getSpaceActionProgress(
    return body.items.map(parseActionProgress);
  }
  
@@ -2382,6 +2387,8 @@ index 1b60141bbc8e75f9d31e46229cfc0d1f91305bea..3a8bc22695abd4b7a2e1213b542dc1c4
 +  /** Whether it is the viewer's own and can take this space's actions. */
 +  available: boolean;
 +  allowed: boolean;
++  /** Whether what it got no longer counts. A session can be there without being available. */
++  gone: boolean;
 +}
 +
 +function parseActionSessions(body: unknown): SpaceActionSession[] {
@@ -2393,6 +2400,7 @@ index 1b60141bbc8e75f9d31e46229cfc0d1f91305bea..3a8bc22695abd4b7a2e1213b542dc1c4
 +      title: typeof item.title === "string" ? item.title : null,
 +      available: item.available === true,
 +      allowed: item.allowed === true,
++      gone: typeof item.gone === "boolean" ? item.gone : item.available !== true,
 +    };
 +  });
 +}
@@ -3182,7 +3190,7 @@ index f215aae13dd17298d38fda23bd96c8c3296ac80a..311b828cb680f1384cbe53f65cd259f7
          const selection = toSelection(message.params);
          onSelection?.(selection);
 diff --git a/web/src/spaces/host/spaceSession.test.ts b/web/src/spaces/host/spaceSession.test.ts
-index 5cf921507797f2d585a273df02671f43d2514b46..c91785cb305a2db3a083efd467e2c1a0ee5bcb0e 100644
+index 5cf921507797f2d585a273df02671f43d2514b46..0f958b9f1e58eb84a3e93f96adcf15f42f66a224 100644
 --- a/web/src/spaces/host/spaceSession.test.ts
 +++ b/web/src/spaces/host/spaceSession.test.ts
 @@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -3234,7 +3242,7 @@ index 5cf921507797f2d585a273df02671f43d2514b46..c91785cb305a2db3a083efd467e2c1a0
  }));
  vi.mock("@/lib/spaceComposerQuotes", () => ({
    queueSpaceComposerQuote: (...args: [string, string, string, string?]) =>
-@@ -1393,6 +1401,639 @@ describe("space session", () => {
+@@ -1393,6 +1401,644 @@ describe("space session", () => {
      ).toBe("sent");
    });
  
@@ -3251,7 +3259,7 @@ index 5cf921507797f2d585a273df02671f43d2514b46..c91785cb305a2db3a083efd467e2c1a0
 +      reason?: string;
 +    }
 +    // What the server knows: the sessions, the Allows, and one ledger entry per key.
-+    let known: Record<string, { available: boolean; allowed: boolean }>;
++    let known: Record<string, { available: boolean; allowed: boolean; gone?: boolean }>;
 +    let registered: string | null;
 +    let ledger: Entry[];
 +    let asked: string[];
@@ -3806,6 +3814,8 @@ index 5cf921507797f2d585a273df02671f43d2514b46..c91785cb305a2db3a083efd467e2c1a0
 +
 +    it.each([
 +      ["there", { delivery: "sent", deliveredTo: "space_session" }, 0],
++      // On an older page of someone else's space, say.
++      ["there, but not to be asked", { delivery: "sent", deliveredTo: "space_session" }, 0],
 +      ["gone", { delivery: "sent", deliveredTo: "space_session" }, 1],
 +      ["unknown", { delivery: "failed", error: { mayHaveArrived: true } }, 0],
 +    ])(
@@ -3824,6 +3834,9 @@ index 5cf921507797f2d585a273df02671f43d2514b46..c91785cb305a2db3a083efd467e2c1a0
 +        recordsFail = true;
 +        registered = "s_next";
 +        if (state === "there") known.s_started = { available: true, allowed: false };
++        if (state === "there, but not to be asked") {
++          known.s_started = { available: false, allowed: false, gone: false };
++        }
 +        if (state === "unknown") onQueue = () => void (checkStatus = 503);
 +        else known.s_started ??= { available: false, allowed: false };
 +
@@ -3875,7 +3888,7 @@ index 5cf921507797f2d585a273df02671f43d2514b46..c91785cb305a2db3a083efd467e2c1a0
      let recordFails = true;
      let deliveries = 0;
 diff --git a/web/src/spaces/host/spaceSession.ts b/web/src/spaces/host/spaceSession.ts
-index 3a83c999ea609242bc97d01f36ec0baad16f4fc9..14f9fbe53bfe8c523502fdf299344379d6c28a67 100644
+index 3a83c999ea609242bc97d01f36ec0baad16f4fc9..dd1a559132fe9723632fdd48e87046730ea4667c 100644
 --- a/web/src/spaces/host/spaceSession.ts
 +++ b/web/src/spaces/host/spaceSession.ts
 @@ -3,7 +3,7 @@
@@ -4418,8 +4431,8 @@ index 3a83c999ea609242bc97d01f36ec0baad16f4fc9..14f9fbe53bfe8c523502fdf299344379
 +            revisionId,
 +            signal,
 +          );
-+          if (session?.available) to = unrecorded;
-+          else forgetUnrecordedDelivery(app.id, entry.id);
++          if (session?.gone) forgetUnrecordedDelivery(app.id, entry.id);
++          else to = unrecorded;
 +        } catch (error) {
 +          fail(sessionId, error, true);
 +          return true;
@@ -4763,7 +4776,7 @@ index 661a15fb662423295f3f0bc85b4cad77b28c663e..a23ce4dfcfd847eb1b01ae488ae2770c
  
  export type SpaceErrorCode =
 diff --git a/web/src/spaces/ui/SpaceToolbar.test.tsx b/web/src/spaces/ui/SpaceToolbar.test.tsx
-index 39760fc01dcfc90f38e4b7fb956a0359bf0c9e82..413419565afe2b4a89898f30e37faa70bcf29395 100644
+index 39760fc01dcfc90f38e4b7fb956a0359bf0c9e82..1fae6cb3a3b7d513a127f9cee623e5e3f9f4d7b2 100644
 --- a/web/src/spaces/ui/SpaceToolbar.test.tsx
 +++ b/web/src/spaces/ui/SpaceToolbar.test.tsx
 @@ -3,7 +3,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -4797,8 +4810,8 @@ index 39760fc01dcfc90f38e4b7fb956a0359bf0c9e82..413419565afe2b4a89898f30e37faa70
  
 +  it("lists the sessions the space may send to, and takes them back on Ask again", async () => {
 +    vi.mocked(getSpaceActionSessions).mockResolvedValueOnce([
-+      { id: "s_bough", title: "Bough", available: true, allowed: true },
-+      { id: "0123456789abcdef", title: null, available: false, allowed: false },
++      { id: "s_bough", title: "Bough", available: true, allowed: true, gone: false },
++      { id: "0123456789abcdef", title: null, available: false, allowed: false, gone: false },
 +    ]);
 +    vi.mocked(forgetSpaceActionSessions)
 +      .mockRejectedValueOnce(new Error("busy"))

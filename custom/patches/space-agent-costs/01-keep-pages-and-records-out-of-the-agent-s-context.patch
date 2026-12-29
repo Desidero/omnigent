@@ -1,0 +1,1522 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Tue, 29 Dec 2026 14:53:34 +0000
+Subject: [PATCH] feat(spaces): keep pages and records out of the agent's
+ context
+
+Changing one field of a record sent the whole record both ways, finding a few records read all
+of them, and changing a page read all its HTML. An agent can now change single fields, list only
+the records and fields it needs, edit a page as a file in its workspace, and add a collection to
+the others. Uploading a revision warns when it can't be published or leaves out records.
+
+A repeated or outdated change never overwrites what someone else wrote since. The runner does
+all of it with the routes there are, so older servers work too.
+
+Not upstream yet: proposed from feat/space-agent-costs; drop this copy once it merges.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ designs/SPACES.md                             |   5 +-
+ omnigent/resources/skills/space/SKILL.md      |  40 +-
+ .../skills/space/references/records.md        |  40 ++
+ .../skills/space/references/revisions.md      |   9 +-
+ omnigent/runner/space_tools.py                | 448 ++++++++++++++++--
+ omnigent/runner/tool_dispatch.py              |   7 +
+ omnigent/spaces/constraints.py                |   4 +-
+ omnigent/spaces/service.py                    |   5 +-
+ omnigent/tools/builtins/spaces.py             |  40 +-
+ omnigent/tools/builtins/upload_file.py        |  75 ++-
+ tests/runner/test_space_tool_dispatch.py      | 425 ++++++++++++++++-
+ .../test_factory_lead_home_space_set.py       |   4 +-
+ tests/spaces/test_space_skill.py              |   1 +
+ 13 files changed, 1010 insertions(+), 93 deletions(-)
+ create mode 100644 omnigent/resources/skills/space/references/records.md
+
+diff --git a/designs/SPACES.md b/designs/SPACES.md
+index a080a1feab9e85209f1675aed619b1fbf0e8c4d4..86d482a6a1d3a2c08ac0d5030b7af1766539eb76 100644
+--- a/designs/SPACES.md
++++ b/designs/SPACES.md
+@@ -37,7 +37,10 @@ comments.
+   so a collaborator cannot read the owner's spaces through the owner's agent. The tools'
+   descriptions stay short; how to work as a space session, build a page and use the SDK is in
+   the `space` framework skill (`omnigent/resources/skills/space/SKILL.md`), which agents get
+-  with the tools.
++  with the tools. The runner keeps pages and lists out of the model's context where it can: it
++  moves a revision's HTML to and from a `.html` file in the session's workspace, returns only
++  the records and fields asked for, changes single fields of a record, and answers a write with
++  its ID and version. It does these on top of the same routes, so an older server works too.
+ - **Web**: the Space list and New space dialog, a space tab in a session's side panel
+   (docked, or full screen with only the space and an Open session button), the space beside
+   New session when there is no session yet, pinned spaces under Space in the sidebar,
+diff --git a/omnigent/resources/skills/space/SKILL.md b/omnigent/resources/skills/space/SKILL.md
+index 08a810f48159bf16966443e12efcbd883d86ae7d..0cc9197ad73566a73c8651158354ce3d62ec454c 100644
+--- a/omnigent/resources/skills/space/SKILL.md
++++ b/omnigent/resources/skills/space/SKILL.md
+@@ -74,26 +74,19 @@ collection at a time:
+ | `op` | Arguments | Result |
+ | --- | --- | --- |
+ | `get` | `id` | `{"record": record}`, `{"record": null}` when it does not exist |
+-| `list` | `limit` (1–200), `cursor` | `{"items": [record, ...], "next_cursor": string or null}`, in the order records were first created |
+-| `create` | `value`, optional `id` | the record |
+-| `replace` | `id`, `value` (the whole record), `if_version` | the record |
++| `list` | `limit` (1–200), `cursor`, `where` | `{"items": [record, ...], "next_cursor": string or null}`, in the order records were first created |
++| `create` | `value`, optional `id` | `{"id", "version"}` |
++| `change` | `id`, `set` and/or `unset`, optional `if_version` | `{"id", "version"}` |
++| `replace` | `id`, `value` (the whole record), `if_version` | `{"id", "version"}` |
+ | `delete` | `id`, `if_version` | `{"id", "version", "deleted": true}` |
+ 
+-A record is `{"id", "value", "version", "created_at", "updated_at",
+-"created_by", "updated_by"}`; the authors are opaque IDs, the same for one person across
+-the space's records and equal to `context.viewer.id` in its page, never their user ID. Pass a stable `operation_id` for each change and
+-reuse it when you retry, so the change applies once; a `create` without `id`
+-gets an ID derived from it.
+-
+-- `CONFLICT`: the record changed since you read it. Read it again and retry.
+-- `NOT_FOUND`: no live record has that ID. A bad `if_version` on such a record also gets `NOT_FOUND`.
+-- `INVALID_ARGUMENT` about `if_version`: the token is malformed, or it belongs to another record. Take
+-  it from the `version` field of this record as you read it.
+-- `CONSTRAINT_VIOLATION`: the write would break a rule; `details.constraint`
+-  names it. Data that already breaks a rule can still be edited toward it.
+-- `INVALID_ARGUMENT` with `details.path`: the value does not match its schema.
+-- `UNAVAILABLE` with `details.reason` `busy`: other writers held a collection
+-  with rules; nothing changed, so retry with the same `operation_id`.
++- Read little: `where` `{"state": "sent"}` lists only records whose top-level fields equal these, and
++  `fields` `["title"]` returns only those fields of each value (`get` too). Follow `next_cursor` to null.
++- To alter some fields, use `change`, not `replace`: `set` `{"state": "done"}`, `unset` `["note"]`. The other
++  fields stay as they are now. Pass `if_version` when it depends on what you read, such as claiming work.
++- IDs are lowercase: `N7` is taken as `n7`.
++- Pass a stable `operation_id` for each change and reuse it when you retry, so it applies once.
++- After an error, read `references/records.md`: what each code means, and a record's fields.
+ 
+ Do not edit or delete records unless asked or an action says so. In a project's Home, the Lead may
+ proactively add and update the page's own data collections it maintains, without waiting to be asked.
+@@ -124,12 +117,14 @@ First build, in order:
+    (at most 120 characters; it starts as "Untitled space" or a template's name). Then tell the person what
+    you built and what they could ask for next.
+ 
+-To change a published space, read its revision with `sys_space_revision_get` and change that. A derived
+-revision sends `base_revision_id` with `edits` instead of `html`: every field you leave out is carried over
+-from the base, including the page when there are no edits. An edit is `{old, new}`, where `old` must appear
++To change a published space, build on its revision: send its ID as `base_revision_id` and only what changes.
++Every field you leave out is carried over, including the page. Keep a large page out of this conversation:
++`sys_space_revision_get` with `save_html_to` writes it to a `.html` file in your workspace; edit the file and
++upload it with `html_file`. Or send `edits` instead of `html`. An edit is `{old, new}`, where `old` must appear
+ exactly once (add surrounding text until it does), or `{start, end, new}`, which replaces the text between
+ two markers that each appear once and keeps the markers. Edits apply in order; a failed one names itself
+-(`details.edit`, `details.reason`) and nothing is created. Prefer edits for a large page. An uploaded
++(`details.edit`, `details.reason`) and nothing is created. New collections go in `add_collections`. Heed a
++`warning` in the answer before you publish. An uploaded
+ revision is your draft: only you can read, publish or build on it, and another editor's drafts are not found.
+ 
+ ### Rules for the page
+@@ -183,6 +178,7 @@ And:
+ Read these with `read_skill_file` (`skill_name` `space`) when you need them:
+ 
+ - `references/sdk.md`: the `window.omnigent` SDK, its types and behavior.
++- `references/records.md`: record errors, and what a record holds.
+ - `references/revisions.md`: what a revision declares (capabilities, collections and their schema keywords,
+   scopes, defaults, constraints, actions, guide, automation).
+ - `references/design.md`: the design kit's tokens and classes, and the pending, failed and
+diff --git a/omnigent/resources/skills/space/references/records.md b/omnigent/resources/skills/space/references/records.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..28824da4bdad497602324e8554eb31315c99e3f6
+--- /dev/null
++++ b/omnigent/resources/skills/space/references/records.md
+@@ -0,0 +1,40 @@
++# Records: fields and errors
++
++A record is `{"id", "value", "version", "created_at", "updated_at", "created_by", "updated_by"}`. The authors
++are opaque IDs, the same for one person across the space's records and equal to `context.viewer.id` in its
++page, never their user ID.
++
++An ID has at most 64 lowercase letters, digits, `_` or `-`, and starts with a letter or digit. A `create`
++without `id` gets one derived from its `operation_id`.
++
++## Errors
++
++- `CONFLICT`: the record changed since you read it. Read it again and retry. `change` without `if_version`
++  does that by itself and gives up only after several tries.
++- `CONFLICT` with `details.reason` `operation_reuse`: this `operation_id` was already used for a change of this
++  record: either this change, and the record changed again since, or another one. Don't just send it again; read
++  the record and decide anew. Omnigent recognises a repeated `operation_id` among the record's last 16 changes. For `change` it counts only within your session, so
++  another session you hand the work to must read the record first.
++- `NOT_FOUND`: no live record has that ID. A bad `if_version` on such a record also gets `NOT_FOUND`.
++- `INVALID_ARGUMENT` about `if_version`: the token is malformed, or it belongs to another record. Take it from
++  the `version` field of this record as you read it.
++- `INVALID_ARGUMENT` with `details.path`: the value does not match its schema.
++- `CONSTRAINT_VIOLATION`: the write would break a rule; `details.constraint` names it. Data that already breaks
++  a rule can still be edited toward it.
++- `UNAVAILABLE` with `details.reason` `busy`: other writers held a collection with rules; nothing changed, so
++  retry with the same `operation_id`.
++
++## Changing fields
++
++- `set` replaces each named top-level field as a whole, so send all of a nested object or list.
++- `if_version` makes `change` a claim: of two sessions that set the same value with the same version, one gets
++  `CONFLICT`.
++- `change` reads the record first, so the published revision must declare `data.read` and `data.write`.
++
++## Filtered lists
++
++- `where` compares whole values of top-level fields; it knows no "greater than" or "contains". A record without
++  the field never matches, not even `null`.
++- One call reads a limited number of records, so `items` can be short or empty while `next_cursor` isn't null:
++  keep following it.
++- `fields` also leaves out the times and authors, and the whole value when it isn't an object.
+diff --git a/omnigent/resources/skills/space/references/revisions.md b/omnigent/resources/skills/space/references/revisions.md
+index f530ad8edc41f336810e4b7ca8a9b14a4c82a0e9..c5f6cfe9fa4d144ebcadd54008c688fc899be89e 100644
+--- a/omnigent/resources/skills/space/references/revisions.md
++++ b/omnigent/resources/skills/space/references/revisions.md
+@@ -3,14 +3,16 @@
+ What an uploaded revision declares beside its page. Read it before writing a revision's
+ `capabilities`, `collections`, `collection_scopes`, `collection_defaults`, `constraints`, `actions`,
+ `guide` or `automation`. A revision derived with `base_revision_id` carries over each field you leave out.
++With `add_collections`, the `collection_scopes` and `collection_defaults` you send are added to the base's; `{}`
++clears them.
+ 
+ ## Declarations
+ 
+ - `capabilities`: only what the page uses, from `data.read`, `data.write`,
+   `sessions.read` and `tickets.read`. `tickets.read` lets the page read its
+   Factory project's tickets, only while the space is that project's Home tab. Actions need no capability, only an entry in `actions`.
+-  Your own writes with `sys_space_records` also need the published revision to
+-  declare `data.write`, even when the page itself only reads.
++  Your own calls to `sys_space_records` need them in the published revision too:
++  `data.write` to write, even when the page itself only reads, and `data.read` to read or `change`.
+ - `collections`: collection name (`[a-z0-9][a-z0-9_-]*`, at most 16) to the
+   JSON Schema each record must match. Supported keywords: `type`,
+   `properties`, `required`, `additionalProperties`, `items`, `enum`,
+@@ -19,7 +21,8 @@ What an uploaded revision declares beside its page. Read it before writing a rev
+   `title`, `description`, `default` and `$schema`. `format`, `pattern`, `$ref`
+   and combinators such as `oneOf` are refused; leave them out and keep the
+   other checks. A published collection's schema cannot change: add a new
+-  collection instead.
++  collection instead. A revision that changes one of the published version's collections gets a `warning`; a name
++  that only an earlier version used is checked at the publish.
+ - `collection_scopes` (optional): `{name: "viewer"}` for collections where each
+   person keeps their own records (progress, notes, settings); others are
+   `"shared"`, one set everyone reads. Anyone who can view the space writes their
+diff --git a/omnigent/runner/space_tools.py b/omnigent/runner/space_tools.py
+index d9db78673337d2ef420860720bf75ac76f2d52ac..41d7af0286084a31d04a626d7e9e609129ad865d 100644
+--- a/omnigent/runner/space_tools.py
++++ b/omnigent/runner/space_tools.py
+@@ -9,11 +9,15 @@ against the space's published revision. Results come back as the routes' JSON.
+ 
+ from __future__ import annotations
+ 
++import asyncio
+ import contextlib
+ import hashlib
+ import json
++import os
+ import uuid
+ import weakref
++from collections.abc import Callable
++from pathlib import Path
+ from typing import Any
+ from urllib.parse import quote
+ 
+@@ -23,8 +27,14 @@ from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+ from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+ from omnigent.session_host import REQUEST_HOST_EXTENSION
+ from omnigent.spaces.actions import FINISHED_ACTION_STATES
++from omnigent.spaces.constraints import json_equal
+ from omnigent.stores.space_store import is_space_id
+-from omnigent.tools.builtins.spaces import SPACE_RECORD_OPS, SPACE_TOOL_NAMES
++from omnigent.tools.builtins.spaces import (
++    SPACE_LIST_PAGE_MAX,
++    SPACE_RECORD_OPS,
++    SPACE_TOOL_NAMES,
++)
++from omnigent.tools.builtins.upload_file import safe_open, safe_resolve, safe_write
+ 
+ __all__ = ["SPACE_TOOL_NAMES", "execute_space_tool"]
+ 
+@@ -37,6 +47,19 @@ _UNROUTED_NOT_FOUND_BODIES = (
+     {"error": {"code": "not_found", "message": "Not found"}},
+ )
+ _UNSUPPORTED = "this Omnigent server has no spaces"
++# The server's limit for a page, so a larger file is refused without sending it.
++_MAX_HTML_BYTES = 1024 * 1024
++# How often a change without a version starts again when someone else wrote the record.
++_CHANGE_TRIES = 5
++# A filtered list: how many records it returns by default, and the pages it reads for them.
++_FILTERED_LIST_LIMIT = 100
++_FILTERED_LIST_PAGES = 20
++_ONLY_FOR_OPS = {
++    "set": ("change",),
++    "unset": ("change",),
++    "where": ("list",),
++    "fields": ("get", "list"),
++}
+ 
+ 
+ class _ToolError(Exception):
+@@ -88,6 +111,21 @@ def _operation_id(args: dict[str, Any], invocation: str | None) -> str:
+     return "tool-" + hashlib.sha256(seed.encode()).hexdigest()[:40]
+ 
+ 
++def _session_operation_id(
++    args: dict[str, Any], conversation_id: str, invocation: str | None
++) -> str:
++    """:func:`_operation_id`, where one the agent gave counts only within its session.
++
++    Two sessions can choose the same one to claim the same thing. It names a retry only within
++    a session, so the second is refused instead of answered as the first.
++    """
++    operation_id = _operation_id(args, invocation)
++    if not args.get("operation_id"):
++        return operation_id
++    scoped = f"{conversation_id}\0{operation_id}"
++    return "session-" + hashlib.sha256(scoped.encode()).hexdigest()[:40]
++
++
+ def _is_unrouted(response: httpx.Response) -> bool:
+     if response.status_code == 405:
+         return True
+@@ -199,42 +237,210 @@ class _Server:
+         raise _ToolError("This space is served by another replica; try again")
+ 
+ 
++class _Records:
++    """Calls to one published space's records, under whichever revision is published."""
++
++    def __init__(self, server: _Server, space_id: str) -> None:
++        self._server = server
++        self._path = f"/{space_id}"
++        self._revision: str | None = None
++
++    async def call(self, method: str, params: dict[str, Any]) -> Any:
++        if self._revision is None:
++            revision = (await self._server.call("GET", self._path)).get("published_revision")
++            if not isinstance(revision, str):
++                raise _ToolError("This space has not been published; publish a revision first")
++            self._revision = revision
++        request = {"protocol": 1, "method": method, "params": params}
++        for attempt in range(2):
++            try:
++                answer = await self._server.call(
++                    "POST",
++                    f"{self._path}/rpc",
++                    body={
++                        **request,
++                        "request_id": uuid.uuid4().hex,
++                        "revision_id": self._revision,
++                    },
++                )
++            except _ToolError as exc:
++                details = exc.error.get("details") if isinstance(exc.error, dict) else None
++                # Someone published meanwhile; the records stay the same, so ask again.
++                if attempt == 0 and isinstance(details, dict) and "published_revision" in details:
++                    self._revision = details["published_revision"]
++                    continue
++                raise
++            return answer.get("result") if isinstance(answer, dict) else answer
++        raise AssertionError("unreachable")
++
++
++def _field_names(args: dict[str, Any], name: str) -> list[str] | None:
++    value = args.get(name)
++    if value is None:
++        return None
++    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
++        raise _ToolError(f"invalid_input: {name} must be a list of field names")
++    return value
++
++
++def _field_values(args: dict[str, Any], name: str) -> dict[str, Any]:
++    value = args.get(name)
++    if value is None:
++        return {}
++    if not isinstance(value, dict):
++        raise _ToolError(f"invalid_input: {name} must be an object of fields and their values")
++    return value
++
++
++def _only_fields(record: Any, fields: list[str] | None) -> Any:
++    """*record* with its ID, version and only *fields* of its value; all of it for ``None``.
++
++    A value that is no object has no fields, so it is left out.
++    """
++    if fields is None or not isinstance(record, dict):
++        return record
++    kept = {"id": record["id"], "version": record["version"]}
++    value = record["value"]
++    if isinstance(value, dict):
++        kept["value"] = {name: value[name] for name in fields if name in value}
++    return kept
++
++
++async def _list_records(records: _Records, args: dict[str, Any]) -> Any:
++    """One page of records, reading on while ``where`` leaves it short."""
++    fields = _field_names(args, "fields")
++    where = _field_values(args, "where")
++    params = {key: args[key] for key in ("collection", "limit", "cursor") if key in args}
++    if not where:
++        page = await records.call("data.v1.list", params)
++        return {**page, "items": [_only_fields(item, fields) for item in page["items"]]}
++
++    def wanted(record: dict[str, Any]) -> bool:
++        value = record["value"]
++        return isinstance(value, dict) and all(
++            name in value and json_equal(value[name], expected) for name, expected in where.items()
++        )
++
++    limit = args.get("limit", _FILTERED_LIST_LIMIT)
++    if type(limit) is not int or not 1 <= limit <= SPACE_LIST_PAGE_MAX:
++        raise _ToolError(f"invalid_input: limit must be 1 to {SPACE_LIST_PAGE_MAX}")
++    items: list[Any] = []
++    params["limit"] = SPACE_LIST_PAGE_MAX
++    for reads_left in reversed(range(_FILTERED_LIST_PAGES)):
++        if reads_left == 0:
++            # Can't hold too many, so the call gets on even while others keep writing.
++            params["limit"] = limit - len(items)
++        page = await records.call("data.v1.list", params)
++        found = [at for at, item in enumerate(page["items"]) if wanted(item)]
++        still = limit - len(items)
++        if len(found) > still:
++            # Read again only up to the last one wanted, so the cursor skips no match.
++            params["limit"] = found[still - 1] + 1
++            continue
++        items += [_only_fields(page["items"][at], fields) for at in found]
++        params.update(cursor=page["next_cursor"], limit=SPACE_LIST_PAGE_MAX)
++        if params["cursor"] is None or len(items) >= limit:
++            break
++    return {"items": items, "next_cursor": params.get("cursor")}
++
++
++async def _change_record(
++    records: _Records, args: dict[str, Any], record_id: Any, operation_id: str
++) -> Any:
++    """Set and unset top-level fields of a record; its other fields stay as they are.
++
++    Without ``if_version`` it applies to the record as it is now, whoever wrote it last. Every
++    try sends the same *operation_id*, by which the server knows a call that was applied before.
++    """
++    changes = _field_values(args, "set")
++    removed = _field_names(args, "unset") or []
++    if not changes and not removed:
++        raise _ToolError("invalid_input: change needs set or unset")
++    if both := sorted(changes.keys() & set(removed)):
++        raise _ToolError(f"invalid_input: {', '.join(both)} can't be in both set and unset")
++    expected = args.get("if_version")
++    target = {"collection": args.get("collection"), "id": record_id}
++    for tries_left in reversed(range(_CHANGE_TRIES)):
++        record = await records.call("data.v1.get", target)
++        if record is None:
++            raise _ToolError({"code": "NOT_FOUND", "message": "no live record has that ID"})
++        if not isinstance(record["value"], dict):
++            raise _ToolError("invalid_input: this record has no fields; use replace")
++        kept = {name: value for name, value in record["value"].items() if name not in removed}
++        value = {**kept, **changes}
++        version = expected if expected is not None else record["version"]
++        # Sent even when nothing would change: only then does the server know this call when it
++        # comes again, and refuse the second of two sessions that claim the same version.
++        try:
++            return await records.call(
++                "data.v1.replace",
++                {**target, "value": value, "if_version": version, "operation_id": operation_id},
++            )
++        except _ToolError as exc:
++            reason = _conflict_reason(exc)
++            if reason == "operation_reuse":
++                if expected is None and json_equal(value, record["value"]):
++                    return record  # This call's own earlier change, still in place.
++                raise _ToolError(
++                    {
++                        **exc.error,
++                        "message": "this operation_id was already used for a change of this "
++                        "record: either this one, and the record changed again since, or another; "
++                        "read the record before you decide on a new change",
++                    }
++                ) from exc
++            if reason is None or expected is not None or tries_left == 0:
++                raise
++    raise AssertionError("unreachable")
++
++
++def _conflict_reason(exc: _ToolError) -> str | None:
++    """Why the server refused a write as a conflict, or ``None`` when it was no conflict."""
++    if not isinstance(exc.error, dict) or exc.error.get("code") != "CONFLICT":
++        return None
++    details = exc.error.get("details")
++    return str(details.get("reason")) if isinstance(details, dict) else "unknown"
++
++
+ async def _record(
+-    server: _Server, args: dict[str, Any], space_id: str, invocation: str | None
++    server: _Server,
++    args: dict[str, Any],
++    space_id: str,
++    conversation_id: str,
++    invocation: str | None,
+ ) -> Any:
+     op = args.get("op")
+     if not isinstance(op, str) or op not in SPACE_RECORD_OPS:
+         raise _ToolError(f"invalid_input: op must be one of {', '.join(SPACE_RECORD_OPS)}")
+-    params = {
+-        key: value
+-        for key, value in args.items()
+-        if key in {"collection", "id", "value", "if_version", "limit", "cursor"}
+-    }
+-    if op in {"create", "replace", "delete"}:
+-        params["operation_id"] = _operation_id(args, invocation)
+-    path = f"/{space_id}"
+-    revision = (await server.call("GET", path)).get("published_revision")
+-    if not isinstance(revision, str):
+-        raise _ToolError("This space has not been published; publish a revision first")
+-    request = {"protocol": 1, "method": SPACE_RECORD_OPS[op], "params": params}
+-    for attempt in range(2):
+-        try:
+-            answer = await server.call(
+-                "POST",
+-                f"{path}/rpc",
+-                body={**request, "request_id": uuid.uuid4().hex, "revision_id": revision},
+-            )
+-        except _ToolError as exc:
+-            details = exc.error.get("details") if isinstance(exc.error, dict) else None
+-            # Someone published meanwhile; the records stay the same, so ask again.
+-            if attempt == 0 and isinstance(details, dict) and "published_revision" in details:
+-                revision = details["published_revision"]
+-                continue
+-            raise
+-        result = answer.get("result") if isinstance(answer, dict) else answer
++    for name, ops in _ONLY_FOR_OPS.items():
++        # Refused, not ignored: the agent would take what it gets for what it asked.
++        if args.get(name) is not None and op not in ops:
++            raise _ToolError(f"invalid_input: {name} is only for {' and '.join(ops)}")
++    records = _Records(server, space_id)
++    if op == "list":
++        return await _list_records(records, args)
++    record_id = args.get("id")
++    if isinstance(record_id, str):
++        # Stored IDs are lowercase, while people write N7.
++        record_id = record_id.lower()
++    if op == "get":
++        fields = _field_names(args, "fields")
++        params = {"collection": args.get("collection"), "id": record_id}
+         # Always an object, so a missing record reads the same in every harness.
+-        return {"record": result} if op == "get" else result
+-    raise AssertionError("unreachable")
++        return {"record": _only_fields(await records.call("data.v1.get", params), fields)}
++    if op == "change":
++        operation_id = _session_operation_id(args, conversation_id, invocation)
++        written = await _change_record(records, args, record_id, operation_id)
++    else:
++        operation_id = _operation_id(args, invocation)
++        params = {key: args[key] for key in ("collection", "value", "if_version") if key in args}
++        if record_id is not None:
++            params["id"] = record_id
++        written = await records.call(
++            SPACE_RECORD_OPS[op], {**params, "operation_id": operation_id}
++        )
++    # Not the whole record: it can be large, and the agent just wrote it.
++    return {key: written[key] for key in ("id", "version", "deleted") if key in written}
+ 
+ 
+ async def _run(
+@@ -244,6 +450,7 @@ async def _run(
+     server: _Server,
+     conversation_id: str,
+     invocation: str | None,
++    file_roots: Callable[[], list[Path]],
+ ) -> Any:
+     if tool_name == "sys_space_list":
+         query = {"limit": args.get("limit"), "cursor": args.get("cursor")}
+@@ -315,12 +522,7 @@ async def _run(
+         changes = {
+             key: value for key, value in args.items() if key in {"state", "summary", "session_id"}
+         }
+-        operation_id = _operation_id(args, invocation)
+-        if args.get("operation_id"):
+-            # Two sessions can choose the same one to start the same action. It names a retry only
+-            # within a session, so the second is refused instead of answered as the first.
+-            scoped = f"{conversation_id}\0{operation_id}"
+-            operation_id = "session-" + hashlib.sha256(scoped.encode()).hexdigest()[:40]
++        operation_id = _session_operation_id(args, conversation_id, invocation)
+         body = {
+             "if_version": args.get("if_version"),
+             "operation_id": operation_id,
+@@ -348,9 +550,22 @@ async def _run(
+         )
+     if tool_name == "sys_space_revision_get":
+         revision = args.get("revision_id") or "published"
+-        return await server.call("GET", f"{path}/revisions/{_segment(revision, 'revision_id')}")
++        save_to = args.get("save_html_to")
++        if save_to is not None:
++            # Checked before the read, so a bad path costs nothing.
++            target = _html_file(save_to, file_roots())
++        source = await server.call("GET", f"{path}/revisions/{_segment(revision, 'revision_id')}")
++        if save_to is not None:
++            content = source.pop("html").encode()
++            try:
++                await asyncio.to_thread(safe_write, *target, content)
++            except (OSError, ValueError) as exc:
++                raise _ToolError(f"could not write {save_to}: {_reason(exc)}") from exc
++            source["html_file"] = str(target[0])
++        return source
+     if tool_name == "sys_space_revision_create":
+         body = {key: value for key, value in args.items() if key != "space_id"}
++        await _fill_in_revision(server, path, body, file_roots)
+         scopes = body.get("collection_scopes")
+         # Checked before anything is saved: an older server would store the revision and
+         # leave nothing to check its answer against.
+@@ -364,15 +579,164 @@ async def _run(
+                 "invalid_input: collection_scopes must map collection names to shared or viewer"
+             )
+         created = await server.call("POST", f"{path}/revisions", body=body)
+-        return _check_scopes_kept(body, created)
++        checked = _check_scopes_kept(body, created)
++        warning = await _publish_warning(server, space_id, checked)
++        return {**checked, "warning": warning} if warning else checked
+     if tool_name == "sys_space_publish":
+         body = {"revision_id": args.get("revision_id"), "if_version": args.get("if_version")}
+         return await server.call("POST", f"{path}/publish", body=body)
+     if tool_name == "sys_space_records":
+-        return await _record(server, args, space_id, invocation)
++        return await _record(server, args, space_id, conversation_id, invocation)
+     raise _ToolError(f"unknown space tool {tool_name}")
+ 
+ 
++def _reason(exc: Exception) -> str:
++    return (exc.strerror if isinstance(exc, OSError) else None) or str(exc)
++
++
++def _html_file(path: Any, roots: list[Path]) -> tuple[Path, Path]:
++    """The page file *path* names and the workspace it is in.
++
++    The runner is not confined as the agent may be, so it touches only ``.html`` files
++    inside the session's own workspace.
++    """
++    if not isinstance(path, str) or not path.lower().endswith(".html"):
++        raise _ToolError("invalid_input: the page's file must be a path that ends in .html")
++    if not roots:
++        raise _ToolError("the session's workspace is unknown; send the page as html")
++    refused: ValueError | None = None
++    found: list[tuple[Path, Path]] = []
++    for root in roots:
++        try:
++            resolved = safe_resolve(path, root)
++        except ValueError as exc:
++            refused = refused or exc
++            continue
++        if resolved.suffix.lower() != ".html":
++            refused = refused or ValueError(f"Not an .html file: {path}")
++        elif resolved.is_file():
++            return resolved, root
++        else:
++            found.append((resolved, root))
++    if not found:
++        raise _ToolError(f"invalid_input: {refused}")
++    return found[0]
++
++
++async def _fill_in_revision(
++    server: _Server, path: str, body: dict[str, Any], file_roots: Callable[[], list[Path]]
++) -> None:
++    """Replace what only this tool knows, ``html_file`` and ``add_collections``, in *body*."""
++    html_file = body.pop("html_file", None)
++    if html_file is not None:
++        if "html" in body or "edits" in body:
++            raise _ToolError("invalid_input: give one of html, html_file and edits")
++        target = _html_file(html_file, file_roots())
++
++        def read() -> bytes:
++            with safe_open(*target) as file:
++                # A hard link can be a file outside the workspace that the agent can't read.
++                if os.fstat(file.fileno()).st_nlink > 1:
++                    raise ValueError("it is a hard link; copy it to a new file")
++                return file.read(_MAX_HTML_BYTES + 1)
++
++        try:
++            content = await asyncio.to_thread(read)
++            if len(content) > _MAX_HTML_BYTES:
++                raise ValueError("a page may have at most 1 MiB")
++            body["html"] = content.decode()
++        except (OSError, ValueError) as exc:
++            raise _ToolError(f"could not read {html_file}: {_reason(exc)}") from exc
++    added = _field_values(body, "add_collections")
++    body.pop("add_collections", None)
++    if not added:
++        return
++    if "collections" in body:
++        raise _ToolError("invalid_input: give collections or add_collections, not both")
++    if body.get("base_revision_id") is None:
++        raise _ToolError("invalid_input: add_collections needs base_revision_id")
++    base_id = _segment(body["base_revision_id"], "base_revision_id")
++    base = await server.call("GET", f"{path}/revisions/{base_id}")
++    if known := sorted(added.keys() & base["collections"].keys()):
++        raise _ToolError(f"invalid_input: the base already has {', '.join(known)}")
++    body["collections"] = {**base["collections"], **added}
++    for name in ("collection_scopes", "collection_defaults"):
++        # An empty one clears the base's, as it does without add_collections.
++        if isinstance(body.get(name), dict) and body[name]:
++            body[name] = {**(base.get(name) or {}), **body[name]}
++
++
++async def _publish_warning(server: _Server, space_id: str, created: dict[str, Any]) -> str | None:
++    """What stands against publishing *created* in place of the published revision, or ``None``.
++
++    The server refuses a changed collection only at the publish. A dropped one's records stay
++    stored, but no page or agent reads them until a revision declares it again. The revision
++    exists already, so whatever this check meets must not hide the answer that names it.
++    """
++    path = f"/{space_id}"
++    try:
++        if (await server.call("GET", path)).get("published_revision") is None:
++            return None
++        current = await server.call("GET", f"{path}/revisions/published")
++        new = await server.call("GET", f"{path}/revisions/{_segment(created['id'], 'id')}")
++        before, after = _collection_rules(current), _collection_rules(new)
++    except (_ToolError, AttributeError, KeyError, TypeError):
++        return None
++    changed = sorted(name for name in before.keys() & after.keys() if before[name] != after[name])
++    records = _Records(server, space_id)
++    filled, unknown = [], []
++    for name in sorted(before.keys() - after.keys()):
++        has_records = await _has_records(records, name)
++        if has_records:
++            filled.append(name)
++        # Each viewer reads only their own records, so others' can't be ruled out.
++        elif has_records is None or name in (current.get("collection_scopes") or {}):
++            unknown.append(name)
++    warnings = []
++    if changed:
++        warnings.append(
++            f"This revision can't be published: it changes the schema or scope of "
++            f"{', '.join(changed)}, which is fixed once published. Use a new collection name."
++        )
++    if filled or unknown:
++        dropped = [f"{name} (has records)" for name in filled]
++        dropped += [f"{name} (may have records)" for name in unknown]
++        warnings.append(
++            f"This revision leaves out {', '.join(dropped)}. Once it is published, nobody "
++            "reaches those records. To keep them, declare the collection again; for a new one "
++            "beside them use add_collections."
++        )
++    return " ".join(warnings) or None
++
++
++def _collection_rules(revision: dict[str, Any]) -> dict[str, str]:
++    """What the server fixes for each collection once published: its schema and scope."""
++    scopes = revision.get("collection_scopes") or {}
++    return {
++        # As text: ``==`` would take ``true`` for ``1``.
++        name: json.dumps([schema, scopes.get(name, "shared")], sort_keys=True)
++        for name, schema in revision["collections"].items()
++    }
++
++
++async def _has_records(records: _Records, collection: str) -> bool | None:
++    """Whether the caller sees a live record in *collection*; ``None`` when it can't be told."""
++    params: dict[str, Any] = {"collection": collection, "limit": 1}
++    for _ in range(_FILTERED_LIST_PAGES):
++        try:
++            page = await records.call("data.v1.list", params)
++            # ``len`` so that an answer without a list counts as unknown, not as empty.
++            if len(page["items"]) > 0:
++                return True
++            # Deleted records can leave a page empty with more behind it.
++            params["cursor"] = page["next_cursor"]
++        except (_ToolError, AttributeError, KeyError, TypeError):
++            return None
++        if params["cursor"] is None:
++            return False
++    return None
++
++
+ def _check_scopes_kept(body: dict, created: Any) -> Any:
+     """Refuse a revision whose viewer collections the server didn't keep.
+ 
+@@ -406,6 +770,7 @@ async def execute_space_tool(
+     conversation_id: str | None,
+     call_id: str | None = None,
+     invocation_id: str | None = None,
++    file_roots: Callable[[], list[Path]] = list,
+ ) -> str:
+     """Run one ``sys_space_*`` call against the server's space routes.
+ 
+@@ -419,6 +784,8 @@ async def execute_space_tool(
+         an ``operation_id`` derives one from this, or else from *call_id*, within the
+         session, so a retried call is applied once and an independent one is not taken
+         for it.
++    :param file_roots: The folders a page's file may be in, searched in order; asked only
++        when a call names one.
+     :returns: The route's JSON; ``{"error": ...}`` on failure, with the server's
+         ``code``, ``message`` and ``details`` when it refused the call.
+     """
+@@ -437,6 +804,7 @@ async def execute_space_tool(
+             server=_Server(server_client, conversation_id),
+             conversation_id=conversation_id,
+             invocation=_invocation(conversation_id, call_id, invocation_id),
++            file_roots=file_roots,
+         )
+     except _ToolError as exc:
+         return json.dumps({"error": exc.error}, ensure_ascii=False)
+diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
+index 2a7239ea471c3110010c5dcaa2f1b8b141afead8..ab58f38e247cd7b6ebc04b676c62122853257b5c 100644
+--- a/omnigent/runner/tool_dispatch.py
++++ b/omnigent/runner/tool_dispatch.py
+@@ -9781,6 +9781,13 @@ async def execute_tool(
+                 conversation_id=conversation_id,
+                 call_id=call_id,
+                 invocation_id=invocation_id,
++                file_roots=lambda: _session_upload_roots(
++                    agent_spec,
++                    conversation_id or "",
++                    runner_workspace=runner_workspace,
++                    session_workspace=session_workspace,
++                    resource_registry=resource_registry,
++                ),
+             )
+         elif tool_name in _USER_INBOX_TOOLS:
+             output = await _execute_user_inbox_tool(
+diff --git a/omnigent/spaces/constraints.py b/omnigent/spaces/constraints.py
+index 029a225717b781191678cb14ae6fbc3af82bae7b..dc134668678a6439dbb44271547ec5f83f05204d 100644
+--- a/omnigent/spaces/constraints.py
++++ b/omnigent/spaces/constraints.py
+@@ -135,7 +135,7 @@ def _json_key(value: Any) -> Any:
+     return value
+ 
+ 
+-def _json_equal(left: Any, right: Any) -> bool:
++def json_equal(left: Any, right: Any) -> bool:
+     """Whether two JSON values are equal as JSON: numbers by value, never a boolean as one."""
+     return _canonical(_json_key(left)) == _canonical(_json_key(right))
+ 
+@@ -813,7 +813,7 @@ class ConstraintGuard:
+         if not rule["where"]:
+             return True  # Every live record counts, whatever its value, null included.
+         return isinstance(value, dict) and all(
+-            key in value and _json_equal(value[key], expected)
++            key in value and json_equal(value[key], expected)
+             for key, expected in rule["where"].items()
+         )
+ 
+diff --git a/omnigent/spaces/service.py b/omnigent/spaces/service.py
+index f7b9847ca584228e2f85e99bf01aa6cdfdb32555..7ebc1b0a2fea9349443686acb30f9f7a84445f57 100644
+--- a/omnigent/spaces/service.py
++++ b/omnigent/spaces/service.py
+@@ -391,7 +391,10 @@ def _digest(value: Any, length: int = 32) -> str:
+ 
+ def _identifier(value: Any, label: str) -> str:
+     if not isinstance(value, str) or _IDENTIFIER.fullmatch(value) is None:
+-        raise InvalidInput(f"Invalid {label}")
++        raise InvalidInput(
++            f"Invalid {label}: use lowercase letters, digits, _ and -, starting with a letter or "
++            "digit, at most 64 characters"
++        )
+     return value
+ 
+ 
+diff --git a/omnigent/tools/builtins/spaces.py b/omnigent/tools/builtins/spaces.py
+index 11854b91fa453fd23dee998d48842efa6d75db4e..b5fefeb166742c0764ab34f9dda4a68196a7c79a 100644
+--- a/omnigent/tools/builtins/spaces.py
++++ b/omnigent/tools/builtins/spaces.py
+@@ -18,21 +18,24 @@ from omnigent.tools.base import Tool
+ 
+ # The most ledger entries or records one list call returns.
+ SPACE_LIST_PAGE_MAX = 200
+-# What ``sys_space_records`` does, and the frame bridge method each one calls.
++# What ``sys_space_records`` does, and the frame bridge method each one calls. ``change`` is
++# the runner's own: it reads the record, sets the named fields and replaces it.
+ SPACE_RECORD_OPS = {
+     "get": "data.v1.get",
+     "list": "data.v1.list",
+     "create": "data.v1.create",
++    "change": "data.v1.replace",
+     "replace": "data.v1.replace",
+     "delete": "data.v1.delete",
+ }
+ 
+-_ID = {"type": "string", "description": "The space's ID."}
+ _STRING: dict[str, Any] = {"type": "string"}
++# Not described: every turn carries these schemas, and the name says it.
++_ID = _STRING
+ _OPERATION_ID = {
+     "type": "string",
+     "maxLength": 128,
+-    "description": "Stable ID for this change, reused on retry; defaults to one per call.",
++    "description": "Reuse on retry.",
+ }
+ _SKILL = " Load the space skill first and follow it."
+ 
+@@ -147,8 +150,8 @@ SysSpaceActionUpdateTool = _space_tool(
+ )
+ SysSpaceCommentListTool = _space_tool(
+     "sys_space_comment_list",
+-    "Read a page of the comments on parts of a space's page, each with the commented text "
+-    "(anchor) and status; follow `next_cursor` until null, pages can be short.",
++    "List comments on a space's page, each with the commented text (anchor) and status; "
++    "follow `next_cursor` until null.",
+     {
+         "space_id": _ID,
+         "status": {"type": "string", "enum": ["draft", "addressed"]},
+@@ -169,15 +172,16 @@ SysSpaceCommentUpdateTool = _space_tool(
+ )
+ SysSpaceRevisionGetTool = _space_tool(
+     "sys_space_revision_get",
+-    "Read a revision's HTML and configuration; omit revision_id for the published one.",
+-    {"space_id": _ID, "revision_id": _STRING},
++    "Read a revision's HTML and configuration; omit revision_id for the published one. "
++    "save_html_to: write the HTML to this .html file in your workspace instead.",
++    {"space_id": _ID, "revision_id": _STRING, "save_html_to": _STRING},
+     ["space_id"],
+ )
+ SysSpaceRevisionCreateTool = _space_tool(
+     "sys_space_revision_create",
+-    "Upload an immutable space revision: one self-contained HTML page on the space SDK, "
+-    "with collections (JSON Schemas), rules, actions and an agent guide. To change one, "
+-    "give base_revision_id and edits instead of html; the rest is carried over." + _SKILL,
++    "Upload a space revision: one self-contained HTML page on the space SDK, "
++    "with collections (JSON Schemas), rules, actions and a guide. To change one, "
++    "give base_revision_id and edits or html_file; the rest is carried over." + _SKILL,
+     {
+         "space_id": _ID,
+         "base_revision_id": _STRING,
+@@ -193,10 +197,11 @@ SysSpaceRevisionCreateTool = _space_tool(
+                 },
+                 "required": ["new"],
+             },
+-            "description": "Exact replacements in order: old (once) with new, or the text "
+-            "between start and end markers (each once) with new.",
++            "description": "In order: replace old, or the text between start and end, with "
++            "new. Each must appear once.",
+         },
+         "html": _STRING,
++        "html_file": {"type": "string", "description": "A .html file in your workspace."},
+         "sdk_version": {"type": "integer", "enum": [1]},
+         "capabilities": {
+             "type": "array",
+@@ -206,6 +211,7 @@ SysSpaceRevisionCreateTool = _space_tool(
+             },
+         },
+         "collections": {"type": "object"},
++        "add_collections": {"type": "object"},
+         # Values "shared" or "viewer"; the skill explains them and the server checks them.
+         "collection_scopes": {"type": "object"},
+         "collection_defaults": {"type": "object"},
+@@ -227,14 +233,20 @@ SysSpacePublishTool = _space_tool(
+ SysSpaceRecordsTool = _space_tool(
+     "sys_space_records",
+     "Read or change a published space's records in one collection. op get (id): {record}, "
+-    "null if missing; list (limit, cursor): {items, next_cursor}; create (value, optional id); "
+-    "replace (id, value, if_version); delete (id, if_version)." + _SKILL,
++    "null if missing; list (limit, cursor, where: field values to match): {items, next_cursor}; "
++    "create (value, optional id); change (id, set, unset): only those fields; replace (id, value, "
++    "if_version); delete (id, if_version). fields: what get and list return of each value. "
++    "Writes return id and version." + _SKILL,
+     {
+         "space_id": _ID,
+         "op": {"type": "string", "enum": list(SPACE_RECORD_OPS)},
+         "collection": _STRING,
+         "id": _STRING,
+         "value": {},
++        "set": {"type": "object"},
++        "unset": {"type": "array", "items": _STRING},
++        "fields": {"type": "array", "items": _STRING},
++        "where": {"type": "object"},
+         "if_version": _STRING,
+         "limit": {"type": "integer", "minimum": 1, "maximum": SPACE_LIST_PAGE_MAX},
+         "cursor": _STRING,
+diff --git a/omnigent/tools/builtins/upload_file.py b/omnigent/tools/builtins/upload_file.py
+index b8b5ca5dab1ae507451cbea719b3dbd8d82ad7cb..e15406385fe6f3922ce77d7f57c97da8d2ae7be1 100644
+--- a/omnigent/tools/builtins/upload_file.py
++++ b/omnigent/tools/builtins/upload_file.py
+@@ -8,10 +8,12 @@ the file via the session-scoped file resource content endpoint.
+ 
+ from __future__ import annotations
+ 
++import contextlib
+ import json
+ import mimetypes
+ import os
+ import stat
++import uuid
+ from copy import deepcopy
+ from pathlib import Path
+ from typing import Any, BinaryIO
+@@ -111,21 +113,84 @@ def safe_open(resolved: Path, workspace: Path) -> BinaryIO:
+     return os.fdopen(fd, "rb")
+ 
+ 
+-def _open_beneath(root: Path, parts: tuple[str, ...]) -> int:
++def safe_write(resolved: Path, workspace: Path, content: bytes) -> None:
+     """
+-    Open ``root/parts`` for reading without following a symlink below ``root``.
++    Write a path :func:`safe_resolve` accepted, confined like :func:`safe_open`.
++
++    A new file takes the old one's place, so a reader never sees half of it, and
++    a hard link to a file elsewhere is replaced, not written through.
++
++    :param resolved: Path returned by :func:`safe_resolve` for ``workspace``.
++    :param workspace: The workspace root directory.
++    :param content: What the file holds afterwards.
++    :raises ValueError: If the path is outside the workspace or is not a
++        regular file.
++    :raises OSError: If a folder is missing or a component is now a symlink.
++    """
++    root = workspace.resolve()
++    parts = resolved.relative_to(root).parts
++    if not parts:
++        raise ValueError(f"Not a regular file: {resolved.name}")
++    name, temporary = parts[-1], f".{uuid.uuid4().hex}.tmp"
++    beneath = _OPEN_BENEATH_SUPPORTED and os.rename in os.supports_dir_fd
++    folder = _open_folder_beneath(root, parts[:-1]) if beneath else None
++    at = "" if beneath else f"{resolved.parent}{os.sep}"
++    try:
++        mode = None
++        with contextlib.suppress(FileNotFoundError):
++            old = os.stat(at + name, dir_fd=folder, follow_symlinks=False)
++            if not stat.S_ISREG(old.st_mode):
++                raise ValueError(f"Not a regular file: {name}")
++            mode = stat.S_IMODE(old.st_mode)
++        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
++        fd = os.open(at + temporary, flags, 0o666 if mode is None else mode, dir_fd=folder)
++        try:
++            with os.fdopen(fd, "wb") as file:
++                if mode is not None and hasattr(os, "fchmod"):
++                    os.fchmod(fd, mode)  # The umask took some of the old file's bits.
++                file.write(content)
++            os.replace(at + temporary, at + name, src_dir_fd=folder, dst_dir_fd=folder)
++        except BaseException:
++            with contextlib.suppress(OSError):
++                os.unlink(at + temporary, dir_fd=folder)
++            raise
++    finally:
++        if folder is not None:
++            os.close(folder)
++
++
++def _open_folder_beneath(root: Path, parts: tuple[str, ...]) -> int:
++    """
++    Open the folder ``root/parts`` without following a symlink below ``root``.
+ 
+     :param root: Resolved directory the walk starts from.
+-    :param parts: Path components below ``root``; the last names the file.
+-    :returns: A read-only descriptor for the file.
++    :param parts: Folder names below ``root``; none for ``root`` itself.
++    :returns: A descriptor for the folder.
+     :raises OSError: If a component is missing, not a directory, or a symlink.
+     """
+     dir_fd = os.open(root, _DIR_TRAVERSE_FLAGS)
+     try:
+-        for part in parts[:-1]:
++        for part in parts:
+             next_fd = os.open(part, _DIR_TRAVERSE_FLAGS | os.O_NOFOLLOW, dir_fd=dir_fd)
+             os.close(dir_fd)
+             dir_fd = next_fd
++    except BaseException:
++        os.close(dir_fd)
++        raise
++    return dir_fd
++
++
++def _open_beneath(root: Path, parts: tuple[str, ...]) -> int:
++    """
++    Open ``root/parts`` for reading without following a symlink below ``root``.
++
++    :param root: Resolved directory the walk starts from.
++    :param parts: Path components below ``root``; the last names the file.
++    :returns: A read-only descriptor for the file.
++    :raises OSError: If a component is missing, not a directory, or a symlink.
++    """
++    dir_fd = _open_folder_beneath(root, parts[:-1])
++    try:
+         # O_NONBLOCK keeps a FIFO planted at the leaf from hanging the open.
+         return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+     finally:
+diff --git a/tests/runner/test_space_tool_dispatch.py b/tests/runner/test_space_tool_dispatch.py
+index 8656897773adf61ed4d0e4cfdcb61d6abbef3c4a..c1879bc2d6715937a9ac5bc77a2801e33aaa2f38 100644
+--- a/tests/runner/test_space_tool_dispatch.py
++++ b/tests/runner/test_space_tool_dispatch.py
+@@ -132,10 +132,16 @@ async def _call(
+     tool: str,
+     call_id: str | None = None,
+     session: str = SESSION,
++    file_roots: tuple[Path, ...] = (),
+     **args,
+ ) -> dict:
+     output = await execute_space_tool(
+-        tool, json.dumps(args), server_client=client, conversation_id=session, call_id=call_id
++        tool,
++        json.dumps(args),
++        server_client=client,
++        conversation_id=session,
++        call_id=call_id,
++        file_roots=lambda: list(file_roots),
+     )
+     return json.loads(output)
+ 
+@@ -249,7 +255,10 @@ async def test_an_agent_builds_a_space_and_works_with_its_records_and_actions(
+     listed = await _call(
+         server, "sys_space_records", space_id=space_id, op="list", collection="cards"
+     )
+-    assert listed["items"] == [replaced]
++    record = listed["items"][0]
++    # A write answers with what the next one needs, not with the record it was given.
++    assert replaced == {"id": first["id"], "version": record["version"]}
++    assert record["value"] == {"title": "Shipped"}
+     fetched = await _call(
+         server,
+         "sys_space_records",
+@@ -258,7 +267,7 @@ async def test_an_agent_builds_a_space_and_works_with_its_records_and_actions(
+         collection="cards",
+         id=first["id"],
+     )
+-    assert fetched == {"record": replaced}
++    assert fetched == {"record": record}
+     missing = await _call(
+         server, "sys_space_records", space_id=space_id, op="get", collection="cards", id="nope"
+     )
+@@ -555,6 +564,416 @@ async def test_an_agent_changes_one_region_of_a_page_without_sending_it_again(
+     assert missed["error"]["details"] == {"edit": 1, "reason": "not_found"}
+ 
+ 
++async def _board(server: httpx.AsyncClient, collections: dict) -> str:
++    space_id = (await _call(server, "sys_space_create", name="Board"))["id"]
++    revision = await _call(
++        server,
++        "sys_space_revision_create",
++        space_id=space_id,
++        html="<main>Board</main>",
++        sdk_version=1,
++        capabilities=["data.read", "data.write"],
++        collections=collections,
++    )
++    await _call(
++        server,
++        "sys_space_publish",
++        space_id=space_id,
++        revision_id=revision["id"],
++        if_version=None,
++    )
++    return space_id
++
++
++@pytest.mark.asyncio
++async def test_a_page_goes_to_a_file_and_back_without_passing_through_the_agent(
++    server: httpx.AsyncClient, tmp_path: Path
++) -> None:
++    space_id = await _board(server, _CARDS)
++    work = tmp_path / "work"
++    work.mkdir()
++
++    async def revision(tool: str, roots: tuple[Path, ...] = (work,), **args) -> dict:
++        name = f"sys_space_revision_{tool}"
++        return await _call(server, name, file_roots=roots, space_id=space_id, **args)
++
++    page = work / "page.html"
++    page.write_text("an older and much longer copy of the page, to be replaced")
++    base = (await _call(server, "sys_space_get", space_id=space_id))["published_revision"]
++    page.chmod(0o666)
++    saved = await revision("get", save_html_to="page.html")
++    assert page.stat().st_mode & 0o777 == 0o666
++    assert "html" not in saved and saved["html_file"] == str(page.resolve())
++    assert page.read_text() == "<main>Board</main>"
++
++    page.write_text("<main>Bördé</main>")
++    made = await revision("create", base_revision_id=base, html_file=str(page))
++    stored = await revision("get", revision_id=made["id"])
++    assert stored["html"] == "<main>Bördé</main>" and stored["collections"] == _CARDS
++
++    both = await revision("create", base_revision_id=base, html="x", html_file="page.html")
++    assert "one of html, html_file and edits" in both["error"]
++    page.write_bytes(b"x" * (1024 * 1024 + 1))
++    large = await revision("create", base_revision_id=base, html_file="page.html")
++    assert "at most 1 MiB" in large["error"]
++    missing = await revision("create", base_revision_id=base, html_file="no.html")
++    assert "could not read no.html" in missing["error"]
++
++    # A hard link may lead out of the workspace: not read, and replaced rather than written to.
++    outside = tmp_path / "outside.html"
++    outside.write_text("private")
++    page.unlink()
++    page.hardlink_to(outside)
++    linked = await revision("create", base_revision_id=base, html_file="page.html")
++    assert "hard link" in linked["error"]
++    await revision("get", save_html_to="page.html")
++    assert (page.read_text(), outside.read_text()) == ("<main>Board</main>", "private")
++    assert [entry.name for entry in work.iterdir()] == ["page.html"]
++    unknown = await revision("get", roots=(), save_html_to="page.html")
++    assert "workspace is unknown" in unknown["error"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("path", ["../out.html", "link.html", "folder/out.html", "notes.txt"])
++async def test_a_page_file_stays_inside_the_workspace(
++    server: httpx.AsyncClient, tmp_path: Path, path: str
++) -> None:
++    space_id = await _board(server, _CARDS)
++    work = tmp_path / "work"
++    work.mkdir()
++    outside = tmp_path / "out.html"
++    outside.write_text("private")
++    (work / "notes.txt").write_text("private")
++    (work / "link.html").symlink_to(outside)
++    (work / "folder").symlink_to(tmp_path)
++    args = {"space_id": space_id, "file_roots": (work,)}
++
++    read = await _call(server, "sys_space_revision_create", html_file=path, sdk_version=1, **args)
++    written = await _call(server, "sys_space_revision_get", save_html_to=path, **args)
++
++    assert "error" in read and "error" in written
++    assert outside.read_text() == (work / "notes.txt").read_text() == "private"
++
++
++@pytest.mark.asyncio
++async def test_a_revision_adds_collections_and_warns_of_what_publishing_would_refuse_or_drop(
++    server: httpx.AsyncClient,
++) -> None:
++    space_id = await _board(server, {**_CARDS, "empty": {"type": "object"}})
++    await _call(
++        server,
++        "sys_space_records",
++        space_id=space_id,
++        op="create",
++        collection="cards",
++        value={"title": "Kept"},
++    )
++    base = (await _call(server, "sys_space_get", space_id=space_id))["published_revision"]
++
++    async def create(**args) -> dict:
++        return await _call(server, "sys_space_revision_create", space_id=space_id, **args)
++
++    added = await create(base_revision_id=base, add_collections={"notes": {"type": "object"}})
++    assert "warning" not in added
++    source = await _call(
++        server, "sys_space_revision_get", space_id=space_id, revision_id=added["id"]
++    )
++    assert set(source["collections"]) == {"cards", "empty", "notes"}
++
++    dropped = await create(base_revision_id=base, collections={"notes": {"type": "object"}})
++    assert "cards (has records)" in dropped["warning"] and "empty" not in dropped["warning"]
++
++    wider = {**source["collections"], "cards": {"type": "object"}}
++    changed = await create(base_revision_id=base, collections=wider)
++    assert "schema or scope of cards" in changed["warning"]
++    state = await _call(server, "sys_space_get", space_id=space_id)
++    refused = await _call(
++        server,
++        "sys_space_publish",
++        space_id=space_id,
++        revision_id=changed["id"],
++        if_version=state["version"],
++    )
++    assert "cannot change" in refused["error"]["message"]
++
++    taken = await create(base_revision_id=base, add_collections=_CARDS)
++    assert "already has cards" in taken["error"]
++    alone = await create(html="x", sdk_version=1, add_collections=_CARDS)
++    assert "needs base_revision_id" in alone["error"]
++    both = await create(base_revision_id=base, collections={}, add_collections=_CARDS)
++    assert "not both" in both["error"]
++
++
++@pytest.mark.asyncio
++async def test_the_publish_warning_never_hides_the_new_revision_and_says_what_it_cannot_see(
++    server: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    space_id = await _board(server, {**_CARDS, "flags": {"enum": [True]}})
++    base = (await _call(server, "sys_space_get", space_id=space_id))["published_revision"]
++
++    async def create(collections: dict) -> dict:
++        name = "sys_space_revision_create"
++        return await _call(
++            server, name, space_id=space_id, base_revision_id=base, collections=collections
++        )
++
++    # ``true`` and ``1`` are equal to Python, but not to the server.
++    changed = await create({**_CARDS, "flags": {"enum": [1]}})
++    assert "schema or scope of flags" in changed["warning"]
++
++    send = server.request
++    pages = [{"items": [], "next_cursor": "more"}, {"items": [{"id": "c1"}], "next_cursor": None}]
++
++    async def request(method: str, url: str, **options) -> httpx.Response:
++        body = options.get("json") or {}
++        if body.get("method") == "data.v1.list":
++            if body["params"]["collection"] == "flags":
++                return httpx.Response(403, json={"error": {"code": "PERMISSION_DENIED"}})
++            return httpx.Response(200, json={"result": pages.pop(0)})
++        response = await send(method, url, **options)
++        if method == "GET" and "/revisions/" in url:
++            # A server from before scopes.
++            older = {k: v for k, v in response.json().items() if k != "collection_scopes"}
++            return httpx.Response(200, json=older)
++        return response
++
++    monkeypatch.setattr(server, "request", request)
++    dropped = await create({})
++    assert dropped["id"] and "cards (has records), flags (may have records)" in dropped["warning"]
++    assert "warning" not in await create({**_CARDS, "flags": {"enum": [True]}})
++    for odd in ("<html>sign in</html>", {"items": None, "next_cursor": None}):
++        pages.append(odd)
++        assert "cards (may have records)" in (await create({}))["warning"]
++
++    # A sign-in page instead of the space, once the revision is saved.
++    asked = []
++
++    async def signed_out(method: str, url: str, **options) -> httpx.Response:
++        if method == "GET" and url.endswith(space_id):
++            asked.append(url)
++            if len(asked) > 1:
++                return httpx.Response(200, text="<html>sign in</html>")
++        return await request(method, url, **options)
++
++    monkeypatch.setattr(server, "request", signed_out)
++    kept = await create({})
++    assert kept["id"] and "cards (may have records)" in kept["warning"]
++
++
++_NOTES = {"notes": {"type": "object", "properties": {"state": {"enum": ["sent", "done"]}}}}
++
++
++@pytest.mark.asyncio
++async def test_change_sets_named_fields_and_keeps_what_others_wrote_meanwhile(
++    server: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    space_id = await _board(server, _NOTES)
++    notes = {"space_id": space_id, "collection": "notes"}
++
++    async def records(op: str, **args) -> dict:
++        return await _call(server, "sys_space_records", op=op, **notes, **args)
++
++    async def value() -> dict:
++        return (await records("get", id="n7"))["record"]["value"]
++
++    first = await records("create", id="N7", value={"state": "sent", "text": "long", "old": 1})
++    assert first["id"] == "n7"
++    changed = await records("change", id="N7", set={"state": "done"}, unset=["old"])
++    assert set(changed) == {"id", "version"} and changed["version"] != first["version"]
++    assert await value() == {"state": "done", "text": "long"}
++    stale = await records("change", id="n7", set={"text": "x"}, if_version=first["version"])
++    assert stale["error"]["code"] == "CONFLICT"
++    refused = await records("change", id="n7", set={"state": "lost"})
++    assert refused["error"]["code"] == "INVALID_ARGUMENT"
++    gone = await records("change", id="nope", set={"state": "done"})
++    assert gone["error"]["code"] == "NOT_FOUND"
++    assert "set or unset" in (await records("change", id="n7"))["error"]
++    both = await records("change", id="n7", set={"text": "x"}, unset=["text"])
++    assert "both set and unset" in both["error"]
++
++    # Another writer gets in between the read and the write.
++    send = server.request
++    meanwhile = [{"state": "sent", "text": "theirs"}]
++
++    async def request(method: str, url: str, **options) -> httpx.Response:
++        body = options.get("json") or {}
++        if meanwhile and body.get("method") == "data.v1.replace":
++            theirs = {**body, "request_id": "theirs"}
++            theirs["params"] = {
++                **body["params"],
++                "value": meanwhile.pop(),
++                "operation_id": "theirs",
++            }
++            assert (await send(method, url, json=theirs)).status_code == 200
++        return await send(method, url, **options)
++
++    monkeypatch.setattr(server, "request", request)
++    await records("change", id="n7", set={"mine": True})
++    assert await value() == {"state": "sent", "text": "theirs", "mine": True}
++
++
++@pytest.mark.asyncio
++async def test_a_repeated_or_outdated_change_never_undoes_what_others_wrote(
++    server: httpx.AsyncClient,
++) -> None:
++    space_id = await _board(server, {"notes": {"type": "object"}})
++
++    async def records(op: str, **args) -> dict:
++        return await _call(
++            server,
++            "sys_space_records",
++            op=op,
++            space_id=space_id,
++            collection="notes",
++            id="n7",
++            **args,
++        )
++
++    async def state() -> str:
++        return (await records("get"))["record"]["value"]["state"]
++
++    await records("create", value={"state": "new"})
++    done = {"set": {"state": "done"}, "operation_id": "k"}
++    first = await records("change", **done)
++    assert await records("change", **done) == first
++    # Its answer got lost, someone reopened it, and the call comes again.
++    await records("change", set={"state": "reopened"})
++    again = await records("change", **done)
++    assert again["error"]["details"]["reason"] == "operation_reuse"
++    assert "already used for a change" in again["error"]["message"]
++    assert await state() == "reopened"
++
++    # Also when the first call had nothing to change.
++    same = {"set": {"state": "reopened"}, "operation_id": "same"}
++    assert "error" not in await records("change", **same)
++    await records("change", set={"state": "new"})
++    assert (await records("change", **same))["error"]["code"] == "CONFLICT"
++    other = await records("change", set={"state": "lost"}, operation_id="same")
++    assert "or another" in other["error"]["message"]
++    assert await state() == "new"
++
++    # Two sessions claim it as they read it, under the same operation ID: one gets it, and may
++    # repeat its call.
++    read = (await records("get"))["record"]["version"]
++    claim = {"set": {"state": "taken"}, "if_version": read}
++    mine = await records("change", operation_id="mine", **claim)
++    theirs = await records("change", operation_id="mine", session=OTHER_SESSION, **claim)
++    assert theirs["error"]["code"] == "CONFLICT"
++    assert await records("change", operation_id="mine", **claim) == mine
++    # It was taken already: still only one of two gets it.
++    claim["if_version"] = mine["version"]
++    assert "error" not in await records("change", operation_id="next", **claim)
++    late = await records("change", operation_id="next", session=OTHER_SESSION, **claim)
++    assert late["error"]["code"] == "CONFLICT"
++    bad = await records("change", set={"state": "taken"}, if_version="invalid")
++    assert bad["error"]["code"] == "INVALID_ARGUMENT"
++
++
++@pytest.mark.asyncio
++async def test_a_filtered_list_reads_full_pages_and_compares_as_json(
++    server: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    space_id = await _board(server, {"notes": {}})
++    notes = {"space_id": space_id, "collection": "notes"}
++    for number in range(9):
++        value = {"at": number, "odd": bool(number % 2), "one": 1.0 if number == 7 else None}
++        await _call(
++            server, "sys_space_records", op="create", id=f"n{number}", value=value, **notes
++        )
++    await _call(server, "sys_space_records", op="create", id="list", value=[1, 2], **notes)
++    reads = []
++    send = server.request
++
++    async def request(method: str, url: str, **options) -> httpx.Response:
++        if (options.get("json") or {}).get("method") == "data.v1.list":
++            reads.append(options["json"]["params"])
++        return await send(method, url, **options)
++
++    monkeypatch.setattr(server, "request", request)
++
++    async def found(**args) -> tuple[list[str], str | None]:
++        page = await _call(server, "sys_space_records", op="list", **notes, **args)
++        return [item["id"] for item in page["items"]], page["next_cursor"]
++
++    assert await found(where={"at": 8}, limit=1) == (["n8"], None)
++    assert len(reads) == 1
++    seen, cursor = [], {}
++    while True:
++        ids, after = await found(where={"odd": True}, limit=3, **cursor)
++        seen.append(ids)
++        if after is None:
++            break
++        cursor = {"cursor": after}
++    assert seen == [["n1", "n3", "n5"], ["n7"]]
++
++    assert (await found(where={"one": 1}))[0] == ["n7"]
++    assert (await found(where={"odd": 1}))[0] == []
++    assert (await found(where={"missing": None}))[0] == []
++    bad = await _call(server, "sys_space_records", op="list", where={"at": 1}, limit=0, **notes)
++    assert "limit must be" in bad["error"]
++
++    # Others keep making earlier records match: it still gets on, and never reports a false end.
++    moving = {"lists": 0}
++
++    async def busy(method: str, url: str, **options) -> httpx.Response:
++        body = options.get("json") or {}
++        if body.get("method") != "data.v1.list":
++            return await send(method, url, **options)
++        moving["lists"] += 1
++        first = max(30 - moving["lists"], 0)
++        items = [
++            {"id": f"r{at}", "value": {"hit": at >= first}, "version": "v"} for at in range(32)
++        ]
++        items = items[: body["params"]["limit"]]
++        after = None if len(items) == 32 else f"after-{len(items)}"
++        return httpx.Response(200, json={"result": {"items": items, "next_cursor": after}})
++
++    monkeypatch.setattr(server, "request", busy)
++    ids, after = await found(where={"hit": True}, limit=1)
++    assert moving["lists"] == 20 and after is not None and len(ids) <= 1
++    monkeypatch.setattr(server, "request", request)
++    whole = await _call(server, "sys_space_records", op="get", id="list", fields=[], **notes)
++    assert set(whole["record"]) == {"id", "version"}
++
++
++@pytest.mark.asyncio
++async def test_a_list_returns_only_the_records_and_fields_asked_for(
++    server: httpx.AsyncClient,
++) -> None:
++    space_id = await _board(server, _NOTES)
++    notes = {"space_id": space_id, "collection": "notes"}
++    for number in range(7):
++        state = "sent" if number % 3 == 0 else "done"
++        value = {"state": state, "text": "long", "count": number}
++        await _call(
++            server, "sys_space_records", op="create", id=f"n{number}", value=value, **notes
++        )
++
++    async def listed(**args) -> dict:
++        return await _call(server, "sys_space_records", op="list", **notes, **args)
++
++    page = await listed(where={"state": "sent"}, fields=["count", "absent"])
++    assert [(item["id"], item["value"]) for item in page["items"]] == [
++        ("n0", {"count": 0}),
++        ("n3", {"count": 3}),
++        ("n6", {"count": 6}),
++    ]
++    assert set(page["items"][0]) == {"id", "value", "version"} and page["next_cursor"] is None
++    # Matches past the first page are found, and the cursor goes on right after the last one.
++    two = await listed(where={"state": "sent"}, limit=2)
++    assert [item["id"] for item in two["items"]] == ["n0", "n3"]
++    rest = await listed(where={"state": "sent"}, limit=2, cursor=two["next_cursor"])
++    assert [item["id"] for item in rest["items"]] == ["n6"]
++    assert (await listed(where={"count": True}))["items"] == []
++    one = await _call(server, "sys_space_records", op="get", id="N3", fields=["state"], **notes)
++    assert one["record"]["value"] == {"state": "sent"}
++
++    wrong = await _call(server, "sys_space_records", op="get", id="n3", where={}, **notes)
++    assert "where is only for list" in wrong["error"]
++    bad_id = await _call(server, "sys_space_records", op="create", id="a.b", value={}, **notes)
++    assert "lowercase letters, digits" in bad_id["error"]["message"]
++
++
+ async def _create_card(
+     client: httpx.AsyncClient,
+     space_id: str,
+diff --git a/tests/server/test_factory_lead_home_space_set.py b/tests/server/test_factory_lead_home_space_set.py
+index 7e57851d6aca1f214196d2224764ddb21f78e539..008d70ce05b7df6483969ce7cee442f7e36567c5 100644
+--- a/tests/server/test_factory_lead_home_space_set.py
++++ b/tests/server/test_factory_lead_home_space_set.py
+@@ -405,7 +405,7 @@ async def test_project_roles_build_and_maintain_home_with_editor_and_manager_sha
+             collection="cards",
+             value={"title": f"Update {index}"},
+         )
+-        assert record["value"]["title"] == f"Update {index}"
++        assert record["version"]
+         updated = await space_tool(
+             session,
+             "sys_space_records",
+@@ -416,7 +416,7 @@ async def test_project_roles_build_and_maintain_home_with_editor_and_manager_sha
+             if_version=record["version"],
+             value={"title": f"Maintained {index}"},
+         )
+-        assert updated["value"]["title"] == f"Maintained {index}"
++        assert updated["version"] != record["version"]
+         for suffix in ("", "/content"):
+             response = await client.get(f"/v1/spaces/{space['id']}{suffix}", headers=session)
+             assert response.status_code == 200, response.text
+diff --git a/tests/spaces/test_space_skill.py b/tests/spaces/test_space_skill.py
+index 9804ff6fd9000eaa517dd0fd8942b23754b61b72..b285a0cd2c560990e902d4d9dfad6ebd2b8fd838 100644
+--- a/tests/spaces/test_space_skill.py
++++ b/tests/spaces/test_space_skill.py
+@@ -76,6 +76,7 @@ def test_every_reference_the_skill_names_exists() -> None:
+     named = set(re.findall(r"references/[A-Za-z0-9_.-]+", SKILL.read_text()))
+     assert named == {
+         "references/sdk.md",
++        "references/records.md",
+         "references/revisions.md",
+         "references/design.md",
+         "references/example-page.html",
