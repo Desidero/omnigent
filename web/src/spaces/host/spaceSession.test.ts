@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { useShowSpaceInSession } from "@/spaces/ui/spaceQueries";
 import { setSpaceSession } from "@/spaces/api/spaceApi";
-import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { resetSpaceComposerDock, useSpaceComposerDock } from "@/lib/spaceComposerDock";
 import { landingDrafts } from "@/shell/landingDrafts";
 import type { LandingDraft } from "@/shell/NewChatDialog";
@@ -16,6 +16,8 @@ import {
   acknowledgeStartedSpaceInput,
   recordSpaceDeliveries,
   adoptStartedSpaceSession,
+  keepUnrecordedDeliveries,
+  type AskSendAccess,
   forgetSpaceSessionStarts,
   knownSpaceSession,
   openSpaceAtKnownSession,
@@ -28,6 +30,7 @@ import {
   openSpaceSession,
   quoteInSpaceSession,
   requestSpaceAction,
+  requestSpaceActionEach,
   spaceActionMessage,
   spaceSelectionQuote,
   mayHaveBeenDelivered,
@@ -35,7 +38,9 @@ import {
 
 // The message posted to the session, the side panel and composer requests, and the requests to
 // the space routes are the observables, so only those transports are replaced.
-const sendUserMessage = vi.fn((_sessionId: string, _text: string) => Promise.resolve({}));
+const sendUserMessage = vi.fn((_sessionId: string, _text: string, _options?: unknown) =>
+  Promise.resolve({}),
+);
 const queueSpaceComposerQuote = vi.fn(
   (_sessionId: string, _kind: string, _text: string, _destination?: string) => {},
 );
@@ -49,7 +54,10 @@ let fillsScreen = false;
 const requestSpaceCreateSessionMenu = vi.fn((_review?: unknown) => {});
 vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionsApiModule>()),
-  sendUserMessage: (sessionId: string, text: string) => sendUserMessage(sessionId, text),
+  sendUserMessage: (sessionId: string, text: string, _model?: unknown, options?: unknown) =>
+    options === undefined
+      ? sendUserMessage(sessionId, text)
+      : sendUserMessage(sessionId, text, options),
 }));
 vi.mock("@/lib/spaceComposerQuotes", () => ({
   queueSpaceComposerQuote: (...args: [string, string, string, string?]) =>
@@ -1391,6 +1399,639 @@ describe("space session", () => {
         reveal: false,
       }),
     ).toBe("sent");
+  });
+
+  describe("one request for several named sessions", () => {
+    interface Entry {
+      id: string;
+      key: string;
+      target: string | null;
+      takenBy: string;
+      params: unknown;
+      version: number;
+      delivered: string | null;
+      sending: { to: string; attempt: string; shared: boolean } | null;
+      reason?: string;
+    }
+    // What the server knows: the sessions, the Allows, and one ledger entry per key.
+    let known: Record<string, { available: boolean; allowed: boolean }>;
+    let registered: string | null;
+    let ledger: Entry[];
+    let asked: string[];
+    let allowPosts: unknown[];
+    let allowStatus: number;
+    let checkStatus: number;
+    let onQueue: () => void;
+    let onStart: () => void;
+    let whileStarting: Promise<void> | null;
+    let recordsFail: boolean;
+    let queueRefusal: { code: string; status: number } | null;
+
+    beforeEach(() => {
+      known = {
+        s_one: { available: true, allowed: true },
+        s_two: { available: true, allowed: true },
+      };
+      registered = "s_main";
+      ledger = [];
+      asked = [];
+      allowPosts = [];
+      allowStatus = 200;
+      checkStatus = 200;
+      onQueue = () => {};
+      onStart = () => {};
+      whileStarting = null;
+      recordsFail = false;
+      queueRefusal = null;
+      const body = (request: unknown) =>
+        (request as RecordedRequest).json() as Promise<Record<string, unknown>>;
+      const idIn = (request: unknown) => (request as RecordedRequest).path.split("/").at(-2);
+      const shown = (entry: Entry) => ({
+        id: entry.id,
+        version: `v${entry.version}`,
+        sent_to: entry.delivered ?? entry.sending?.to ?? null,
+        value: {
+          action: "answered",
+          params: entry.params,
+          state: "queued",
+          ...(entry.target === null
+            ? {}
+            : {
+                target_session_id: entry.target,
+                taken_by: entry.takenBy,
+                target_reason: entry.reason,
+              }),
+        },
+      });
+      server.use(
+        rest.get(`${API}/app-1/action-sessions`, (req, res, ctx) => {
+          asked.push((req as RecordedRequest).path);
+          return res(
+            ctx.status(checkStatus),
+            ctx.json({
+              items: Object.entries(known)
+                .filter(([id]) => (req as RecordedRequest).path.includes(id))
+                .map(([id, state]) => ({ session_id: id, title: id, ...state })),
+            }),
+          );
+        }),
+        rest.post(`${API}/app-1/action-sessions`, async (req, res, ctx) => {
+          const post = await body(req);
+          allowPosts.push(post);
+          if (allowStatus === 200) {
+            for (const id of post.session_ids as string[]) known[id].allowed = true;
+          }
+          return res(ctx.status(allowStatus), ctx.json({ items: [] }));
+        }),
+        rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+          res(ctx.json({ session_id: registered, version: "v" })),
+        ),
+        rest.post(`${API}/app-1/actions`, async (req, res, ctx) => {
+          const request = await body(req);
+          const target = (request.target_session_id as string | undefined) ?? null;
+          if (queueRefusal !== null && request.taken_by === "session") {
+            onQueue();
+            const { status, code } = queueRefusal;
+            return res(ctx.status(status), ctx.json({ error: { code, message: "No" } }));
+          }
+          let entry = ledger.find(({ key }) => key === request.operation_id);
+          if (entry === undefined) {
+            entry = {
+              id: `act-${ledger.length + 1}`,
+              key: String(request.operation_id),
+              target,
+              takenBy: String(request.taken_by),
+              params: request.params,
+              version: 1,
+              delivered: null,
+              sending: null,
+            };
+            ledger.push(entry);
+          }
+          onQueue();
+          const delivered = entry.delivered !== null;
+          return res(ctx.status(201), ctx.json({ ...shown(entry), delivered }));
+        }),
+        rest.post(`${API}/app-1/actions/:id/sending`, async (req, res, ctx) => {
+          const entry = ledger.find(({ id }) => id === idIn(req)) as Entry;
+          const { session_id: to, attempt, refused } = await body(req);
+          if (refused !== true) onStart();
+          const { sending } = entry;
+          const conflict = () =>
+            res(ctx.status(409), ctx.json({ error: { code: "CONFLICT", message: "Has it" } }));
+          if (refused === true) {
+            if (sending?.shared || sending?.attempt !== attempt) return conflict();
+            entry.sending = null;
+            entry.version += 1;
+            return res(ctx.json(shown(entry)));
+          }
+          const expected = entry.takenBy === "session" ? entry.target : registered;
+          if (entry.delivered !== null || to !== (sending?.to ?? expected)) return conflict();
+          const { available, allowed } = known[String(to)] ?? {};
+          if (entry.takenBy === "session" && !(available && allowed)) {
+            const error = { code: "PERMISSION_DENIED", message: "Not allowed" };
+            return res(ctx.status(403), ctx.json({ error }));
+          }
+          const shared = sending !== null && (sending.shared || sending.attempt !== attempt);
+          entry.sending = { to: String(to), attempt: String(attempt), shared };
+          if (sending?.attempt !== attempt) entry.version += 1;
+          await whileStarting;
+          return res(ctx.json(shown(entry)));
+        }),
+        rest.post(`${API}/app-1/actions/:id/hand-over`, async (req, res, ctx) => {
+          const entry = ledger.find(({ id }) => id === idIn(req)) as Entry;
+          const { attempt, reason } = await body(req);
+          const { sending } = entry;
+          if (sending !== null && (sending.shared || sending.attempt !== attempt)) {
+            const error = { code: "CONFLICT", message: "May have it" };
+            return res(ctx.status(409), ctx.json({ error }));
+          }
+          Object.assign(entry, { takenBy: "space_session", reason, sending: null });
+          entry.version += 1;
+          return res(ctx.json(shown(entry)));
+        }),
+        rest.post(`${API}/app-1/actions/:id/delivery`, async (req, res, ctx) => {
+          const entry = ledger.find(({ id }) => id === idIn(req)) as Entry;
+          if (recordsFail)
+            return res(ctx.status(503), ctx.json({ error: { code: "UNAVAILABLE" } }));
+          entry.delivered = String((await body(req)).session_id);
+          return res(ctx.json({ items: [] }));
+        }),
+      );
+      sendUserMessage.mockImplementation(() => Promise.resolve({}));
+    });
+    afterEach(() => void sendUserMessage.mockImplementation(() => Promise.resolve({})));
+
+    const EACH = {
+      action: "answered",
+      requests: [
+        { sessionId: "s_one", params: { record: "n1" }, operationId: "k1" },
+        { sessionId: "s_two", params: { record: "n2" }, operationId: "k2" },
+      ],
+    };
+    const notAsked: AskSendAccess = async () => {
+      throw new Error("not asked");
+    };
+    const sendEach = (allow: AskSendAccess = notAsked, signal?: AbortSignal) =>
+      requestSpaceActionEach(EDITOR, EACH, navigate, { revisionId: "rev-1", allow, signal });
+    const messagesTo = (sessionId: string) =>
+      sendUserMessage.mock.calls.filter(([to]) => to === sessionId).map(([, text]) => text);
+    const failFor = (sessionId: string, answer: () => Promise<object>) =>
+      sendUserMessage.mockImplementation((to: string) =>
+        to === sessionId ? answer() : Promise.resolve({}),
+      );
+    const receivers = (outcomes: { delivery: string; deliveredTo: string | null }[]) =>
+      outcomes.map(({ delivery, deliveredTo }) => `${delivery} ${deliveredTo}`);
+
+    it("sends each session only its own request, and records who got it", async () => {
+      const outcomes = await sendEach();
+
+      expect(outcomes).toEqual(
+        ["s_one", "s_two"].map((sessionId, index) => ({
+          sessionId,
+          actionId: `act-${index + 1}`,
+          delivery: "sent",
+          deliveredTo: "session",
+          error: null,
+        })),
+      );
+      expect(messagesTo("s_one")).toEqual([
+        'Space action\n{"space_id":"app-1","space":"Team board","action_id":"act-1","version":"v2","action":"answered","params":{"record":"n1"}}',
+      ]);
+      expect(messagesTo("s_two")).toHaveLength(1);
+      expect(messagesTo("s_two")[0]).toContain('"record":"n2"');
+      expect(messagesTo("s_main")).toEqual([]);
+      expect(ledger.map(({ delivered }) => delivered)).toEqual(["s_one", "s_two"]);
+      expect(navigate).not.toHaveBeenCalled();
+      // The page's own version is what an Allow has to cover.
+      expect(asked.every((path) => path.endsWith("&revision_id=rev-1"))).toBe(true);
+    });
+
+    it("asks about the sessions it may not send to yet, naming the others, and keeps Allow", async () => {
+      known.s_two.allowed = false;
+      const allow = vi.fn<AskSendAccess>(async () => true);
+
+      const outcomes = await sendEach(allow);
+
+      expect(allow).toHaveBeenCalledTimes(1);
+      const [askedAbout, others] = allow.mock.calls[0];
+      expect(askedAbout.map(({ id }) => id)).toEqual(["s_two"]);
+      expect(others.map(({ id }) => id)).toEqual(["s_one"]);
+      expect(allowPosts).toEqual([{ session_ids: ["s_two"], revision_id: "rev-1" }]);
+      expect(receivers(outcomes)).toEqual(["sent session", "sent session"]);
+    });
+
+    it.each([
+      ["the viewer doesn't allow it", false, 200],
+      ["the Allow couldn't be recorded", true, 409],
+    ])("hands a request to the space session when %s", async (_case, answer, status) => {
+      known.s_two.allowed = false;
+      allowStatus = status;
+
+      const outcomes = await sendEach(async () => answer);
+
+      expect(receivers(outcomes)).toEqual(["sent session", "sent space_session"]);
+      expect(messagesTo("s_two")).toEqual([]);
+      expect(messagesTo("s_main")).toHaveLength(1);
+      expect(messagesTo("s_main")[0]).toContain(
+        '"target_session_id":"s_two","target_reason":"not_allowed","action_id":"act-2"',
+      );
+    });
+
+    it("leaves a request with the space session when it is tried again after Allow", async () => {
+      known.s_two.allowed = false;
+      await sendEach(async () => false);
+      sendUserMessage.mockClear();
+
+      const outcomes = await sendEach(async () => true);
+
+      expect(outcomes[1]).toMatchObject({ actionId: "act-2", deliveredTo: "space_session" });
+      expect(ledger).toHaveLength(2);
+      expect(sendUserMessage).not.toHaveBeenCalled();
+    });
+
+    it("leaves a request with its session when it is tried again after the Allow is gone", async () => {
+      await sendEach();
+      sendUserMessage.mockClear();
+      known.s_two.allowed = false;
+
+      const outcomes = await sendEach(async () => false);
+
+      expect(receivers(outcomes)).toEqual(["sent session", "sent session"]);
+      expect(ledger).toHaveLength(2);
+      expect(sendUserMessage).not.toHaveBeenCalled();
+    });
+
+    it("hands everything to the space session on a server that can't name sessions", async () => {
+      checkStatus = 404;
+      const outcomes = await sendEach();
+      expect(receivers(outcomes)).toEqual(["sent space_session", "sent space_session"]);
+      expect(ledger.map(({ target }) => target)).toEqual([null, null]);
+      expect(messagesTo("s_main")).toHaveLength(2);
+    });
+
+    it("sends nothing when it can't find out which sessions are allowed", async () => {
+      checkStatus = 503;
+      await expect(sendEach()).rejects.toMatchObject({ code: "UNAVAILABLE", notSent: true });
+      expect(ledger).toEqual([]);
+      expect(sendUserMessage).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [
+        "its machine is offline",
+        "unreachable",
+        () => Promise.reject(Object.assign(new Error("x"), { status: 503, code: "host_offline" })),
+      ],
+      [
+        "it is gone",
+        "unreachable",
+        () => Promise.reject(Object.assign(new Error("x"), { status: 404 })),
+      ],
+      [
+        "its machine refuses to start it",
+        "unreachable",
+        () => Promise.resolve({ queued: true, rejected: true }),
+      ],
+      ["a policy there refuses it", "refused", () => Promise.resolve({ denied: true })],
+    ])("hands a request to the space session when %s", async (_case, reason, answer) => {
+      failFor("s_two", answer);
+
+      const outcomes = await sendEach();
+
+      expect(outcomes[1]).toMatchObject({
+        actionId: "act-2",
+        delivery: "sent",
+        deliveredTo: "space_session",
+      });
+      // The same entry, with the version it has once it was handed over and is being sent.
+      expect(messagesTo("s_main")).toHaveLength(1);
+      expect(messagesTo("s_main")[0]).toContain(
+        `"target_session_id":"s_two","target_reason":"${reason}","action_id":"act-2","version":"v4"`,
+      );
+      expect(ledger[1]).toMatchObject({ takenBy: "space_session", delivered: "s_main" });
+      expect(sendUserMessage.mock.calls.find(([to]) => to === "s_two")?.[2]).toEqual({
+        holdWhenHostOffline: true,
+      });
+
+      // Reachable again, a retry still says who has it.
+      sendUserMessage.mockClear();
+      failFor("s_two", () => Promise.resolve({}));
+      expect((await sendEach())[1].deliveredTo).toBe("space_session");
+      expect(sendUserMessage).not.toHaveBeenCalled();
+    });
+
+    it("sends a request that may have arrived nowhere else, also when it is tried again", async () => {
+      failFor("s_one", () => Promise.reject(new TypeError("network")));
+      const [first, second] = await sendEach();
+      expect(first).toMatchObject({
+        actionId: "act-1",
+        delivery: "failed",
+        deliveredTo: null,
+        error: { code: "UNAVAILABLE", mayHaveArrived: true },
+      });
+      expect(second.delivery).toBe("sent");
+
+      // Refused this time, which says nothing about the first.
+      failFor("s_one", () => Promise.reject(Object.assign(new Error("x"), { status: 404 })));
+      expect((await sendEach())[0]).toMatchObject({
+        delivery: "failed",
+        error: { mayHaveArrived: true },
+      });
+      known.s_one.allowed = false;
+      expect((await sendEach(async () => false))[0].delivery).toBe("failed");
+      expect(messagesTo("s_main")).toEqual([]);
+      expect(ledger[0].takenBy).toBe("session");
+    });
+
+    it("doesn't send to a session that may no longer get it once everything is queued", async () => {
+      onQueue = () => {
+        known.s_one.available = false;
+      };
+      const outcomes = await sendEach();
+      expect(receivers(outcomes)).toEqual(["sent space_session", "sent session"]);
+      expect(messagesTo("s_one")).toEqual([]);
+      expect(messagesTo("s_main")[0]).toContain('"target_reason":"not_allowed"');
+    });
+
+    it("posts one message when the same request is made twice at once", async () => {
+      await Promise.all([sendEach(), sendEach()]);
+      expect(messagesTo("s_one")).toHaveLength(1);
+      expect(messagesTo("s_two")).toHaveLength(1);
+    });
+
+    it("sends the space session its own request as its own, without asking", async () => {
+      registered = "s_two";
+      known.s_two.allowed = false;
+      const outcomes = await sendEach();
+      expect(receivers(outcomes)).toEqual(["sent session", "sent session"]);
+      expect(messagesTo("s_two")).toHaveLength(1);
+      expect(messagesTo("s_two")[0]).not.toContain("target_session_id");
+    });
+
+    it("reports a key used for another request instead of sending it", async () => {
+      server.use(
+        rest.post(`${API}/app-1/actions`, (_req, res, ctx) =>
+          res(ctx.status(409), ctx.json({ error: { code: "CONFLICT", message: "Used" } })),
+        ),
+      );
+      const outcomes = await sendEach();
+      expect(outcomes[0]).toMatchObject({
+        delivery: "failed",
+        error: { code: "CONFLICT", mayHaveArrived: true },
+      });
+      expect(sendUserMessage).not.toHaveBeenCalled();
+    });
+
+    it.each(["while the viewer is asked", "while it is queued"])(
+      "sends nothing once the space cancelled the call %s",
+      async (when) => {
+        const controller = new AbortController();
+        const cancelNow = () => controller.abort();
+        if (when === "while it is queued") onQueue = cancelNow;
+        else known.s_two.allowed = false;
+        const asking = async () => {
+          cancelNow();
+          return false;
+        };
+        await expect(sendEach(asking, controller.signal)).rejects.toMatchObject({
+          code: "CANCELLED",
+        });
+        expect(ledger).toHaveLength(when === "while it is queued" ? 1 : 0);
+        expect(sendUserMessage).not.toHaveBeenCalled();
+      },
+    );
+
+    it("hands over a request that an earlier call queued but never began to send", async () => {
+      const controller = new AbortController();
+      onQueue = () => controller.abort();
+      await expect(sendEach(notAsked, controller.signal)).rejects.toMatchObject({
+        code: "CANCELLED",
+      });
+      onQueue = () => {};
+      failFor("s_one", () => Promise.reject(Object.assign(new Error("x"), { status: 404 })));
+
+      const outcomes = await sendEach();
+
+      expect(outcomes[0]).toMatchObject({ actionId: "act-1", deliveredTo: "space_session" });
+      expect(messagesTo("s_main")[0]).toContain('"target_reason":"unreachable"');
+    });
+
+    it("doesn't hand over a request that another tab may have sent", async () => {
+      onStart = () => {
+        ledger[0].sending ??= { to: "s_one", attempt: "other-tab", shared: false };
+      };
+      failFor("s_one", () => Promise.reject(Object.assign(new Error("x"), { status: 404 })));
+      const [first] = await sendEach();
+      expect(first).toMatchObject({ delivery: "failed", error: { mayHaveArrived: true } });
+      expect(messagesTo("s_main")).toEqual([]);
+      expect(ledger[0].takenBy).toBe("session");
+    });
+
+    it("tries a request the space session may have only there, whichever is registered", async () => {
+      known.s_one.allowed = false;
+      failFor("s_main", () => Promise.reject(new TypeError("network")));
+      expect((await sendEach(async () => false))[0]).toMatchObject({
+        delivery: "failed",
+        error: { mayHaveArrived: true },
+      });
+      registered = "s_one";
+      sendUserMessage.mockClear();
+      sendUserMessage.mockImplementation(() => Promise.resolve({}));
+
+      const outcomes = await sendEach(async () => false);
+
+      // s_one is the space session now, but it isn't the one that has it.
+      expect(outcomes[0]).toMatchObject({ delivery: "sent", deliveredTo: "space_session" });
+      expect(messagesTo("s_main")).toHaveLength(1);
+      expect(messagesTo("s_one")).toEqual([]);
+      expect((await sendEach(async () => false))[0].deliveredTo).toBe("space_session");
+      expect(messagesTo("s_main")).toHaveLength(1);
+    });
+
+    it("doesn't count a message to a space session that couldn't start as sent", async () => {
+      known.s_two.allowed = false;
+      failFor("s_main", () => Promise.resolve({ queued: true, rejected: true }));
+      expect((await sendEach(async () => false))[1]).toMatchObject({
+        delivery: "failed",
+        error: { mayHaveArrived: false },
+      });
+      expect(ledger[1]).toMatchObject({ delivered: null, sending: null });
+
+      // Known not to have it, so the one registered next gets it.
+      registered = "s_next";
+      sendUserMessage.mockImplementation(() => Promise.resolve({}));
+      expect((await sendEach(async () => false))[1].delivery).toBe("sent");
+      expect(messagesTo("s_next")).toHaveLength(1);
+    });
+
+    it("posts one message to the space session when a call is made twice at once", async () => {
+      known.s_two.allowed = false;
+      const no = async () => false;
+      await Promise.all([sendEach(no), sendEach(no)]);
+      expect(messagesTo("s_main")).toHaveLength(1);
+    });
+
+    it("keeps why a request was handed over for a later try", async () => {
+      sendUserMessage.mockImplementation((to: string) =>
+        to === "s_one"
+          ? Promise.resolve({})
+          : Promise.reject(Object.assign(new Error("x"), { status: 503, code: "host_offline" })),
+      );
+      expect((await sendEach())[1]).toMatchObject({
+        delivery: "failed",
+        error: { mayHaveArrived: false },
+      });
+      sendUserMessage.mockClear();
+      sendUserMessage.mockImplementation(() => Promise.resolve({}));
+      await sendEach();
+      expect(messagesTo("s_main")[0]).toContain('"target_reason":"unreachable"');
+    });
+
+    it.each([
+      ["RESOURCE_EXHAUSTED", 413],
+      ["PERMISSION_DENIED", 403],
+    ])("gives the space session what a session's queue refuses with %s", async (code, status) => {
+      queueRefusal = { code, status };
+      expect(receivers(await sendEach())).toEqual(["sent space_session", "sent space_session"]);
+      expect(ledger.map(({ takenBy }) => takenBy)).toEqual(["space_session", "space_session"]);
+    });
+
+    it("queues nothing for the space session once the call was cancelled", async () => {
+      const controller = new AbortController();
+      queueRefusal = { code: "PERMISSION_DENIED", status: 403 };
+      onQueue = () => controller.abort();
+      await expect(sendEach(notAsked, controller.signal)).rejects.toMatchObject({
+        code: "CANCELLED",
+      });
+      expect(ledger).toEqual([]);
+    });
+
+    it("still sends to an existing space session for a viewer who left the space", async () => {
+      known.s_two.allowed = false;
+      const outcomes = await requestSpaceActionEach(EDITOR, EACH, navigate, {
+        revisionId: "rev-1",
+        allow: async () => false,
+        whileShown: AbortSignal.abort(),
+      });
+      expect(receivers(outcomes)).toEqual(["sent session", "sent space_session"]);
+    });
+
+    it("keeps calls in turn when one that waits is cancelled", async () => {
+      let release = () => {};
+      whileStarting = new Promise((resolve) => {
+        release = resolve;
+      });
+      const started = new Promise<void>((resolve) => {
+        onStart = resolve;
+      });
+      const first = sendEach();
+      await started;
+      const waiting = new AbortController();
+      const second = sendEach(notAsked, waiting.signal);
+      const cancelled = expect(second).rejects.toMatchObject({ code: "CANCELLED" });
+      await waitFor(() => expect(asked).toHaveLength(2));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      waiting.abort();
+      await cancelled;
+      // Offline for the third call, had it not waited for the first.
+      failFor("s_one", () => Promise.reject(Object.assign(new Error("x"), { status: 404 })));
+      const third = sendEach();
+      await waitFor(() => expect(asked).toHaveLength(3));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(sendUserMessage).not.toHaveBeenCalled();
+      sendUserMessage.mockImplementation(() => Promise.resolve({}));
+      release();
+
+      for (const outcomes of await Promise.all([first, third])) {
+        expect(receivers(outcomes)).toEqual(["sent session", "sent session"]);
+      }
+      expect(messagesTo("s_one")).toHaveLength(1);
+      expect(messagesTo("s_main")).toEqual([]);
+    });
+
+    it("follows the server when the session of an unrecorded delivery is gone", async () => {
+      recordsFail = true;
+      const [first] = await sendEach();
+      expect(first.deliveredTo).toBe("session");
+      // Still there: it has the request, recorded or not.
+      expect((await sendEach())[0].deliveredTo).toBe("session");
+      expect(messagesTo("s_one")).toHaveLength(1);
+
+      // Deleted before it started: the server no longer counts it.
+      known.s_one = { available: false, allowed: false };
+      ledger[0].sending = null;
+      const [again] = await sendEach();
+      expect(again).toMatchObject({ delivery: "sent", deliveredTo: "space_session" });
+      expect(messagesTo("s_main")).toHaveLength(1);
+      expect(messagesTo("s_one")).toHaveLength(1);
+    }, 30_000);
+
+    it.each([
+      ["there", { delivery: "sent", deliveredTo: "space_session" }, 0],
+      ["gone", { delivery: "sent", deliveredTo: "space_session" }, 1],
+      ["unknown", { delivery: "failed", error: { mayHaveArrived: true } }, 0],
+    ])(
+      "counts New session's first message, not recorded yet, while that session is there: %s",
+      async (state, outcome, sentToNext) => {
+        const once = { ...EACH, requests: [EACH.requests[0]] };
+        const ask = () =>
+          requestSpaceActionEach(EDITOR, once, navigate, {
+            revisionId: "rev-1",
+            allow: async () => false,
+          });
+        known = { s_one: { available: true, allowed: false } };
+        registered = null;
+        expect((await ask())[0].delivery).toBe("starting");
+        keepUnrecordedDeliveries("app-1", "s_started", ["act-1"]);
+        recordsFail = true;
+        registered = "s_next";
+        if (state === "there") known.s_started = { available: true, allowed: false };
+        if (state === "unknown") onQueue = () => void (checkStatus = 503);
+        else known.s_started ??= { available: false, allowed: false };
+
+        expect((await ask())[0]).toMatchObject(outcome);
+        expect(messagesTo("s_next")).toHaveLength(sentToNext);
+      },
+      30_000,
+    );
+
+    it("leaves no send on record that a cancelled call never made", async () => {
+      const controller = new AbortController();
+      let starts = 0;
+      onStart = () => {
+        starts += 1;
+        controller.abort();
+      };
+      await sendEach(notAsked, controller.signal).catch(() => undefined);
+      expect(starts).toBe(1);
+      expect(ledger.map(({ sending }) => sending)).toEqual([null, null]);
+      expect(sendUserMessage).not.toHaveBeenCalled();
+    });
+
+    it("gives New session the version a refused send left", async () => {
+      known.s_two.allowed = false;
+      failFor("s_main", () => Promise.reject(Object.assign(new Error("x"), { status: 404 })));
+      const outcomes = await sendEach(async () => false);
+      expect(outcomes[1].delivery).toBe("starting");
+      expect(decodeURIComponent(navigate.mock.calls[0][0]).replaceAll("+", " ")).toContain(
+        `"action_id":"act-2","version":"v${ledger[1].version}"`,
+      );
+    });
+
+    it("doesn't open New session for a viewer who left the space, but still sends the rest", async () => {
+      registered = null;
+      known.s_two.allowed = false;
+      const outcomes = await requestSpaceActionEach(EDITOR, EACH, navigate, {
+        revisionId: "rev-1",
+        allow: async () => false,
+        signal: new AbortController().signal,
+        whileShown: AbortSignal.abort(),
+      });
+      expect(outcomes[0].delivery).toBe("sent");
+      expect(outcomes[1]).toMatchObject({ delivery: "failed", error: { mayHaveArrived: false } });
+      expect(navigate).not.toHaveBeenCalled();
+    });
   });
 
   it("records a delivery it couldn't record later, without sending the request again", async () => {

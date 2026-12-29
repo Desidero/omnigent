@@ -79,6 +79,7 @@ def test_every_reference_the_skill_names_exists() -> None:
         "references/revisions.md",
         "references/design.md",
         "references/example-page.html",
+        "references/named-sessions.md",
         "references/templates.md",
         "references/local-preview.md",
     }

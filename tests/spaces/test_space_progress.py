@@ -17,9 +17,14 @@ from omnigent.spaces.progress import (
     SessionStateReader,
     derive_ledger_progress,
 )
-from omnigent.spaces.service import SpaceService
-from omnigent.stores.space_store import InvalidInput, NotFound
-from tests.spaces.conftest import EDIT, Fixture
+from omnigent.spaces.service import SpaceError, SpaceService
+from omnigent.stores.space_store import (
+    CapacityExceeded,
+    Conflict,
+    InvalidInput,
+    NotFound,
+)
+from tests.spaces.conftest import EDIT, READ, Fixture
 from tests.spaces.test_space_service import publish_actions_board
 
 NOW = 1_800_000_000
@@ -46,6 +51,7 @@ class FakeConversations:
         background: bool = False,
         bound: bool = False,
         family: str | None = None,
+        title: str | None = None,
     ) -> None:
         root = self.rows[parent].root_conversation_id if parent else session_id
         self.rows[session_id] = SimpleNamespace(
@@ -62,6 +68,7 @@ class FakeConversations:
             labels=labels or {},
             background_work_running=background,
             family_id=family,
+            title=title,
         )
 
     def set(self, session_id: str, **changes: Any) -> None:
@@ -865,3 +872,565 @@ def test_an_action_with_an_operation_id_at_the_length_limit_is_tracked_and_deliv
     assert replay["id"] == action["id"]
     assert replay["delivered"] is True
     assert [item["id"] for item in service.list_actions(app["id"])["items"]] == [action["id"]]
+
+
+def ask_session(service: SpaceService, app: dict, session_id: str, card: str = "c1", **extra):
+    body = {"action": "run_card", "params": {"cardId": card}, "target_session_id": session_id}
+    return service.request_action(
+        app["id"], {**body, "operation_id": f"req-{session_id}-{card}", **extra}
+    )
+
+
+def allow_sessions(service: SpaceService, app: dict, *session_ids: str) -> dict:
+    return service.allow_action_sessions(
+        app["id"], {"session_ids": list(session_ids), "revision_id": app["published_revision"]}
+    )
+
+
+def named_sessions_board(
+    spaces: Fixture, readable=lambda _: True
+) -> tuple[SpaceService, dict, FakeConversations]:
+    """A board whose owner has a space session and two other sessions to ask by name."""
+    conversations = FakeConversations()
+    conversations.add("s_space")
+    conversations.add("s_one", title="Session one")
+    conversations.add("s_two")
+    service = progress_service(spaces, conversations, readable)
+    app = publish_actions_board(service)
+    service.set_space_session(app["id"], {"session_id": "s_space"})
+    return service, app, conversations
+
+
+def test_an_action_goes_to_a_named_session_only_once_the_viewer_allowed_it(
+    spaces: Fixture, clock: dict
+) -> None:
+    service, app, conversations = named_sessions_board(spaces)
+    assert service.action_sessions(app["id"], ["s_one", "s_two"])["items"] == [
+        {"session_id": "s_one", "title": "Session one", "available": True, "allowed": False},
+        {"session_id": "s_two", "title": None, "available": True, "allowed": False},
+    ]
+    with pytest.raises(SpaceError) as refused:
+        ask_session(service, app, "s_one")
+    assert refused.value.code == "PERMISSION_DENIED"
+    assert service.list_actions(app["id"])["items"] == []
+
+    allowed = allow_sessions(service, app, "s_one")
+    assert [item["session_id"] for item in allowed["items"]] == ["s_one"]
+    action = ask_session(service, app, "s_one")
+    assert action["value"]["target_session_id"] == "s_one"
+    with pytest.raises(SpaceError):
+        ask_session(service, app, "s_two")
+
+    # Followed through the session that got it, not the space session.
+    service.record_delivery(app["id"], action["id"], {"session_id": "s_one"})
+    conversations.set("s_one", status="running", updated=NOW + 5)
+    assert status(service, app, action["id"]) == ("running", None)
+
+    service.forget_action_sessions(app["id"])
+    assert service.action_sessions(app["id"])["items"] == []
+    with pytest.raises(SpaceError):
+        ask_session(service, app, "s_one", card="c2")
+
+
+def test_the_same_action_for_two_sessions_is_two_requests_and_a_retry_keeps_its_session(
+    spaces: Fixture, clock: dict
+) -> None:
+    service, app, _ = named_sessions_board(spaces)
+    allow_sessions(service, app, "s_one", "s_two")
+    one = ask_session(service, app, "s_one")
+    two = ask_session(service, app, "s_two")
+    general = service.request_action(
+        app["id"], {"action": "run_card", "params": {"cardId": "c1"}, "operation_id": "general"}
+    )
+    assert len({one["id"], two["id"], general["id"]}) == 3
+    assert not (one["merged"] or two["merged"] or general["merged"])
+
+    assert ask_session(service, app, "s_one")["id"] == one["id"]
+    with pytest.raises(Conflict):
+        ask_session(service, app, "s_two", operation_id="req-s_one-c1")
+    # Joining would leave the second one's retry without an entry of its own.
+    again = ask_session(service, app, "s_one", operation_id="another-request")
+    assert (again["id"] != one["id"], again["merged"]) == (True, False)
+
+
+def ask_action(service: SpaceService, app: dict, action: dict) -> dict:
+    """The answer a retry of *action*'s request gets."""
+    card, target = action["value"]["params"]["cardId"], action["value"]["target_session_id"]
+    answer = ask_session(service, app, target, card)
+    assert (answer["id"], answer["delivered"]) == (action["id"], True)
+    return answer
+
+
+def start_send(
+    service: SpaceService, app: dict, action: dict, session_id: str, attempt: str = "try-1"
+) -> dict:
+    return service.send_action(
+        app["id"], action["id"], {"session_id": session_id, "attempt": attempt}
+    )
+
+
+def hand_over(service: SpaceService, app: dict, action: dict, attempt: str | None = None) -> dict:
+    body = {"reason": "unreachable", "attempt": attempt}
+    return service.hand_over_action(app["id"], action["id"], body)
+
+
+def test_only_the_named_session_or_the_space_session_can_take_a_named_action(
+    spaces: Fixture, clock: dict
+) -> None:
+    service, app, _ = named_sessions_board(spaces)
+    allow_sessions(service, app, "s_one", "s_two")
+    action = ask_session(service, app, "s_one")
+    with pytest.raises(InvalidInput):
+        service.record_delivery(app["id"], action["id"], {"session_id": "s_two"})
+    # The space session takes it when its own session couldn't, and then only it.
+    handed = hand_over(service, app, action)
+    assert handed["value"]["taken_by"] == "space_session"
+    assert handed["value"]["target_reason"] == "unreachable"
+    assert hand_over(service, app, action)["version"] == handed["version"]
+    with pytest.raises(InvalidInput):
+        service.record_delivery(app["id"], action["id"], {"session_id": "s_one"})
+    service.record_delivery(app["id"], action["id"], {"session_id": "s_space"})
+    assert status(service, app, action["id"]) == ("queued", None)
+
+    general = service.request_action(
+        app["id"], {"action": "run_card", "params": {"cardId": "c9"}, "operation_id": "general"}
+    )
+    with pytest.raises(InvalidInput):
+        service.record_delivery(app["id"], general["id"], {"session_id": "s_one"})
+
+
+def test_one_request_keeps_its_entry_and_its_taker_whatever_the_viewer_allows_later(
+    spaces: Fixture, clock: dict
+) -> None:
+    service, app, _ = named_sessions_board(spaces)
+    # Not allowed: the space session takes it, and the entry says whom it was for.
+    first = ask_session(service, app, "s_one", taken_by="space_session")
+    assert first["value"]["taken_by"] == "space_session"
+    assert first["value"]["target_reason"] == "not_allowed"
+    own = ask_session(service, app, "s_space", "c7", taken_by="space_session")
+    assert "target_reason" not in own["value"]
+    assert first["value"]["target_session_id"] == "s_one"
+    other = ask_session(service, app, "s_two", taken_by="space_session")
+    assert other["id"] != first["id"]
+
+    allow_sessions(service, app, "s_one")
+    again = ask_session(service, app, "s_one")
+    assert (again["id"], again["value"]["taken_by"]) == (first["id"], "space_session")
+    with pytest.raises(InvalidInput):
+        ask_session(service, app, "s_two", "c2", taken_by="someone")
+
+
+def test_an_action_a_session_took_or_someone_else_asked_for_is_not_handed_over(
+    spaces: Fixture, clock: dict
+) -> None:
+    service, app, conversations = named_sessions_board(spaces)
+    allow_sessions(service, app, "s_one")
+    action = ask_session(service, app, "s_one")
+    spaces.access.share(app, 2, EDIT)
+    editor = progress_service(spaces, conversations, actor=2)
+    with pytest.raises(NotFound):
+        hand_over(editor, app, action)
+    with pytest.raises(NotFound):
+        start_send(editor, app, action, "s_one")
+    mine = service.list_actions(app["id"])["items"][0]["value"]
+    assert (mine["target_session_id"], mine["taken_by"]) == ("s_one", "session")
+
+    # The version a send returns is the one its session starts from.
+    sent = start_send(service, app, action, "s_one")
+    service.record_delivery(app["id"], action["id"], {"session_id": "s_one"})
+    with pytest.raises(Conflict):
+        hand_over(service, app, action)
+    with pytest.raises(NotFound):
+        hand_over(service, app, {"id": request_and_deliver(service, app, "c5")})
+    with pytest.raises(InvalidInput):
+        service.hand_over_action(app["id"], action["id"], {"reason": "bored"})
+
+    # Which session it names, or has it, is between its requester and that session.
+    service.update_action(
+        app["id"],
+        {
+            "id": action["id"],
+            "if_version": sent["version"],
+            "state": "running",
+            "session_id": "s_one",
+            "operation_id": "take",
+        },
+    )
+    for viewer, session_id in ((service, "s_one"), (editor, None)):
+        items = viewer.list_actions(app["id"])["items"]
+        value = next(item["value"] for item in items if item["id"] == action["id"])
+        assert value["session_id"] == session_id
+        progress = viewer.action_progress(app["id"], [action["id"]])["items"][0]
+        assert progress["session_id"] == session_id
+        named = {"target_session_id", "taken_by", "sending"} & set(value)
+        assert len(named) == (3 if viewer is service else 0)
+
+
+def test_an_action_goes_nowhere_else_once_a_session_may_have_it(
+    spaces: Fixture, clock: dict
+) -> None:
+    service, app, _ = named_sessions_board(spaces)
+    allow_sessions(service, app, "s_one", "s_two")
+    action = ask_session(service, app, "s_one")
+    assert action["sent_to"] is None
+    with pytest.raises(Conflict):
+        start_send(service, app, action, "s_space")
+
+    # Refused, and tried again as the same try: still nobody has it.
+    start_send(service, app, action, "s_one")
+    start_send(service, app, action, "s_one")
+    assert ask_session(service, app, "s_one")["sent_to"] == "s_one"
+    # Another tab tries too: a refusal of the one says nothing about the other.
+    start_send(service, app, action, "s_one", "try-2")
+    for attempt in ("try-1", "try-2", None):
+        with pytest.raises(Conflict):
+            hand_over(service, app, action, attempt)
+    with pytest.raises(Conflict):
+        service.send_action(app["id"], action["id"], {"attempt": "try-2", "refused": True})
+    assert ask_session(service, app, "s_one")["value"]["taken_by"] == "session"
+
+    # Handed over after its only try was refused, it no longer starts there.
+    other = ask_session(service, app, "s_two")
+    start_send(service, app, other, "s_two")
+    assert hand_over(service, app, other, "try-1")["value"]["taken_by"] == "space_session"
+    with pytest.raises(Conflict):
+        start_send(service, app, other, "s_two", "try-2")
+
+
+def test_an_action_the_space_session_may_have_stays_with_it_when_another_is_registered(
+    spaces: Fixture, clock: dict
+) -> None:
+    service, app, _ = named_sessions_board(spaces)
+    action = ask_session(service, app, "s_one", taken_by="space_session")
+    start_send(service, app, action, "s_space")
+    service.set_space_session(app["id"], {"session_id": "s_one"})
+
+    assert ask_session(service, app, "s_one")["sent_to"] == "s_space"
+    with pytest.raises(Conflict):
+        start_send(service, app, action, "s_one", "try-2")
+    start_send(service, app, action, "s_space", "try-1")
+    with pytest.raises(InvalidInput):
+        service.record_delivery(app["id"], action["id"], {"session_id": "s_one"})
+    service.record_delivery(app["id"], action["id"], {"session_id": "s_space"})
+    again = ask_session(service, app, "s_one")
+    assert (again["delivered"], again["sent_to"]) == (True, "s_space")
+
+    # Refused there, one goes to the session registered now.
+    second = ask_session(service, app, "s_two", "c2", taken_by="space_session")
+    start_send(service, app, second, "s_one")
+    service.send_action(app["id"], second["id"], {"attempt": "try-1", "refused": True})
+    service.set_space_session(app["id"], {"session_id": "s_space"})
+    start_send(service, app, second, "s_space", "try-2")
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+@pytest.mark.parametrize("how", ["archived", "closed", "deleted"])
+def test_an_action_a_gone_session_may_have_can_move_on(
+    spaces: Fixture, clock: dict, how: str, delivered: bool
+) -> None:
+    service, app, conversations = named_sessions_board(spaces)
+    allow_sessions(service, app, "s_one")
+    named = ask_session(service, app, "s_one")
+    start_send(service, app, named, "s_one")
+    stand_in = ask_session(service, app, "s_two", taken_by="space_session")
+    start_send(service, app, stand_in, "s_space")
+    if delivered:
+        service.record_delivery(app["id"], named["id"], {"session_id": "s_one"})
+        service.record_delivery(app["id"], stand_in["id"], {"session_id": "s_space"})
+    service.set_space_session(app["id"], {"session_id": "s_two"})
+    for session_id in ("s_one", "s_space"):
+        if how == "deleted":
+            del conversations.rows[session_id]
+        elif how == "archived":
+            conversations.set(session_id, archived=True)
+        else:
+            conversations.set(session_id, labels={"omnigent.closed": "true"})
+
+    again = ask_session(service, app, "s_one")
+    assert (again["delivered"], again["sent_to"]) == (False, None)
+    handed = hand_over(service, app, named, "try-2")
+    assert handed["value"]["taken_by"] == "space_session"
+    assert ask_session(service, app, "s_two", taken_by="space_session")["sent_to"] is None
+    for action in (named, stand_in):
+        assert start_send(service, app, action, "s_two", "try-3")["sent_to"] == "s_two"
+        service.record_delivery(app["id"], action["id"], {"session_id": "s_two"})
+        assert ask_action(service, app, action)["sent_to"] == "s_two"
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+def test_who_may_have_an_action_is_known_after_it_left_the_open_ones(
+    spaces: Fixture, clock: dict, delivered: bool
+) -> None:
+    service, app, conversations = named_sessions_board(spaces)
+    action = ask_session(service, app, "s_one", taken_by="space_session")
+    start_send(service, app, action, "s_space")
+    if delivered:
+        service.record_delivery(app["id"], action["id"], {"session_id": "s_space"})
+        conversations.set("s_space", status="idle", updated=NOW + 5)
+    service.set_space_session(app["id"], {"session_id": "s_two"})
+    for n in range(20):
+        clock["now"] += service_module.UNDELIVERED_TTL_S + 60
+        request = {"action": "run_card", "params": {"cardId": f"n{n}"}, "operation_id": f"n{n}"}
+        service.request_action(app["id"], request)
+
+    again = ask_session(service, app, "s_one", taken_by="space_session")
+    assert (again["id"], again["sent_to"]) == (action["id"], "s_space")
+    with pytest.raises(Conflict):
+        start_send(service, app, action, "s_two", "try-2")
+    # Sent there once more, that is recorded again.
+    start_send(service, app, action, "s_space", "try-2")
+    service.record_delivery(app["id"], action["id"], {"session_id": "s_space"})
+    assert ask_action(service, app, action)["sent_to"] == "s_space"
+
+
+def test_a_request_can_be_retried_right_after_it_left_the_open_ones(
+    spaces: Fixture, clock: dict
+) -> None:
+    service, app, _ = named_sessions_board(spaces)
+    action = ask_session(service, app, "s_one", taken_by="space_session")
+    clock["now"] += service_module.UNDELIVERED_TTL_S + 60
+    ask_session(service, app, "s_one", "c2", taken_by="space_session")
+    assert ask_session(service, app, "s_one", taken_by="space_session")["id"] == action["id"]
+
+
+def test_a_send_can_be_recorded_again_right_after_it_left_the_open_ones(
+    spaces: Fixture, clock: dict
+) -> None:
+    service, app, conversations = named_sessions_board(spaces)
+    action = ask_session(service, app, "s_one", taken_by="space_session")
+    for attempt in ("try-1", "try-2"):
+        start_send(service, app, action, "s_space", attempt)
+        service.record_delivery(app["id"], action["id"], {"session_id": "s_space"})
+        assert ask_action(service, app, action)["sent_to"] == "s_space"
+        clock["now"] += service_module.UNDELIVERED_TTL_S + 60
+        conversations.set("s_space", updated=clock["now"])
+        viewer = service._viewer_record(service._resolve(app["id"])[0])
+        kept = [item for item in viewer.value["open"] if item["id"] != action["id"]]
+        space = service._resolve(app["id"])[0]
+        service._save_viewer(space, viewer, kept, f"drop-{attempt}")
+        assert ask_session(service, app, "s_one", taken_by="space_session")["delivered"] is False
+
+
+def test_two_hand_overs_at_once_keep_to_the_limit(
+    spaces: Fixture, clock: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(service_module, "MAX_OPEN_ACTIONS", 1)
+    service, app, _ = named_sessions_board(spaces)
+    allow_sessions(service, app, "s_one")
+    first, second = (ask_session(service, app, "s_one", card) for card in ("c1", "c2"))
+    count, other_tab = service._require_room, [second]
+
+    def count_before_the_other(*args: Any) -> None:
+        count(*args)
+        if other_tab:
+            hand_over(service, app, other_tab.pop())
+
+    monkeypatch.setattr(service, "_require_room", count_before_the_other)
+    with pytest.raises(CapacityExceeded):
+        hand_over(service, app, first)
+    takers = [ask_session(service, app, "s_one", c)["value"]["taken_by"] for c in ("c1", "c2")]
+    assert takers == ["session", "space_session"]
+
+
+def test_an_interrupted_hand_over_keeps_its_own_place(
+    spaces: Fixture, clock: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(service_module, "MAX_OPEN_ACTIONS", 1)
+    service, app, _ = named_sessions_board(spaces)
+    allow_sessions(service, app, "s_one")
+    first, second = (ask_session(service, app, "s_one", card) for card in ("c1", "c2"))
+    save = service._save_viewer
+
+    def save_then_break(*args: Any) -> None:
+        save(*args)
+        raise ZeroDivisionError
+
+    with monkeypatch.context() as broken:
+        broken.setattr(service, "_save_viewer", save_then_break)
+        with pytest.raises(ZeroDivisionError):
+            hand_over(service, app, first)
+    assert ask_session(service, app, "s_one", "c1")["value"]["taken_by"] == "session"
+    with pytest.raises(CapacityExceeded):
+        hand_over(service, app, second)
+    assert hand_over(service, app, first)["value"]["taken_by"] == "space_session"
+
+
+def test_a_delivery_to_a_session_gone_since_is_not_recorded(spaces: Fixture, clock: dict) -> None:
+    service, app, conversations = named_sessions_board(spaces)
+    allow_sessions(service, app, "s_one")
+    action = ask_session(service, app, "s_one")
+    start_send(service, app, action, "s_one")
+    del conversations.rows["s_one"]
+    with pytest.raises(Conflict):
+        service.record_delivery(app["id"], action["id"], {"session_id": "s_one"})
+    assert ask_session(service, app, "s_one")["delivered"] is False
+
+
+def test_a_closed_session_is_no_space_session(spaces: Fixture, clock: dict) -> None:
+    service, app, conversations = named_sessions_board(spaces)
+    assert service.get_space_session(app["id"])["session_id"] == "s_space"
+    conversations.set("s_space", labels={"omnigent.closed": "true"})
+    assert service.get_space_session(app["id"])["session_id"] is None
+    closed = service.action_sessions(app["id"], ["s_space"])["items"][0]
+    assert closed["available"] is False
+    # It can still show the space beside its history.
+    linked = service.link_session(app["id"], "s_space", {"linked": True, "handles_actions": False})
+    assert [item["id"] for item in linked["items"]] == [app["id"]]
+    service.link_session(app["id"], "s_space", {"linked": True})
+    assert service.get_space_session(app["id"])["session_id"] is None
+
+
+def test_a_space_session_shared_since_gets_no_second_message(
+    spaces: Fixture, clock: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, app, _ = named_sessions_board(spaces)
+    action = ask_session(service, app, "s_one", taken_by="space_session")
+    start_send(service, app, action, "s_space")
+    monkeypatch.setattr(service.sessions, "_can_take_actions", lambda _: False)
+    with pytest.raises(SpaceError) as refused:
+        start_send(service, app, action, "s_space", "try-2")
+    assert refused.value.code == "PERMISSION_DENIED"
+    # It may still have the first one.
+    assert ask_session(service, app, "s_one", taken_by="space_session")["sent_to"] == "s_space"
+
+
+def test_a_send_is_checked_against_the_allow_when_it_starts(spaces: Fixture, clock: dict) -> None:
+    service, app, _ = named_sessions_board(spaces)
+    allow_sessions(service, app, "s_one")
+    action = ask_session(service, app, "s_one")
+    service.forget_action_sessions(app["id"])
+    with pytest.raises(SpaceError) as refused:
+        start_send(service, app, action, "s_one")
+    assert refused.value.code == "PERMISSION_DENIED"
+    assert hand_over(service, app, action)["value"]["taken_by"] == "space_session"
+
+
+def test_a_hand_over_and_a_send_at_once_do_not_both_go_through(
+    spaces: Fixture, clock: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, app, _ = named_sessions_board(spaces)
+    allow_sessions(service, app, "s_one")
+    action = ask_session(service, app, "s_one")
+    check = service._require_only_attempt
+    other_tab = [lambda: start_send(service, app, action, "s_one", "other-tab")]
+
+    def check_before_the_other(*args: Any) -> None:
+        check(*args)
+        if other_tab:
+            other_tab.pop()()
+
+    monkeypatch.setattr(service, "_require_only_attempt", check_before_the_other)
+    with pytest.raises(Conflict):
+        hand_over(service, app, action)
+    again = ask_session(service, app, "s_one")
+    assert (again["value"]["taken_by"], again["sent_to"]) == ("session", "s_one")
+
+
+def test_handing_over_keeps_to_the_space_sessions_limit(
+    spaces: Fixture, clock: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(service_module, "MAX_OPEN_ACTIONS", 1)
+    service, app, _ = named_sessions_board(spaces)
+    allow_sessions(service, app, "s_one")
+    first, second = (ask_session(service, app, "s_one", card) for card in ("c1", "c2"))
+    hand_over(service, app, first)
+    with pytest.raises(CapacityExceeded):
+        hand_over(service, app, second)
+    assert ask_session(service, app, "s_one", "c2")["value"]["taken_by"] == "session"
+
+
+def test_a_session_the_viewer_cannot_use_is_unavailable_and_says_nothing_more(
+    spaces: Fixture, clock: dict
+) -> None:
+    hidden: set[str] = {"s_two"}
+    service, app, _ = named_sessions_board(spaces, lambda session_id: session_id not in hidden)
+    unavailable = {"title": None, "available": False, "allowed": False}
+    assert service.action_sessions(app["id"], ["s_two", "s_made_up"])["items"] == [
+        {"session_id": "s_two", **unavailable},
+        {"session_id": "s_made_up", **unavailable},
+    ]
+    with pytest.raises(NotFound):
+        allow_sessions(service, app, "s_one", "s_two")
+    assert service.action_sessions(app["id"])["items"] == []
+
+    # Allowed, then no longer the viewer's to use.
+    allow_sessions(service, app, "s_one")
+    hidden.add("s_one")
+    assert service.action_sessions(app["id"], ["s_one"])["items"] == [
+        {"session_id": "s_one", **unavailable}
+    ]
+    with pytest.raises(SpaceError) as refused:
+        ask_session(service, app, "s_one")
+    assert refused.value.code == "PERMISSION_DENIED"
+
+
+def test_an_allow_covers_later_versions_only_in_a_space_the_viewer_owns(
+    spaces: Fixture, clock: dict
+) -> None:
+    owner, app, conversations = named_sessions_board(spaces)
+    spaces.access.share(app, 2, EDIT)
+    editor = progress_service(spaces, conversations, actor=2)
+    allow_sessions(owner, app, "s_one")
+    # Each viewer's Allow is their own.
+    assert editor.action_sessions(app["id"])["items"] == []
+    allow_sessions(editor, app, "s_two")
+
+    source = owner.get_revision(app["id"], app["published_revision"])
+    fields = ("sdk_version", "capabilities", "collections", "actions")
+    revision = owner.create_revision(
+        app["id"], {"html": "<main>Next</main>", **{key: source[key] for key in fields}}
+    )
+    owner.publish(app["id"], {"revision_id": revision["id"], "if_version": app["version"]})
+
+    assert [item["session_id"] for item in owner.action_sessions(app["id"])["items"]] == ["s_one"]
+    # The old page may still send, so its Allow is listed to be taken back.
+    assert [item["session_id"] for item in editor.action_sessions(app["id"])["items"]] == ["s_two"]
+    # The old page, still on screen, may send on; it can't use an Allow for the new version.
+    old, new = app["published_revision"], revision["id"]
+    assert ask_session(editor, app, "s_two", revision_id=old)["value"]["taken_by"] == "session"
+    with pytest.raises(SpaceError):
+        ask_session(editor, app, "s_two", "c2")
+    editor.allow_action_sessions(app["id"], {"session_ids": ["s_one"], "revision_id": new})
+    with pytest.raises(SpaceError):
+        ask_session(editor, app, "s_one", "c3", revision_id=old)
+    asked = editor.action_sessions(app["id"], ["s_one", "s_two"], old)["items"]
+    assert [(item["available"], item["allowed"]) for item in asked] == [
+        (False, False),
+        (True, True),
+    ]
+    # A question answered after the page changed was about other code.
+    with pytest.raises(Conflict) as changed:
+        allow_sessions(editor, app, "s_two")
+    assert changed.value.reason == "REVISION_CHANGED"
+
+
+def test_open_actions_of_named_sessions_do_not_use_up_the_space_sessions(
+    spaces: Fixture, clock: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(service_module, "MAX_OPEN_SESSION_ACTIONS", 2)
+    service, app, _ = named_sessions_board(spaces)
+    allow_sessions(service, app, "s_one")
+    for card in ("c1", "c2"):
+        ask_session(service, app, "s_one", card)
+    with pytest.raises(CapacityExceeded):
+        ask_session(service, app, "s_one", "c3")
+    assert request_and_deliver(service, app, "c3")
+
+
+@pytest.mark.parametrize("ids", [[], "s_one", [f"s_{n}" for n in range(11)], ["not a session"]])
+def test_an_allow_names_a_few_real_sessions(spaces: Fixture, clock: dict, ids: Any) -> None:
+    service, app, _ = named_sessions_board(spaces)
+    with pytest.raises((InvalidInput, NotFound)):
+        service.allow_action_sessions(
+            app["id"], {"session_ids": ids, "revision_id": app["published_revision"]}
+        )
+
+
+def test_a_viewer_who_cannot_run_actions_names_no_sessions(spaces: Fixture, clock: dict) -> None:
+    _, app, conversations = named_sessions_board(spaces)
+    spaces.access.share(app, 2, READ)
+    reader = progress_service(spaces, conversations, actor=2)
+    with pytest.raises(SpaceError):
+        reader.action_sessions(app["id"], ["s_one"])
+    with pytest.raises(SpaceError):
+        allow_sessions(reader, app, "s_one")

@@ -2537,6 +2537,46 @@ def create_spaces_router(
         return _json(await run(request, lambda service: service.set_space_session(app_id, body)))
 
     @router.get(
+        "/spaces/{app_id}/action-sessions",
+        openapi_extra={
+            "parameters": [
+                {"name": "ids", "in": "query", "schema": _STRING},
+                {"name": "revision_id", "in": "query", "schema": _STRING},
+            ]
+        },
+    )
+    async def action_sessions(app_id: str, request: Request) -> Response:
+        """The sessions the caller lets this space send actions to by name, or, for
+        ``?ids=a,b``, whether each can take them (``available``) and is ``allowed``, for the
+        page at ``revision_id`` (the published one by default)."""
+        named = request.query_params.get("ids")
+        ids = None if named is None else [value for value in named.split(",") if value]
+        asking = request.query_params.get("revision_id")
+        return _json(
+            await run(request, lambda service: service.action_sessions(app_id, ids, asking))
+        )
+
+    @router.post(
+        "/spaces/{app_id}/action-sessions",
+        openapi_extra=_json_body(
+            {"session_ids": {"type": "array", "items": _STRING}, "revision_id": _STRING},
+            ["session_ids", "revision_id"],
+        ),
+    )
+    async def allow_action_sessions(app_id: str, request: Request) -> Response:
+        """Let this space send the caller's actions to ``session_ids`` too, as the version
+        ``revision_id`` asked."""
+        body = await _body(request)
+        return _json(
+            await run(request, lambda service: service.allow_action_sessions(app_id, body))
+        )
+
+    @router.delete("/spaces/{app_id}/action-sessions")
+    async def forget_action_sessions(app_id: str, request: Request) -> Response:
+        """Take back every session the caller allowed this space, so it asks again."""
+        return _json(await run(request, lambda service: service.forget_action_sessions(app_id)))
+
+    @router.get(
         "/spaces/{app_id}/actions",
         openapi_extra={
             "parameters": [
@@ -2582,13 +2622,22 @@ def create_spaces_router(
             200: {"description": "Joined an open request for the same action (`merged`)."},
         },
         openapi_extra=_json_body(
-            {"action": _STRING, "params": {"type": "object"}, "operation_id": _STRING},
+            {
+                "action": _STRING,
+                "params": {"type": "object"},
+                "operation_id": _STRING,
+                "target_session_id": _STRING,
+                "taken_by": _STRING,
+                "revision_id": _STRING,
+            },
             ["action", "operation_id"],
         ),
     )
     async def request_action(app_id: str, request: Request) -> Response:
         """Queue ``{"action", "params", "operation_id"}``; 201, or 200 when it joined an
-        open request for the same action (``"merged": true``)."""
+        open request for the same action (``"merged": true``). ``target_session_id`` names a
+        session the caller allowed (``/action-sessions``, for the page at ``revision_id``) to do
+        it, or with ``"taken_by": "space_session"`` the one it was meant for."""
         body = await _body(request, MAX_RPC_BYTES)
         outcome = WriteOutcome()
         result = await run(
@@ -2666,6 +2715,39 @@ def create_spaces_router(
                 lambda service: service.record_delivery(app_id, action_id, body),
                 maintaining_home=True,
             )
+        )
+
+    @router.post(
+        "/spaces/{app_id}/actions/{action_id}/sending",
+        openapi_extra=_json_body(
+            {
+                "session_id": _STRING,
+                "attempt": _STRING,
+                "revision_id": _STRING,
+                "refused": {"type": "boolean"},
+            },
+            ["attempt"],
+        ),
+    )
+    async def send_action(app_id: str, action_id: str, request: Request) -> Response:
+        """Record that an action meant for a named session is about to be posted to
+        ``session_id``, or that this ``attempt`` was ``refused`` there."""
+        body = await _body(request, MAX_RPC_BYTES)
+        note(space_action_id=action_id)
+        return _json(
+            await run(request, lambda service: service.send_action(app_id, action_id, body))
+        )
+
+    @router.post(
+        "/spaces/{app_id}/actions/{action_id}/hand-over",
+        openapi_extra=_json_body({"attempt": _STRING, "reason": _STRING}, ["reason"]),
+    )
+    async def hand_over_action(app_id: str, action_id: str, request: Request) -> Response:
+        """Give an action the session it names can't take to the caller's space session."""
+        body = await _body(request, MAX_RPC_BYTES)
+        note(space_action_id=action_id)
+        return _json(
+            await run(request, lambda service: service.hand_over_action(app_id, action_id, body))
         )
 
     @router.get("/spaces/{app_id}/content")

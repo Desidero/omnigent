@@ -350,6 +350,30 @@ still needs a new gesture. The Android app
 loads its server's own addresses, and its Databricks workspace's, over itself even from a tap, so
 for those the bar only offers to copy the address.
 
+One click may also send an action to several of the viewer's own sessions by name, each with its
+own params (`agent.v1.requestEach`). The viewer allows each session once per space, in a question
+that names them; the Allow is kept on the server with their space session and can be taken back in
+Space details. In a space they own it covers every revision, elsewhere only the one that asked,
+whichever is published now. The session must be one that could be the viewer's space session. The
+server checks both when it makes the entry and again when its message is about to leave.
+
+Each request has one ledger entry, named by the page's key and never joined to another:
+`target_session_id` says whom it is for and `taken_by` who does it, that session or the space
+session in its place. The space session gets what isn't allowed, or what its session refused (gone,
+its host offline or unable to start it), by an explicit hand-over, with why in `target_reason`.
+
+Before a message leaves, the web app tells the server which session it goes to and names the try
+(`/actions/{id}/sending`). That is kept in the ledger entry beside `taken_by`, so both last as long
+as the entry, and each change is made at the version that was read: a send and a hand-over at the
+same moment can't both go through. From then on no other session gets the action, unless that try
+was the only one and was refused, or the session is gone (deleted, archived or closed) without
+having started it. When it isn't known whether a session got a request, the page is told so; trying
+again with the same key can bring that session the same message twice, with the same action ID. When
+the web app can't find out which sessions are allowed, it queues and sends nothing; a failure after
+that is told for each request. Only the requester sees which session a request names or is with.
+Entries a named session does count toward an open-action limit of their own. A hand-over keeps to
+the space session's, counted and noted in the viewer's record of open actions in one write.
+
 A gesture lets space code open a page or queue one of its declared actions. A queued action
 is sent to the viewer's own space session as a message saying which space asked and with what
 params, which the session treats as a request to consider, not as instructions. A

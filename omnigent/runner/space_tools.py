@@ -315,9 +315,15 @@ async def _run(
         changes = {
             key: value for key, value in args.items() if key in {"state", "summary", "session_id"}
         }
+        operation_id = _operation_id(args, invocation)
+        if args.get("operation_id"):
+            # Two sessions can choose the same one to start the same action. It names a retry only
+            # within a session, so the second is refused instead of answered as the first.
+            scoped = f"{conversation_id}\0{operation_id}"
+            operation_id = "session-" + hashlib.sha256(scoped.encode()).hexdigest()[:40]
         body = {
             "if_version": args.get("if_version"),
-            "operation_id": _operation_id(args, invocation),
+            "operation_id": operation_id,
             **changes,
         }
         action = _segment(args.get("id"), "id")

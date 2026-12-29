@@ -349,6 +349,32 @@ export interface OmnigentActionReceipt {
   ) => OmnigentActionWatch;
 }
 
+/** One of the sessions `agent.requestEach` asks. */
+export interface OmnigentTargetedRequest {
+  /** One of the viewer's own sessions. */
+  sessionId: string;
+  params?: { [key: string]: JsonValue };
+  /**
+   * Names this request across tries, the ID of the record it is about, say. Try again with the
+   * same one: the request then keeps going to whoever has it, instead of being made twice.
+   */
+  idempotencyKey: string;
+}
+
+/** What became of one of `agent.requestEach`'s requests, in the order they were given. */
+export interface OmnigentTargetedReceipt {
+  /** The session it was meant for. */
+  sessionId: string;
+  /** The action's ledger entry, or null when it was never queued. */
+  actionId: string | null;
+  /** As in `OmnigentActionReceipt`, or `failed`: then `error` says why. */
+  delivery: "sent" | "starting" | "merged" | "failed";
+  /** Who got it: the session it names, or the viewer's space session in its place. Null if failed. */
+  deliveredTo: "session" | "space_session" | null;
+  /** Set with `failed`. `mayHaveArrived`: the session may have got it; ask again with the same key. */
+  error: { code: string; message: string; mayHaveArrived: boolean } | null;
+}
+
 /**
  * How far an action has got. Omnigent derives `status` from the sessions doing the work (their
  * live status, runner liveness, pending approvals and errors), not from what the agent reports,
@@ -415,7 +441,22 @@ export interface OmnigentAgent {
     params?: { [key: string]: JsonValue },
     options?: OmnigentMutationOptions,
   ) => Promise<OmnigentActionReceipt>;
-  /** Progress of up to 20 actions, or of the viewer's recent actions (at most 10) when none are given. */
+  /**
+   * Asks several of the viewer's own sessions at once, each with its own params, from one click.
+   * The viewer allows each session once for this space; Omnigent asks, naming them. A request whose
+   * session isn't allowed, is gone, or can't take messages now (its host is offline) goes to the
+   * viewer's space session instead. Resolves with one receipt per request; one that fails doesn't
+   * stop the others. Absent on older hosts: check before using it.
+   *
+   *     const params = { record: "n7" };
+   *     await client.agent.requestEach("answered", [{ sessionId, params, idempotencyKey: "n7" }]);
+   */
+  requestEach?: (
+    action: string,
+    requests: OmnigentTargetedRequest[],
+    options?: OmnigentCallOptions,
+  ) => Promise<OmnigentTargetedReceipt[]>;
+  /** Progress of up to 20 actions, or of the viewer's recent actions (at most 20) when none are given. */
   progress: (
     actionIds?: string[],
     options?: OmnigentCallOptions,

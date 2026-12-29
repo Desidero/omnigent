@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { waitFor } from "@testing-library/react";
 
 import type {
   SpaceActionRequest,
+  SpaceEachRequest,
   SpacePageRequest,
   SpacePort,
   StartSpaceBridgeOptions,
@@ -1047,6 +1048,79 @@ describe("startSpaceBridge", () => {
 
       port.fromFrame({ v: 1, kind: "cancel", id: "r1" });
       await waitFor(() => expect(signal?.aborted).toBe(true));
+    });
+
+    describe("for several named sessions", () => {
+      const one = { sessionId: "s_one", params: { record: "n1" }, operationId: "k1" };
+      const two = { sessionId: "s_two", operationId: "k2" };
+      const each = (requests: unknown, action = "answered") =>
+        request("r1", "agent.v1.requestEach", { action, requests });
+
+      it("hands the requests to the host and answers with what became of each", async () => {
+        const items = [{ sessionId: "s_one", delivery: "sent" }];
+        const requestActionEach = vi.fn(
+          (_request: SpaceEachRequest, _signal: AbortSignal, _expiresAt: number) =>
+            Promise.resolve(items),
+        );
+        const { port } = start({ requestActionEach });
+
+        port.fromFrame(each([one, two]));
+
+        await waitFor(() => expect(port.responseFor("r1")).toBeDefined());
+        expect(requestActionEach.mock.calls[0][0]).toEqual({
+          action: "answered",
+          requests: [one, { ...two, params: {} }],
+        });
+        expect(port.responseFor("r1")).toMatchObject({ ok: true, result: { items } });
+      });
+
+      it.each([
+        ["no requests", []],
+        ["requests that are not a list", { one }],
+        [
+          "too many requests",
+          Array.from({ length: 11 }, (_, n) => ({ sessionId: `s_${n}`, operationId: `k${n}` })),
+        ],
+        ["a session named twice", [one, { ...two, sessionId: "s_one" }]],
+        ["a key used twice", [one, { ...two, operationId: "k1" }]],
+        ["a request without a key", [{ sessionId: "s_one" }]],
+        ["a session ID with a slash", [{ ...one, sessionId: "../s_one" }]],
+        ["params over the size limit", [{ ...one, params: { notes: "x".repeat(9000) } }]],
+        ["an unknown field", [{ ...one, text: "hi" }]],
+        ["a key with no room for a suffix", [{ ...one, operationId: "k".repeat(125) }]],
+      ])("rejects %s without asking the host", async (_case, requests) => {
+        const requestActionEach = vi.fn(() => Promise.resolve([]));
+        const { port } = start({ requestActionEach });
+        port.fromFrame(each(requests));
+        await waitFor(() => expect(port.responseFor("r1")).toBeDefined());
+        expect(port.responseFor("r1")).toMatchObject({ error: { code: "INVALID_ARGUMENT" } });
+        expect(requestActionEach).not.toHaveBeenCalled();
+      });
+
+      it("answers UNSUPPORTED when the host cannot run actions", async () => {
+        const { port } = start({});
+        port.fromFrame(each([one]));
+        await waitFor(() => expect(port.responseFor("r1")).toBeDefined());
+        expect(port.responseFor("r1")).toMatchObject({ error: { code: "UNSUPPORTED" } });
+      });
+
+      it("holds the deadline while the viewer decides about the sessions", async () => {
+        vi.useFakeTimers();
+        onTestFinished(() => void vi.useRealTimers());
+        const { port, bridge } = start({
+          requestActionEach: (_request, signal) =>
+            new Promise<never>((_resolve, reject) => {
+              signal.addEventListener("abort", () => reject(new DOMException("", "AbortError")));
+            }),
+        });
+        port.fromFrame({ ...each([one]), deadlineMs: 1_000 });
+        bridge.setConsentPending(true);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(port.responseFor("r1")).toBeUndefined();
+        bridge.setConsentPending(false);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(port.responseFor("r1")).toMatchObject({ error: { code: "DEADLINE_EXCEEDED" } });
+      });
     });
 
     it("answers UNSUPPORTED when the host cannot run actions", async () => {

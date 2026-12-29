@@ -48,6 +48,8 @@ export const SPACE_LIMITS = {
   /** Maximum character length of an external URL passed to `navigation.v1.openUrl`. */
   maxExternalUrlLength: 4096,
   maxOperationIdLength: 128,
+  /** Sessions one `agent.v1.requestEach` may name. */
+  maxTargetedRequests: 10,
   maxJsonDepth: 16,
   maxJsonNodes: 16_384,
 } as const;
@@ -109,9 +111,15 @@ export type SpaceNavigationDisplay = (typeof SPACE_NAVIGATION_DISPLAYS)[number];
 /**
  * `agent.v1.request` asks the viewer's space session to carry out one of the space's declared
  * actions. It needs no capability but, like navigation, a click inside the app, and the viewer
- * must be able to edit the space. `agent.v1.progress` reads how far actions have got.
+ * must be able to edit the space. `agent.v1.requestEach` asks sessions of the viewer's by name,
+ * each with its own params, once the viewer allowed it; the space session gets what can't go to
+ * its session. `agent.v1.progress` reads how far actions have got.
  */
-export const SPACE_AGENT_METHODS = ["agent.v1.request", "agent.v1.progress"] as const;
+export const SPACE_AGENT_METHODS = [
+  "agent.v1.request",
+  "agent.v1.requestEach",
+  "agent.v1.progress",
+] as const;
 
 /**
  * `ui.v1.selection` reports what the viewer selected in the space (or `null` once cleared), so
@@ -158,6 +166,7 @@ export const SPACE_METHOD_CAPABILITY: Record<SpaceMethod, SpaceCapability | null
   "navigation.v1.newAutomation": null,
   "navigation.v1.openUrl": null,
   "agent.v1.request": null,
+  "agent.v1.requestEach": null,
   "agent.v1.progress": null,
   "ui.v1.selection": null,
   "ui.v1.pageState": null,
@@ -173,6 +182,7 @@ export const SPACE_MUTATING_METHODS: ReadonlySet<SpaceMethod> = new Set<SpaceMet
   "navigation.v1.newAutomation",
   "navigation.v1.openUrl",
   "agent.v1.request",
+  "agent.v1.requestEach",
 ]);
 
 export type SpaceErrorCode =

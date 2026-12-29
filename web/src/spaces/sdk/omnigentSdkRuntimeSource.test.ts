@@ -3037,6 +3037,34 @@ describe("omnigent SDK runtime", () => {
       },
     );
 
+    it("asks several sessions at once, each with its own key, and freezes the answers", async () => {
+      const asked = client.agent.requestEach!("answered", [
+        { sessionId: "s_one", params: { record: "n1" }, idempotencyKey: "key-1" },
+        { sessionId: "s_two", idempotencyKey: "key-2" },
+      ]);
+      const sent = requestsWithMethod(hostPort, "agent.v1.requestEach");
+      expect(sent).toHaveLength(1);
+      expect(sent[0].params).toEqual({
+        action: "answered",
+        requests: [
+          { sessionId: "s_one", params: { record: "n1" }, operationId: "key-1" },
+          { sessionId: "s_two", params: {}, operationId: "key-2" },
+        ],
+      });
+      const items = [
+        { sessionId: "s_one", actionId: "a1", delivery: "sent", deliveredTo: "session" },
+        { sessionId: "s_two", actionId: null, delivery: "failed", deliveredTo: null },
+      ];
+      respond(hostPort, { id: sent[0].id, ok: true, result: { items } });
+      const outcomes = await asked;
+      expect(outcomes).toEqual(items);
+      expect(Object.isFrozen(outcomes[0])).toBe(true);
+      expect(() => client.agent.requestEach!("answered", [])).toThrow(/1-10 requests/);
+      // Without a key, trying again would make the request a second time.
+      const unnamed = [{ sessionId: "s_one" }] as never;
+      expect(() => client.agent.requestEach!("answered", unnamed)).toThrow(/idempotencyKey/);
+    });
+
     it("keeps a delivered correction when overlapping watches observe different progress", async () => {
       const pending = { ...RUNNING_ITEM, status: "pending" };
       const firstUpdates: { action: { status: string } | null }[] = [];

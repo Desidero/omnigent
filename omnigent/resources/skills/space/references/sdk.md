@@ -210,6 +210,20 @@ export interface OmnigentActionReceipt {
   ) => OmnigentActionWatch;
 }
 
+export interface OmnigentTargetedRequest {
+  sessionId: string;
+  params?: { [key: string]: JsonValue };
+  idempotencyKey: string;
+}
+
+export interface OmnigentTargetedReceipt {
+  sessionId: string;
+  actionId: string | null;
+  delivery: "sent" | "starting" | "merged" | "failed";
+  deliveredTo: "session" | "space_session" | null;
+  error: { code: string; message: string; mayHaveArrived: boolean } | null;
+}
+
 export interface OmnigentActionProgress {
   id: string;
   status: string;
@@ -240,6 +254,11 @@ export interface OmnigentAgent {
     params?: { [key: string]: JsonValue },
     options?: OmnigentMutationOptions,
   ) => Promise<OmnigentActionReceipt>;
+  requestEach?: (
+    action: string,
+    requests: OmnigentTargetedRequest[],
+    options?: OmnigentCallOptions,
+  ) => Promise<OmnigentTargetedReceipt[]>;
   progress: (
     actionIds?: string[],
     options?: OmnigentCallOptions,
@@ -417,8 +436,21 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   resolves with a receipt: `delivery` is `sent`, `starting` (the viewer is starting their space session), or
   `merged` (the same action with the same params was still open, and `actionId` is that one). Retry an unknown
   outcome with `idempotencyKey: error.operationId`; the first receipt comes back even after the action finished.
-- **Following actions.** `agent.progress(actionIds?)` reads up to 20 actions, or the viewer's 10 most recent when
-  none are named. `agent.watch` polls progress (default `intervalMs` 3000, and at least 30 s apart while no action
+- **Asking several sessions.** `agent.requestEach(action, [{ sessionId, params, idempotencyKey }])` asks up to 10 of
+  the viewer's own sessions from one click, each with its own `params`: one message per session. Omnigent asks the
+  viewer once for each session a space names and remembers an Allow with their account. A request whose session
+  isn't allowed, is gone or can't take messages now goes to the space session instead. Save what is sent in records
+  first, a few at a time, and let `params` name them, so either session can finish it. One click covers one call,
+  for about 5 seconds: a later one, after slow saves or a retry of the page's own, waits for the viewer's **Send**
+  as above, so give what is left a button instead of sending it again by itself. It resolves with one receipt per
+  request, in order: `delivery` as above or `failed`, `deliveredTo` `session` or `space_session` (the one that has
+  it), and `error` (`code`, `message`, `mayHaveArrived`). `idempotencyKey` (at most 120 characters) names the
+  request for good: use the record's ID, and to try again after a failure or a timeout, repeat the call with the
+  same keys and `params`; other params under a used key fail with `CONFLICT`. Another key is another request, even
+  for the same params. A call that rejects with `UNAVAILABLE` sent nothing. Older hosts don't have it: use
+  `agent.request` when `typeof client.agent.requestEach !== "function"`. Follow the actions with `agent.watch`.
+- **Following actions.** `agent.progress(actionIds?)` reads up to 20 actions, or the viewer's most recent (at most 20)
+  when none are named. `agent.watch` polls progress (default `intervalMs` 3000, and at least 30 s apart while no action
   is open) and calls its listener with each snapshot, starting with `loading`. It does not poll while the page is off
   screen. Name the actions to follow in options (`{ actionIds: [...] }` or
   `{ actionId }`), or as an argument: `watch(actionId, listener)`, `watch(listener, actionId)` or

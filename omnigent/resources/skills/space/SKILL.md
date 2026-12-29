@@ -44,16 +44,19 @@ for one space to.
   message's `version`, then the one each update returns. After a `CONFLICT`, or
   if the message has none, read the ledger (`state` `all` if it isn't listed)
   and don't rerun a finished one.
+- A message or ledger entry with a `space_id` or `target_session_id` is for one
+  session by name: read `references/named-sessions.md` first. Leave an entry
+  `taken_by` another `session` alone.
 - Stay free to take the next request. Hand long or independent work to a child
   session (`sys_session_create`) with the `action_id` and these reporting
   rules, and record that session on the action (`session_id` in
   `sys_space_action_update`).
 - Run actions that touch the same records one at a time.
 - A second message with an `action_id` you already have is the same request
-  sent again: do not run it twice. A request with a new `action_id` that repeats
-  one still queued or running: set the new one `done` with a plain summary such
-  as "Merged into the scan already running", without action IDs, since the page
-  shows it to the viewer.
+  sent again: do not run it twice. A new `action_id` that repeats one still
+  queued or running, unless it has a `target_session_id` or `space_id`: set it
+  `done` with a plain summary such as "Merged into the scan already running",
+  without action IDs, since the page shows it to the viewer.
 - The page shows each action's status, which Omnigent derives from the sessions
   doing the work. An action whose sessions stop without your report shows as
   `finished_unreported`, so always report how it ended.
@@ -179,13 +182,10 @@ And:
 
 Read these with `read_skill_file` (`skill_name` `space`) when you need them:
 
-- `references/sdk.md`: the `window.omnigent` SDK, its types and how each part behaves. Read it before
-  writing a page's script.
+- `references/sdk.md`: the `window.omnigent` SDK, its types and behavior.
 - `references/revisions.md`: what a revision declares (capabilities, collections and their schema keywords,
   scopes, defaults, constraints, actions, guide, automation).
-- `references/design.md`: the design kit's tokens (with the text each may carry), its classes, and the
-  pending, failed and disabled states.
-- `references/example-page.html`: a working page with a records list, an add field, an action button and
-  an on-load watch.
-- `references/templates.md`: making a template from a space: a new space made as a template, with a
-  generalized page, made-up sample data and no publishing by you. Read it when a person asks for one.
+- `references/design.md`: the design kit's tokens and classes, and the pending, failed and
+  disabled states.
+- `references/example-page.html`: a working page with records, an action button and a watch.
+- `references/templates.md`: making a template from a space. Read it when a person asks for one.

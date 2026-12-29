@@ -327,6 +327,25 @@
     return { result: clone(receipt) };
   }
 
+  // Every named session takes its request, as if the viewer had allowed it.
+  function requestEach(params) {
+    var refused = null;
+    var items = (params.requests || []).map(function (request) {
+      var answer = requestAction({
+        action: params.action, params: request.params, operationId: request.operationId,
+      });
+      if (answer.result === undefined) refused = refused || answer;
+      return {
+        sessionId: request.sessionId,
+        actionId: answer.result ? answer.result.actionId : null,
+        delivery: answer.result ? answer.result.delivery : 'failed',
+        deliveredTo: 'session',
+        error: null,
+      };
+    });
+    return refused || { result: { items: items } };
+  }
+
   // Named IDs answer in request order, and an unknown ID is a not_found item (as the service
   // answers it), so a page watching that ID settles. With no IDs, the viewer's recent actions.
   function progressFor(params) {
@@ -443,6 +462,8 @@
         return writeDocument(method, params);
       case 'agent.v1.request':
         return requestAction(params);
+      case 'agent.v1.requestEach':
+        return requestEach(params);
       case 'agent.v1.progress':
         return progressFor(params);
       case 'sessions.v1.list':

@@ -3,7 +3,7 @@
 
 import { randomUUID } from "@/lib/randomUUID";
 import { newSessionHoldsSpaceDraft } from "@/shell/landingDrafts";
-import { sendUserMessage } from "@/lib/sessionsApi";
+import { HOST_OFFLINE_CODE, SANDBOX_STARTING_CODE, sendUserMessage } from "@/lib/sessionsApi";
 import { queueSpaceComposerQuote } from "@/lib/spaceComposerQuotes";
 import {
   exitSpaceRailFullScreen,
@@ -15,13 +15,20 @@ import {
 } from "@/lib/spaceRailTabs";
 
 import { openSpaceComposerDock, type SpaceSelectionRect } from "@/lib/spaceComposerDock";
-import type { SpaceActionRequest, SpaceSelection } from "./spaceBridge";
+import type { SpaceActionRequest, SpaceEachRequest, SpaceSelection } from "./spaceBridge";
 import { BridgeError } from "./spaceBridge";
 import { SPACE_SKILL_INSTRUCTION, spacePromptLabel } from "./spaceBuild";
 import { composeSpaceContextPrompt, spaceBoardNewSessionUrl, spaceSessionUrl } from "./spacePages";
-import type { Space, SpaceActionRecord } from "../api/spaceApi";
+import { untilAborted } from "./spaceTickets";
+import type { Space, SpaceActionRecord, SpaceActionSession } from "../api/spaceApi";
 import {
+  allowSpaceActionSessions,
+  checkSpaceActionSessions,
   getHomeSpaceSession,
+  handOverSpaceAction,
+  refusedSpaceActionSend,
+  type SpaceHandOverReason,
+  startSpaceActionSend,
   getSpaceSession,
   linkSpaceToSession,
   onSpaceActionsMoving,
@@ -339,16 +346,27 @@ export function composeSpaceSessionPrompt(app: Pick<Space, "id" | "name">): stri
  * The message that hands one ledger entry to the space session. It carries the version only
  * while nothing has taken the entry up: a session can finish an entry it read from the ledger
  * before its message is sent, and must then look there instead of starting it again.
+ *
+ * `about` is added for an action meant for a session by name: which space asks, since that
+ * session may not know it, and, when the space session takes it instead, whom it was for and why.
  */
-export function spaceActionMessage(entry: {
-  id: string;
-  version: string;
-  state: SpaceActionRecord["state"];
-  action: string;
-  params: Record<string, unknown>;
-}): string {
+export function spaceActionMessage(
+  entry: {
+    id: string;
+    version: string;
+    state: SpaceActionRecord["state"];
+    action: string;
+    params: Record<string, unknown>;
+  },
+  about: {
+    space_id?: string;
+    space?: string;
+    target_session_id?: string;
+    target_reason?: SpaceHandOverReason;
+  } = {},
+): string {
   const version = entry.state === "queued" ? { version: entry.version } : {};
-  return `Space action\n${JSON.stringify({ action_id: entry.id, ...version, action: entry.action, params: entry.params })}`;
+  return `Space action\n${JSON.stringify({ ...about, action_id: entry.id, ...version, action: entry.action, params: entry.params })}`;
 }
 
 /** Forgets every session this tab was about to start for a space, and kept deliveries; for tests. */
@@ -359,6 +377,8 @@ export function forgetSpaceSessionStarts(): void {
   startingSessions.clear();
   lastOpenedBeside.clear();
   actionMoves.clear();
+  eachTurns.clear();
+  refusedAttempts.clear();
 }
 
 /** Remembers that this tab opened New session for the space's session, so it is adopted once started. */
@@ -403,14 +423,35 @@ function addPendingRequest(
 class DeliveryRefused extends Error {}
 
 async function deliverMessage(
+  sessionId: string,
+  message: string,
+  {
+    refuseWhenOffline = false,
+    refuseWhenNotStarted = refuseWhenOffline,
+  }: {
+    /** For a caller with somewhere else to send it: refused at once while its host is offline. */
+    refuseWhenOffline?: boolean;
+    /** Refused when its host can't start it: nothing runs there, it only shows the failure. */
+    refuseWhenNotStarted?: boolean;
+  } = {},
+): Promise<void> {
+  const result = await (refuseWhenOffline
+    ? sendUserMessage(sessionId, message, undefined, { holdWhenHostOffline: true })
+    : sendUserMessage(sessionId, message));
+  if (refuseWhenNotStarted && result?.rejected) {
+    throw new DeliveryFailed("UNAVAILABLE", "That session couldn't be started.", true);
+  }
+  // A refused message is answered like an accepted one, with `denied` set.
+  if (result?.denied) throw new DeliveryRefused("A policy in that session refused the request.");
+}
+
+async function deliverAction(
   appId: string,
   sessionId: string,
   message: string,
   actionId?: string,
 ): Promise<void> {
-  const result = await sendUserMessage(sessionId, message);
-  // A refused message is answered like an accepted one, with `denied` set.
-  if (result?.denied) throw new DeliveryRefused("A policy in that session refused the request.");
+  await deliverMessage(sessionId, message);
   if (actionId) {
     // The message reached the session, so it isn't sent again; a record that still fails is
     // kept and tried again instead.
@@ -438,11 +479,15 @@ export function mayHaveBeenDelivered(error: unknown): boolean {
 }
 
 function deliveryError(target: string, error: unknown): DeliveryFailed {
+  if (error instanceof DeliveryFailed) return error;
   if (error instanceof DeliveryRefused) {
     return new DeliveryFailed("PERMISSION_DENIED", error.message, true);
   }
-  const status = (error as { status?: unknown })?.status;
-  const notSent = typeof status === "number" && status >= 400 && status < 500;
+  const { status, code } = (error ?? {}) as { status?: unknown; code?: unknown };
+  const notSent =
+    (typeof status === "number" && status >= 400 && status < 500) ||
+    code === HOST_OFFLINE_CODE ||
+    code === SANDBOX_STARTING_CODE;
   const detail = error instanceof Error ? error.message : String(error);
   return new DeliveryFailed(
     "UNAVAILABLE",
@@ -491,6 +536,11 @@ function unrecordedSession(appId: string, actionId: string): string | null {
     if (bySpace.get(appId)?.has(actionId)) return sessionId;
   }
   return null;
+}
+
+/** Stops trying to record `actionId`'s delivery. */
+function forgetUnrecordedDelivery(appId: string, actionId: string): void {
+  for (const bySpace of unrecordedDeliveries.values()) bySpace.get(appId)?.delete(actionId);
 }
 
 /** Forgets the kept deliveries; for tests. */
@@ -587,6 +637,9 @@ function sessionGone(error: unknown): boolean {
   return status === 404 || status === 403 || status === 410;
 }
 
+const textOf = (message: string | (() => string)): string =>
+  typeof message === "string" ? message : message();
+
 /**
  * Delivers `message` to the session the space is shown beside (`railSessionId`), or else to the
  * viewer's space session, then opens that session with `reveal`. An action requested beside a
@@ -597,7 +650,8 @@ function sessionGone(error: unknown): boolean {
  */
 export async function openSpaceSession(
   app: SpaceInfo,
-  message: string,
+  /** A function when a refused send changes it: called again for New session. */
+  messageNow: string | (() => string),
   navigate: SpaceNavigate,
   {
     deliver,
@@ -607,6 +661,8 @@ export async function openSpaceSession(
     homeProjectId,
     onDelivered,
     signal,
+    whileShown,
+    send = (sessionId) => deliverAction(app.id, sessionId, textOf(messageNow), actionId),
   }: {
     deliver: boolean;
     actionId?: string;
@@ -623,6 +679,10 @@ export async function openSpaceSession(
      * sent, queued as pending or navigated to.
      */
     signal?: AbortSignal;
+    /** Cancels only opening New session, for a viewer who left the space meanwhile. */
+    whileShown?: AbortSignal;
+    /** Posts the message to the space session and records it, for a caller with its own way. */
+    send?: (sessionId: string) => Promise<void>;
     /**
      * For a request left in New session (`"starting"`): called once the session started there
      * got it in its first message. Never called when New session is left, or its prompt sent
@@ -668,7 +728,7 @@ export async function openSpaceSession(
   if (target !== undefined) {
     if (deliver) {
       try {
-        await deliverMessage(app.id, target, message, actionId);
+        await send(target);
       } catch (error) {
         throw deliveryError("This session", error);
       }
@@ -680,7 +740,7 @@ export async function openSpaceSession(
   if (sessionId !== null) {
     try {
       if (deliver) {
-        await deliverMessage(app.id, sessionId, message, actionId);
+        await send(sessionId);
       }
       if (show) {
         await openSpaceInSession(app.id, sessionId, navigate);
@@ -692,7 +752,9 @@ export async function openSpaceSession(
       }
     }
   }
-  const requests = addPendingRequest(app.id, message, actionId, onDelivered);
+  stopIfCancelled();
+  if (whileShown?.aborted) throw new BridgeError("CANCELLED", "The viewer left the space.");
+  const requests = addPendingRequest(app.id, textOf(messageNow), actionId, onDelivered);
   const prompt = [composeSpaceSessionPrompt(app), ...requests].join("\n\n");
   if (spaceFillsScreen(app.id)) {
     // The space stays full screen: New session's composer holds the requests, and the Create
@@ -794,6 +856,450 @@ export async function requestSpaceAction(
     signal,
   });
   return { actionId: entry.id, delivery };
+}
+
+/** What became of one of a `requestSpaceActionEach` call's requests. */
+export interface SpaceEachOutcome {
+  sessionId: string;
+  actionId: string | null;
+  delivery: "sent" | "starting" | "merged" | "failed";
+  deliveredTo: "session" | "space_session" | null;
+  error: { code: string; message: string; mayHaveArrived: boolean } | null;
+}
+
+/** Asks the viewer about `asked`, and names `others`, which get theirs whatever they answer. */
+export type AskSendAccess = (
+  asked: SpaceActionSession[],
+  others: SpaceActionSession[],
+  signal?: AbortSignal,
+) => Promise<boolean>;
+
+/** The last `requestSpaceActionEach` call of each space: the next one waits for it. */
+const eachTurns = new Map<string, Promise<unknown>>();
+
+/**
+ * This tab's last try to send an entry (`space/action`), kept once every one so far ended without
+ * a session having it. The next one uses it again, so the server still knows that.
+ */
+const refusedAttempts = new Map<string, string>();
+
+const refusedByServer = (error: unknown): boolean => {
+  const status = (error as { status?: unknown })?.status;
+  return typeof status === "number" && status >= 400 && status < 500;
+};
+
+/**
+ * Queues one action for each named session of the viewer's and hands it over there. `allow` asks
+ * the viewer about the sessions this space may not send to yet. A request whose session isn't
+ * allowed, is gone, or can't take messages now goes to the viewer's space session instead, so it
+ * isn't lost. Each request keeps one ledger entry, which says who does it: a retry follows that,
+ * and one that a session may already have is never sent anywhere else. Calls take turns, so the
+ * same request made twice at once sees what became of the first.
+ */
+export async function requestSpaceActionEach(
+  app: SpaceInfo,
+  { action, requests }: SpaceEachRequest,
+  navigate: SpaceNavigate,
+  {
+    revisionId,
+    allow,
+    railSessionId,
+    signal,
+    whileShown,
+    homeProjectId,
+  }: {
+    /** The revision of the page that asks: an Allow is for that one. */
+    revisionId: string;
+    allow: AskSendAccess;
+    railSessionId?: string;
+    signal?: AbortSignal;
+    /** Also ends once the viewer leaves the space: only then may New session open for it. */
+    whileShown?: AbortSignal;
+    homeProjectId?: string;
+  },
+): Promise<SpaceEachOutcome[]> {
+  if (!app.permissions.publish) {
+    throw new BridgeError(
+      "PERMISSION_DENIED",
+      "Running actions on this space needs Can edit space access.",
+    );
+  }
+  const stopIfCancelled = () => {
+    if (signal?.aborted) throw new BridgeError("CANCELLED", "The call was cancelled.");
+  };
+  const ids = requests.map(({ sessionId }) => sessionId);
+  let sessions: SpaceActionSession[] | null;
+  let registered: string | null;
+  try {
+    [sessions, registered] = await Promise.all([
+      checkSpaceActionSessions(app.id, ids, revisionId, signal).catch((error: unknown) => {
+        // An older server can't name sessions: the space session gets everything.
+        if ((error as { status?: unknown })?.status === 404) return null;
+        throw error;
+      }),
+      // On a Home tab the router takes the space session's part, so nothing is its own yet.
+      homeProjectId === undefined ? getSpaceSession(app.id, signal) : null,
+    ]);
+  } catch (error) {
+    stopIfCancelled();
+    // Guessing who may get what could send a request to two sessions, so nothing is sent.
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new DeliveryFailed("UNAVAILABLE", `Nothing was sent: ${detail}`, true);
+  }
+
+  const direct = new Set<string>();
+  const asked: SpaceActionSession[] = [];
+  for (const session of sessions ?? []) {
+    if (!session.available || session.id === registered) continue;
+    if (session.allowed) direct.add(session.id);
+    else asked.push(session);
+  }
+  if (asked.length > 0) {
+    stopIfCancelled();
+    const others = (sessions ?? []).filter(({ id }) => direct.has(id));
+    if (await allow(asked, others, signal)) {
+      const allowed = asked.map(({ id }) => id);
+      try {
+        await allowSpaceActionSessions(app.id, allowed, revisionId);
+        allowed.forEach((id) => direct.add(id));
+      } catch {
+        // Not recorded (the space changed meanwhile, say), so it isn't allowed.
+      }
+    }
+  }
+
+  return inTurn(app.id, signal, () =>
+    dispatchEach(app, action, requests, sessions === null ? null : direct, navigate, {
+      revisionId,
+      railSessionId,
+      signal,
+      whileShown,
+      homeProjectId,
+    }),
+  );
+}
+
+/** Runs `run` once the space's earlier calls are done, so each sees what became of the last. */
+async function inTurn<T>(
+  appId: string,
+  signal: AbortSignal | undefined,
+  run: () => Promise<T>,
+): Promise<T> {
+  const before = eachTurns.get(appId);
+  let endTurn: () => void = () => {};
+  const turn = new Promise<void>((resolve) => {
+    endTurn = resolve;
+  });
+  const settled = Promise.all([before, turn]);
+  eachTurns.set(appId, settled);
+  try {
+    if (before !== undefined) {
+      await (signal === undefined ? before : untilAborted(before, signal).catch(() => undefined));
+    }
+    if (signal?.aborted) throw new BridgeError("CANCELLED", "The call was cancelled.");
+    return await run();
+  } finally {
+    endTurn();
+    // A call that gave up waiting still leaves the earlier one before the next.
+    void settled.then(() => {
+      if (eachTurns.get(appId) === settled) eachTurns.delete(appId);
+    });
+  }
+}
+
+/** The server didn't let a send begin, or couldn't be asked: no message left. */
+class SendNotStarted extends DeliveryFailed {
+  /** The status the server answered with, if it did: 409 when another session may have it. */
+  readonly answer: unknown;
+  constructor(error: unknown) {
+    super("UNAVAILABLE", error instanceof Error ? error.message : String(error), true);
+    this.answer = (error as { status?: unknown })?.status;
+  }
+}
+
+/**
+ * Queues each request and sends it, `direct` ones to the session they name and the rest to the
+ * space session. `direct` is null for a server that can't name sessions.
+ */
+async function dispatchEach(
+  app: SpaceInfo,
+  action: string,
+  requests: SpaceEachRequest["requests"],
+  direct: ReadonlySet<string> | null,
+  navigate: SpaceNavigate,
+  {
+    revisionId,
+    signal,
+    ...spaceSessionOptions
+  }: {
+    revisionId: string;
+    railSessionId?: string;
+    signal?: AbortSignal;
+    whileShown?: AbortSignal;
+    homeProjectId?: string;
+  },
+): Promise<SpaceEachOutcome[]> {
+  const stopIfCancelled = () => {
+    if (signal?.aborted) throw new BridgeError("CANCELLED", "The call was cancelled.");
+  };
+  const outcomes = new Map<string, SpaceEachOutcome>();
+  const entries = new Map<string, SpaceActionRecord>();
+  const attemptKey = (entry: SpaceActionRecord) => `${app.id}/${entry.id}`;
+  const fail = (sessionId: string, error: unknown, mayHaveArrived: boolean) => {
+    const entry = entries.get(sessionId);
+    // An earlier try may have reached a session, whatever became of this one.
+    const before = typeof entry?.sentTo === "string" && !refusedAttempts.has(attemptKey(entry));
+    outcomes.set(sessionId, {
+      sessionId,
+      actionId: entry?.id ?? null,
+      delivery: "failed",
+      deliveredTo: null,
+      error: {
+        code: (error as { code?: unknown })?.code?.toString() ?? "UNAVAILABLE",
+        message: error instanceof Error ? error.message : String(error),
+        mayHaveArrived: mayHaveArrived || before,
+      },
+    });
+  };
+  const succeed = (
+    sessionId: string,
+    entry: SpaceActionRecord,
+    to: string | null,
+    delivery?: "starting",
+  ) => {
+    const named = to === null ? entry.takenBy === "session" : to === sessionId;
+    outcomes.set(sessionId, {
+      sessionId,
+      actionId: entry.id,
+      delivery: delivery ?? (entry.merged ? "merged" : "sent"),
+      deliveredTo: named ? "session" : "space_session",
+      error: null,
+    });
+  };
+
+  // One after the other: each changes the viewer's one record of open actions.
+  let lastWrite: Promise<unknown> = Promise.resolve();
+  const inOrder = <T>(write: () => Promise<T>): Promise<T> => {
+    const next = lastWrite.then(write);
+    lastWrite = next.catch(() => undefined);
+    return next;
+  };
+  for (const { sessionId, params, operationId } of requests) {
+    const queue = (takenBy: "session" | "space_session") => {
+      stopIfCancelled();
+      return queueSpaceAction(app.id, {
+        action,
+        params,
+        operationId,
+        ...(direct === null ? {} : { target: { sessionId, takenBy, revisionId } }),
+      });
+    };
+    try {
+      const named = direct?.has(sessionId) === true;
+      const entry = await queue(named ? "session" : "space_session").catch((error: unknown) => {
+        // No longer allowed, or too many open there: the space session can still have it.
+        const { code } = error as { code?: unknown };
+        if (named && (code === "PERMISSION_DENIED" || code === "RESOURCE_EXHAUSTED")) {
+          return queue("space_session");
+        }
+        throw error;
+      });
+      entries.set(sessionId, entry);
+    } catch (error) {
+      stopIfCancelled();
+      // Without an answer, or when the key already names a request, that one may have arrived.
+      const conflict = (error as { status?: unknown })?.status === 409;
+      fail(sessionId, error, conflict || !refusedByServer(error));
+    }
+  }
+  stopIfCancelled();
+
+  /**
+   * Posts an entry to a session, which the server records first: it then knows who may have it,
+   * whatever happens to this tab. Checked there again: whether the session may still get it.
+   */
+  const sendTo = async (
+    entry: SpaceActionRecord,
+    to: string,
+    /** Read once the send is recorded, which gives the entry a new version. */
+    messageOf: (entry: SpaceActionRecord) => string,
+    options: Parameters<typeof deliverMessage>[2],
+  ): Promise<void> => {
+    const key = attemptKey(entry);
+    const attempt = refusedAttempts.get(key) ?? randomUUID();
+    // Only while no other try may have reached a session does a refusal say that none has it.
+    const onlyTry = refusedAttempts.has(key) || typeof entry.sentTo !== "string";
+    const noneHasIt = () => {
+      if (onlyTry) refusedAttempts.set(key, attempt);
+    };
+    refusedAttempts.delete(key);
+    await inOrder(async () => {
+      try {
+        stopIfCancelled();
+        const started = await startSpaceActionSend(app.id, entry.id, {
+          sessionId: to,
+          attempt,
+          revisionId,
+        });
+        entry.version = started.version;
+        if (!signal?.aborted) return;
+        // Taken back, so a later try from anywhere finds that no session has it.
+        if (onlyTry) await refusedSpaceActionSend(app.id, entry.id, attempt).catch(() => undefined);
+        stopIfCancelled();
+      } catch (error) {
+        noneHasIt();
+        throw error instanceof BridgeError ? error : new SendNotStarted(error);
+      }
+    });
+    try {
+      await deliverMessage(to, messageOf(entry), options);
+    } catch (error) {
+      if (deliveryError("That session", error).notSent) noneHasIt();
+      throw error;
+    }
+    keepUnrecordedDeliveries(app.id, to, [entry.id]);
+    await inOrder(() => recordUnrecordedDeliveries(to));
+  };
+
+  /** Whether a session already has it; its receipt then says so. */
+  const alreadySent = async (sessionId: string, entry: SpaceActionRecord): Promise<boolean> => {
+    const unrecorded = unrecordedSession(app.id, entry.id);
+    if (unrecorded !== null) await inOrder(() => recordUnrecordedDeliveries(unrecorded));
+    let to = entry.delivered ? (entry.sentTo ?? null) : undefined;
+    if (unrecorded !== null) {
+      const recorded = unrecordedSession(app.id, entry.id) === null;
+      if (recorded || direct === null || unrecorded === entry.sentTo) to = unrecorded;
+      else {
+        // The server doesn't know that session has it: New session's first message is recorded
+        // only afterwards. It still counts while that session is there.
+        try {
+          const [session] = await checkSpaceActionSessions(
+            app.id,
+            [unrecorded],
+            revisionId,
+            signal,
+          );
+          if (session?.available) to = unrecorded;
+          else forgetUnrecordedDelivery(app.id, entry.id);
+        } catch (error) {
+          fail(sessionId, error, true);
+          return true;
+        }
+      }
+    }
+    if (to === undefined) return false;
+    succeed(sessionId, entry, to);
+    return true;
+  };
+
+  const sendToNamed = async (sessionId: string, entry: SpaceActionRecord): Promise<void> => {
+    if (await alreadySent(sessionId, entry)) return;
+    let reason: SpaceHandOverReason;
+    try {
+      const messageOf = (sent: SpaceActionRecord) =>
+        spaceActionMessage(sent, { space_id: app.id, space: app.name });
+      await sendTo(entry, sessionId, messageOf, { refuseWhenOffline: true });
+      succeed(sessionId, entry, sessionId);
+      return;
+    } catch (error) {
+      if (error instanceof BridgeError && error.code === "CANCELLED") {
+        fail(sessionId, error, false);
+        return;
+      }
+      const refused = deliveryError("That session", error);
+      const denied = refused.code === "PERMISSION_DENIED";
+      if (error instanceof SendNotStarted ? error.answer !== 403 : !refused.notSent) {
+        fail(sessionId, refused, !(error instanceof SendNotStarted) || error.answer === 409);
+        return;
+      }
+      if (error instanceof SendNotStarted) reason = "not_allowed";
+      else reason = denied ? "refused" : "unreachable";
+    }
+    try {
+      const attempt = refusedAttempts.get(attemptKey(entry));
+      const handed = await inOrder(() =>
+        handOverSpaceAction(app.id, entry.id, { attempt, reason }),
+      );
+      entries.set(sessionId, handed);
+    } catch (error) {
+      // 409: another try, in another tab say, may have reached it.
+      fail(sessionId, error, (error as { status?: unknown })?.status === 409);
+    }
+  };
+
+  const sendToSpaceSession = async (sessionId: string, entry: SpaceActionRecord): Promise<void> => {
+    if (await alreadySent(sessionId, entry)) return;
+    const messageFor = (to: string | null) =>
+      spaceActionMessage(
+        entry,
+        to === sessionId || direct === null
+          ? {}
+          : { target_session_id: sessionId, target_reason: entry.targetReason ?? "not_allowed" },
+      );
+    let sentTo: string | null = null;
+    const send = async (to: string): Promise<void> => {
+      sentTo = to;
+      try {
+        await sendTo(entry, to, () => messageFor(to), { refuseWhenNotStarted: true });
+      } catch (error) {
+        const attempt = refusedAttempts.get(attemptKey(entry));
+        if (attempt !== undefined && !(error instanceof SendNotStarted)) {
+          // The next one may be another session, once the server knows this one has nothing.
+          const refused = await inOrder(() =>
+            refusedSpaceActionSend(app.id, entry.id, attempt),
+          ).catch(() => {
+            throw deliveryError("Your space session", error);
+          });
+          entry.version = refused.version;
+        }
+        throw error;
+      }
+    };
+    try {
+      stopIfCancelled();
+      if (typeof entry.sentTo === "string") {
+        // It may have it already, so no other session gets it, whichever is registered now.
+        await send(entry.sentTo).catch((error: unknown) => {
+          throw deliveryError("That session", error);
+        });
+        succeed(sessionId, entry, sentTo);
+        return;
+      }
+      if (spaceSessionStarting(app.id)) {
+        throw new DeliveryFailed(
+          "UNAVAILABLE",
+          "Your space session is starting. Try again once it has.",
+          true,
+        );
+      }
+      const delivery = await openSpaceSession(app, () => messageFor(null), navigate, {
+        deliver: true,
+        actionId: entry.id,
+        reveal: false,
+        signal,
+        ...spaceSessionOptions,
+        ...(direct === null ? {} : { send }),
+      });
+      if (delivery === "starting") succeed(sessionId, entry, "", "starting");
+      else succeed(sessionId, entry, sentTo ?? "");
+    } catch (error) {
+      const conflict = error instanceof SendNotStarted && error.answer === 409;
+      fail(sessionId, error, conflict || (error instanceof DeliveryFailed && !error.notSent));
+    }
+  };
+
+  // Named sessions at once: waking one doesn't hold up the others.
+  await Promise.all(
+    [...entries].map(([sessionId, entry]) =>
+      entry.takenBy === "session" ? sendToNamed(sessionId, entry) : undefined,
+    ),
+  );
+  // Then the space session, one after the other: without one they all join the one being started.
+  for (const { sessionId } of requests) {
+    const entry = entries.get(sessionId);
+    if (entry !== undefined && !outcomes.has(sessionId)) await sendToSpaceSession(sessionId, entry);
+  }
+  return requests.map(({ sessionId }) => outcomes.get(sessionId) as SpaceEachOutcome);
 }
 
 /**

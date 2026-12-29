@@ -8,7 +8,7 @@ import {
   within,
 } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import {
   SPACE_CONTENT_SECURITY_POLICY,
@@ -863,6 +863,164 @@ describe("SpaceFrame", () => {
       fireEvent.pointerDown(getByText("Composer"));
 
       expect(await requestAction("r1")).toContain("only right after a click in the space");
+    });
+
+    describe("sending to named sessions", () => {
+      const editor = { ...APP, permissions: { ...APP.permissions, publish: true } };
+      const question = "Let this space send to these sessions?";
+      let calls: { method: string; path: string; body: unknown }[];
+      let allowed: boolean;
+      let delivered: boolean;
+      let queued: Record<string, unknown> | undefined;
+
+      beforeEach(() => {
+        calls = [];
+        allowed = false;
+        delivered = false;
+        queued = undefined;
+        vi.stubGlobal(
+          "fetch",
+          vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+            const path = String(url);
+            const method = init?.method ?? "GET";
+            const body = typeof init?.body === "string" ? JSON.parse(init.body) : null;
+            calls.push({ method, path, body });
+            let answer: unknown = { items: [] };
+            if (path.includes("/action-sessions?")) {
+              const session = { title: "Bough", available: true, allowed };
+              answer = { items: [{ session_id: "s_bough", ...session }] };
+            } else if (path.endsWith("/action-sessions") && method === "POST") {
+              allowed = true;
+            } else if (path.endsWith("/actions") && method === "POST") {
+              queued ??= {
+                action: "run_card",
+                params: {},
+                state: "queued",
+                target_session_id: body.target_session_id,
+                taken_by: body.taken_by,
+              };
+              answer = { id: "a1", version: "v1", value: queued, delivered };
+            } else if (path.endsWith("/actions/a1/sending")) {
+              answer = { id: "a1", version: "v2", value: queued, sent_to: body.session_id };
+            } else if (path.endsWith("/actions/a1/delivery")) {
+              delivered = true;
+            } else if (path.startsWith("/v1/spaces/app-1/session")) {
+              answer = { session_id: "s_main", version: "v" };
+            }
+            return new Response(JSON.stringify(answer), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }),
+        );
+      });
+      afterEach(() => vi.unstubAllGlobals());
+
+      function askEach() {
+        const view = render(
+          <MemoryRouter>
+            <SpaceFrame app={editor} content={CONTENT} onRevisionChanged={() => {}} />
+          </MemoryRouter>,
+        );
+        const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+        const frameWindow = frame.contentWindow as Window;
+        vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+        greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+        const port = FakeMessageChannel.created.at(-1)?.port1 as FakeMessageChannel["port1"];
+        const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+        const ask = (id: string) =>
+          onMessage(
+            new MessageEvent("message", {
+              data: {
+                v: 1,
+                kind: "request",
+                id,
+                method: "agent.v1.requestEach",
+                params: {
+                  action: "run_card",
+                  requests: [{ sessionId: "s_bough", params: {}, operationId: "k1" }],
+                },
+                deadlineMs: 5_000,
+              },
+            }),
+          );
+        act(() => {
+          frame.focus();
+          ask("r1");
+        });
+        const response = (id = "r1") =>
+          port.postMessage.mock.calls
+            .map(([message]) => message as { kind: string; id: string; result?: unknown })
+            .find((message) => message.kind === "response" && message.id === id);
+        const clickAgain = (id: string) =>
+          act(() => {
+            frame.blur();
+            frame.focus();
+            ask(id);
+          });
+        return { response, clickAgain };
+      }
+      const messaged = () =>
+        calls.filter(({ path }) => path.endsWith("/events")).map(({ path }) => path);
+
+      it("names the sessions, and sends there once the viewer allows it", async () => {
+        const { response } = askEach();
+        const dialog = await screen.findByRole("dialog", { name: question });
+        expect(within(dialog).getByText(/Bough/)).toBeVisible();
+        expect(messaged()).toEqual([]);
+
+        fireEvent.click(within(dialog).getByRole("button", { name: "Allow" }));
+
+        await waitFor(() =>
+          expect(response()).toMatchObject({
+            result: { items: [{ sessionId: "s_bough", deliveredTo: "session" }] },
+          }),
+        );
+        expect(messaged()).toEqual(["/v1/sessions/s_bough/events"]);
+        expect(
+          calls.find(({ method, path }) => method === "POST" && path.endsWith("/action-sessions"))
+            ?.body,
+        ).toEqual({ session_ids: ["s_bough"], revision_id: CONTENT.revision_id });
+        expect(screen.queryByRole("dialog", { name: question })).toBeNull();
+      });
+
+      it("gives a second click the answer to the first one's question", async () => {
+        // The lookup is slow, so the second click comes before the question covers the page.
+        const realNow = Date.now;
+        let later = 0;
+        const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + later);
+        onTestFinished(() => clock.mockRestore());
+        const { response, clickAgain } = askEach();
+        later = 2_000;
+        clickAgain("r2");
+        await screen.findByRole("dialog", { name: question });
+        await waitFor(() =>
+          expect(calls.filter(({ path }) => path.includes("/action-sessions?"))).toHaveLength(2),
+        );
+        fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+
+        await waitFor(() => expect(response("r1") && response("r2")).toBeTruthy());
+        for (const id of ["r1", "r2"]) {
+          expect(response(id)).toMatchObject({ result: { items: [{ deliveredTo: "session" }] } });
+        }
+        expect(messaged()).toEqual(["/v1/sessions/s_bough/events"]);
+        expect(screen.queryByRole("dialog", { name: question })).toBeNull();
+      });
+
+      it("sends to the space session after Not now, and remembers no Allow", async () => {
+        const { response } = askEach();
+        fireEvent.click(await screen.findByRole("button", { name: "Not now" }));
+
+        await waitFor(() =>
+          expect(response()).toMatchObject({
+            result: { items: [{ sessionId: "s_bough", deliveredTo: "space_session" }] },
+          }),
+        );
+        expect(messaged()).toEqual(["/v1/sessions/s_main/events"]);
+        expect(
+          calls.some(({ method, path }) => method === "POST" && path.endsWith("/action-sessions")),
+        ).toBe(false);
+      });
     });
 
     describe("Home tab routing", () => {

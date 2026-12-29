@@ -465,6 +465,29 @@ def test_a_declared_action_replays_its_original_receipt_under_the_same_key(tmp_p
     assert different["error"]["code"] == "CONFLICT"
 
 
+def test_one_request_for_several_sessions_answers_for_each(tmp_path: Path) -> None:
+    def each(action: str) -> dict:
+        requests = [
+            {"sessionId": session, "params": {"text": session}, "operationId": f"op-{session}"}
+            for session in ("s_one", "s_two")
+        ]
+        return {
+            "method": "agent.v1.requestEach",
+            "params": {"action": action, "requests": requests},
+        }
+
+    sent, undeclared = _run_stand_in(tmp_path, SEED, [each("summarize"), each("nothing")])[
+        "responses"
+    ]
+    items = sent["result"]["items"]
+    assert [(item["sessionId"], item["delivery"], item["deliveredTo"]) for item in items] == [
+        ("s_one", "sent", "session"),
+        ("s_two", "sent", "session"),
+    ]
+    assert len({item["actionId"] for item in items}) == 2
+    assert undeclared["error"]["code"] == "INVALID_ARGUMENT"
+
+
 def test_a_setup_error_is_one_clear_message_with_exit_2(tmp_path: Path) -> None:
     """A missing file, malformed JSON or a non-numeric width exits 2 with one message, with no
     traceback and no output directory. A failed check exits 1."""
