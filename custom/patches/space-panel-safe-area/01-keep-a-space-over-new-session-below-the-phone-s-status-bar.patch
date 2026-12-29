@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Tue, 29 Dec 2026 00:59:57 +0000
+Subject: [PATCH] fix(web): keep a space over New session below the phone's
+ status bar
+
+In the phone apps a space opened without a session drew its controls under
+the clock and the Dynamic Island, where they can't be tapped. It now gets the
+same insets as the space drawer over a session.
+
+The button that brings the space back now sits below the header there too. On
+a tablet with the sidebar open it lay over the header's controls, because
+pages skip the header's clearance then; it now uses the header's real height.
+
+Not upstream yet: to be proposed; drop this copy once it merges.
+
+Docs: none (fix)
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ web/src/index.css                        |  1 +
+ web/src/spaces/ui/SpaceRailTabs.test.tsx | 44 ++++++++++++++++++++++++
+ web/src/spaces/ui/SpaceRailTabs.tsx      |  3 +-
+ 3 files changed, 47 insertions(+), 1 deletion(-)
+
+diff --git a/web/src/index.css b/web/src/index.css
+index eb6145a864f3e4d107b6c44084f1534db9904ced..0d619d603b6a58f956ed7fa7782d31e1117cbfe2 100644
+--- a/web/src/index.css
++++ b/web/src/index.css
+@@ -1820,6 +1820,7 @@ html[data-electron-mac] .breadcrumb-folder {
+     [data-testid="execution-logs-panel"],
+     [data-testid="file-viewer"],
+     [data-testid="files-panel-drawer"],
++    [data-testid="space-new-session-panel"],
+     [data-testid="terminals-panel"],
+     .mobile-panel-drawer
+   ):not(aside[aria-label="Workspace"] *):not([data-collapsed]):not(.is-peek) {
+diff --git a/web/src/spaces/ui/SpaceRailTabs.test.tsx b/web/src/spaces/ui/SpaceRailTabs.test.tsx
+index 7da5c128a60e7ac197dabc197f7cc62b0953ab66..b5d28e8ab244ebee6481f4ae0cef6a2dda4731eb 100644
+--- a/web/src/spaces/ui/SpaceRailTabs.test.tsx
++++ b/web/src/spaces/ui/SpaceRailTabs.test.tsx
+@@ -1,3 +1,5 @@
++import { readFileSync } from "node:fs";
++
+ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+ import { type ReactNode, useEffect, useState } from "react";
+ import { createPortal } from "react-dom";
+@@ -1671,6 +1673,48 @@ describe("the space beside New session", () => {
+     expect(await screen.findByRole("dialog", { name: "Create session" })).toBeInTheDocument();
+   });
+ 
++  describe("on a phone", () => {
++    beforeEach(() => {
++      const desktopMatchMedia = window.matchMedia;
++      vi.stubGlobal("matchMedia", (query: string) => ({
++        ...desktopMatchMedia(query),
++        matches: query.includes("max-width"),
++      }));
++      vi.mocked(getSpace).mockResolvedValue(BOARD);
++    });
++    afterEach(() => vi.unstubAllGlobals());
++
++    it.each(["data-ios-native", "data-android-native"])(
++      "keeps the full screen space clear of the status bar (%s)",
++      async (shell) => {
++        renderWithSpaces(<SpaceNewSessionPanel active />, { path: "/?space_start=1&space=1" });
++        const panel = await screen.findByTestId("space-new-session-panel");
++        await waitFor(() => expect(panel).toHaveAttribute("data-maximized", "true"));
++        const css = readFileSync("src/index.css", "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
++        const insetRule = [...css.matchAll(/([^{};]+)\{([^{}]*)\}/g)].find(
++          ([, selector, body]) =>
++            selector.includes(".mobile-panel-drawer") &&
++            body.includes("padding-top: var(--omnigent-safe-top)"),
++        );
++        const selector = insetRule![1].trim();
++        expect(panel.matches(selector)).toBe(false);
++        document.documentElement.setAttribute(shell, "");
++        onTestFinished(() => document.documentElement.removeAttribute(shell));
++
++        expect(panel.matches(selector)).toBe(true);
++      },
++    );
++
++    it("puts Show below the header even where pages skip the header's clearance", async () => {
++      renderWithSpaces(<SpaceNewSessionPanel active />, { path: "/?space_start=1" });
++      const row = (await screen.findByRole("button", { name: "Show Board" })).parentElement!;
++
++      expect(row.className).toContain("--omnigent-safe-top");
++      expect(row.className).toContain("+76px+");
++      expect(row.className).not.toContain("--omnigent-header-height");
++    });
++  });
++
+   describe("creating its session from the full screen space", () => {
+     let navigate: ((url: string, replace?: boolean) => void) | null = null;
+     function CaptureNavigate() {
+diff --git a/web/src/spaces/ui/SpaceRailTabs.tsx b/web/src/spaces/ui/SpaceRailTabs.tsx
+index ebba52020d2b6aab6b39ea7a203fccd3d173169a..5f491f7b02afccd92a454b0b57e54291dcda2f64 100644
+--- a/web/src/spaces/ui/SpaceRailTabs.tsx
++++ b/web/src/spaces/ui/SpaceRailTabs.tsx
+@@ -1424,8 +1424,9 @@ export const SpaceNewSessionPanel = memo(function SpaceNewSessionPanel({
+   };
+   if (!panelMaximized && mobile) {
+     // A phone has no room beside New session: a chip brings the space back over it.
++    // It sits below the 76px mobile header, whose controls stay when pages skip its clearance.
+     return (
+-      <div className="pointer-events-none absolute inset-x-0 top-[calc(var(--omnigent-header-height,3rem)+0.5rem)] z-30 flex justify-center px-4">
++      <div className="pointer-events-none absolute inset-x-0 top-[calc(max(0px,var(--omnigent-safe-top,0px)-0.5rem)+76px+0.5rem)] z-30 flex justify-center px-4">
+         <Button
+           type="button"
+           variant="outline"
