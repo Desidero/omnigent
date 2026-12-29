@@ -1,7 +1,7 @@
 # space-links-phone
 
 Needs: none
-Covers: 34bb39ea00613f3b
+Covers: e8ac4c79e3e252c4
 
 A web link in a space no longer does nothing in the phone apps. The space's
 click reaches Omnigent as a message, too late for a new window, and the call
@@ -12,7 +12,7 @@ links to Omnigent's own pages (`display: "tab"`) open in place, with Back to
 the space. Desktop browsers that allow the tab and the desktop app are
 unchanged. The bar was confirmed on an iPhone (2026-12-26); the missed-click cases are not yet.
 A space's action (its Send button, say) failed the same way: a swipe on Omnigent's own page no longer hides
-the next click in the space, and an action whose click is still missed asks in a bar with **Send** and **Don't send**.
+the next click in the space, and an action whose click is still missed asks in a bar with **Send** and **Don't send**. A space's link to another space on the same server opens in the app instead of a new tab.
 
 - **Turn on:** on by default; needs only the web UI, no new phone app.
 - **Docs:** "Navigation" in the space skill's

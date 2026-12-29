@@ -1,0 +1,2733 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Mon, 28 Dec 2026 22:28:55 +0000
+Subject: [PATCH] feat(spaces): load a new version by itself, with what the
+ viewer had in the page
+
+A page the viewer had used stayed on its old version until they pressed Reload, which
+cleared what they had typed. A page can now call `client.page.keepState({save, restore})`.
+When a newer version is published, Omnigent starts it out of sight beside the old page. Once
+it says it can take over and the viewer pauses, the old page hands its state over and takes
+no more input, and the newer one is shown when it has taken the state up. Until then the old
+page is there with everything in it: if the newer one doesn't start, or either side fails, it
+goes on and offers Reload, as a page without the call does.
+
+Nothing is handed over in another person's space whose page could read the viewer's sessions
+or tickets, since their permission covered that version only.
+
+Not upstream yet: proposed from feat/space-hand-over; drop this copy once it merges.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ designs/SPACES.md                             |  20 ++
+ .../resources/skills/space/references/sdk.md  |  31 ++
+ .../skills/space/scripts/fake_host.js         |   1 +
+ omnigent/spaces/service.py                    |   2 +
+ tests/server/routes/test_spaces_routes.py     |   5 +
+ web/src/spaces/api/spaceApi.ts                |   5 +
+ web/src/spaces/host/SpaceFrame.test.tsx       | 186 +++++++++--
+ web/src/spaces/host/SpaceFrame.tsx            | 200 +++++++++---
+ web/src/spaces/host/spaceBridge.test.ts       |  64 ++++
+ web/src/spaces/host/spaceBridge.ts            | 134 +++++++-
+ web/src/spaces/host/spaceFrameCache.test.ts   |  24 ++
+ web/src/spaces/host/spaceFrameCache.ts        |  43 ++-
+ web/src/spaces/host/spacePushSocket.test.ts   |  20 ++
+ web/src/spaces/host/spacePushSocket.ts        |  35 ++-
+ .../sdk/omnigentSdkRuntimeSource.test.ts      | 215 +++++++++++++
+ .../spaces/sdk/omnigentSdkRuntimeSource.ts    | 289 +++++++++++++++++-
+ web/src/spaces/sdk/omnigentSdkTypes.ts        |  11 +
+ web/src/spaces/sdk/spaceProtocol.ts           |  48 ++-
+ web/src/spaces/ui/SpaceView.test.tsx          | 211 +++++++++++++
+ web/src/spaces/ui/SpaceView.tsx               | 233 ++++++++++++--
+ web/src/spaces/ui/spaceQueries.ts             |   5 +-
+ 21 files changed, 1657 insertions(+), 125 deletions(-)
+
+diff --git a/designs/SPACES.md b/designs/SPACES.md
+index fa96f036b1e0b5f3d89da82e4ecb8658d77fb906..9b29301e1cf344a2d5089a27de73254041e3d698 100644
+--- a/designs/SPACES.md
++++ b/designs/SPACES.md
+@@ -283,6 +283,26 @@ The host answers for the viewer's sessions and tickets itself, so once it knows
+ revision, which may no longer ask for them, the older page gets no more of those. The live
+ update socket accepts only the published revision; the older page checks for changes instead.
+ 
++A page that calls `client.page.keepState({ save, restore })` lets the next revision replace it
++without a reload. The order makes sure one of the two pages always has what the viewer typed:
++
++1. The newer page starts out of sight beside the older one, which stays in use. It may read
++   records; its writes, actions and links are refused, since it may be thrown away, and its reads of
++   sessions and tickets, which may ask the viewer, wait. It has no live update socket yet.
++2. Once it says it can take over, the older page is asked. That waits until the viewer pauses, its
++   changes are saved, and neither a modal dialog of its own nor an Omnigent form or question is
++   open. Then it sends its state and
++   takes no more input.
++3. The newer page puts the state back and says so. Only then is it shown, and the older one removed.
++
++If a step fails or takes too long, the newer page is removed, the older one takes input again (only
++once the web app has confirmed that it stays), and
++the viewer is offered the reload. The web app holds the state only during these steps, and never
++gives it to another viewer's page, nor, in another person's space, from a page that could read the
++viewer's sessions or tickets, which they allowed for that revision only. Both revisions' content
++must name the same account (`viewer_principal_id`), since a sign-in as someone else in another tab reaches the app later.
++Each request for the state is numbered, so a state sent before the older page went on is not used.
++
+ ## Actions need a gesture
+ 
+ A frame call that acts for the viewer (an action request, a navigation) is allowed only right
+diff --git a/omnigent/resources/skills/space/references/sdk.md b/omnigent/resources/skills/space/references/sdk.md
+index 85d044da6451892e1353f9083d350430610b1886..fde0f591a9fde49d3042838ab45dee4e263638a6 100644
+--- a/omnigent/resources/skills/space/references/sdk.md
++++ b/omnigent/resources/skills/space/references/sdk.md
+@@ -264,6 +264,13 @@ export interface OmnigentWatch {
+ ```ts
+ export type OmnigentRequirement = "write" | "own-write" | "action";
+ 
++export interface OmnigentPage {
++  keepState: <T extends JsonValue>(keeper: {
++    save: () => T;
++    restore: (state: T) => void;
++  }) => void;
++}
++
+ export interface OmnigentClient {
+   readonly context: OmnigentClientContext;
+   readonly capabilities: readonly SpaceCapability[];
+@@ -275,6 +282,7 @@ export interface OmnigentClient {
+   tickets: OmnigentTickets;
+   sessions: OmnigentSessions;
+   navigation: OmnigentNavigation;
++  page: OmnigentPage;
+   agent: OmnigentAgent;
+   ui: {
+     readonly colorScheme: "light" | "dark";
+@@ -511,6 +519,29 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
+   The viewer's sessions and tickets are no longer readable from it. A call on another collection fails with
+   `REVISION_CHANGED`: keep what the viewer typed and say it was not saved. Never
+   clear a field before its write succeeds.
++- **Loading a new version without losing anything.** Without this, the viewer has to press Reload, which clears what
++  they typed. Call it once as the page's script starts, before waiting for records (a page that hasn't called it 20 s
++  after it started counts as one that can't):
++
++  ```js
++  client.page?.keepState({
++    save: () => ({ tab, open, drafts: Object.fromEntries(drafts) }),
++    restore: (state) => { tab = state.tab ?? tab; open = state.open ?? null; for (const [id, text] of Object.entries(state.drafts ?? {})) drafts.set(id, text); render(); },
++  });
++  ```
++
++  The newer version starts out of sight beside this page. Once the viewer isn't typing, selecting or saving, and no
++  modal `<dialog>` is open, `save()` runs here, the newer page gets that JSON (at most about 60 KB) in `restore(state)`, and is shown. If it doesn't call
++  `keepState`, or `save` or `restore` throws, this page stays with everything in it, and the viewer is offered Reload.
++  - Both are synchronous. `save` can also run while a field still has text and the viewer is elsewhere in Omnigent, so
++    read the fields themselves (or keep `drafts` current on every `input`), not what a timer or `blur` stores later.
++    `save` must not change the page, which may go on after it. Timers of this page can still fire once, then end.
++  - The newer page runs before anyone sees it, and may be thrown away. Until it is shown, `client.ui.visible` is false,
++    it can read records, its writes, actions and links fail with `UNAVAILABLE`, and reads of sessions and tickets wait.
++  - Return all they would miss: the open item, the tab, filters, unsent text. The page's own scroll position comes back
++    by itself; that of a scrolling pane inside it doesn't.
++  - `state` can come from any older version: read each field with a fallback, and throw rather than drop text you can't
++    place. Records may not have loaded yet.
+ 
+ ### Showing a write before it is saved
+ 
+diff --git a/omnigent/resources/skills/space/scripts/fake_host.js b/omnigent/resources/skills/space/scripts/fake_host.js
+index 060a1a7d486d12ca4123695c646a95e44ca4d7d8..87a4c5d7af63654b834bc4fcc944609298a552a7 100644
+--- a/omnigent/resources/skills/space/scripts/fake_host.js
++++ b/omnigent/resources/skills/space/scripts/fake_host.js
+@@ -461,6 +461,7 @@
+         state.navigations.push({ method: method, params: clone(params), at: now() });
+         return { result: { opened: true } };
+       case 'ui.v1.selection':
++      case 'ui.v1.pageState':
+         return { result: null };
+       default:
+         return failure('UNSUPPORTED', 'The preview host does not implement ' + method + '.');
+diff --git a/omnigent/spaces/service.py b/omnigent/spaces/service.py
+index a3d047c4ab7693fadfe2ee9bb22b49f15411c3e7..ed2e3aa905da72ea77cf528635fa9dc9aa20eace 100644
+--- a/omnigent/spaces/service.py
++++ b/omnigent/spaces/service.py
+@@ -2777,6 +2777,8 @@ class SpaceService:
+                 "id": self._space_user_id(space, self.viewer.user_id),
+                 "display_name": self._shown_name(),
+             },
++            # For the web app, which keeps it from space code.
++            "viewer_principal_id": self.viewer.key,
+         }
+ 
+     # -- who space code sees ---------------------------------------------------
+diff --git a/tests/server/routes/test_spaces_routes.py b/tests/server/routes/test_spaces_routes.py
+index d94f3a26690f610f8f99c9c5e2882cb6efdce184..3f31e641a1bb26ad26b79ee857f2c50290003cb3 100644
+--- a/tests/server/routes/test_spaces_routes.py
++++ b/tests/server/routes/test_spaces_routes.py
+@@ -397,6 +397,11 @@ async def test_an_owner_builds_publishes_and_uses_a_space(
+     assert set(space) >= {"viewer_principal_id", "published_revision", "version", "permissions"}
+     assert "workspace_path" not in space and "anchor_ids" not in space
+ 
++    # The web app compares the two, to give a page's state only to the same account's next page.
++    content = (await client.get(f"{base}/content", headers=_as(ALICE))).json()
++    assert content["viewer_principal_id"] == space["viewer_principal_id"]
++    assert content["viewer_principal_id"] != content["viewer"]["id"]
++
+     created = await client.post(
+         f"{base}/rpc",
+         json=_rpc(space, "create", value={"title": "Ship"}, operation_id="c1"),
+diff --git a/web/src/spaces/api/spaceApi.ts b/web/src/spaces/api/spaceApi.ts
+index 23cecafa4482f753db4decf9967c87d02bf295d1..1b60141bbc8e75f9d31e46229cfc0d1f91305bea 100644
+--- a/web/src/spaces/api/spaceApi.ts
++++ b/web/src/spaces/api/spaceApi.ts
+@@ -69,6 +69,8 @@ export interface SpaceContent {
+    * (never a login or email). Older servers omit it.
+    */
+   viewer?: { id: string; display_name: string | null };
++  /** The viewer's account, as `Space` names it: `viewer.id` is the same for a login used again. */
++  viewer_principal_id?: string;
+   /** Collections where each viewer keeps their own records; older servers omit it. */
+   collection_scopes?: Record<string, "viewer">;
+   /** The automation the space suggests, which its menu's Create automation starts from. */
+@@ -362,6 +364,9 @@ function parseContent(value: unknown): SpaceContent {
+           },
+         }
+       : {}),
++    ...(typeof value.viewer_principal_id === "string"
++      ? { viewer_principal_id: value.viewer_principal_id }
++      : {}),
+     ...(isRecord(value.collection_scopes)
+       ? {
+           collection_scopes: Object.fromEntries(
+diff --git a/web/src/spaces/host/SpaceFrame.test.tsx b/web/src/spaces/host/SpaceFrame.test.tsx
+index 7be102726220bbb675cb79dc14ed1245c48574e1..dd60cb6f33b9af9e72d561a77a5a521013abc0c7 100644
+--- a/web/src/spaces/host/SpaceFrame.test.tsx
++++ b/web/src/spaces/host/SpaceFrame.test.tsx
+@@ -52,7 +52,11 @@ import {
+   spaceWatchCache,
+   type SpaceWatchCacheContext,
+ } from "./spaceWatchCache";
+-import { resetSpaceComposerDock, useSpaceComposerDock } from "@/lib/spaceComposerDock";
++import {
++  openSpaceComposerDock,
++  resetSpaceComposerDock,
++  useSpaceComposerDock,
++} from "@/lib/spaceComposerDock";
+ import { useSpaceComposerQuotes, type SpaceComposerQuote } from "@/lib/spaceComposerQuotes";
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+ import type { Conversation } from "@/hooks/useConversations";
+@@ -562,44 +566,166 @@ describe("SpaceFrame", () => {
+       },
+       expected: { ok: false, error: expect.objectContaining({ code: "PERMISSION_DENIED" }) },
+     },
+-  ])("tells the page around it once that a newer revision is out, when its calls $outcome", async ({
+-    status,
+-    answer,
+-    expected,
+-  }) => {
+-    vi.stubGlobal(
+-      "fetch",
+-      vi.fn(
+-        async () =>
+-          new Response(JSON.stringify(answer), {
+-            status,
+-            headers: { "Content-Type": "application/json" },
+-          }),
+-      ),
+-    );
+-    const onRevisionChanged = vi.fn();
+-    const view = render(
++  ])(
++    "tells the page around it once that a newer revision is out, when its calls $outcome",
++    async ({ status, answer, expected }) => {
++      vi.stubGlobal(
++        "fetch",
++        vi.fn(
++          async () =>
++            new Response(JSON.stringify(answer), {
++              status,
++              headers: { "Content-Type": "application/json" },
++            }),
++        ),
++      );
++      const onRevisionChanged = vi.fn();
++      const view = render(
++        <MemoryRouter>
++          <SpaceFrame app={APP} content={CONTENT} onRevisionChanged={onRevisionChanged} />
++        </MemoryRouter>,
++      );
++      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
++      const frameWindow = frame.contentWindow as Window;
++      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
++      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
++      const port = FakeMessageChannel.created.at(-1)?.port1 as FakeMessageChannel["port1"];
++      const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
++      for (const id of ["r1", "r2"]) {
++        const params = { collection: "cards", id: "c1" };
++        const data = {
++          v: 1,
++          kind: "request",
++          id,
++          method: "data.v1.get",
++          params,
++          deadlineMs: 5_000,
++        };
++        act(() => onMessage(new MessageEvent("message", { data })));
++        await waitFor(() =>
++          expect(port.postMessage.mock.calls.map(([message]) => message)).toContainEqual(
++            expect.objectContaining({ kind: "response", id, ...expected }),
++          ),
++        );
++      }
++      expect(onRevisionChanged).toHaveBeenCalledTimes(1);
++    },
++  );
++
++  it("asks its page for what the viewer has in it, calls that off, and gives it another page's", async () => {
++    const onPageState = vi.fn();
++    const frameWith = (props: Partial<Parameters<typeof SpaceFrame>[0]>) => (
+       <MemoryRouter>
+-        <SpaceFrame app={APP} content={CONTENT} onRevisionChanged={onRevisionChanged} />
+-      </MemoryRouter>,
++        <SpaceFrame
++          app={APP}
++          content={CONTENT}
++          onRevisionChanged={vi.fn()}
++          onPageState={onPageState}
++          {...props}
++        />
++      </MemoryRouter>
+     );
++    const view = render(frameWith({ handOverTo: "rev-2" }));
+     const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+     const frameWindow = frame.contentWindow as Window;
+     vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+     greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+     const port = FakeMessageChannel.created.at(-1)?.port1 as FakeMessageChannel["port1"];
+     const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+-    for (const id of ["r1", "r2"]) {
+-      const params = { collection: "cards", id: "c1" };
+-      const data = { v: 1, kind: "request", id, method: "data.v1.get", params, deadlineMs: 5_000 };
+-      act(() => onMessage(new MessageEvent("message", { data })));
+-      await waitFor(() =>
+-        expect(port.postMessage.mock.calls.map(([message]) => message)).toContainEqual(
+-          expect.objectContaining({ kind: "response", id, ...expected }),
+-        ),
++    const says = (id: string, params: Record<string, unknown>) => {
++      const data = { v: 1, kind: "request", id, method: "ui.v1.pageState", params };
++      act(() => onMessage(new MessageEvent("message", { data: { ...data, deadlineMs: 5_000 } })));
++    };
++    const told = () =>
++      port.postMessage.mock.calls
++        .map(([message]) => message as Record<string, unknown>)
++        .filter(({ event }) => event === "ui.handOver" || event === "ui.takeOver");
++    // Not before the page said that it can.
++    expect(told()).toEqual([]);
++    says("r1", {});
++    expect(onPageState).toHaveBeenLastCalledWith({ kind: "ready" });
++    expect(told()).toEqual([{ v: 1, kind: "event", event: "ui.handOver", attempt: 1 }]);
++    const state = { value: { words: "half written" }, scrollX: 0, scrollY: 12 };
++    says("r2", { state, attempt: 1 });
++    expect(onPageState).toHaveBeenLastCalledWith({ kind: "state", state });
++
++    view.rerender(frameWith({ handOverTo: undefined }));
++    expect(told().at(-1)).toEqual({ v: 1, kind: "event", event: "ui.handOver", cancelled: true });
++    // What they type in Omnigent's own form over the page would go with it: the page stays.
++    act(() => openSpaceComposerDock("s1", APP.id, null));
++    expect(onPageState).toHaveBeenLastCalledWith({ kind: "state", state });
++    const before = told().length;
++    view.rerender(frameWith({ handOverTo: "rev-3" }));
++    expect(told()).toHaveLength(before);
++    act(() => resetSpaceComposerDock());
++    expect(told().at(-1)).toEqual({ v: 1, kind: "event", event: "ui.handOver", attempt: 2 });
++    // One sent before that call-off is from before what they typed since.
++    onPageState.mockClear();
++    says("late", { state, attempt: 1 });
++    expect(onPageState).not.toHaveBeenCalled();
++    // An item opened before the state came calls that off, so the state that counts has it.
++    const items = () =>
++      port.postMessage.mock.calls.filter(
++        ([message]) => (message as { event?: string }).event === "navigation.openItem",
++      ).length;
++    requestSpaceItem(APP.id, "n6");
++    await waitFor(() => expect(items()).toBe(1));
++    expect(
++      port.postMessage.mock.calls.slice(-3).map(([message]) => message as Record<string, unknown>),
++    ).toEqual([
++      expect.objectContaining({ event: "ui.handOver", cancelled: true }),
++      expect.objectContaining({ event: "navigation.openItem", item: "n6" }),
++      expect.objectContaining({ event: "ui.handOver", attempt: 3 }),
++    ]);
++    says("missed", { state, attempt: 2 });
++    expect(onPageState).not.toHaveBeenCalled();
++    // One asked for after it waits for whichever page stays.
++    says("r4", { state, attempt: 3 });
++    expect(openItemInShownSpace(`/space/${APP.id}?item=n7`)).toBe(true);
++    await new Promise((resolve) => setTimeout(resolve, 5));
++    expect(items()).toBe(1);
++    // Opened once the newer page already has the state, a form ends the switch.
++    act(() => openSpaceComposerDock("s1", APP.id, null));
++    expect(onPageState).toHaveBeenLastCalledWith({ kind: "failed" });
++    expect(told().at(-1)).toEqual({ v: 1, kind: "event", event: "ui.handOver", cancelled: true });
++    await waitFor(() => expect(items()).toBe(2));
++    act(() => resetSpaceComposerDock());
++    view.rerender(frameWith({ pageState: state }));
++    expect(told().at(-1)).toEqual({ v: 1, kind: "event", event: "ui.takeOver", state });
++    says("r3", { restored: true });
++    expect(onPageState).toHaveBeenLastCalledWith({ kind: "restored" });
++  });
++
++  it("counts a page that took over as shown only once its place is on screen", () => {
++    const frameWith = (props: Partial<Parameters<typeof SpaceFrame>[0]>) => (
++      <MemoryRouter>
++        <SpaceFrame app={APP} content={CONTENT} onRevisionChanged={vi.fn()} {...props} />
++      </MemoryRouter>
++    );
++    const view = render(frameWith({ standby: true, ticketsActive: true }));
++    const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
++    const frameWindow = frame.contentWindow as Window;
++    vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
++    greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
++    const port = FakeMessageChannel.created.at(-1)?.port1 as FakeMessageChannel["port1"];
++    const shown = () =>
++      port.postMessage.mock.calls.filter(
++        ([message]) => (message as { event?: string }).event === "ui.shown",
+       );
+-    }
+-    expect(onRevisionChanged).toHaveBeenCalledTimes(1);
++    // The viewer went to another tab of the project before the page took over.
++    view.rerender(frameWith({ standby: true, ticketsActive: false }));
++    view.rerender(frameWith({ standby: false, ticketsActive: false }));
++    expect(shown()).toHaveLength(0);
++    // Nor while the browser's tab is in the background.
++    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
++    view.rerender(frameWith({ standby: false, ticketsActive: true }));
++    expect(shown()).toHaveLength(0);
++    visibility.mockRestore();
++    act(() => void document.dispatchEvent(new Event("visibilitychange")));
++    expect(shown()).toHaveLength(1);
++    view.rerender(frameWith({ standby: false, ticketsActive: false }));
++    view.rerender(frameWith({ standby: false, ticketsActive: true }));
++    expect(shown()).toHaveLength(1);
+   });
+ 
+   describe("watch cache hand-off", () => {
+diff --git a/web/src/spaces/host/SpaceFrame.tsx b/web/src/spaces/host/SpaceFrame.tsx
+index cbe262a65da56c8e6a35be2eba27949d3764439f..d3e0fb1befe67b56f0ed85aeb898f7f23fd87074 100644
+--- a/web/src/spaces/host/SpaceFrame.tsx
++++ b/web/src/spaces/host/SpaceFrame.tsx
+@@ -47,6 +47,7 @@ import type {
+   SpaceActionRequest,
+   SpaceBridge,
+   SpacePageRequest,
++  SpacePageStateReport,
+   SpacePendingInputShowRequest,
+   SpaceSelection,
+ } from "./spaceBridge";
+@@ -90,6 +91,7 @@ import {
+ } from "../ui/CreateSpaceAutomationDialog";
+ import type { SpaceGestureGate } from "./spaceGestureGate";
+ import { createSpaceGestureGate } from "./spaceGestureGate";
++import { useSpaceComposerDock } from "@/lib/spaceComposerDock";
+ import { SpaceActionBar } from "./SpaceActionBar";
+ import {
+   noteSpaceFrameOnScreen,
+@@ -119,6 +121,7 @@ import type {
+   SpaceFrameErrorCategory,
+   SpaceInitContext,
+   SpaceMethod,
++  SpacePageState,
+   SpaceSessionListRequest,
+   SpaceTheme,
+ } from "../sdk/spaceProtocol";
+@@ -414,6 +417,17 @@ export interface SpaceFrameProps {
+    * nothing of it shows over the page the viewer is on.
+    */
+   parked?: boolean;
++  /**
++   * Starts out of sight, to take over from an older revision's page: it may read the space's
++   * records, and changes, opens or asks for nothing until it is shown.
++   */
++  standby?: boolean;
++  /** What the older revision's page handed over, for this one to take up. */
++  pageState?: SpacePageState;
++  /** The newer revision this page should hand its state to, once the viewer pauses. */
++  handOverTo?: string;
++  /** Told what the page says about both: it can (again each time the frame shows), its state, that it took one up, or a failure. */
++  onPageState?: (report: SpacePageStateReport) => void;
+   /** Told when the frame's page can't be kept: it stopped, or never connected. */
+   onStopped?: () => void;
+   /** Told when the frame's page has connected, from when it can be kept. */
+@@ -580,6 +594,10 @@ export function SpaceFrame({
+   ticketsViewerId = null,
+   ticketsActive,
+   hostedComposer,
++  standby = false,
++  pageState,
++  handOverTo,
++  onPageState,
+   parked = false,
+   onStopped,
+   onStarted,
+@@ -595,6 +613,8 @@ export function SpaceFrame({
+   const pendingHelloRef = useRef<unknown>(undefined);
+   const bridgeRef = useRef<SpaceBridge | null>(null);
+   const pushRef = useRef<SpacePushSubscription | null>(null);
++  /** The collections the page watches, for a push subscription that starts after its reads. */
++  const watchReadsRef = useRef(new Map<string, number>());
+   // A document gets one port. A later load is a reload or a navigation away, which gets a fresh
+   // document and nonce, so a page the frame navigated to can never take over the port.
+   const handshakeDoneRef = useRef(false);
+@@ -638,6 +658,7 @@ export function SpaceFrame({
+     ticketsActive,
+     homeProjectId: ticketsProject?.id,
+     hostedComposer,
++    onPageState,
+   });
+   latestRef.current = {
+     app,
+@@ -650,7 +671,24 @@ export function SpaceFrame({
+     ticketsActive,
+     homeProjectId: ticketsProject?.id,
+     hostedComposer,
++    onPageState,
+   };
++  // Parked or not shown yet, nothing of the page shows over the app, and no link opens in it.
++  // A page that took over from another counts as shown only once its place is on screen.
++  const [staged, setStaged] = useState(!standby);
++  const offStage = parked || !staged;
++  const stagedRef = useRef(staged);
++  stagedRef.current = staged;
++  const offStageRef = useRef(offStage);
++  offStageRef.current = offStage;
++  // Whether the page said it can hand its state to a newer revision's page.
++  const [handsOver, setHandsOver] = useState(false);
++  // Whether the newer page has this one's state, so it would miss what is typed from now on.
++  const stateGivenRef = useRef(false);
++  // Whether the page was asked for it and hasn't been told that it stays.
++  const askedStateRef = useRef(false);
++  // The same as `stateGivenRef`, only until the page hears whether it stays.
++  const replacingRef = useRef(false);
+   const onStoppedRef = useRef(onStopped);
+   onStoppedRef.current = onStopped;
+   const onStartedRef = useRef(onStarted);
+@@ -763,7 +801,7 @@ export function SpaceFrame({
+       tapBarRef.current === null &&
+       Date.now() - tapBarClosedAtRef.current >= TAP_BAR_REST_MS &&
+       !documentHidden() &&
+-      !frameOffScreen(parkedRef.current, latestRef.current.ticketsActive),
++      !frameOffScreen(offStageRef.current, latestRef.current.ticketsActive),
+     [],
+   );
+   /** The viewer's answer to sending `request`. The space's call gave up once `signal` aborts. */
+@@ -949,7 +987,7 @@ export function SpaceFrame({
+       const wanted = () =>
+         mountedRef.current &&
+         !leaving.signal.aborted &&
+-        !frameOffScreen(parkedRef.current, latestRef.current.ticketsActive) &&
++        !frameOffScreen(offStageRef.current, latestRef.current.ticketsActive) &&
+         hiddenCountRef.current === hidden;
+       void quoteInSpaceSession(
+         current,
+@@ -1411,13 +1449,51 @@ export function SpaceFrame({
+     settleTicketsAccess(allowed, !allowed);
+   };
+ 
++  // Push delivers this space's changes once live. Until then, or with no owner key, the frame polls.
++  // A page not shown yet waits with it: the one on screen has the space's shared socket.
++  const startPush = useCallback(() => {
++    pushRef.current?.release();
++    pushRef.current = null;
++    if (preview || !stagedRef.current || bridgeRef.current === null) return;
++    pushRef.current = subscribeSpacePush(
++      latestRef.current.app.id,
++      {
++        revisionId: latestRef.current.content.revision_id,
++        hidden:
++          frameOffScreen(offStageRef.current, latestRef.current.ticketsActive) || documentHidden(),
++      },
++      {
++        onFrame: (frame) => {
++          const bridge = bridgeRef.current;
++          if (!bridge) return;
++          if (frame.kind === "snapshot") {
++            bridge.deliverSnapshot(frame.collections, frame.partial);
++          } else if (frame.kind === "changed") {
++            bridge.deliverChanges(Object.keys(frame.changed), false, frame.changed);
++          } else if (frame.kind === "resync") {
++            bridge.deliverChanges([], true);
++          }
++        },
++        onLive: (live) => bridgeRef.current?.setPushLive(live),
++      },
++    );
++    for (const [collection, limit] of watchReadsRef.current) {
++      pushRef.current?.watchCollection(collection, limit);
++    }
++  }, [preview]);
+   // A link to one item in this space: the frame on screen takes it, and one that isn't leaves it.
+   const openWaitingItem = useCallback(() => {
+     const { app: shownApp, ticketsActive: active } = latestRef.current;
+     const bridge = bridgeRef.current;
+-    if (preview || bridge === null || frameOffScreen(parkedRef.current, active)) return;
++    // One that gave its state away leaves the item to whichever page stays.
++    if (preview || bridge === null || replacingRef.current) return;
++    if (frameOffScreen(offStageRef.current, active)) return;
+     const item = takeSpaceItem(shownApp.id);
+-    if (item !== null) bridge.openItem(item);
++    if (item === null) return;
++    // A state the page is sending just now would miss the item: ask for it again after.
++    if (askedStateRef.current) bridge.cancelPageState();
++    bridge.openItem(item);
++    if (askedStateRef.current) bridge.askPageState();
+   }, [preview]);
+   useEffect(() => onSpaceItemRequest(openWaitingItem), [openWaitingItem]);
+ 
+@@ -1437,6 +1513,7 @@ export function SpaceFrame({
+       const context: SpaceInitContext = {
+         protocol: SPACE_PROTOCOL_VERSION,
+         hidden: frameOffScreen(parkedRef.current, latest.ticketsActive),
++        ...(stagedRef.current ? {} : { standby: true }),
+         theme: currentSpaceTheme(),
+         app: { id: latest.app.id, name: latest.app.name },
+         revisionId: latest.content.revision_id,
+@@ -1460,6 +1537,7 @@ export function SpaceFrame({
+         colorScheme: latest.colorScheme === "dark" ? "dark" : "light",
+         ...(preview ? { preview: true } : {}),
+       };
++      setHandsOver(false);
+       // A preview has no project; its ticket calls are refused like any unbound space.
+       const ticketsBoundTo = preview ? undefined : latest.ticketsProject;
+       // The frame learns only that tickets can be read here, and only with the capability: project
+@@ -1501,8 +1579,13 @@ export function SpaceFrame({
+         port: channel.port1,
+         context: cachedReads.length > 0 ? { ...context, cachedReads } : context,
+         watchCache,
++        standby: !stagedRef.current,
+         // The push subscription covers each collection the frame watches, so it can reconcile it.
+-        onWatchRead: (collection, limit) => pushRef.current?.watchCollection(collection, limit),
++        onWatchRead: (collection, limit) => {
++          const known = watchReadsRef.current.get(collection) ?? 0;
++          watchReadsRef.current.set(collection, Math.max(limit, known));
++          pushRef.current?.watchCollection(collection, limit);
++        },
+         callRpc: (method: SpaceMethod, params: Record<string, unknown>, signal: AbortSignal) =>
+           preview
+             ? previewRpc(method, params)
+@@ -1523,6 +1606,17 @@ export function SpaceFrame({
+         // A preview has no actions to follow.
+         actionProgress: preview ? async () => [] : actionProgress,
+         onSelection: preview ? undefined : showSelection,
++        onPageState: preview
++          ? undefined
++          : (report) => {
++              if (report.kind === "ready") setHandsOver(true);
++              else {
++                if (report.kind === "gone") setHandsOver(false);
++                stateGivenRef.current = report.kind === "state";
++                replacingRef.current = report.kind === "state";
++                latestRef.current.onPageState?.(report);
++              }
++            },
+         listSessions: preview ? undefined : listSessions,
+         tickets: preview
+           ? undefined
+@@ -1538,7 +1632,7 @@ export function SpaceFrame({
+                   );
+                 }
+                 // A frame parked off screen reads nothing; a Home frame also waits for its Home tab.
+-                const hidden = () => parkedRef.current || !latestRef.current.ticketsActive;
++                const hidden = () => offStageRef.current || !latestRef.current.ticketsActive;
+                 if (hidden()) throw ticketsHiddenError(home !== undefined);
+                 const homeName =
+                   home !== undefined && projectId === home.id ? home.name : undefined;
+@@ -1586,31 +1680,8 @@ export function SpaceFrame({
+           }
+         },
+       });
+-      // Push delivers this space's changes once live. Until then, or with no owner key, the frame polls.
+-      pushRef.current?.release();
+-      pushRef.current = preview
+-        ? null
+-        : subscribeSpacePush(
+-            latest.app.id,
+-            {
+-              revisionId: latest.content.revision_id,
+-              hidden: frameOffScreen(parkedRef.current, latest.ticketsActive) || documentHidden(),
+-            },
+-            {
+-              onFrame: (frame) => {
+-                const bridge = bridgeRef.current;
+-                if (!bridge) return;
+-                if (frame.kind === "snapshot") {
+-                  bridge.deliverSnapshot(frame.collections, frame.partial);
+-                } else if (frame.kind === "changed") {
+-                  bridge.deliverChanges(Object.keys(frame.changed), false, frame.changed);
+-                } else if (frame.kind === "resync") {
+-                  bridge.deliverChanges([], true);
+-                }
+-              },
+-              onLive: (live) => bridgeRef.current?.setPushLive(live),
+-            },
+-          );
++      watchReadsRef.current.clear();
++      startPush();
+       onStartedRef.current?.();
+       // The context carries the same visibility; this keeps the polls waiting while it is off screen.
+       bridgeRef.current.setHidden(frameOffScreen(parkedRef.current, latest.ticketsActive));
+@@ -1642,6 +1713,7 @@ export function SpaceFrame({
+       ticketReader,
+       askTicketsAccess,
+       openWaitingItem,
++      startPush,
+     ],
+   );
+ 
+@@ -1779,12 +1851,29 @@ export function SpaceFrame({
+ 
+   // Off-screen frames pause SDK polls; parked frames also refuse calls.
+   const offScreen = frameOffScreen(parked, ticketsActive);
++  useEffect(() => {
++    if (staged || standby || offScreen) return undefined;
++    const stage = () => {
++      if (!documentHidden()) setStaged(true);
++    };
++    stage();
++    document.addEventListener("visibilitychange", stage);
++    return () => document.removeEventListener("visibilitychange", stage);
++  }, [staged, standby, offScreen]);
++  const wasStagedRef = useRef(staged);
++  useEffect(() => {
++    if (wasStagedRef.current || !staged) return;
++    wasStagedRef.current = true;
++    startPush();
++    bridgeRef.current?.endStandby();
++    openWaitingItem();
++  }, [staged, startPush, openWaitingItem]);
+   useEffect(() => {
+     bridgeRef.current?.setHidden(offScreen);
+     pushRef.current?.setHidden(offScreen || documentHidden());
+     openWaitingItem();
+   }, [offScreen, openWaitingItem]);
+-  const takesItems = !preview && !offScreen;
++  const takesItems = !preview && staged && !offScreen;
+   useEffect(() => (takesItems ? noteSpaceFrameOnScreen(app.id) : undefined), [takesItems, app.id]);
+   // A backgrounded tab parks the update socket as an off-screen frame does.
+   useEffect(() => {
+@@ -1810,6 +1899,43 @@ export function SpaceFrame({
+       noteSpaceFrameConnected(latestRef.current.app.id);
+     }
+   }, [parked, preview, closePendingInput, showTapBar]);
++  // What Omnigent opened over the page for it goes with the page, and what is typed there with it.
++  const composerOpen = useSpaceComposerDock((state) => state.open && state.spaceId === app.id);
++  const hostEditorOpen =
++    composerOpen ||
++    automationDraft !== null ||
++    shownPendingInput !== null ||
++    sessionsAccess !== null ||
++    ticketsAccess !== null;
++  useEffect(() => {
++    if (handsOver && !parked) onPageState?.({ kind: "ready" });
++  }, [handsOver, parked, onPageState]);
++  useEffect(() => {
++    if (!handsOver || parked || hostEditorOpen || handOverTo === undefined) return undefined;
++    stateGivenRef.current = false;
++    askedStateRef.current = true;
++    bridgeRef.current?.askPageState();
++    // Not wanted anymore: the page goes on. One that was replaced is gone by then.
++    return () => {
++      askedStateRef.current = false;
++      bridgeRef.current?.cancelPageState();
++      if (!replacingRef.current) return;
++      replacingRef.current = false;
++      // Later: a page that was replaced is gone by then, and the item is the other one's.
++      setTimeout(() => {
++        if (mountedRef.current) openWaitingItem();
++      }, 0);
++    };
++  }, [handsOver, parked, hostEditorOpen, handOverTo, openWaitingItem]);
++  // Opened after the page gave its state: it stays, or what is typed from here on would go.
++  useEffect(() => {
++    if (!hostEditorOpen || handOverTo === undefined || !stateGivenRef.current) return;
++    stateGivenRef.current = false;
++    latestRef.current.onPageState?.({ kind: "failed" });
++  }, [hostEditorOpen, handOverTo]);
++  useEffect(() => {
++    if (pageState !== undefined) bridgeRef.current?.givePageState(pageState);
++  }, [pageState]);
+   useEffect(() => {
+     if (closedReason !== null) onStoppedRef.current?.();
+   }, [closedReason]);
+@@ -1822,10 +1948,10 @@ export function SpaceFrame({
+         commentsStacked && "max-md:min-h-0",
+       )}
+     >
+-      {sessionId !== undefined && !preview && !parked && (
++      {sessionId !== undefined && !preview && !offStage && (
+         <SpaceComposerPopover spaceId={app.id} sessionId={sessionId} areaRef={frameHostRef} />
+       )}
+-      {sessionId === undefined && hostedComposer !== undefined && !preview && !parked && (
++      {sessionId === undefined && hostedComposer !== undefined && !preview && !offStage && (
+         <HostedSpaceComposerPopover
+           spaceId={app.id}
+           areaRef={frameHostRef}
+@@ -1834,7 +1960,7 @@ export function SpaceFrame({
+         />
+       )}
+       {/* A parked frame fetches nothing: its sessions' prompts load again once it shows. */}
+-      {pendingInputActive && !preview && !parked && sidebar && (
++      {pendingInputActive && !preview && !offStage && sidebar && (
+         <PendingApprovalsSource rows={sidebar.serverInboxRows} onChange={setPendingApprovals} />
+       )}
+       {shownPendingInput && (
+@@ -1963,7 +2089,7 @@ export function SpaceFrame({
+       )}
+       <Dialog
+         // Away from a Home space's Home tab, or while parked, the question waits, as a session's does.
+-        open={ticketsAccess !== null && !parked && ticketsActive === true}
++        open={ticketsAccess !== null && !offStage && ticketsActive === true}
+         onOpenChange={(open) => !open && settleTicketsAccess(false)}
+       >
+         <DialogContent
+@@ -2020,7 +2146,7 @@ export function SpaceFrame({
+       </Dialog>
+       <Dialog
+         // A parked frame's question waits, still open, for the viewer to come back to it.
+-        open={sessionsAccess !== null && !parked}
++        open={sessionsAccess !== null && !offStage}
+         onOpenChange={(open) => !open && settleSessionsAccess(false)}
+       >
+         <DialogContent
+diff --git a/web/src/spaces/host/spaceBridge.test.ts b/web/src/spaces/host/spaceBridge.test.ts
+index a610c9cb6f6ae2ebb821705c0925b6f39b45a51e..1ddef3a40b98034f9ea22b9386e8f033b311e963 100644
+--- a/web/src/spaces/host/spaceBridge.test.ts
++++ b/web/src/spaces/host/spaceBridge.test.ts
+@@ -1467,6 +1467,70 @@ describe("startSpaceBridge", () => {
+     expect(callRpc).toHaveBeenCalledTimes(1);
+   });
+ 
++  it("lets a page not shown yet read records, and nothing else until it is shown", async () => {
++    const callRpc = vi.fn<CallRpc>().mockResolvedValue({ items: [], next_cursor: null });
++    const listSessions = vi.fn(() => new Promise<never>(() => undefined));
++    const context = {
++      ...CONTEXT,
++      capabilities: ["data.read" as const, "data.write" as const, "sessions.read" as const],
++    };
++    const { port, bridge } = start({ context, callRpc, listSessions, standby: true });
++
++    port.fromFrame(request("r1", "data.v1.list", { collection: "cards" }));
++    await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
++    // The page may be thrown away and loaded again: what it writes on load would be there twice.
++    port.fromFrame(
++      request("w1", "data.v1.create", { collection: "cards", value: {}, operationId: "op-w1" }),
++    );
++    port.fromFrame(request("n1", "navigation.v1.newSession", {}));
++    port.fromFrame(request("s1", "sessions.v1.list", {}));
++    for (const id of ["w1", "n1", "s1"]) {
++      expect(port.responseFor(id)).toMatchObject({ ok: false, error: { code: "UNAVAILABLE" } });
++    }
++    expect(callRpc).toHaveBeenCalledTimes(1);
++    expect(listSessions).not.toHaveBeenCalled();
++
++    bridge.endStandby();
++    expect(port.posted).toContainEqual({ v: 1, kind: "event", event: "ui.shown" });
++    port.fromFrame(request("s2", "sessions.v1.list", {}));
++    await waitFor(() => expect(listSessions).toHaveBeenCalledTimes(1));
++    port.fromFrame(
++      request("w2", "data.v1.create", { collection: "cards", value: {}, operationId: "op-w2" }),
++    );
++    await waitFor(() => expect(callRpc).toHaveBeenCalledTimes(2));
++  });
++
++  it("hears from a parked page that it can't hand over anymore", async () => {
++    const onPageState = vi.fn();
++    const { port, bridge } = start({ onPageState });
++    bridge.setParked(true);
++    port.fromFrame(request("p1", "ui.v1.pageState", {}));
++    port.fromFrame(request("p2", "ui.v1.pageState", { gone: true }));
++    expect(onPageState).toHaveBeenCalledExactlyOnceWith({ kind: "gone" });
++  });
++
++  it("hears a page's hand-over however many calls it made, and calls it off for one that keeps reporting", async () => {
++    const callRpc = vi.fn<CallRpc>().mockResolvedValue({ items: [], next_cursor: null });
++    const onPageState = vi.fn();
++    const { port } = start({ callRpc, onPageState });
++    const codeOf = (id: string) =>
++      (port.responseFor(id) as { error?: { code: string } } | undefined)?.error?.code;
++    for (let count = 0; count < 241; count += 1) {
++      port.fromFrame(request(`r${count}`, "data.v1.list", { collection: "cards" }));
++      // oxlint-disable-next-line no-await-in-loop -- each read frees its place for the next
++      await waitFor(() => expect(port.responseFor(`r${count}`)).toBeDefined(), { interval: 1 });
++    }
++    expect(codeOf("r240")).toBe("RESOURCE_EXHAUSTED");
++    port.fromFrame(request("p0", "ui.v1.pageState", {}));
++    expect(onPageState).toHaveBeenLastCalledWith({ kind: "ready" });
++
++    for (let count = 1; count <= 60; count += 1) {
++      port.fromFrame(request(`p${count}`, "ui.v1.pageState", {}));
++    }
++    expect(codeOf("p60")).toBe("RESOURCE_EXHAUSTED");
++    expect(onPageState).toHaveBeenLastCalledWith({ kind: "failed" });
++  });
++
+   it("serves a frame that is off screen but not parked, so its own reads and writes still work", async () => {
+     const callRpc = vi.fn<CallRpc>().mockResolvedValue({ items: [], next_cursor: null });
+     const { port, bridge } = start({ callRpc });
+diff --git a/web/src/spaces/host/spaceBridge.ts b/web/src/spaces/host/spaceBridge.ts
+index 984ac51ee621cacc504c918aeae6a9f9d6fef18c..f215aae13dd17298d38fda23bd96c8c3296ac80a 100644
+--- a/web/src/spaces/host/spaceBridge.ts
++++ b/web/src/spaces/host/spaceBridge.ts
+@@ -21,6 +21,7 @@ import type {
+   SpaceResponseMessage,
+   SpaceTheme,
+   SpaceWireError,
++  SpacePageState,
+ } from "../sdk/spaceProtocol";
+ import {
+   SPACE_LIMITS,
+@@ -105,6 +106,10 @@ export interface StartSpaceBridgeOptions {
+   ) => Promise<Record<string, unknown>>;
+   /** Receives what the viewer selected in the space, or null once the selection is gone. */
+   onSelection?: (selection: SpaceSelection | null) => void;
++  /** The page is not shown yet: until `endStandby` it reads records, and anything else fails. */
++  standby?: boolean;
++  /** Receives what the page says about handing its state to a newer revision's page. */
++  onPageState?: (report: SpacePageStateReport) => void;
+   /** Reads action progress for `agent.v1.progress`: the given IDs, or the viewer's tracked actions. */
+   actionProgress?: (actionIds: string[], signal: AbortSignal) => Promise<Record<string, unknown>[]>;
+   /**
+@@ -205,6 +210,14 @@ export interface SpaceBridge {
+    * the frame makes is refused: a parked space reads and writes nothing.
+    */
+   setParked: (parked: boolean) => void;
++  /** The page is shown now: it may do all that a shown page may. */
++  endStandby: () => void;
++  /** Asks the page for what the viewer has in it, for a newer revision's page to take up. */
++  askPageState: () => void;
++  /** The page stays after all: it takes input again. */
++  cancelPageState: () => void;
++  /** Gives the page what an older revision's page handed over. */
++  givePageState: (state: SpacePageState) => void;
+   /**
+    * A newer revision is published. The server judges the frame's record calls and actions by it,
+    * but the host answers for the viewer's sessions and tickets, which that revision may no longer
+@@ -460,6 +473,36 @@ function finiteNumber(value: unknown): value is number {
+   return typeof value === "number" && Number.isFinite(value);
+ }
+ 
++/**
++ * What a page said with `ui.v1.pageState`: that it can hand over and take over, its state, that
++ * it took another page's state up, or that one of these failed.
++ */
++export type SpacePageStateReport =
++  | { kind: "ready" }
++  | { kind: "state"; state: SpacePageState }
++  | { kind: "restored" }
++  | { kind: "failed" }
++  /** The page ended its SDK client: it can't hand over anymore. */
++  | { kind: "gone" };
++
++/** Validates a `ui.v1.pageState` report. */
++export function toPageStateReport(params: Record<string, unknown>): SpacePageStateReport {
++  requireKeys(params, [], ["state", "attempt", "restored", "failed", "gone"]);
++  if (params.gone !== undefined) return { kind: "gone" };
++  if (params.failed !== undefined) return { kind: "failed" };
++  if (params.restored !== undefined) return { kind: "restored" };
++  if (params.state === undefined) return { kind: "ready" };
++  const state = params.state;
++  if (!isRecord(state) || !finiteNumber(state.scrollX) || !finiteNumber(state.scrollY)) {
++    throw new BridgeError("INVALID_ARGUMENT", "Invalid page state");
++  }
++  const { value, scrollX, scrollY } = state;
++  return {
++    kind: "state",
++    state: { value: value ?? null, scrollX: scrollX as number, scrollY: scrollY as number },
++  };
++}
++
+ /** Validates a `ui.v1.selection` report. */
+ export function toSelection(params: Record<string, unknown>): SpaceSelection | null {
+   requireKeys(params, ["selection"], []);
+@@ -701,6 +744,7 @@ export function toRpcParams(
+     case "agent.v1.request":
+     case "agent.v1.progress":
+     case "ui.v1.selection":
++    case "ui.v1.pageState":
+       throw new BridgeError("INTERNAL", "Navigation and action calls are handled by the host");
+   }
+ }
+@@ -778,6 +822,7 @@ export function toSdkResult(method: SpaceMethod, result: unknown): unknown {
+     case "agent.v1.request":
+     case "agent.v1.progress":
+     case "ui.v1.selection":
++    case "ui.v1.pageState":
+       return result;
+   }
+ }
+@@ -893,6 +938,15 @@ function keptParams(rpcParams: Record<string, unknown>): SpaceCachedRead["params
+   };
+ }
+ 
++/** A hand-over takes a handful of reports; a page that sends more isn't handed over. */
++const MAX_PAGE_STATES_PER_MINUTE = 60;
++
++/** What a page not shown yet may call besides reading records: none of it asks or changes anything. */
++const STANDBY_METHODS: ReadonlySet<SpaceMethod> = new Set<SpaceMethod>([
++  "agent.v1.progress",
++  "ui.v1.pageState",
++]);
++
+ /** One call's deadline: held while the viewer decides, then running again from a fresh full deadline. */
+ interface CallDeadline {
+   hold: () => void;
+@@ -909,6 +963,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+     requestAction,
+     actionProgress,
+     onSelection,
++    onPageState,
+     listSessions,
+     tickets,
+     pendingInput,
+@@ -922,6 +977,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+   const granted = new Set<SpaceCapability>(context.capabilities);
+   const inFlight = new Map<string, AbortController>();
+   const recentRequests: number[] = [];
++  const recentPageStates: number[] = [];
+   let violations = 0;
+   let closed = false;
+   let revisionChanged = false;
+@@ -985,6 +1041,10 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+   let frameHidden = false;
+   // Whether the frame is parked, where its calls are refused.
+   let frameParked = false;
++  let standby = options.standby === true;
++  let handOverAttempts = 0;
++  /** The request for the page's state that still stands. */
++  let openHandOver: number | undefined;
+ 
+   function recordViolation(): void {
+     violations += 1;
+@@ -993,15 +1053,15 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+     }
+   }
+ 
+-  function withinRateBudget(): boolean {
++  function withinRateBudget(recent: number[], limit: number): boolean {
+     const windowStart = now() - 60_000;
+-    while (recentRequests.length > 0 && recentRequests[0] <= windowStart) {
+-      recentRequests.shift();
++    while (recent.length > 0 && recent[0] <= windowStart) {
++      recent.shift();
+     }
+-    if (recentRequests.length >= SPACE_LIMITS.maxRequestsPerMinute) {
++    if (recent.length >= limit) {
+       return false;
+     }
+-    recentRequests.push(now());
++    recent.push(now());
+     return true;
+   }
+ 
+@@ -1101,6 +1161,21 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+         });
+         return;
+       }
++      if (message.method === "ui.v1.pageState") {
++        const report = toPageStateReport(message.params);
++        // Answered first: the report can end this page.
++        respond({
++          v: SPACE_PROTOCOL_VERSION,
++          kind: "response",
++          id: message.id,
++          ok: true,
++          result: null,
++        });
++        // The page went on after this state was taken: it would miss what they typed since.
++        if (report.kind === "state" && message.params.attempt !== openHandOver) return;
++        onPageState?.(report);
++        return;
++      }
+       if (message.method === "agent.v1.progress") {
+         const actionIds = toActionProgressRequest(message.params);
+         if (!actionProgress) {
+@@ -1312,7 +1387,8 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+       recordViolation();
+       return;
+     }
+-    if (frameParked) {
++    const endsHandOver = message.method === "ui.v1.pageState" && message.params.gone !== undefined;
++    if (frameParked && !endsHandOver) {
+       // A parked frame acts for no one: it reaches the server again once it shows.
+       fail(message.id, { code: "UNAVAILABLE", message: "This space is not on screen." });
+       return;
+@@ -1325,6 +1401,12 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+       });
+       return;
+     }
++    if (standby && required !== "data.read" && !STANDBY_METHODS.has(message.method)) {
++      // Never kept for later: this page may be thrown away, and a change it makes on load would
++      // be made without the viewer, and again by the page that is shown in the end.
++      fail(message.id, { code: "UNAVAILABLE", message: "This page is not shown yet." });
++      return;
++    }
+     if (superseded && (required === "sessions.read" || required === "tickets.read")) {
+       fail(message.id, {
+         code: "REVISION_CHANGED",
+@@ -1332,11 +1414,19 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+       });
+       return;
+     }
+-    if (inFlight.size >= SPACE_LIMITS.maxInFlightRequests || !withinRateBudget()) {
++    // Whether a page may be replaced must not wait for its reads: it has a budget of its own.
++    const handingOver = message.method === "ui.v1.pageState";
++    const allowed = handingOver
++      ? withinRateBudget(recentPageStates, MAX_PAGE_STATES_PER_MINUTE)
++      : inFlight.size < SPACE_LIMITS.maxInFlightRequests &&
++        withinRateBudget(recentRequests, SPACE_LIMITS.maxRequestsPerMinute);
++    if (!allowed) {
+       fail(message.id, {
+         code: "RESOURCE_EXHAUSTED",
+         message: "Too many calls from this app.",
+       });
++      // The page may be waiting for this one without taking input: it goes on instead.
++      if (handingOver) onPageState?.({ kind: "failed" });
+       return;
+     }
+     const controller = new AbortController();
+@@ -1423,6 +1513,36 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+     setSuperseded: () => {
+       superseded = true;
+     },
++    endStandby: () => {
++      if (closed || !standby) return;
++      standby = false;
++      port.postMessage({ v: SPACE_PROTOCOL_VERSION, kind: "event", event: "ui.shown" });
++    },
++    askPageState: () => {
++      if (closed) return;
++      handOverAttempts += 1;
++      openHandOver = handOverAttempts;
++      port.postMessage({
++        v: SPACE_PROTOCOL_VERSION,
++        kind: "event",
++        event: "ui.handOver",
++        attempt: openHandOver,
++      });
++    },
++    cancelPageState: () => {
++      openHandOver = undefined;
++      if (closed) return;
++      port.postMessage({
++        v: SPACE_PROTOCOL_VERSION,
++        kind: "event",
++        event: "ui.handOver",
++        cancelled: true,
++      });
++    },
++    givePageState: (state) => {
++      if (closed) return;
++      port.postMessage({ v: SPACE_PROTOCOL_VERSION, kind: "event", event: "ui.takeOver", state });
++    },
+     setParked: (parked) => {
+       if (closed) return;
+       frameParked = parked;
+diff --git a/web/src/spaces/host/spaceFrameCache.test.ts b/web/src/spaces/host/spaceFrameCache.test.ts
+index 57c14e287cd9cb92395e655752d2ea94ca72f9ca..cdab32043c6f040a0f71fb7d7c1d2c049da7a925 100644
+--- a/web/src/spaces/host/spaceFrameCache.test.ts
++++ b/web/src/spaces/host/spaceFrameCache.test.ts
+@@ -9,6 +9,7 @@ import {
+   markSpaceFramesUsed,
+   mountSpaceFrameParking,
+   noteSpaceFrameStarted,
++  replaceShownSpaceFrames,
+   resetSpaceFrameCache,
+   showSpaceFrame,
+   spaceFrameCacheReady,
+@@ -72,6 +73,29 @@ describe("the space frame cache", () => {
+     stop();
+   });
+ 
++  it("keeps the page that took over, whatever its place still says, and not the one it replaced", () => {
++    const [oldPlace, place] = [slot(), slot()];
++    const older = showStarted("a:rev-1", oldPlace, propsFor("a"));
++    const standby = { ...propsFor("a"), standby: true };
++    const newer = showStarted("a:rev-2", place, standby);
++    replaceShownSpaceFrames("a:rev-1", "a:rev-2");
++    updateSpaceFrame(newer.id, { ...standby });
++    // The viewer leaves before the place could show it.
++    hideSpaceFrame(older.id);
++    hideSpaceFrame(newer.id);
++    expect(cachedSpaceFrames().map(({ key, used }) => [key, used])).toEqual([["a:rev-2", true]]);
++  });
++
++  it("keeps no page that was not shown yet, so it pushes out none with the viewer's input", () => {
++    for (const key of ["a", "b", "c"]) {
++      const place = slot();
++      hideSpaceFrame(showStarted(key, place, propsFor(key)).id);
++    }
++    const place = slot();
++    hideSpaceFrame(showStarted("d:rev-2", place, { ...propsFor("d"), standby: true }).id);
++    expect(cachedSpaceFrames().map(({ key }) => key)).toEqual(["a", "b", "c"]);
++  });
++
+   it("keeps a hidden frame at its size and hands the same one to the next place that asks", () => {
+     const first = slot();
+     const shown = showStarted("space-1:rev-1", first, propsFor("space-1"));
+diff --git a/web/src/spaces/host/spaceFrameCache.ts b/web/src/spaces/host/spaceFrameCache.ts
+index 72c529c82dcef245a9fff7f9a597dea929ec4953..8eb335576cc01602ee2810bd78a09ee50b14a075 100644
+--- a/web/src/spaces/host/spaceFrameCache.ts
++++ b/web/src/spaces/host/spaceFrameCache.ts
+@@ -19,6 +19,8 @@ export interface CachedSpaceFrame {
+   shown: boolean;
+   /** The viewer has used its page (typed in it, say), so nothing may replace it unasked. */
+   used: boolean;
++  /** Its page took over from an older revision's: its place may still say it is not shown yet. */
++  tookOver: boolean;
+   /** Its page learned that a newer revision is published, which it is told only once. */
+   revisionChanged: boolean;
+ }
+@@ -145,6 +147,7 @@ export function showSpaceFrame(
+     stopped: false,
+     gone: false,
+     used: false,
++    tookOver: false,
+     revisionChanged: false,
+     hiddenAt: 0,
+   };
+@@ -156,6 +159,7 @@ export function showSpaceFrame(
+ export function updateSpaceFrame(id: string, props: SpaceFrameProps): void {
+   const current = records.find((record) => record.id === id);
+   if (current === undefined || !current.shown) return;
++  if (current.tookOver) props = { ...props, standby: false };
+   const names = Object.keys({ ...current.props, ...props }) as (keyof SpaceFrameProps)[];
+   if (names.every((name) => Object.is(current.props[name], props[name]))) return;
+   publish(records.map((record) => (record.id === id ? { ...record, props } : record)));
+@@ -172,7 +176,9 @@ export function hideSpaceFrame(id: string): void {
+   if (current === undefined || !current.shown) return;
+   const duplicate = records.some((record) => record.id !== id && record.key === current.key);
+   const { width, height } = current.host.getBoundingClientRect();
+-  const keepable = current.started && !current.stopped && !current.gone && !duplicate;
++  // One not shown yet holds nothing of the viewer's, and must not push out one that does.
++  const keepable =
++    !current.props.standby && current.started && !current.stopped && !current.gone && !duplicate;
+   if (!keepable || parking === null || !moveKeepingPage(parking, current.host)) {
+     remove(new Set([id]));
+     return;
+@@ -188,6 +194,9 @@ export function hideSpaceFrame(id: string): void {
+     props: {
+       ...current.props,
+       onAddComment: undefined,
++      onPageState: undefined,
++      handOverTo: undefined,
++      pageState: undefined,
+       onRevisionChanged: () => {
+         const kept = records.find((record) => record.id === id);
+         if (kept?.used) kept.revisionChanged = true;
+@@ -229,13 +238,43 @@ export function unmarkSpaceFramesUsed(key: string): void {
+   }
+ }
+ 
++/** The frames shown for `key` are done with: they go with their place, whatever they hold. */
++export function discardShownSpaceFrames(key: string): void {
++  for (const record of records) if (record.shown && record.key === key) record.gone = true;
++}
++
++/**
++ * The page of the frames shown for `key` took over what the one for `oldKey` held. In one step, so
++ * a place that goes before it has rendered this keeps the new page, and never neither.
++ */
++export function replaceShownSpaceFrames(oldKey: string, key: string): void {
++  publish(
++    records.map((record) => {
++      if (!record.shown) return record;
++      if (record.key === oldKey) return { ...record, used: false, gone: true };
++      if (record.key !== key) return record;
++      return {
++        ...record,
++        used: true,
++        tookOver: true,
++        props: { ...record.props, standby: false },
++      };
++    }),
++  );
++}
++
+ type SpaceViewer = SpaceFrameProps["app"];
+ 
++/** The viewer's account: a login can be given to a new one. Older servers name only the login. */
++export function spaceViewerKey(space: SpaceViewer): string {
++  return space.viewer_principal_id ?? space.viewer_id;
++}
++
+ /** Whether two reads of a space are for the same viewer with the same access. */
+ export function sameSpaceViewer(left: SpaceViewer, right: SpaceViewer): boolean {
+   const access = ({ permissions }: SpaceViewer) =>
+     [permissions.read, permissions.write_data, permissions.publish, permissions.manage].join();
+-  return left.viewer_id === right.viewer_id && access(left) === access(right);
++  return spaceViewerKey(left) === spaceViewerKey(right) && access(left) === access(right);
+ }
+ 
+ /**
+diff --git a/web/src/spaces/host/spacePushSocket.test.ts b/web/src/spaces/host/spacePushSocket.test.ts
+index 42c9c2233b1759e06f09f9a375c55e884e4e9651..70616f869c8e2d152515170a66e1fdd37d95c98a 100644
+--- a/web/src/spaces/host/spacePushSocket.test.ts
++++ b/web/src/spaces/host/spacePushSocket.test.ts
+@@ -226,6 +226,26 @@ describe("SpacePushHub", () => {
+     });
+   });
+ 
++  it("asks for what the frames still there watch, not for what a frame that left did", () => {
++    const join = (revisionId: string) =>
++      hub.subscribe("app-1", { revisionId, hidden: false }, listenerLog().listener);
++    const older = join("r1");
++    lastSocket().open();
++    older?.watchCollection("cards", 50);
++    const newer = join("r2");
++    newer?.watchCollection("cards", 20);
++    older?.release();
++    newer?.watchCollection("notes", 20);
++    expect(lastSocket().subscribes().at(-1)).toEqual({
++      type: "subscribe",
++      revision_id: "r2",
++      collections: [
++        { name: "cards", limit: 20 },
++        { name: "notes", limit: 20 },
++      ],
++    });
++  });
++
+   it("brings a parked space back for a visible frame that joins it", async () => {
+     const hidden = hub.subscribe(
+       "app-1",
+diff --git a/web/src/spaces/host/spacePushSocket.ts b/web/src/spaces/host/spacePushSocket.ts
+index ac1c951965b191322b09e50520083dfd75d26883..d1b92150ca0819f135915858fc85a94c83c4b2fd 100644
+--- a/web/src/spaces/host/spacePushSocket.ts
++++ b/web/src/spaces/host/spacePushSocket.ts
+@@ -172,6 +172,8 @@ export interface SpacePushHubOptions {
+ interface Subscriber {
+   readonly listener: SpacePushSubscriber;
+   hidden: boolean;
++  /** The collections this frame watches, with their list limits. */
++  readonly collections: Map<string, number>;
+ }
+ 
+ interface Channel {
+@@ -179,8 +181,6 @@ interface Channel {
+   routingKey: string;
+   revisionId: string;
+   readonly subscribers: Set<Subscriber>;
+-  /** The collections the frames watch, with their list limits, in the order they joined. */
+-  readonly collections: Map<string, number>;
+   socket: SpacePushSocket | null;
+   /** Whether the open socket has sent its subscribe, so a new watch can send an updated one. */
+   subscribed: boolean;
+@@ -238,7 +238,6 @@ export class SpacePushHub {
+         routingKey,
+         revisionId: options.revisionId,
+         subscribers: new Set(),
+-        collections: new Map(),
+         socket: null,
+         subscribed: false,
+         openedAt: null,
+@@ -258,7 +257,7 @@ export class SpacePushHub {
+       this.rekey(channel, routingKey);
+     }
+     const current = channel;
+-    const subscriber: Subscriber = { listener, hidden: options.hidden };
++    const subscriber: Subscriber = { listener, hidden: options.hidden, collections: new Map() };
+     current.subscribers.add(subscriber);
+     // A new revision asks the open socket for a fresh subscribe, so the server knows the revision.
+     const revisionChanged = current.revisionId !== options.revisionId;
+@@ -282,11 +281,13 @@ export class SpacePushHub {
+     return {
+       watchCollection: (collection, limit) => {
+         // The stream covers the largest limit any watch asks for, so a smaller watch never resubscribes.
+-        const known = current.collections.get(collection);
+-        if (!current.subscribers.has(subscriber) || (known !== undefined && known >= limit)) {
+-          return;
+-        }
+-        current.collections.set(collection, limit);
++        if (!current.subscribers.has(subscriber)) return;
++        const known = this.collectionsOf(current).get(collection);
++        subscriber.collections.set(
++          collection,
++          Math.max(limit, subscriber.collections.get(collection) ?? 0),
++        );
++        if (known !== undefined && known >= limit) return;
+         // An open socket takes the new set as a fresh subscribe; an unopened one sends it on open.
+         if (current.socket !== null && current.subscribed) {
+           current.socket.send(this.subscribeMessage(current));
+@@ -318,8 +319,22 @@ export class SpacePushHub {
+     };
+   }
+ 
++  /** What the frames there are now watch: one that left no longer counts toward the limit. */
++  private collectionsOf(channel: Channel): Map<string, number> {
++    const collections = new Map<string, number>();
++    for (const subscriber of channel.subscribers) {
++      for (const [name, limit] of subscriber.collections) {
++        collections.set(name, Math.max(limit, collections.get(name) ?? 0));
++      }
++    }
++    return collections;
++  }
++
+   private subscribeMessage(channel: Channel): string {
+-    const collections = Array.from(channel.collections, ([name, limit]) => ({ name, limit }));
++    const collections = Array.from(this.collectionsOf(channel), ([name, limit]) => ({
++      name,
++      limit,
++    }));
+     return JSON.stringify({
+       type: "subscribe",
+       revision_id: channel.revisionId,
+diff --git a/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts b/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts
+index d90afa688267410be65155237b137219af86f98d..d8162550b176220ba2ef58fd7af975523e60948e 100644
+--- a/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts
++++ b/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts
+@@ -904,6 +904,150 @@ describe("omnigent SDK runtime", () => {
+     });
+   });
+ 
++  it("waits with handing over while the viewer types, and gives the state to the next page", async () => {
++    vi.useFakeTimers();
++    try {
++      const listeners = new Map<string, () => void>();
++      const field = { tagName: "TEXTAREA" };
++      const page = {
++        visibilityState: "visible",
++        body: { inert: false },
++        activeElement: field as { tagName: string } | null,
++        hasFocus: () => focused,
++        addEventListener: (type: string, listener: () => void) => listeners.set(type, listener),
++        querySelector: () => dialog,
++      };
++      let dialog: object | null = {};
++      let focused = true;
++      const runtime = loadRuntime({ document: page as unknown as Document });
++      const { hostPort, client } = await connected(runtime);
++      const typed = () => {
++        const event = {
++          type: "keydown",
++          preventDefault: vi.fn(),
++          stopImmediatePropagation: vi.fn(),
++        };
++        runtime.dispatch("keydown", event);
++        return event.preventDefault.mock.calls.length === 0;
++      };
++      const states = () =>
++        requestsWithMethod(hostPort, "ui.v1.pageState").filter(
++          (request) => "state" in (request.params as object),
++        );
++      client.page.keepState({ save: () => "half written", restore: () => undefined });
++      hostPort.postMessage({ v: 1, kind: "event", event: "ui.handOver" });
++      await vi.advanceTimersByTimeAsync(5_000);
++      expect(states()).toEqual([]);
++
++      // Leaving the field is a tap: the page keeps still until that tap is well over.
++      page.activeElement = null;
++      listeners.get("pointerdown")?.();
++      await vi.advanceTimersByTimeAsync(500);
++      expect(states()).toEqual([]);
++      // A dialog of the page's own is something they are doing too.
++      await vi.advanceTimersByTimeAsync(5_000);
++      expect(states()).toEqual([]);
++      expect(typed()).toBe(true);
++      // Also one they left open to look at something else.
++      hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
++      await vi.advanceTimersByTimeAsync(5_000);
++      expect(states()).toEqual([]);
++      hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
++      dialog = null;
++      const button = { tagName: "BUTTON", focus: vi.fn() };
++      page.activeElement = button;
++      await vi.advanceTimersByTimeAsync(500);
++      expect(states()).toHaveLength(1);
++
++      // What they typed from here on would be missing in the newer page, so it takes no input.
++      expect(page.body.inert).toBe(true);
++      expect(typed()).toBe(false);
++      // They went to type elsewhere in Omnigent: the page leaves the focus there.
++      focused = false;
++      hostPort.postMessage({ v: 1, kind: "event", event: "ui.handOver", cancelled: true });
++      await vi.advanceTimersByTimeAsync(0);
++      expect(page.body.inert).toBe(false);
++      expect(button.focus).not.toHaveBeenCalled();
++      expect(typed()).toBe(true);
++
++      // With no answer it asks to stay. Until Omnigent has heard that, it may still be replaced,
++      // so it takes no input, however many calls it has open.
++      for (let count = 0; count < 8; count += 1) {
++        client.data
++          .collection("cards")
++          .get(`c${count}`)
++          .catch(() => undefined);
++      }
++      hostPort.postMessage({ v: 1, kind: "event", event: "ui.handOver" });
++      await vi.advanceTimersByTimeAsync(14_900);
++      expect(states()).toHaveLength(2);
++      await vi.advanceTimersByTimeAsync(100);
++      const asked = requestsWithMethod(hostPort, "ui.v1.pageState").at(-1);
++      expect(asked?.params).toEqual({ failed: true });
++      expect(page.body.inert).toBe(true);
++      // Nor when its own wait for that answer ends: only an answer tells that it stays.
++      await vi.advanceTimersByTimeAsync(15_250);
++      expect(page.body.inert).toBe(true);
++      const again = requestsWithMethod(hostPort, "ui.v1.pageState").at(-1);
++      expect(again).toMatchObject({ params: { failed: true } });
++      expect(again?.id).not.toBe(asked?.id);
++      respond(hostPort, { id: again?.id, ok: true, result: null });
++      await vi.advanceTimersByTimeAsync(0);
++      expect(page.body.inert).toBe(false);
++
++      // A page that ends its client meanwhile says so, and still waits to hear that it stays.
++      hostPort.postMessage({ v: 1, kind: "event", event: "ui.handOver" });
++      await vi.advanceTimersByTimeAsync(0);
++      expect(page.body.inert).toBe(true);
++      client.dispose();
++      expect(requestsWithMethod(hostPort, "ui.v1.pageState").at(-1)?.params).toEqual({
++        gone: true,
++      });
++      expect(page.body.inert).toBe(true);
++      hostPort.postMessage({ v: 1, kind: "event", event: "ui.handOver", cancelled: true });
++      await vi.advanceTimersByTimeAsync(0);
++      expect(page.body.inert).toBe(false);
++
++      // One whose `save` ends the client is not paused: nothing could tell it to go on.
++      const ending = await connected(loadRuntime({ document: page as unknown as Document }));
++      const save = () => {
++        ending.client.dispose();
++        return "half written";
++      };
++      ending.client.page.keepState({ save, restore: () => undefined });
++      ending.hostPort.postMessage({ v: 1, kind: "event", event: "ui.handOver" });
++      await vi.advanceTimersByTimeAsync(0);
++      expect(page.body.inert).toBe(false);
++
++      const { state } = states()[0].params as { state: unknown };
++      const next = await connected(loadRuntime());
++      const reports = () =>
++        requestsWithMethod(next.hostPort, "ui.v1.pageState").map((request) => request.params);
++      next.hostPort.postMessage({ v: 1, kind: "event", event: "ui.takeOver", state });
++      await vi.advanceTimersByTimeAsync(0);
++      expect(reports()).toEqual([{ failed: true }]);
++      const restore = vi.fn();
++      next.client.page.keepState({ save: () => null, restore });
++      next.hostPort.postMessage({ v: 1, kind: "event", event: "ui.takeOver", state });
++      await vi.advanceTimersByTimeAsync(0);
++      expect(restore).toHaveBeenCalledExactlyOnceWith("half written");
++      expect(reports().slice(1)).toEqual([{}, { restored: true }]);
++      restore.mockImplementation(() => {
++        throw new Error("another shape");
++      });
++      next.hostPort.postMessage({ v: 1, kind: "event", event: "ui.takeOver", state });
++      await vi.advanceTimersByTimeAsync(0);
++      expect(reports().at(-1)).toEqual({ failed: true });
++      // One that is still waiting for something hasn't put the words back.
++      restore.mockImplementation(() => new Promise(() => undefined));
++      next.hostPort.postMessage({ v: 1, kind: "event", event: "ui.takeOver", state });
++      await vi.advanceTimersByTimeAsync(0);
++      expect(reports().slice(-2)).toEqual([{ failed: true }, { failed: true }]);
++    } finally {
++      vi.useRealTimers();
++    }
++  });
++
+   describe("host push", () => {
+     let client: OmnigentClient;
+     let hostPort: FakePort;
+@@ -1075,6 +1219,77 @@ describe("omnigent SDK runtime", () => {
+       expect(opened).toEqual(["n7", "n8"]);
+     });
+ 
++    it("reads records before it is shown, and is visible only from then on", async () => {
++      const opening = connected(loadRuntime(), {
++        ...CONTEXT,
++        standby: true,
++        capabilities: ["data.read", "sessions.read"],
++      });
++      await vi.advanceTimersByTimeAsync(0);
++      const page = await opening;
++      const seen: boolean[] = [];
++      page.client.ui.onVisibilityChange((visible) => seen.push(visible));
++      page.client.data.collection("cards").watch(() => undefined);
++      await vi.advanceTimersByTimeAsync(0);
++      // A watch asks for the changes first; a hidden page would not ask at all.
++      expect(requestsWithMethod(page.hostPort, "data.v1.changes")).toHaveLength(1);
++      expect(page.client.ui.visible).toBe(false);
++      // The viewer may type on in the older page for long. However many wait for that, the page
++      // can still report that it took over.
++      const failed = vi.fn();
++      for (let count = 0; count < 9; count += 1) page.client.sessions.list().catch(failed);
++      const sessions = () => requestsWithMethod(page.hostPort, "sessions.v1.list");
++      await vi.advanceTimersByTimeAsync(60_000);
++      expect(failed).not.toHaveBeenCalled();
++      expect(sessions()).toEqual([]);
++      page.client.page.keepState({ save: () => null, restore: () => undefined });
++      await vi.advanceTimersByTimeAsync(0);
++      expect(requestsWithMethod(page.hostPort, "ui.v1.pageState")).toHaveLength(1);
++      page.hostPort.postMessage({ v: 1, kind: "event", event: "ui.shown" });
++      await vi.advanceTimersByTimeAsync(0);
++      expect(page.client.ui.visible).toBe(true);
++      expect(seen).toEqual([true]);
++      expect(sessions().length).toBeGreaterThan(0);
++    });
++
++    it("hands its state over once its changes are saved, and says when it can't", async () => {
++      const handOvers = () =>
++        requestsWithMethod(hostPort, "ui.v1.pageState").map((request) => request.params);
++      let state: unknown = { open: "n7", words: "half written" };
++      client.page.keepState({ save: () => state as never, restore: () => undefined });
++      await vi.advanceTimersByTimeAsync(0);
++      expect(handOvers()).toEqual([{}]);
++
++      void client.data.collection("cards").create({ title: "Saving" });
++      await pushEvent({ event: "ui.handOver", attempt: 3 });
++      await vi.advanceTimersByTimeAsync(2_000);
++      expect(handOvers()).toHaveLength(1);
++      const saving = requestsWithMethod(hostPort, "data.v1.create").at(-1);
++      respond(hostPort, { id: saving?.id, ok: true, result: { id: "c1", version: "1" } });
++      await vi.advanceTimersByTimeAsync(300);
++      expect(handOvers().slice(1)).toEqual([
++        { state: { value: state, scrollX: 0, scrollY: 0 }, attempt: 3 },
++      ]);
++
++      // Too many calls at once is no reason to give up.
++      const sent = requestsWithMethod(hostPort, "ui.v1.pageState").at(-1);
++      const error = { code: "RESOURCE_EXHAUSTED", message: "Too many calls" };
++      respond(hostPort, { id: sent?.id, ok: false, error });
++      await vi.advanceTimersByTimeAsync(300);
++      expect(handOvers()).toHaveLength(3);
++      expect(handOvers().at(-1)).toHaveProperty("state");
++
++      state = { broken: () => undefined };
++      await pushEvent({ event: "ui.handOver" });
++      expect(handOvers().at(-1)).toEqual({ failed: true });
++      // The host must hear of it, or it would wait with the newer page for good.
++      const failed = requestsWithMethod(hostPort, "ui.v1.pageState").at(-1);
++      respond(hostPort, { id: failed?.id, ok: false, error });
++      await vi.advanceTimersByTimeAsync(300);
++      expect(handOvers()).toHaveLength(5);
++      expect(handOvers().at(-1)).toEqual({ failed: true });
++    });
++
+     it("reads a watch created after push takes over from a page that started hidden", async () => {
+       await pushEvent({ event: "ui.visibility", hidden: true });
+       client.data.collection("cards").watch(() => undefined);
+diff --git a/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts b/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts
+index ef62da7f143660fd8a3a98b8cdc891383a7c24b2..98569467012d29608ef554e688dc7b42c4339bac 100644
+--- a/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts
++++ b/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts
+@@ -176,10 +176,21 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+     if (!data || typeof data !== 'object' || data.v !== PROTOCOL) {
+       return;
+     }
++    if (disposed) {
++      // Only a page disposed of while it handed over still listens: for whether it stays.
++      var stays = data.kind === 'event' ? data.event === 'ui.handOver' && data.cancelled === true
++        : data.kind === 'response' && data.id === goneReportId && data.ok === true;
++      if (stays) {
++        resumeInput();
++        port.close();
++      }
++      return;
++    }
+     if (data.kind === 'init' && initContext === null && data.context && typeof data.context === 'object') {
+       initContext = data.context;
+       // Off screen at connect: nothing polls until the page shows.
+       hostHidden = data.context.hidden === true;
++      notShown = data.context.standby === true;
+       applyVisibility();
+       seeds = Array.isArray(data.context.cachedReads) ? data.context.cachedReads.slice() : [];
+       if (data.context.theme) {
+@@ -209,10 +220,28 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+       setHostHidden(data.hidden);
+       return;
+     }
++    if (data.kind === 'event' && data.event === 'ui.shown' && notShown) {
++      notShown = false;
++      runStageWaiters();
++      if (!pageHidden()) publishVisibility(true);
++      return;
++    }
+     if (data.kind === 'event' && data.event === 'navigation.openItem' && typeof data.item === 'string') {
+       openItem(data.item);
+       return;
+     }
++    if (data.kind === 'event' && data.event === 'ui.handOver') {
++      if (data.cancelled === true) resumeInput();
++      else {
++        handOverAttempt = data.attempt;
++        handOver();
++      }
++      return;
++    }
++    if (data.kind === 'event' && data.event === 'ui.takeOver') {
++      takeOver(data.state);
++      return;
++    }
+     if (data.kind === 'event' && data.event === 'space.push' && typeof data.live === 'boolean') {
+       setPushLive(data.live);
+       return;
+@@ -280,7 +309,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+ 
+   // Text the viewer selects, or an element they Alt+click, goes to Omnigent, which offers the
+   // session's Reply and Ask in side chat for it. The nearest [data-omnigent-ref] names what was
+-  // selected (with [data-omnigent-label]); \`occurrence\` tells repeated text in it apart.
++  // selected (with [data-omnigent-label]); occurrence tells repeated text in it apart.
+   var lastSelection = null;
+   var selectionTimer = null;
+   // Whether the current pointer gesture has already reported the selection it left behind.
+@@ -448,6 +477,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+   // meanwhile, so a page nobody sees asks the server nothing, and all run once it shows again.
+   // Hidden: off screen to the host, or a hidden document. Nothing polls while hidden.
+   var hostHidden = false;
++  // Started out of sight, to take over from an older page: it reads records, and isn't visible yet.
++  var notShown = false;
++  var stageWaiters = [];
++  function runStageWaiters() {
++    var waiters = stageWaiters;
++    stageWaiters = [];
++    waiters.forEach(function (waiter) { waiter(); });
++  }
+   var shownWaiters = [];
+   function pageHidden() {
+     return hostHidden || (typeof document !== 'undefined' && document.visibilityState === 'hidden');
+@@ -455,7 +492,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+   var pageWasHidden = pageHidden();
+   var visibilityListeners = [];
+   function publishVisibility(visible) {
+-    if (disposed) {
++    if (disposed || notShown) {
+       return;
+     }
+     visibilityListeners.slice().forEach(function (listener) {
+@@ -466,6 +503,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+   var itemListeners = [];
+   var waitingItem = null;
+   function openItem(item) {
++    stopScrollRestore();
+     if (itemListeners.length === 0) {
+       waitingItem = item;
+       return;
+@@ -474,6 +512,194 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+       try { listener(item); } catch (error) { /* A failing listener can't stop the others. */ }
+     });
+   }
++
++  // A newer version of the page is ready. This one hands over what the viewer has in it, but only
++  // in a pause: never under their finger, while they type or select, or before a change is saved.
++  // From then on it takes no input, which the newer page would miss, unless it is told to go on.
++  var HAND_OVER_PAUSE_MS = 600;
++  var HAND_OVER_RETRY_MS = 250;
++  var HAND_OVER_LIMIT_MS = 15000;
++  var SCROLL_RESTORE_MS = 5000;
++  var pageKeeper = null;
++  var handOverTimer = null;
++  var handOverAttempt;
++  // Counts the steps of handing over, so an answer to an earlier one changes nothing.
++  var handOverStep = 0;
++  var reportTimer = null;
++  var pausedInput = null;
++  var goneReportId = null;
++  var lastInputAt = 0;
++  var scrollRestoreTimer = null;
++  function stopScrollRestore() {
++    clearTimeout(scrollRestoreTimer);
++    scrollRestoreTimer = null;
++  }
++  function noteInput() {
++    lastInputAt = Date.now();
++    stopScrollRestore();
++  }
++  // An open dialog holds what the viewer is doing, and takes input even in an inert page.
++  function modalOpen() {
++    if (typeof document === 'undefined' || !document.querySelector) return false;
++    try { return document.querySelector('dialog:modal') !== null; } catch (error) {
++      return document.querySelector('dialog[open]') !== null;
++    }
++  }
++  function viewerIsBusy() {
++    var changing = Array.from(pending.values()).some(function (entry) {
++      return entry.mutating || entry.method === 'agent.v1.request';
++    });
++    if (changing || pendingInputShown.size > 0) return true;
++    if (modalOpen()) return true;
++    if (pageHidden()) return false;
++    if (Date.now() - lastInputAt < HAND_OVER_PAUSE_MS) return true;
++    if (typeof document === 'undefined' || (document.hasFocus && !document.hasFocus())) return false;
++    var selected = window.getSelection ? window.getSelection() : null;
++    if (selected && !selected.isCollapsed) return true;
++    var active = document.activeElement;
++    return Boolean(active && (typedInput(active) || active.tagName === 'SELECT' || active.isContentEditable));
++  }
++  // Inert doesn't reach a dialog the page opens meanwhile, so the input itself is stopped too.
++  var INPUT_EVENTS = ['pointerdown', 'mousedown', 'touchstart', 'click', 'keydown', 'beforeinput',
++    'paste', 'cut', 'drop', 'focusin'];
++  function stopInput(event) {
++    if (event.type === 'focusin') {
++      if (event.target && event.target.blur) event.target.blur();
++      return;
++    }
++    event.preventDefault();
++    event.stopImmediatePropagation();
++  }
++  function pauseInput() {
++    if (typeof document === 'undefined' || !document.body) return;
++    var focused = !document.hasFocus || document.hasFocus();
++    pausedInput = { active: focused ? document.activeElement : null, wasInert: document.body.inert };
++    document.body.inert = true;
++    INPUT_EVENTS.forEach(function (type) {
++      window.addEventListener(type, stopInput, { capture: true, passive: false });
++    });
++  }
++  function resumeInput() {
++    handOverStep += 1;
++    clearTimeout(reportTimer);
++    clearTimeout(handOverTimer);
++    handOverTimer = null;
++    var paused = pausedInput;
++    pausedInput = null;
++    if (paused === null) return;
++    INPUT_EVENTS.forEach(function (type) {
++      window.removeEventListener(type, stopInput, { capture: true });
++    });
++    document.body.inert = paused.wasInert === true;
++    // Only a page that had the focus and still has it: the viewer may be typing outside it.
++    var focused = !document.hasFocus || document.hasFocus();
++    if (focused && paused.active && paused.active !== document.body && paused.active.focus) {
++      paused.active.focus({ preventScroll: true });
++    }
++  }
++  // Sent again while Omnigent takes no more calls. answered hears of anything else, unless the
++  // hand-over it belongs to is over. A parked page is asked again when it shows.
++  function reportPageState(params, answered) {
++    var step = handOverStep;
++    call('ui.v1.pageState', params, {}).then(function () { return null; }, function (error) {
++      return error;
++    }).then(function (error) {
++      if (disposed || step !== handOverStep) return;
++      if (error !== null && error.code === 'RESOURCE_EXHAUSTED') {
++        clearTimeout(reportTimer);
++        reportTimer = setTimeout(function () { reportPageState(params, answered); }, HAND_OVER_RETRY_MS);
++      } else if (answered) answered(error);
++    });
++  }
++  // The page takes input again only once Omnigent has confirmed this, or called the hand-over off:
++  // until then, the newer page may still replace it, without what is typed here from now on.
++  function pageStateFailed(reason, error) {
++    if (typeof console !== 'undefined') console.error('keepState: ' + reason, error || '');
++    sendPageStateFailed();
++  }
++  function sendPageStateFailed() {
++    clearTimeout(reportTimer);
++    handOverStep += 1;
++    reportPageState({ failed: true }, function (refusal) {
++      if (refusal === null) resumeInput();
++      else reportTimer = setTimeout(sendPageStateFailed, HAND_OVER_RETRY_MS);
++    });
++  }
++  function isPromise(value) {
++    return Boolean(value) && typeof value.then === 'function';
++  }
++  function handOver() {
++    resumeInput();
++    if (disposed || pageKeeper === null) return;
++    if (viewerIsBusy()) {
++      handOverTimer = setTimeout(handOver, HAND_OVER_RETRY_MS);
++      return;
++    }
++    var value;
++    try {
++      value = pageKeeper.save();
++    } catch (error) {
++      pageStateFailed('save failed', error);
++      return;
++    }
++    // save() may have ended the client: nothing would tell this page to take input again.
++    if (disposed) return;
++    if (value === undefined) value = null;
++    if (isPromise(value) || !isJsonDocumentValue(value)) {
++      pageStateFailed('save must return JSON');
++      return;
++    }
++    var state = { value: value, scrollX: window.scrollX || 0, scrollY: window.scrollY || 0 };
++    pauseInput();
++    // The host answers well before this: a page it forgot must not stay without input.
++    handOverTimer = setTimeout(function () { pageStateFailed('no answer'); }, HAND_OVER_LIMIT_MS);
++    // The input stays paused while it is sent again, so the state is still what the page holds.
++    reportPageState({ state: state, attempt: handOverAttempt }, function (error) {
++      if (error !== null) pageStateFailed(error.code === 'INVALID_ARGUMENT' ? 'the state is too large' : 'not handed over', error);
++    });
++  }
++  function takeOver(state) {
++    if (disposed || !state) return;
++    try {
++      if (pageKeeper === null) throw new Error('keepState was not called');
++      if (isPromise(pageKeeper.restore(state.value))) throw new Error('restore must be synchronous');
++    } catch (error) {
++      pageStateFailed('restore failed', error);
++      return;
++    }
++    restoreScroll(state);
++    reportPageState({ restored: true });
++  }
++  // The page is short until its records load, so the old position is set again until it holds.
++  function restoreScroll(state) {
++    if (!state.scrollX && !state.scrollY) return;
++    if (typeof document === 'undefined' || !document.documentElement || !window.scrollTo) return;
++    var until = Date.now() + SCROLL_RESTORE_MS;
++    var held = 0;
++    stopScrollRestore();
++    function again() {
++      window.scrollTo(state.scrollX, state.scrollY);
++      held = Math.abs(window.scrollY - state.scrollY) < 2 ? held + 1 : 0;
++      scrollRestoreTimer = held < 5 && Date.now() < until ? setTimeout(again, 100) : null;
++    }
++    again();
++  }
++  function keepState(context, keeper) {
++    if (!keeper || typeof keeper.save !== 'function' || typeof keeper.restore !== 'function') {
++      throw new OmnigentError('INVALID_ARGUMENT', 'keepState needs save and restore functions');
++    }
++    if (pageKeeper === null && typeof document !== 'undefined' && document.addEventListener) {
++      ['pointerdown', 'pointermove', 'pointerup', 'touchmove', 'wheel', 'keydown', 'input'].forEach(function (type) {
++        document.addEventListener(type, noteInput, { capture: true, passive: true });
++      });
++    }
++    pageKeeper = keeper;
++    if (context.preview === true) return;
++    // After the page's script has set itself up.
++    Promise.resolve().then(function () {
++      reportPageState({});
++    });
++  }
+   function setHostHidden(hidden) {
+     hostHidden = hidden;
+     applyVisibility();
+@@ -532,14 +758,20 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+         throw error;
+       });
+     }
+-    var signal = options && options.signal;
++    return waitIn(shownWaiters, options && options.signal).then(function () {
++      return pollCall(method, params, options, watchRead, onSend);
++    });
++  }
++
++  // Settles once the page shows, for a call that waits in the list until then.
++  function waitIn(waiters, signal) {
+     return new Promise(function (resolve, reject) {
+-      // A poll cancelled while it waits (its watch was disposed) stops waiting then, rather
++      // A call cancelled while it waits (its watch was disposed) stops waiting then, rather
+       // than being kept until the page shows.
+       function cancelled() {
+-        var at = shownWaiters.indexOf(shown);
++        var at = waiters.indexOf(shown);
+         if (at !== -1) {
+-          shownWaiters.splice(at, 1);
++          waiters.splice(at, 1);
+         }
+         reject(new OmnigentError('CANCELLED', 'The call was cancelled', false));
+       }
+@@ -553,15 +785,17 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+         cancelled();
+         return;
+       }
+-      shownWaiters.push(shown);
++      waiters.push(shown);
+       if (signal) {
+         signal.addEventListener('abort', cancelled);
+       }
+-    }).then(function () {
+-      return pollCall(method, params, options, watchRead, onSend);
+     });
+   }
+ 
++  function isSessionCall(method) {
++    return method.indexOf('sessions.v1.') === 0 || method.indexOf('tickets.v1.') === 0;
++  }
++
+   function call(method, params, options, operationId, watchRead) {
+     options = options || {};
+     if (MUTATING.indexOf(method) !== -1) {
+@@ -580,10 +814,18 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+     if (options.signal && options.signal.aborted) {
+       return rejected('CANCELLED', 'The call was cancelled', operationId);
+     }
++    // Their answers can need the viewer, so they are asked for once the page is shown. They wait
++    // here, with no deadline and without taking up the calls the page may make meanwhile.
++    if (notShown && isSessionCall(method)) {
++      return waitIn(stageWaiters, options.signal).then(function () {
++        return call(method, params, options, operationId, watchRead);
++      });
++    }
+     if (method === 'agent.v1.request' && agentStarting) {
+       return rejected('UNAVAILABLE', 'Your space session is starting. Try again once it has.', operationId);
+     }
+-    if (pending.size >= LIMITS.maxInFlightRequests) {
++    // Whether a page may be replaced must not wait for its reads.
++    if (pending.size >= LIMITS.maxInFlightRequests && method !== 'ui.v1.pageState') {
+       return rejected('RESOURCE_EXHAUSTED', 'Too many calls in flight', operationId);
+     }
+     if ((method === 'data.v1.create' || method === 'data.v1.replace') && !isJsonDocumentValue(params.value)) {
+@@ -612,7 +854,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+     return new Promise(function (resolve, reject) {
+       var timer = null;
+       var onAbort = null;
+-      var sessionCall = method.indexOf('sessions.v1.') === 0 || method.indexOf('tickets.v1.') === 0;
++      var sessionCall = isSessionCall(method);
+       var entry = {
+         method: method,
+         sessionCall: sessionCall,
+@@ -2060,6 +2302,13 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+     pendingInputListeners = [];
+     visibilityListeners = [];
+     itemListeners = [];
++    var couldHandOver = pageKeeper !== null;
++    pageKeeper = null;
++    // Each finds the client disposed, and says so.
++    runStageWaiters();
++    clearTimeout(handOverTimer);
++    clearTimeout(reportTimer);
++    stopScrollRestore();
+     Array.from(watches).forEach(function (watch) {
+       watch.dispose();
+     });
+@@ -2072,9 +2321,16 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+       entry.reject(new OmnigentError('DISPOSED', 'The Omnigent client was disposed', false, entry.operationId));
+     });
+     window.removeEventListener('message', onWindowMessage);
+-    if (port !== null) {
+-      port.close();
++    if (port === null) return;
++    if (couldHandOver) {
++      goneReportId = 'gone_' + randomKey().slice(0, 8);
++      port.postMessage({
++        v: PROTOCOL, kind: 'request', id: goneReportId, method: 'ui.v1.pageState',
++        params: { gone: true }, deadlineMs: LIMITS.defaultDeadlineMs,
++      });
+     }
++    // Without input, it waits to hear that it stays: the newer page may still replace it.
++    if (pausedInput === null) port.close();
+   }
+ 
+   // Keep marked controls disabled, with a reason, when the viewer lacks access.
+@@ -2400,6 +2656,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+           };
+         },
+       }),
++      page: Object.freeze({
++        keepState: function (keeper) {
++          keepState(context, keeper);
++        },
++      }),
+       agent: Object.freeze({
+         request: function (action, params, options) {
+           // A retry passes the failed call's key (error.operationId, or its own
+@@ -2461,7 +2722,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+         },
+         // Whether the page is on screen: false while Omnigent keeps it off screen or its tab is hidden.
+         get visible() {
+-          return !pageHidden();
++          return !notShown && !pageHidden();
+         },
+         // Calls listener(visible) when that changes, never for a repeat of the same state.
+         onVisibilityChange: function (listener) {
+diff --git a/web/src/spaces/sdk/omnigentSdkTypes.ts b/web/src/spaces/sdk/omnigentSdkTypes.ts
+index 6c6f7aef394bcb82d0322176800d9b0068ac112c..0f2dc325a4c71c3371b98db878c926d47b9e61b3 100644
+--- a/web/src/spaces/sdk/omnigentSdkTypes.ts
++++ b/web/src/spaces/sdk/omnigentSdkTypes.ts
+@@ -476,6 +476,16 @@ export interface OmnigentWatch {
+  */
+ export type OmnigentRequirement = "write" | "own-write" | "action";
+ 
++export interface OmnigentPage {
++  /**
++   * Lets a newer version of this page load by itself while the viewer is in it. The new page starts
++   * out of sight. Once the viewer pauses, `save()` returns what they would lose (the open item, the
++   * tab, unsent text) as JSON, and the new page gets it in `restore(state)` and is shown. If
++   * either throws, this page stays. Both are synchronous. Absent on older hosts.
++   */
++  keepState: <T extends JsonValue>(keeper: { save: () => T; restore: (state: T) => void }) => void;
++}
++
+ export interface OmnigentClient {
+   readonly context: OmnigentClientContext;
+   readonly capabilities: readonly SpaceCapability[];
+@@ -488,6 +498,7 @@ export interface OmnigentClient {
+   tickets: OmnigentTickets;
+   sessions: OmnigentSessions;
+   navigation: OmnigentNavigation;
++  page: OmnigentPage;
+   agent: OmnigentAgent;
+   ui: {
+     readonly colorScheme: "light" | "dark";
+diff --git a/web/src/spaces/sdk/spaceProtocol.ts b/web/src/spaces/sdk/spaceProtocol.ts
+index e454f9b597c6969a9d3724ddb14fab51d4a54909..661a15fb662423295f3f0bc85b4cad77b28c663e 100644
+--- a/web/src/spaces/sdk/spaceProtocol.ts
++++ b/web/src/spaces/sdk/spaceProtocol.ts
+@@ -117,8 +117,14 @@ export const SPACE_AGENT_METHODS = ["agent.v1.request", "agent.v1.progress"] as
+  * `ui.v1.selection` reports what the viewer selected in the space (or `null` once cleared), so
+  * Omnigent can offer Reply and Ask in side chat for it, as in a session. The SDK sends it by
+  * itself; spaces do not call it.
++ *
++ * `ui.v1.pageState` hands over what the viewer has in the page, for the page of a newer revision
++ * to take up. Without `state` it says that this page can give and take such a state; with it, it
++ * answers `ui.handOver`; `restored` answers `ui.takeOver`, and `failed` says that either went
++ * wrong. `attempt` repeats the number of the `ui.handOver` it answers, and `gone` says that the
++ * page dropped its client and can no longer hand over. The SDK sends it for `client.page.keepState`.
+  */
+-export const SPACE_UI_METHODS = ["ui.v1.selection"] as const;
++export const SPACE_UI_METHODS = ["ui.v1.selection", "ui.v1.pageState"] as const;
+ 
+ export type SpaceDataMethod = (typeof SPACE_DATA_METHODS)[number];
+ export type SpaceSessionMethod = (typeof SPACE_SESSION_METHODS)[number];
+@@ -154,6 +160,7 @@ export const SPACE_METHOD_CAPABILITY: Record<SpaceMethod, SpaceCapability | null
+   "agent.v1.request": null,
+   "agent.v1.progress": null,
+   "ui.v1.selection": null,
++  "ui.v1.pageState": null,
+ };
+ 
+ /** Methods with side effects. They are never retried automatically. */
+@@ -291,6 +298,8 @@ export interface SpaceInitContext {
+   preview?: boolean;
+   /** Off screen when the frame connects; a later change follows as a `ui.visibility` event. Older hosts omit it. */
+   hidden?: boolean;
++  /** The page is not shown yet: a newer revision's, started out of sight beside the older page. */
++  standby?: boolean;
+   /** Watch reads an earlier frame of this app made in the same context; see `spaceWatchCache`. */
+   cachedReads?: SpaceCachedRead[];
+   /** The app's look when the frame connects; a change follows as a `ui.theme` event. Older hosts omit it. */
+@@ -307,6 +316,13 @@ export interface SpaceInitContext {
+   ticketProjectsAvailable?: boolean;
+ }
+ 
++/** What a page handed over: the value its `save` returned, and where it was scrolled to. */
++export interface SpacePageState {
++  value: unknown;
++  scrollX: number;
++  scrollY: number;
++}
++
+ /** The app's look as a frame applies it: its scheme and the values of the design tokens (`--omni-*`). */
+ export interface SpaceTheme {
+   colorScheme: "light" | "dark";
+@@ -438,6 +454,13 @@ export interface SpaceSessionsConsentMessage {
+   pending: boolean;
+ }
+ 
++/** A page started out of sight (`standby` in its context) is shown to the viewer now. */
++export interface SpaceShownMessage {
++  v: typeof SPACE_PROTOCOL_VERSION;
++  kind: "event";
++  event: "ui.shown";
++}
++
+ /**
+  * Whether Omnigent keeps the frame off screen (`hidden`), to show it again later without loading
+  * it anew. While it does, the frame's polls wait; they run once it shows again.
+@@ -457,7 +480,30 @@ export interface SpaceOpenItemMessage {
+   item: string;
+ }
+ 
++/**
++ * A newer revision's page is ready: this one answers with `ui.v1.pageState` once the viewer
++ * pauses, and takes no input from then on. With `cancelled` it stays after all, and goes on.
++ */
++export interface SpaceHandOverMessage {
++  v: typeof SPACE_PROTOCOL_VERSION;
++  kind: "event";
++  event: "ui.handOver";
++  cancelled?: boolean;
++  /** Which request this is. The state names it, so one sent before a cancel is not used after it. */
++  attempt?: number;
++}
++
++/** What the older revision's page handed over, for this one to take up before it is shown. */
++export interface SpaceTakeOverMessage {
++  v: typeof SPACE_PROTOCOL_VERSION;
++  kind: "event";
++  event: "ui.takeOver";
++  state: SpacePageState;
++}
++
+ export type SpaceHostMessage =
++  | SpaceHandOverMessage
++  | SpaceTakeOverMessage
+   | SpaceInitMessage
+   | SpaceResponseMessage
+   | SpaceAgentStartingMessage
+diff --git a/web/src/spaces/ui/SpaceView.test.tsx b/web/src/spaces/ui/SpaceView.test.tsx
+index 26f41cd38806cb973ab7cfa84d29da3d9e21cd21..6fed0e229bac32e6a599804a4bc810ed77e5b1b8 100644
+--- a/web/src/spaces/ui/SpaceView.test.tsx
++++ b/web/src/spaces/ui/SpaceView.test.tsx
+@@ -33,9 +33,12 @@ vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
+   createSpaceComment: vi.fn(),
+ }));
+ let frameProps: SpaceFrameProps | null = null;
++/** The props each revision's page got last, for a test with an old and a new page at once. */
++const pages = new Map<string, SpaceFrameProps>();
+ vi.mock("@/spaces/host/SpaceFrame", () => ({
+   SpaceFrame: (props: SpaceFrameProps) => {
+     frameProps = props;
++    pages.set(props.content.revision_id, props);
+     // Its page connects as it mounts, from when the frame cache keeps it.
+     const { onStarted } = props;
+     useEffect(() => onStarted?.(), [onStarted]);
+@@ -78,6 +81,7 @@ function renderView(space = BOARD, onReloadSpace = vi.fn()) {
+ 
+ beforeEach(() => {
+   frameProps = null;
++  pages.clear();
+   vi.mocked(getSpaceContent).mockResolvedValue({
+     revision_id: "rev-1",
+     html: "<p>board</p>",
+@@ -289,6 +293,8 @@ describe("a space whose frame is kept when the viewer leaves", () => {
+       },
+     },
+     { change: "identity", after: { ...BOARD, viewer_id: "someone-else@example.com" } },
++    // The same login, given to a new account.
++    { change: "account", after: { ...BOARD, viewer_principal_id: "principal-2" } },
+   ])(
+     "starts the page again, not the kept one, when the viewer's $change changed meanwhile",
+     async ({ after }) => {
+@@ -374,6 +380,211 @@ describe("a space beside a session", () => {
+     expect(onReload).toHaveBeenCalledTimes(1);
+   });
+ 
++  describe("when a newer version is published and the page can hand over", () => {
++    const STATE = { value: { words: "half written" }, scrollX: 0, scrollY: 300 };
++    const publish = (
++      revision: string,
++      changes: Partial<Awaited<ReturnType<typeof getSpaceContent>>> = {},
++    ) =>
++      vi.mocked(getSpaceContent).mockResolvedValue({
++        revision_id: revision,
++        html: `<p>${revision}</p>`,
++        sdk_version: SPACE_SDK_VERSION,
++        capabilities: ["data.read"],
++        viewer_principal_id: "alice",
++        ...changes,
++      });
++    const view = (space: Space) => (
++      <SpaceView
++        space={space}
++        onReloadSpace={vi.fn()}
++        toolbarTarget={null}
++        renderToolbar={(commentsButton) => commentsButton}
++      />
++    );
++    const says = (
++      revision: string,
++      report: Parameters<NonNullable<SpaceFrameProps["onPageState"]>>[0],
++    ) => act(() => pages.get(revision)?.onPageState?.(report));
++    /** Shows rev-1, whose page can hand over, then has rev-2 published. */
++    const opened = async (space: Space = BOARD) => {
++      publish("rev-1", { capabilities: space === BOARD ? ["data.read"] : ["sessions.read"] });
++      const rendered = renderWithSpaces(view(space));
++      await screen.findByText("rev-1", { exact: false });
++      says("rev-1", { kind: "ready" });
++      publish("rev-2");
++      rendered.rerender(view({ ...space, published_revision: "rev-2" }));
++      return rendered;
++    };
++    const standby = () => screen.queryByTestId("space-frame-standby");
++    const keepsOldPage = () => {
++      expect(standby()).toBeNull();
++      expect(screen.getByTestId("space-frame")).toHaveTextContent("rev-1");
++      expect(pages.get("rev-1")?.handOverTo).toBeUndefined();
++      expect(screen.getByRole("button", { name: "Reload" })).toBeVisible();
++    };
++
++    it("shows the newer page once it took up what the viewer has in the old one", async () => {
++      const { rerender } = await opened();
++      await waitFor(() => expect(standby()).toHaveTextContent("rev-2"));
++      // Only a page that says it can take the state gets it, so the old one isn't asked yet.
++      expect(pages.get("rev-1")?.handOverTo).toBeUndefined();
++      says("rev-2", { kind: "ready" });
++      expect(pages.get("rev-1")?.handOverTo).toBe("rev-2");
++      expect(screen.queryByText(/New version available/)).toBeNull();
++
++      says("rev-1", { kind: "state", state: STATE });
++      expect(pages.get("rev-2")?.pageState).toEqual(STATE);
++      expect(screen.getAllByTestId("space-frame")).toHaveLength(2);
++      const newPage = standby()?.querySelector("input");
++      says("rev-2", { kind: "restored" });
++      expect(standby()).toBeNull();
++      expect(screen.getByTestId("space-frame")).toHaveTextContent("rev-2");
++      expect(screen.getByLabelText("Frame input")).toBe(newPage);
++      // Handed over once: nothing is left for a later page to get again.
++      expect(pages.get("rev-2")?.pageState).toBeUndefined();
++
++      // It holds what the viewer typed, and hands that over to the next version in turn.
++      publish("rev-3");
++      rerender(view({ ...BOARD, published_revision: "rev-3" }));
++      await waitFor(() => expect(standby()).toHaveTextContent("rev-3"));
++      expect(pages.get("rev-3")?.pageState).toBeUndefined();
++    });
++
++    it.each([
++      { problem: "can't take the state up", given: true, failing: "rev-2" },
++      { problem: "can't be given one", given: false, failing: "rev-1" },
++    ])("keeps the old page, going on, when the newer one $problem", async ({ given, failing }) => {
++      await opened();
++      await waitFor(() => expect(standby()).not.toBeNull());
++      says("rev-2", { kind: "ready" });
++      if (given) says("rev-1", { kind: "state", state: STATE });
++      says(failing, { kind: "failed" });
++      keepsOldPage();
++      // Too late: the viewer went on typing in the old page.
++      says("rev-2", { kind: "restored" });
++      keepsOldPage();
++    });
++
++    it("offers the reload for a page that can't hand over anymore", async () => {
++      const { rerender } = await opened();
++      await waitFor(() => expect(standby()).not.toBeNull());
++      says("rev-2", { kind: "ready" });
++      says("rev-1", { kind: "state", state: STATE });
++      says("rev-1", { kind: "gone" });
++      says("rev-2", { kind: "restored" });
++      keepsOldPage();
++      publish("rev-3");
++      rerender(view({ ...BOARD, published_revision: "rev-3" }));
++      await act(async () => {});
++      keepsOldPage();
++    });
++
++    it("keeps the old page when the newer one never says it can take over", async () => {
++      vi.useFakeTimers({ shouldAdvanceTime: true });
++      try {
++        await opened();
++        await waitFor(() => expect(standby()).not.toBeNull());
++        await act(() => vi.advanceTimersByTimeAsync(20_000));
++        keepsOldPage();
++      } finally {
++        vi.useRealTimers();
++      }
++    });
++
++    it("keeps the old page when the newer version can't be loaded", async () => {
++      publish("rev-1");
++      const { rerender } = renderWithSpaces(view(BOARD));
++      await screen.findByText("rev-1", { exact: false });
++      says("rev-1", { kind: "ready" });
++      vi.mocked(getSpaceContent).mockRejectedValue(new Error("offline"));
++      rerender(view({ ...BOARD, published_revision: "rev-2" }));
++      await screen.findByRole("button", { name: "Reload" });
++      keepsOldPage();
++    });
++
++    it("starts over with the version published meanwhile", async () => {
++      const { rerender } = await opened();
++      await waitFor(() => expect(standby()).not.toBeNull());
++      says("rev-2", { kind: "ready" });
++      publish("rev-3");
++      rerender(view({ ...BOARD, published_revision: "rev-3" }));
++      await waitFor(() => expect(standby()).toHaveTextContent("rev-3"));
++      expect(pages.get("rev-1")?.handOverTo).toBeUndefined();
++      says("rev-3", { kind: "ready" });
++      expect(pages.get("rev-1")?.handOverTo).toBe("rev-3");
++    });
++
++    it("gives nothing to another viewer's page", async () => {
++      const { rerender } = await opened();
++      await waitFor(() => expect(standby()).not.toBeNull());
++      says("rev-2", { kind: "ready" });
++      says("rev-1", { kind: "state", state: STATE });
++      pages.clear();
++      rerender(view({ ...BOARD, published_revision: "rev-2", viewer_id: "bob" }));
++      await waitFor(() => expect(pages.get("rev-2")).toBeDefined());
++      expect(pages.get("rev-2")?.pageState).toBeUndefined();
++      expect(standby()).toBeNull();
++    });
++
++    it("gives nothing to a version read as someone else, before the app knows of the sign-in", async () => {
++      const { rerender } = await opened();
++      publish("rev-3", { viewer_principal_id: "bob" });
++      rerender(view({ ...BOARD, published_revision: "rev-3" }));
++      await screen.findByRole("button", { name: "Reload" });
++      keepsOldPage();
++    });
++
++    it("asks first in another person's space whose page could read the viewer's sessions", async () => {
++      const theirs = { ...BOARD, owner_id: "someone-else" };
++      publish("rev-1", { capabilities: ["sessions.read"] });
++      const { rerender } = renderWithSpaces(view(theirs));
++      await screen.findByText("rev-1", { exact: false });
++      says("rev-1", { kind: "ready" });
++      await useFrame();
++      publish("rev-2");
++      rerender(view({ ...theirs, published_revision: "rev-2" }));
++      await screen.findByRole("button", { name: "Reload" });
++      keepsOldPage();
++    });
++
++    it("just updates such a page while the viewer has not used it", async () => {
++      await opened({ ...BOARD, owner_id: "someone-else" });
++      await screen.findByText("rev-2", { exact: false });
++      expect(screen.queryByRole("button", { name: "Reload" })).toBeNull();
++    });
++
++    it("keeps the old page for a viewer who leaves before the newer one took over", async () => {
++      const uninstall = installMoveBefore();
++      try {
++        publish("rev-1");
++        const place = (space: Space | null) => (
++          <>
++            <SpaceFrameCacheHost />
++            {space && view(space)}
++          </>
++        );
++        const { rerender } = renderWithSpaces(place(BOARD));
++        const field = await screen.findByLabelText("Frame input");
++        says("rev-1", { kind: "ready" });
++        const newer = { ...BOARD, published_revision: "rev-2" };
++        publish("rev-2");
++        rerender(place(newer));
++        await waitFor(() => expect(standby()).not.toBeNull());
++        says("rev-2", { kind: "ready" });
++        says("rev-1", { kind: "state", state: STATE });
++        rerender(place(null));
++        expect(pages.get("rev-1")?.handOverTo).toBeUndefined();
++        rerender(place(newer));
++        const shown = document.querySelector('[data-space-frame-slot=""]');
++        await waitFor(() => expect(shown?.contains(field)).toBe(true));
++      } finally {
++        resetSpaceFrameCache();
++        uninstall();
++      }
++    });
++  });
++
+   it("keeps the page the viewer is using, with its notice, when a refresh of it fails", async () => {
+     renderView();
+     await screen.findByTestId("space-frame");
+diff --git a/web/src/spaces/ui/SpaceView.tsx b/web/src/spaces/ui/SpaceView.tsx
+index 7455a19eba60723c077ed465882cf08776f3f271..2137130c03fa8b31e5b73157337ec04e9b602d56 100644
+--- a/web/src/spaces/ui/SpaceView.tsx
++++ b/web/src/spaces/ui/SpaceView.tsx
+@@ -7,19 +7,24 @@ import { InfoIcon, Loader2Icon, TriangleAlertIcon } from "lucide-react";
+ import { useQuery, useQueryClient } from "@tanstack/react-query";
+ 
+ import { Button } from "@/components/ui/button";
++import { cn } from "@/lib/utils";
+ import { CommentsPanel } from "@/shell/CommentsPanel";
+ import type { Space, SpaceContent } from "@/spaces/api/spaceApi";
+ import { endSpaceOpening } from "@/lib/spaceRailTabs";
+ import { CachedSpaceFrame } from "@/spaces/host/CachedSpaceFrame";
+ import {
++  discardShownSpaceFrames,
+   markSpaceFramesRevisionChanged,
+   markSpaceFramesUsed,
++  replaceShownSpaceFrames,
++  spaceViewerKey,
+   unmarkSpaceFramesUsed,
+   usedSpaceFrameContent,
+ } from "@/spaces/host/spaceFrameCache";
+ import type { SpaceFrame, SpaceFrameProps } from "@/spaces/host/SpaceFrame";
+ import { openSpaceSession } from "@/spaces/host/spaceSession";
+-import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
++import type { SpacePageStateReport } from "@/spaces/host/spaceBridge";
++import { SPACE_SDK_VERSION, type SpacePageState } from "@/spaces/sdk/spaceProtocol";
+ import { SpaceBuildingState } from "./SpaceBuildingState";
+ import { SpaceErrorNotice } from "./SpaceErrorNotice";
+ import { SpaceCommentsButton } from "./SpaceToolbar";
+@@ -52,10 +57,52 @@ function previousRevisionOfSameSpace(space: Space) {
+  * project's Home keeps a frame of its own, so one that may read tickets shows nowhere else.
+  */
+ function spaceFrameKey(space: Space, content: SpaceContent, ticketsProjectId?: string): string {
+-  const key = `${space.id}:${content.revision_id}:${space.viewer_id}:${permissionsKey(space)}`;
++  const key = `${space.id}:${content.revision_id}:${spaceViewerKey(space)}:${permissionsKey(space)}`;
+   return ticketsProjectId === undefined ? key : `${key}:home:${ticketsProjectId}`;
+ }
+ 
++/** How long the viewer may go on in an outdated page before a notice says a newer one waits. */
++const HAND_OVER_NOTICE_MS = 5_000;
++/** How long the newer page may take to start, and to take the older one's state up. */
++const HAND_OVER_START_MS = 20_000;
++const HAND_OVER_TAKE_MS = 5_000;
++
++/**
++ * What the viewer let a page read of their sessions or tickets can be in its state. In another
++ * person's space that permission is for one version, so the next one isn't given the state.
++ */
++function mayHandOver(space: Space, content: SpaceContent): boolean {
++  return (
++    space.owner_id === space.viewer_id ||
++    !content.capabilities.some((name) => name === "sessions.read" || name === "tickets.read")
++  );
++}
++
++interface HandOver {
++  content: SpaceContent;
++  ready: boolean;
++  state?: SpacePageState;
++}
++
++/** Says that the newer version waits for the viewer to pause, once that takes a while. */
++function WaitingVersionNotice() {
++  const [shown, setShown] = useState(false);
++  useEffect(() => {
++    const timer = setTimeout(() => setShown(true), HAND_OVER_NOTICE_MS);
++    return () => clearTimeout(timer);
++  }, []);
++  if (!shown) return null;
++  return (
++    <div
++      role="status"
++      className="flex shrink-0 items-center gap-2 border-b border-border bg-muted/40 px-3 py-1.5 text-sm text-muted-foreground"
++    >
++      <InfoIcon className="size-3.5 shrink-0" />A newer version loads when you finish typing. What
++      you wrote stays.
++    </div>
++  );
++}
++
+ function PublishedSpace({
+   space,
+   revision,
+@@ -125,6 +172,71 @@ function PublishedSpace({
+     if (state.used) setUsedContent((current) => current ?? shownRef.current);
+     if (state.revisionChanged) setRevisionChanged(true);
+   }, []);
++  // A page that can hand over what the viewer has in it is replaced without asking them. The
++  // newer version starts out of sight beside it, takes its state up, and only then is shown:
++  // until that worked, the old page is there with everything in it.
++  const [handsOver, setHandsOver] = useState<string>();
++  const [gaveUpOn, setGaveUpOn] = useState<string>();
++  const canHandOver =
++    usedContent !== undefined &&
++    handsOver === usedContent.revision_id &&
++    mayHandOver(space, usedContent);
++  const newer = useQuery({
++    ...spaceContentQuery(space, revision),
++    enabled: canHandOver && revision !== usedContent.revision_id,
++  });
++  const newerContent =
++    canHandOver && newer.data && newer.data.revision_id !== usedContent.revision_id
++      ? newer.data
++      : undefined;
++  // Each names who the server saw as the viewer when it was read. Signed in as someone else since,
++  // in another tab, this app learns that only with its next read of the space.
++  const viewerChanged =
++    newerContent !== undefined &&
++    (newerContent.viewer_principal_id === undefined ||
++      newerContent.viewer_principal_id !== usedContent?.viewer_principal_id);
++  const newerFits =
++    newerContent === undefined ||
++    (!viewerChanged &&
++      newerContent.sdk_version === SPACE_SDK_VERSION &&
++      newerContent.revision_id !== gaveUpOn);
++  const loadsByItself = canHandOver && newerFits && !newer.isError;
++  const standbyContent = loadsByItself ? newerContent : undefined;
++  // The hand-over under way: whether the newer page is ready to take over, then what it was given.
++  const [handOver, setHandOver] = useState<HandOver>();
++  const handOverRef = useRef(handOver);
++  const updateHandOver = useCallback((next: HandOver | undefined) => {
++    handOverRef.current = next;
++    setHandOver(next);
++  }, []);
++  // The old page goes on, with the notice that offers to reload it.
++  const giveUpHandOver = useCallback(() => {
++    const current = handOverRef.current;
++    if (current === undefined) return;
++    discardShownSpaceFrames(spaceFrameKey(space, current.content, ticketsProjectId));
++    setGaveUpOn(current.content.revision_id);
++    updateHandOver(undefined);
++  }, [space, ticketsProjectId, updateHandOver]);
++  const giveUpRef = useRef(giveUpHandOver);
++  giveUpRef.current = giveUpHandOver;
++  const standbyKey =
++    standbyContent && usedContent
++      ? `${spaceFrameKey(space, usedContent, ticketsProjectId)}>${spaceFrameKey(space, standbyContent, ticketsProjectId)}`
++      : undefined;
++  const standbyContentRef = useRef(standbyContent);
++  standbyContentRef.current = standbyContent;
++  useLayoutEffect(() => {
++    const next = standbyContentRef.current;
++    updateHandOver(standbyKey && next ? { content: next, ready: false } : undefined);
++  }, [standbyKey, updateHandOver]);
++  // The wait for the viewer's pause has no limit; the newer page's own two steps do.
++  const step = handOver && (handOver.state ? "take" : handOver.ready ? undefined : "start");
++  useEffect(() => {
++    if (step === undefined) return undefined;
++    const limit = step === "start" ? HAND_OVER_START_MS : HAND_OVER_TAKE_MS;
++    const timer = setTimeout(() => giveUpRef.current(), limit);
++    return () => clearTimeout(timer);
++  }, [step, standbyKey]);
+   const pageFrameRef = useRef<HTMLDivElement>(null);
+   // What the frame shows: the content the viewer has used, or else the query's, which is the
+   // previous version while a new one loads.
+@@ -136,6 +248,54 @@ function PublishedSpace({
+     // The kept frame carries it: this page's own note goes when the viewer leaves.
+     markSpaceFramesUsed(spaceFrameKey(space, content.data, ticketsProjectId));
+   }, [content.data, usedContent, space, ticketsProjectId]);
++  const onPageState = useCallback(
++    (report: SpacePageStateReport) => {
++      const shown = shownRef.current;
++      if (report.kind === "ready") {
++        setHandsOver(shown?.revision_id);
++        // Also one the viewer only scrolled, which nothing else tells: it is never just replaced.
++        if (shown && mayHandOver(space, shown)) markPageUsed();
++        return;
++      }
++      if (report.kind === "gone") {
++        giveUpHandOver();
++        setHandsOver(undefined);
++        return;
++      }
++      const current = handOverRef.current;
++      if (current === undefined || !current.ready) return;
++      if (report.kind === "failed") giveUpHandOver();
++      else if (report.kind === "state" && current.state === undefined)
++        updateHandOver({ ...current, state: report.state });
++    },
++    [giveUpHandOver, markPageUsed, space, updateHandOver],
++  );
++  const onStandbyState = useCallback(
++    (report: SpacePageStateReport) => {
++      const current = handOverRef.current;
++      const shown = shownRef.current;
++      if (current === undefined || shown === undefined) return;
++      if (report.kind === "ready") updateHandOver({ ...current, ready: true });
++      else if (report.kind === "failed" || report.kind === "gone") giveUpHandOver();
++      else if (report.kind === "restored" && current.state !== undefined) {
++        const key = spaceFrameKey(space, shown, ticketsProjectId);
++        // It holds what the viewer typed, so it counts as used too.
++        replaceShownSpaceFrames(key, spaceFrameKey(space, current.content, ticketsProjectId));
++        updateHandOver(undefined);
++        setUsedContent(current.content);
++        setHandsOver(current.content.revision_id);
++        setRevisionChanged(false);
++      }
++    },
++    [giveUpHandOver, space, ticketsProjectId, updateHandOver],
++  );
++  // Told by an answer before the space's next poll: learn which revision is out now.
++  const learnNewer =
++    (canHandOver && revisionChanged && revision === usedContent.revision_id) || viewerChanged;
++  useEffect(() => {
++    if (learnNewer) onReloadSpace();
++    // Once per notice: `onReloadSpace` changes with every render of some callers.
++  }, [learnNewer]); // eslint-disable-line react-hooks/exhaustive-deps
+   // Focus moving into the sandboxed frame blurs this window and leaves the frame as the active
+   // element; focus events don't cross into this document, so that is how the page is seen used.
+   useEffect(() => {
+@@ -169,6 +329,8 @@ function PublishedSpace({
+       />
+     );
+   }
++  const outdated =
++    usedContent !== undefined && (revisionChanged || revision !== usedContent.revision_id);
+   if (shownContent === undefined) {
+     return (
+       <div className="flex min-h-60 flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
+@@ -220,7 +382,8 @@ function PublishedSpace({
+           </Button>
+         </div>
+       )}
+-      {usedContent !== undefined && (revisionChanged || revision !== usedContent.revision_id) && (
++      {outdated && loadsByItself && handOver?.ready && <WaitingVersionNotice />}
++      {outdated && !loadsByItself && (
+         <div
+           role="status"
+           className="flex shrink-0 items-center gap-2 border-b border-border bg-muted/40 px-3 py-2 text-ui"
+@@ -245,22 +408,48 @@ function PublishedSpace({
+           </Button>
+         </div>
+       )}
+-      <div ref={pageFrameRef} className="flex min-h-0 flex-1 flex-col">
+-        <CachedSpaceFrame
+-          // A change to the viewer's access starts the page again, with what it may do now.
+-          cacheKey={spaceFrameKey(space, shownContent, ticketsProjectId)}
+-          app={space}
+-          content={shownContent}
+-          onRevisionChanged={onRevisionChanged}
+-          onRestored={onRestored}
+-          sessionId={sessionId}
+-          onAddComment={onAddComment}
+-          commentsStacked={commentsStacked}
+-          ticketsProject={ticketsProject}
+-          ticketsViewerId={ticketsViewerId}
+-          ticketsActive={ticketsActive}
+-          hostedComposer={hostedComposer}
+-        />
++      <div ref={pageFrameRef} className="relative flex min-h-0 flex-1 flex-col">
++        {[shownContent, standbyContent].map((version) => {
++          if (version === undefined) return null;
++          const standby = version !== shownContent;
++          const cacheKey = spaceFrameKey(space, version, ticketsProjectId);
++          return (
++            // Keyed by the frame, so the page that takes over stays mounted as it is shown.
++            <div
++              key={cacheKey}
++              ref={(element) => {
++                // Set here: React 18 does not know the attribute.
++                element?.toggleAttribute("inert", standby);
++              }}
++              data-testid={standby ? "space-frame-standby" : undefined}
++              aria-hidden={standby || undefined}
++              className={cn(
++                "flex min-h-0 flex-1 flex-col",
++                standby && "pointer-events-none invisible absolute inset-0 overflow-hidden",
++              )}
++            >
++              <CachedSpaceFrame
++                // A change to the viewer's access starts the page again, with what it may do now.
++                cacheKey={cacheKey}
++                app={space}
++                content={version}
++                onRevisionChanged={standby ? onReloadSpace : onRevisionChanged}
++                onRestored={standby ? undefined : onRestored}
++                standby={standby}
++                pageState={standby ? handOver?.state : undefined}
++                handOverTo={!standby && handOver?.ready ? handOver.content.revision_id : undefined}
++                onPageState={standby ? onStandbyState : onPageState}
++                sessionId={sessionId}
++                onAddComment={onAddComment}
++                commentsStacked={commentsStacked}
++                ticketsProject={ticketsProject}
++                ticketsViewerId={ticketsViewerId}
++                ticketsActive={ticketsActive}
++                hostedComposer={hostedComposer}
++              />
++            </div>
++          );
++        })}
+       </div>
+     </div>
+   );
+@@ -369,9 +558,9 @@ export function SpaceView({
+           )}
+           {space.published_revision ? (
+             <PublishedSpace
+-              // A new revision of this space keeps its state; another space, or the viewer's
+-              // changed access, starts afresh.
+-              key={`${space.id}:${permissionsKey(space)}`}
++              // A new revision of this space keeps its state; another space or viewer, or the
++              // viewer's changed access, starts afresh.
++              key={`${space.id}:${spaceViewerKey(space)}:${permissionsKey(space)}`}
+               space={space}
+               revision={space.published_revision}
+               sessionId={sessionId}
+diff --git a/web/src/spaces/ui/spaceQueries.ts b/web/src/spaces/ui/spaceQueries.ts
+index b52955364d6e7db51f0df9f208a4ffe8b467d9cb..c98cecee1413647408b45867fb5d5b005d1cb5a2 100644
+--- a/web/src/spaces/ui/spaceQueries.ts
++++ b/web/src/spaces/ui/spaceQueries.ts
+@@ -37,7 +37,7 @@ import {
+   requestSpaceRailTab,
+   useSpaceRailRequest,
+ } from "@/lib/spaceRailTabs";
+-import { dropSpaceFrames } from "@/spaces/host/spaceFrameCache";
++import { dropSpaceFrames, spaceViewerKey } from "@/spaces/host/spaceFrameCache";
+ import {
+   onSessionSpacesChanged,
+   onSpaceShownForActions,
+@@ -79,7 +79,8 @@ export function permissionsKey({ permissions }: Space): string {
+ 
+ // The content's capabilities are the viewer's, so access that changes loads it again.
+ export function spaceContentKey(space: Space, revision: string) {
+-  return [...SPACES_KEY, "content", space.id, revision, permissionsKey(space)] as const;
++  const viewer = `${permissionsKey(space)}:${spaceViewerKey(space)}`;
++  return [...SPACES_KEY, "content", space.id, revision, viewer] as const;
+ }
+ 
+ /** A space revision's published content, as its page loads it. */

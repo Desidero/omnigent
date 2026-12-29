@@ -1,0 +1,243 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Mon, 28 Dec 2026 18:22:26 +0000
+Subject: [PATCH] fix(spaces): open a space's link to another space in the app
+
+navigation.openUrl always asked for a new window. The phone and desktop apps
+hand those to the system browser, so a link from one space to another left the
+app. In the apps, an address of a space on the same server now opens in place,
+with Back to the first space, also from the bar shown when Omnigent missed the
+click. In a browser it still opens in a tab of its own, and links to other
+servers are unchanged.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Desidero <desidero@gmail.com>
+---
+ feature-map/sessions.md                       |  3 +-
+ .../resources/skills/space/references/sdk.md  |  3 +-
+ web/src/spaces/host/SpaceFrame.test.tsx       | 62 ++++++++++++++++++-
+ web/src/spaces/host/SpaceFrame.tsx            | 21 ++++++-
+ web/src/spaces/host/SpaceLinkBar.tsx          | 15 ++++-
+ 5 files changed, 96 insertions(+), 8 deletions(-)
+
+diff --git a/feature-map/sessions.md b/feature-map/sessions.md
+index a034c14388f31627152e9bb5b2d50d31efeb24f5..057bf8199924f9130221fb7d7ac943b335bc899e 100644
+--- a/feature-map/sessions.md
++++ b/feature-map/sessions.md
+@@ -1006,7 +1006,8 @@ the header menu), and each place is a separate entry point.
+   **Answer** on its session cards, and on sessions in task rows and among the other sessions, while live status is on.
+   A web link in a space (`navigation.openUrl`) opens in a new tab. In the phone apps, when the browser blocks
+   the tab, or when Omnigent didn't recognize the click, a bar above the space shows the address with **Open** and **Copy address**; it goes away once the
+-  link opened, or with its ×. An action whose click Omnigent didn't recognize shows above the space too, with **Send** and **Don't send**.
++  link opened, or with its ×. In the phone and desktop apps, a link to a space on the same server opens in the app instead, with Back to
++  the first space. An action whose click Omnigent didn't recognize shows above the space too, with **Send** and **Don't send**.
+   The Spaces page lists the viewer's spaces and, with sharing, a **Shared with you** section
+   (where the server can't list shares, the shared spaces the viewer has opened); each
+   row's **⋯** menu has **Rename**, **Pin to sidebar** / **Unpin from sidebar** and
+diff --git a/omnigent/resources/skills/space/references/sdk.md b/omnigent/resources/skills/space/references/sdk.md
+index 3565014296f83b8bb46e92a6b428edec9c7b720c..ce11e0e9716438e694d2cfa3a241b92b63423534 100644
+--- a/omnigent/resources/skills/space/references/sdk.md
++++ b/omnigent/resources/skills/space/references/sdk.md
+@@ -493,7 +493,8 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
+   `openUrl(url)` opens any external `https:` URL (without embedded credentials) in a new browser tab with
+   `noopener,noreferrer`; non-`https:` schemes and relative URLs are refused. In the phone apps, in a browser
+   that blocks the new tab, and when Omnigent can't tell that the viewer clicked, it shows the address above the space
+-  with **Open** and **Copy address** instead (in the Android app, for its own server's addresses, only **Copy address**), for the viewer to tap. The call resolves in all these cases, so it doesn't tell the page whether the link opened; add no
++  with **Open** and **Copy address** instead (in the Android app, for its own server's addresses, only **Copy address**), for the viewer to tap. In the phone and desktop apps, the address of a space on the
++  same server (`https://<server>/space/<id>`) opens in the app, as `page` does. The call resolves in all these cases, so it doesn't tell the page whether the link opened; add no
+   fallback of your own.
+ - **Errors.** `error.code` is one of `SpaceWireErrorCode`: `CONFLICT`, `NOT_FOUND`, `PERMISSION_DENIED`,
+   `INVALID_ARGUMENT`, `UNSUPPORTED`, `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `REVISION_CHANGED` and others. Treat an
+diff --git a/web/src/spaces/host/SpaceFrame.test.tsx b/web/src/spaces/host/SpaceFrame.test.tsx
+index f40c63a6acfc991c836d189a0b40e2004843dc4b..63c0e051f0b7d6ac59c145021f95094c50f1ebdb 100644
+--- a/web/src/spaces/host/SpaceFrame.test.tsx
++++ b/web/src/spaces/host/SpaceFrame.test.tsx
+@@ -1338,7 +1338,13 @@ describe("SpaceFrame", () => {
+     });
+ 
+     describe.each(["ios", "android"])("in the %s app", (kind) => {
+-      beforeEach(() => vi.stubGlobal("omnigentNative", { kind }));
++      beforeEach(() => {
++        vi.stubGlobal("omnigentNative", { kind });
++        setOmnigentHostConfig({
++          transformShareLink: (path) => `https://omnigent.example.com${path}`,
++        });
++      });
++      afterEach(() => setOmnigentHostConfig({}));
+ 
+       it("leaves a web link for the viewer to tap", () => {
+         const { opened } = allowTabs();
+@@ -1353,6 +1359,39 @@ describe("SpaceFrame", () => {
+         );
+       });
+ 
++      it("opens a link to a space on this server in place", () => {
++        const { opened } = allowTabs();
++        const { call } = connectAndClick();
++
++        call("navigation.v1.openUrl", { url: "https://omnigent.example.com/space/space_2" });
++
++        expect(opened).not.toHaveBeenCalled();
++        expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
++        expect(screen.getByTestId("location")).toHaveTextContent("/space/space_2");
++      });
++
++      it("opens such a link in place from the bar too, after a click it missed", () => {
++        const { opened } = allowTabs();
++        const { call } = connectAndClick();
++        fireEvent.touchStart(document.body);
++
++        call("navigation.v1.openUrl", { url: "https://omnigent.example.com/space/space_2" });
++        expect(screen.getByTestId("location")).not.toHaveTextContent("/space/space_2");
++        fireEvent.click(screen.getByRole("link", { name: /^Open / }));
++
++        expect(opened).not.toHaveBeenCalled();
++        expect(screen.queryByRole("link", { name: /^Open / })).toBeNull();
++        expect(screen.getByTestId("location")).toHaveTextContent("/space/space_2");
++      });
++
++      it("leaves a link to a space on another server for the viewer to tap", () => {
++        const { call } = connectAndClick();
++
++        call("navigation.v1.openUrl", { url: "https://example.com/space/space_2" });
++
++        expect(screen.getByRole("link", { name: "Open example.com" })).toBeInTheDocument();
++      });
++
+       it("opens a session in place, since the app has no tabs", () => {
+         const { opened } = allowTabs();
+         const { call } = connectAndClick();
+@@ -1365,6 +1404,27 @@ describe("SpaceFrame", () => {
+       });
+     });
+ 
++    it.each([
++      { where: "a tab of its own in a browser", desktop: false },
++      { where: "place in the desktop app", desktop: true },
++    ])("opens a link to a space on this server in $where", ({ desktop }) => {
++      if (desktop) vi.stubGlobal("omnigentDesktop", { kind: "electron" });
++      setOmnigentHostConfig({
++        transformShareLink: (path) => `https://omnigent.example.com${path}`,
++      });
++      const { led } = allowTabs();
++      const { call } = connectAndClick();
++
++      call("navigation.v1.openUrl", { url: "https://omnigent.example.com/space/space_2" });
++
++      expect(led.map((link) => link.href)).toEqual(
++        desktop ? [] : ["https://omnigent.example.com/space/space_2"],
++      );
++      const shown = screen.getByTestId("location").textContent;
++      expect(shown === "/space/space_2").toBe(desktop);
++      setOmnigentHostConfig({});
++    });
++
+     it("opens an external https URL in a new tab on a click inside the space, and leaves it to tap without one", () => {
+       const { opened, led } = allowTabs();
+       const { call, port } = connectAndClick();
+diff --git a/web/src/spaces/host/SpaceFrame.tsx b/web/src/spaces/host/SpaceFrame.tsx
+index 234e1002d51e6157ca1ea664a83a6dd9bb5b1b1c..c138c6427a0d77c88161de0eb388ac16eff6b01b 100644
+--- a/web/src/spaces/host/SpaceFrame.tsx
++++ b/web/src/spaces/host/SpaceFrame.tsx
+@@ -29,7 +29,7 @@ import { SidebarDataContext } from "@/hooks/useSidebarData";
+ import { cn } from "@/lib/utils";
+ import { withBasePath } from "@/lib/basePath";
+ import { getOmnigentSpaceFrame, getThemeRoots } from "@/lib/host";
+-import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
++import { isAndroidShell, isElectronShell, isIOSShell } from "@/lib/nativeBridge";
+ import { openLinkAfterClick } from "@/lib/openLinkInApp";
+ import { UI_FONT_SIZE_MOBILE_QUERY } from "@/lib/uiFontPreferences";
+ import { collectInboxItems, type InboxItem } from "@/lib/inbox";
+@@ -92,6 +92,7 @@ import type { SpaceGestureGate } from "./spaceGestureGate";
+ import { createSpaceGestureGate } from "./spaceGestureGate";
+ import { SpaceActionBar } from "./SpaceActionBar";
+ import { SpaceLinkBar } from "./SpaceLinkBar";
++import { sameServerSpacePath } from "../ui/spaceNavigation";
+ import {
+   spaceSessionStarting,
+   onSpaceSessionStarting,
+@@ -243,6 +244,15 @@ const SPACE_RELAY_SCRIPT = `(function () {
+   });
+ })();`;
+ 
++/**
++ * The app path of a link to a space on this server, in the apps, whose new windows go to the system
++ * browser. Null for any other link, and in a browser, which opens a space in a tab of its own.
++ */
++function inAppSpacePath(href: string, rebasePath: (path: string) => string): string | null {
++  if (!isIOSShell() && !isAndroidShell() && !isElectronShell()) return null;
++  return sameServerSpacePath(href, rebasePath);
++}
++
+ function escapeAttribute(value: string): string {
+   return value
+     .replace(/&/g, "&amp;")
+@@ -818,9 +828,12 @@ export function SpaceFrame({
+             ...(request.schedule ? { schedule: request.schedule } : {}),
+           });
+           return true;
+-        case "openUrl":
+-          openTab(request.url);
++        case "openUrl": {
++          const inAppPath = inAppSpacePath(request.url, navigationRef.current.rebasePath);
++          if (inAppPath) navigationRef.current.navigate(inAppPath);
++          else openTab(request.url);
+           return true;
++        }
+         case "openSession":
+           if (request.display === "panel") {
+             // The session opens with this space in its side panel, linked there first (the
+@@ -1857,6 +1870,8 @@ export function SpaceFrame({
+             <SpaceLinkBar
+               key={tapBar.href}
+               href={tapBar.href}
++              inAppPath={inAppSpacePath(tapBar.href, rebasePath)}
++              onOpenInApp={goTo}
+               takeFocus={tapBar.clicked}
+               onClose={() => answerTapBar(tapBar)}
+             />
+diff --git a/web/src/spaces/host/SpaceLinkBar.tsx b/web/src/spaces/host/SpaceLinkBar.tsx
+index c5d90cd7bf80e646035b2624a97f0a9c610a70fc..b8ad372de846b978f21880c89266be31c13cb73f 100644
+--- a/web/src/spaces/host/SpaceLinkBar.tsx
++++ b/web/src/spaces/host/SpaceLinkBar.tsx
+@@ -33,19 +33,24 @@ function staysInAndroidApp(url: URL): boolean {
+  * A link a space asked for that Omnigent couldn't open on its own, for the viewer to tap. It says
+  * where the link goes, since the space chose it. Key it by `href`, so each link starts afresh.
+  *
++ * `inAppPath` is set for a page of this app: Open shows it here, through `onOpenInApp`.
+  * `takeFocus` is for a link the viewer just clicked: one that comes unasked leaves focus alone.
+  */
+ export function SpaceLinkBar({
+   href,
++  inAppPath = null,
++  onOpenInApp,
+   takeFocus = true,
+   onClose,
+ }: {
+   href: string;
++  inAppPath?: string | null;
++  onOpenInApp?: (path: string) => void;
+   takeFocus?: boolean;
+   onClose: () => void;
+ }) {
+   const url = new URL(href);
+-  const copyOnly = staysInAndroidApp(url);
++  const copyOnly = inAppPath === null && staysInAndroidApp(url);
+ 
+   // The bar comes before the space, so Tab from the space would miss it.
+   const openRef = useRef<HTMLAnchorElement>(null);
+@@ -98,7 +103,13 @@ export function SpaceLinkBar({
+               target="_blank"
+               rel="noopener noreferrer"
+               aria-label={`Open ${url.host}`}
+-              onClick={() => {
++              onClick={(event) => {
++                if (inAppPath !== null && onOpenInApp) {
++                  event.preventDefault();
++                  onClose();
++                  onOpenInApp(inAppPath);
++                  return;
++                }
+                 tappedRef.current = true;
+               }}
+             >
