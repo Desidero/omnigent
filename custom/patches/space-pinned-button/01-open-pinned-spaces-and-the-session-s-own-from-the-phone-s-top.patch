@@ -1,39 +1,42 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Desidero <desidero@gmail.com>
 Date: Mon, 28 Dec 2026 22:27:22 +0000
-Subject: [PATCH] feat(web): open pinned spaces from the phone's top bar
+Subject: [PATCH] feat(web): open pinned spaces and the session's own from the
+ phone's top bar
 
-On a phone the pinned spaces were only in the sidebar, two taps away. The top bar
-now has a button for them, in a session and on an open space. With one pinned it
-opens that space; with several it lists them, with All spaces at the end.
+On a phone the pinned spaces were only in the sidebar, two taps away, and the
+session's own only in its menu. The top bar now has a button for both, in a session
+and on an open space. With one space it opens that; with several it lists the pinned
+ones, then the others in this session, with All spaces at the end.
 
 An open space covers that bar, so the space's own bar has the button too.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Signed-off-by: Desidero <desidero@gmail.com>
 ---
- feature-map/sessions.md                       |   3 +
+ feature-map/sessions.md                       |   4 +
  web/src/shell/ChatHeader.tsx                  |   2 +
- web/src/spaces/ui/PinnedSpacesButton.test.tsx |  93 +++++++++++++++
- web/src/spaces/ui/PinnedSpacesButton.tsx      | 108 ++++++++++++++++++
- web/src/spaces/ui/SpaceRailTabs.test.tsx      |  20 ++++
+ web/src/spaces/ui/PinnedSpacesButton.test.tsx | 181 ++++++++++++++++++
+ web/src/spaces/ui/PinnedSpacesButton.tsx      | 134 +++++++++++++
+ web/src/spaces/ui/SpaceRailTabs.test.tsx      |  20 ++
  web/src/spaces/ui/SpaceRailTabs.tsx           |   3 +
  web/src/spaces/ui/SpaceSidebarNav.tsx         |  11 +-
- 7 files changed, 238 insertions(+), 2 deletions(-)
+ 7 files changed, 353 insertions(+), 2 deletions(-)
  create mode 100644 web/src/spaces/ui/PinnedSpacesButton.test.tsx
  create mode 100644 web/src/spaces/ui/PinnedSpacesButton.tsx
 
 diff --git a/feature-map/sessions.md b/feature-map/sessions.md
-index 48968419dfc845de6d3595bb7428efef62ed96fd..0824d6535d904ae9e25d5a22f4105d1b1b0b7328 100644
+index 48968419dfc845de6d3595bb7428efef62ed96fd..a65d9318a4d8569f8383e76b257803eda47baa32 100644
 --- a/feature-map/sessions.md
 +++ b/feature-map/sessions.md
-@@ -1014,6 +1014,9 @@ the header menu), and each place is a separate entry point.
+@@ -1014,6 +1014,10 @@ the header menu), and each place is a separate entry point.
    show it there. A hidden space comes back from the panel's **Open new** menu or the
    session header's **Show space…**, both marked **Hidden** when hidden, and from the
    Spaces list or a `?space=` link, which shows it in that session again.
-+- On a phone the top bar has a button for the viewer's pinned spaces, in a session and on
-+  an open space. With one pinned it opens that space; with several it lists them, the open
-+  one checked, and **All spaces**. It is absent with nothing pinned and on the only one.
++- On a phone the top bar has a button for the viewer's pinned spaces and the session's own,
++  in a session and on an open space. With one space it opens that; with several it lists the
++  pinned ones, then the others **In this session**, the open one checked, and **All spaces**.
++  It is absent without either and on the only one.
  
  ## How to get to it (user POV)
  
@@ -59,17 +62,17 @@ index cc80d84b6840e7efaec07a4eddf32dfbb6263cd1..ebcb542dca24ea865daad94f98bb8057
          )}
 diff --git a/web/src/spaces/ui/PinnedSpacesButton.test.tsx b/web/src/spaces/ui/PinnedSpacesButton.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..e51b531f03aab2014c43e0d5638ca741b730987f
+index 0000000000000000000000000000000000000000..d005b0f71afdea77f67b0d60d3c48fdbe4e5cee1
 --- /dev/null
 +++ b/web/src/spaces/ui/PinnedSpacesButton.test.tsx
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,181 @@
 +import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 +import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 +
 +import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
-+import { resetSpaceRailRequests } from "@/lib/spaceRailTabs";
++import { resetSpaceRailRequests, useSpaceRailRequest } from "@/lib/spaceRailTabs";
 +import type * as SpaceApiModule from "@/spaces/api/spaceApi";
-+import { getSpace, getSpaceSession, getSpaceShelf } from "@/spaces/api/spaceApi";
++import { getSessionSpaces, getSpace, getSpaceSession, getSpaceShelf } from "@/spaces/api/spaceApi";
 +
 +import { PinnedSpacesButton } from "./PinnedSpacesButton";
 +import { SPACE_SHELF_KEY } from "./spaceQueries";
@@ -78,6 +81,7 @@ index 0000000000000000000000000000000000000000..e51b531f03aab2014c43e0d5638ca741
 +vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => true }));
 +vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
 +  ...(await importOriginal<typeof SpaceApiModule>()),
++  getSessionSpaces: vi.fn(),
 +  getSpace: vi.fn(),
 +  getSpaceShelf: vi.fn(),
 +  getSpaceSession: vi.fn(),
@@ -91,12 +95,13 @@ index 0000000000000000000000000000000000000000..e51b531f03aab2014c43e0d5638ca741
 +}
 +
 +function openMenu() {
-+  fireEvent.keyDown(screen.getByRole("button", { name: "Pinned spaces" }), { key: "Enter" });
++  fireEvent.keyDown(screen.getByRole("button", { name: "Spaces" }), { key: "Enter" });
 +  return within(screen.getByRole("menu"));
 +}
 +
 +beforeEach(() => {
 +  vi.mocked(getSpaceSession).mockResolvedValue(null);
++  vi.mocked(getSessionSpaces).mockResolvedValue([]);
 +  vi.mocked(getSpace).mockImplementation(async (id) => spaceFixture({ id }));
 +});
 +afterEach(() => {
@@ -118,7 +123,7 @@ index 0000000000000000000000000000000000000000..e51b531f03aab2014c43e0d5638ca741
 +  it("lists several pinned spaces and opens the chosen one", async () => {
 +    pin(MAIN, PHOTOS);
 +    renderWithSpaces(<PinnedSpacesButton />, { path: "/space/main" });
-+    await screen.findByRole("button", { name: "Pinned spaces" });
++    await screen.findByRole("button", { name: "Spaces" });
 +    const menu = openMenu();
 +    expect(menu.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
 +      "Main",
@@ -132,10 +137,95 @@ index 0000000000000000000000000000000000000000..e51b531f03aab2014c43e0d5638ca741
 +    );
 +  });
 +
++  it("lists the session's own spaces after the pinned ones, each space once", async () => {
++    pin(MAIN);
++    vi.mocked(getSessionSpaces).mockResolvedValue([
++      spaceFixture({ id: "answers", name: "Answer test" }),
++      spaceFixture(MAIN),
++    ]);
++    renderWithSpaces(<PinnedSpacesButton />, { path: "/c/conv_1" });
++    await screen.findByRole("button", { name: "Spaces" });
++    const menu = openMenu();
++    expect(menu.getByText("Pinned")).toBeInTheDocument();
++    expect(menu.getByText("In this session")).toBeInTheDocument();
++    expect(menu.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
++      "Main",
++      "Answer test",
++      "All spaces",
++    ]);
++    fireEvent.click(menu.getByRole("menuitem", { name: "Answer test" }));
++    // Over this session, not in the session the space's actions go to.
++    expect(useSpaceRailRequest.getState().requested).toEqual({
++      conversationId: "conv_1",
++      key: "space:answers",
++      maximize: true,
++    });
++    expect(screen.getByLabelText("location").textContent).toBe("/c/conv_1");
++  });
++
++  it("opens a space both pinned and in the session the pinned way", async () => {
++    pin(MAIN, PHOTOS);
++    vi.mocked(getSessionSpaces).mockResolvedValue([spaceFixture(MAIN)]);
++    renderWithSpaces(<PinnedSpacesButton />, { path: "/c/conv_1" });
++    await screen.findByRole("button", { name: "Spaces" });
++    const menu = openMenu();
++    expect(menu.queryByText("In this session")).toBeNull();
++    fireEvent.click(menu.getByRole("menuitem", { name: "Main" }));
++    await waitFor(() =>
++      expect(screen.getByLabelText("location").textContent).toContain("/space/main"),
++    );
++    expect(useSpaceRailRequest.getState().requested).toBeNull();
++  });
++
++  it.each(["shelf", "session"])("waits for the %s before it leads anywhere", async (late) => {
++    let arrive = () => {};
++    const gate = new Promise<void>((resolve) => {
++      arrive = resolve;
++    });
++    vi.mocked(getSpaceShelf).mockImplementation(async () => {
++      if (late === "shelf") await gate;
++      return { pinned: [MAIN], hasOwned: true };
++    });
++    vi.mocked(getSessionSpaces).mockImplementation(async () => {
++      if (late === "session") await gate;
++      return [spaceFixture({ id: "answers", name: "Answer test" })];
++    });
++    renderWithSpaces(<PinnedSpacesButton />, { path: "/c/conv_1" });
++    await waitFor(() => expect(getSessionSpaces).toHaveBeenCalled());
++    await waitFor(() => expect(getSpaceShelf).toHaveBeenCalled());
++    expect(screen.queryByTestId("pinned-spaces-button")).toBeNull();
++    arrive();
++    expect(await screen.findByRole("button", { name: "Spaces" })).toBeInTheDocument();
++  });
++
++  it("still lists the session's spaces when the pinned ones can't be read, and the reverse", async () => {
++    const own = spaceFixture({ id: "answers", name: "Answer test" });
++    vi.mocked(getSpaceShelf).mockRejectedValue(new Error("offline"));
++    vi.mocked(getSessionSpaces).mockResolvedValue([own]);
++    const { unmount } = renderWithSpaces(<PinnedSpacesButton />, { path: "/canvas/c/conv_1" });
++    expect(await screen.findByRole("button", { name: "Open Answer test" })).toBeInTheDocument();
++    unmount();
++
++    pin(MAIN);
++    vi.mocked(getSessionSpaces).mockRejectedValue(new Error("offline"));
++    renderWithSpaces(<PinnedSpacesButton />, { path: "/c/conv_1" });
++    expect(await screen.findByRole("button", { name: "Open Main" })).toBeInTheDocument();
++  });
++
++  it("opens the session's only space at once with nothing pinned", async () => {
++    pin();
++    vi.mocked(getSessionSpaces).mockResolvedValue([
++      spaceFixture({ id: "answers", name: "Answer test" }),
++    ]);
++    renderWithSpaces(<PinnedSpacesButton />, { path: "/c/conv_1" });
++    fireEvent.click(await screen.findByRole("button", { name: "Open Answer test" }));
++    expect(useSpaceRailRequest.getState().requested?.key).toBe("space:answers");
++  });
++
 +  it("goes to the list of all spaces", async () => {
 +    pin(MAIN, PHOTOS);
 +    renderWithSpaces(<PinnedSpacesButton />);
-+    await screen.findByRole("button", { name: "Pinned spaces" });
++    await screen.findByRole("button", { name: "Spaces" });
 +    fireEvent.click(openMenu().getByRole("menuitem", { name: "All spaces" }));
 +    await waitFor(() => expect(screen.getByLabelText("location").textContent).toBe("/space"));
 +  });
@@ -154,16 +244,18 @@ index 0000000000000000000000000000000000000000..e51b531f03aab2014c43e0d5638ca741
 +    renderWithSpaces(<PinnedSpacesButton />, { info: SERVER_INFO_OFFLINE_FALLBACK });
 +    expect(screen.queryByTestId("pinned-spaces-button")).toBeNull();
 +    expect(getSpaceShelf).not.toHaveBeenCalled();
++    expect(getSessionSpaces).not.toHaveBeenCalled();
 +  });
 +});
 diff --git a/web/src/spaces/ui/PinnedSpacesButton.tsx b/web/src/spaces/ui/PinnedSpacesButton.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..75ab3c0d3e90691507e0e2575133ab80d403127d
+index 0000000000000000000000000000000000000000..88ccb523032830247b318d6631b4fe5f9ff112b1
 --- /dev/null
 +++ b/web/src/spaces/ui/PinnedSpacesButton.tsx
-@@ -0,0 +1,108 @@
-+// The viewer's pinned spaces in the phone's top bar and in an open space's own bar, which covers
-+// it: the sidebar that lists them is folded away. With one pinned the button opens it; with several it lists them.
+@@ -0,0 +1,134 @@
++// The viewer's pinned spaces and the open session's own, in the phone's top bar and in an open
++// space's bar, which covers it: the sidebar and the side panel that list them are folded away.
++// With one space the button opens it; with several it lists them.
 +import { CheckIcon, Loader2Icon } from "lucide-react";
 +
 +import { Button } from "@/components/ui/button";
@@ -171,16 +263,21 @@ index 0000000000000000000000000000000000000000..75ab3c0d3e90691507e0e2575133ab80
 +  DropdownMenu,
 +  DropdownMenuContent,
 +  DropdownMenuItem,
++  DropdownMenuLabel,
 +  DropdownMenuSeparator,
 +  DropdownMenuTrigger,
 +} from "@/components/ui/dropdown-menu";
++import { useActiveConversationId } from "@/hooks/useActiveConversationId";
 +import { Link } from "@/lib/routing";
++import { requestSpaceRailTab } from "@/lib/spaceRailTabs";
++import { isTempConvId } from "@/lib/tempConversationId";
 +import { cn } from "@/lib/utils";
 +import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
 +import { MOBILE_GLASS_SURFACE } from "@/shell/mobileGlass";
++import { spaceRailKey } from "@/spaces/host/spaceSession";
 +
 +import { SPACES_ICON, SPACES_PATH, useIsCurrentSpace } from "./SpaceSidebarNav";
-+import { useSpaceShelf, useSpacesEnabled } from "./spaceQueries";
++import { useSessionSpacesQuery, useSpaceShelf, useSpacesEnabled } from "./spaceQueries";
 +import { useOpenSpaceInPlace } from "./useOpenSpaceInPlace";
 +
 +const ITEM_CLASS = "mobile-touch-target";
@@ -192,12 +289,43 @@ index 0000000000000000000000000000000000000000..75ab3c0d3e90691507e0e2575133ab80
 +}
 +
 +function PinnedSpaces({ inSpaceBar }: { inSpaceBar: boolean }) {
-+  const pinned = useSpaceShelf().data?.pinned ?? [];
++  const shelf = useSpaceShelf();
++  const pinned = shelf.data?.pinned ?? [];
++  const routeSessionId = useActiveConversationId();
++  const sessionId = routeSessionId && !isTempConvId(routeSessionId) ? routeSessionId : null;
++  const session = useSessionSpacesQuery(sessionId ?? "", sessionId !== null);
++  const inSession = session.spaces ?? [];
 +  const isCurrent = useIsCurrentSpace();
 +  const { open, openingId } = useOpenSpaceInPlace();
-+  const [first] = pinned;
++  // A pinned space keeps its place in the pinned list, also when this session shows it.
++  const others = inSession.filter((space) => !pinned.some((pin) => pin.id === space.id));
++  const [first, second] = [...pinned, ...others];
++  // With one list still missing, a pinned space could open the session's way, or one of several at once.
++  if (shelf.isPending || !session.settled) return null;
 +  // Already on the only one: the button would lead nowhere.
-+  if (!first || (pinned.length === 1 && isCurrent(first.id))) return null;
++  if (!first || (!second && isCurrent(first.id))) return null;
++  // The session's own space opens over it, rather than in the session its actions go to.
++  const openSpace = (spaceId: string) => {
++    if (sessionId !== null && others.some((space) => space.id === spaceId))
++      requestSpaceRailTab(sessionId, spaceRailKey(spaceId), { maximize: true });
++    else open(spaceId);
++  };
++  const row = ({ id, name }: { id: string; name: string }) => {
++    const current = isCurrent(id);
++    return (
++      <DropdownMenuItem
++        key={id}
++        className={ITEM_CLASS}
++        aria-current={current ? "page" : undefined}
++        onSelect={() => {
++          if (!current) openSpace(id);
++        }}
++      >
++        <span className="min-w-0 flex-1 truncate">{name}</span>
++        {current && <CheckIcon aria-hidden className="size-4" />}
++      </DropdownMenuItem>
++    );
++  };
 +  const BarButton = inSpaceBar ? Button : MobileHeaderButton;
 +  const iconSize = inSpaceBar ? "size-4" : "size-5";
 +  const icon =
@@ -215,14 +343,14 @@ index 0000000000000000000000000000000000000000..75ab3c0d3e90691507e0e2575133ab80
 +      inSpaceBar && "mobile-touch-target shrink-0",
 +    ),
 +  } as const;
-+  if (pinned.length === 1) {
++  if (!second) {
 +    return (
 +      <BarButton
 +        {...look}
 +        aria-label={`Open ${first.name}`}
 +        aria-busy={openingId !== null || undefined}
 +        data-testid="pinned-spaces-button"
-+        onClick={() => open(first.id)}
++        onClick={() => openSpace(first.id)}
 +      >
 +        {icon}
 +      </BarButton>
@@ -234,7 +362,7 @@ index 0000000000000000000000000000000000000000..75ab3c0d3e90691507e0e2575133ab80
 +      <DropdownMenuTrigger asChild>
 +        <BarButton
 +          {...look}
-+          aria-label="Pinned spaces"
++          aria-label="Spaces"
 +          aria-busy={openingId !== null || undefined}
 +          data-testid="pinned-spaces-button"
 +        >
@@ -246,22 +374,11 @@ index 0000000000000000000000000000000000000000..75ab3c0d3e90691507e0e2575133ab80
 +        collisionPadding={16}
 +        className={cn("w-64 max-w-[calc(100vw-2rem)]", MOBILE_GLASS_SURFACE)}
 +      >
-+        {pinned.map((pin) => {
-+          const current = isCurrent(pin.id);
-+          return (
-+            <DropdownMenuItem
-+              key={pin.id}
-+              className={ITEM_CLASS}
-+              aria-current={current ? "page" : undefined}
-+              onSelect={() => {
-+                if (!current) open(pin.id);
-+              }}
-+            >
-+              <span className="min-w-0 flex-1 truncate">{pin.name}</span>
-+              {current && <CheckIcon aria-hidden className="size-4" />}
-+            </DropdownMenuItem>
-+          );
-+        })}
++        {/* Labels only where both kinds are listed, to tell them apart. */}
++        {pinned.length > 0 && others.length > 0 && <DropdownMenuLabel>Pinned</DropdownMenuLabel>}
++        {pinned.map(row)}
++        {others.length > 0 && <DropdownMenuLabel>In this session</DropdownMenuLabel>}
++        {others.map(row)}
 +        <DropdownMenuSeparator />
 +        <DropdownMenuItem asChild className={ITEM_CLASS}>
 +          <Link to={SPACES_PATH}>All spaces</Link>
@@ -271,7 +388,7 @@ index 0000000000000000000000000000000000000000..75ab3c0d3e90691507e0e2575133ab80
 +  );
 +}
 diff --git a/web/src/spaces/ui/SpaceRailTabs.test.tsx b/web/src/spaces/ui/SpaceRailTabs.test.tsx
-index 7da5c128a60e7ac197dabc197f7cc62b0953ab66..722bf1dcf936dafc678eba445870ebd0ad9159ea 100644
+index 7da5c128a60e7ac197dabc197f7cc62b0953ab66..2d2bc49347fab9040c39c1045db6be3b204ebb88 100644
 --- a/web/src/spaces/ui/SpaceRailTabs.test.tsx
 +++ b/web/src/spaces/ui/SpaceRailTabs.test.tsx
 @@ -806,6 +806,26 @@ describe("space tabs in a session's side panel", () => {
@@ -292,7 +409,7 @@ index 7da5c128a60e7ac197dabc197f7cc62b0953ab66..722bf1dcf936dafc678eba445870ebd0
 +    const drawer = await screen.findByTestId("space-panel-drawer");
 +    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
 +    const bar = within(within(drawer).getByRole("banner"));
-+    fireEvent.keyDown(await bar.findByRole("button", { name: "Pinned spaces" }), { key: "Enter" });
++    fireEvent.keyDown(await bar.findByRole("button", { name: "Spaces" }), { key: "Enter" });
 +    const menu = within(screen.getByRole("menu"));
 +    expect(menu.getByRole("menuitem", { name: "Photos" })).toBeInTheDocument();
 +    expect(menu.getByRole("menuitem", { current: "page" })).toHaveTextContent("Board");

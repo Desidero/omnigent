@@ -1,0 +1,526 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Wed, 30 Dec 2026 14:41:54 +0000
+Subject: [PATCH] feat(web): offer to reload a page that is older than its
+ server
+
+After an update an open window, or the phone app coming back from the background, keeps running the
+old page and nothing says so. The server now names its version in the page it serves; the page
+compares it with the server's current one when the viewer returns, and offers Reload. It never
+reloads by itself, and asks first while a queued message or unsaved change would be lost.
+
+A failed read of the server's capabilities no longer counts as fresh for five minutes: an app back
+from the background often asks before its network is up.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ feature-map/sessions.md                       |   5 +
+ omnigent/server/app.py                        |  13 +-
+ tests/server/integration/test_base_path.py    |   6 +-
+ .../components/ServerUpdateNotice.test.tsx    | 144 ++++++++++++++++++
+ web/src/components/ServerUpdateNotice.tsx     |  87 +++++++++++
+ web/src/lib/capabilities.test.ts              |  20 ++-
+ web/src/lib/capabilities.ts                   |  16 +-
+ web/src/lib/sessionDrafts.ts                  |   5 +
+ web/src/shell/AppShellOverlays.tsx            |   2 +
+ web/src/shell/landingDrafts.ts                |   5 +
+ web/src/store/chatStore.ts                    |   5 +
+ 11 files changed, 300 insertions(+), 8 deletions(-)
+ create mode 100644 web/src/components/ServerUpdateNotice.test.tsx
+ create mode 100644 web/src/components/ServerUpdateNotice.tsx
+
+diff --git a/feature-map/sessions.md b/feature-map/sessions.md
+index 48968419dfc845de6d3595bb7428efef62ed96fd..3aac923e006a41a2d0aa5fe3255373357a9fcff9 100644
+--- a/feature-map/sessions.md
++++ b/feature-map/sessions.md
+@@ -759,6 +759,11 @@ the header menu), and each place is a separate entry point.
+ - `clone`: copy a session into a new workspace, including a typed `~` path.
+   Participating sandbox providers require a [profile selection](sandbox-profiles.md)
+   before submission, including branch clones.
++- `server-update-notice`: a page that is older than its server offers **Reload** in a toast,
++  "Omnigent was updated". The server's version is read when the viewer comes back to the
++  page or it reconnects, at most every five minutes. The page never reloads by itself, and
++  **Reload** asks first while an unsent message or attachment, or an unsaved change, would be
++  lost. Only on pages the server itself serves, not in embedded builds.
+ - `reconnect`: a stopped or stranded session shows a reconnect affordance and a
+   dialog with the command to run; the desktop app reconnects a local host
+   itself, and starts an Arca host recognized by its saved ID or default name
+diff --git a/omnigent/server/app.py b/omnigent/server/app.py
+index c1325edb814eeec890ad64c01e80f86619d36140..264980230d8bb37fd7c808db8c378bf6a67af6f1 100644
+--- a/omnigent/server/app.py
++++ b/omnigent/server/app.py
+@@ -18,6 +18,7 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+ from contextlib import AbstractContextManager, asynccontextmanager, suppress
+ from dataclasses import dataclass
+ from functools import cache, partial
++from html import escape
+ from importlib import import_module
+ from itertools import batched, groupby
+ from pathlib import Path
+@@ -864,7 +865,7 @@ def _normalize_base_path(value: str | None) -> str:
+     return trimmed
+ 
+ 
+-def _rewrite_web_ui_index(html: str, base_path: str) -> str:
++def _rewrite_web_ui_index(html: str, base_path: str, version: str) -> str:
+     """Rebase the built ``index.html`` for the configured deployment base path.
+ 
+     The standalone build emits relative asset references (``./assets/...``,
+@@ -878,8 +879,12 @@ def _rewrite_web_ui_index(html: str, base_path: str) -> str:
+     ``window.__OMNIGENT_BASE_PATH__`` ahead of the entry module so the SPA can
+     prefix its own API/WebSocket/navigation URLs (see ``basePath.ts``).
+ 
++    A ``<meta name="omnigent-version">`` names the server version the page came
++    from, so an open page can tell when the server has moved on.
++
+     :param html: Raw built ``index.html`` contents.
+     :param base_path: Normalized base path (``""`` or ``"/proxy/6767"``).
++    :param version: The server version, as in ``/v1/info.server_version``.
+     :returns: Rewritten HTML.
+     """
+     rewritten = html.replace('="./', f'="{base_path}/')
+@@ -890,6 +895,8 @@ def _rewrite_web_ui_index(html: str, base_path: str) -> str:
+     # pre-rewrite markup; the source tag stays as a safety net for an older
+     # server that serves index.html without this rewrite (version skew).
+     rewritten = re.sub(r"<base\b[^>]*>", "", rewritten)
++    version_tag = f'<meta name="omnigent-version" content="{escape(version, quote=True)}" />'
++    rewritten = rewritten.replace("<head>", f"<head>{version_tag}", 1)
+     if base_path:
+         # JSON-encode and neutralize any ``</`` so a hostile base path can't
+         # break out of the inline script element.
+@@ -8078,7 +8085,9 @@ class _SPAStaticFiles(StaticFiles):
+         self._index_etag: str | None = None
+         index_file = Path(self.directory) / "index.html"  # type: ignore[arg-type]
+         if index_file.is_file():
+-            html = _rewrite_web_ui_index(index_file.read_text(encoding="utf-8"), base_path)
++            html = _rewrite_web_ui_index(
++                index_file.read_text(encoding="utf-8"), base_path, _server_version()
++            )
+             self._index_html = html.encode("utf-8")
+             self._index_etag = f'"{hashlib.sha256(self._index_html).hexdigest()}"'
+ 
+diff --git a/tests/server/integration/test_base_path.py b/tests/server/integration/test_base_path.py
+index fe6a35806e035d0a9e5797d57e8ab0468ef60abd..a0e0c298f4271843ab6ccd9cd91cfc5db418359b 100644
+--- a/tests/server/integration/test_base_path.py
++++ b/tests/server/integration/test_base_path.py
+@@ -91,13 +91,14 @@ def test_rewrite_web_ui_index_absolute_when_no_base() -> None:
+         '<script type="module" crossorigin src="./assets/react-loader-AbCd1234.js"></script>'
+         "</head>"
+     )
+-    out = app_module._rewrite_web_ui_index(html, "")
++    out = app_module._rewrite_web_ui_index(html, "", '1.0"><script>')
+     assert 'src="/assets/react-loader-AbCd1234.js"' in out
+     assert 'href="/favicon.svg"' in out
+     assert 'href="/assets/index-AbCd1234.js"' in out
+     assert 'content="/assets/react19.js"' in out
+     assert "./assets/" not in out
+     assert "__OMNIGENT_BASE_PATH__" not in out
++    assert '<meta name="omnigent-version" content="1.0&quot;&gt;&lt;script&gt;" />' in out
+     # The rewrite drops the <base> tag (redundant once refs are absolute) so
+     # fragment refs resolve against the document; the served root markup then
+     # matches the pre-rewrite build, which carried no <base>.
+@@ -115,12 +116,13 @@ def test_rewrite_web_ui_index_prefixes_and_injects_with_base() -> None:
+         '<script type="module" crossorigin src="./assets/react-loader-AbCd1234.js"></script>'
+         "</head>"
+     )
+-    out = app_module._rewrite_web_ui_index(html, "/proxy/6767")
++    out = app_module._rewrite_web_ui_index(html, "/proxy/6767", "1.0+ossabc")
+     assert 'src="/proxy/6767/assets/react-loader-AbCd1234.js"' in out
+     assert 'href="/proxy/6767/favicon.svg"' in out
+     assert 'href="/proxy/6767/assets/index-AbCd1234.js"' in out
+     assert 'content="/proxy/6767/assets/react19.js"' in out
+     assert 'window.__OMNIGENT_BASE_PATH__ = "/proxy/6767"' in out
++    assert '<meta name="omnigent-version" content="1.0+ossabc" />' in out
+     # The injected global must precede the loader module script so it runs first.
+     assert out.index("__OMNIGENT_BASE_PATH__") < out.index("assets/react-loader-AbCd1234.js")
+     # The root-absolute <base> is dropped so fragment refs resolve under the prefix.
+diff --git a/web/src/components/ServerUpdateNotice.test.tsx b/web/src/components/ServerUpdateNotice.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..8023d22837670c66420825b933fc8688d43bced4
+--- /dev/null
++++ b/web/src/components/ServerUpdateNotice.test.tsx
+@@ -0,0 +1,144 @@
++import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { Toaster, toast } from "sonner";
++import { afterEach, beforeEach, expect, it, vi } from "vitest";
++import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
++import type { ServerInfo } from "@/lib/capabilities";
++import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
++import { registerPendingWork } from "@/lib/pendingWork";
++import { clearSessionDrafts, setSessionDraft } from "@/lib/sessionDrafts";
++import { useChatStore } from "@/store/chatStore";
++
++import { ServerUpdateNotice } from "./ServerUpdateNotice";
++
++const listeners = vi.hoisted(() => new Set<(info: ServerInfo) => void>());
++vi.mock("@/lib/capabilities", async (importOriginal) => ({
++  ...(await importOriginal<object>()),
++  subscribeServerInfo: (listener: (info: ServerInfo) => void) => {
++    listeners.add(listener);
++    return () => listeners.delete(listener);
++  },
++}));
++
++const reload = vi.fn();
++const info = (version: string | null): ServerInfo => ({
++  ...SERVER_INFO_OFFLINE_FALLBACK,
++  server_version: version,
++});
++const page = (current: ServerInfo | "loading") => (
++  <CapabilitiesProvider info={current}>
++    <ServerUpdateNotice reload={reload} />
++    <Toaster />
++  </CapabilitiesProvider>
++);
++const answers = (version: string | null) =>
++  act(() => listeners.forEach((listener) => listener(info(version))));
++const settle = () =>
++  act(async () => {
++    await new Promise((resolve) => {
++      setTimeout(resolve, 20);
++    });
++  });
++
++beforeEach(() => {
++  reload.mockReset();
++  const tag = document.createElement("meta");
++  tag.name = "omnigent-version";
++  tag.content = "1.0";
++  document.head.append(tag);
++});
++afterEach(() => {
++  document.head.querySelector('meta[name="omnigent-version"]')?.remove();
++  useChatStore.setState({ queuedMessages: [] });
++  clearSessionDrafts();
++  act(() => void toast.dismiss());
++  cleanup();
++  listeners.clear();
++});
++
++it("offers to reload once the server names another version, and never reloads by itself", async () => {
++  const { rerender } = render(page("loading"));
++  rerender(page(info("1.0")));
++  answers("1.0");
++  await settle();
++  expect(screen.queryByText("Omnigent was updated")).toBeNull();
++
++  answers("1.1");
++  expect(await screen.findByText("Omnigent was updated")).toBeInTheDocument();
++  expect(reload).not.toHaveBeenCalled();
++  fireEvent.click(screen.getByRole("button", { name: "Reload" }));
++  expect(reload).toHaveBeenCalledOnce();
++});
++
++it("knows an update that came before the server's first answer", async () => {
++  render(page(info(null)));
++  answers("1.1");
++  expect(await screen.findByText("Omnigent was updated")).toBeInTheDocument();
++});
++
++it("shows nothing on a page the server didn't serve", async () => {
++  document.head.querySelector('meta[name="omnigent-version"]')?.remove();
++  render(page(info("1.0")));
++  answers("1.1");
++  await settle();
++  expect(screen.queryByText("Omnigent was updated")).toBeNull();
++});
++
++it("asks before a reload that would lose something only this page holds", async () => {
++  const release = registerPendingWork({ kind: "file", name: "notes.md" });
++  render(page(info("1.1")));
++  fireEvent.click(await screen.findByRole("button", { name: "Reload" }));
++  expect(await screen.findByText("Reload anyway?")).toBeInTheDocument();
++  expect(reload).not.toHaveBeenCalled();
++  fireEvent.click(screen.getByRole("button", { name: "Reload anyway" }));
++  expect(reload).toHaveBeenCalledOnce();
++  release();
++  cleanup();
++
++  useChatStore.setState({
++    queuedMessages: [{ queueId: "q_1", text: "later", conversationId: "conv_1" }],
++  });
++  render(page(info("1.1")));
++  fireEvent.click(await screen.findByRole("button", { name: "Reload" }));
++  expect(await screen.findByText("Reload anyway?")).toBeInTheDocument();
++  expect(reload).toHaveBeenCalledOnce();
++  useChatStore.setState({ queuedMessages: [] });
++  cleanup();
++
++  // A draft's text comes back after a reload, its attachments don't.
++  setSessionDraft("conv_1", { text: "look", files: [new File(["x"], "shot.png")] });
++  render(page(info("1.1")));
++  fireEvent.click(await screen.findByRole("button", { name: "Reload" }));
++  expect(await screen.findByText("Reload anyway?")).toBeInTheDocument();
++  setSessionDraft("conv_1", { text: "look", files: [] });
++  cleanup();
++
++  render(page(info("1.1")));
++  fireEvent.click(await screen.findByRole("button", { name: "Reload" }));
++  expect(reload).toHaveBeenCalledTimes(2);
++});
++
++it("stays closed for a version the viewer closed it for, and comes back for the next", async () => {
++  render(page(info("1.0")));
++  answers("1.1");
++  fireEvent.click(await screen.findByRole("button", { name: "Close toast" }));
++  await waitFor(() => expect(screen.queryByText("Omnigent was updated")).toBeNull());
++  answers("1.1");
++  await settle();
++  expect(screen.queryByText("Omnigent was updated")).toBeNull();
++
++  answers("1.2");
++  expect(await screen.findByText("Omnigent was updated")).toBeInTheDocument();
++  // Servers of both versions can answer during a rollout.
++  answers("1.1");
++  await waitFor(() => expect(screen.queryByText("Omnigent was updated")).toBeNull());
++});
++
++it("goes away when the server returns to the version this page came with", async () => {
++  render(page(info("1.0")));
++  answers("1.1");
++  await screen.findByText("Omnigent was updated");
++  answers("1.0");
++  await waitFor(() => expect(screen.queryByText("Omnigent was updated")).toBeNull());
++  answers("1.1");
++  expect(await screen.findByText("Omnigent was updated")).toBeInTheDocument();
++});
+diff --git a/web/src/components/ServerUpdateNotice.tsx b/web/src/components/ServerUpdateNotice.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..8d17317eb20b0eda2d31fbbcfe8fb63fc1f52f42
+--- /dev/null
++++ b/web/src/components/ServerUpdateNotice.tsx
+@@ -0,0 +1,87 @@
++import { useEffect, useRef } from "react";
++import { toast } from "sonner";
++import { useServerInfo } from "@/lib/CapabilitiesContext";
++import { subscribeServerInfo } from "@/lib/capabilities";
++import { pendingWorkItems } from "@/lib/pendingWork";
++import { sessionDraftsHoldFiles } from "@/lib/sessionDrafts";
++import { landingDraftsHoldFiles } from "@/shell/landingDrafts";
++import { hasSendsInFlight, useChatStore } from "@/store/chatStore";
++
++const TOAST_ID = "server-updated";
++
++const reloadPage = () => location.reload();
++
++/** The version of the server this page came from; null where the server doesn't serve the page. */
++function pageVersion(): string | null {
++  const tag = document.querySelector<HTMLMetaElement>('meta[name="omnigent-version"]');
++  return tag?.content || null;
++}
++
++/** Whether a reload would lose something only this page holds. A draft's text isn't: it's stored. */
++function holdsUnsentWork(): boolean {
++  return (
++    useChatStore.getState().queuedMessages.length > 0 ||
++    hasSendsInFlight() ||
++    sessionDraftsHoldFiles() ||
++    landingDraftsHoldFiles() ||
++    pendingWorkItems().length > 0
++  );
++}
++
++/**
++ * Offers to reload a page that is older than the server it talks to. The server's version is read
++ * again when the viewer comes back to the page or it reconnects; the page never reloads by itself.
++ */
++export function ServerUpdateNotice({ reload = reloadPage }: { reload?: () => void }) {
++  const info = useServerInfo();
++  const version = info === "loading" ? null : info.server_version;
++  const closed = useRef(new Set<string>());
++  const shown = useRef<string | null>(null);
++  const reloadRef = useRef(reload);
++  reloadRef.current = reload;
++
++  useEffect(() => {
++    const own = pageVersion();
++    if (own === null) return;
++    const show = (current: string, asks: boolean) => {
++      shown.current = current;
++      toast(asks ? "Reload anyway?" : "Omnigent was updated", {
++        id: TOAST_ID,
++        description: asks
++          ? "An unsent message or attachment, or an unsaved change, would be lost."
++          : "Reload this page to use the new version.",
++        duration: Number.POSITIVE_INFINITY,
++        closeButton: true,
++        action: {
++          label: asks ? "Reload anyway" : "Reload",
++          onClick: (event) => {
++            // Stays up while it asks, and when the browser's own question is answered with no.
++            event.preventDefault();
++            if (!asks && holdsUnsentWork()) show(current, true);
++            else reloadRef.current();
++          },
++        },
++        testId: "server-updated-toast",
++        onDismiss: () => {
++          if (shown.current !== current) return;
++          closed.current.add(current);
++          shown.current = null;
++        },
++      });
++    };
++    const check = (current: string | null) => {
++      if (current === null || current === shown.current) return;
++      if (current !== own && !closed.current.has(current)) {
++        show(current, false);
++      } else if (shown.current !== null) {
++        // Back on this page's own version, or on one the viewer closed.
++        shown.current = null;
++        toast.dismiss(TOAST_ID);
++      }
++    };
++    check(version);
++    return subscribeServerInfo((next) => check(next.server_version));
++  }, [version]);
++
++  return null;
++}
+diff --git a/web/src/lib/capabilities.test.ts b/web/src/lib/capabilities.test.ts
+index 95cbc89f217b999e84e42b8da982efffb270afc8..a2633d9dcbad57080eb6d05447a032dcf32ce337 100644
+--- a/web/src/lib/capabilities.test.ts
++++ b/web/src/lib/capabilities.test.ts
+@@ -378,11 +378,29 @@ describe("resolveServerInfo after a failed read", () => {
+     expect((await resolveServerInfo()).memory).toBe(true);
+     await vi.advanceTimersByTimeAsync(300_001);
+     expect((await resolveServerInfo(true)).memory).toBe(true);
+-    await vi.advanceTimersByTimeAsync(300_001);
++    // The next trigger reads again at once, such as the reconnect right after a failed return.
++    await vi.advanceTimersByTimeAsync(1_000);
++    expect((await resolveServerInfo(true)).memory).toBe(false);
+     expect((await resolveServerInfo(true)).memory).toBe(false);
+     expect(fetchMock).toHaveBeenCalledTimes(3);
+   });
+ 
++  it("doesn't refresh again before a throttling server's Retry-After", async () => {
++    fetchMock
++      .mockResolvedValueOnce(mockJsonResponse({ memory: true }))
++      .mockResolvedValueOnce(mockErrorResponse(429, { "Retry-After": "30" }))
++      .mockResolvedValueOnce(mockJsonResponse({ memory: false }));
++    const { resolveServerInfo } = await import("./capabilities");
++    await resolveServerInfo();
++    await vi.advanceTimersByTimeAsync(300_001);
++    expect((await resolveServerInfo(true)).memory).toBe(true);
++    await vi.advanceTimersByTimeAsync(29_000);
++    expect((await resolveServerInfo(true)).memory).toBe(true);
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++    await vi.advanceTimersByTimeAsync(1_000);
++    expect((await resolveServerInfo(true)).memory).toBe(false);
++  });
++
+   it("serves the fallback, then the answer of a retry that honors Retry-After", async () => {
+     fetchMock
+       .mockResolvedValueOnce(mockErrorResponse(429, { "Retry-After": "3" }))
+diff --git a/web/src/lib/capabilities.ts b/web/src/lib/capabilities.ts
+index 48730c2bc489d2724df279948a95f5e5fcb63908..d28bee3ad0fdac2b2464935b61eee085ebce07b4 100644
+--- a/web/src/lib/capabilities.ts
++++ b/web/src/lib/capabilities.ts
+@@ -804,6 +804,8 @@ export function customAgentsSettingsEnabled(info: ServerInfo | "loading"): boole
+ let cachedServerInfo: ServerInfo | null = null;
+ let pendingServerInfo: Promise<ServerInfo> | null = null;
+ let serverInfoUpdatedAt = 0;
++// A server that throttled the last refresh isn't asked again before this.
++let serverInfoRefreshAfter = 0;
+ // Set while a failed boot read's background retry is scheduled.
+ let serverInfoRetryScheduled = false;
+ const serverInfoListeners = new Set<(info: ServerInfo) => void>();
+@@ -903,7 +905,12 @@ function parseProviderAutomationNotices(value: unknown): Record<string, string>
+  * reaches {@link subscribeServerInfo} listeners.
+  */
+ export async function resolveServerInfo(refreshIfStale = false): Promise<ServerInfo> {
+-  if (cachedServerInfo !== null && (!refreshIfStale || Date.now() - serverInfoUpdatedAt < 300_000))
++  if (
++    cachedServerInfo !== null &&
++    (!refreshIfStale ||
++      Date.now() - serverInfoUpdatedAt < 300_000 ||
++      Date.now() < serverInfoRefreshAfter)
++  )
+     return cachedServerInfo;
+   if (pendingServerInfo !== null) return pendingServerInfo;
+   pendingServerInfo = readServerInfo(0).then((info) => {
+@@ -1084,11 +1091,14 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
+     // Network failure or unreadable body; the check below decides whether to retry.
+     failure = error;
+   }
+-  serverInfoUpdatedAt = Date.now();
+-  // A failed refresh keeps the previous answer; only a boot without one retries.
++  // A failed refresh keeps the previous answer, still stale so the next trigger reads again: an app
++  // back from the background often asks before its network is up. Only a boot without one retries.
+   if (cachedServerInfo !== null && cachedServerInfo !== BOOT_FALLBACK_SERVER_INFO) {
++    if (failure instanceof ApiError && (failure.status === 429 || failure.retryAfterMs !== null))
++      serverInfoRefreshAfter = Date.now() + (failure.retryAfterMs ?? 60_000);
+     return cachedServerInfo;
+   }
++  serverInfoUpdatedAt = Date.now();
+   if (cachedServerInfo === null) {
+     cachedServerInfo = BOOT_FALLBACK_SERVER_INFO;
+     for (const listener of serverInfoListeners) listener(cachedServerInfo);
+diff --git a/web/src/lib/sessionDrafts.ts b/web/src/lib/sessionDrafts.ts
+index 9b11a20c0e4222b6e310f2c23b7142c5b5a27550..69413f34c3d4f805f0f4f0304eacbfd9b99c771f 100644
+--- a/web/src/lib/sessionDrafts.ts
++++ b/web/src/lib/sessionDrafts.ts
+@@ -107,6 +107,11 @@ function notifyListeners(): void {
+   for (const listener of listeners) listener();
+ }
+ 
++/** Whether any draft holds an attachment, which only this page keeps: a reload restores the text. */
++export function sessionDraftsHoldFiles(): boolean {
++  return [...sessionDrafts.values()].some((draft) => draft.files.length > 0);
++}
++
+ export function getSessionDraft(conversationId: string): SessionDraft | undefined {
+   return sessionDrafts.get(conversationId);
+ }
+diff --git a/web/src/shell/AppShellOverlays.tsx b/web/src/shell/AppShellOverlays.tsx
+index ccd96dc96c5f2db8761bb35c7b26ff3e5ba64066..679701ea4034ee82f7f0bdb07c1c71f6524818f5 100644
+--- a/web/src/shell/AppShellOverlays.tsx
++++ b/web/src/shell/AppShellOverlays.tsx
+@@ -1,6 +1,7 @@
+ import { lazy, memo, Suspense } from "react";
+ import { KeyboardShortcutsDialog } from "@/components/KeyboardShortcutsDialog";
+ import { ImportReviewGate } from "@/components/onboarding/HostImportReview";
++import { ServerUpdateNotice } from "@/components/ServerUpdateNotice";
+ import { Toaster } from "@/components/ui/sonner";
+ import { useLoadedConversationsSelector } from "@/hooks/useSidebarData";
+ import { isFeatureEnabled, type ServerInfo } from "@/lib/capabilities";
+@@ -161,6 +162,7 @@ export const AppShellOverlays = memo(function AppShellOverlays({
+         activeSessionId={serverConversationId ?? null}
+         enabled={isElectronShell() && !quickPick}
+       />
++      <ServerUpdateNotice />
+       {/* Transient toasts (e.g. "session archived"). Mounted once here so
+           any surface can fire one via showToast(). */}
+       {/* Match the previous toast system's effectively unbounded stack so
+diff --git a/web/src/shell/landingDrafts.ts b/web/src/shell/landingDrafts.ts
+index ef4e738463e755fd052336c062217a7bcc38f035..03b8590f665b9c228efe74f5f43f0507a513cf6f 100644
+--- a/web/src/shell/landingDrafts.ts
++++ b/web/src/shell/landingDrafts.ts
+@@ -7,6 +7,11 @@ import type { LandingDraftState } from "./NewChatDialog";
+  */
+ export const landingDrafts = new Map<string | null, LandingDraftState>();
+ 
++/** Whether a parked draft holds an attachment, which a refresh doesn't bring back. */
++export function landingDraftsHoldFiles(): boolean {
++  return [...landingDrafts.values()].some((state) => (state.draft?.files.length ?? 0) > 0);
++}
++
+ /**
+  * Whether New session's draft (the one without a source session) holds text a link from the
+  * `spaceId` space put there, edited or not. A later request from that space can add to it
+diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
+index 0ee9f30bb823188748d6662adac5be979a0edd98..1837b4705817473bad1e534bc519b71595e1102c 100644
+--- a/web/src/store/chatStore.ts
++++ b/web/src/store/chatStore.ts
+@@ -2126,6 +2126,11 @@ const sendChains = new Map<string | symbol, SendChain>();
+  */
+ const inFlightSends = new Map<string, boolean>();
+ 
++/** Whether a message is on its way or waiting for the one before it. */
++export function hasSendsInFlight(): boolean {
++  return inFlightSends.size > 0;
++}
++
+ // Sends with no conversation id yet (brand-new chat) serialize together: the
+ // session is created inside the chained work, so they can't key by id. A
+ // non-string key can never collide with a conversation id.
