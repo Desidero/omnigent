@@ -1,0 +1,1268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Wed, 30 Dec 2026 19:18:52 +0000
+Subject: [PATCH] feat(spaces): answer a space's send before its session is
+ awake, and finish it on the server
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ designs/SPACES.md                             |   9 +
+ omnigent/server/API.md                        |  10 +
+ omnigent/server/app.py                        |   3 +
+ omnigent/server/early_delivery.py             | 175 ++++++++++++++
+ .../server/routes/_sessions/orchestration.py  |   6 +-
+ .../server/routes/sessions/routes_events.py   | 199 ++++++++++++---
+ omnigent/spaces/progress.py                   |  15 +-
+ .../integration/test_session_host_launch.py   | 228 ++++++++++++++++++
+ tests/server/test_early_delivery.py           | 125 ++++++++++
+ tests/spaces/test_space_progress.py           |  53 ++++
+ web/src/lib/sessionsApi.ts                    |   9 +
+ web/src/spaces/host/spaceSession.test.ts      |  14 +-
+ web/src/spaces/host/spaceSession.ts           |  15 +-
+ 13 files changed, 822 insertions(+), 39 deletions(-)
+ create mode 100644 omnigent/server/early_delivery.py
+ create mode 100644 tests/server/test_early_delivery.py
+
+diff --git a/designs/SPACES.md b/designs/SPACES.md
+index a080a1feab9e85209f1675aed619b1fbf0e8c4d4..02379f8d695caeaef4eab463ad6a84edfb6a02a7 100644
+--- a/designs/SPACES.md
++++ b/designs/SPACES.md
+@@ -362,6 +362,15 @@ Each request has one ledger entry, named by the page's key and never joined to a
+ session in its place. The space session gets what isn't allowed, or what its session refused (gone,
+ its host offline or unable to start it), by an explicit hand-over, with why in `target_reason`.
+ 
++A session that has stopped takes seconds to start, so the web app doesn't wait for it: it posts the
++message with `x-omnigent-answer-early: <action ID>`. Once every check has passed and only waking the session
++and delivering are left, the server answers after at most a second and finishes by itself, also when
++the page is closed. Until the session takes the message the action shows as `queued`, and messages
++sent to that session later wait for it. If the start then fails, or the server is stopped first,
++the session already has the action, so nothing is handed over: that chat shows the message with an
++error and the action turns `interrupted`. A server that crashes in those seconds loses the message;
++the action then turns `interrupted` as one that never started.
++
+ Before a message leaves, the web app tells the server which session it goes to and names the try
+ (`/actions/{id}/sending`). That is kept in the ledger entry beside `taken_by`, so both last as long
+ as the entry, and each change is made at the version that was read: a send and a hand-over at the
+diff --git a/omnigent/server/API.md b/omnigent/server/API.md
+index 16f587ed3c0024f09f675705814c82818f8b8645..75d1b65d46a71a0c5acd852ca93f0e30798489de 100644
+--- a/omnigent/server/API.md
++++ b/omnigent/server/API.md
+@@ -1014,6 +1014,16 @@ of acknowledgements in the corresponding order. Batch processing is not
+ atomic: if a later event fails, earlier events may already have completed.
+ Retrying source-keyed `external_conversation_item` events is idempotent.
+ 
++A message to a session whose runner has stopped is answered once the runner is
++back and has the message, which can take many seconds. With
++`x-omnigent-answer-early: on` the server answers `{"queued": true, "waking": true}`
++after at most a second once every check has passed, then wakes the session and
++delivers the message. A space sends its action's ID instead of `on`, so the action
++shows as queued until the session has it. Refusals, such as an offline host or an input policy, are
++answered as without the header. A later failure is recorded in that session.
++The header applies to a single user message, for a session whose runner or host
++is connected; one in a sandbox that is asleep is still answered once it is back.
++
+ Request body matches `SessionEventInput`:
+ 
+   type (string, required)
+diff --git a/omnigent/server/app.py b/omnigent/server/app.py
+index 50305f16d3c49b6af916bb9a28b7730104e51e8a..2ecd86930095a6223ab7db3d0ae63d84de04f333 100644
+--- a/omnigent/server/app.py
++++ b/omnigent/server/app.py
+@@ -3885,6 +3885,9 @@ def create_app(
+             await cancel_managed_launch_tasks(
+                 drain_s=sandbox_config.shutdown_drain_s if sandbox_config is not None else 0.0
+             )
++            from omnigent.server.early_delivery import finish_early_deliveries
++
++            await finish_early_deliveries()
+             if startup_inputs is not None:
+                 await startup_inputs.shutdown()
+             if factory_inputs is not None and factory_inputs is not startup_inputs:
+diff --git a/omnigent/server/early_delivery.py b/omnigent/server/early_delivery.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..534cb9e963f2473937a687b0a10030daf6b39a7e
+--- /dev/null
++++ b/omnigent/server/early_delivery.py
+@@ -0,0 +1,175 @@
++"""Messages answered before their session is awake; this server then finishes delivering them."""
++
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import logging
++import time
++from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterable
++from typing import Any, TypeVar
++
++_logger = logging.getLogger(__name__)
++
++_T = TypeVar("_T")
++
++# A session that is awake usually takes the message within this, and is then answered in full.
++ANSWER_AFTER_S = 1.0
++# A runner reports that it started on a message separately from taking it, by then at the latest.
++SHOWN_WITHIN_S = 15.0
++_TAKEN_KEPT_S = 600.0
++# How long a stopping server waits for failures it is writing down.
++_RECORD_DRAIN_S = 10.0
++
++# Deliveries this server is making, by session, oldest first.
++_deliveries: dict[str, dict[asyncio.Task[Any], EarlyDelivery]] = {}
++# Named messages their runner took, by session: when, and the pending id in a terminal session.
++_taken: dict[str, dict[str, tuple[float, object]]] = {}
++# Failures being written down. Never cancelled: nothing else would tell of them.
++_records: set[asyncio.Task[Any]] = set()
++
++
++async def _record(writing: Coroutine[Any, Any, _T]) -> _T:
++    """Write a failure down to its end, even when the delivery is cancelled meanwhile."""
++    record = asyncio.create_task(writing)
++    _records.add(record)
++    record.add_done_callback(_records.discard)
++    return await asyncio.shield(record)
++
++
++class EarlyDelivery:
++    """One message whose sender is not kept waiting for the session to wake."""
++
++    def __init__(self, ahead: Iterable[asyncio.Task[Any]] = (), name: str | None = None) -> None:
++        # What the sender calls it: the id of the space action it brings.
++        self.name = name
++        # Deliveries to the session registered before this one; they go first.
++        self.ahead = tuple(ahead)
++        # Every check has passed: only waking the session and delivering are left.
++        self.accepted = asyncio.Event()
++        # The message may have reached the session from here on.
++        self.handed_over = False
++        # A refusal is being saved with its message, so there is nothing left to record.
++        self.settled = False
++
++
++async def settle(delivery: EarlyDelivery | None, writing: Coroutine[Any, Any, _T]) -> _T:
++    """Save a refused message with its reason, to the end if *delivery* is cancelled meanwhile."""
++    if delivery is None:
++        return await writing
++    delivery.settled = True
++    return await _record(writing)
++
++
++def deliveries_under_way(session_id: str) -> tuple[asyncio.Task[Any], ...]:
++    """The deliveries a message sent to the session now has to wait for."""
++    return tuple(_deliveries.get(session_id, ()))
++
++
++def unstarted_names(session_id: str, parked: Collection[str]) -> frozenset[str]:
++    """The named messages the session shows no sign of yet, so its state is from before them.
++
++    *parked* are the ids of messages waiting in a terminal session's input.
++    """
++    names = {delivery.name for delivery in tuple(_deliveries.get(session_id, {}).values())}
++    now = time.monotonic()
++    for name, (since, pending_id) in tuple(_taken.get(session_id, {}).items()):
++        if now - since < SHOWN_WITHIN_S or pending_id in parked:
++            names.add(name)
++    return frozenset(name for name in names if name is not None)
++
++
++def _keep_taken(session_id: str, name: str, pending_id: object) -> None:
++    """Remember a message its runner took until the session shows it, or for ten minutes."""
++    taken = _taken.setdefault(session_id, {})
++    taken[name] = (time.monotonic(), pending_id)
++
++    def forget() -> None:
++        taken.pop(name, None)
++        if not taken and _taken.get(session_id) is taken:
++            del _taken[session_id]
++
++    asyncio.get_running_loop().call_later(_TAKEN_KEPT_S, forget)
++
++
++async def deliver_with_early_answer(
++    session_id: str,
++    deliver: Callable[[EarlyDelivery, contextlib.ExitStack], Awaitable[dict[str, bool | str]]],
++    record_failure: Callable[[EarlyDelivery], Coroutine[Any, Any, None]],
++    name: str | None = None,
++) -> dict[str, bool | str]:
++    """Run *deliver*, answering before it ends once its message is accepted.
++
++    What it refuses before that is raised as usual. After an early answer nobody hears an
++    error, so *record_failure* leaves it in the session. The ``ExitStack`` given to *deliver*
++    stays open until then.
++    """
++    # Taken before this delivery is listed, so two of them never wait for each other.
++    delivery = EarlyDelivery(deliveries_under_way(session_id), name)
++    answered = False
++
++    async def run() -> dict[str, bool | str]:
++        with contextlib.ExitStack() as in_flight:
++            try:
++                result = await deliver(delivery, in_flight)
++                if name is not None and delivery.handed_over and not result.get("rejected"):
++                    _keep_taken(session_id, name, result.get("pending_id"))
++                return result
++            except (Exception, asyncio.CancelledError) as exc:
++                if not answered or not delivery.accepted.is_set():
++                    raise
++                _logger.warning(
++                    "A message answered early was not delivered to session %s",
++                    session_id,
++                    exc_info=exc,
++                    extra={"session_id": session_id},
++                )
++                if not delivery.settled:
++                    await _record(record_failure(delivery))
++                return {"queued": False}
++
++    task = asyncio.create_task(run())
++    _deliveries.setdefault(session_id, {})[task] = delivery
++
++    def finished(done: asyncio.Task[Any]) -> None:
++        remaining = _deliveries[session_id]
++        del remaining[done]
++        if not remaining:
++            del _deliveries[session_id]
++        if answered and not done.cancelled() and (error := done.exception()) is not None:
++            _logger.error(
++                "A message to session %s failed with nobody to tell",
++                session_id,
++                exc_info=error,
++                extra={"session_id": session_id},
++            )
++
++    task.add_done_callback(finished)
++    accepted = asyncio.create_task(delivery.accepted.wait())
++    try:
++        await asyncio.wait({task, accepted}, return_when=asyncio.FIRST_COMPLETED)
++        if not task.done():
++            await asyncio.wait({task}, timeout=ANSWER_AFTER_S)
++    except asyncio.CancelledError:
++        answered = True  # The sender is gone; the delivery goes on.
++        raise
++    finally:
++        accepted.cancel()
++    if task.done():
++        return task.result()
++    answered = True
++    return {"queued": True, "waking": True}
++
++
++async def finish_early_deliveries(drain_s: float = 2.0) -> None:
++    """Before this server stops: let deliveries end, and write the rest down as failed."""
++    tasks = [task for deliveries in _deliveries.values() for task in deliveries]
++    if tasks:
++        _done, pending = await asyncio.wait(tasks, timeout=drain_s)
++        for task in pending:
++            task.cancel()
++        if pending:
++            # Long enough for each to start its record; the records are waited for below.
++            await asyncio.wait(pending, timeout=drain_s)
++    if _records:
++        await asyncio.wait(set(_records), timeout=_RECORD_DRAIN_S)
+diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
+index 20714456858b3393945ba1dc9dac3e332b351fbc..735ded0a59b6c976aa2f5e554cbda26c5ce985fd 100644
+--- a/omnigent/server/routes/_sessions/orchestration.py
++++ b/omnigent/server/routes/_sessions/orchestration.py
+@@ -11436,13 +11436,15 @@ async def _forward_event_to_runner(
+         # persisted (invariant I1), and a trailing user item is what
+         # ``create_session`` replays as a recovery turn when the runner
+         # reconnects, so this really is a queued message rather than a failure.
+-        # Keep publishing ``idle`` so the composer is released for a retry.
++        # Keep publishing ``idle`` so the composer is released for a retry, unless
++        # the session is at work: a turn of its own, or this message after all.
+         _logger.exception(
+             "Forward to runner failed for session=%s",
+             session_id,
+             extra={"session_id": session_id},
+         )
+-        _publish_status(session_id, "idle")
++        if _session_status_cache.get(session_id) not in ("running", "waiting"):
++            _publish_status(session_id, "idle")
+         raise OmnigentError(
+             "Runner is unreachable; message was persisted but could not be delivered. "
+             "The runner may be restarting — retry or spawn a new session.",
+diff --git a/omnigent/server/routes/sessions/routes_events.py b/omnigent/server/routes/sessions/routes_events.py
+index 30bae0671fe3d62ca6aa8f3facd0f5918cc1d14a..21f9729c9b3c3730ad6a3b3e961fab28afd0d9c2 100644
+--- a/omnigent/server/routes/sessions/routes_events.py
++++ b/omnigent/server/routes/sessions/routes_events.py
+@@ -10,6 +10,7 @@ import itertools
+ import json
+ import secrets
+ import time
++import uuid
+ import weakref
+ from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+ from dataclasses import dataclass
+@@ -28,6 +29,7 @@ from starlette.datastructures import Headers
+ from starlette.types import Message, Receive, Scope, Send
+ 
+ from omnigent.cli_invocation import cli_invocation
++from omnigent.db.utils import generate_task_id
+ from omnigent.db.workspace_cache import WorkspaceScopedCache
+ from omnigent.debug_logging import (
+     add_audit_attrs,
+@@ -96,7 +98,7 @@ from omnigent.runtime import (
+ from omnigent.runtime.agent_cache import AgentCache
+ from omnigent.runtime.content_resolver import _resolve_message_content
+ from omnigent.runtime.policies.approval import _ELICITATION_MODE
+-from omnigent.server import presence
++from omnigent.server import early_delivery, presence
+ from omnigent.server import session_pull_requests as server_prs
+ from omnigent.server._elicitation_registry import (
+     _harness_elicitation_owners,
+@@ -235,10 +237,12 @@ from omnigent.server.routes._sessions.helpers import (
+     _await_settled_managed_launch,
+     _background_task_delivery_status,
+     _build_actor,
++    _build_new_item,
+     _build_skill_slash_command_policy_body,
+     _delete_session_tree_files,
+     _dispatch_skill_slash_command_to_runner,
+     _evaluate_output_policy,
++    _extract_user_text_for_routing,
+     _extract_user_text_from_event,
+     _filesystem_attachment_in_history,
+     _filesystem_attachment_policy,
+@@ -275,9 +279,11 @@ from omnigent.server.routes._sessions.helpers import (
+     _publish_elicitation_request_to_ancestors,
+     _publish_elicitation_resolved,
+     _publish_elicitation_resolved_to_ancestors,
++    _publish_error_event,
+     _publish_external_output_reasoning_delta,
+     _publish_external_output_text_delta,
+     _publish_external_tool_output_delta,
++    _publish_input_consumed,
+     _publish_input_deny_terminal,
+     _publish_interrupted,
+     _publish_mcp_startup,
+@@ -285,6 +291,7 @@ from omnigent.server.routes._sessions.helpers import (
+     _publish_session_superseded,
+     _publish_status,
+     _query_host_runner_status,
++    _relay_persist_error_once,
+     _remove_session_worktree_best_effort,
+     _require_external_status_forward,
+     _require_filesystem_attachment_harness,
+@@ -830,6 +837,78 @@ def _client_holds_host_offline_sends(headers: Mapping[str, str]) -> bool:
+     return headers.get(HOST_OFFLINE_HOLD_HEADER, "").lower() == "on"
+ 
+ 
++# Asks not to be kept waiting while the server wakes the session and delivers the message. Its
++# value is "on", or the id of the space action the message brings.
++ANSWER_EARLY_HEADER = "x-omnigent-answer-early"
++
++
++def _answers_early(headers: Mapping[str, str], body: SessionEventInput) -> bool:
++    """Whether the caller asked for an early answer to a person's message."""
++    return (
++        0 < len(headers.get(ANSWER_EARLY_HEADER, "")) <= 128
++        and body.type == "message"
++        and body.data.get("role") == "user"
++    )
++
++
++async def _record_undelivered_message(
++    session_id: str,
++    body: SessionEventInput,
++    conversation_store: ConversationStore,
++    *,
++    handed_over: bool,
++    created_by: str | None,
++) -> None:
++    """Leave a message whose sender is gone in the session, with why it isn't being answered.
++
++    Once *handed_over*, the session may have it after all, so its text is never added again. A
++    session at work keeps its status: the failure is this message's, not its own.
++    """
++    saved = await asyncio.to_thread(
++        conversation_store.get_item, session_id, str(body.data["stable_id"])
++    )
++    if handed_over:
++        reason = (
++            "The connection to the session failed while a message was being delivered. "
++            "It may not have arrived: send it again only if the session doesn't answer it."
++        )
++    else:
++        reason = (
++            "This message was not delivered: the session could not be started, or the server "
++            "was stopped. Send it again."
++        )
++        if saved is None:
++            item = _build_new_item(
++                body, generate_task_id(), created_by=created_by, adopt_stable_id=True
++            )
++            [saved] = await asyncio.to_thread(conversation_store.append, session_id, [item])
++            _publish_input_consumed(session_id, saved)
++    shown = reason
++    if saved is None:
++        text = _extract_user_text_for_routing(body)
++        shown = f"{reason}\n\nThe message: {text[:200]}{'…' if len(text) > 200 else ''}"
++    error = ErrorData(source="execution", code="message_not_delivered", message=shown)
++    persisted = await _relay_persist_error_once(
++        conversation_store,
++        session_id,
++        NewConversationItem(
++            type="error",
++            response_id=saved.response_id if saved is not None else generate_task_id(),
++            data=error,
++        ),
++    )
++    if persisted == "persisted":
++        _publish_error_event(session_id, error)
++    if _session_status_cache.get(session_id) not in ("running", "waiting"):
++        # The status is logged, so it carries the reason without the person's text.
++        _publish_status(
++            session_id,
++            "failed",
++            ErrorDetail(code=error.code, message=reason),
++            failure_origin="message_not_delivered",
++        )
++
++
+ def _host_offline_hold_message() -> str:
+     """Return the refusal text for a send the client holds until the host reconnects."""
+     return "The host for this session is offline. Your message will be sent when it reconnects."
+@@ -1660,6 +1739,10 @@ def register_events_routes(
+                         )
+                     acks.extend({"queued": False, "item_id": item_id} for item_id in item_ids)
+                 return acks
++            if _answers_early(request.headers, body):
++                return await _post_message_answered_early(
++                    request, session_id, body, http_status=http_status
++                )
+             return await _post_event_impl(
+                 request,
+                 session_id,
+@@ -1670,6 +1753,44 @@ def register_events_routes(
+                 http_status=http_status,
+             )
+ 
++    async def _post_message_answered_early(
++        request: Request,
++        session_id: str,
++        body: SessionEventInput,
++        *,
++        http_status: int | None,
++    ) -> dict[str, bool | str]:
++        """Submit a message, answering before its session is awake (see ``ANSWER_EARLY_HEADER``)."""
++        # Names the message, so a late failure can tell whether it was saved.
++        body.data.setdefault("stable_id", uuid.uuid4().hex)
++
++        async def deliver(
++            early: early_delivery.EarlyDelivery, in_flight: contextlib.ExitStack
++        ) -> dict[str, bool | str]:
++            return await _post_event_impl(
++                request,
++                session_id,
++                body,
++                in_flight=in_flight,
++                scope_checked=True,
++                http_status=http_status,
++                early=early,
++            )
++
++        async def record_failure(early: early_delivery.EarlyDelivery) -> None:
++            await _record_undelivered_message(
++                session_id,
++                body,
++                conversation_store,
++                handed_over=early.handed_over,
++                created_by=_attribution_user(_get_user_id(request, auth_provider)),
++            )
++
++        name = request.headers[ANSWER_EARLY_HEADER]
++        return await early_delivery.deliver_with_early_answer(
++            session_id, deliver, record_failure, name=None if name.lower() == "on" else name
++        )
++
+     router.include_router(event_router)
+ 
+     async def ingest_runner_batch(
+@@ -1883,6 +2004,7 @@ def register_events_routes(
+         require_confirmed_stop: bool = False,
+         interrupt_target: Conversation | None = None,
+         before_stop: Callable[[], Awaitable[None]] | None = None,
++        early: early_delivery.EarlyDelivery | None = None,
+         activity: ActivityLog,
+     ) -> dict[str, bool | str]:
+         """
+@@ -1973,6 +2095,8 @@ def register_events_routes(
+         :param in_flight: When given, the session is marked as having a
+             dispatch in flight once the caller is authorized, for the rest
+             of the request.
++        :param early: The delivery whose sender may be answered before it ends,
++            told how far it has come.
+         :returns: ``{"queued": True, "item_id": "..."}`` for
+             item-typed events, where ``item_id`` is the persisted
+             conversation item id also emitted by
+@@ -1982,6 +2106,9 @@ def register_events_routes(
+         """
+         # A report must not land on a replica that hands the session off before it is written.
+         handoffs_at_request = handoff_count(session_id)
++        deliveries_ahead = (
++            early.ahead if early is not None else early_delivery.deliveries_under_way(session_id)
++        )
+         start_fire_stage("owner_authorization", session_id=session_id)
+         internal_interrupt = body.type == _INTERRUPT_TYPE and isinstance(
+             request, StartupInputContext
+@@ -4517,6 +4644,8 @@ def register_events_routes(
+         dispatch_conv = conv if runner_client is not None else None
+         if runner_client is None:
+             await refuse_forwarding_unavailable()
++        elif early is not None:
++            early.accepted.set()
+         # Managed-launch rendezvous: a ``host_type="managed"`` create
+         # returns before the sandbox exists, so the first message (the
+         # Web UI auto-sends the composer prompt right after navigate)
+@@ -4603,15 +4732,18 @@ def register_events_routes(
+                     if exc.code == ErrorCode.HARNESS_NOT_CONFIGURED
+                     else _WORKSPACE_MISSING_ERROR_CODE
+                 )
+-                item_id = await _persist_host_launch_failure_turn(
+-                    session_id,
+-                    conv,
+-                    body,
+-                    conversation_store,
+-                    str(exc),
+-                    runner_router,
+-                    created_by=created_by,
+-                    host_error_code=refusal_code,
++                item_id = await early_delivery.settle(
++                    early,
++                    _persist_host_launch_failure_turn(
++                        session_id,
++                        conv,
++                        body,
++                        conversation_store,
++                        str(exc),
++                        runner_router,
++                        created_by=created_by,
++                        host_error_code=refusal_code,
++                    ),
+                 )
+                 activity.attributes["outcome"] = "persisted_as_failure"
+                 return _rejected_reply(item_id, str(exc))
+@@ -4654,6 +4786,8 @@ def register_events_routes(
+             _grace_host_conn = (
+                 _grace_host_reg.get(conv.host_id) if _grace_host_reg is not None else None
+             )
++            if early is not None and _grace_host_conn is not None:
++                early.accepted.set()
+             # A just-created host session already has a runner_id before
+             # the runner's tunnel is registered. The Web UI can post the
+             # first message during that gap; wait briefly for the pinned
+@@ -4800,15 +4934,18 @@ def register_events_routes(
+                         # refusal. Consume the message and record the actionable
+                         # reason instead of waiting into a generic unavailable
+                         # response. The binding stays for a later retry.
+-                        item_id = await _persist_host_launch_failure_turn(
+-                            session_id,
+-                            conv,
+-                            body,
+-                            conversation_store,
+-                            host_error,
+-                            runner_router,
+-                            created_by=created_by,
+-                            host_error_code=host_error_code,
++                        item_id = await early_delivery.settle(
++                            early,
++                            _persist_host_launch_failure_turn(
++                                session_id,
++                                conv,
++                                body,
++                                conversation_store,
++                                host_error,
++                                runner_router,
++                                created_by=created_by,
++                                host_error_code=host_error_code,
++                            ),
+                         )
+                         activity.attributes["outcome"] = "persisted_as_failure"
+                         return _rejected_reply(
+@@ -4981,14 +5118,17 @@ def register_events_routes(
+                     code="runner_failed_to_start",
+                     message=failure_message,
+                 )
+-                item_id = await _persist_native_terminal_failure(
+-                    session_id,
+-                    conv,
+-                    body,
+-                    conversation_store,
+-                    offline_error,
+-                    runner_router,
+-                    created_by=created_by,
++                item_id = await early_delivery.settle(
++                    early,
++                    _persist_native_terminal_failure(
++                        session_id,
++                        conv,
++                        body,
++                        conversation_store,
++                        offline_error,
++                        runner_router,
++                        created_by=created_by,
++                    ),
+                 )
+                 activity.attributes["outcome"] = "persisted_as_failure"
+                 return _rejected_reply(item_id, offline_error.message)
+@@ -5099,6 +5239,9 @@ def register_events_routes(
+                 "No runner bound for session",
+                 code=ErrorCode.RUNNER_UNAVAILABLE,
+             )
++        if deliveries_ahead and body.type in ("message", _SLASH_COMMAND_TYPE):
++            # Sent before this one and already answered: it goes first.
++            await asyncio.wait(deliveries_ahead)
+         if dispatch_conv is None:
+             dispatch_conv = await asyncio.to_thread(
+                 conversation_store.get_conversation, session_id
+@@ -5362,6 +5505,8 @@ def register_events_routes(
+             from omnigent.server.child_questions import require_child_question_wake
+ 
+             require_child_question_wake(session_id, body.question_wake)
++        if early is not None:
++            early.handed_over = True
+         dispatch = await _dispatch_session_event_to_runner(
+             session_id,
+             conv,
+diff --git a/omnigent/spaces/progress.py b/omnigent/spaces/progress.py
+index 26a6f581395c72b650065be3aede495ded89a7da..1da30a57acf609bd5f5199c186c48918ce3a8def 100644
+--- a/omnigent/spaces/progress.py
++++ b/omnigent/spaces/progress.py
+@@ -84,6 +84,8 @@ class SessionState:
+     background_work: bool
+     pending_inputs: int
+     error_code: str | None
++    # Actions sent to it that it shows no sign of yet: its runner may still be starting.
++    unstarted: frozenset[str] = frozenset()
+ 
+ 
+ @dataclass(frozen=True)
+@@ -195,6 +197,7 @@ def derive_progress(
+     earlier_open: bool,
+     next_delivered_at: int | None,
+     now: int,
++    unstarted: bool = False,
+ ) -> ActionProgress:
+     """The status of one ledger entry from its delivery and its sessions' recorded state.
+ 
+@@ -223,6 +226,9 @@ def derive_progress(
+         if earlier_open:
+             return ActionProgress("queued", None, tuple(ids))
+         return ActionProgress("running", None, tuple(ids))
++    # Until the session shows that it has the message, its state is from before this action.
++    if unstarted and now - delivery.delivered_at < RUNNER_START_GRACE_S:
++        return ActionProgress("queued", None, tuple(ids))
+     # A session that failed at or after the delivery failed on this action, even in the same
+     # second: posting the message marks a session working, so an older failure would not
+     # still show. That is known, so it counts before any sessions that weren't read; other
+@@ -314,7 +320,8 @@ def derive_ledger_progress(
+             by_session.setdefault(delivery.session_id, []).append(
+                 (delivery.delivered_at, record_id, value, delivery)
+             )
+-    for delivered in by_session.values():
++    for session_id, delivered in by_session.items():
++        space = sessions.get(session_id)
+         # Delivery order: the time, then the viewer's delivery count within the same second.
+         delivered.sort(key=lambda item: (item[0], item[3].sequence, item[1]))
+         earlier_open = False
+@@ -337,6 +344,7 @@ def derive_ledger_progress(
+                 earlier_open=earlier_open,
+                 next_delivered_at=next_at,
+                 now=clock,
++                unstarted=space is not None and record_id in space.unstarted,
+             )
+             result[record_id] = progress
+             earlier_open = earlier_open or progress.status in OPEN_STATUSES
+@@ -449,6 +457,8 @@ class SessionStateReader:
+         return self._can_take_actions is None or self._can_take_actions(session_id)
+ 
+     def read(self, session_ids: Iterable[str]) -> SessionStates:
++        from omnigent.runtime import pending_inputs
++        from omnigent.server.early_delivery import unstarted_names
+         from omnigent.server.routes._sessions.helpers import (
+             _last_task_error_from_labels,
+             _session_status_from_cache,
+@@ -559,5 +569,8 @@ class SessionStateReader:
+                 background_work=conversation.background_work_running is True,
+                 pending_inputs=int(conversation.pending_elicitation_count or 0),
+                 error_code=error.get("code") if error else None,
++                unstarted=unstarted_names(
++                    conversation.id, pending_inputs.pending_ids(conversation.id)
++                ),
+             )
+         return states
+diff --git a/tests/server/integration/test_session_host_launch.py b/tests/server/integration/test_session_host_launch.py
+index 7303f0d691cd13375e9babc6cf1df1e0848fb9f6..3e2614228624e227bf06a41f44e9dfa0b5f28d17 100644
+--- a/tests/server/integration/test_session_host_launch.py
++++ b/tests/server/integration/test_session_host_launch.py
+@@ -2100,6 +2100,234 @@ async def test_server_written_turn_relaunches_an_idle_sessions_runner_on_its_hos
+                 await comm.wait(timeout=budget(5.0))
+ 
+ 
++def _post_answered_early(
++    client: httpx.AsyncClient, session_id: str, text: str, **headers: str
++) -> asyncio.Task[httpx.Response]:
++    return asyncio.create_task(
++        client.post(
++            f"/v1/sessions/{session_id}/events",
++            headers={"x-omnigent-answer-early": text.removeprefix("message "), **headers},
++            json={
++                "type": "message",
++                "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
++            },
++        )
++    )
++
++
++async def test_message_answered_early_is_delivered_once_and_before_later_ones(
++    client: httpx.AsyncClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """The caller isn't kept waiting for the wake-up, and a later message can't overtake it."""
++    from omnigent.runtime import set_runner_client
++    from omnigent.server import early_delivery
++    from omnigent.server.routes import sessions as sessions_module
++    from omnigent.server.routes._sessions.orchestration import _session_is_starting
++    from omnigent.server.routes.sessions import routes_events
++
++    monkeypatch.setattr(early_delivery, "ANSWER_AFTER_S", 0.0)
++    monkeypatch.setattr(sessions_module, "_ensure_runner_relay_ready", AsyncMock())
++    comm = await _connect_host(app)
++    session_id = (await _inline_launch_session(client, comm))["id"]
++    await _stop_host_session(client, comm, session_id)
++    set_runner_client(None)
++    first_wakes, forwarded = asyncio.Event(), []
++    waits = 0
++
++    def accept(request: httpx.Request) -> httpx.Response:
++        if request.method == "POST" and request.url.path.endswith("/events"):
++            forwarded.append(request.content.decode())
++            return httpx.Response(202, json={})
++        return httpx.Response(200, json={})
++
++    async with httpx.AsyncClient(
++        transport=httpx.MockTransport(accept), base_url="http://runner"
++    ) as runner:
++
++        async def wake(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
++            # Only the first message waits, so the second reaches a runner before it.
++            nonlocal waits
++            waits += 1
++            if waits == 1:
++                await first_wakes.wait()
++            return runner
++
++        monkeypatch.setattr(routes_events, "_wait_for_host_bound_runner_client", wake)
++        answer = await asyncio.wait_for(
++            _post_answered_early(client, session_id, "message one"), timeout=budget(5.0)
++        )
++        assert (answer.status_code, answer.json()) == (202, {"queued": True, "waking": True})
++        assert _session_is_starting(session_id)
++        # Two at the same moment, then one typed in the chat.
++        both = [_post_answered_early(client, session_id, f"message {n}") for n in ("two", "three")]
++        for sent in both:
++            assert (await asyncio.wait_for(sent, timeout=budget(5.0))).json()["waking"] is True
++        later = asyncio.create_task(_post_hello(client, session_id))
++        try:
++            await asyncio.sleep(0.2)
++            assert waits == 4 and not later.done() and forwarded == []
++            assert early_delivery.unstarted_names(session_id, ()) == {"one", "two", "three"}
++        finally:
++            first_wakes.set()
++        assert (await asyncio.wait_for(later, timeout=budget(5.0))).status_code == 202
++
++    assert len(forwarded) == 4
++    for text, body in zip(
++        ("message one", "message two", "message three"), forwarded, strict=False
++    ):
++        assert text in body
++    assert not early_delivery.deliveries_under_way(session_id)
++
++
++@pytest.mark.parametrize("ending", ["never_starts", "server_stops", "stops_while_working"])
++async def test_message_answered_early_that_is_not_delivered_shows_as_failed(
++    client: httpx.AsyncClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch, ending: str
++) -> None:
++    """Nobody hears the error any more, so the session keeps the message and says it failed."""
++    from omnigent.errors import ErrorCode, OmnigentError
++    from omnigent.runtime import set_runner_client
++    from omnigent.server import early_delivery
++    from omnigent.server.routes import sessions as sessions_module
++    from omnigent.server.routes.sessions import routes_events
++
++    monkeypatch.setattr(early_delivery, "ANSWER_AFTER_S", 0.0)
++    comm = await _connect_host(app)
++    session_id = (await _inline_launch_session(client, comm))["id"]
++    await _stop_host_session(client, comm, session_id)
++    set_runner_client(None)
++    answered = asyncio.Event()
++
++    async def wake(*_args: Any, **_kwargs: Any) -> None:
++        await answered.wait()
++        if ending == "never_starts":
++            raise OmnigentError("private runner log", code=ErrorCode.RUNNER_UNAVAILABLE)
++        await asyncio.Event().wait()
++
++    monkeypatch.setattr(routes_events, "_wait_for_host_bound_runner_client", wake)
++    answer = await asyncio.wait_for(
++        _post_answered_early(client, session_id, "message one"), timeout=budget(5.0)
++    )
++    assert answer.json() == {"queued": True, "waking": True}
++    answered.set()
++    working = ending == "stops_while_working"
++    if working:
++        monkeypatch.setitem(sessions_module._session_status_cache, session_id, "running")
++    await early_delivery.finish_early_deliveries(5.0 if ending == "never_starts" else 0.1)
++
++    items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
++    shown = [item for item in items if item["type"] in {"message", "error"}]
++    assert sorted(item["type"] for item in shown) == ["error", "message"], items
++    assert "message one" in str(shown) and "private runner log" not in str(shown)
++    status = sessions_module._session_status_cache.get(session_id)
++    assert status == ("running" if working else "failed")
++    assert not early_delivery.deliveries_under_way(session_id)
++
++
++@pytest.mark.parametrize(
++    ("native", "working"), [(False, False), (False, True), (True, False), (True, True)]
++)
++async def test_message_answered_early_whose_hand_over_broke_is_not_written_twice(
++    client: httpx.AsyncClient,
++    app: FastAPI,
++    db_uri: str,
++    monkeypatch: pytest.MonkeyPatch,
++    caplog: pytest.LogCaptureFixture,
++    native: bool,
++    working: bool,
++) -> None:
++    """It may have arrived: a native session's own transcript would then show it again."""
++    from omnigent.runtime import set_runner_client
++    from omnigent.server import early_delivery
++    from omnigent.server.routes import sessions as sessions_module
++    from omnigent.server.routes.sessions import routes_events
++
++    monkeypatch.setattr(early_delivery, "ANSWER_AFTER_S", 0.0)
++    monkeypatch.setattr(sessions_module, "_ensure_runner_relay_ready", AsyncMock())
++    comm = await _connect_host(app)
++    session_id = (await _inline_launch_session(client, comm))["id"]
++    await _stop_host_session(client, comm, session_id)
++    if native:
++        SqlAlchemyConversationStore(db_uri).set_labels(
++            session_id, {"omnigent.wrapper": "claude-code-native-ui"}
++        )
++    set_runner_client(None)
++    answered, forwards = asyncio.Event(), []
++
++    def lose_the_reply(request: httpx.Request) -> httpx.Response:
++        if request.method == "POST" and request.url.path.endswith("/events"):
++            forwards.append(request)
++            if working:
++                sessions_module._session_status_cache[session_id] = "running"
++            raise httpx.ReadError("connection lost", request=request)
++        return httpx.Response(200, json={})
++
++    async with httpx.AsyncClient(
++        transport=httpx.MockTransport(lose_the_reply), base_url="http://runner"
++    ) as runner:
++
++        async def wake(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
++            await answered.wait()
++            return runner
++
++        monkeypatch.setattr(routes_events, "_wait_for_host_bound_runner_client", wake)
++        answer = await asyncio.wait_for(
++            _post_answered_early(client, session_id, "message one"), timeout=budget(5.0)
++        )
++        assert answer.json() == {"queued": True, "waking": True}
++        answered.set()
++        await early_delivery.finish_early_deliveries(5.0)
++
++    assert forwards
++    items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
++    assert len([item for item in items if item["type"] == "message"]) == (0 if native else 1), (
++        items
++    )
++    [error] = [item for item in items if item["type"] == "error"]
++    assert "may not have arrived" in error["message"]
++    assert ("message one" in error["message"]) is native
++    status = sessions_module._session_status_cache.get(session_id)
++    assert status == ("running" if working else "failed")
++    assert "message one" not in caplog.text
++    assert not any("message one" in str(record.__dict__) for record in caplog.records)
++
++
++@pytest.mark.parametrize("refusal", ["host_offline", "policy"])
++async def test_message_asking_for_an_early_answer_still_hears_a_refusal(
++    client: httpx.AsyncClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch, refusal: str
++) -> None:
++    from omnigent.runtime import set_runner_client
++    from omnigent.server import early_delivery
++    from omnigent.server.routes import sessions as sessions_module
++    from omnigent.server.routes.sessions import routes_events
++
++    monkeypatch.setattr(early_delivery, "ANSWER_AFTER_S", 0.0)
++    monkeypatch.setattr(sessions_module, "_HOST_RECONNECT_GRACE_S", 0.05)
++    if refusal == "host_offline":
++        session_id = await _offline_native_host_session(client, app)
++    else:
++        comm = await _connect_host(app)
++        session_id = (await _inline_launch_session(client, comm))["id"]
++        await _stop_host_session(client, comm, session_id)
++        monkeypatch.setattr(
++            routes_events,
++            "_evaluate_input_policy",
++            AsyncMock(return_value={"verdict": "deny", "reason": "not here"}),
++        )
++    set_runner_client(None)
++    answer = await asyncio.wait_for(
++        _post_answered_early(
++            client, session_id, "message one", **{"x-omnigent-hold-when-host-offline": "on"}
++        ),
++        timeout=budget(5.0),
++    )
++    if refusal == "host_offline":
++        assert answer.json()["error"]["code"] == "host_offline"
++        items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
++        assert not [item for item in items if item["type"] in {"message", "error"}]
++    else:
++        assert answer.json() == {"queued": False, "denied": True, "reason": "not here"}
++
++
+ @pytest.mark.parametrize("wrapper", ["claude-code-native-ui", "codex-native-ui"])
+ @pytest.mark.parametrize("liveness_source", ["missing", "local", "sibling"])
+ async def test_message_relaunch_classifies_replacement_runner_liveness(
+diff --git a/tests/server/test_early_delivery.py b/tests/server/test_early_delivery.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3582cea1aae8ebac4978f478531ba3895c2f30da
+--- /dev/null
++++ b/tests/server/test_early_delivery.py
+@@ -0,0 +1,125 @@
++"""How a delivery whose sender may be answered early ends."""
++
++from __future__ import annotations
++
++import asyncio
++
++import pytest
++
++from omnigent.server import early_delivery
++from omnigent.server.early_delivery import (
++    EarlyDelivery,
++    deliver_with_early_answer,
++    deliveries_under_way,
++    finish_early_deliveries,
++    settle,
++    unstarted_names,
++)
++
++
++async def test_a_stopping_server_waits_for_a_failure_being_written_down(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    monkeypatch.setattr(early_delivery, "ANSWER_AFTER_S", 0.0)
++    recording, recorded = asyncio.Event(), []
++
++    async def deliver(delivery: EarlyDelivery, _in_flight: object) -> dict[str, bool | str]:
++        delivery.accepted.set()
++        await asyncio.sleep(0.01)
++        raise ConnectionError("gone")
++
++    async def record(delivery: EarlyDelivery) -> None:
++        recording.set()
++        await asyncio.sleep(0.1)
++        recorded.append(delivery.handed_over)
++
++    assert (await deliver_with_early_answer("s1", deliver, record))["waking"] is True
++    await recording.wait()
++    await finish_early_deliveries(drain_s=0.01)
++    assert recorded == [False]
++    assert deliveries_under_way("s1") == ()
++
++
++@pytest.mark.parametrize("accepted", [True, False])
++async def test_a_failure_after_its_sender_is_gone_is_written_down_only_once_accepted(
++    accepted: bool,
++) -> None:
++    """A refusal, such as missing access, must leave nothing in the session."""
++    fail, held, recorded = asyncio.Event(), [], []
++
++    async def deliver(delivery: EarlyDelivery, in_flight: object) -> dict[str, bool | str]:
++        if accepted:
++            delivery.accepted.set()
++        in_flight.callback(held.append, "released")  # type: ignore[attr-defined]
++        await fail.wait()
++        raise ConnectionError("gone")
++
++    async def record(_delivery: EarlyDelivery) -> None:
++        assert held == []
++        recorded.append(True)
++
++    sender = asyncio.create_task(deliver_with_early_answer("s1", deliver, record))
++    await asyncio.sleep(0.01)
++    sender.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await sender
++    fail.set()
++    await finish_early_deliveries()
++    assert recorded == ([True] if accepted else [])
++    assert held == ["released"]
++
++
++async def test_a_refusal_being_saved_is_finished_and_not_recorded_again(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    monkeypatch.setattr(early_delivery, "ANSWER_AFTER_S", 0.0)
++    saved: list[str] = []
++
++    async def save_refusal() -> None:
++        saved.append("message")
++        await asyncio.sleep(0.1)
++        saved.append("reason")
++
++    async def deliver(delivery: EarlyDelivery, _in_flight: object) -> dict[str, bool | str]:
++        delivery.accepted.set()
++        await asyncio.sleep(0.01)
++        await settle(delivery, save_refusal())
++        return {"queued": True}
++
++    async def record(_delivery: EarlyDelivery) -> None:
++        saved.append("again")
++
++    assert (await deliver_with_early_answer("s1", deliver, record))["waking"] is True
++    await finish_early_deliveries(drain_s=0.03)
++    assert saved == ["message", "reason"]
++
++
++async def test_a_named_message_is_unstarted_until_its_session_can_show_it(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    """A runner reports its start separately from taking a message; a terminal reads it later."""
++    hand_over = {name: asyncio.Event() for name in ("a1", "a2", "a3")}
++
++    async def deliver(delivery: EarlyDelivery, _in_flight: object) -> dict[str, bool | str]:
++        assert delivery.name is not None
++        await hand_over[delivery.name].wait()
++        delivery.handed_over = True
++        if delivery.name == "a3":
++            raise ConnectionError("gone")
++        return {"queued": True, "pending_id": f"parked-{delivery.name}"}
++
++    async def record(_delivery: EarlyDelivery) -> None:
++        raise AssertionError("its sender hears of it")
++
++    senders = [
++        asyncio.create_task(deliver_with_early_answer("s2", deliver, record, name=name))
++        for name in hand_over
++    ]
++    await asyncio.sleep(0.01)
++    assert unstarted_names("s2", ()) == {"a1", "a2", "a3"}
++    for event in hand_over.values():
++        event.set()
++    await asyncio.gather(*senders, return_exceptions=True)
++    assert unstarted_names("s2", ()) == {"a1", "a2"}
++    monkeypatch.setattr(early_delivery, "SHOWN_WITHIN_S", 0.0)
++    assert unstarted_names("s2", ("parked-a2",)) == {"a2"}
+diff --git a/tests/spaces/test_space_progress.py b/tests/spaces/test_space_progress.py
+index a77f9907ea76a1d93dae34d4efc20a8f36f23a42..ac99326c50a2c35df9c041f5777c2b3e9f5635be 100644
+--- a/tests/spaces/test_space_progress.py
++++ b/tests/spaces/test_space_progress.py
+@@ -596,6 +596,59 @@ def test_progress_rules_without_the_store():
+     )
+ 
+ 
++def _woken(status: str, *unstarted: str) -> SessionState:
++    """A session whose runner is starting, so it still shows *status* from before."""
++    return SessionState(
++        "s_space",
++        NOW - 600,
++        NOW + 5,
++        None,
++        "s_space",
++        status,
++        runner_online=False,
++        background_work=False,
++        pending_inputs=0,
++        error_code=None,
++        unstarted=frozenset(unstarted),
++    )
++
++
++@pytest.mark.parametrize("status", ["idle", "failed"])
++def test_an_action_for_a_starting_session_is_queued(status: str):
++    """Its status and activity are from before the message."""
++
++    def progress(space: SessionState, after_s: int) -> str:
++        entries = [("a1", {"state": "queued"}, Delivery("s_space", NOW))]
++        sessions = {"s_space": space}
++        return derive_ledger_progress(entries, sessions=sessions, now=NOW + after_s)["a1"].status
++
++    grace = progress_module.RUNNER_START_GRACE_S
++    assert progress(_woken(status, "a1"), 300) == "queued"
++    assert progress(_woken(status), 300) != "queued"
++    assert progress(_woken(status, "a1"), grace) != "queued"
++
++
++@pytest.mark.parametrize(
++    ("unstarted", "expected"),
++    [
++        (("a1", "a2"), ("queued", "queued")),
++        (("a2",), ("interrupted", "queued")),
++        # Recorded in the other order than they were sent.
++        (("a1",), ("queued", "interrupted")),
++    ],
++)
++def test_only_actions_still_on_their_way_wait_for_the_session_to_start(
++    unstarted: tuple[str, ...], expected: tuple[str, str]
++):
++    entries = [
++        ("a1", {"state": "queued"}, Delivery("s_space", NOW)),
++        ("a2", {"state": "queued"}, Delivery("s_space", NOW + 2)),
++    ]
++    space = _woken("failed", *unstarted)
++    progress = derive_ledger_progress(entries, sessions={"s_space": space}, now=NOW + 65)
++    assert (progress["a1"].status, progress["a2"].status) == expected
++
++
+ def test_a_deleted_or_archived_space_session_is_no_longer_the_space_session(
+     spaces: Fixture, clock: dict
+ ) -> None:
+diff --git a/web/src/lib/sessionsApi.ts b/web/src/lib/sessionsApi.ts
+index 187c2be9506dba394dd636131af5ba287ec064d0..1fb5ea1fbb79dbbb463d39c0ba7fa78fc4f3d428 100644
+--- a/web/src/lib/sessionsApi.ts
++++ b/web/src/lib/sessionsApi.ts
+@@ -2235,6 +2235,9 @@ export const SIGN_IN_EXPIRED_CODE = "sign_in_expired";
+  */
+ const HOST_OFFLINE_HOLD_HEADER = "x-omnigent-hold-when-host-offline";
+ 
++/** Asks the server to answer before the session is awake; it then delivers the message itself. */
++const ANSWER_EARLY_HEADER = "x-omnigent-answer-early";
++
+ /**
+  * Submit a single event to a session. Validated server-side per the
+  * `type` discriminator (`message`, `function_call_output`,
+@@ -2247,6 +2250,11 @@ export async function postEvent(
+   event: SessionEventInput,
+   opts?: {
+     holdWhenHostOffline?: boolean;
++    /**
++     * Not kept waiting while the server wakes the session and delivers the message: `"on"`, or
++     * the id of the space action it brings, which then shows as queued until it is there.
++     */
++    answerEarly?: string;
+     /** Off where the caller resends a rate-limited event itself. */
+     retryRateLimited?: boolean;
+     /** Stops the request, including a rate-limit resend still waiting. */
+@@ -2261,6 +2269,7 @@ export async function postEvent(
+       "Content-Type": "application/json",
+       ...backgroundSessionTitlesRequestHeaders(),
+       ...(opts?.holdWhenHostOffline ? { [HOST_OFFLINE_HOLD_HEADER]: "on" } : {}),
++      ...(opts?.answerEarly ? { [ANSWER_EARLY_HEADER]: opts.answerEarly } : {}),
+     },
+     body: JSON.stringify(event),
+   });
+diff --git a/web/src/spaces/host/spaceSession.test.ts b/web/src/spaces/host/spaceSession.test.ts
+index c91785cb305a2db3a083efd467e2c1a0ee5bcb0e..2ccc3d18394c3f967001bd535d77fd5161692b83 100644
+--- a/web/src/spaces/host/spaceSession.test.ts
++++ b/web/src/spaces/host/spaceSession.test.ts
+@@ -55,9 +55,7 @@ const requestSpaceCreateSessionMenu = vi.fn((_review?: unknown) => {});
+ vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
+   ...(await importOriginal<typeof SessionsApiModule>()),
+   sendUserMessage: (sessionId: string, text: string, _model?: unknown, options?: unknown) =>
+-    options === undefined
+-      ? sendUserMessage(sessionId, text)
+-      : sendUserMessage(sessionId, text, options),
++    sendUserMessage(sessionId, text, options),
+ }));
+ vi.mock("@/lib/spaceComposerQuotes", () => ({
+   queueSpaceComposerQuote: (...args: [string, string, string, string?]) =>
+@@ -1200,6 +1198,7 @@ describe("space session", () => {
+     expect(sendUserMessage).toHaveBeenCalledWith(
+       "s_1",
+       'Space action\n{"action_id":"act1","version":"v1","action":"run_card","params":{"cardId":"c1"}}',
++      { answerEarly: "act1" },
+     );
+     // The session works without the viewer leaving the space.
+     expect(navigate).not.toHaveBeenCalled();
+@@ -1711,6 +1710,7 @@ describe("space session", () => {
+       );
+       expect(ledger[1]).toMatchObject({ takenBy: "space_session", delivered: "s_main" });
+       expect(sendUserMessage.mock.calls.find(([to]) => to === "s_two")?.[2]).toEqual({
++        answerEarly: "act-2",
+         holdWhenHostOffline: true,
+       });
+ 
+@@ -2162,6 +2162,7 @@ describe("space session", () => {
+         expect(sendUserMessage).toHaveBeenCalledWith(
+           sessionId,
+           expect.stringContaining("Space action"),
++          { answerEarly: "act1" },
+         );
+         expect(await (await delivered).json()).toEqual({ session_id: sessionId });
+         expect(navigate).not.toHaveBeenCalled();
+@@ -2379,7 +2380,11 @@ describe("space session", () => {
+     await quoteInSpaceSession(EDITOR, "reply", "Fix login", navigate, "s_rail");
+ 
+     expect(receipt).toEqual({ actionId: "act1", delivery: "sent" });
+-    expect(sendUserMessage).toHaveBeenCalledWith("s_rail", expect.stringContaining("Space action"));
++    expect(sendUserMessage).toHaveBeenCalledWith(
++      "s_rail",
++      expect.stringContaining("Space action"),
++      { answerEarly: "act1" },
++    );
+     expect(await (await delivered).json()).toEqual({ session_id: "s_rail" });
+     expect(queueSpaceComposerQuote).toHaveBeenCalledWith("s_rail", "reply", "Fix login");
+     // The session is already on screen beside the space.
+@@ -2411,6 +2416,7 @@ describe("space session", () => {
+     expect(sendUserMessage).toHaveBeenCalledWith(
+       "s_actions",
+       expect.stringContaining("Space action"),
++      { answerEarly: "act1" },
+     );
+     expect(await (await delivered).json()).toEqual({ session_id: "s_actions" });
+     // The viewer stays on the session they are reading.
+diff --git a/web/src/spaces/host/spaceSession.ts b/web/src/spaces/host/spaceSession.ts
+index 14f9fbe53bfe8c523502fdf299344379d6c28a67..aa086e4aa0debd0e436a34ab789eca6d5836f754 100644
+--- a/web/src/spaces/host/spaceSession.ts
++++ b/web/src/spaces/host/spaceSession.ts
+@@ -428,16 +428,21 @@ async function deliverMessage(
+   {
+     refuseWhenOffline = false,
+     refuseWhenNotStarted = refuseWhenOffline,
++    actionId = "on",
+   }: {
+     /** For a caller with somewhere else to send it: refused at once while its host is offline. */
+     refuseWhenOffline?: boolean;
+     /** Refused when its host can't start it: nothing runs there, it only shows the failure. */
+     refuseWhenNotStarted?: boolean;
++    /** The action it brings. */
++    actionId?: string;
+   } = {},
+ ): Promise<void> {
+-  const result = await (refuseWhenOffline
+-    ? sendUserMessage(sessionId, message, undefined, { holdWhenHostOffline: true })
+-    : sendUserMessage(sessionId, message));
++  // The server wakes a sleeping session itself: the page isn't kept waiting, and may be closed.
++  const result = await sendUserMessage(sessionId, message, undefined, {
++    answerEarly: actionId,
++    ...(refuseWhenOffline && { holdWhenHostOffline: true }),
++  });
+   if (refuseWhenNotStarted && result?.rejected) {
+     throw new DeliveryFailed("UNAVAILABLE", "That session couldn't be started.", true);
+   }
+@@ -451,7 +456,7 @@ async function deliverAction(
+   message: string,
+   actionId?: string,
+ ): Promise<void> {
+-  await deliverMessage(sessionId, message);
++  await deliverMessage(sessionId, message, { actionId });
+   if (actionId) {
+     // The message reached the session, so it isn't sent again; a record that still fails is
+     // kept and tried again instead.
+@@ -1152,7 +1157,7 @@ async function dispatchEach(
+       }
+     });
+     try {
+-      await deliverMessage(to, messageOf(entry), options);
++      await deliverMessage(to, messageOf(entry), { ...options, actionId: entry.id });
+     } catch (error) {
+       if (deliveryError("That session", error).notSent) noneHasIt();
+       throw error;
