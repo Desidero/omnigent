@@ -1,0 +1,251 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Wed, 30 Dec 2026 23:45:22 +0000
+Subject: [PATCH] fix(spaces): bring the chosen field into view when the
+ keyboard covers it
+
+The app gives a space only the room above the keyboard, but iOS doesn't scroll a
+page inside a frame to the field that was tapped until the first letter is typed.
+The SDK now does it once the page got shorter.
+
+Not upstream yet: to be proposed; drop this copy once it merges.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ designs/SPACES.md                             |  7 ++
+ web/src/spaces/host/SpaceFrame.tsx            | 10 +--
+ .../sdk/omnigentSdkRuntimeSource.test.ts      | 72 +++++++++++++++++++
+ .../spaces/sdk/omnigentSdkRuntimeSource.ts    | 29 ++++++++
+ web/src/spaces/ui/SpaceView.tsx               |  4 --
+ 5 files changed, 110 insertions(+), 12 deletions(-)
+
+diff --git a/designs/SPACES.md b/designs/SPACES.md
+index 9b29301e1cf344a2d5089a27de73254041e3d698..26673795eff973ea3b12ecbcb62822a600e26939 100644
+--- a/designs/SPACES.md
++++ b/designs/SPACES.md
+@@ -553,6 +553,13 @@ outside `code/` is read for a template.
+   `shared_via` `"owner"`, paged over their spaces (`next_cursor` `owner:<cursor>`, then
+   `owner:` once they are all listed), so each request reads a bounded number of spaces.
+ 
++## The keyboard on a phone
++
++The app gives a space only the room above the keyboard, so its page gets shorter as the keyboard
++comes up. iOS doesn't scroll a page inside a frame to the field that was tapped until the first
++letter is typed. The SDK does it as soon as the page got shorter, if the field was in view and no
++longer is, also in a box that scrolls by itself. Pages do nothing for it.
++
+ ## Not in scope
+ 
+ - Server-side execution of space code (spaces run only in the viewer's browser).
+diff --git a/web/src/spaces/host/SpaceFrame.tsx b/web/src/spaces/host/SpaceFrame.tsx
+index d3e0fb1befe67b56f0ed85aeb898f7f23fd87074..583a785a8f61ff06530b2efa2ae048fd923d8065 100644
+--- a/web/src/spaces/host/SpaceFrame.tsx
++++ b/web/src/spaces/host/SpaceFrame.tsx
+@@ -26,7 +26,6 @@ import {
+ import { usePendingApprovalItems } from "@/components/approvals/pendingApprovals";
+ import { useAutomationsEnabled, type Conversation } from "@/hooks/useConversations";
+ import { SidebarDataContext } from "@/hooks/useSidebarData";
+-import { cn } from "@/lib/utils";
+ import { withBasePath } from "@/lib/basePath";
+ import { getOmnigentSpaceFrame, getThemeRoots } from "@/lib/host";
+ import { isAndroidShell, isElectronShell, isIOSShell } from "@/lib/nativeBridge";
+@@ -396,8 +395,6 @@ export interface SpaceFrameProps {
+   sessionId?: string;
+   /** Adds Add comment to a selection's buttons. */
+   onAddComment?: (selection: SpaceSelection) => void;
+-  /** The comments panel stacks below it on small screens, so the frame may shrink to fit. */
+-  commentsStacked?: boolean;
+   /**
+    * The Factory project whose Home tab shows this space. Its tickets are readable by the space's
+    * `tickets.v1.*` calls without naming it; a space opened on its own can name any project.
+@@ -589,7 +586,6 @@ export function SpaceFrame({
+   previewRecords,
+   sessionId,
+   onAddComment,
+-  commentsStacked = false,
+   ticketsProject,
+   ticketsViewerId = null,
+   ticketsActive,
+@@ -1943,10 +1939,8 @@ export function SpaceFrame({
+   const title = `Space: ${app.name}`;
+   return (
+     <div
+-      className={cn(
+-        "relative flex min-h-[480px] flex-1 flex-col",
+-        commentsStacked && "max-md:min-h-0",
+-      )}
++      // No minimum height: above a keyboard, or on a phone held sideways, it would cut off the end.
++      className="relative flex min-h-0 flex-1 flex-col"
+     >
+       {sessionId !== undefined && !preview && !offStage && (
+         <SpaceComposerPopover spaceId={app.id} sessionId={sessionId} areaRef={frameHostRef} />
+diff --git a/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts b/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts
+index d8162550b176220ba2ef58fd7af975523e60948e..3a9f84dee9cb376b005c51ff137fed7c3335774e 100644
+--- a/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts
++++ b/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts
+@@ -61,6 +61,7 @@ interface WindowMessage {
+ 
+ interface FakeFrameWindow {
+   parent: { postMessage: (data: unknown) => void; parent?: unknown };
++  innerHeight?: number;
+   addEventListener: (type: string, listener: (event: WindowMessage) => void) => void;
+   removeEventListener: (type: string, listener: (event: WindowMessage) => void) => void;
+   omnigent?: OmnigentSdk;
+@@ -5410,3 +5411,74 @@ describe("omnigent SDK tickets", () => {
+     expect(requestsOn(hostPort, sentBefore)).toEqual([]);
+   });
+ });
++
++describe("the field the viewer types in", () => {
++  const FULL_PX = 700;
++  const ABOVE_KEYBOARD_PX = 450;
++
++  /** Makes a page with a chosen element at `top` shorter; `top()` says where the element is then. */
++  async function shortened({
++    html = '<input id="chosen">',
++    at = 600,
++    height = 44,
++    focused = true,
++    inShadow = false,
++    to = ABOVE_KEYBOARD_PX,
++  } = {}) {
++    const doc = document.implementation.createHTMLDocument("space");
++    doc.body.innerHTML = inShadow ? "<div></div>" : html;
++    const host = doc.body.firstElementChild as HTMLElement;
++    if (inShadow) host.attachShadow({ mode: "open" }).innerHTML = html;
++    const chosen = (host.shadowRoot ?? doc).getElementById("chosen") as HTMLElement;
++    if (host.shadowRoot) Object.defineProperty(host.shadowRoot, "activeElement", { value: chosen });
++    Object.defineProperty(doc, "activeElement", { value: inShadow ? host : chosen });
++    doc.hasFocus = () => focused;
++    // The frame gets its height only after its script ran.
++    const runtime = loadRuntime({ document: doc, globals: { innerHeight: 0 } });
++    runtime.frameWindow.innerHeight = FULL_PX;
++    let top = at;
++    chosen.getBoundingClientRect = () => new DOMRect(0, top, 300, height);
++    chosen.scrollIntoView = (options) => {
++      const room = runtime.frameWindow.innerHeight! - height;
++      if ((options as ScrollIntoViewOptions).block === "center") top = room / 2;
++      else top = Math.min(top, room);
++    };
++    const { client } = await connected(runtime);
++    const resizeTo = (innerHeight: number) => {
++      runtime.frameWindow.innerHeight = innerHeight;
++      runtime.dispatch("resize", undefined);
++    };
++    resizeTo(to);
++    return { client, resizeTo, top: () => top };
++  }
++
++  it.each([
++    ["a line of text", {}, 203],
++    ["editable text", { html: '<p id="chosen" contenteditable="true"></p>' }, 203],
++    ["a field of a custom element", { inShadow: true }, 203],
++    ["a tall text box", { html: '<textarea id="chosen"></textarea>', at: 300, height: 380 }, 70],
++  ])("comes into view when the keyboard covers %s", async (_case, setup, expected) => {
++    expect((await shortened(setup)).top()).toBe(expected);
++  });
++
++  it.each([
++    ["is still in view", { at: 200 }],
++    ["was scrolled out of view before", { at: 900 }],
++    ["is a button", { html: '<button id="chosen"></button>' }],
++    ["was left for a box outside the page", { focused: false }],
++  ])("stays put when it %s", async (_case, setup) => {
++    expect((await shortened(setup)).top()).toBe("at" in setup ? setup.at : 600);
++  });
++
++  it("only just stays in view as a window is made smaller", async () => {
++    expect((await shortened({ to: 640 })).top()).toBe(596);
++  });
++
++  it("stays put when the page grows, or drops its client", async () => {
++    const { client, resizeTo, top } = await shortened();
++    resizeTo(FULL_PX);
++    client.dispose();
++    resizeTo(200);
++    expect(top()).toBe(203);
++  });
++});
+diff --git a/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts b/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts
+index 98569467012d29608ef554e688dc7b42c4339bac..6ba0c3f87979821e22af7ea0f77c4a43d06b5736 100644
+--- a/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts
++++ b/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts
+@@ -305,6 +305,34 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+     port = event.ports[0];
+     port.onmessage = onPortMessage;
+     startSelectionReports();
++    heightBefore = window.innerHeight;
++    window.addEventListener('resize', keepFieldInView);
++  }
++
++  // The field the viewer types in, or null.
++  function typedField() {
++    var active = typeof document === 'undefined' ? null : document.activeElement;
++    while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
++    if (!active || !active.matches) return null;
++    return typedInput(active) || active.matches('[contenteditable]:not([contenteditable="false"])') ? active : null;
++  }
++  // The keyboard makes this page shorter, which can cover the field that was just tapped: iOS brings
++  // it back only with the first letter typed.
++  var KEYBOARD_PX = 80;
++  var heightBefore = 0;
++  function keepFieldInView() {
++    var before = heightBefore;
++    var height = heightBefore = window.innerHeight;
++    // A page keeps its field when the viewer goes on to type in Omnigent's own box.
++    var field = height < before && document.hasFocus() ? typedField() : null;
++    if (field === null) return;
++    var box = field.getBoundingClientRect();
++    if (box.bottom <= 0 || box.top >= before) return;
++    // Moves nothing when the field is in view, also inside a box that scrolls by itself.
++    field.scrollIntoView({ block: 'nearest', behavior: 'instant' });
++    var moved = field.getBoundingClientRect().top !== box.top;
++    // Clear of the keyboard's edge, and of a bar the page keeps there.
++    if (moved && before - height >= KEYBOARD_PX && box.height < height / 2) field.scrollIntoView({ block: 'center', behavior: 'instant' });
+   }
+ 
+   // Text the viewer selects, or an element they Alt+click, goes to Omnigent, which offers the
+@@ -2290,6 +2318,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+     if (disposed) {
+       return;
+     }
++    window.removeEventListener('resize', keepFieldInView);
+     disposed = true;
+     Array.from(pendingInputShown.keys()).forEach(function (token) {
+       settlePendingInputShown(token, false);
+diff --git a/web/src/spaces/ui/SpaceView.tsx b/web/src/spaces/ui/SpaceView.tsx
+index 2137130c03fa8b31e5b73157337ec04e9b602d56..abfef2768244e04d3e6f47c18d6b00004b8a79bd 100644
+--- a/web/src/spaces/ui/SpaceView.tsx
++++ b/web/src/spaces/ui/SpaceView.tsx
+@@ -110,7 +110,6 @@ function PublishedSpace({
+   onReloadSpace,
+   onContentLoaded,
+   onAddComment,
+-  commentsStacked,
+   ticketsProject,
+   ticketsViewerId,
+   ticketsActive,
+@@ -122,7 +121,6 @@ function PublishedSpace({
+   onReloadSpace: () => void;
+   onContentLoaded?: (content: SpaceContent) => void;
+   onAddComment?: Parameters<typeof SpaceFrame>[0]["onAddComment"];
+-  commentsStacked?: boolean;
+   ticketsProject?: SpaceFrameProps["ticketsProject"];
+   ticketsViewerId?: SpaceFrameProps["ticketsViewerId"];
+   ticketsActive?: SpaceFrameProps["ticketsActive"];
+@@ -441,7 +439,6 @@ function PublishedSpace({
+                 onPageState={standby ? onStandbyState : onPageState}
+                 sessionId={sessionId}
+                 onAddComment={onAddComment}
+-                commentsStacked={commentsStacked}
+                 ticketsProject={ticketsProject}
+                 ticketsViewerId={ticketsViewerId}
+                 ticketsActive={ticketsActive}
+@@ -567,7 +564,6 @@ export function SpaceView({
+               onReloadSpace={reload}
+               onContentLoaded={onContentLoaded}
+               onAddComment={comments.canComment ? comments.startComment : undefined}
+-              commentsStacked={comments.open}
+               ticketsProject={ticketsProject}
+               ticketsViewerId={ticketsViewerId}
+               ticketsActive={ticketsActive}
