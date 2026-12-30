@@ -10,6 +10,7 @@ import itertools
 import json
 import secrets
 import time
+import uuid
 import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -28,6 +29,7 @@ from starlette.datastructures import Headers
 from starlette.types import Message, Receive, Scope, Send
 
 from omnigent.cli_invocation import cli_invocation
+from omnigent.db.utils import generate_task_id
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import (
     add_audit_attrs,
@@ -96,7 +98,7 @@ from omnigent.runtime import (
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.content_resolver import _resolve_message_content
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
-from omnigent.server import presence
+from omnigent.server import early_delivery, presence
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -240,10 +242,12 @@ from omnigent.server.routes._sessions.helpers import (
     _await_settled_managed_launch,
     _background_task_delivery_status,
     _build_actor,
+    _build_new_item,
     _build_skill_slash_command_policy_body,
     _delete_session_tree_files,
     _dispatch_skill_slash_command_to_runner,
     _evaluate_output_policy,
+    _extract_user_text_for_routing,
     _extract_user_text_from_event,
     _filesystem_attachment_in_history,
     _filesystem_attachment_policy,
@@ -280,9 +284,11 @@ from omnigent.server.routes._sessions.helpers import (
     _publish_elicitation_request_to_ancestors,
     _publish_elicitation_resolved,
     _publish_elicitation_resolved_to_ancestors,
+    _publish_error_event,
     _publish_external_output_reasoning_delta,
     _publish_external_output_text_delta,
     _publish_external_tool_output_delta,
+    _publish_input_consumed,
     _publish_input_deny_terminal,
     _publish_interrupted,
     _publish_mcp_startup,
@@ -290,6 +296,7 @@ from omnigent.server.routes._sessions.helpers import (
     _publish_session_superseded,
     _publish_status,
     _query_host_runner_status,
+    _relay_persist_error_once,
     _remove_session_worktree_best_effort,
     _require_external_status_forward,
     _require_filesystem_attachment_harness,
@@ -841,6 +848,78 @@ HOST_OFFLINE_HOLD_HEADER = "x-omnigent-hold-when-host-offline"
 def _client_holds_host_offline_sends(headers: Mapping[str, str]) -> bool:
     """Report whether the posting client keeps a refused message and resends it later."""
     return headers.get(HOST_OFFLINE_HOLD_HEADER, "").lower() == "on"
+
+
+# Asks not to be kept waiting while the server wakes the session and delivers the message. Its
+# value is "on", or the id of the space action the message brings.
+ANSWER_EARLY_HEADER = "x-omnigent-answer-early"
+
+
+def _answers_early(headers: Mapping[str, str], body: SessionEventInput) -> bool:
+    """Whether the caller asked for an early answer to a person's message."""
+    return (
+        0 < len(headers.get(ANSWER_EARLY_HEADER, "")) <= 128
+        and body.type == "message"
+        and body.data.get("role") == "user"
+    )
+
+
+async def _record_undelivered_message(
+    session_id: str,
+    body: SessionEventInput,
+    conversation_store: ConversationStore,
+    *,
+    handed_over: bool,
+    created_by: str | None,
+) -> None:
+    """Leave a message whose sender is gone in the session, with why it isn't being answered.
+
+    Once *handed_over*, the session may have it after all, so its text is never added again. A
+    session at work keeps its status: the failure is this message's, not its own.
+    """
+    saved = await asyncio.to_thread(
+        conversation_store.get_item, session_id, str(body.data["stable_id"])
+    )
+    if handed_over:
+        reason = (
+            "The connection to the session failed while a message was being delivered. "
+            "It may not have arrived: send it again only if the session doesn't answer it."
+        )
+    else:
+        reason = (
+            "This message was not delivered: the session could not be started, or the server "
+            "was stopped. Send it again."
+        )
+        if saved is None:
+            item = _build_new_item(
+                body, generate_task_id(), created_by=created_by, adopt_stable_id=True
+            )
+            [saved] = await asyncio.to_thread(conversation_store.append, session_id, [item])
+            _publish_input_consumed(session_id, saved)
+    shown = reason
+    if saved is None:
+        text = _extract_user_text_for_routing(body)
+        shown = f"{reason}\n\nThe message: {text[:200]}{'…' if len(text) > 200 else ''}"
+    error = ErrorData(source="execution", code="message_not_delivered", message=shown)
+    persisted = await _relay_persist_error_once(
+        conversation_store,
+        session_id,
+        NewConversationItem(
+            type="error",
+            response_id=saved.response_id if saved is not None else generate_task_id(),
+            data=error,
+        ),
+    )
+    if persisted == "persisted":
+        _publish_error_event(session_id, error)
+    if _session_status_cache.get(session_id) not in ("running", "waiting"):
+        # The status is logged, so it carries the reason without the person's text.
+        _publish_status(
+            session_id,
+            "failed",
+            ErrorDetail(code=error.code, message=reason),
+            failure_origin="message_not_delivered",
+        )
 
 
 def _host_offline_hold_message() -> str:
@@ -1690,6 +1769,10 @@ def register_events_routes(
                         )
                     acks.extend({"queued": False, "item_id": item_id} for item_id in item_ids)
                 return acks
+            if _answers_early(request.headers, body):
+                return await _post_message_answered_early(
+                    request, session_id, body, http_status=http_status
+                )
             return await _post_event_impl(
                 request,
                 session_id,
@@ -1699,6 +1782,44 @@ def register_events_routes(
                 manager_alias=manager_alias,
                 http_status=http_status,
             )
+
+    async def _post_message_answered_early(
+        request: Request,
+        session_id: str,
+        body: SessionEventInput,
+        *,
+        http_status: int | None,
+    ) -> dict[str, bool | str]:
+        """Submit a message, answering before its session is awake (see ``ANSWER_EARLY_HEADER``)."""
+        # Names the message, so a late failure can tell whether it was saved.
+        body.data.setdefault("stable_id", uuid.uuid4().hex)
+
+        async def deliver(
+            early: early_delivery.EarlyDelivery, in_flight: contextlib.ExitStack
+        ) -> dict[str, bool | str]:
+            return await _post_event_impl(
+                request,
+                session_id,
+                body,
+                in_flight=in_flight,
+                scope_checked=True,
+                http_status=http_status,
+                early=early,
+            )
+
+        async def record_failure(early: early_delivery.EarlyDelivery) -> None:
+            await _record_undelivered_message(
+                session_id,
+                body,
+                conversation_store,
+                handed_over=early.handed_over,
+                created_by=_attribution_user(_get_user_id(request, auth_provider)),
+            )
+
+        name = request.headers[ANSWER_EARLY_HEADER]
+        return await early_delivery.deliver_with_early_answer(
+            session_id, deliver, record_failure, name=None if name.lower() == "on" else name
+        )
 
     router.include_router(event_router)
 
@@ -1919,6 +2040,7 @@ def register_events_routes(
         require_confirmed_stop: bool = False,
         interrupt_target: Conversation | None = None,
         before_stop: Callable[[], Awaitable[None]] | None = None,
+        early: early_delivery.EarlyDelivery | None = None,
         activity: ActivityLog,
     ) -> dict[str, bool | str]:
         """
@@ -2009,6 +2131,8 @@ def register_events_routes(
         :param in_flight: When given, the session is marked as having a
             dispatch in flight once the caller is authorized, for the rest
             of the request.
+        :param early: The delivery whose sender may be answered before it ends,
+            told how far it has come.
         :returns: ``{"queued": True, "item_id": "..."}`` for
             item-typed events, where ``item_id`` is the persisted
             conversation item id also emitted by
@@ -2018,6 +2142,9 @@ def register_events_routes(
         """
         # A report must not land on a replica that hands the session off before it is written.
         handoffs_at_request = handoff_count(session_id)
+        deliveries_ahead = (
+            early.ahead if early is not None else early_delivery.deliveries_under_way(session_id)
+        )
         start_fire_stage("owner_authorization", session_id=session_id)
         internal_interrupt = body.type == _INTERRUPT_TYPE and isinstance(
             request, StartupInputContext
@@ -4597,6 +4724,8 @@ def register_events_routes(
         dispatch_conv = conv if runner_client is not None else None
         if runner_client is None:
             await refuse_forwarding_unavailable()
+        elif early is not None:
+            early.accepted.set()
         # Managed-launch rendezvous: a ``host_type="managed"`` create
         # returns before the sandbox exists, so the first message (the
         # Web UI auto-sends the composer prompt right after navigate)
@@ -4696,15 +4825,18 @@ def register_events_routes(
                     if exc.code == ErrorCode.HARNESS_NOT_CONFIGURED
                     else _WORKSPACE_MISSING_ERROR_CODE
                 )
-                item_id = await _persist_host_launch_failure_turn(
-                    session_id,
-                    conv,
-                    body,
-                    conversation_store,
-                    str(exc),
-                    runner_router,
-                    created_by=created_by,
-                    host_error_code=refusal_code,
+                item_id = await early_delivery.settle(
+                    early,
+                    _persist_host_launch_failure_turn(
+                        session_id,
+                        conv,
+                        body,
+                        conversation_store,
+                        str(exc),
+                        runner_router,
+                        created_by=created_by,
+                        host_error_code=refusal_code,
+                    ),
                 )
                 activity.attributes["outcome"] = "persisted_as_failure"
                 return _rejected_reply(item_id, str(exc))
@@ -4747,6 +4879,8 @@ def register_events_routes(
             _grace_host_conn = (
                 _grace_host_reg.get(conv.host_id) if _grace_host_reg is not None else None
             )
+            if early is not None and _grace_host_conn is not None:
+                early.accepted.set()
             # A just-created host session already has a runner_id before
             # the runner's tunnel is registered. The Web UI can post the
             # first message during that gap; wait briefly for the pinned
@@ -4893,15 +5027,18 @@ def register_events_routes(
                         # refusal. Consume the message and record the actionable
                         # reason instead of waiting into a generic unavailable
                         # response. The binding stays for a later retry.
-                        item_id = await _persist_host_launch_failure_turn(
-                            session_id,
-                            conv,
-                            body,
-                            conversation_store,
-                            host_error,
-                            runner_router,
-                            created_by=created_by,
-                            host_error_code=host_error_code,
+                        item_id = await early_delivery.settle(
+                            early,
+                            _persist_host_launch_failure_turn(
+                                session_id,
+                                conv,
+                                body,
+                                conversation_store,
+                                host_error,
+                                runner_router,
+                                created_by=created_by,
+                                host_error_code=host_error_code,
+                            ),
                         )
                         activity.attributes["outcome"] = "persisted_as_failure"
                         return _rejected_reply(
@@ -5085,14 +5222,17 @@ def register_events_routes(
                     code="runner_failed_to_start",
                     message=failure_message,
                 )
-                item_id = await _persist_native_terminal_failure(
-                    session_id,
-                    conv,
-                    body,
-                    conversation_store,
-                    offline_error,
-                    runner_router,
-                    created_by=created_by,
+                item_id = await early_delivery.settle(
+                    early,
+                    _persist_native_terminal_failure(
+                        session_id,
+                        conv,
+                        body,
+                        conversation_store,
+                        offline_error,
+                        runner_router,
+                        created_by=created_by,
+                    ),
                 )
                 activity.attributes["outcome"] = "persisted_as_failure"
                 return _rejected_reply(item_id, offline_error.message)
@@ -5203,6 +5343,9 @@ def register_events_routes(
                 "No runner bound for session",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             )
+        if deliveries_ahead and body.type in ("message", _SLASH_COMMAND_TYPE):
+            # Sent before this one and already answered: it goes first.
+            await asyncio.wait(deliveries_ahead)
         if dispatch_conv is None:
             dispatch_conv = await asyncio.to_thread(
                 conversation_store.get_conversation, session_id
@@ -5471,6 +5614,8 @@ def register_events_routes(
             from omnigent.server.child_questions import require_child_question_wake
 
             require_child_question_wake(session_id, body.question_wake)
+        if early is not None:
+            early.handed_over = True
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,

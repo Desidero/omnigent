@@ -1150,6 +1150,16 @@ of acknowledgements in the corresponding order. Batch processing is not
 atomic: if a later event fails, earlier events may already have completed.
 Retrying source-keyed `external_conversation_item` events is idempotent.
 
+A message to a session whose runner has stopped is answered once the runner is
+back and has the message, which can take many seconds. With
+`x-omnigent-answer-early: on` the server answers `{"queued": true, "waking": true}`
+after at most a second once every check has passed, then wakes the session and
+delivers the message. A space sends its action's ID instead of `on`, so the action
+shows as queued until the session has it. Refusals, such as an offline host or an input policy, are
+answered as without the header. A later failure is recorded in that session.
+The header applies to a single user message, for a session whose runner or host
+is connected; one in a sandbox that is asleep is still answered once it is back.
+
 Request body matches `SessionEventInput`:
 
   type (string, required)

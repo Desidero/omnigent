@@ -428,16 +428,21 @@ async function deliverMessage(
   {
     refuseWhenOffline = false,
     refuseWhenNotStarted = refuseWhenOffline,
+    actionId = "on",
   }: {
     /** For a caller with somewhere else to send it: refused at once while its host is offline. */
     refuseWhenOffline?: boolean;
     /** Refused when its host can't start it: nothing runs there, it only shows the failure. */
     refuseWhenNotStarted?: boolean;
+    /** The action it brings. */
+    actionId?: string;
   } = {},
 ): Promise<void> {
-  const result = await (refuseWhenOffline
-    ? sendUserMessage(sessionId, message, undefined, { holdWhenHostOffline: true })
-    : sendUserMessage(sessionId, message));
+  // The server wakes a sleeping session itself: the page isn't kept waiting, and may be closed.
+  const result = await sendUserMessage(sessionId, message, undefined, {
+    answerEarly: actionId,
+    ...(refuseWhenOffline && { holdWhenHostOffline: true }),
+  });
   if (refuseWhenNotStarted && result?.rejected) {
     throw new DeliveryFailed("UNAVAILABLE", "That session couldn't be started.", true);
   }
@@ -451,7 +456,7 @@ async function deliverAction(
   message: string,
   actionId?: string,
 ): Promise<void> {
-  await deliverMessage(sessionId, message);
+  await deliverMessage(sessionId, message, { actionId });
   if (actionId) {
     // The message reached the session, so it isn't sent again; a record that still fails is
     // kept and tried again instead.
@@ -1152,7 +1157,7 @@ async function dispatchEach(
       }
     });
     try {
-      await deliverMessage(to, messageOf(entry), options);
+      await deliverMessage(to, messageOf(entry), { ...options, actionId: entry.id });
     } catch (error) {
       if (deliveryError("That session", error).notSent) noneHasIt();
       throw error;

@@ -55,9 +55,7 @@ const requestSpaceCreateSessionMenu = vi.fn((_review?: unknown) => {});
 vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionsApiModule>()),
   sendUserMessage: (sessionId: string, text: string, _model?: unknown, options?: unknown) =>
-    options === undefined
-      ? sendUserMessage(sessionId, text)
-      : sendUserMessage(sessionId, text, options),
+    sendUserMessage(sessionId, text, options),
 }));
 vi.mock("@/lib/spaceComposerQuotes", () => ({
   queueSpaceComposerQuote: (...args: [string, string, string, string?]) =>
@@ -1200,6 +1198,7 @@ describe("space session", () => {
     expect(sendUserMessage).toHaveBeenCalledWith(
       "s_1",
       'Space action\n{"action_id":"act1","version":"v1","action":"run_card","params":{"cardId":"c1"}}',
+      { answerEarly: "act1" },
     );
     // The session works without the viewer leaving the space.
     expect(navigate).not.toHaveBeenCalled();
@@ -1711,6 +1710,7 @@ describe("space session", () => {
       );
       expect(ledger[1]).toMatchObject({ takenBy: "space_session", delivered: "s_main" });
       expect(sendUserMessage.mock.calls.find(([to]) => to === "s_two")?.[2]).toEqual({
+        answerEarly: "act-2",
         holdWhenHostOffline: true,
       });
 
@@ -2162,6 +2162,7 @@ describe("space session", () => {
         expect(sendUserMessage).toHaveBeenCalledWith(
           sessionId,
           expect.stringContaining("Space action"),
+          { answerEarly: "act1" },
         );
         expect(await (await delivered).json()).toEqual({ session_id: sessionId });
         expect(navigate).not.toHaveBeenCalled();
@@ -2379,7 +2380,11 @@ describe("space session", () => {
     await quoteInSpaceSession(EDITOR, "reply", "Fix login", navigate, "s_rail");
 
     expect(receipt).toEqual({ actionId: "act1", delivery: "sent" });
-    expect(sendUserMessage).toHaveBeenCalledWith("s_rail", expect.stringContaining("Space action"));
+    expect(sendUserMessage).toHaveBeenCalledWith(
+      "s_rail",
+      expect.stringContaining("Space action"),
+      { answerEarly: "act1" },
+    );
     expect(await (await delivered).json()).toEqual({ session_id: "s_rail" });
     expect(queueSpaceComposerQuote).toHaveBeenCalledWith("s_rail", "reply", "Fix login");
     // The session is already on screen beside the space.
@@ -2411,6 +2416,7 @@ describe("space session", () => {
     expect(sendUserMessage).toHaveBeenCalledWith(
       "s_actions",
       expect.stringContaining("Space action"),
+      { answerEarly: "act1" },
     );
     expect(await (await delivered).json()).toEqual({ session_id: "s_actions" });
     // The viewer stays on the session they are reading.

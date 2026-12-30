@@ -11730,13 +11730,15 @@ async def _forward_event_to_runner(
         # persisted (invariant I1), and a trailing user item is what
         # ``create_session`` replays as a recovery turn when the runner
         # reconnects, so this really is a queued message rather than a failure.
-        # Keep publishing ``idle`` so the composer is released for a retry.
+        # Keep publishing ``idle`` so the composer is released for a retry, unless
+        # the session is at work: a turn of its own, or this message after all.
         _logger.exception(
             "Forward to runner failed for session=%s",
             session_id,
             extra={"session_id": session_id},
         )
-        _publish_status(session_id, "idle")
+        if _session_status_cache.get(session_id) not in ("running", "waiting"):
+            _publish_status(session_id, "idle")
         raise OmnigentError(
             "Runner is unreachable; message was persisted but could not be delivered. "
             "The runner may be restarting — retry or spawn a new session.",
