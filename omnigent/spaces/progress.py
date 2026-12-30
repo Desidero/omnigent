@@ -84,6 +84,8 @@ class SessionState:
     background_work: bool
     pending_inputs: int
     error_code: str | None
+    # Actions sent to it that it shows no sign of yet: its runner may still be starting.
+    unstarted: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -195,6 +197,7 @@ def derive_progress(
     earlier_open: bool,
     next_delivered_at: int | None,
     now: int,
+    unstarted: bool = False,
 ) -> ActionProgress:
     """The status of one ledger entry from its delivery and its sessions' recorded state.
 
@@ -223,6 +226,9 @@ def derive_progress(
         if earlier_open:
             return ActionProgress("queued", None, tuple(ids))
         return ActionProgress("running", None, tuple(ids))
+    # Until the session shows that it has the message, its state is from before this action.
+    if unstarted and now - delivery.delivered_at < RUNNER_START_GRACE_S:
+        return ActionProgress("queued", None, tuple(ids))
     # A session that failed at or after the delivery failed on this action, even in the same
     # second: posting the message marks a session working, so an older failure would not
     # still show. That is known, so it counts before any sessions that weren't read; other
@@ -314,7 +320,8 @@ def derive_ledger_progress(
             by_session.setdefault(delivery.session_id, []).append(
                 (delivery.delivered_at, record_id, value, delivery)
             )
-    for delivered in by_session.values():
+    for session_id, delivered in by_session.items():
+        space = sessions.get(session_id)
         # Delivery order: the time, then the viewer's delivery count within the same second.
         delivered.sort(key=lambda item: (item[0], item[3].sequence, item[1]))
         earlier_open = False
@@ -337,6 +344,7 @@ def derive_ledger_progress(
                 earlier_open=earlier_open,
                 next_delivered_at=next_at,
                 now=clock,
+                unstarted=space is not None and record_id in space.unstarted,
             )
             result[record_id] = progress
             earlier_open = earlier_open or progress.status in OPEN_STATUSES
@@ -449,6 +457,8 @@ class SessionStateReader:
         return self._can_take_actions is None or self._can_take_actions(session_id)
 
     def read(self, session_ids: Iterable[str]) -> SessionStates:
+        from omnigent.runtime import pending_inputs
+        from omnigent.server.early_delivery import unstarted_names
         from omnigent.server.routes._sessions.helpers import (
             _last_task_error_from_labels,
             _session_status_from_cache,
@@ -559,5 +569,8 @@ class SessionStateReader:
                 background_work=conversation.background_work_running is True,
                 pending_inputs=int(conversation.pending_elicitation_count or 0),
                 error_code=error.get("code") if error else None,
+                unstarted=unstarted_names(
+                    conversation.id, pending_inputs.pending_ids(conversation.id)
+                ),
             )
         return states

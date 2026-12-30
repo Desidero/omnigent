@@ -2276,6 +2276,9 @@ export const SIGN_IN_EXPIRED_CODE = "sign_in_expired";
  */
 const HOST_OFFLINE_HOLD_HEADER = "x-omnigent-hold-when-host-offline";
 
+/** Asks the server to answer before the session is awake; it then delivers the message itself. */
+const ANSWER_EARLY_HEADER = "x-omnigent-answer-early";
+
 /**
  * Submit a single event to a session. Validated server-side per the
  * `type` discriminator (`message`, `function_call_output`,
@@ -2288,6 +2291,11 @@ export async function postEvent(
   event: SessionEventInput,
   opts?: {
     holdWhenHostOffline?: boolean;
+    /**
+     * Not kept waiting while the server wakes the session and delivers the message: `"on"`, or
+     * the id of the space action it brings, which then shows as queued until it is there.
+     */
+    answerEarly?: string;
     /** Off where the caller resends a rate-limited event itself. */
     retryRateLimited?: boolean;
     /** Stops the request, including a rate-limit resend still waiting. */
@@ -2302,6 +2310,7 @@ export async function postEvent(
       "Content-Type": "application/json",
       ...backgroundSessionTitlesRequestHeaders(),
       ...(opts?.holdWhenHostOffline ? { [HOST_OFFLINE_HOLD_HEADER]: "on" } : {}),
+      ...(opts?.answerEarly ? { [ANSWER_EARLY_HEADER]: opts.answerEarly } : {}),
     },
     body: JSON.stringify(event),
   });

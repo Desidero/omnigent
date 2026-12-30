@@ -596,6 +596,59 @@ def test_progress_rules_without_the_store():
     )
 
 
+def _woken(status: str, *unstarted: str) -> SessionState:
+    """A session whose runner is starting, so it still shows *status* from before."""
+    return SessionState(
+        "s_space",
+        NOW - 600,
+        NOW + 5,
+        None,
+        "s_space",
+        status,
+        runner_online=False,
+        background_work=False,
+        pending_inputs=0,
+        error_code=None,
+        unstarted=frozenset(unstarted),
+    )
+
+
+@pytest.mark.parametrize("status", ["idle", "failed"])
+def test_an_action_for_a_starting_session_is_queued(status: str):
+    """Its status and activity are from before the message."""
+
+    def progress(space: SessionState, after_s: int) -> str:
+        entries = [("a1", {"state": "queued"}, Delivery("s_space", NOW))]
+        sessions = {"s_space": space}
+        return derive_ledger_progress(entries, sessions=sessions, now=NOW + after_s)["a1"].status
+
+    grace = progress_module.RUNNER_START_GRACE_S
+    assert progress(_woken(status, "a1"), 300) == "queued"
+    assert progress(_woken(status), 300) != "queued"
+    assert progress(_woken(status, "a1"), grace) != "queued"
+
+
+@pytest.mark.parametrize(
+    ("unstarted", "expected"),
+    [
+        (("a1", "a2"), ("queued", "queued")),
+        (("a2",), ("interrupted", "queued")),
+        # Recorded in the other order than they were sent.
+        (("a1",), ("queued", "interrupted")),
+    ],
+)
+def test_only_actions_still_on_their_way_wait_for_the_session_to_start(
+    unstarted: tuple[str, ...], expected: tuple[str, str]
+):
+    entries = [
+        ("a1", {"state": "queued"}, Delivery("s_space", NOW)),
+        ("a2", {"state": "queued"}, Delivery("s_space", NOW + 2)),
+    ]
+    space = _woken("failed", *unstarted)
+    progress = derive_ledger_progress(entries, sessions={"s_space": space}, now=NOW + 65)
+    assert (progress["a1"].status, progress["a2"].status) == expected
+
+
 def test_a_deleted_or_archived_space_session_is_no_longer_the_space_session(
     spaces: Fixture, clock: dict
 ) -> None:

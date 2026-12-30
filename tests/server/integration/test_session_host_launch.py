@@ -2609,6 +2609,234 @@ async def test_server_written_turn_relaunches_an_idle_sessions_runner_on_its_hos
                 await comm.wait(timeout=budget(5.0))
 
 
+def _post_answered_early(
+    client: httpx.AsyncClient, session_id: str, text: str, **headers: str
+) -> asyncio.Task[httpx.Response]:
+    return asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{session_id}/events",
+            headers={"x-omnigent-answer-early": text.removeprefix("message "), **headers},
+            json={
+                "type": "message",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+            },
+        )
+    )
+
+
+async def test_message_answered_early_is_delivered_once_and_before_later_ones(
+    client: httpx.AsyncClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The caller isn't kept waiting for the wake-up, and a later message can't overtake it."""
+    from omnigent.runtime import set_runner_client
+    from omnigent.server import early_delivery
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions.orchestration import _session_is_starting
+    from omnigent.server.routes.sessions import routes_events
+
+    monkeypatch.setattr(early_delivery, "ANSWER_AFTER_S", 0.0)
+    monkeypatch.setattr(sessions_module, "_ensure_runner_relay_ready", AsyncMock())
+    comm = await _connect_host(app)
+    session_id = (await _inline_launch_session(client, comm))["id"]
+    await _stop_host_session(client, comm, session_id)
+    set_runner_client(None)
+    first_wakes, forwarded = asyncio.Event(), []
+    waits = 0
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            forwarded.append(request.content.decode())
+            return httpx.Response(202, json={})
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(accept), base_url="http://runner"
+    ) as runner:
+
+        async def wake(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+            # Only the first message waits, so the second reaches a runner before it.
+            nonlocal waits
+            waits += 1
+            if waits == 1:
+                await first_wakes.wait()
+            return runner
+
+        monkeypatch.setattr(routes_events, "_wait_for_host_bound_runner_client", wake)
+        answer = await asyncio.wait_for(
+            _post_answered_early(client, session_id, "message one"), timeout=budget(5.0)
+        )
+        assert (answer.status_code, answer.json()) == (202, {"queued": True, "waking": True})
+        assert _session_is_starting(session_id)
+        # Two at the same moment, then one typed in the chat.
+        both = [_post_answered_early(client, session_id, f"message {n}") for n in ("two", "three")]
+        for sent in both:
+            assert (await asyncio.wait_for(sent, timeout=budget(5.0))).json()["waking"] is True
+        later = asyncio.create_task(_post_hello(client, session_id))
+        try:
+            await asyncio.sleep(0.2)
+            assert waits == 4 and not later.done() and forwarded == []
+            assert early_delivery.unstarted_names(session_id, ()) == {"one", "two", "three"}
+        finally:
+            first_wakes.set()
+        assert (await asyncio.wait_for(later, timeout=budget(5.0))).status_code == 202
+
+    assert len(forwarded) == 4
+    for text, body in zip(
+        ("message one", "message two", "message three"), forwarded, strict=False
+    ):
+        assert text in body
+    assert not early_delivery.deliveries_under_way(session_id)
+
+
+@pytest.mark.parametrize("ending", ["never_starts", "server_stops", "stops_while_working"])
+async def test_message_answered_early_that_is_not_delivered_shows_as_failed(
+    client: httpx.AsyncClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    """Nobody hears the error any more, so the session keeps the message and says it failed."""
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.runtime import set_runner_client
+    from omnigent.server import early_delivery
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes.sessions import routes_events
+
+    monkeypatch.setattr(early_delivery, "ANSWER_AFTER_S", 0.0)
+    comm = await _connect_host(app)
+    session_id = (await _inline_launch_session(client, comm))["id"]
+    await _stop_host_session(client, comm, session_id)
+    set_runner_client(None)
+    answered = asyncio.Event()
+
+    async def wake(*_args: Any, **_kwargs: Any) -> None:
+        await answered.wait()
+        if ending == "never_starts":
+            raise OmnigentError("private runner log", code=ErrorCode.RUNNER_UNAVAILABLE)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(routes_events, "_wait_for_host_bound_runner_client", wake)
+    answer = await asyncio.wait_for(
+        _post_answered_early(client, session_id, "message one"), timeout=budget(5.0)
+    )
+    assert answer.json() == {"queued": True, "waking": True}
+    answered.set()
+    working = ending == "stops_while_working"
+    if working:
+        monkeypatch.setitem(sessions_module._session_status_cache, session_id, "running")
+    await early_delivery.finish_early_deliveries(5.0 if ending == "never_starts" else 0.1)
+
+    items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+    shown = [item for item in items if item["type"] in {"message", "error"}]
+    assert sorted(item["type"] for item in shown) == ["error", "message"], items
+    assert "message one" in str(shown) and "private runner log" not in str(shown)
+    status = sessions_module._session_status_cache.get(session_id)
+    assert status == ("running" if working else "failed")
+    assert not early_delivery.deliveries_under_way(session_id)
+
+
+@pytest.mark.parametrize(
+    ("native", "working"), [(False, False), (False, True), (True, False), (True, True)]
+)
+async def test_message_answered_early_whose_hand_over_broke_is_not_written_twice(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    native: bool,
+    working: bool,
+) -> None:
+    """It may have arrived: a native session's own transcript would then show it again."""
+    from omnigent.runtime import set_runner_client
+    from omnigent.server import early_delivery
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes.sessions import routes_events
+
+    monkeypatch.setattr(early_delivery, "ANSWER_AFTER_S", 0.0)
+    monkeypatch.setattr(sessions_module, "_ensure_runner_relay_ready", AsyncMock())
+    comm = await _connect_host(app)
+    session_id = (await _inline_launch_session(client, comm))["id"]
+    await _stop_host_session(client, comm, session_id)
+    if native:
+        SqlAlchemyConversationStore(db_uri).set_labels(
+            session_id, {"omnigent.wrapper": "claude-code-native-ui"}
+        )
+    set_runner_client(None)
+    answered, forwards = asyncio.Event(), []
+
+    def lose_the_reply(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            forwards.append(request)
+            if working:
+                sessions_module._session_status_cache[session_id] = "running"
+            raise httpx.ReadError("connection lost", request=request)
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lose_the_reply), base_url="http://runner"
+    ) as runner:
+
+        async def wake(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+            await answered.wait()
+            return runner
+
+        monkeypatch.setattr(routes_events, "_wait_for_host_bound_runner_client", wake)
+        answer = await asyncio.wait_for(
+            _post_answered_early(client, session_id, "message one"), timeout=budget(5.0)
+        )
+        assert answer.json() == {"queued": True, "waking": True}
+        answered.set()
+        await early_delivery.finish_early_deliveries(5.0)
+
+    assert forwards
+    items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+    assert len([item for item in items if item["type"] == "message"]) == (0 if native else 1), (
+        items
+    )
+    [error] = [item for item in items if item["type"] == "error"]
+    assert "may not have arrived" in error["message"]
+    assert ("message one" in error["message"]) is native
+    status = sessions_module._session_status_cache.get(session_id)
+    assert status == ("running" if working else "failed")
+    assert "message one" not in caplog.text
+    assert not any("message one" in str(record.__dict__) for record in caplog.records)
+
+
+@pytest.mark.parametrize("refusal", ["host_offline", "policy"])
+async def test_message_asking_for_an_early_answer_still_hears_a_refusal(
+    client: httpx.AsyncClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch, refusal: str
+) -> None:
+    from omnigent.runtime import set_runner_client
+    from omnigent.server import early_delivery
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes.sessions import routes_events
+
+    monkeypatch.setattr(early_delivery, "ANSWER_AFTER_S", 0.0)
+    monkeypatch.setattr(sessions_module, "_HOST_RECONNECT_GRACE_S", 0.05)
+    if refusal == "host_offline":
+        session_id = await _offline_native_host_session(client, app)
+    else:
+        comm = await _connect_host(app)
+        session_id = (await _inline_launch_session(client, comm))["id"]
+        await _stop_host_session(client, comm, session_id)
+        monkeypatch.setattr(
+            routes_events,
+            "_evaluate_input_policy",
+            AsyncMock(return_value={"verdict": "deny", "reason": "not here"}),
+        )
+    set_runner_client(None)
+    answer = await asyncio.wait_for(
+        _post_answered_early(
+            client, session_id, "message one", **{"x-omnigent-hold-when-host-offline": "on"}
+        ),
+        timeout=budget(5.0),
+    )
+    if refusal == "host_offline":
+        assert answer.json()["error"]["code"] == "host_offline"
+        items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+        assert not [item for item in items if item["type"] in {"message", "error"}]
+    else:
+        assert answer.json() == {"queued": False, "denied": True, "reason": "not here"}
+
+
 @pytest.mark.parametrize("wrapper", ["claude-code-native-ui", "codex-native-ui"])
 @pytest.mark.parametrize("liveness_source", ["missing", "local", "sibling"])
 async def test_message_relaunch_classifies_replacement_runner_liveness(

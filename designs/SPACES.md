@@ -362,6 +362,15 @@ Each request has one ledger entry, named by the page's key and never joined to a
 session in its place. The space session gets what isn't allowed, or what its session refused (gone,
 its host offline or unable to start it), by an explicit hand-over, with why in `target_reason`.
 
+A session that has stopped takes seconds to start, so the web app doesn't wait for it: it posts the
+message with `x-omnigent-answer-early: <action ID>`. Once every check has passed and only waking the session
+and delivering are left, the server answers after at most a second and finishes by itself, also when
+the page is closed. Until the session takes the message the action shows as `queued`, and messages
+sent to that session later wait for it. If the start then fails, or the server is stopped first,
+the session already has the action, so nothing is handed over: that chat shows the message with an
+error and the action turns `interrupted`. A server that crashes in those seconds loses the message;
+the action then turns `interrupted` as one that never started.
+
 Before a message leaves, the web app tells the server which session it goes to and names the try
 (`/actions/{id}/sending`). That is kept in the ledger entry beside `taken_by`, so both last as long
 as the entry, and each change is made at the version that was read: a send and a hand-over at the

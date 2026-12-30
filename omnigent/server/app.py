@@ -3886,6 +3886,9 @@ def create_app(
             await cancel_managed_launch_tasks(
                 drain_s=sandbox_config.shutdown_drain_s if sandbox_config is not None else 0.0
             )
+            from omnigent.server.early_delivery import finish_early_deliveries
+
+            await finish_early_deliveries()
             if startup_inputs is not None:
                 await startup_inputs.shutdown()
             if factory_inputs is not None and factory_inputs is not startup_inputs:
