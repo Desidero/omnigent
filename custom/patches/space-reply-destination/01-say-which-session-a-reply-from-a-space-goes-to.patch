@@ -1,0 +1,518 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Wed, 30 Dec 2026 14:42:18 +0000
+Subject: [PATCH] feat(spaces): say which session a reply from a space goes to
+
+The box over a full screen space covers its session, so nothing told where the message went. It now
+names the session, and a toast after a send that goes there names it again with a button that shows
+it. A send answers whether it does: a Codex side chat or a message held for a folder doesn't.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ feature-map/sessions.md                       |  5 +-
+ web/src/lib/spaceComposerDock.test.ts         |  8 ++-
+ web/src/lib/spaceComposerDock.ts              | 12 ++++
+ web/src/lib/spaceSentToast.test.tsx           | 30 ++++++++++
+ web/src/lib/spaceSentToast.ts                 | 22 +++++++
+ web/src/pages/ChatPage.tsx                    | 51 ++++++++++------
+ web/src/pages/ChatPage.warmSwitch.test.tsx    | 60 ++++++++++++++++++-
+ .../spaces/host/SpaceComposerPopover.test.tsx | 20 +++++++
+ web/src/spaces/host/SpaceComposerPopover.tsx  |  7 +++
+ web/src/spaces/host/SpaceFrame.test.tsx       |  3 +
+ 10 files changed, 194 insertions(+), 24 deletions(-)
+ create mode 100644 web/src/lib/spaceSentToast.test.tsx
+ create mode 100644 web/src/lib/spaceSentToast.ts
+
+diff --git a/feature-map/sessions.md b/feature-map/sessions.md
+index 48968419dfc845de6d3595bb7428efef62ed96fd..53ae2e2416f0ddd19abec764a85ad687d8f434b6 100644
+--- a/feature-map/sessions.md
++++ b/feature-map/sessions.md
+@@ -920,7 +920,10 @@ the header menu), and each place is a separate entry point.
+   view) shows its full-screen view without recording a choice. A space action that needs a session
+   keeps the space full screen: it goes to the linked session, or opens the
+   **Create session** menu over a dimmed page, and the session created there is
+-  linked to the space and gets the action. On a phone, the session header's menu
++  linked to the space and gets the action. The box that **Reply** opens over a
++  full-screen space names the session the message goes to. After a send that goes
++  there, or into its queue, a toast names it again, with **Open session**. On a
++  phone, the session header's menu
+   lists each linked space by name; choosing one opens it in a drawer over the
+   session, and **Close** shows the session again. New spaces start on the
+   Spaces page's **New** button (also at `/space/new`): describe one, choose the
+diff --git a/web/src/lib/spaceComposerDock.test.ts b/web/src/lib/spaceComposerDock.test.ts
+index 811584d78d953a252c2540ab517c16ee22d57e26..952e982f07133e1388d44aae789ba0cf99b17167 100644
+--- a/web/src/lib/spaceComposerDock.test.ts
++++ b/web/src/lib/spaceComposerDock.test.ts
+@@ -153,14 +153,18 @@ describe("the composer dock", () => {
+   it("closes after a send or a skill sent from it, passing the arguments and result through", () => {
+     openSpaceComposerDock("conv_a", "g1", null);
+     const send = vi.fn();
+-    thenCloseSpaceComposerDock(send)("Make it bars", undefined);
++    const sent = vi.fn();
++    thenCloseSpaceComposerDock(send, sent)("Make it bars", undefined);
++    expect(sent).toHaveBeenCalledOnce();
+     expect(send).toHaveBeenCalledExactlyOnceWith("Make it bars", undefined);
+     expect(useSpaceComposerDock.getState().open).toBe(false);
+ 
+     openSpaceComposerDock("conv_a", "g1", null);
+     const skill = vi.fn((_name: string, _args: string) => false);
+-    expect(thenCloseSpaceComposerDock(skill)("review", "the chart")).toBe(false);
++    expect(thenCloseSpaceComposerDock(skill, sent)("review", "the chart")).toBe(false);
+     expect(skill).toHaveBeenCalledExactlyOnceWith("review", "the chart");
++    // A refused skill wasn't sent.
++    expect(sent).toHaveBeenCalledOnce();
+     expect(useSpaceComposerDock.getState().open).toBe(false);
+   });
+ 
+diff --git a/web/src/lib/spaceComposerDock.ts b/web/src/lib/spaceComposerDock.ts
+index e7ba1a15a572887c0e87e116e88e2ad48b9f1610..40bec96915b87aaf6dc29bf32cf1f99dada185a9 100644
+--- a/web/src/lib/spaceComposerDock.ts
++++ b/web/src/lib/spaceComposerDock.ts
+@@ -17,6 +17,8 @@ interface SpaceComposerDockState {
+   /** The session whose composer shows over its full screen space, and that space. */
+   sessionId: string | null;
+   spaceId: string | null;
++  /** The session's title as the open popover shows it, for saying where a message went. */
++  sessionTitle: string | null;
+   open: boolean;
+   /** The selection it last opened by; null opens it at the bottom of the space. */
+   anchor: SpaceSelectionRect | null;
+@@ -29,6 +31,7 @@ interface SpaceComposerDockState {
+ export const useSpaceComposerDock = create<SpaceComposerDockState>(() => ({
+   sessionId: null,
+   spaceId: null,
++  sessionTitle: null,
+   open: false,
+   anchor: null,
+   moved: null,
+@@ -63,6 +66,11 @@ export function moveSpaceComposerDock(position: { left: number; top: number } |
+   useSpaceComposerDock.setState({ moved: position });
+ }
+ 
++export function setSpaceComposerDockTitle(sessionTitle: string | null): void {
++  if (useSpaceComposerDock.getState().sessionTitle !== sessionTitle)
++    useSpaceComposerDock.setState({ sessionTitle });
++}
++
+ /** Closes it; the composer goes back to the session page, keeping its draft. */
+ export function closeSpaceComposerDock(): void {
+   if (useSpaceComposerDock.getState().open) useSpaceComposerDock.setState({ open: false });
+@@ -71,13 +79,16 @@ export function closeSpaceComposerDock(): void {
+ /**
+  * `handler` (a send, or a skill sent as a slash command) followed by closing the dock: sending from
+  * the popover closes it. The composer stays mounted, so its cleared draft goes back with it.
++ * `onSent` runs after it, unless the handler answers false: then nothing goes to the session.
+  */
+ export function thenCloseSpaceComposerDock<Args extends unknown[], Result>(
+   handler: (...args: Args) => Result,
++  onSent?: () => void,
+ ): (...args: Args) => Result {
+   return (...args) => {
+     const result = handler(...args);
+     closeSpaceComposerDock();
++    if (result !== false) onSent?.();
+     return result;
+   };
+ }
+@@ -87,6 +98,7 @@ export function resetSpaceComposerDock(): void {
+   useSpaceComposerDock.setState({
+     sessionId: null,
+     spaceId: null,
++    sessionTitle: null,
+     open: false,
+     anchor: null,
+     moved: null,
+diff --git a/web/src/lib/spaceSentToast.test.tsx b/web/src/lib/spaceSentToast.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc2e9cb0fae2bae4b03c1dab7b9dde6a8b4854fa
+--- /dev/null
++++ b/web/src/lib/spaceSentToast.test.tsx
+@@ -0,0 +1,30 @@
++import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { Toaster } from "sonner";
++import { afterEach, expect, it } from "vitest";
++import { resetSpaceComposerDock, setSpaceComposerDockTitle } from "./spaceComposerDock";
++import { resetSpaceRailRequests, useSpaceRailRequest } from "./spaceRailTabs";
++import { dismissSentFromSpace, toastSentFromSpace } from "./spaceSentToast";
++
++afterEach(() => {
++  act(() => dismissSentFromSpace());
++  cleanup();
++  resetSpaceComposerDock();
++  resetSpaceRailRequests();
++});
++
++it("names the session a message went to and shows it from its button", async () => {
++  render(<Toaster />);
++  setSpaceComposerDockTitle("Answer test: Main");
++  act(() => toastSentFromSpace("conv_1"));
++  expect(await screen.findByText("Answer test: Main")).toBeInTheDocument();
++  fireEvent.click(screen.getByRole("button", { name: "Open session" }));
++  expect(useSpaceRailRequest.getState().exitFullScreen).toEqual({ conversationId: "conv_1" });
++});
++
++it("goes away with its session's page", async () => {
++  render(<Toaster />);
++  act(() => toastSentFromSpace("conv_1"));
++  await screen.findByRole("button", { name: "Open session" });
++  act(() => dismissSentFromSpace());
++  await waitFor(() => expect(screen.queryByRole("button", { name: "Open session" })).toBeNull());
++});
+diff --git a/web/src/lib/spaceSentToast.ts b/web/src/lib/spaceSentToast.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e1e077acdfc94c5eb2501b02cbe7777f9a3abe0a
+--- /dev/null
++++ b/web/src/lib/spaceSentToast.ts
+@@ -0,0 +1,22 @@
++import { toast } from "sonner";
++import { useSpaceComposerDock } from "@/lib/spaceComposerDock";
++import { exitSpaceRailFullScreen } from "@/lib/spaceRailTabs";
++
++const TOAST_ID = "space-sent";
++
++/**
++ * Says which session a message written over a full screen space goes to, which the space covers. It
++ * may still be queued or fail there: a failed one comes back as a draft, which the space shows.
++ */
++export function toastSentFromSpace(sessionId: string): void {
++  toast("Your message goes to", {
++    id: TOAST_ID,
++    description: useSpaceComposerDock.getState().sessionTitle ?? "The session behind this space",
++    action: { label: "Open session", onClick: () => exitSpaceRailFullScreen(sessionId) },
++    testId: "space-sent-toast",
++  });
++}
++
++export function dismissSentFromSpace(): void {
++  toast.dismiss(TOAST_ID);
++}
+diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
+index 1f1d217b02a35b5bca6cb188f442a1a21f4a7792..26fa3ce1544511ce1f4d0403c621324e33635506 100644
+--- a/web/src/pages/ChatPage.tsx
++++ b/web/src/pages/ChatPage.tsx
+@@ -308,6 +308,7 @@ import {
+   thenCloseSpaceComposerDock,
+   useSpaceComposerDockTarget,
+ } from "@/lib/spaceComposerDock";
++import { dismissSentFromSpace, toastSentFromSpace } from "@/lib/spaceSentToast";
+ import {
+   type McpServerRow,
+   BUILTIN_SLASH_COMMANDS,
+@@ -1055,16 +1056,17 @@ export function ChatPage() {
+   // in the queue until the host is back.
+   const sendReconnectsArca = isUnreachable && liveness.kind === "host_offline" && reconnectsArca;
+ 
++  // Answers whether the message goes to this session, now or from its queue.
+   const onSend = useCallback(
+     (
+       text: string,
+       files?: File[],
+       replyDraft?: StoredReplyDraft,
+       options?: ComposerSendOptions,
+-    ) => {
+-      if (!agentId) return;
++    ): boolean => {
++      if (!agentId) return false;
+       // No server session yet (still creating) — nothing to POST to.
+-      if (isTempConvId(effectiveConvId)) return;
++      if (isTempConvId(effectiveConvId)) return false;
+       // An unbound coding clone (fork-source label) needs a directory before
+       // it can run: open the picker and stash this message to replay after
+       // the bind. Pin the prompt to THIS session so it replays here, never
+@@ -1078,8 +1080,15 @@ export function ChatPage() {
+           replyDraft,
+         });
+         setResumeDirDialogOpen(true);
+-        return;
++        return false;
+       }
++      // A codex /side command opens its own side chat off the parent thread, so
++      // it must POST now even mid-turn rather than park in the queue (see the
++      // matching gate in the store's send()). Only the native-fork harness
++      // routes /side through send; generic /side is intercepted in the composer.
++      const opensSideChat =
++        usesNativeSideChatFork(useChatStore.getState().sessionHarness) &&
++        isSideChatCommand(text.trim());
+       // Recover the unreachable host before dispatching another turn.
+       if (effectiveConvId && isUnreachable) {
+         void reconnect();
+@@ -1089,19 +1098,13 @@ export function ChatPage() {
+             .getState()
+             .enqueueMessage(text, files, replyDraft, effectiveConvId, { waitingForHost: true });
+         }
+-        return;
++        return sendReconnectsArca && !opensSideChat;
+       }
+       // Queue instead of POSTing now (see shouldQueueSend). enqueueMessage flushes
+       // FIFO immediately when genuinely idle, so nothing stalls. With the
+       // always-steer preference on, a mid-turn follow-up skips the queue and is
+       // POSTed now instead.
+       const chat = useChatStore.getState();
+-      // A codex /side command opens its own side chat off the parent thread, so
+-      // it must POST now even mid-turn rather than park in the queue (see the
+-      // matching gate in the store's send()). Only the native-fork harness
+-      // routes /side through send; generic /side is intercepted in the composer.
+-      const opensSideChat =
+-        usesNativeSideChatFork(chat.sessionHarness) && isSideChatCommand(text.trim());
+       // Interrupt and send: hold the message here until the stop is taken, then it
+       // goes first. Held, it can't be folded into the turn being stopped.
+       if (
+@@ -1112,7 +1115,7 @@ export function ChatPage() {
+       ) {
+         const queueId = chat.enqueueMessage(text, files, replyDraft, effectiveConvId);
+         if (queueId !== null) useChatStore.getState().interruptAndSendQueuedMessage(queueId);
+-        return;
++        return true;
+       }
+       if (
+         shouldQueueSend(
+@@ -1126,7 +1129,7 @@ export function ChatPage() {
+         )
+       ) {
+         chat.enqueueMessage(text, files, replyDraft, effectiveConvId);
+-        return;
++        return !opensSideChat;
+       }
+       void useChatStore.getState().send(text, agentId, files, {
+         pinnedConversationId: effectiveConvId,
+@@ -1139,6 +1142,7 @@ export function ChatPage() {
+           navigate(`/c/${newId}`, { replace: true });
+         },
+       });
++      return !opensSideChat;
+     },
+     [
+       agentId,
+@@ -1499,7 +1503,7 @@ interface MainAgentSurfaceProps {
+     files?: File[],
+     replyDraft?: StoredReplyDraft,
+     options?: ComposerSendOptions,
+-  ) => void;
++  ) => boolean;
+   /**
+    * Invoke a skill via the `slash_command` event path. Gated off inside
+    * `MainAgentSurface` for terminal-first (native) sessions, where `/skill`
+@@ -1855,7 +1859,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
+     (...args: Parameters<MainAgentSurfaceProps["onSend"]>) => {
+       // Follow before the send renders its message, so the growth it brings is followed.
+       scroller?.follow.onSend();
+-      onSend(...args);
++      return onSend(...args);
+     },
+     [onSend, scroller],
+   );
+@@ -1970,11 +1974,20 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
+   useEffect(() => {
+     if (dockTarget !== null && showTerminal) terminalFirst?.setView("chat");
+   }, [dockTarget, showTerminal, terminalFirst]);
+-  // Sending from the popover, or sending a skill from it, closes it.
+-  const sendFromDock = useMemo(() => thenCloseSpaceComposerDock(handleSend), [handleSend]);
++  // Sending from the popover, or sending a skill from it, closes it and says where it went.
++  const saySentFromDock = useCallback(() => {
++    if (conversationId) toastSentFromSpace(conversationId);
++  }, [conversationId]);
++  // Its button works only while this session's page is open.
++  useEffect(() => dismissSentFromSpace, [conversationId]);
++  const sendFromDock = useMemo(
++    () => thenCloseSpaceComposerDock(handleSend, saySentFromDock),
++    [handleSend, saySentFromDock],
++  );
+   const sendSlashCommandFromDock = useMemo(
+-    () => handleSendSlashCommand && thenCloseSpaceComposerDock(handleSendSlashCommand),
+-    [handleSendSlashCommand],
++    () =>
++      handleSendSlashCommand && thenCloseSpaceComposerDock(handleSendSlashCommand, saySentFromDock),
++    [handleSendSlashCommand, saySentFromDock],
+   );
+   // A space's Reply and Ask in side chat land here like the transcript's own; the
+   // terminal view switches to chat first.
+diff --git a/web/src/pages/ChatPage.warmSwitch.test.tsx b/web/src/pages/ChatPage.warmSwitch.test.tsx
+index c6c4118e7fc4e8a02efad645f694c53121560d26..a6ec1db80e759b72564a3bae6337789650a698ad 100644
+--- a/web/src/pages/ChatPage.warmSwitch.test.tsx
++++ b/web/src/pages/ChatPage.warmSwitch.test.tsx
+@@ -1,7 +1,7 @@
+ // Warm session switches: a sidebar-style click switches the store with the navigation,
+ // so the commit landing `/c/:id` skips the hydrating placeholder and the surface stays mounted.
+ import { forwardRef, Profiler, useContext, useLayoutEffect } from "react";
+-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+ import {
+   BrowserRouter,
+@@ -12,7 +12,7 @@ import {
+   useLocation,
+   useParams,
+ } from "react-router-dom";
+-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+ import { getBasePath, withBasePath } from "@/lib/basePath";
+ import {
+   basenamedRouting,
+@@ -54,6 +54,12 @@ import { clearSessionDrafts, getSessionDraft, setSessionDraft } from "@/lib/sess
+ import * as clipboard from "@/lib/clipboard";
+ import * as serverOrigin from "@/lib/serverOrigin";
+ import * as alwaysSteer from "@/lib/alwaysSteerPreferences";
++import {
++  openSpaceComposerDock,
++  resetSpaceComposerDock,
++  setSpaceComposerDockElement,
++} from "@/lib/spaceComposerDock";
++import * as spaceSentToast from "@/lib/spaceSentToast";
+ import { resetStreamSlotManager } from "@/store/streamSlots";
+ import * as sessionsApi from "@/lib/sessionsApi";
+ import type { Session } from "@/lib/types";
+@@ -1382,6 +1388,56 @@ describe("ChatPage warm switch", () => {
+     expect(getSessionDraft("conv_b")?.text).toBe("beta draft");
+   });
+ 
++  it("says a message from the box over a space goes to this session only when it does", async () => {
++    const said = vi.spyOn(spaceSentToast, "toastSentFromSpace").mockReturnValue(undefined);
++    vi.spyOn(alwaysSteer, "readAlwaysSteer").mockReturnValue(false);
++    const send = vi.fn().mockResolvedValue(undefined);
++    const enqueueMessage = vi.fn(() => "q_1");
++    stubSidebarFetch(sessionRowsPage([]));
++    renderWarmComposer({
++      session: { harness: "codex-native", labels: { "omnigent.wrapper": "codex-native-ui" } },
++    });
++    await screen.findByText("alpha transcript");
++    const box = document.createElement("div");
++    document.body.append(box);
++    onTestFinished(() => {
++      resetSpaceComposerDock();
++      box.remove();
++    });
++    // The session's own answer may land between two sends, so each sets the state it needs.
++    const sendFromSpace = async (
++      text: string,
++      state: Partial<ReturnType<typeof useChatStore.getState>> = {},
++    ) => {
++      act(() => {
++        useChatStore.setState({
++          send,
++          enqueueMessage,
++          sessionStatus: "idle",
++          ...state,
++        });
++        openSpaceComposerDock("conv_a", "g1", null);
++        setSpaceComposerDockElement(box);
++      });
++      const input = within(box).getByRole("textbox");
++      fireEvent.change(input, { target: { value: text } });
++      await act(async () => fireEvent.keyDown(input, { key: "Enter" }));
++    };
++
++    await sendFromSpace("from the space");
++    expect(send).toHaveBeenCalledOnce();
++    expect(said).toHaveBeenCalledExactlyOnceWith("conv_a");
++
++    // Codex forks a side chat instead, which this session doesn't show.
++    await sendFromSpace("/side explain this");
++    expect(send).toHaveBeenCalledTimes(2);
++    expect(said).toHaveBeenCalledOnce();
++
++    await sendFromSpace("queued from the space", { sessionStatus: "running" });
++    expect(enqueueMessage).toHaveBeenCalledOnce();
++    expect(said).toHaveBeenCalledTimes(2);
++  });
++
+   it("sends to the Main session mid-turn with Always steer off, and queues for another", async () => {
+     resetStreamSlotManager();
+     vi.spyOn(alwaysSteer, "readAlwaysSteer").mockReturnValue(false);
+diff --git a/web/src/spaces/host/SpaceComposerPopover.test.tsx b/web/src/spaces/host/SpaceComposerPopover.test.tsx
+index 408db7ee5ab33a7d89dd26474de90571df0a3565..ad0725733b69ce20378d16871b86a7f4360d55b7 100644
+--- a/web/src/spaces/host/SpaceComposerPopover.test.tsx
++++ b/web/src/spaces/host/SpaceComposerPopover.test.tsx
+@@ -36,6 +36,10 @@ vi.mock("@/hooks/useConversationEntryState", () => ({
+   }),
+ }));
+ vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => device.mobile }));
++const label = vi.hoisted(() => ({ title: null as string | null }));
++vi.mock("@/hooks/useSessionLabel", () => ({
++  useSessionLabel: () => (label.title === null ? null : { title: label.title, isSubagent: false }),
++}));
+ 
+ const sessionId = "conv_story";
+ 
+@@ -59,6 +63,7 @@ beforeEach(() => {
+   entry.failedSendDraft = null;
+   entry.restoredSendDraft = null;
+   device.mobile = false;
++  label.title = null;
+ });
+ 
+ afterEach(() => {
+@@ -82,6 +87,21 @@ describe("the session's composer over a full screen space", () => {
+     );
+   });
+ 
++  it("names the session a message goes to, unless a failure needs the row", () => {
++    label.title = "Answer test: Main";
++    fillScreen();
++    const { unmount } = renderPopover();
++    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
++    expect(screen.getByText("To Answer test: Main")).toBeInTheDocument();
++    expect(useSpaceComposerDock.getState().sessionTitle).toBe("Answer test: Main");
++    unmount();
++
++    entry.failedUploads = [{}];
++    renderPopover();
++    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
++    expect(screen.queryByText("To Answer test: Main")).toBeNull();
++  });
++
+   it("shows nothing for another session's or space's dock", () => {
+     fillScreen();
+     renderPopover();
+diff --git a/web/src/spaces/host/SpaceComposerPopover.tsx b/web/src/spaces/host/SpaceComposerPopover.tsx
+index 2b39d267d6f9e39052027b71d93d5d51171fadc0..d0244493d3ab2d69464dd52db9554fe3d1a3b845 100644
+--- a/web/src/spaces/host/SpaceComposerPopover.tsx
++++ b/web/src/spaces/host/SpaceComposerPopover.tsx
+@@ -16,6 +16,7 @@ import { Button } from "@/components/ui/button";
+ import { useConversationEntryState } from "@/hooks/useConversationEntryState";
+ import { useIOSNativeKeyboardInset } from "@/hooks/useIOSNativeKeyboardInset";
+ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
++import { useSessionLabel } from "@/hooks/useSessionLabel";
+ import {
+   clampSpaceComposerPosition,
+   closeSpaceComposerDock,
+@@ -26,6 +27,7 @@ import {
+   useSessionDraftSummary,
+   resetSpaceComposerDock,
+   setSpaceComposerDockElement,
++  setSpaceComposerDockTitle,
+   SPACE_COMPOSER_MARGIN,
+   spaceComposerEditorCap,
+   spaceComposerScrollBudget,
+@@ -278,6 +280,8 @@ function PopoverFrame({
+   // On iOS the docked keyboard covers the bottom of the layout; the sheet sits above it.
+   const keyboardInset = useIOSNativeKeyboardInset(isMobile);
+   const parked = useConversationEntryState(sessionId).failedUploads.length > 0;
++  const sessionTitle = useSessionLabel(sessionId, null)?.title ?? null;
++  useEffect(() => setSpaceComposerDockTitle(sessionTitle), [sessionTitle]);
+   const frameRef = useRef<HTMLDivElement>(null);
+   const composingRef = useRef(false);
+   const [area, setArea] = useState({ width: 0, height: 0 });
+@@ -519,6 +523,9 @@ function PopoverFrame({
+             <span role="alert" className="text-destructive">
+               {notice}
+             </span>
++          ) : sessionTitle ? (
++            // The chat it goes to is out of sight behind the space.
++            `To ${sessionTitle}`
+           ) : null}
+         </span>
+         {headerAction ?? (
+diff --git a/web/src/spaces/host/SpaceFrame.test.tsx b/web/src/spaces/host/SpaceFrame.test.tsx
+index 0ba68ad3e85b05d2939fc8c57e6cb629b71dcf8b..11a6a3b4939735541dc02554f895e329de6c01bb 100644
+--- a/web/src/spaces/host/SpaceFrame.test.tsx
++++ b/web/src/spaces/host/SpaceFrame.test.tsx
+@@ -95,6 +95,9 @@ vi.mock("@/lib/sessionsApi", async (importActual) => ({
+   approve: vi.fn(),
+ }));
+ 
++// The reply box names its session; the name comes from a query.
++vi.mock("@/hooks/useSessionLabel", () => ({ useSessionLabel: () => null }));
++
+ // The New automation form needs the server's agents and hosts; here it only shows its draft.
+ vi.mock("../ui/CreateSpaceAutomationDialog", () => ({
+   CreateSpaceAutomationDialog: ({
