@@ -1,0 +1,2686 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Wed, 30 Dec 2026 07:39:21 +0000
+Subject: [PATCH] feat(spaces): let a space keep pictures and data files
+
+A page could only show a picture as a data: URL inside its HTML or a record, so every picture
+went through the model and into every revision. Now an agent puts a file from its workspace
+into a space by its path (sys_space_files) and gets an ID that the page and its records name.
+
+A file is stored as documents in the space's own scope, so every store, backup and deletion
+covers it. Large photos are scaled down, and where they were taken is removed. The web app reads
+a file with the viewer's access and hands its bytes to the sandboxed frame, whose content policy
+stays as it is. The SDK fills in <img data-omnigent-file="ID"> when it comes near the screen.
+
+Not upstream yet: to be proposed from feat/space-files; drop this copy once it merges.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ designs/SPACES.md                             |  22 ++
+ omnigent/resources/skills/space/SKILL.md      |   1 +
+ .../skills/space/references/files.md          |  53 +++
+ .../skills/space/references/local-preview.md  |   3 +
+ .../skills/space/references/records.md        |   5 +-
+ .../resources/skills/space/references/sdk.md  |   6 +
+ .../skills/space/scripts/fake_host.js         |   2 +
+ omnigent/runner/space_tools.py                | 129 +++++--
+ omnigent/runtime/content_resolver.py          |  15 +-
+ omnigent/server/spaces.py                     |  46 +++
+ omnigent/spaces/files.py                      | 314 ++++++++++++++++++
+ omnigent/spaces/service.py                    |  31 ++
+ omnigent/tools/builtins/spaces.py             |  17 +
+ omnigent/tools/builtins/upload_file.py        |   9 +-
+ openapi.json                                  | 216 ++++++++++++
+ tests/runner/test_space_tool_dispatch.py      |  85 ++++-
+ tests/spaces/test_space_files.py              | 288 ++++++++++++++++
+ tests/spaces/test_space_skill.py              |   4 +-
+ tests/tools/test_manager.py                   |   4 +-
+ web/src/spaces/api/spaceApi.ts                |  23 ++
+ web/src/spaces/host/SpaceFrame.tsx            |   4 +
+ web/src/spaces/host/spaceBridge.test.ts       |  66 +++-
+ web/src/spaces/host/spaceBridge.ts            |  67 +++-
+ .../sdk/omnigentSdkRuntimeSource.test.ts      | 250 ++++++++++++++
+ .../spaces/sdk/omnigentSdkRuntimeSource.ts    | 278 +++++++++++++++-
+ web/src/spaces/sdk/omnigentSdkTypes.ts        |  14 +
+ web/src/spaces/sdk/spaceProtocol.ts           |  20 ++
+ 27 files changed, 1932 insertions(+), 40 deletions(-)
+ create mode 100644 omnigent/resources/skills/space/references/files.md
+ create mode 100644 omnigent/spaces/files.py
+ create mode 100644 tests/spaces/test_space_files.py
+
+diff --git a/designs/SPACES.md b/designs/SPACES.md
+index 86d482a6a1d3a2c08ac0d5030b7af1766539eb76..5815f79799d971c64d421cdca9b2ac6500145fde 100644
+--- a/designs/SPACES.md
++++ b/designs/SPACES.md
+@@ -19,6 +19,7 @@ comments.
+   Progress is derived from the ledger and the state of the sessions doing the work.
+   Agents list only their own user's unfinished actions unless they ask for more; that filter uses
+   the recorded state, not the derived one, so interrupted work still shows.
++- **Files.** Pictures and data files the page and records show by ID. See [Files](#files).
+ - **Comments.** Anchored to a selection in the space; agents list them and mark them addressed.
+ - **Shelf.** Per user: pinned spaces (listed in the sidebar) and the spaces each session
+   shows in its side panel. The session a person last opened a space in becomes their space
+@@ -173,6 +174,27 @@ This is a new persistence path beside the relational stores, so it asks for a ma
+ design review before it is relied on; the `SpaceStore` interface keeps the choice
+ replaceable either way.
+ 
++## Files
++
++A space keeps pictures (PNG, JPEG, GIF, WebP) and data (JSON, CSV, plain text) so that a page can show them
++without network access and an agent can add one without sending its bytes through the model.
++
++- **Stored as documents.** An upload is a folder `files/<id>-<time>-<random>/` in the space's shared scope with
++  `content.json` (base64) and then `about.json`, so every `SpaceFiles` store, backup and deletion covers it. The
++  folder's name is never used again: a late deletion can't hit a later upload. An upload that stopped in between
++  is no file; it is removed when the space is full. A document holds 2 MiB, which leaves 1,400 KiB for a file; the
++  agent's tool scales larger pictures down.
++- **Named by content.** The ID is a hash of the space's ID, the type and the bytes. Repeating an upload answers
++  the file already there, and the ID in one space says nothing in another. A deletion names the upload's time too, so that a repeated
++  one can't hit a file somebody has put back.
++- **Shared.** Files belong to the space, not to a revision, so a record can get a picture without publishing.
++  Who can open the space can read them all, whatever mentions them; who can publish can add and delete them.
++- **Checked.** A picture's type comes from its content; JSON and text must be what their name says. SVG and HTML are refused. The route answers JSON,
++  so no file is ever served as a page of the server's origin.
++- **In the frame.** The web app reads a file with the viewer's access and transfers its bytes to the frame, which
++  makes a `blob:` URL; the CSP stays as it is. A page can only name an ID, and only of its own space.
++- **Not copied.** A copy and a space made from a template start without files.
++
+ ## Lifetime limits
+ 
+ What a space keeps, and how long:
+diff --git a/omnigent/resources/skills/space/SKILL.md b/omnigent/resources/skills/space/SKILL.md
+index 0cc9197ad73566a73c8651158354ce3d62ec454c..2771e8466a6687a1148db51b45ff8c74903346c8 100644
+--- a/omnigent/resources/skills/space/SKILL.md
++++ b/omnigent/resources/skills/space/SKILL.md
+@@ -179,6 +179,7 @@ Read these with `read_skill_file` (`skill_name` `space`) when you need them:
+ 
+ - `references/sdk.md`: the `window.omnigent` SDK, its types and behavior.
+ - `references/records.md`: record errors, and what a record holds.
++- `references/files.md`: pictures and data files (`sys_space_files`).
+ - `references/revisions.md`: what a revision declares (capabilities, collections and their schema keywords,
+   scopes, defaults, constraints, actions, guide, automation).
+ - `references/design.md`: the design kit's tokens and classes, and the pending, failed and
+diff --git a/omnigent/resources/skills/space/references/files.md b/omnigent/resources/skills/space/references/files.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..3df058e6f4266bd4aa31c56790386e0ba8f0b4e8
+--- /dev/null
++++ b/omnigent/resources/skills/space/references/files.md
+@@ -0,0 +1,53 @@
++# Files: pictures and data
++
++A space can keep pictures (`.png`, `.jpg`, `.gif`, `.webp`) and data (`.json`, `.csv`, `.txt`). Its page and
++records name a file by its ID. A new picture needs no new revision: put it in the space, then write its ID
++into a record.
++
++**Everyone who can open the space can read every file in it**, also one that only your draft or one person's
++own (`viewer`) record mentions. Never upload anything private to a shared space.
++
++## Putting a file in
++
++`sys_space_files` with these `op` values. The content never passes through this conversation.
++
++| `op` | Arguments | Result |
++| --- | --- | --- |
++| `upload` | `path` in your workspace | `{"id", "name", "type", "size", "width", "height", "created_at"}` |
++| `list` | | `{"items": [...], "max_files"}`, oldest first |
++| `save` | `id`, `path`, optional `overwrite` | the file, written to your workspace |
++| `delete` | `id`, `created_at` as `list` gives it | `{"id", "deleted": true}` |
++
++- A file holds at most 1,400 KiB, a space at most 200 files. A larger picture, or one with a side over 2,048
++  pixels, is scaled down first, and `scaled_from` gives its size before. Split larger data, or keep it in records.
++- A picture's type comes from its content, other files' from their ending; the content must fit it. HTML, SVG,
++  scripts and hidden files are refused, and so is an animated GIF past the size limit.
++- `save` needs a path whose ending fits the file's type.
++- A photo that says where it was taken is encoded again without that.
++- The same content again gives the same ID, so a repeated upload is harmless. A `CONFLICT` on `delete`
++  means that somebody uploaded it again since: ask before you delete that one.
++- Delete a file only when no record and no page names it. A deleted picture shows its `alt` text.
++- "keeps no files with its spaces yet": the server is older. Use a small `data:` URL in the page instead.
++
++## Showing it
++
++```html
++<img data-omnigent-file="0123456789abcdef0123456789abcdef" alt="The kitchen after painting">
++```
++
++The SDK fills in `src` when the picture comes near the screen, also for elements your script adds or changes
++later. Give it an `alt`, and a size or `aspect-ratio` in CSS (`width` and `height` are in the upload's answer), so
++the page doesn't jump while it loads. If it can't be loaded, the element gets `data-omnigent-file-error` with the
++error's code.
++
++A page that rebuilds its list keeps its pictures without loading them again. Change only what changed where you
++can.
++
++In a record, keep the ID in a string field such as `picture`, and set it with `img.dataset.omnigentFile = id`.
++Never build the element from a record's text with `innerHTML`.
++
++For data, `await client.files.text(id)` gives the text (`JSON.parse` it for JSON) and `client.files.blob(id)` the
++bytes. An older Omnigent has no `client.files`: test for it before you call it.
++
++A copy of the space and a space made from its template start without the files, so their pictures show the `alt`
++text. A template's preview has no files either.
+diff --git a/omnigent/resources/skills/space/references/local-preview.md b/omnigent/resources/skills/space/references/local-preview.md
+index 9e19a50e4ff108d69a6c9044918f5419b69bf317..22adbb14a12458b6225ebae44a71bf49c714afae 100644
+--- a/omnigent/resources/skills/space/references/local-preview.md
++++ b/omnigent/resources/skills/space/references/local-preview.md
+@@ -172,6 +172,9 @@ A JSON list, run in order in each rendering. Each step is one key:
+   - `height`: the frame's height in pixels. It stays until a step asks for `"auto"`, which goes back
+     to sizing the frame to its content (the default).
+ 
++The stand-in host has none of the space's files: pictures show their `alt` text and `client.files` answers
++`NOT_FOUND`.
++
+ The sandbox probe makes one `fetch` to a URL that carries a per-run token; the driver waits for the
+ probe's own report, up to three seconds. Only console messages and
+ frame reports that name that URL, or the one connect-src report the probe produces, are exempt. An
+diff --git a/omnigent/resources/skills/space/references/records.md b/omnigent/resources/skills/space/references/records.md
+index 28824da4bdad497602324e8554eb31315c99e3f6..07f2c1d3942c38feaf1cc3bb579d4b1d5df2a98d 100644
+--- a/omnigent/resources/skills/space/references/records.md
++++ b/omnigent/resources/skills/space/references/records.md
+@@ -13,8 +13,9 @@ without `id` gets one derived from its `operation_id`.
+   does that by itself and gives up only after several tries.
+ - `CONFLICT` with `details.reason` `operation_reuse`: this `operation_id` was already used for a change of this
+   record: either this change, and the record changed again since, or another one. Don't just send it again; read
+-  the record and decide anew. Omnigent recognises a repeated `operation_id` among the record's last 16 changes. For `change` it counts only within your session, so
+-  another session you hand the work to must read the record first.
++  the record and decide anew. Omnigent recognises a repeated `operation_id` among the record's last 16
++  changes. For `change` it counts only within your session, so another session you hand the work to must
++  read the record first.
+ - `NOT_FOUND`: no live record has that ID. A bad `if_version` on such a record also gets `NOT_FOUND`.
+ - `INVALID_ARGUMENT` about `if_version`: the token is malformed, or it belongs to another record. Take it from
+   the `version` field of this record as you read it.
+diff --git a/omnigent/resources/skills/space/references/sdk.md b/omnigent/resources/skills/space/references/sdk.md
+index d273f9df916a3d371abfcb4992c2fca44f129e46..95f002d3cbcf1a3b4ad422b75291dbffedaa764c 100644
+--- a/omnigent/resources/skills/space/references/sdk.md
++++ b/omnigent/resources/skills/space/references/sdk.md
+@@ -283,6 +283,11 @@ export interface OmnigentWatch {
+ ```ts
+ export type OmnigentRequirement = "write" | "own-write" | "action";
+ 
++export interface OmnigentFiles {
++  blob: (id: string, options?: OmnigentCallOptions) => Promise<Blob>;
++  text: (id: string, options?: OmnigentCallOptions) => Promise<string>;
++}
++
+ export interface OmnigentPage {
+   keepState: <T extends JsonValue>(keeper: {
+     save: () => T;
+@@ -298,6 +303,7 @@ export interface OmnigentClient {
+   data: {
+     collection: <T extends JsonValue = JsonValue>(name: string) => OmnigentCollection<T>;
+   };
++  files: OmnigentFiles;
+   tickets: OmnigentTickets;
+   sessions: OmnigentSessions;
+   navigation: OmnigentNavigation;
+diff --git a/omnigent/resources/skills/space/scripts/fake_host.js b/omnigent/resources/skills/space/scripts/fake_host.js
+index 5e5378e0339d000187a92e97aec034c59cbf9b4a..17ff118ce591fa681591b477eb79208b6e83c11b 100644
+--- a/omnigent/resources/skills/space/scripts/fake_host.js
++++ b/omnigent/resources/skills/space/scripts/fake_host.js
+@@ -456,6 +456,8 @@
+         });
+         return { result: { cursor: String(state.changeSeq), changed: changed, resync: false, more: false } };
+       }
++      case 'files.v1.get':
++        return failure('NOT_FOUND', 'The local preview has none of the space\'s files.');
+       case 'data.v1.create':
+       case 'data.v1.replace':
+       case 'data.v1.delete':
+diff --git a/omnigent/runner/space_tools.py b/omnigent/runner/space_tools.py
+index 41d7af0286084a31d04a626d7e9e609129ad865d..02b61b1acf6a70402fda2d7fa59c27a576548ccd 100644
+--- a/omnigent/runner/space_tools.py
++++ b/omnigent/runner/space_tools.py
+@@ -10,13 +10,14 @@ against the space's published revision. Results come back as the routes' JSON.
+ from __future__ import annotations
+ 
+ import asyncio
++import base64
+ import contextlib
+ import hashlib
+ import json
+ import os
+ import uuid
+ import weakref
+-from collections.abc import Callable
++from collections.abc import Callable, Collection
+ from pathlib import Path
+ from typing import Any
+ from urllib.parse import quote
+@@ -25,10 +26,12 @@ import httpx
+ 
+ from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+ from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
++from omnigent.runtime.content_resolver import MAX_IMAGE_UPLOAD_BYTES, ImageCompressionError
+ from omnigent.session_host import REQUEST_HOST_EXTENSION
+ from omnigent.spaces.actions import FINISHED_ACTION_STATES
+ from omnigent.spaces.constraints import json_equal
+-from omnigent.stores.space_store import is_space_id
++from omnigent.spaces.files import FILE_TYPES, MAX_SPACE_FILE_BYTES, shrink_picture
++from omnigent.stores.space_store import StoreError, is_space_id
+ from omnigent.tools.builtins.spaces import (
+     SPACE_LIST_PAGE_MAX,
+     SPACE_RECORD_OPS,
+@@ -47,6 +50,7 @@ _UNROUTED_NOT_FOUND_BODIES = (
+     {"error": {"code": "not_found", "message": "Not found"}},
+ )
+ _UNSUPPORTED = "this Omnigent server has no spaces"
++_NO_FILES = "this Omnigent server keeps no files with its spaces yet; it needs an update"
+ # The server's limit for a page, so a larger file is refused without sending it.
+ _MAX_HTML_BYTES = 1024 * 1024
+ # How often a change without a version starts again when someone else wrote the record.
+@@ -185,8 +189,10 @@ class _Server:
+         *,
+         body: dict[str, Any] | None = None,
+         params: dict[str, Any] | None = None,
++        unrouted: str = _UNSUPPORTED,
+     ) -> Any:
+-        """The route's JSON, or raise :class:`_ToolError` with the server's error."""
++        """The route's JSON, or raise :class:`_ToolError` with the server's error, or with
++        *unrouted* when the server has no such route."""
+         space_id = _space_of(path)
+         for attempt in range(2):
+             key = self._routing_keys.get(space_id) if space_id is not None else None
+@@ -214,7 +220,7 @@ class _Server:
+             except httpx.HTTPError as exc:
+                 raise _ToolError(f"could not reach the server: {exc}") from exc
+             if _is_unrouted(response):
+-                raise _ToolError(_UNSUPPORTED)
++                raise _ToolError(unrouted)
+             try:
+                 payload = response.json()
+             except ValueError:
+@@ -585,6 +591,8 @@ async def _run(
+     if tool_name == "sys_space_publish":
+         body = {"revision_id": args.get("revision_id"), "if_version": args.get("if_version")}
+         return await server.call("POST", f"{path}/publish", body=body)
++    if tool_name == "sys_space_files":
++        return await _files_call(server, path, args, file_roots)
+     if tool_name == "sys_space_records":
+         return await _record(server, args, space_id, conversation_id, invocation)
+     raise _ToolError(f"unknown space tool {tool_name}")
+@@ -595,15 +603,23 @@ def _reason(exc: Exception) -> str:
+ 
+ 
+ def _html_file(path: Any, roots: list[Path]) -> tuple[Path, Path]:
+-    """The page file *path* names and the workspace it is in.
++    """The page file *path* names and the workspace it is in."""
++    return _workspace_file(path, roots, {".html"}, "the page's file")
+ 
+-    The runner is not confined as the agent may be, so it touches only ``.html`` files
+-    inside the session's own workspace.
++
++def _workspace_file(
++    path: Any, roots: list[Path], suffixes: Collection[str], what: str
++) -> tuple[Path, Path]:
++    """The file *path* names and the workspace it is in.
++
++    The runner is not confined as the agent may be, so it touches only files of the types
++    a space uses, inside the session's own workspace.
+     """
+-    if not isinstance(path, str) or not path.lower().endswith(".html"):
+-        raise _ToolError("invalid_input: the page's file must be a path that ends in .html")
++    endings = ", ".join(sorted(suffixes))
++    if not isinstance(path, str) or Path(path).suffix.lower() not in suffixes:
++        raise _ToolError(f"invalid_input: {what} must be a path that ends in {endings}")
+     if not roots:
+-        raise _ToolError("the session's workspace is unknown; send the page as html")
++        raise _ToolError("the session's workspace is unknown, so its files can't be used")
+     refused: ValueError | None = None
+     found: list[tuple[Path, Path]] = []
+     for root in roots:
+@@ -612,8 +628,8 @@ def _html_file(path: Any, roots: list[Path]) -> tuple[Path, Path]:
+         except ValueError as exc:
+             refused = refused or exc
+             continue
+-        if resolved.suffix.lower() != ".html":
+-            refused = refused or ValueError(f"Not an .html file: {path}")
++        if resolved.suffix.lower() not in suffixes:
++            refused = refused or ValueError(f"Not a file that ends in {endings}: {path}")
+         elif resolved.is_file():
+             return resolved, root
+         else:
+@@ -623,6 +639,15 @@ def _html_file(path: Any, roots: list[Path]) -> tuple[Path, Path]:
+     return found[0]
+ 
+ 
++def _read_workspace_file(target: tuple[Path, Path], limit: int) -> bytes:
++    """Up to *limit* bytes of the file, and one more when it has them."""
++    with safe_open(*target) as file:
++        # A hard link can be a file outside the workspace that the agent can't read.
++        if os.fstat(file.fileno()).st_nlink > 1:
++            raise ValueError("it is a hard link; copy it to a new file")
++        return file.read(limit + 1)
++
++
+ async def _fill_in_revision(
+     server: _Server, path: str, body: dict[str, Any], file_roots: Callable[[], list[Path]]
+ ) -> None:
+@@ -633,15 +658,8 @@ async def _fill_in_revision(
+             raise _ToolError("invalid_input: give one of html, html_file and edits")
+         target = _html_file(html_file, file_roots())
+ 
+-        def read() -> bytes:
+-            with safe_open(*target) as file:
+-                # A hard link can be a file outside the workspace that the agent can't read.
+-                if os.fstat(file.fileno()).st_nlink > 1:
+-                    raise ValueError("it is a hard link; copy it to a new file")
+-                return file.read(_MAX_HTML_BYTES + 1)
+-
+         try:
+-            content = await asyncio.to_thread(read)
++            content = await asyncio.to_thread(_read_workspace_file, target, _MAX_HTML_BYTES)
+             if len(content) > _MAX_HTML_BYTES:
+                 raise ValueError("a page may have at most 1 MiB")
+             body["html"] = content.decode()
+@@ -666,6 +684,77 @@ async def _fill_in_revision(
+             body[name] = {**(base.get(name) or {}), **body[name]}
+ 
+ 
++def _space_file(path: Any, roots: list[Path]) -> tuple[Path, Path]:
++    """A picture or data file *path* names; hidden files and folders hold settings and keys."""
++    target = _workspace_file(path, roots, FILE_TYPES, "the file")
++    if any(part.startswith(".") for part in target[0].relative_to(target[1].resolve()).parts):
++        raise _ToolError("invalid_input: hidden files and folders can't be used")
++    return target
++
++
++def _upload_content(target: tuple[Path, Path]) -> tuple[bytes, tuple[int, int] | None]:
++    """The file's bytes, a large picture scaled down, and the picture's size before that."""
++    content_type = FILE_TYPES[target[0].suffix.lower()]
++    if not content_type.startswith("image/"):
++        return _read_workspace_file(target, MAX_SPACE_FILE_BYTES), None
++    content = _read_workspace_file(target, MAX_IMAGE_UPLOAD_BYTES)
++    if len(content) > MAX_IMAGE_UPLOAD_BYTES:
++        raise ValueError(f"a picture may have at most {MAX_IMAGE_UPLOAD_BYTES >> 20} MiB")
++    return shrink_picture(content)
++
++
++async def _files_call(
++    server: _Server, path: str, args: dict[str, Any], file_roots: Callable[[], list[Path]]
++) -> Any:
++    """One ``sys_space_files`` operation; contents go between the space and the workspace only."""
++    operation = args.get("op")
++    if operation == "upload":
++        target = _space_file(args.get("path"), file_roots())
++        try:
++            content, scaled_from = await asyncio.to_thread(_upload_content, target)
++        except (OSError, ValueError, StoreError, ImageCompressionError) as exc:
++            raise _ToolError(f"could not use {args['path']}: {_reason(exc)}") from exc
++        if len(content) > MAX_SPACE_FILE_BYTES:
++            raise _ToolError(f"a file may have at most {MAX_SPACE_FILE_BYTES // 1024} KiB")
++        body = {"name": target[0].name, "base64": base64.b64encode(content).decode()}
++        made = await server.call("POST", f"{path}/files", body=body, unrouted=_NO_FILES)
++        if scaled_from is not None:
++            made["scaled_from"] = {"width": scaled_from[0], "height": scaled_from[1]}
++        return made
++    if operation == "list":
++        return await server.call("GET", f"{path}/files", unrouted=_NO_FILES)
++    if operation not in ("save", "delete"):
++        raise _ToolError("invalid_input: op must be upload, list, save or delete")
++    file_path = f"{path}/files/{_segment(args.get('id'), 'id')}"
++    if operation == "delete":
++        created_at = args.get("created_at")
++        if not isinstance(created_at, str):
++            raise _ToolError("invalid_input: pass the file's created_at, as list gives it")
++        return await server.call(
++            "DELETE", file_path, params={"created_at": created_at}, unrouted=_NO_FILES
++        )
++    target = _space_file(args.get("path"), file_roots())
++    replace = args.get("overwrite") is True
++    taken = f"{args['path']} exists; choose another path or set overwrite"
++    if target[0].exists() and not replace:
++        raise _ToolError(taken)
++    read = await server.call("GET", file_path, unrouted=_NO_FILES)
++    try:
++        content = base64.b64decode(read.pop("base64"))
++        read["type"]
++    except (AttributeError, KeyError, TypeError, ValueError) as exc:
++        raise _ToolError("the server's answer holds no file") from exc
++    if FILE_TYPES[target[0].suffix.lower()] != read["type"]:
++        raise _ToolError(f"invalid_input: the file is {read['type']}; choose a path that says so")
++    try:
++        await asyncio.to_thread(safe_write, *target, content, replace=replace)
++    except FileExistsError as exc:
++        raise _ToolError(taken) from exc
++    except (OSError, ValueError) as exc:
++        raise _ToolError(f"could not write {args['path']}: {_reason(exc)}") from exc
++    return {**read, "saved_to": args["path"]}
++
++
+ async def _publish_warning(server: _Server, space_id: str, created: dict[str, Any]) -> str | None:
+     """What stands against publishing *created* in place of the published revision, or ``None``.
+ 
+diff --git a/omnigent/runtime/content_resolver.py b/omnigent/runtime/content_resolver.py
+index 0b05471fcff61e14e9b8f663e98ac49a829e0808..e8f03d336a9e47c2fb021035d1f2878fe76a70ca 100644
+--- a/omnigent/runtime/content_resolver.py
++++ b/omnigent/runtime/content_resolver.py
+@@ -339,7 +339,11 @@ def _encode_image(image: Any, image_format: str, **params: Any) -> bytes:
+ 
+ 
+ def compress_image_attachment(
+-    content: bytes, content_type: str
++    content: bytes,
++    content_type: str,
++    *,
++    budget: int | None = None,
++    always: bool = False,
+ ) -> tuple[bytes, str, tuple[int, int] | None]:
+     """Shrink a raster image so its bytes fit :data:`IMAGE_MODEL_BUDGET_BYTES`.
+ 
+@@ -361,6 +365,8 @@ def compress_image_attachment(
+ 
+     :param content: Raw uploaded image bytes.
+     :param content_type: The resolved image MIME (``image/*``).
++    :param budget: The most bytes the result may have, :data:`IMAGE_MODEL_BUDGET_BYTES` by default.
++    :param always: Re-encode an image within the budget too, for one with too many pixels.
+     :returns: ``(bytes, content_type, source_dims)`` — the (possibly re-encoded)
+         image and its MIME, with the bytes ``<=`` the budget; the content_type
+         may change (e.g. ``image/png`` → ``image/jpeg``). ``source_dims`` is the
+@@ -373,7 +379,10 @@ def compress_image_attachment(
+         message is safe to surface to the client (no raw decoder text).
+     """
+     # Small enough already, or a type we don't compress (SVG etc.): leave as-is.
+-    if not image_needs_compression(len(content), content_type):
++    if budget is None:
++        budget = IMAGE_MODEL_BUDGET_BYTES
++    oversized = always or len(content) > budget
++    if not oversized or content_type not in _COMPRESSIBLE_IMAGE_MIMES:
+         return content, content_type, None
+ 
+     import struct
+@@ -516,7 +525,7 @@ def compress_image_attachment(
+                 )
+             for image_format, mime, params in _encodings:
+                 data = _encode_image(frame, image_format, **params)
+-                if len(data) <= IMAGE_MODEL_BUDGET_BYTES:
++                if len(data) <= budget:
+                     # Report dimensions only after a real downscale.
+                     downscaled = frame.width * frame.height < source_size[0] * source_size[1]
+                     return data, mime, (source_size if downscaled else None)
+diff --git a/omnigent/server/spaces.py b/omnigent/server/spaces.py
+index 89178595c9d0f2a97b293a567c61a1918dcfbc5b..35e3e5b5dc04a848250201dbe0a089f893743c56 100644
+--- a/omnigent/server/spaces.py
++++ b/omnigent/server/spaces.py
+@@ -2409,6 +2409,52 @@ def create_spaces_router(
+             )
+         )
+ 
++    @router.get("/spaces/{app_id}/files")
++    async def list_files(app_id: str, request: Request) -> Response:
++        """The pictures and data files the space keeps, ``{"items", "max_files"}``."""
++        return _json(
++            await run(request, lambda service: service.list_files(app_id), building_home=True)
++        )
++
++    @router.post(
++        "/spaces/{app_id}/files",
++        status_code=201,
++        openapi_extra=_json_body({"name": _STRING, "base64": _STRING}, ["name", "base64"]),
++    )
++    async def create_file(app_id: str, request: Request) -> Response:
++        """Keep a file with the space, for everyone who can open it. The same content again
++        answers the file it already has."""
++        body = await _body(request)
++        result = await run(
++            request, lambda service: service.create_file(app_id, body), building_home=True
++        )
++        return _json(result, 201)
++
++    @router.get("/spaces/{app_id}/files/{file_id}")
++    async def read_file(app_id: str, file_id: str, request: Request) -> Response:
++        """One file with its bytes as ``base64``: always JSON, so a file never runs or shows
++        as a page of this server."""
++        return _json(
++            await run(
++                request, lambda service: service.read_file(app_id, file_id), building_home=True
++            )
++        )
++
++    @router.delete("/spaces/{app_id}/files/{file_id}")
++    async def delete_file(
++        app_id: str, file_id: str, request: Request, created_at: str | None = None
++    ) -> Response:
++        """Delete the file uploaded at ``created_at``; what refers to it shows its description
++        instead. An upload of the same content since then is a 409."""
++        require_trusted_origin(request)
++        return _json(
++            await run(
++                request,
++                lambda service: service.delete_file(app_id, file_id, created_at),
++                building_home=True,
++            )
++        )
++
+     @router.get("/spaces/{app_id}/describe")
+     async def describe(app_id: str, request: Request) -> Response:
+         """What an agent reads before working with the records: the published revision's
+diff --git a/omnigent/spaces/files.py b/omnigent/spaces/files.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..15b0b98bea5ce84cb1d494993b63694c34016407
+--- /dev/null
++++ b/omnigent/spaces/files.py
+@@ -0,0 +1,314 @@
++"""Pictures and data files a space keeps for its page and records.
++
++An upload is a folder ``files/<id>-<time>-<random>/`` in the space's shared scope with two
++create-only documents: ``content.json`` (the bytes, base64) and then ``about.json``. Without
++``about.json`` it never finished, and nobody sees it. The ID comes from the content, so a
++repeated upload finds the file it made. The folder's name is never used again, so deleting one
++can't hit a later upload of the same content, whatever became of the lock meanwhile.
++See designs/SPACES.md, "Files".
++"""
++
++from __future__ import annotations
++
++import base64
++import binascii
++import hashlib
++import json
++import re
++import secrets
++import struct
++import unicodedata
++from datetime import UTC, datetime
++from io import BytesIO
++from pathlib import PurePosixPath
++from typing import Any
++
++from omnigent.runtime.content_resolver import (
++    IMAGE_MAX_EDGE_PX,
++    compress_image_attachment,
++    image_filename_for_content_type,
++)
++from omnigent.stores.space_store import (
++    CapacityExceeded,
++    Conflict,
++    CorruptData,
++    InvalidInput,
++    NotFound,
++    SpaceFiles,
++)
++
++FILES_ROOT = "files"
++# As base64 in a document, with room for its other fields (``MAX_FILE_BYTES`` holds 2 MiB).
++MAX_SPACE_FILE_BYTES = 1400 * 1024
++MAX_SPACE_FILES = 200
++MAX_FILE_NAME_CHARS = 120
++# What a browser decodes a picture to is four bytes a pixel, whatever the file's size.
++MAX_PICTURE_PIXELS = 50_000_000
++PICTURE_TYPES = {
++    "PNG": "image/png",
++    "JPEG": "image/jpeg",
++    "MPO": "image/jpeg",  # A phone's JPEG with a second picture; browsers show the first.
++    "GIF": "image/gif",
++    "WEBP": "image/webp",
++}
++# The types a file can have, by its extension.
++FILE_TYPES = {
++    ".png": "image/png",
++    ".jpg": "image/jpeg",
++    ".jpeg": "image/jpeg",
++    ".gif": "image/gif",
++    ".webp": "image/webp",
++    ".json": "application/json",
++    ".csv": "text/csv",
++    ".txt": "text/plain",
++}
++# Descriptions asked of the store in one batch.
++_READ_TOGETHER = 50
++_FILE_ID = re.compile(r"[0-9a-f]{32}")
++_UPLOAD = re.compile(r"[0-9a-f]{32}-[0-9a-f]{1,12}-[0-9a-f]{8}")
++# No upload runs this long, so one without a description by then has stopped.
++_UNFINISHED_AFTER_S = 3600
++
++
++def file_id(value: Any) -> str:
++    if not isinstance(value, str) or _FILE_ID.fullmatch(value) is None:
++        raise InvalidInput("Invalid file ID: it is the 32-character id an upload answered")
++    return value
++
++
++def file_name(value: Any) -> str:
++    """The last part of *value*, without control characters."""
++    if not isinstance(value, str):
++        raise InvalidInput("A file needs a name")
++    name = PurePosixPath(value.replace("\\", "/")).name
++    name = "".join(char for char in name if unicodedata.category(char)[0] != "C").strip()
++    if not name or len(name) > MAX_FILE_NAME_CHARS:
++        raise InvalidInput(f"A file's name must contain 1–{MAX_FILE_NAME_CHARS} characters")
++    return name
++
++
++def describe_content(name: str, content: bytes) -> dict[str, Any]:
++    """The type of *content*, checked against its bytes, and a picture's size in pixels."""
++    expected = FILE_TYPES.get(PurePosixPath(name).suffix.lower())
++    if expected is None:
++        raise InvalidInput(f"A space keeps {', '.join(sorted(FILE_TYPES))} files")
++    if not content:
++        raise InvalidInput("The file is empty")
++    if len(content) > MAX_SPACE_FILE_BYTES:
++        raise CapacityExceeded(
++            f"A space's file can hold at most {MAX_SPACE_FILE_BYTES // 1024} KiB",
++            details={"max_bytes": MAX_SPACE_FILE_BYTES},
++        )
++    if expected.startswith("image/"):
++        return _describe_picture(content, max_pixels=MAX_PICTURE_PIXELS)
++    try:
++        text = content.decode("utf-8")
++    except ValueError as exc:
++        raise InvalidInput(f"{name} is not UTF-8 text") from exc
++    if expected == "application/json":
++        try:
++            json.loads(text, parse_constant=_refuse_constant)
++        except (ValueError, RecursionError) as exc:
++            raise InvalidInput(f"{name} is not valid JSON: {exc}") from exc
++    if "\0" in text:
++        raise InvalidInput(f"{name} is not a text file")
++    return {"type": expected}
++
++
++def _refuse_constant(value: str) -> None:
++    raise ValueError(f"{value} is not JSON")
++
++
++def _describe_picture(content: bytes, *, max_pixels: int | None) -> dict[str, Any]:
++    from PIL import Image
++
++    try:
++        with Image.open(BytesIO(content), formats=["PNG", "JPEG", "GIF", "WEBP"]) as image:
++            width, height = image.size
++            content_type = PICTURE_TYPES[str(image.format)]
++            if max_pixels is not None and width * height > max_pixels:
++                raise CapacityExceeded(
++                    f"A picture can have at most {max_pixels // 1_000_000} megapixels"
++                )
++            image.verify()
++    except (OSError, ValueError, SyntaxError, KeyError, Image.DecompressionBombError) as exc:
++        raise InvalidInput("The picture is not a valid PNG, JPEG, GIF or WebP file") from exc
++    return {"type": content_type, "width": width, "height": height}
++
++
++def shrink_picture(content: bytes) -> tuple[bytes, tuple[int, int] | None]:
++    """A picture small enough for a space, and its size before when it was scaled down.
++
++    A phone decodes a page's pictures at their full size, so one with too many pixels is scaled
++    down even when its file is small. One that says where it was taken is encoded again, which
++    leaves that out: everyone who can open the space gets the file.
++    """
++    about = _describe_picture(content, max_pixels=None)
++    too_wide = max(about["width"], about["height"]) > IMAGE_MAX_EDGE_PX
++    if not too_wide:
++        _decode(content)
++    smaller, _, before = compress_image_attachment(
++        content,
++        about["type"],
++        budget=MAX_SPACE_FILE_BYTES,
++        always=too_wide or _has_place(content),
++    )
++    return smaller, before
++
++
++def _decode(content: bytes) -> None:
++    """Refuse a picture that is cut off, which its header doesn't show; for small ones only."""
++    from PIL import Image
++
++    try:
++        with Image.open(BytesIO(content)) as image:
++            image.load()
++    except (OSError, ValueError, SyntaxError, struct.error) as exc:
++        raise InvalidInput("The picture is damaged or incomplete") from exc
++
++
++def _has_place(content: bytes) -> bool:
++    from PIL import ExifTags, Image
++
++    with Image.open(BytesIO(content)) as image:
++        try:
++            image.load()  # A PNG's XMP can follow its pixels.
++            texts = (v.encode() if isinstance(v, str) else v for v in image.info.values())
++            if any(isinstance(text, bytes) and b"GPS" in text for text in texts):
++                return True
++            return bool(image.getexif().get_ifd(ExifTags.IFD.GPSInfo))
++        except (struct.error, OSError, ValueError, SyntaxError):
++            return True  # Unreadable, so it might.
++
++
++class SpaceFileShelf:
++    """The files of one space, in its shared scope.
++
++    :param files: The scope, through the owner cache when there is one.
++    :param stored: The same scope without it: contents never change and are large, so they are
++        read from the store rather than push records out of the cache.
++    """
++
++    def __init__(self, space_id: str, files: SpaceFiles, stored: SpaceFiles) -> None:
++        self._space_id = space_id
++        self._files = files
++        self._stored = stored
++
++    def add(self, name: Any, content: Any, user_id: str) -> dict:
++        name = file_name(name)
++        if not isinstance(content, str):
++            raise InvalidInput("content must be the file as base64")
++        try:
++            data = base64.b64decode(content, validate=True)
++        except (binascii.Error, ValueError) as exc:
++            raise InvalidInput("content must be the file as base64") from exc
++        about = describe_content(name, data)
++        # A picture scaled down or misnamed may be another type than its name says.
++        name = image_filename_for_content_type(name, about["type"])
++        path = PurePosixPath(name)
++        name = path.stem[: MAX_FILE_NAME_CHARS - len(path.suffix)] + path.suffix
++        key = f"{self._space_id}\n{about['type']}\n".encode() + data
++        identifier = hashlib.sha256(key).hexdigest()[:32]
++        with self._files.exclusive(FILES_ROOT) as held:
++            if not held:
++                raise Conflict("The space is busy; try again", reason="busy")
++            names = self._names()
++            for _, known in self._uploads(names, identifier):
++                return known
++            if len(names) >= MAX_SPACE_FILES:
++                self._make_room(names)
++            now = datetime.now(UTC)
++            folder = f"{FILES_ROOT}/{identifier}-{int(now.timestamp()):x}-{secrets.token_hex(4)}"
++            self._files.mkdirs(folder)
++            self._files.create_json(
++                f"{folder}/content.json", {"base64": base64.b64encode(data).decode("ascii")}
++            )
++            about = {
++                "id": identifier,
++                "name": name,
++                "size": len(data),
++                **about,
++                "created_at": now.isoformat().replace("+00:00", "Z"),
++            }
++            self._files.create_json(f"{folder}/about.json", {**about, "created_by": user_id})
++        return about
++
++    def _make_room(self, names: list[str]) -> None:
++        """Remove uploads that never finished, which nobody can name, once none can be under way.
++
++        :raises CapacityExceeded: When there was none.
++        """
++        removed = False
++        if self._files.supports_delete:
++            finished = {name for name, _ in self._uploads(names)}
++            started_before = datetime.now(UTC).timestamp() - _UNFINISHED_AFTER_S
++            for name in names:
++                if name not in finished and int(name.split("-")[1], 16) < started_before:
++                    self._files.delete_tree(f"{FILES_ROOT}/{name}")
++                    removed = True
++        if not removed:
++            remedy = "; delete some first" if self._files.supports_delete else ""
++            raise CapacityExceeded(
++                f"A space can keep at most {MAX_SPACE_FILES} files{remedy}",
++                details={"max_files": MAX_SPACE_FILES},
++            )
++
++    def list(self) -> list[dict]:
++        """Every file, oldest first."""
++        files: dict[str, dict] = {}
++        for _, about in self._uploads(self._names()):
++            files.setdefault(about["id"], about)
++        return sorted(files.values(), key=lambda about: (about["created_at"], about["id"]))
++
++    def read(self, identifier: Any) -> dict:
++        """What is known of a file, with its bytes as ``base64``."""
++        for name, about in self._uploads(self._names(), file_id(identifier)):
++            content = self._stored.read_json(f"{FILES_ROOT}/{name}/content.json").get("base64")
++            if not isinstance(content, str):
++                raise CorruptData("A space's file is damaged")
++            return {**about, "base64": content}
++        raise NotFound("The space has no such file")
++
++    def delete(self, identifier: Any, created_at: Any) -> None:
++        """Delete the upload made at *created_at*; nothing when the file is gone.
++
++        The same content has the same ID, so without the time a repeated deletion could hit a
++        file somebody has put back.
++        """
++        identifier = file_id(identifier)
++        if not self._files.supports_delete:
++            raise InvalidInput("This server's space storage can't delete files")
++        uploads = self._uploads(self._names(), identifier)
++        meant = [name for name, about in uploads if about.get("created_at") == created_at]
++        if uploads and not meant:
++            raise Conflict(
++                "created_at must be the file's own; it may have been uploaded again since",
++                reason="uploaded_again",
++            )
++        for name in meant:
++            self._files.delete_tree(f"{FILES_ROOT}/{name}")
++
++    def _names(self) -> list[str]:
++        try:
++            names = self._files.list_paths(FILES_ROOT)
++        except NotFound:
++            return []
++        return [name for name in names if _UPLOAD.fullmatch(name)]
++
++    def _uploads(self, names: list[str], identifier: str | None = None) -> list[tuple[str, dict]]:
++        """The finished uploads among *names*, of one file when *identifier* is given, each with
++        its description without who made it; read together where the store can."""
++        if identifier is not None:
++            names = [name for name in names if name.startswith(f"{identifier}-")]
++        uploads: list[tuple[str, dict]] = []
++        for start in range(0, len(names), _READ_TOGETHER):
++            chunk = names[start : start + _READ_TOGETHER]
++            results = self._files.read_json_batch([f"{FILES_ROOT}/{n}/about.json" for n in chunk])
++            for name, result in zip(chunk, results, strict=True):
++                if isinstance(result.error, NotFound):
++                    continue
++                if result.error is not None:
++                    raise result.error
++                about = {k: v for k, v in result.value.items() if k != "created_by"}
++                uploads.append((name, about))
++        return uploads
+diff --git a/omnigent/spaces/service.py b/omnigent/spaces/service.py
+index 7ebc1b0a2fea9349443686acb30f9f7a84445f57..3fd2a0fff2b717dad2066351b5d011ad18a12a9f 100644
+--- a/omnigent/spaces/service.py
++++ b/omnigent/spaces/service.py
+@@ -82,6 +82,7 @@ from omnigent.spaces.documents import (
+     StoreLimits,
+     WriteOutcome,
+ )
++from omnigent.spaces.files import MAX_SPACE_FILES, SpaceFileShelf
+ from omnigent.spaces.progress import (
+     OPEN_STATUSES,
+     ActionProgress,
+@@ -2501,6 +2502,36 @@ class SpaceService:
+         )
+         return {"id": comment_id, "deleted": True}
+ 
++    # -- files --------------------------------------------------------------------
++
++    def _kept_files(self, space: Space) -> SpaceFileShelf:
++        return SpaceFileShelf(space.id, self._files(space), self.store.space_files(space.id))
++
++    def list_files(self, app_id: str) -> dict:
++        """The space's files, oldest first, without their contents."""
++        space, permissions = self._resolve(app_id)
++        self._require(permissions, "read")
++        return {"items": self._kept_files(space).list(), "max_files": MAX_SPACE_FILES}
++
++    def create_file(self, app_id: str, body: dict) -> dict:
++        """Keep a file with the space: everyone who can open the space can read it."""
++        space, permissions = self._resolve(app_id)
++        self._require(permissions, "publish")
++        return self._kept_files(space).add(
++            body.get("name"), body.get("base64"), self.viewer.user_id
++        )
++
++    def read_file(self, app_id: str, file_id: str) -> dict:
++        space, permissions = self._resolve(app_id)
++        self._require(permissions, "read")
++        return self._kept_files(space).read(file_id)
++
++    def delete_file(self, app_id: str, file_id: str, created_at: str | None) -> dict:
++        space, permissions = self._resolve(app_id)
++        self._require(permissions, "publish")
++        self._kept_files(space).delete(file_id, created_at)
++        return {"id": file_id, "deleted": True}
++
+     # -- revisions and publication ------------------------------------------------
+ 
+     def _check_home_capabilities(self, capabilities: Sequence[str]) -> None:
+diff --git a/omnigent/tools/builtins/spaces.py b/omnigent/tools/builtins/spaces.py
+index b5fefeb166742c0764ab34f9dda4a68196a7c79a..e159b9b5bf804858ac1398ab2bca76c4750b741a 100644
+--- a/omnigent/tools/builtins/spaces.py
++++ b/omnigent/tools/builtins/spaces.py
+@@ -255,6 +255,22 @@ SysSpaceRecordsTool = _space_tool(
+     ["space_id", "op", "collection"],
+ )
+ 
++SysSpaceFilesTool = _space_tool(
++    "sys_space_files",
++    "Pictures and data files a space shows by ID, readable by everyone who can open it. op "
++    "upload (path in your workspace), list, save (id, path, overwrite), delete (id, created_at)."
++    + _SKILL,
++    {
++        "space_id": _ID,
++        "op": {"type": "string", "enum": ["upload", "list", "save", "delete"]},
++        "path": _STRING,
++        "id": _STRING,
++        "overwrite": {"type": "boolean"},
++        "created_at": _STRING,
++    },
++    ["space_id", "op"],
++)
++
+ SPACE_TOOLS: tuple[type[Tool], ...] = (
+     SysSpaceDescribeTool,
+     SysSpaceCreateTool,
+@@ -269,5 +285,6 @@ SPACE_TOOLS: tuple[type[Tool], ...] = (
+     SysSpaceRevisionCreateTool,
+     SysSpacePublishTool,
+     SysSpaceRecordsTool,
++    SysSpaceFilesTool,
+ )
+ SPACE_TOOL_NAMES: frozenset[str] = frozenset(tool.name() for tool in SPACE_TOOLS)
+diff --git a/omnigent/tools/builtins/upload_file.py b/omnigent/tools/builtins/upload_file.py
+index e15406385fe6f3922ce77d7f57c97da8d2ae7be1..8587b22c467b4a0d0f180f17971a7650b4489818 100644
+--- a/omnigent/tools/builtins/upload_file.py
++++ b/omnigent/tools/builtins/upload_file.py
+@@ -113,7 +113,7 @@ def safe_open(resolved: Path, workspace: Path) -> BinaryIO:
+     return os.fdopen(fd, "rb")
+ 
+ 
+-def safe_write(resolved: Path, workspace: Path, content: bytes) -> None:
++def safe_write(resolved: Path, workspace: Path, content: bytes, *, replace: bool = True) -> None:
+     """
+     Write a path :func:`safe_resolve` accepted, confined like :func:`safe_open`.
+ 
+@@ -123,6 +123,8 @@ def safe_write(resolved: Path, workspace: Path, content: bytes) -> None:
+     :param resolved: Path returned by :func:`safe_resolve` for ``workspace``.
+     :param workspace: The workspace root directory.
+     :param content: What the file holds afterwards.
++    :param replace: Whether it may take an existing file's place; without it, that
++        raises ``FileExistsError``.
+     :raises ValueError: If the path is outside the workspace or is not a
+         regular file.
+     :raises OSError: If a folder is missing or a component is now a symlink.
+@@ -142,6 +144,8 @@ def safe_write(resolved: Path, workspace: Path, content: bytes) -> None:
+             if not stat.S_ISREG(old.st_mode):
+                 raise ValueError(f"Not a regular file: {name}")
+             mode = stat.S_IMODE(old.st_mode)
++        if not replace:
++            temporary = name  # Created in place: that fails when the name is taken.
+         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+         fd = os.open(at + temporary, flags, 0o666 if mode is None else mode, dir_fd=folder)
+         try:
+@@ -149,7 +153,8 @@ def safe_write(resolved: Path, workspace: Path, content: bytes) -> None:
+                 if mode is not None and hasattr(os, "fchmod"):
+                     os.fchmod(fd, mode)  # The umask took some of the old file's bits.
+                 file.write(content)
+-            os.replace(at + temporary, at + name, src_dir_fd=folder, dst_dir_fd=folder)
++            if replace:
++                os.replace(at + temporary, at + name, src_dir_fd=folder, dst_dir_fd=folder)
+         except BaseException:
+             with contextlib.suppress(OSError):
+                 os.unlink(at + temporary, dir_fd=folder)
+diff --git a/openapi.json b/openapi.json
+index 6220a8f2f9952eda181fe9b298cc6ee6c4dd53d2..3087cbbe64e51254fa7c4fb47879db9941481501 100644
+--- a/openapi.json
++++ b/openapi.json
+@@ -34092,6 +34092,222 @@
+         ]
+       }
+     },
++    "/v1/spaces/{app_id}/files": {
++      "get": {
++        "description": "The pictures and data files the space keeps, `{\"items\", \"max_files\"}`.",
++        "operationId": "list_files_v1_spaces__app_id__files_get",
++        "parameters": [
++          {
++            "in": "path",
++            "name": "app_id",
++            "required": true,
++            "schema": {
++              "title": "App Id",
++              "type": "string"
++            }
++          }
++        ],
++        "responses": {
++          "200": {
++            "content": {
++              "application/json": {
++                "schema": {}
++              }
++            },
++            "description": "Successful Response"
++          },
++          "422": {
++            "content": {
++              "application/json": {
++                "schema": {
++                  "$ref": "#/components/schemas/HTTPValidationError"
++                }
++              }
++            },
++            "description": "Validation Error"
++          }
++        },
++        "summary": "List Files",
++        "tags": [
++          "spaces"
++        ]
++      },
++      "post": {
++        "description": "Keep a file with the space, for everyone who can open it. The same content again\nanswers the file it already has.",
++        "operationId": "create_file_v1_spaces__app_id__files_post",
++        "parameters": [
++          {
++            "in": "path",
++            "name": "app_id",
++            "required": true,
++            "schema": {
++              "title": "App Id",
++              "type": "string"
++            }
++          }
++        ],
++        "requestBody": {
++          "content": {
++            "application/json": {
++              "schema": {
++                "properties": {
++                  "base64": {
++                    "type": "string"
++                  },
++                  "name": {
++                    "type": "string"
++                  }
++                },
++                "required": [
++                  "name",
++                  "base64"
++                ],
++                "type": "object"
++              }
++            }
++          },
++          "required": true
++        },
++        "responses": {
++          "201": {
++            "content": {
++              "application/json": {
++                "schema": {}
++              }
++            },
++            "description": "Successful Response"
++          },
++          "422": {
++            "content": {
++              "application/json": {
++                "schema": {
++                  "$ref": "#/components/schemas/HTTPValidationError"
++                }
++              }
++            },
++            "description": "Validation Error"
++          }
++        },
++        "summary": "Create File",
++        "tags": [
++          "spaces"
++        ]
++      }
++    },
++    "/v1/spaces/{app_id}/files/{file_id}": {
++      "delete": {
++        "description": "Delete the file uploaded at `created_at`; what refers to it shows its description\ninstead. An upload of the same content since then is a 409.",
++        "operationId": "delete_file_v1_spaces__app_id__files__file_id__delete",
++        "parameters": [
++          {
++            "in": "path",
++            "name": "app_id",
++            "required": true,
++            "schema": {
++              "title": "App Id",
++              "type": "string"
++            }
++          },
++          {
++            "in": "path",
++            "name": "file_id",
++            "required": true,
++            "schema": {
++              "title": "File Id",
++              "type": "string"
++            }
++          },
++          {
++            "in": "query",
++            "name": "created_at",
++            "required": false,
++            "schema": {
++              "anyOf": [
++                {
++                  "type": "string"
++                },
++                {
++                  "type": "null"
++                }
++              ],
++              "title": "Created At"
++            }
++          }
++        ],
++        "responses": {
++          "200": {
++            "content": {
++              "application/json": {
++                "schema": {}
++              }
++            },
++            "description": "Successful Response"
++          },
++          "422": {
++            "content": {
++              "application/json": {
++                "schema": {
++                  "$ref": "#/components/schemas/HTTPValidationError"
++                }
++              }
++            },
++            "description": "Validation Error"
++          }
++        },
++        "summary": "Delete File",
++        "tags": [
++          "spaces"
++        ]
++      },
++      "get": {
++        "description": "One file with its bytes as `base64`: always JSON, so a file never runs or shows\nas a page of this server.",
++        "operationId": "read_file_v1_spaces__app_id__files__file_id__get",
++        "parameters": [
++          {
++            "in": "path",
++            "name": "app_id",
++            "required": true,
++            "schema": {
++              "title": "App Id",
++              "type": "string"
++            }
++          },
++          {
++            "in": "path",
++            "name": "file_id",
++            "required": true,
++            "schema": {
++              "title": "File Id",
++              "type": "string"
++            }
++          }
++        ],
++        "responses": {
++          "200": {
++            "content": {
++              "application/json": {
++                "schema": {}
++              }
++            },
++            "description": "Successful Response"
++          },
++          "422": {
++            "content": {
++              "application/json": {
++                "schema": {
++                  "$ref": "#/components/schemas/HTTPValidationError"
++                }
++              }
++            },
++            "description": "Validation Error"
++          }
++        },
++        "summary": "Read File",
++        "tags": [
++          "spaces"
++        ]
++      }
++    },
+     "/v1/spaces/{app_id}/frame-errors": {
+       "post": {
+         "description": "A space frame's error report, `{\"category\", \"detail\"?}`: enumerated values only.\n\nAnswers 204 and records the category and detail on the request's audit row. A space the\nviewer can't read answers 404, and reports beyond the per-minute limit answer 429.",
+diff --git a/tests/runner/test_space_tool_dispatch.py b/tests/runner/test_space_tool_dispatch.py
+index c1879bc2d6715937a9ac5bc77a2801e33aaa2f38..b764fb552cf58de058a278c6edf6063154e095f7 100644
+--- a/tests/runner/test_space_tool_dispatch.py
++++ b/tests/runner/test_space_tool_dispatch.py
+@@ -10,6 +10,7 @@ import httpx
+ import jsonschema
+ import pytest
+ import pytest_asyncio
++from PIL import Image
+ 
+ from omnigent.automations_availability import SPACES_HEADER, without_space_tools
+ from omnigent.runner._entry import _AgentSpecCache, _resolve_agent_spec_from_server
+@@ -44,7 +45,7 @@ def _registered(spec: AgentSpec) -> set[str]:
+ 
+ 
+ def test_agents_get_the_space_tools_unless_their_spec_or_server_turns_them_off() -> None:
+-    assert len(SPACE_TOOL_NAMES) == 13
++    assert len(SPACE_TOOL_NAMES) == 14
+     assert all(name.startswith("sys_space_") for name in SPACE_TOOL_NAMES)
+     # Native harnesses see only the relay's names, so the tools must be listed there.
+     assert SPACE_TOOL_NAMES <= _ALL_LOCAL_TOOLS and SPACE_TOOL_NAMES <= _NATIVE_RELAY_BUILTIN_TOOLS
+@@ -1143,3 +1144,85 @@ async def test_viewer_scopes_round_trip_and_an_older_server_that_drops_them_is_r
+         )
+     assert "doesn't support per-viewer collections" in json.dumps(refused)
+     assert shared == {"id": "0" * 32}
++
++
++@pytest.mark.asyncio
++async def test_a_file_goes_between_the_workspace_and_a_space_without_passing_through_the_agent(
++    server: httpx.AsyncClient, tmp_path: Path
++) -> None:
++    space_id = await _board(server, _CARDS)
++    work = tmp_path / "work"
++    work.mkdir()
++    (work / "data.csv").write_text("a,b\n1,2\n")
++    Image.effect_noise((3000, 1500), 90).convert("RGB").save(work / "photo.jpg", quality=95)
++
++    async def files(op: str, roots: tuple[Path, ...] = (work,), **args) -> dict:
++        return await _call(
++            server, "sys_space_files", file_roots=roots, space_id=space_id, op=op, **args
++        )
++
++    data = await files("upload", path="data.csv")
++    assert (data["name"], data["type"], data["size"]) == ("data.csv", "text/csv", 8)
++    assert (await files("upload", path="data.csv"))["id"] == data["id"]
++    photo = await files("upload", path="photo.jpg")
++    assert photo["scaled_from"] == {"width": 3000, "height": 1500}
++    assert max(photo["width"], photo["height"]) <= 2048 and photo["size"] <= 1400 * 1024
++    assert "base64" not in json.dumps([data, photo])
++    assert [item["id"] for item in (await files("list"))["items"]] == [data["id"], photo["id"]]
++
++    taken = await files("save", id=data["id"], path="data.csv")
++    assert "set overwrite" in taken["error"]
++    saved = await files("save", id=data["id"], path="copy.csv")
++    assert saved["saved_to"] == "copy.csv" and "base64" not in saved
++    assert (work / "copy.csv").read_text() == "a,b\n1,2\n"
++    wrong = await files("save", id=data["id"], path="copy.png")
++    assert "text/csv" in wrong["error"] and not (work / "copy.png").exists()
++    (work / "copy.csv").write_text("old")
++    again = await files("save", id=data["id"], path="copy.csv", overwrite=True)
++    assert again["id"] == data["id"] and (work / "copy.csv").read_text() == "a,b\n1,2\n"
++
++    assert "created_at" in (await files("delete", id=data["id"]))["error"]
++    deleted = await files("delete", id=data["id"], created_at=data["created_at"])
++    assert deleted["deleted"] is True
++    assert (await files("save", id=data["id"], path="b.csv"))["error"]["code"] == "NOT_FOUND"
++    assert "workspace is unknown" in (await files("upload", roots=(), path="data.csv"))["error"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "path",
++    ["../out.txt", "link.txt", "folder/out.txt", "hard.txt", ".keys.txt", ".git/a.txt", "run.sh"],
++)
++async def test_a_spaces_file_comes_only_from_plain_files_in_the_workspace(
++    server: httpx.AsyncClient, tmp_path: Path, path: str
++) -> None:
++    space_id = await _board(server, _CARDS)
++    work = tmp_path / "work"
++    (work / ".git").mkdir(parents=True)
++    outside = tmp_path / "out.txt"
++    outside.write_text("private")
++    for name in (".keys.txt", ".git/a.txt", "run.sh"):
++        (work / name).write_text("private")
++    (work / "link.txt").symlink_to(outside)
++    (work / "folder").symlink_to(tmp_path)
++    (work / "hard.txt").hardlink_to(outside)
++    args = {"space_id": space_id, "file_roots": (work,)}
++
++    refused = await _call(server, "sys_space_files", op="upload", path=path, **args)
++
++    assert "error" in refused
++    assert (await _call(server, "sys_space_files", op="list", **args))["items"] == []
++
++
++@pytest.mark.asyncio
++async def test_a_server_without_files_says_so(tmp_path: Path) -> None:
++    (tmp_path / "a.txt").write_text("text")
++    transport = httpx.MockTransport(
++        lambda _request: httpx.Response(404, json={"detail": "Not Found"})
++    )
++    async with httpx.AsyncClient(transport=transport, base_url="http://server") as client:
++        for args in ({"op": "list"}, {"op": "upload", "path": "a.txt"}):
++            answer = await _call(
++                client, "sys_space_files", file_roots=(tmp_path,), space_id="a" * 32, **args
++            )
++            assert "needs an update" in answer["error"]
+diff --git a/tests/spaces/test_space_files.py b/tests/spaces/test_space_files.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ebb693aae44ae3a14ce94e2e1214047c89d0879
+--- /dev/null
++++ b/tests/spaces/test_space_files.py
+@@ -0,0 +1,288 @@
++"""Pictures and data files a space keeps: who may use them, what is accepted, and the limits."""
++
++from __future__ import annotations
++
++import base64
++from io import BytesIO
++
++import pytest
++from PIL import ExifTags, Image, PngImagePlugin
++
++from omnigent.spaces import files as files_module
++from omnigent.spaces.service import SpaceError
++from omnigent.stores.space_store import CapacityExceeded, Conflict, InvalidInput, NotFound
++from tests.spaces.conftest import EDIT, ON_EACH_STORE, READ, Fixture
++from tests.spaces.test_space_service import publish_board
++
++
++def encoded(data: bytes) -> str:
++    return base64.b64encode(data).decode()
++
++
++def stop_half_way(spaces: Fixture, app: dict, made: dict) -> str:
++    """Take *made* back to an upload that never finished; answers its folder."""
++    scope = spaces.store.space_files(app["id"])
++    [name] = [name for name in scope.list_paths("files") if name.startswith(made["id"])]
++    scope.delete_tree(f"files/{name}/about.json")
++    return name
++
++
++def picture(image_format: str = "PNG") -> bytes:
++    buffer = BytesIO()
++    image = Image.new("RGB", (4, 3), "red")
++    if image_format == "MPO":  # A phone's JPEG with a second picture in it.
++        image.save(buffer, "MPO", save_all=True, append_images=[image])
++    else:
++        image.save(buffer, image_format)
++    return buffer.getvalue()
++
++
++@ON_EACH_STORE
++def test_a_file_is_kept_once_read_by_readers_and_deleted(spaces: Fixture) -> None:
++    owner = spaces.service(1)
++    app = publish_board(owner)
++    spaces.access.share(app, 2, READ)
++    spaces.access.share(app, 3, EDIT)
++    reader, editor = spaces.service(2), spaces.service(3)
++    assert owner.list_files(app["id"])["items"] == []
++
++    data = picture()
++    made = editor.create_file(app["id"], {"name": "shots/first.png", "base64": encoded(data)})
++    assert (made["name"], made["type"], made["size"]) == ("first.png", "image/png", len(data))
++    assert (made["width"], made["height"]) == (4, 3)
++    # The same content again, from anyone who may upload, is the file already there.
++    assert owner.create_file(app["id"], {"name": "b.png", "base64": encoded(data)}) == made
++
++    assert reader.list_files(app["id"])["items"] == [made]
++    assert reader.read_file(app["id"], made["id"]) == {**made, "base64": encoded(data)}
++    for refused in (
++        lambda: reader.create_file(app["id"], {"name": "b.png", "base64": encoded(data)}),
++        lambda: reader.delete_file(app["id"], made["id"], made["created_at"]),
++    ):
++        with pytest.raises(SpaceError) as error:
++            refused()
++        assert error.value.code == "PERMISSION_DENIED"
++    with pytest.raises(NotFound):
++        spaces.service(4).read_file(app["id"], made["id"])
++
++    owner.delete_file(app["id"], made["id"], made["created_at"])
++    owner.delete_file(app["id"], made["id"], made["created_at"])
++    assert owner.list_files(app["id"])["items"] == []
++    with pytest.raises(NotFound):
++        reader.read_file(app["id"], made["id"])
++    # Uploaded again, it has its old ID, so what refers to it shows it again.
++    again = owner.create_file(app["id"], {"name": "first.png", "base64": encoded(data)})
++    assert again["id"] == made["id"]
++
++
++def test_the_same_content_in_two_spaces_has_two_ids(spaces: Fixture) -> None:
++    owner = spaces.service()
++    first, second = publish_board(owner), publish_board(owner)
++    body = {"name": "a.csv", "base64": encoded(b"a,b\n")}
++    made = owner.create_file(first["id"], body)
++    assert owner.create_file(second["id"], body)["id"] != made["id"]
++
++
++@pytest.mark.parametrize(
++    ("name", "data", "content_type"),
++    [
++        ("a.jpg", picture("JPEG"), "image/jpeg"),
++        ("a.webp", picture("WEBP"), "image/webp"),
++        ("a.gif", picture("GIF"), "image/gif"),
++        ("wrong-name.jpg", picture("PNG"), "image/png"),
++        ("a.json", b'{"a": 1}', "application/json"),
++        ("a.csv", "name\nZoë\n".encode(), "text/csv"),
++        ("A.TXT", b"text", "text/plain"),
++        ("phone.jpg", picture("MPO"), "image/jpeg"),
++    ],
++    ids=lambda value: value if isinstance(value, str) else "",
++)
++def test_the_type_comes_from_the_content(
++    spaces: Fixture, name: str, data: bytes, content_type: str
++) -> None:
++    owner = spaces.service()
++    app = publish_board(owner)
++    made = owner.create_file(app["id"], {"name": name, "base64": encoded(data)})
++    assert made["type"] == content_type
++
++
++@pytest.mark.parametrize(
++    ("name", "content"),
++    [
++        ("page.html", encoded(b"<script>1</script>")),
++        ("logo.svg", encoded(b"<svg/>")),
++        ("noext", encoded(b"text")),
++        ("a.png", encoded(b"<html>not a picture</html>")),
++        ("a.png", encoded(picture()[:40])),
++        ("a.json", encoded(b"{")),
++        ("a.json", encoded(b"[NaN]")),
++        ("a.txt", encoded(b"\xff\xfe")),
++        ("a.txt", encoded(b"a\0b")),
++        ("a.txt", encoded(b"")),
++        ("a.txt", "not base64!"),
++        ("a.txt", None),
++        ("", encoded(b"text")),
++        (None, encoded(b"text")),
++        ("a" * 120 + ".txt", encoded(b"text")),
++    ],
++)
++def test_other_content_is_refused(spaces: Fixture, name: object, content: object) -> None:
++    owner = spaces.service()
++    app = publish_board(owner)
++    before = spaces.snapshot()
++    with pytest.raises(InvalidInput):
++        owner.create_file(app["id"], {"name": name, "base64": content})
++    assert spaces.snapshot() == before
++
++
++def test_the_limits_hold(spaces: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
++    owner = spaces.service()
++    app = publish_board(owner)
++    largest = b"x" * files_module.MAX_SPACE_FILE_BYTES
++    owner.create_file(app["id"], {"name": "a.txt", "base64": encoded(largest)})
++    with pytest.raises(CapacityExceeded):
++        owner.create_file(app["id"], {"name": "b.txt", "base64": encoded(largest + b"x")})
++    monkeypatch.setattr(files_module, "MAX_PICTURE_PIXELS", 11)
++    with pytest.raises(CapacityExceeded, match="megapixels"):
++        owner.create_file(app["id"], {"name": "a.png", "base64": encoded(picture())})
++
++    monkeypatch.setattr(files_module, "MAX_SPACE_FILES", 2)
++    second = owner.create_file(app["id"], {"name": "b.txt", "base64": encoded(b"b")})
++    with pytest.raises(CapacityExceeded, match="at most 2 files"):
++        owner.create_file(app["id"], {"name": "c.txt", "base64": encoded(b"c")})
++    # A full space still answers a repeated upload, and takes another once one is deleted.
++    assert owner.create_file(app["id"], {"name": "b.txt", "base64": encoded(b"b")}) == second
++    owner.delete_file(app["id"], second["id"], second["created_at"])
++    owner.create_file(app["id"], {"name": "c.txt", "base64": encoded(b"c")})
++
++
++def test_an_upload_that_stopped_half_way_is_no_file_until_it_is_repeated(spaces: Fixture) -> None:
++    owner = spaces.service()
++    app = publish_board(owner)
++    body = {"name": "a.txt", "base64": encoded(b"text")}
++    made = owner.create_file(app["id"], body)
++    stop_half_way(spaces, app, made)
++    assert owner.list_files(app["id"])["items"] == []
++    with pytest.raises(NotFound):
++        owner.read_file(app["id"], made["id"])
++
++    assert owner.create_file(app["id"], body)["id"] == made["id"]
++    assert owner.read_file(app["id"], made["id"])["base64"] == encoded(b"text")
++
++
++@pytest.mark.parametrize("identifier", ["", "..", "a" * 31, "A" * 32, "a" * 32 + "/about"])
++def test_only_an_uploads_id_names_a_file(spaces: Fixture, identifier: str) -> None:
++    owner = spaces.service()
++    app = publish_board(owner)
++    with pytest.raises(InvalidInput):
++        owner.read_file(app["id"], identifier)
++    with pytest.raises(InvalidInput):
++        owner.delete_file(app["id"], identifier, "2027-01-01T00:00:00Z")
++
++
++def test_a_copy_leaves_the_files_behind(spaces: Fixture) -> None:
++    owner = spaces.service()
++    app = publish_board(owner)
++    owner.create_file(app["id"], {"name": "a.txt", "base64": encoded(b"text")})
++    copied = owner.copy(app["id"], {"include_data": True})
++    assert owner.list_files(copied["id"])["items"] == []
++
++
++def test_uploads_that_never_finished_make_room_in_a_full_space(
++    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    owner = spaces.service()
++    app = publish_board(owner)
++    monkeypatch.setattr(files_module, "MAX_SPACE_FILES", 2)
++    kept = owner.create_file(app["id"], {"name": "a.txt", "base64": encoded(b"a")})
++    stopped = owner.create_file(app["id"], {"name": "b.txt", "base64": encoded(b"b")})
++    folder = stop_half_way(spaces, app, stopped)
++    body = {"name": "c.txt", "base64": encoded(b"c")}
++    with pytest.raises(CapacityExceeded):  # It may still be under way.
++        owner.create_file(app["id"], body)
++
++    monkeypatch.setattr(files_module, "_UNFINISHED_AFTER_S", -5)
++    made = owner.create_file(app["id"], body)
++
++    listed = owner.list_files(app["id"])["items"]
++    assert [item["id"] for item in listed] == [kept["id"], made["id"]]
++    kept_folders = spaces.store.space_files(app["id"]).list_paths("files")
++    assert len(kept_folders) == 2 and folder not in kept_folders
++
++
++def test_a_small_photo_loses_its_place_and_others_stay_as_they_are() -> None:
++    assert files_module.shrink_picture(picture("JPEG")) == (picture("JPEG"), None)
++    exif = Image.Exif()
++    exif.get_ifd(ExifTags.IFD.GPSInfo)[ExifTags.GPS.GPSLatitudeRef] = "N"
++    buffer = BytesIO()
++    Image.new("RGB", (4, 3), "red").save(buffer, "JPEG", exif=exif)
++    located = buffer.getvalue()
++    xmp = b'<x:xmpmeta xmlns:x="adobe:ns:meta/" exif:GPSLatitude="1,2N"/>'
++    buffer = BytesIO()
++    Image.new("RGB", (4, 3), "red").save(buffer, "JPEG", xmp=xmp)
++
++    text = PngImagePlugin.PngInfo()
++    text.add_itxt("XML:com.adobe.xmp", xmp.decode(), zip=True)
++    compressed = BytesIO()
++    Image.new("RGB", (4, 3), "red").save(compressed, "PNG", pnginfo=text)
++    assert b"GPS" not in compressed.getvalue()
++
++    for photo in (located, buffer.getvalue(), compressed.getvalue()):
++        assert files_module._has_place(photo)
++        cleaned, scaled_from = files_module.shrink_picture(photo)
++        assert scaled_from is None and not files_module._has_place(cleaned)
++        with Image.open(BytesIO(cleaned)) as image:
++            assert image.size == (4, 3)
++
++
++def test_a_repeated_deletion_spares_a_file_put_back_since(spaces: Fixture) -> None:
++    owner = spaces.service()
++    app = publish_board(owner)
++    body = {"name": "a.txt", "base64": encoded(b"a")}
++    first = owner.create_file(app["id"], body)
++    owner.delete_file(app["id"], first["id"], first["created_at"])
++    again = owner.create_file(app["id"], body)
++    assert again["id"] == first["id"]
++
++    with pytest.raises(Conflict):
++        owner.delete_file(app["id"], first["id"], first["created_at"])
++
++    assert owner.list_files(app["id"])["items"] == [again]
++
++
++def test_a_deletion_without_its_lock_still_spares_a_file_put_back(
++    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    owner = spaces.service()
++    app = publish_board(owner)
++    body = {"name": "a.txt", "base64": encoded(b"a")}
++    first = owner.create_file(app["id"], body)
++    look = files_module.SpaceFileShelf._uploads
++
++    def look_then_lose_the_race(self, names, identifier=None):
++        found = look(self, names, identifier)
++        monkeypatch.setattr(files_module.SpaceFileShelf, "_uploads", look)
++        owner.delete_file(app["id"], first["id"], first["created_at"])
++        owner.create_file(app["id"], body)
++        return found
++
++    monkeypatch.setattr(files_module.SpaceFileShelf, "_uploads", look_then_lose_the_race)
++    owner.delete_file(app["id"], first["id"], first["created_at"])
++
++    assert owner.read_file(app["id"], first["id"])["created_at"] != first["created_at"]
++
++
++def test_a_cut_off_picture_is_refused_and_a_name_follows_the_type(spaces: Fixture) -> None:
++    buffer = BytesIO()
++    Image.effect_noise((200, 200), 80).save(buffer, "JPEG")
++    with pytest.raises(InvalidInput):
++        files_module.shrink_picture(buffer.getvalue()[: len(buffer.getvalue()) // 2])
++
++    owner = spaces.service()
++    app = publish_board(owner)
++    made = owner.create_file(app["id"], {"name": "a.png", "base64": encoded(picture("WEBP"))})
++    assert (made["name"], made["type"]) == ("a.webp", "image/webp")
++    long = {"name": "b" * 116 + ".png", "base64": encoded(picture("GIF") + b"b")}
++    assert len(owner.create_file(app["id"], long)["name"]) == 120
++    webp = {"name": "c" * 116 + ".png", "base64": encoded(picture("WEBP") + b"cc")}
++    assert owner.create_file(app["id"], webp)["name"] == "c" * 115 + ".webp"
+diff --git a/tests/spaces/test_space_skill.py b/tests/spaces/test_space_skill.py
+index b285a0cd2c560990e902d4d9dfad6ebd2b8fd838..28574dd0b9c288aa8a665f4ddf18e626c09c8ffd 100644
+--- a/tests/spaces/test_space_skill.py
++++ b/tests/spaces/test_space_skill.py
+@@ -77,6 +77,7 @@ def test_every_reference_the_skill_names_exists() -> None:
+     assert named == {
+         "references/sdk.md",
+         "references/records.md",
++        "references/files.md",
+         "references/revisions.md",
+         "references/design.md",
+         "references/example-page.html",
+@@ -423,13 +424,14 @@ def test_the_skill_stays_a_short_first_build_guide() -> None:
+ def test_the_tool_schemas_stay_small_and_point_to_the_skill() -> None:
+     schemas = {tool.name(): tool().get_schema() for tool in SPACE_TOOLS}
+     # Every turn carries these; the how-to belongs in the skill.
+-    assert sum(len(json.dumps(schema)) for schema in schemas.values()) < 7500
++    assert sum(len(json.dumps(schema)) for schema in schemas.values()) < 8200
+     for name in (
+         "sys_space_create",
+         "sys_space_revision_create",
+         "sys_space_publish",
+         "sys_space_action_update",
+         "sys_space_records",
++        "sys_space_files",
+     ):
+         assert "Load the space skill" in schemas[name]["function"]["description"], name
+ 
+diff --git a/tests/tools/test_manager.py b/tests/tools/test_manager.py
+index 6c84201743fec4e805b46de8def7521b5a5640e4..9d23674d22a410dca59c3c616748b071158ea3ce 100644
+--- a/tests/tools/test_manager.py
++++ b/tests/tools/test_manager.py
+@@ -1918,13 +1918,13 @@ def test_tool_groups_false_drops_only_that_group(group: str) -> None:
+ 
+ def test_tool_groups_all_false_keeps_the_load_bearing_tools() -> None:
+     """
+-    With every group off, the 38 gated tools are gone but the session
++    With every group off, the 40 gated tools are gone but the session
+     reads, ``sys_session_rename`` and ``sys_cancel_task`` stay: multi-agent
+     participation and async handles depend on them, so they have no key.
+     """
+     names = _tool_names(_grouped_spec(**dict.fromkeys(_TOOL_GROUP_MEMBERS, False)))
+     gated = frozenset().union(*_TOOL_GROUP_MEMBERS.values())
+-    assert len(gated) == 39
++    assert len(gated) == 40
+     assert not (gated & names)
+     assert {
+         "sys_session_list",
+diff --git a/web/src/spaces/api/spaceApi.ts b/web/src/spaces/api/spaceApi.ts
+index 28fb9899bbb31fb4018aa2d9517f89edc3b4a5db..069595fd1990b112bc0a9988d2fb175dfaca1ede 100644
+--- a/web/src/spaces/api/spaceApi.ts
++++ b/web/src/spaces/api/spaceApi.ts
+@@ -6,6 +6,7 @@ import { SLICE_KEY_HEADER } from "@/lib/routingKey";
+ import { ApiError, apiErrorFromResponse, SIGN_IN_EXPIRED_CODE } from "@/lib/sessionsApi";
+ 
+ import type {
++  SpaceFileContent,
+   SpaceCapability,
+   SpaceSessionListRequest,
+   SpaceViewerSession,
+@@ -1056,6 +1057,28 @@ export async function setSpaceSession(appId: string, sessionId: string): Promise
+   }
+ }
+ 
++/** One of the pictures and data files the space keeps, with its bytes. */
++export async function getSpaceFile(
++  appId: string,
++  fileId: string,
++  signal?: AbortSignal,
++): Promise<SpaceFileContent> {
++  const body = await spaceRequest(appPath(appId, `/files/${encodeURIComponent(fileId)}`), {
++    signal,
++  });
++  if (!isRecord(body) || typeof body.type !== "string" || typeof body.base64 !== "string") {
++    throw malformed("file");
++  }
++  const text = atob(body.base64);
++  const bytes = new Uint8Array(text.length);
++  for (let index = 0; index < text.length; index += 1) bytes[index] = text.charCodeAt(index);
++  return {
++    name: typeof body.name === "string" ? body.name : "",
++    type: body.type,
++    bytes: bytes.buffer,
++  };
++}
++
+ export async function getSpaceContent(appId: string, signal?: AbortSignal): Promise<SpaceContent> {
+   return parseContent(await spaceRequest(appPath(appId, "/content"), { signal }));
+ }
+diff --git a/web/src/spaces/host/SpaceFrame.tsx b/web/src/spaces/host/SpaceFrame.tsx
+index 123771c37c9107d3c6f9079f80c0759447ba9d3f..5a9314fe4b730a97a9c5d49e66c9fbf372cb592e 100644
+--- a/web/src/spaces/host/SpaceFrame.tsx
++++ b/web/src/spaces/host/SpaceFrame.tsx
+@@ -114,6 +114,7 @@ import {
+ import type { Space, SpaceActionSession, SpaceContent } from "../api/spaceApi";
+ import {
+   callSpaceRpc,
++  getSpaceFile,
+   getSpaceActionProgress,
+   listViewerSessions,
+   reportSpaceFrameError,
+@@ -1724,6 +1725,9 @@ export function SpaceFrame({
+               }
+             },
+         listSessions: preview ? undefined : listSessions,
++        readFile: preview
++          ? undefined
++          : (fileId, signal) => getSpaceFile(latest.app.id, fileId, signal),
+         tickets: preview
+           ? undefined
+           : {
+diff --git a/web/src/spaces/host/spaceBridge.test.ts b/web/src/spaces/host/spaceBridge.test.ts
+index 169255932b8f51c5be98f0380aeecd016cca43ac..3e51c5dcab4e82463f97815788a2286732c3b13f 100644
+--- a/web/src/spaces/host/spaceBridge.test.ts
++++ b/web/src/spaces/host/spaceBridge.test.ts
+@@ -23,8 +23,10 @@ class FakeHostPort implements SpacePort {
+   readonly listeners = new Set<Listener>();
+   closed = false;
+ 
+-  postMessage(message: unknown): void {
++  transferred: Transferable[] = [];
++  postMessage(message: unknown, { transfer = [] }: StructuredSerializeOptions = {}): void {
+     this.posted.push(message);
++    this.transferred.push(...transfer);
+   }
+   addEventListener(_type: "message", listener: Listener): void {
+     this.listeners.add(listener);
+@@ -2148,3 +2150,65 @@ describe("bridge reports", () => {
+     expect(onRpcFailed).not.toHaveBeenCalled();
+   });
+ });
++
++describe("the space's files", () => {
++  const FILE_ID = "a".repeat(32);
++
++  it("hands a file's bytes over without copying them, also before the page is shown", async () => {
++    const bytes = new ArrayBuffer(100_000);
++    const readFile = vi.fn(async () => ({ name: "a.png", type: "image/png", bytes }));
++    const { port } = start({ readFile, standby: true });
++
++    port.fromFrame(request("r1", "files.v1.get", { id: FILE_ID }));
++
++    await vi.waitFor(() => expect(port.responseFor("r1")).toBeDefined());
++    expect(readFile).toHaveBeenCalledWith(FILE_ID, expect.any(AbortSignal));
++    expect(port.responseFor("r1")).toMatchObject({
++      ok: true,
++      result: { name: "a.png", type: "image/png", bytes },
++    });
++    expect(port.transferred).toEqual([bytes]);
++  });
++
++  it.each([
++    ["another path", { id: "../../sessions" }, "INVALID_ARGUMENT"],
++    ["more than an ID", { id: FILE_ID, space: "other" }, "INVALID_ARGUMENT"],
++    ["a file past the limit", { id: FILE_ID }, "DATA_LOSS"],
++  ])("refuses %s", async (_, params, code) => {
++    const bytes = new ArrayBuffer(1400 * 1024 + 1);
++    const readFile = vi.fn(async () => ({ name: "a.png", type: "image/png", bytes }));
++    const { port } = start({ readFile });
++
++    port.fromFrame(request("r1", "files.v1.get", params));
++
++    await vi.waitFor(() =>
++      expect(port.responseFor("r1")).toMatchObject({ ok: false, error: { code } }),
++    );
++    expect(readFile).toHaveBeenCalledTimes(code === "INVALID_ARGUMENT" ? 0 : 1);
++  });
++
++  it("refuses files where the host has none to give, as in a preview", async () => {
++    const { port } = start();
++    port.fromFrame(request("r1", "files.v1.get", { id: FILE_ID }));
++    await vi.waitFor(() =>
++      expect(port.responseFor("r1")).toMatchObject({ ok: false, error: { code: "UNSUPPORTED" } }),
++    );
++  });
++
++  it("gives files two calls of their own beside the page's eight", async () => {
++    const pending = new Promise<never>(() => {});
++    const { port } = start({ readFile: () => pending, callRpc: () => pending });
++    for (let index = 0; index < 8; index += 1) {
++      port.fromFrame(request(`d${index}`, "data.v1.list", { collection: "cards" }));
++    }
++    for (const id of ["f0", "f1", "f2"]) {
++      port.fromFrame(request(id, "files.v1.get", { id: FILE_ID }));
++    }
++    port.fromFrame(request("d8", "data.v1.list", { collection: "cards" }));
++
++    const refused = { ok: false, error: { code: "RESOURCE_EXHAUSTED" } };
++    expect(port.responseFor("f2")).toMatchObject(refused);
++    expect(port.responseFor("d8")).toMatchObject(refused);
++    for (const id of ["d7", "f0", "f1"]) expect(port.responseFor(id)).toBeUndefined();
++  });
++});
+diff --git a/web/src/spaces/host/spaceBridge.ts b/web/src/spaces/host/spaceBridge.ts
+index 311b828cb680f1384cbe53f65cd259f7ff010502..6dee7c560b0920412fe8a7df09d0c9bcf9de9135 100644
+--- a/web/src/spaces/host/spaceBridge.ts
++++ b/web/src/spaces/host/spaceBridge.ts
+@@ -11,6 +11,7 @@ import type {
+   SpaceCachedRead,
+   SpaceInitContext,
+   SpaceMethod,
++  SpaceFileContent,
+   SpaceNavigationDisplay,
+   SpaceNavigationMethod,
+   SpacePendingInputItem,
+@@ -40,7 +41,7 @@ import {
+ } from "../sdk/spaceProtocol";
+ 
+ export interface SpacePort {
+-  postMessage: (message: unknown) => void;
++  postMessage: (message: unknown, options?: StructuredSerializeOptions) => void;
+   addEventListener: (type: "message", listener: (event: MessageEvent) => void) => void;
+   removeEventListener: (type: "message", listener: (event: MessageEvent) => void) => void;
+   start?: () => void;
+@@ -143,6 +144,11 @@ export interface StartSpaceBridgeOptions {
+   tickets?: {
+     read: (request: SpaceTicketRequest, signal: AbortSignal) => Promise<unknown>;
+   };
++  /**
++   * Reads one of the space's files for `files.v1.get`. Throw a `BridgeError` or a `SpaceApiError`
++   * to refuse. Without it, file calls are refused.
++   */
++  readFile?: (fileId: string, signal: AbortSignal) => Promise<SpaceFileContent>;
+   /**
+    * Answers `sessions.v1.pendingInput` and `sessions.v1.showPendingInput`. `read` resolves `null`
+    * when the viewer does not let the space see their sessions. `show` opens the session's own
+@@ -303,6 +309,17 @@ const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
+ // An RRULE as Automations stores it, such as `FREQ=DAILY;BYHOUR=9;BYMINUTE=0`.
+ const RRULE = /^[A-Z]+=[A-Za-z0-9,+-]+(;[A-Z]+=[A-Za-z0-9,+-]+)*$/;
+ 
++const FILE_ID = /^[0-9a-f]{32}$/;
++
++function toFileId(params: Record<string, unknown>): string {
++  requireKeys(params, ["id"]);
++  const id = requireString(params, "id", 32);
++  if (!FILE_ID.test(id)) {
++    throw new BridgeError("INVALID_ARGUMENT", "Invalid file ID");
++  }
++  return id;
++}
++
+ /** Validates a `sessions.v1.list` call answered by the host. */
+ export function toSessionListRequest(params: Record<string, unknown>): SpaceSessionListRequest {
+   requireKeys(params, [], ["limit", "after"]);
+@@ -796,6 +813,7 @@ export function toRpcParams(
+       }
+       return result;
+     }
++    case "files.v1.get":
+     case "sessions.v1.pendingInput":
+     case "sessions.v1.showPendingInput":
+     case "tickets.v1.summary":
+@@ -875,6 +893,7 @@ export function toSdkResult(method: SpaceMethod, result: unknown): unknown {
+       return { id: result.id, version: result.version, deleted: true };
+     case "sessions.v1.list":
+       return isRecord(result) ? snakeToCamelKeys(result) : result;
++    case "files.v1.get":
+     case "sessions.v1.pendingInput":
+     case "sessions.v1.showPendingInput":
+     case "tickets.v1.summary":
+@@ -1009,6 +1028,7 @@ const MAX_PAGE_STATES_PER_MINUTE = 60;
+ /** What a page not shown yet may call besides reading records: none of it asks or changes anything. */
+ const STANDBY_METHODS: ReadonlySet<SpaceMethod> = new Set<SpaceMethod>([
+   "agent.v1.progress",
++  "files.v1.get",
+   "ui.v1.pageState",
+ ]);
+ 
+@@ -1031,6 +1051,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+     onSelection,
+     onPageState,
+     listSessions,
++    readFile,
+     tickets,
+     pendingInput,
+     watchCache,
+@@ -1042,6 +1063,9 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+   const now = options.now ?? Date.now;
+   const granted = new Set<SpaceCapability>(context.capabilities);
+   const inFlight = new Map<string, AbortController>();
++  /** Those of the calls in flight that read a file. */
++  const fileReads = new WeakSet<AbortController>();
++  const recentFileReads: number[] = [];
+   const recentRequests: number[] = [];
+   const recentPageStates: number[] = [];
+   let violations = 0;
+@@ -1058,7 +1082,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+   let consentPending = false;
+   const sessionDeadlines = new Set<CallDeadline>();
+ 
+-  function respond(message: SpaceResponseMessage): void {
++  function respond(message: SpaceResponseMessage, transfer?: Transferable[]): void {
+     if (closed) {
+       return;
+     }
+@@ -1075,7 +1099,8 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+       });
+       return;
+     }
+-    port.postMessage(message);
++    if (transfer) port.postMessage(message, { transfer });
++    else port.postMessage(message);
+   }
+ 
+   function fail(id: string, error: SpaceWireError): void {
+@@ -1343,6 +1368,30 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+         }
+         return;
+       }
++      if (message.method === "files.v1.get") {
++        const fileId = toFileId(message.params);
++        if (!readFile) {
++          throw new BridgeError("UNSUPPORTED", "This page's files can't be shown here.");
++        }
++        const { name, type, bytes } = await readFile(fileId, controller.signal);
++        // The message budget counts JSON, which says nothing of a buffer's size.
++        if (bytes.byteLength > SPACE_LIMITS.maxFileBytes) {
++          throw new BridgeError("DATA_LOSS", "The file exceeds its size limit.");
++        }
++        if (stillCurrent()) {
++          respond(
++            {
++              v: SPACE_PROTOCOL_VERSION,
++              kind: "response",
++              id: message.id,
++              ok: true,
++              result: { name, type, bytes },
++            },
++            [bytes],
++          );
++        }
++        return;
++      }
+       if (message.method === "sessions.v1.list" && listSessions) {
+         const page = await listSessions(toSessionListRequest(message.params), controller.signal);
+         if (page === null) {
+@@ -1504,10 +1553,17 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+     }
+     // Whether a page may be replaced must not wait for its reads: it has a budget of its own.
+     const handingOver = message.method === "ui.v1.pageState";
++    // So have files, or a page full of pictures would crowd out its own calls.
++    const readingFile = message.method === "files.v1.get";
++    let filesInFlight = 0;
++    for (const other of inFlight.values()) if (fileReads.has(other)) filesInFlight += 1;
+     const allowed = handingOver
+       ? withinRateBudget(recentPageStates, MAX_PAGE_STATES_PER_MINUTE)
+-      : inFlight.size < SPACE_LIMITS.maxInFlightRequests &&
+-        withinRateBudget(recentRequests, SPACE_LIMITS.maxRequestsPerMinute);
++      : readingFile
++        ? filesInFlight < SPACE_LIMITS.maxFileLoads &&
++          withinRateBudget(recentFileReads, SPACE_LIMITS.maxRequestsPerMinute)
++        : inFlight.size - filesInFlight < SPACE_LIMITS.maxInFlightRequests &&
++          withinRateBudget(recentRequests, SPACE_LIMITS.maxRequestsPerMinute);
+     if (!allowed) {
+       fail(message.id, {
+         code: "RESOURCE_EXHAUSTED",
+@@ -1519,6 +1575,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+     }
+     const controller = new AbortController();
+     inFlight.set(message.id, controller);
++    if (readingFile) fileReads.add(controller);
+     void run(message, controller);
+   }
+ 
+diff --git a/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts b/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts
+index b9567cbedb558e804511c35eee4d29f83218f472..f3a18bba5502bed32c0871b81eeda33e633c49aa 100644
+--- a/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts
++++ b/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts
+@@ -89,6 +89,8 @@ function loadRuntime(
+     document?: Document;
+     MutationObserver?: typeof MutationObserver;
+     globals?: Record<string, unknown>;
++    /** Further names the frame's script sees, such as the browser's URL. */
++    scope?: Record<string, unknown>;
+     /** The frame's timer, for a test that needs to see what the runtime throws from one. */
+     setTimeout?: typeof setTimeout;
+     /** The frame's random source for jitter; 0.5 leaves every delay at its base. */
+@@ -126,6 +128,8 @@ function loadRuntime(
+     AbortController,
+     crypto,
+     TextEncoder,
++    Blob,
++    ...dom.scope,
+     setTimeout: dom.setTimeout ?? setTimeout,
+     clearTimeout,
+     Math: Object.create(Math, { random: { value: dom.random ?? (() => 0.5) } }),
+@@ -5438,3 +5442,249 @@ describe("omnigent SDK tickets", () => {
+     expect(requestsOn(hostPort, sentBefore)).toEqual([]);
+   });
+ });
++
++describe("the space's files", () => {
++  const [FIRST, SECOND, THIRD] = ["a", "b", "c"].map((digit) => digit.repeat(32));
++  type FileRequest = { id: string; method: string; params: { id: string } };
++  const wanted = (port: FakePort) =>
++    (port.peer?.posted as FileRequest[]).filter((message) => message.method === "files.v1.get");
++  const bytesOf = (text: string) => new TextEncoder().encode(text).buffer;
++  const settled = () =>
++    new Promise((resolve) => {
++      setTimeout(resolve, 0);
++    });
++
++  function pictures(html: string, seesScreen = true) {
++    const doc = document.implementation.createHTMLDocument("space");
++    doc.body.innerHTML = html;
++    const made: string[] = [];
++    const revoked: string[] = [];
++    let onScreen: (entries: { target: Element; isIntersecting: boolean }[]) => void = () => {};
++    const scope: Record<string, unknown> = {
++      URL: {
++        createObjectURL: () => {
++          made.push(`blob:${made.length + 1}`);
++          return made[made.length - 1];
++        },
++        revokeObjectURL: (url: string) => revoked.push(url),
++      },
++    };
++    if (seesScreen) {
++      scope.IntersectionObserver = class {
++        constructor(callback: typeof onScreen) {
++          onScreen = callback;
++        }
++        observe() {}
++        unobserve() {}
++        disconnect() {}
++      };
++    }
++    // The timers that let a picture go are run by the test; others run as usual.
++    const letGo: (() => void)[] = [];
++    const timers = ((run: () => void, ms?: number) =>
++      ms === 10_000 ? letGo.push(run) : setTimeout(run, ms)) as unknown as typeof setTimeout;
++    const runtime = loadRuntime({ document: doc, MutationObserver, scope, setTimeout: timers });
++    const cross = (isIntersecting: boolean, ids: string[]) =>
++      onScreen(ids.map((id) => ({ target: doc.getElementById(id) as Element, isIntersecting })));
++    const show = (...ids: string[]) => cross(true, ids);
++    const leave = (...ids: string[]) => cross(false, ids);
++    const timePasses = () => letGo.splice(0).forEach((run) => run());
++    return { doc, runtime, show, leave, made, revoked, timePasses };
++  }
++
++  it("gives a page a file's bytes and text, two at a time", async () => {
++    const { hostPort, client } = await connected(loadRuntime());
++    const blob = client.files.blob(FIRST);
++    const text = client.files.text(SECOND);
++    const refused = client.files.blob(THIRD);
++    expect(wanted(hostPort).map((message) => message.params.id)).toEqual([FIRST, SECOND]);
++
++    const [one, two] = wanted(hostPort);
++    const file = { name: "a.csv", type: "text/csv", bytes: bytesOf("a,b") };
++    respond(hostPort, { id: one.id, ok: true, result: file });
++    respond(hostPort, { id: two.id, ok: true, result: file });
++    expect((await blob).type).toBe("text/csv");
++    expect(await text).toBe("a,b");
++
++    await vi.waitFor(() => expect(wanted(hostPort)).toHaveLength(3));
++    const error = { code: "NOT_FOUND", message: "The space has no such file" };
++    respond(hostPort, { id: wanted(hostPort)[2].id, ok: false, error });
++    await expect(refused).rejects.toMatchObject({ code: "NOT_FOUND" });
++  });
++
++  it("fills in a picture once it nears the screen, and lets it go with its last element", async () => {
++    const { doc, runtime, show, made, revoked, timePasses } = pictures(
++      `<img id="one" alt="One" data-omnigent-file="${FIRST}"><div id="list"></div>`,
++    );
++    const { hostPort } = await connected(runtime);
++    const one = doc.getElementById("one") as HTMLImageElement;
++    await settled();
++    expect(wanted(hostPort)).toHaveLength(0);
++
++    // The same picture in an element the page adds later shares the download.
++    const list = doc.getElementById("list") as HTMLElement;
++    list.innerHTML = `<p><img id="two" data-omnigent-file="${FIRST}"></p>`;
++    await settled();
++    show("one", "two");
++    expect(wanted(hostPort)).toHaveLength(1);
++    const file = { name: "a.png", type: "image/png", bytes: bytesOf("x") };
++    respond(hostPort, { id: wanted(hostPort)[0].id, ok: true, result: file });
++    await vi.waitFor(() => expect(one.getAttribute("src")).toBe("blob:1"));
++    expect(doc.getElementById("two")?.getAttribute("src")).toBe("blob:1");
++
++    // Moved within the page, it stays; removed or pointed at another file, it is let go.
++    list.append(one);
++    await settled();
++    expect(one.getAttribute("src")).toBe("blob:1");
++    doc.getElementById("two")?.remove();
++    await settled();
++    timePasses();
++    expect(revoked).toEqual([]);
++    one.setAttribute("data-omnigent-file", SECOND);
++    await settled();
++    expect(one.hasAttribute("src")).toBe(false);
++    timePasses();
++    expect(revoked).toEqual(["blob:1"]);
++    show("one");
++    respond(hostPort, { id: wanted(hostPort)[1].id, ok: true, result: file });
++    await vi.waitFor(() => expect(one.getAttribute("src")).toBe("blob:2"));
++    expect(made).toHaveLength(2);
++  });
++
++  it("keeps a picture while the page rebuilds its list, at once or after clearing it", async () => {
++    const html = `<p><img id="one" data-omnigent-file="${FIRST}"></p>`;
++    const { doc, runtime, show, revoked, timePasses } = pictures(`<div id="list">${html}</div>`);
++    const { hostPort } = await connected(runtime);
++    show("one");
++    const file = { name: "a.png", type: "image/png", bytes: bytesOf("x") };
++    respond(hostPort, { id: wanted(hostPort)[0].id, ok: true, result: file });
++    const source = () => doc.getElementById("one")?.getAttribute("src");
++    await vi.waitFor(() => expect(source()).toBe("blob:1"));
++    const list = doc.getElementById("list") as HTMLElement;
++
++    list.innerHTML = html;
++    await settled();
++    expect(source()).toBe("blob:1");
++    list.innerHTML = "";
++    await settled();
++    list.innerHTML = html;
++    await settled();
++    timePasses();
++    expect(source()).toBe("blob:1");
++    expect(revoked).toEqual([]);
++    expect(wanted(hostPort)).toHaveLength(1);
++  });
++
++  it("leaves a deleted picture to its alt text, and asks again later", async () => {
++    const html = `<img id="one" alt="One" data-omnigent-file="${FIRST}">`;
++    const { doc, runtime, timePasses } = pictures(`<div id="list">${html}</div>`, false);
++    const { hostPort } = await connected(runtime);
++    const list = doc.getElementById("list") as HTMLElement;
++    const failure = () => doc.getElementById("one")?.dataset.omnigentFileError;
++    const error = { code: "NOT_FOUND", message: "The space has no such file" };
++    respond(hostPort, { id: wanted(hostPort)[0].id, ok: false, error });
++    await vi.waitFor(() => expect(failure()).toBe("NOT_FOUND"));
++    expect(doc.getElementById("one")?.hasAttribute("src")).toBe(false);
++
++    // A page that rebuilds its list often asks once in a while, not each time.
++    for (let round = 0; round < 3; round += 1) {
++      list.innerHTML = html;
++      await vi.waitFor(() => expect(failure()).toBe("NOT_FOUND"));
++    }
++    expect(wanted(hostPort)).toHaveLength(1);
++    timePasses();
++    list.innerHTML = html;
++    await vi.waitFor(() => expect(wanted(hostPort)).toHaveLength(2));
++  });
++
++  it("ends a file still waiting for its turn when it is cancelled or late", async () => {
++    const { hostPort, client } = await connected(loadRuntime());
++    for (const id of [FIRST, SECOND]) client.files.blob(id).catch(() => {});
++    const abort = new AbortController();
++    const cancelled = client.files.blob(THIRD, { signal: abort.signal });
++    const late = client.files.blob(THIRD, { timeoutMs: 100 });
++    abort.abort();
++    await expect(cancelled).rejects.toMatchObject({ code: "CANCELLED" });
++    await expect(late).rejects.toMatchObject({ code: "DEADLINE_EXCEEDED" });
++
++    const error = { code: "NOT_FOUND", message: "The space has no such file" };
++    for (const { id } of wanted(hostPort)) respond(hostPort, { id, ok: false, error });
++    await settled();
++    expect(wanted(hostPort)).toHaveLength(2);
++  });
++
++  it("loads a picture beside a full set of the page's own calls", async () => {
++    const { runtime, show } = pictures(`<img id="one" data-omnigent-file="${FIRST}">`);
++    const { hostPort, client } = await connected(runtime);
++    const cards = client.data.collection("cards");
++    for (let index = 0; index < 8; index += 1) cards.get(`c${index}`).catch(() => {});
++    show("one");
++    expect(wanted(hostPort)).toHaveLength(1);
++  });
++
++  it("skips pictures scrolled past, and lets the longest gone go once many are kept", async () => {
++    const ids = Array.from({ length: 45 }, (_, index) => index.toString(16).padStart(32, "0"));
++    const { doc, runtime, show, leave, revoked, timePasses } = pictures(
++      ids.map((id) => `<img id="${id}" data-omnigent-file="${id}">`).join(""),
++    );
++    const { hostPort } = await connected(runtime);
++    const answered = new Set<string>();
++    const answerAll = async () => {
++      for (;;) {
++        const open = wanted(hostPort).filter((message) => !answered.has(message.id));
++        if (open.length === 0) return;
++        for (const { id } of open) {
++          answered.add(id);
++          const file = { name: "a.png", type: "image/png", bytes: bytesOf("x") };
++          respond(hostPort, { id, ok: true, result: file });
++        }
++        await settled();
++      }
++    };
++
++    // Two load; the third left before its turn, and the fourth is next.
++    show(...ids.slice(0, 4));
++    leave(ids[2]);
++    await answerAll();
++    expect(wanted(hostPort).map((message) => message.params.id)).toEqual([ids[0], ids[1], ids[3]]);
++
++    show(...ids);
++    await answerAll();
++    leave(...ids);
++    const source = (id: string) => doc.getElementById(id)?.getAttribute("src") ?? "";
++    expect(ids.filter((id) => source(id).startsWith("data:"))).toEqual(ids.slice(0, 5));
++    timePasses();
++    expect(revoked).toHaveLength(5);
++    const before = wanted(hostPort).length;
++    show(ids[0], ids[44]);
++    await answerAll();
++    expect(wanted(hostPort)).toHaveLength(before + 1);
++    expect(source(ids[0])).toMatch(/^blob:/);
++
++    // One deleted meanwhile shows its alt text, not the empty picture that kept its place.
++    show(ids[1]);
++    const error = { code: "NOT_FOUND", message: "The space has no such file" };
++    respond(hostPort, { id: wanted(hostPort)[before + 1].id, ok: false, error });
++    await settled();
++    expect(doc.getElementById(ids[1])?.hasAttribute("src")).toBe(false);
++  });
++
++  it("waits while the page is off screen instead of asking again and again", async () => {
++    const { doc, runtime, show } = pictures(`<img id="one" data-omnigent-file="${FIRST}">`);
++    const { hostPort } = await connected(runtime);
++    const visibility = (hidden: boolean) =>
++      hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden });
++    show("one");
++    visibility(true);
++    const error = { code: "UNAVAILABLE", message: "The space is not shown." };
++    respond(hostPort, { id: wanted(hostPort)[0].id, ok: false, error });
++    await settled();
++    expect(wanted(hostPort)).toHaveLength(1);
++
++    visibility(false);
++    await vi.waitFor(() => expect(wanted(hostPort)).toHaveLength(2));
++    const file = { name: "a.png", type: "image/png", bytes: bytesOf("x") };
++    respond(hostPort, { id: wanted(hostPort)[1].id, ok: true, result: file });
++    await vi.waitFor(() => expect(doc.getElementById("one")?.getAttribute("src")).toBe("blob:1"));
++  });
++});
+diff --git a/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts b/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts
+index d1f271d7cd666a6f015d65304eb617f8d3fb7642..66f9d4e85a98fcdf9350079d5be38b62e0ab08da 100644
+--- a/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts
++++ b/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts
+@@ -197,6 +197,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+         applyTheme(data.context.theme, false);
+       }
+       startPermissionGuards(initContext);
++      startFilePictures();
+       var waiters = connectWaiters;
+       connectWaiters = [];
+       waiters.forEach(function (waiter) {
+@@ -729,6 +730,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+     waiters.forEach(function (waiter) {
+       waiter();
+     });
++    retryPictures();
+     checkChanges();
+     feedWatchers.forEach(function (record) {
+       record.shown();
+@@ -797,6 +799,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+       method === 'agent.v1.requestEach';
+   }
+ 
++  function callsInFlight() {
++    var count = 0;
++    pending.forEach(function (entry) {
++      if (entry.method !== 'files.v1.get') count += 1;
++    });
++    return count;
++  }
++
+   function call(method, params, options, operationId, watchRead) {
+     options = options || {};
+     if (MUTATING.indexOf(method) !== -1) {
+@@ -825,8 +835,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+     if (method === 'agent.v1.request' && agentStarting) {
+       return rejected('UNAVAILABLE', 'Your space session is starting. Try again once it has.', operationId);
+     }
+-    // Whether a page may be replaced must not wait for its reads.
+-    if (pending.size >= LIMITS.maxInFlightRequests && method !== 'ui.v1.pageState') {
++    // Whether a page may be replaced must not wait for its reads. Files have a queue of their own.
++    if (callsInFlight() >= LIMITS.maxInFlightRequests && method !== 'ui.v1.pageState' && method !== 'files.v1.get') {
+       return rejected('RESOURCE_EXHAUSTED', 'Too many calls in flight', operationId);
+     }
+     if ((method === 'data.v1.create' || method === 'data.v1.replace') && !isJsonDocumentValue(params.value)) {
+@@ -834,7 +844,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+     }
+     requestCounter += 1;
+     var id = 'r' + requestCounter + '_' + randomKey().slice(0, 8);
+-    var defaultDeadlineMs = method === 'agent.v1.request' || method === 'agent.v1.requestEach' ? LIMITS.actionDeadlineMs : LIMITS.defaultDeadlineMs;
++    var defaultDeadlineMs = method === 'agent.v1.request' || method === 'agent.v1.requestEach' ? LIMITS.actionDeadlineMs
++      : method === 'files.v1.get' ? LIMITS.maxDeadlineMs : LIMITS.defaultDeadlineMs;
+     var deadlineMs = clamp(options.timeoutMs, defaultDeadlineMs, LIMITS.minDeadlineMs, LIMITS.maxDeadlineMs);
+     var message = { v: PROTOCOL, kind: 'request', id: id, method: method, params: params, deadlineMs: deadlineMs };
+     if (watchRead === true) {
+@@ -2292,6 +2303,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+       return;
+     }
+     disposed = true;
++    // What is on screen keeps its pictures, which go with the document.
++    if (fileScreen !== null) fileScreen.disconnect();
++    if (filePageObserver !== null) filePageObserver.disconnect();
++    filePictures.clear();
++    awayPictures.clear();
+     Array.from(pendingInputShown.keys()).forEach(function (token) {
+       settlePendingInputShown(token, false);
+     });
+@@ -2554,6 +2570,252 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+     });
+   }
+ 
++  // Files the space keeps. A few load at once and the rest wait here, outside the calls in flight.
++  var fileJobs = [];
++  var filesLoading = 0;
++  // A picture that left the screen before its turn waits for as long as nothing shows it.
++  function fileJobWanted(job) {
++    return job.held === null || job.held.users > 0;
++  }
++  function pumpFiles() {
++    var next = fileJobs.findIndex(fileJobWanted);
++    while (filesLoading < LIMITS.maxFileLoads && next !== -1) {
++      startFile(fileJobs.splice(next, 1)[0]);
++      next = fileJobs.findIndex(fileJobWanted);
++    }
++  }
++  function startFile(job) {
++    job.stopWaiting();
++    filesLoading += 1;
++    var options = { signal: job.signal, timeoutMs: job.endsAt === null ? undefined : job.endsAt - Date.now() };
++    call('files.v1.get', { id: job.id }, options).then(function (file) {
++      return new Blob([file.bytes], { type: file.type });
++    }).then(job.resolve, job.reject).then(function () {
++      filesLoading -= 1;
++      pumpFiles();
++    });
++  }
++  // A signal and a timeout count from here, so they also end a file still waiting for its turn.
++  function queueFile(id, options, held) {
++    options = options || {};
++    return new Promise(function (resolve, reject) {
++      var timer = null;
++      var job = { id: id, held: held, signal: options.signal, endsAt: null, resolve: resolve, reject: reject };
++      function leave(code, text) {
++        var at = fileJobs.indexOf(job);
++        if (at !== -1) fileJobs.splice(at, 1);
++        job.stopWaiting();
++        reject(new OmnigentError(code, text, code === 'DEADLINE_EXCEEDED'));
++      }
++      function cancelled() {
++        leave('CANCELLED', 'The call was cancelled');
++      }
++      job.stopWaiting = function () {
++        clearTimeout(timer);
++        if (job.signal) job.signal.removeEventListener('abort', cancelled);
++      };
++      if (job.signal && job.signal.aborted) {
++        cancelled();
++        return;
++      }
++      if (job.signal) job.signal.addEventListener('abort', cancelled);
++      if (options.timeoutMs !== undefined) {
++        var deadlineMs = clamp(options.timeoutMs, LIMITS.maxDeadlineMs, LIMITS.minDeadlineMs, LIMITS.maxDeadlineMs);
++        job.endsAt = Date.now() + deadlineMs;
++        timer = setTimeout(function () {
++          leave('DEADLINE_EXCEEDED', 'The call did not finish within ' + deadlineMs + ' ms.');
++        }, deadlineMs);
++      }
++      fileJobs.push(job);
++      pumpFiles();
++    });
++  }
++
++  // <img data-omnigent-file="ID">: one URL per file, kept while an element shows it and a little
++  // longer, for a page that clears its list and builds it again.
++  var FILE_KEEP_MS = 10000;
++  var FILE_RETRY_MS = 5000;
++  // Together longer than the minute over which the host counts file reads.
++  var FILE_TRIES = 6;
++  // Pictures that keep their file after leaving the screen; the longest gone let theirs go first.
++  var FILES_KEPT_AWAY = 40;
++  var fileUrls = new Map();
++  var filePictures = new Map();
++  var awayPictures = new Set();
++  var fileScreen = null;
++  var filePageObserver = null;
++  function forgetFile(held) {
++    held.gone = true;
++    if (fileUrls.get(held.id) === held) fileUrls.delete(held.id);
++    if (held.url !== null) URL.revokeObjectURL(held.url);
++    fileJobs = fileJobs.filter(function (job) {
++      return job.held !== held;
++    });
++  }
++  function releaseFile(held) {
++    held.users -= 1;
++    if (held.users > 0 || held.gone) return;
++    clearTimeout(held.timer);
++    held.timer = setTimeout(function () {
++      if (held.users === 0 && !held.gone) forgetFile(held);
++    }, FILE_KEEP_MS);
++  }
++  function loadFileUrl(held, triesLeft) {
++    if (held.gone) return Promise.resolve(null);
++    // Off screen the host refuses calls: wait until the page shows.
++    if (pageHidden()) {
++      return waitIn(shownWaiters).then(function () {
++        return loadFileUrl(held, triesLeft);
++      });
++    }
++    return queueFile(held.id, null, held).then(function (blob) {
++      if (!held.gone) held.url = URL.createObjectURL(blob);
++      return held.url;
++    }, function (error) {
++      if (pageHidden() && error.code === 'UNAVAILABLE') return loadFileUrl(held, triesLeft);
++      if (!error.retryable || triesLeft <= 1) throw error;
++      return new Promise(function (resolve) {
++        setTimeout(resolve, FILE_RETRY_MS * (FILE_TRIES + 1 - triesLeft));
++      }).then(function () {
++        return loadFileUrl(held, triesLeft - 1);
++      });
++    });
++  }
++  function holdFile(id) {
++    var held = fileUrls.get(id);
++    if (held) {
++      held.users += 1;
++      pumpFiles();
++      return held;
++    }
++    held = { id: id, users: 1, url: null, loaded: null, gone: false, timer: null };
++    fileUrls.set(id, held);
++    held.loaded = loadFileUrl(held, FILE_TRIES);
++    held.loaded.catch(function (error) {
++      // Another failure stays for FILE_KEEP_MS, so a page rebuilt often doesn't ask each time.
++      if (error.retryable) forgetFile(held);
++      else setTimeout(function () {
++        if (!held.gone) forgetFile(held);
++      }, FILE_KEEP_MS);
++    });
++    return held;
++  }
++  function dropPicture(element) {
++    var shown = filePictures.get(element);
++    if (!shown) return;
++    filePictures.delete(element);
++    awayPictures.delete(element);
++    if (fileScreen !== null) fileScreen.unobserve(element);
++    if (shown.filled) element.removeAttribute('src');
++    if (shown.held !== null) releaseFile(shown.held);
++  }
++  function showPicture(element) {
++    var shown = filePictures.get(element);
++    if (disposed || !shown || shown.held !== null) return;
++    var held = holdFile(shown.id);
++    shown.held = held;
++    function current() {
++      return filePictures.get(element) === shown && shown.held === held;
++    }
++    held.loaded.then(function (url) {
++      if (!current() || url === null) return;
++      element.removeAttribute('data-omnigent-file-error');
++      element.src = url;
++      shown.filled = true;
++    }, function (error) {
++      if (!current()) return;
++      shown.held = null;
++      releaseFile(held);
++      // The alt text stands in; the attribute says why, for the page's own styles.
++      if (shown.filled) element.removeAttribute('src');
++      shown.filled = false;
++      element.setAttribute('data-omnigent-file-error', error.code);
++    });
++  }
++  // The viewer came back to the page: what failed may load now.
++  function retryPictures() {
++    Array.from(filePictures.entries()).forEach(function (pair) {
++      if (pair[1].near) showPicture(pair[0]);
++    });
++  }
++  function pictureLeft(element) {
++    var shown = filePictures.get(element);
++    if (!shown || shown.held === null) return;
++    if (shown.held.url === null) {
++      releaseFile(shown.held);
++      shown.held = null;
++      return;
++    }
++    awayPictures.add(element);
++    if (awayPictures.size <= FILES_KEPT_AWAY) return;
++    var oldest = awayPictures.values().next().value;
++    var old = filePictures.get(oldest);
++    awayPictures.delete(oldest);
++    // An empty picture of the same size keeps the page's layout, and with it the scroll position.
++    oldest.src = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="' +
++      (oldest.naturalWidth || 1) + '" height="' + (oldest.naturalHeight || 1) + '"/>');
++    releaseFile(old.held);
++    old.held = null;
++  }
++  function watchPicture(element) {
++    if (element.nodeName !== 'IMG') return;
++    var id = element.getAttribute('data-omnigent-file');
++    var shown = filePictures.get(element);
++    if (shown && shown.id === id) return;
++    dropPicture(element);
++    element.removeAttribute('data-omnigent-file-error');
++    if (!id) return;
++    filePictures.set(element, { id: id, held: null, filled: false, near: fileScreen === null });
++    // A picture the page has already is shown at once, so a rebuilt list doesn't flicker.
++    if (fileScreen === null || fileUrls.has(id)) showPicture(element);
++    if (fileScreen !== null) fileScreen.observe(element);
++  }
++  function watchPictures(node) {
++    if (!node || node.nodeType !== 1) return;
++    if (node.hasAttribute('data-omnigent-file')) watchPicture(node);
++    var marked = node.querySelectorAll('img[data-omnigent-file]');
++    for (var i = 0; i < marked.length; i += 1) watchPicture(marked[i]);
++  }
++  function startFilePictures() {
++    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function' || typeof MutationObserver !== 'function') {
++      return;
++    }
++    if (typeof IntersectionObserver === 'function') {
++      fileScreen = new IntersectionObserver(function (entries) {
++        entries.forEach(function (entry) {
++          var shown = filePictures.get(entry.target);
++          if (!shown) return;
++          shown.near = entry.isIntersecting;
++          if (shown.near) {
++            awayPictures.delete(entry.target);
++            showPicture(entry.target);
++          } else pictureLeft(entry.target);
++        });
++      }, { rootMargin: '600px' });
++    }
++    watchPictures(document.documentElement);
++    filePageObserver = new MutationObserver(function (records) {
++      var removed = false;
++      records.forEach(function (record) {
++        if (record.type === 'attributes') watchPicture(record.target);
++        else {
++          removed = removed || record.removedNodes.length > 0;
++          record.addedNodes.forEach(watchPictures);
++        }
++      });
++      // An element moved within the page is in it again by now, and keeps its picture.
++      if (removed) Array.from(filePictures.keys()).forEach(function (element) {
++        if (!element.isConnected) dropPicture(element);
++      });
++    });
++    filePageObserver.observe(document.documentElement, {
++      subtree: true,
++      childList: true,
++      attributes: true,
++      attributeFilter: ['data-omnigent-file'],
++    });
++  }
++
+   function makeClient(context) {
+     var capabilities = Object.freeze(context.capabilities.slice());
+     function hasCapability(capability) {
+@@ -2577,6 +2839,16 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+         return blockedReason(context, requirement) === null;
+       },
+       data: Object.freeze({ collection: makeCollection }),
++      files: Object.freeze({
++        blob: function (id, options) {
++          return queueFile(id, options, null);
++        },
++        text: function (id, options) {
++          return queueFile(id, options, null).then(function (blob) {
++            return blob.text();
++          });
++        },
++      }),
+       tickets: Object.freeze({
+         // Only a Home space of a Factory project has a project to read; it is bound by the host.
+         canRead: hasCapability('tickets.read') && context.ticketsAvailable === true,
+diff --git a/web/src/spaces/sdk/omnigentSdkTypes.ts b/web/src/spaces/sdk/omnigentSdkTypes.ts
+index 1ca28cf4ad6a6f4dbe0d60ab86b2bf9007caf3c5..300d0cf79e1d2c2afb4fc21243f87b38fa6fbf7c 100644
+--- a/web/src/spaces/sdk/omnigentSdkTypes.ts
++++ b/web/src/spaces/sdk/omnigentSdkTypes.ts
+@@ -517,6 +517,19 @@ export interface OmnigentWatch {
+  */
+ export type OmnigentRequirement = "write" | "own-write" | "action";
+ 
++/**
++ * The pictures and data files the space keeps (`sys_space_files` puts them there). Everyone who can
++ * open the space can read them. To show a picture, write `<img data-omnigent-file="ID" alt="…">`:
++ * the SDK fills it in once it comes near the screen, also for elements added later. Absent on
++ * older hosts, and refused with `UNSUPPORTED` in a template's preview. Two files load at a time; a
++ * call waits for its turn, and then has 60 seconds unless `timeoutMs` sets a limit for both.
++ */
++export interface OmnigentFiles {
++  /** The file's bytes, with its type. Rejects with `NOT_FOUND` once the file was deleted. */
++  blob: (id: string, options?: OmnigentCallOptions) => Promise<Blob>;
++  text: (id: string, options?: OmnigentCallOptions) => Promise<string>;
++}
++
+ export interface OmnigentPage {
+   /**
+    * Lets a newer version of this page load by itself while the viewer is in it. The new page starts
+@@ -536,6 +549,7 @@ export interface OmnigentClient {
+   data: {
+     collection: <T extends JsonValue = JsonValue>(name: string) => OmnigentCollection<T>;
+   };
++  files: OmnigentFiles;
+   tickets: OmnigentTickets;
+   sessions: OmnigentSessions;
+   navigation: OmnigentNavigation;
+diff --git a/web/src/spaces/sdk/spaceProtocol.ts b/web/src/spaces/sdk/spaceProtocol.ts
+index a23ce4dfcfd847eb1b01ae488ae2770c46a5088c..a21965322d27371e296d177b3c2ad6f860802257 100644
+--- a/web/src/spaces/sdk/spaceProtocol.ts
++++ b/web/src/spaces/sdk/spaceProtocol.ts
+@@ -50,6 +50,10 @@ export const SPACE_LIMITS = {
+   maxOperationIdLength: 128,
+   /** Sessions one `agent.v1.requestEach` may name. */
+   maxTargetedRequests: 10,
++  /** Bytes of one of the space's files (the server keeps none larger); sent beside the message. */
++  maxFileBytes: 1400 * 1024,
++  /** Files the SDK loads at once, so pictures leave room for the page's other calls. */
++  maxFileLoads: 2,
+   maxJsonDepth: 16,
+   maxJsonNodes: 16_384,
+ } as const;
+@@ -134,6 +138,20 @@ export const SPACE_AGENT_METHODS = [
+  */
+ export const SPACE_UI_METHODS = ["ui.v1.selection", "ui.v1.pageState"] as const;
+ 
++/**
++ * `files.v1.get` reads one of the pictures and data files the space keeps, by its ID. It needs no
++ * capability: a file is part of the space, like its page. The bytes travel as a transferred buffer.
++ */
++export const SPACE_FILE_METHODS = ["files.v1.get"] as const;
++
++/** One of the space's files, as the frame receives it. */
++export interface SpaceFileContent {
++  name: string;
++  type: string;
++  bytes: ArrayBuffer;
++}
++
++export type SpaceFileMethod = (typeof SPACE_FILE_METHODS)[number];
+ export type SpaceDataMethod = (typeof SPACE_DATA_METHODS)[number];
+ export type SpaceSessionMethod = (typeof SPACE_SESSION_METHODS)[number];
+ export type SpaceTicketMethod = (typeof SPACE_TICKET_METHODS)[number];
+@@ -142,6 +160,7 @@ export type SpaceAgentMethod = (typeof SPACE_AGENT_METHODS)[number];
+ export type SpaceUiMethod = (typeof SPACE_UI_METHODS)[number];
+ export type SpaceMethod =
+   | SpaceDataMethod
++  | SpaceFileMethod
+   | SpaceSessionMethod
+   | SpaceTicketMethod
+   | SpaceNavigationMethod
+@@ -156,6 +175,7 @@ export const SPACE_METHOD_CAPABILITY: Record<SpaceMethod, SpaceCapability | null
+   "data.v1.create": "data.write",
+   "data.v1.replace": "data.write",
+   "data.v1.delete": "data.write",
++  "files.v1.get": null,
+   "sessions.v1.list": "sessions.read",
+   "sessions.v1.pendingInput": "sessions.read",
+   "sessions.v1.showPendingInput": "sessions.read",
