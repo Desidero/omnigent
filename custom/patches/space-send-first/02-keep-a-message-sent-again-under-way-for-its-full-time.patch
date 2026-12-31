@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Wed, 30 Dec 2026 20:21:57 +0000
+Subject: [PATCH] fix(spaces): keep a message sent again under way for its full
+ time
+
+Docs: none (fix)
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ omnigent/server/early_delivery.py   |  6 ++++--
+ tests/server/test_early_delivery.py | 20 ++++++++++++++++++++
+ 2 files changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/omnigent/server/early_delivery.py b/omnigent/server/early_delivery.py
+index 534cb9e963f2473937a687b0a10030daf6b39a7e..617baf614b7cea49742f80db9ea52f7b37b28683 100644
+--- a/omnigent/server/early_delivery.py
++++ b/omnigent/server/early_delivery.py
+@@ -82,10 +82,12 @@ def unstarted_names(session_id: str, parked: Collection[str]) -> frozenset[str]:
+ def _keep_taken(session_id: str, name: str, pending_id: object) -> None:
+     """Remember a message its runner took until the session shows it, or for ten minutes."""
+     taken = _taken.setdefault(session_id, {})
+-    taken[name] = (time.monotonic(), pending_id)
++    entry = taken[name] = (time.monotonic(), pending_id)
+ 
+     def forget() -> None:
+-        taken.pop(name, None)
++        # Sent again meanwhile, it is kept for as long again.
++        if taken.get(name) is entry:
++            del taken[name]
+         if not taken and _taken.get(session_id) is taken:
+             del _taken[session_id]
+ 
+diff --git a/tests/server/test_early_delivery.py b/tests/server/test_early_delivery.py
+index 3582cea1aae8ebac4978f478531ba3895c2f30da..0447f137905a2b7e972b6341f34847afb4b1623d 100644
+--- a/tests/server/test_early_delivery.py
++++ b/tests/server/test_early_delivery.py
+@@ -123,3 +123,23 @@ async def test_a_named_message_is_unstarted_until_its_session_can_show_it(
+     assert unstarted_names("s2", ()) == {"a1", "a2"}
+     monkeypatch.setattr(early_delivery, "SHOWN_WITHIN_S", 0.0)
+     assert unstarted_names("s2", ("parked-a2",)) == {"a2"}
++
++
++async def test_a_message_sent_again_is_kept_for_as_long_again(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    async def deliver(delivery: EarlyDelivery, _in_flight: object) -> dict[str, bool | str]:
++        delivery.handed_over = True
++        return {"queued": True}
++
++    async def record(_delivery: EarlyDelivery) -> None:
++        raise AssertionError("nothing failed")
++
++    monkeypatch.setattr(early_delivery, "_TAKEN_KEPT_S", 0.05)
++    await deliver_with_early_answer("s3", deliver, record, name="a1")
++    monkeypatch.setattr(early_delivery, "_TAKEN_KEPT_S", 0.5)
++    await deliver_with_early_answer("s3", deliver, record, name="a1")
++    await asyncio.sleep(0.15)
++    assert unstarted_names("s3", ()) == {"a1"}
++    await asyncio.sleep(0.5)
++    assert unstarted_names("s3", ()) == frozenset()

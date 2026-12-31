@@ -1,7 +1,7 @@
 # space-send-first
 
 Needs: space-named-sessions
-Covers: 366c556a9d1d42fd
+Covers: 43a7ddbccf735155
 
 A click in a space no longer waits for its session to start. A session that has
 stopped took many seconds to answer, and closing the page meanwhile could lose
