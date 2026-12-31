@@ -1,0 +1,1547 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Desidero <desidero@gmail.com>
+Date: Thu, 31 Dec 2026 06:37:06 +0000
+Subject: [PATCH] feat(spaces): roll the phone's bar above a space away while
+ scrolling down
+
+On a phone the bar above a space takes room the space could use. It now rolls away
+as the space is scrolled down and comes back with any scroll up, like a browser's
+address bar, and a flick keeps going meanwhile. The space scrolls inside its frame,
+so the SDK reports the direction and the web app moves the bar.
+
+Not upstream yet: to be proposed; drop this copy once it merges.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ designs/SPACES.md                             |  15 ++
+ .../skills/space/scripts/fake_host.js         |   1 +
+ web/src/hooks/useRollingBar.test.tsx          | 190 ++++++++++++++++++
+ web/src/hooks/useRollingBar.ts                | 113 +++++++++++
+ web/src/index.css                             |  13 ++
+ web/src/shell/MobilePanelDrawer.test.tsx      |   5 +
+ web/src/shell/MobilePanelDrawer.tsx           |  69 +++++--
+ web/src/spaces/host/SpaceComposerPopover.tsx  |   1 +
+ web/src/spaces/host/SpaceFrame.test.tsx       |  44 ++++
+ web/src/spaces/host/SpaceFrame.tsx            |  10 +
+ .../spaces/host/SpacePendingInputPopover.tsx  |   1 +
+ web/src/spaces/host/spaceBridge.test.ts       |  16 ++
+ web/src/spaces/host/spaceBridge.ts            |  32 ++-
+ .../sdk/omnigentSdkRuntimeSource.test.ts      | 177 ++++++++++++++++
+ .../spaces/sdk/omnigentSdkRuntimeSource.ts    |  99 ++++++++-
+ web/src/spaces/sdk/spaceProtocol.ts           |   6 +-
+ web/src/spaces/ui/SpaceRailTabs.test.tsx      |  42 +++-
+ web/src/spaces/ui/SpaceRailTabs.tsx           | 183 +++++++++--------
+ web/src/spaces/ui/SpaceView.tsx               |   7 +
+ 19 files changed, 918 insertions(+), 106 deletions(-)
+ create mode 100644 web/src/hooks/useRollingBar.test.tsx
+ create mode 100644 web/src/hooks/useRollingBar.ts
+
+diff --git a/designs/SPACES.md b/designs/SPACES.md
+index 03f91cc88891b109189fcf936096c001bb06501a..73a09e22a7ef3ccbfd06940afdea38ed83eb87af 100644
+--- a/designs/SPACES.md
++++ b/designs/SPACES.md
+@@ -272,6 +272,21 @@ and tells the viewer, who can reload it; it does not reload it on its own. A spa
+ an agent working for someone who can publish it, so the risk is a page that an agent wrote
+ in error or from untrusted input; review a space before granting it session access.
+ 
++## The bar above a space on a phone
++
++On a phone the bar above a space rolls away as the viewer scrolls the space down, and comes back
++with any scroll up. The space scrolls inside its frame, so the SDK says `ui.v1.scroll` when the
++direction changes; the web app moves the bar and gives the frame its room. The frame changes size
++once per roll, and the SDK takes neither that nor a bounce past the page's ends for scrolling.
++Bar and frame have a layer of their own from the start, because iOS ends a flick when a frame gets
++one during it.
++Pages do nothing for it: one with a sticky bar of its own has it at the very top meanwhile.
++
++A space's word is not enough to keep the bar away. When the viewer returns to the app, turns the
++phone, or reaches one of its buttons by keyboard or screen reader, the bar comes back and stays
++for four seconds, whatever the page reports. It also comes back when the page stops, disposes its
++client or gives way to another one, and it stays while a menu or dialog is open.
++
+ ## Publishing while the space is open
+ 
+ A page that is open when a newer revision is published stays on screen once the viewer has
+diff --git a/omnigent/resources/skills/space/scripts/fake_host.js b/omnigent/resources/skills/space/scripts/fake_host.js
+index 5e5378e0339d000187a92e97aec034c59cbf9b4a..1592a68765b8880427244c7f6475a7a8082efbca 100644
+--- a/omnigent/resources/skills/space/scripts/fake_host.js
++++ b/omnigent/resources/skills/space/scripts/fake_host.js
+@@ -483,6 +483,7 @@
+         return { result: { opened: true } };
+       case 'ui.v1.selection':
+       case 'ui.v1.pageState':
++      case 'ui.v1.scroll':
+         return { result: null };
+       default:
+         return failure('UNSUPPORTED', 'The preview host does not implement ' + method + '.');
+diff --git a/web/src/hooks/useRollingBar.test.tsx b/web/src/hooks/useRollingBar.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..1199be46b0028263371e5c88738384a193fbe0a5
+--- /dev/null
++++ b/web/src/hooks/useRollingBar.test.tsx
+@@ -0,0 +1,190 @@
++import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
++import { afterEach, expect, it, vi } from "vitest";
++
++import { useRollingBar } from "./useRollingBar";
++
++let roll: (away: boolean) => void;
++
++function Page({
++  enabled = true,
++  menuOpen = false,
++  sheetOpen = false,
++}: {
++  enabled?: boolean;
++  menuOpen?: boolean;
++  sheetOpen?: boolean;
++}) {
++  const bar = useRollingBar<HTMLDivElement>(enabled);
++  roll = bar.roll;
++  return (
++    <>
++      <div {...bar.barProps} data-testid="bar">
++        <button type="button" aria-expanded={menuOpen}>
++          More
++        </button>
++      </div>
++      <div {...bar.bodyProps}>{sheetOpen && <div data-fixed-to-screen />}</div>
++    </>
++  );
++}
++
++const rolledAway = () => screen.getByTestId("bar").hasAttribute("data-rolled-away");
++
++afterEach(() => {
++  cleanup();
++  vi.useRealTimers();
++  vi.unstubAllGlobals();
++  Reflect.deleteProperty(Element.prototype, "animate");
++});
++
++it("rolls away and back", () => {
++  render(<Page />);
++  act(() => roll(true));
++  expect(rolledAway()).toBe(true);
++  act(() => roll(false));
++  expect(rolledAway()).toBe(false);
++});
++
++it.each([
++  ["its button gets the focus", () => screen.getByRole("button").focus()],
++  ["a screen reader presses its button", () => fireEvent.click(screen.getByRole("button"))],
++  ["the app comes back", () => fireEvent(document, new Event("visibilitychange"))],
++  ["the phone is turned", () => fireEvent(window, new Event("orientationchange"))],
++])("comes back and stays a while when %s", (_case, happen) => {
++  vi.useFakeTimers();
++  render(<Page />);
++  act(() => roll(true));
++  act(() => void happen());
++  expect(rolledAway()).toBe(false);
++  act(() => (document.activeElement as HTMLElement).blur());
++  // The page can't take it away again before the viewer could use it.
++  vi.advanceTimersByTime(3000);
++  act(() => roll(true));
++  expect(rolledAway()).toBe(false);
++  vi.advanceTimersByTime(1500);
++  act(() => roll(true));
++  expect(rolledAway()).toBe(true);
++});
++
++it("stays while its menu is open, and where it doesn't roll", () => {
++  const { rerender } = render(<Page menuOpen />);
++  act(() => roll(true));
++  expect(rolledAway()).toBe(false);
++
++  rerender(<Page />);
++  act(() => roll(true));
++  expect(rolledAway()).toBe(true);
++  rerender(<Page enabled={false} />);
++  expect(rolledAway()).toBe(false);
++  act(() => roll(true));
++  expect(rolledAway()).toBe(false);
++});
++
++it.each(["open", undefined])("stays while a dialog is open (data-state %s)", (state) => {
++  render(<Page />);
++  const dialog = document.createElement("div");
++  dialog.setAttribute("role", "dialog");
++  if (state) dialog.dataset.state = state;
++  document.body.append(dialog);
++  act(() => roll(true));
++  expect(rolledAway()).toBe(false);
++  dialog.remove();
++});
++
++class Slide {
++  static running: Slide[] = [];
++  playState = "running";
++  onfinish: (() => void) | null = null;
++  direction: string | undefined;
++  constructor(direction: string | undefined) {
++    this.direction = direction;
++    Slide.running.push(this);
++  }
++  cancel() {
++    this.playState = "idle";
++    Slide.running = Slide.running.filter((slide) => slide !== this);
++  }
++  finish() {
++    this.playState = "finished";
++    this.onfinish?.();
++  }
++}
++
++function withSlides() {
++  Slide.running = [];
++  Element.prototype.animate = function animate(_keyframes, options) {
++    return new Slide((options as KeyframeAnimationOptions).direction) as unknown as Animation;
++  };
++}
++
++const finishSlides = () => act(() => [...Slide.running].forEach((slide) => slide.finish()));
++
++it("gives the page its new size once: before sliding away, and after sliding back", () => {
++  withSlides();
++  render(<Page />);
++  act(() => roll(true));
++  expect(rolledAway()).toBe(true);
++  expect(Slide.running.map(({ direction }) => direction)).toEqual(["normal", "normal"]);
++  finishSlides();
++
++  act(() => roll(false));
++  expect(rolledAway()).toBe(true);
++  expect(Slide.running.map(({ direction }) => direction)).toEqual(["reverse", "reverse"]);
++  finishSlides();
++  expect(rolledAway()).toBe(false);
++  expect(Slide.running).toEqual([]);
++});
++
++it("can still come back after two turns in one step", () => {
++  withSlides();
++  render(<Page />);
++  act(() => {
++    roll(true);
++    roll(false);
++  });
++  finishSlides();
++  expect(rolledAway()).toBe(false);
++  act(() => roll(true));
++  finishSlides();
++  act(() => roll(false));
++  finishSlides();
++  expect(rolledAway()).toBe(false);
++});
++
++it("ends where it was last sent when a slide is cut short", () => {
++  withSlides();
++  render(<Page />);
++  act(() => roll(true));
++  act(() => roll(false));
++  expect(rolledAway()).toBe(false);
++  expect(Slide.running).toEqual([]);
++
++  act(() => roll(true));
++  finishSlides();
++  act(() => roll(false));
++  act(() => roll(true));
++  finishSlides();
++  expect(rolledAway()).toBe(true);
++});
++
++it("comes back without sliding under a sheet that is fixed to the screen", () => {
++  withSlides();
++  const { rerender } = render(<Page />);
++  act(() => roll(true));
++  finishSlides();
++  rerender(<Page sheetOpen />);
++  act(() => roll(false));
++  expect(rolledAway()).toBe(false);
++  expect(Slide.running).toEqual([]);
++});
++
++it("doesn't slide for a viewer who asked for less motion", () => {
++  withSlides();
++  vi.stubGlobal("matchMedia", (query: string) => ({ matches: query.includes("reduce") }));
++  render(<Page />);
++  act(() => roll(true));
++  expect(rolledAway()).toBe(true);
++  act(() => roll(false));
++  expect(rolledAway()).toBe(false);
++  expect(Slide.running).toEqual([]);
++});
+diff --git a/web/src/hooks/useRollingBar.ts b/web/src/hooks/useRollingBar.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..405b743d9fd1d63105113853d812dd50d317ccb0
+--- /dev/null
++++ b/web/src/hooks/useRollingBar.ts
+@@ -0,0 +1,113 @@
++import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
++
++const ROLL_MOTION = { duration: 200, easing: "ease-out", fill: "both" } as const;
++
++/** How long the bar stays once the viewer, not the page, brought it back. */
++const STAY_MS = 4000;
++
++/** Whether the bar is in use: a menu or dialog of it is open, or the keyboard is on it. */
++function barInUse(bar: HTMLElement): boolean {
++  return (
++    bar.querySelector('[aria-expanded="true"], :focus-visible') !== null ||
++    document.querySelector('[role="dialog"]:not([data-state="closed"])') !== null
++  );
++}
++
++/**
++ * A bar over a page that scrolls by itself: it rolls away as the page is scrolled down, and back.
++ *
++ * The page changes size once per roll, and both slide with a transform: a page resized with every
++ * frame would lay out again each time, and report scrolling of its own.
++ *
++ * Both keep a layer of their own while enabled (`data-rolls`): iOS ends the page's momentum when
++ * they only get one as they start to slide.
++ *
++ * The page is not trusted with the bar: returning to the app, turning the phone and reaching for
++ * a button bring it back whatever the page says, for long enough to use it.
++ */
++export function useRollingBar<Bar extends HTMLElement>(enabled: boolean) {
++  const barRef = useRef<Bar>(null);
++  const bodyRef = useRef<HTMLDivElement>(null);
++  // Out of the layout, with its room given to the page.
++  const [away, setAway] = useState(false);
++  const wantedRef = useRef(false);
++  const laidOutRef = useRef(false);
++  const staysUntilRef = useRef(0);
++  const slidesRef = useRef<Animation[]>([]);
++
++  const slide = useCallback((hides: boolean): Animation | undefined => {
++    const bar = barRef.current;
++    const body = bodyRef.current;
++    if (!bar?.animate || !body) return undefined;
++    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return undefined;
++    // A moving page would take a sheet that is fixed to the screen with it.
++    if (body.querySelector("[data-fixed-to-screen]")) return undefined;
++    const direction = hides ? "normal" : "reverse";
++    const motion = { ...ROLL_MOTION, direction } as const;
++    const lower = `translateY(${bar.offsetHeight}px)`;
++    slidesRef.current = [
++      bar.animate([{ transform: "none" }, { transform: "translateY(-100%)" }], motion),
++      body.animate([{ transform: lower }, { transform: "none" }], motion),
++    ];
++    return slidesRef.current[1];
++  }, []);
++
++  const stopSlides = useCallback(() => {
++    for (const animation of slidesRef.current) animation.cancel();
++    slidesRef.current = [];
++  }, []);
++
++  const roll = useCallback(
++    (next: boolean) => {
++      if (next && (!enabled || Date.now() < staysUntilRef.current)) return;
++      if (next && (!barRef.current || barInUse(barRef.current))) return;
++      if (next === wantedRef.current) return;
++      const midway = slidesRef.current.some(({ playState }) => playState === "running");
++      wantedRef.current = next;
++      stopSlides();
++      // Away: the layout changes first, then both slide to it. Back: they slide first.
++      const back = next || midway || !laidOutRef.current ? undefined : slide(false);
++      if (!back) setAway(next);
++      else back.onfinish = () => !wantedRef.current && setAway(false);
++    },
++    [enabled, slide, stopSlides],
++  );
++
++  // Before the browser paints the new layout: slide to it, or let go of the slide that led to it.
++  useLayoutEffect(() => {
++    laidOutRef.current = away;
++    stopSlides();
++    if (away) slide(true);
++  }, [away, slide, stopSlides]);
++
++  useEffect(() => {
++    if (!enabled) roll(false);
++  }, [enabled, roll]);
++
++  const bringBack = useCallback(() => {
++    staysUntilRef.current = Date.now() + STAY_MS;
++    roll(false);
++  }, [roll]);
++  useEffect(() => {
++    if (!enabled) return undefined;
++    document.addEventListener("visibilitychange", bringBack);
++    window.addEventListener("orientationchange", bringBack);
++    return () => {
++      document.removeEventListener("visibilitychange", bringBack);
++      window.removeEventListener("orientationchange", bringBack);
++    };
++  }, [enabled, bringBack]);
++
++  return {
++    roll,
++    barProps: {
++      ref: barRef,
++      "data-rolls": enabled || undefined,
++      "data-rolled-away": away || undefined,
++      // Still there for a screen reader or the keyboard, which bring it back.
++      onFocusCapture: bringBack,
++      onClickCapture: bringBack,
++    },
++    bodyProps: { ref: bodyRef, "data-rolls": enabled || undefined },
++  };
++}
+diff --git a/web/src/index.css b/web/src/index.css
+index 0d619d603b6a58f956ed7fa7782d31e1117cbfe2..7c874a34a8cd6ec12e2c1ce8c74b0096d694c028 100644
+--- a/web/src/index.css
++++ b/web/src/index.css
+@@ -1834,6 +1834,19 @@ html[data-electron-mac] .breadcrumb-folder {
+   padding-right: min(var(--omnigent-safe-right), var(--omnigent-lateral-inset-cap));
+ }
+ 
++/* The layers `useRollingBar` slides, there before the page scrolls: iOS stops a flick when one is
++ * made during it. Not around a sheet that is fixed to the screen, which a layer would hold. */
++[data-rolls]:not(:has([data-fixed-to-screen])) {
++  will-change: transform;
++}
++
++/* A bar that `useRollingBar` rolled away: above its clipped container, with its room given up. */
++.rolling-bar[data-rolled-away] {
++  position: absolute;
++  inset: 0 0 auto;
++  transform: translateY(-100%);
++}
++
+ /* The left sidebar ends at an internal divider. Match the shared safe-area
+  * rule's specificity so the right inset is removed. */
+ :is([data-ios-native], [data-android-native])
+diff --git a/web/src/shell/MobilePanelDrawer.test.tsx b/web/src/shell/MobilePanelDrawer.test.tsx
+index e465648dfd448ccab362d84e3453e39c6d35827b..66f4b696f6eba3a0916ac1631f41a8cec2300ae1 100644
+--- a/web/src/shell/MobilePanelDrawer.test.tsx
++++ b/web/src/shell/MobilePanelDrawer.test.tsx
+@@ -50,6 +50,11 @@ describe("MobilePanelDrawer", () => {
+     expect(screen.getByTestId("shells-panel-drawer")).toHaveClass("mobile-panel-drawer");
+   });
+ 
++  it.each([true, false])("prepares its header to roll only where it can: %s", (headerRolls) => {
++    renderDrawer({ headerRolls });
++    expect(document.querySelectorAll("[data-rolls]")).toHaveLength(headerRolls ? 2 : 0);
++  });
++
+   it("only casts a shadow while visible", () => {
+     const { rerender } = renderDrawer({ open: false });
+     const drawer = screen.getByTestId("shells-panel-drawer");
+diff --git a/web/src/shell/MobilePanelDrawer.tsx b/web/src/shell/MobilePanelDrawer.tsx
+index 6955a963d14df3bb2b413e91b6a8030414fb2573..1d0b07e4535cb2f9dbb8f63ca91cd07d42847b02 100644
+--- a/web/src/shell/MobilePanelDrawer.tsx
++++ b/web/src/shell/MobilePanelDrawer.tsx
+@@ -19,10 +19,17 @@ import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
+ import { Button } from "@/components/ui/button";
+ import { useInertRef } from "@/hooks/useInertRef";
+ import { useIOSNativeKeyboardInset } from "@/hooks/useIOSNativeKeyboardInset";
++import { useRollingBar } from "@/hooks/useRollingBar";
+ import { cn } from "@/lib/utils";
+ 
+ const MobilePanelHeaderContext = createContext<
+-  { actions: HTMLElement | null; title: HTMLElement | null } | undefined
++  | {
++      actions: HTMLElement | null;
++      title: HTMLElement | null;
++      /** Rolls the header away (true) as the content is scrolled down, or back (false). */
++      rollHeader: (away: boolean) => void;
++    }
++  | undefined
+ >(undefined);
+ 
+ /** Header destinations; undefined outside a drawer, targets null before mounting. */
+@@ -55,6 +62,8 @@ interface MobilePanelDrawerProps {
+    * whose only job is display: unmounting stops their polling.
+    */
+   keepMounted?: boolean;
++  /** Let the content roll the header away as it is scrolled (`rollHeader`). */
++  headerRolls?: boolean;
+   /** Optional test id applied to the root ``aside`` for assertions. */
+   testId?: string;
+ }
+@@ -68,6 +77,7 @@ interface MobilePanelDrawerProps {
+  * @param children - The panel body, mounted only while open.
+  * @param testId - Optional ``data-testid`` for the root element.
+  * @param keepMounted - Keep the body mounted while closed (live content).
++ * @param headerRolls - Let the content roll the header away as it is scrolled.
+  */
+ export function MobilePanelDrawer({
+   open,
+@@ -76,6 +86,7 @@ export function MobilePanelDrawer({
+   children,
+   testId,
+   keepMounted = false,
++  headerRolls = false,
+ }: MobilePanelDrawerProps) {
+   // The iOS shell-lock (useIOSViewportLock) resizes only flow content inside
+   // .app-shell, so this fixed overlay must reserve the docked keyboard itself;
+@@ -83,9 +94,10 @@ export function MobilePanelDrawer({
+   const keyboardInset = useIOSNativeKeyboardInset(open);
+   const [headerTarget, setHeaderTarget] = useState<HTMLDivElement | null>(null);
+   const [titleTarget, setTitleTarget] = useState<HTMLDivElement | null>(null);
++  const { roll: rollHeader, barProps, bodyProps } = useRollingBar<HTMLElement>(open && headerRolls);
+   const headerTargets = useMemo(
+-    () => ({ actions: headerTarget, title: titleTarget }),
+-    [headerTarget, titleTarget],
++    () => ({ actions: headerTarget, title: titleTarget, rollHeader }),
++    [headerTarget, titleTarget, rollHeader],
+   );
+   const inertRef = useInertRef<HTMLElement>(!open);
+   return (
+@@ -105,25 +117,40 @@ export function MobilePanelDrawer({
+       aria-hidden={!open}
+       data-collapsed={!open || undefined}
+     >
+-      <header className="flex shrink-0 items-center justify-between border-border border-b pl-4 pr-2 py-2">
+-        <div ref={setTitleTarget} className="min-w-0 [&:has(>[data-mobile-panel-title])>h2]:hidden">
+-          <h2 className="font-medium text-ui">{title}</h2>
++      {/* Inside the safe area, so a header rolling away never crosses the status bar. */}
++      <div className="relative flex min-h-0 flex-1 flex-col overflow-clip">
++        <header
++          {...barProps}
++          className="rolling-bar flex shrink-0 items-center justify-between border-border border-b pl-4 pr-2 py-2"
++        >
++          <div
++            ref={setTitleTarget}
++            className="min-w-0 [&:has(>[data-mobile-panel-title])>h2]:hidden"
++          >
++            <h2 className="font-medium text-ui">{title}</h2>
++          </div>
++          <div className="ml-auto flex items-center gap-1">
++            <div ref={setHeaderTarget} className="flex items-center gap-1" />
++            <Button
++              type="button"
++              variant="ghost"
++              size="icon-sm"
++              aria-label="Close"
++              onClick={onClose}
++            >
++              <XIcon className="size-4" />
++            </Button>
++          </div>
++        </header>
++        <div {...bodyProps} className="flex min-h-0 flex-1 flex-col overflow-hidden">
++          <MobilePanelHeaderContext.Provider value={headerTargets}>
++            {(open || keepMounted) && (
++              <RenderErrorBoundary name={title} resetKey={open ? "open" : "closed"}>
++                {children}
++              </RenderErrorBoundary>
++            )}
++          </MobilePanelHeaderContext.Provider>
+         </div>
+-        <div className="ml-auto flex items-center gap-1">
+-          <div ref={setHeaderTarget} className="flex items-center gap-1" />
+-          <Button type="button" variant="ghost" size="icon-sm" aria-label="Close" onClick={onClose}>
+-            <XIcon className="size-4" />
+-          </Button>
+-        </div>
+-      </header>
+-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+-        <MobilePanelHeaderContext.Provider value={headerTargets}>
+-          {(open || keepMounted) && (
+-            <RenderErrorBoundary name={title} resetKey={open ? "open" : "closed"}>
+-              {children}
+-            </RenderErrorBoundary>
+-          )}
+-        </MobilePanelHeaderContext.Provider>
+       </div>
+     </aside>
+   );
+diff --git a/web/src/spaces/host/SpaceComposerPopover.tsx b/web/src/spaces/host/SpaceComposerPopover.tsx
+index 2b39d267d6f9e39052027b71d93d5d51171fadc0..567f69a19cf3fa3a73f4ec7ece39d96a1886eaa5 100644
+--- a/web/src/spaces/host/SpaceComposerPopover.tsx
++++ b/web/src/spaces/host/SpaceComposerPopover.tsx
+@@ -454,6 +454,7 @@ function PopoverFrame({
+               }),
+             } as CSSProperties)
+       }
++      data-fixed-to-screen={isMobile || undefined}
+       className={cn(
+         "z-30 flex flex-col rounded-xl border border-border bg-background shadow-lg",
+         isMobile
+diff --git a/web/src/spaces/host/SpaceFrame.test.tsx b/web/src/spaces/host/SpaceFrame.test.tsx
+index aeccff575e2bc6ee628e0593317176812241f2db..0d240b43feff6a10b3e2a7b37271bbd6740b5946 100644
+--- a/web/src/spaces/host/SpaceFrame.test.tsx
++++ b/web/src/spaces/host/SpaceFrame.test.tsx
+@@ -3331,6 +3331,50 @@ describe("SpaceFrame", () => {
+       return { ...view, select };
+     }
+ 
++    it("says when its page is scrolled away, and starts over when it shows again", () => {
++      const onScrolledAway = vi.fn();
++      const element = (
++        parked: boolean,
++        told: typeof onScrolledAway | undefined = onScrolledAway,
++      ) => (
++        <MemoryRouter>
++          <SpaceFrame
++            app={APP}
++            content={CONTENT}
++            onRevisionChanged={() => {}}
++            onScrolledAway={told}
++            parked={parked}
++          />
++        </MemoryRouter>
++      );
++      const view = render(element(false));
++      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
++      const frameWindow = frame.contentWindow as Window;
++      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
++      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
++      const port = FakeMessageChannel.created.at(-1)!.port1;
++      const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
++      const data = {
++        v: 1,
++        kind: "request",
++        id: "s1",
++        method: "ui.v1.scroll",
++        params: { away: true },
++        deadlineMs: 5_000,
++      };
++      act(() => onMessage(new MessageEvent("message", { data })));
++      expect(onScrolledAway.mock.calls).toEqual([[false], [true]]);
++
++      view.rerender(element(true));
++      view.rerender(element(false));
++      expect(onScrolledAway.mock.calls).toEqual([[false], [true], [false]]);
++
++      // A page that takes over gets its place's callback only after it shows.
++      const next = vi.fn();
++      view.rerender(element(false, next));
++      expect(next.mock.calls).toEqual([[false]]);
++    });
++
+     it("says that a selection longer than 4,000 characters is quoted only up to that", () => {
+       useSpaceRailRequest.setState({ fullScreenSpaceId: APP.id });
+       const { select } = selectInFrame("conv_story");
+diff --git a/web/src/spaces/host/SpaceFrame.tsx b/web/src/spaces/host/SpaceFrame.tsx
+index bc77e3bb3aaae7a3b807d579921d4ac535f2ebc6..4c3dca9b1b16dd008287ae156b1f0fefa2dd3d89 100644
+--- a/web/src/spaces/host/SpaceFrame.tsx
++++ b/web/src/spaces/host/SpaceFrame.tsx
+@@ -427,6 +427,8 @@ export interface SpaceFrameProps {
+   handOverTo?: string;
+   /** Told what the page says about both: it can (again each time the frame shows), its state, that it took one up, or a failure. */
+   onPageState?: (report: SpacePageStateReport) => void;
++  /** Told as the viewer scrolls the page: down (true), or up, to its top, or to a new page (false). */
++  onScrolledAway?: (away: boolean) => void;
+   /** Told when the frame's page can't be kept: it stopped, or never connected. */
+   onStopped?: () => void;
+   /** Told when the frame's page has connected, from when it can be kept. */
+@@ -618,6 +620,7 @@ export function SpaceFrame({
+   pageState,
+   handOverTo,
+   onPageState,
++  onScrolledAway,
+   parked = false,
+   onStopped,
+   onStarted,
+@@ -683,6 +686,7 @@ export function SpaceFrame({
+     homeProjectId: ticketsProject?.id,
+     hostedComposer,
+     onPageState,
++    onScrolledAway,
+   });
+   latestRef.current = {
+     app,
+@@ -696,6 +700,7 @@ export function SpaceFrame({
+     homeProjectId: ticketsProject?.id,
+     hostedComposer,
+     onPageState,
++    onScrolledAway,
+   };
+   // Parked or not shown yet, nothing of the page shows over the app, and no link opens in it.
+   // A page that took over from another counts as shown only once its place is on screen.
+@@ -1708,6 +1713,7 @@ export function SpaceFrame({
+         // A preview has no actions to follow.
+         actionProgress: preview ? async () => [] : actionProgress,
+         onSelection: preview ? undefined : showSelection,
++        onScrolledAway: (away) => latestRef.current.onScrolledAway?.(away),
+         onPageState: preview
+           ? undefined
+           : (report) => {
+@@ -2043,6 +2049,10 @@ export function SpaceFrame({
+   useEffect(() => {
+     if (closedReason !== null) onStoppedRef.current?.();
+   }, [closedReason]);
++  // A page that starts, stops or comes back shows with everything around it in place.
++  useEffect(() => {
++    if (!parked && !standby) onScrolledAway?.(false);
++  }, [closedReason, mount, onScrolledAway, parked, standby]);
+ 
+   const title = `Space: ${app.name}`;
+   return (
+diff --git a/web/src/spaces/host/SpacePendingInputPopover.tsx b/web/src/spaces/host/SpacePendingInputPopover.tsx
+index f965f3cd8f95ce1b2173c40a7537bcf69b010650..71add8f995ff237b0b85cdfbd14f690d4cac4aa7 100644
+--- a/web/src/spaces/host/SpacePendingInputPopover.tsx
++++ b/web/src/spaces/host/SpacePendingInputPopover.tsx
+@@ -287,6 +287,7 @@ export function SpacePendingInputPopover({
+               maxHeight: Math.max(area.height - 16, 0),
+             }
+       }
++      data-fixed-to-screen={isMobile || undefined}
+       className={cn(
+         "z-30 flex flex-col overflow-y-auto rounded-xl border border-border bg-background shadow-lg outline-none",
+         isMobile
+diff --git a/web/src/spaces/host/spaceBridge.test.ts b/web/src/spaces/host/spaceBridge.test.ts
+index 169255932b8f51c5be98f0380aeecd016cca43ac..227fe232a533b98d3aac89b716b09c7e277ddeb3 100644
+--- a/web/src/spaces/host/spaceBridge.test.ts
++++ b/web/src/spaces/host/spaceBridge.test.ts
+@@ -1171,6 +1171,22 @@ describe("startSpaceBridge", () => {
+       expect(callRpc).not.toHaveBeenCalled();
+     });
+ 
++    it("passes how the page is scrolled to the host, also while the page's other calls wait", async () => {
++      const onScrolledAway = vi.fn();
++      const { port } = start({ onScrolledAway, callRpc: () => new Promise(() => undefined) });
++      for (let index = 0; index < 8; index += 1) {
++        port.fromFrame(request(`w${index}`, "data.v1.list", { collection: "cards" }));
++      }
++
++      port.fromFrame(request("r1", "ui.v1.scroll", { away: true }));
++      port.fromFrame(request("r2", "ui.v1.scroll", { away: "yes" }));
++
++      await waitFor(() => expect(port.responseFor("r2")).toBeDefined());
++      expect(port.responseFor("r1")).toMatchObject({ ok: true });
++      expect(port.responseFor("r2")).toMatchObject({ error: { code: "INVALID_ARGUMENT" } });
++      expect(onScrolledAway.mock.calls).toEqual([[true]]);
++    });
++
+     it.each([
+       ["empty text", { text: "  ", rect: { x: 0, y: 0, width: 0, height: 0 }, occurrence: 1 }],
+       [
+diff --git a/web/src/spaces/host/spaceBridge.ts b/web/src/spaces/host/spaceBridge.ts
+index 311b828cb680f1384cbe53f65cd259f7ff010502..e9f6c3c4fbcaca08a78ab40e0d0606a1f2e4870e 100644
+--- a/web/src/spaces/host/spaceBridge.ts
++++ b/web/src/spaces/host/spaceBridge.ts
+@@ -120,6 +120,8 @@ export interface StartSpaceBridgeOptions {
+   onSelection?: (selection: SpaceSelection | null) => void;
+   /** The page is not shown yet: until `endStandby` it reads records, and anything else fails. */
+   standby?: boolean;
++  /** Told as the viewer scrolls the page: down (true), or up or to its top (false). */
++  onScrolledAway?: (away: boolean) => void;
+   /** Receives what the page says about handing its state to a newer revision's page. */
+   onPageState?: (report: SpacePageStateReport) => void;
+   /** Reads action progress for `agent.v1.progress`: the given IDs, or the viewer's tracked actions. */
+@@ -809,6 +811,7 @@ export function toRpcParams(
+     case "agent.v1.progress":
+     case "ui.v1.selection":
+     case "ui.v1.pageState":
++    case "ui.v1.scroll":
+       throw new BridgeError("INTERNAL", "Navigation and action calls are handled by the host");
+   }
+ }
+@@ -888,6 +891,7 @@ export function toSdkResult(method: SpaceMethod, result: unknown): unknown {
+     case "agent.v1.progress":
+     case "ui.v1.selection":
+     case "ui.v1.pageState":
++    case "ui.v1.scroll":
+       return result;
+   }
+ }
+@@ -1006,6 +1010,9 @@ function keptParams(rpcParams: Record<string, unknown>): SpaceCachedRead["params
+ /** A hand-over takes a handful of reports; a page that sends more isn't handed over. */
+ const MAX_PAGE_STATES_PER_MINUTE = 60;
+ 
++/** The SDK leaves 300 ms between its scroll reports. */
++const MAX_SCROLL_REPORTS_PER_MINUTE = 240;
++
+ /** What a page not shown yet may call besides reading records: none of it asks or changes anything. */
+ const STANDBY_METHODS: ReadonlySet<SpaceMethod> = new Set<SpaceMethod>([
+   "agent.v1.progress",
+@@ -1030,6 +1037,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+     actionProgress,
+     onSelection,
+     onPageState,
++    onScrolledAway,
+     listSessions,
+     tickets,
+     pendingInput,
+@@ -1044,6 +1052,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+   const inFlight = new Map<string, AbortController>();
+   const recentRequests: number[] = [];
+   const recentPageStates: number[] = [];
++  const recentScrollReports: number[] = [];
+   let violations = 0;
+   let closed = false;
+   let revisionChanged = false;
+@@ -1249,6 +1258,21 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+         });
+         return;
+       }
++      if (message.method === "ui.v1.scroll") {
++        requireKeys(message.params, ["away"], []);
++        if (typeof message.params.away !== "boolean") {
++          throw new BridgeError("INVALID_ARGUMENT", '"away" must be true or false');
++        }
++        onScrolledAway?.(message.params.away);
++        respond({
++          v: SPACE_PROTOCOL_VERSION,
++          kind: "response",
++          id: message.id,
++          ok: true,
++          result: null,
++        });
++        return;
++      }
+       if (message.method === "ui.v1.pageState") {
+         const report = toPageStateReport(message.params);
+         // Answered first: the report can end this page.
+@@ -1504,10 +1528,14 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge
+     }
+     // Whether a page may be replaced must not wait for its reads: it has a budget of its own.
+     const handingOver = message.method === "ui.v1.pageState";
++    // And so has scrolling, which the SDK reports by itself.
++    const scrolling = message.method === "ui.v1.scroll";
+     const allowed = handingOver
+       ? withinRateBudget(recentPageStates, MAX_PAGE_STATES_PER_MINUTE)
+-      : inFlight.size < SPACE_LIMITS.maxInFlightRequests &&
+-        withinRateBudget(recentRequests, SPACE_LIMITS.maxRequestsPerMinute);
++      : scrolling
++        ? withinRateBudget(recentScrollReports, MAX_SCROLL_REPORTS_PER_MINUTE)
++        : inFlight.size < SPACE_LIMITS.maxInFlightRequests &&
++          withinRateBudget(recentRequests, SPACE_LIMITS.maxRequestsPerMinute);
+     if (!allowed) {
+       fail(message.id, {
+         code: "RESOURCE_EXHAUSTED",
+diff --git a/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts b/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts
+index 6722b6d60fa9dafef44300570cb8b2bf670083bc..e970e5e10cfe329354233c1116ac342acc504f96 100644
+--- a/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts
++++ b/web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts
+@@ -90,6 +90,8 @@ function loadRuntime(
+     document?: Document;
+     MutationObserver?: typeof MutationObserver;
+     globals?: Record<string, unknown>;
++    /** Further names the frame's script sees, such as the browser's observers. */
++    scope?: Record<string, unknown>;
+     /** The frame's timer, for a test that needs to see what the runtime throws from one. */
+     setTimeout?: typeof setTimeout;
+     /** The frame's random source for jitter; 0.5 leaves every delay at its base. */
+@@ -127,6 +129,7 @@ function loadRuntime(
+     AbortController,
+     crypto,
+     TextEncoder,
++    ...dom.scope,
+     setTimeout: dom.setTimeout ?? setTimeout,
+     clearTimeout,
+     Math: Object.create(Math, { random: { value: dom.random ?? (() => 0.5) } }),
+@@ -5510,3 +5513,177 @@ describe("the field the viewer types in", () => {
+     expect(top()).toBe(203);
+   });
+ });
++
++describe("scroll reports for the bar above the space", () => {
++  const VIEW_PX = 600;
++
++  /** A page `height` tall in a 600 px view, with a box in it that scrolls by itself. */
++  async function scrolling({ height = 3000, boxView = 500, byHand = true } = {}) {
++    vi.useFakeTimers();
++    const doc = document.implementation.createHTMLDocument("space");
++    doc.body.innerHTML = '<div id="box"></div><input id="name">';
++    const box = doc.getElementById("box") as HTMLElement;
++    const root = doc.documentElement;
++    const sizes = new Map([
++      [root, { view: VIEW_PX, height, top: 0 }],
++      [box, { view: boxView, height: 3000, top: 0 }],
++    ]);
++    for (const [element, size] of sizes) {
++      Object.defineProperties(element, {
++        clientHeight: { get: () => size.view },
++        scrollHeight: { get: () => size.height },
++        scrollTop: { get: () => size.top },
++      });
++    }
++    Object.defineProperty(doc, "scrollingElement", { value: root });
++    let resized: () => void = () => undefined;
++    const runtime = loadRuntime({
++      document: doc,
++      MutationObserver,
++      globals: { innerHeight: VIEW_PX },
++      scope: {
++        WeakMap,
++        ResizeObserver: class {
++          constructor(callback: () => void) {
++            resized = callback;
++          }
++          observe() {}
++          disconnect() {}
++        },
++      },
++    });
++    const { hostPort, client } = await connected(runtime);
++    if (byHand) doc.dispatchEvent(new Event("touchstart"));
++    const moveTo = (top: number, element = root) => {
++      sizes.get(element)!.top = top;
++      if (element === root) doc.dispatchEvent(new Event("scroll"));
++      else element.dispatchEvent(new Event("scroll"));
++    };
++    const wait = (ms: number) => vi.advanceTimersByTimeAsync(ms);
++    const reports = () =>
++      requestsWithMethod(hostPort, "ui.v1.scroll").map(
++        ({ params }) => (params as { away: boolean }).away,
++      );
++    await wait(1000);
++    moveTo(0);
++    moveTo(0, box);
++    return {
++      ...{ doc, box, root, runtime, client, sizes, moveTo, wait, reports },
++      resized: () => resized(),
++    };
++  }
++
++  afterEach(() => vi.useRealTimers());
++
++  it("reports scrolling down, then any scrolling up", async () => {
++    const { moveTo, wait, reports } = await scrolling();
++    moveTo(10);
++    expect(reports()).toEqual([]);
++    moveTo(30);
++    expect(reports()).toEqual([true]);
++    await wait(400);
++    moveTo(300);
++    moveTo(297);
++    expect(reports()).toEqual([true]);
++    moveTo(290);
++    expect(reports()).toEqual([true, false]);
++  });
++
++  it("doesn't take the page's new height, or a bounce past an end, for scrolling", async () => {
++    const { root, sizes, moveTo, wait, reports } = await scrolling();
++    moveTo(2390);
++    expect(reports()).toEqual([true]);
++    // The page got taller at its end: the browser moves it up to fit.
++    sizes.get(root)!.view = VIEW_PX + 48;
++    moveTo(2352);
++    await wait(400);
++    moveTo(2352);
++    moveTo(2400);
++    moveTo(2352);
++    expect(reports()).toEqual([true]);
++    moveTo(2340);
++    expect(reports()).toEqual([true, false]);
++  });
++
++  it("reports the top reached right after the last report", async () => {
++    const { moveTo, wait, reports } = await scrolling();
++    moveTo(40);
++    moveTo(0);
++    expect(reports()).toEqual([true]);
++    await wait(400);
++    expect(reports()).toEqual([true, false]);
++  });
++
++  it("follows a large box that scrolls in the page, until the page takes it away", async () => {
++    const { box, sizes, moveTo, wait, reports, resized } = await scrolling({ height: VIEW_PX });
++    moveTo(60, box);
++    expect(reports()).toEqual([true]);
++    await wait(400);
++    sizes.get(box)!.view = 0;
++    resized();
++    expect(reports()).toEqual([true, false]);
++  });
++
++  it.each([
++    ["a page that barely scrolls", { height: VIEW_PX + 100 }, "page"],
++    ["a small box in the page", { boxView: 200 }, "box"],
++    ["a page that scrolls itself as it opens", { byHand: false }, "page"],
++  ] as const)("reports nothing for %s", async (_case, setup, scroller) => {
++    const { box, root, moveTo, reports } = await scrolling(setup);
++    moveTo(90, scroller === "box" ? box : root);
++    expect(reports()).toEqual([]);
++  });
++
++  it("reports the way back of the box that hid the bar, though the taller page dwarfs it", async () => {
++    const { box, runtime, moveTo, wait, reports } = await scrolling({ boxView: 310 });
++    moveTo(60, box);
++    expect(reports()).toEqual([true]);
++    runtime.frameWindow.innerHeight = VIEW_PX + 60;
++    await wait(400);
++    moveTo(40, box);
++    expect(reports()).toEqual([true, false]);
++  });
++
++  it("notices a turn back up right after a report", async () => {
++    const { moveTo, wait, reports } = await scrolling();
++    moveTo(300);
++    moveTo(340);
++    moveTo(200);
++    expect(reports()).toEqual([true]);
++    await wait(400);
++    expect(reports()).toEqual([true, false]);
++  });
++
++  it("gives the bar back when the page drops its client", async () => {
++    const { client, moveTo, reports } = await scrolling();
++    moveTo(300);
++    client.dispose();
++    expect(reports()).toEqual([true, false]);
++  });
++
++  it("only brings the bar back while the viewer types", async () => {
++    const { doc, moveTo, wait, reports } = await scrolling();
++    const field = doc.getElementById("name") as HTMLInputElement;
++    Object.defineProperty(doc, "activeElement", { configurable: true, value: field });
++    moveTo(200);
++    expect(reports()).toEqual([]);
++    Object.defineProperty(doc, "activeElement", { configurable: true, value: doc.body });
++    moveTo(240);
++    expect(reports()).toEqual([true]);
++    await wait(400);
++    Object.defineProperty(doc, "activeElement", { configurable: true, value: field });
++    moveTo(100);
++    expect(reports()).toEqual([true, false]);
++  });
++
++  it("says again that the page is scrolled down, in case the bar came back meanwhile", async () => {
++    const { moveTo, wait, reports } = await scrolling();
++    moveTo(100);
++    await wait(1000);
++    moveTo(200);
++    expect(reports()).toEqual([true]);
++    await wait(1500);
++    moveTo(300);
++    expect(reports()).toEqual([true, true]);
++  });
++});
+diff --git a/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts b/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts
+index 7a21a5905240b8a8973b706ea2de86c69a56e037..fa3b56cf18dae7a9f10aa4a1f4ea66701297f014 100644
+--- a/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts
++++ b/web/src/spaces/sdk/omnigentSdkRuntimeSource.ts
+@@ -305,6 +305,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+     port = event.ports[0];
+     port.onmessage = onPortMessage;
+     startSelectionReports();
++    startScrollReports();
+     heightBefore = window.innerHeight;
+     window.addEventListener('resize', keepFieldInView);
+   }
+@@ -335,6 +336,92 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+     if (moved && before - height >= KEYBOARD_PX && box.height < height / 2) field.scrollIntoView({ block: 'center', behavior: 'instant' });
+   }
+ 
++  // On a phone Omnigent rolls the bar above the space away as the viewer scrolls down, and back as
++  // they scroll up or reach the top. That makes this page taller once, which can move it up to fit:
++  // right after a report the position is only noted, and one at the very end is no scrolling up.
++  var SCROLL_DOWN_PX = 24;
++  var SCROLL_UP_PX = 8;
++  // A page that barely scrolls stops scrolling once it is taller, and could not bring the bar back.
++  var SCROLL_ROOM_PX = 160;
++  var SCROLL_SETTLE_MS = 300;
++  // Said again after this long: Omnigent may have brought the bar back for another reason.
++  var SCROLL_REPEAT_MS = 2000;
++  var scrollers = new WeakMap();
++  var scrolledByHand = false;
++  var scrolledAway = false;
++  var awayScroller = null;
++  // The furthest down it was seen since.
++  var awayTop = 0;
++  var scrollReportedAt = 0;
++  var scrollSettleTimer = null;
++  var awayObserver = null;
++  function reportScroll(away, scroller) {
++    scrolledAway = away;
++    awayScroller = away ? scroller : null;
++    awayTop = away ? scroller.scrollTop : 0;
++    scrollReportedAt = Date.now();
++    clearTimeout(scrollSettleTimer);
++    scrollSettleTimer = setTimeout(checkScrolledAway, SCROLL_SETTLE_MS);
++    if (awayObserver) {
++      awayObserver.disconnect();
++      if (away) awayObserver.observe(scroller);
++    }
++    call('ui.v1.scroll', { away: away }, {}).then(null, function () {});
++  }
++  // The scroller can go up, shrink or leave the page while its scrolling is not looked at.
++  function checkScrolledAway() {
++    if (!scrolledAway || Date.now() - scrollReportedAt < SCROLL_SETTLE_MS) return;
++    var gone = !awayScroller.isConnected || awayScroller.clientHeight === 0;
++    var end = awayScroller.scrollHeight - awayScroller.clientHeight;
++    if (gone || awayScroller.scrollTop <= Math.max(Math.min(awayTop, end) - SCROLL_UP_PX, 0)) reportScroll(false, null);
++  }
++  // The keyboard scrolls the page to the field by itself.
++  function isTyping() {
++    var active = document.activeElement;
++    if (!active || !active.matches) return false;
++    if (active.tagName === 'INPUT') return TYPED_INPUTS.indexOf(active.type) !== -1;
++    return active.matches('textarea, [contenteditable]:not([contenteditable="false"])');
++  }
++  function noteScroll(event) {
++    if (!scrolledByHand || port === null || disposed) return;
++    var scroller = event.target === document ? document.scrollingElement : event.target;
++    if (!scroller || !scroller.clientHeight) return;
++    var height = scroller.clientHeight;
++    // A list or text box inside the page is not the page.
++    if (scroller !== awayScroller && height < window.innerHeight / 2) return;
++    var room = scroller.scrollHeight - height;
++    // Without the bounce past either end.
++    var top = Math.min(Math.max(scroller.scrollTop, 0), Math.max(room, 0));
++    var last = scrollers.get(scroller);
++    var noted = { top: top, moved: 0 };
++    scrollers.set(scroller, noted);
++    if (scroller === awayScroller) awayTop = Math.max(awayTop, top);
++    if (Date.now() - scrollReportedAt < SCROLL_SETTLE_MS) return;
++    if (scrolledAway && top === 0) {
++      reportScroll(false, null);
++      return;
++    }
++    if (last === undefined) return;
++    var moved = top - last.top;
++    // Up to the very end: the page got shorter, or its bounce came back.
++    if (moved < 0 && top >= room) return;
++    noted.moved = moved * last.moved < 0 ? moved : last.moved + moved;
++    var away = noted.moved > 0;
++    if (Math.abs(noted.moved) < (away ? SCROLL_DOWN_PX : SCROLL_UP_PX)) return;
++    noted.moved = 0;
++    if (away && (room < SCROLL_ROOM_PX || isTyping())) return;
++    if (away !== scrolledAway || (away && Date.now() - scrollReportedAt > SCROLL_REPEAT_MS)) reportScroll(away, scroller);
++  }
++  function startScrollReports() {
++    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
++    // Not for a page that scrolls itself as it opens.
++    ['touchstart', 'pointerdown', 'wheel', 'keydown'].forEach(function (type) {
++      document.addEventListener(type, function () { scrolledByHand = true; }, { capture: true, passive: true, once: true });
++    });
++    document.addEventListener('scroll', noteScroll, { capture: true, passive: true });
++    if (typeof ResizeObserver === 'function') awayObserver = new ResizeObserver(checkScrolledAway);
++  }
++
+   // Text the viewer selects, or an element they Alt+click, goes to Omnigent, which offers the
+   // session's Reply and Ask in side chat for it. The nearest [data-omnigent-ref] names what was
+   // selected (with [data-omnigent-label]); occurrence tells repeated text in it apart.
+@@ -825,6 +912,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+       method === 'agent.v1.requestEach';
+   }
+ 
++  function callsInFlight() {
++    var count = 0;
++    pending.forEach(function (entry) {
++      if (entry.method !== 'ui.v1.scroll') count += 1;
++    });
++    return count;
++  }
++
+   function call(method, params, options, operationId, watchRead) {
+     options = options || {};
+     if (MUTATING.indexOf(method) !== -1) {
+@@ -854,7 +949,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+       return rejected('UNAVAILABLE', 'Your space session is starting. Try again once it has.', operationId);
+     }
+     // Whether a page may be replaced must not wait for its reads.
+-    if (pending.size >= LIMITS.maxInFlightRequests && method !== 'ui.v1.pageState') {
++    if (callsInFlight() >= LIMITS.maxInFlightRequests && method !== 'ui.v1.pageState' && method !== 'ui.v1.scroll') {
+       return rejected('RESOURCE_EXHAUSTED', 'Too many calls in flight', operationId);
+     }
+     if ((method === 'data.v1.create' || method === 'data.v1.replace') && !isJsonDocumentValue(params.value)) {
+@@ -2320,6 +2415,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
+       return;
+     }
+     window.removeEventListener('resize', keepFieldInView);
++    if (scrolledAway) reportScroll(false, null);
++    clearTimeout(scrollSettleTimer);
+     disposed = true;
+     Array.from(pendingInputShown.keys()).forEach(function (token) {
+       settlePendingInputShown(token, false);
+diff --git a/web/src/spaces/sdk/spaceProtocol.ts b/web/src/spaces/sdk/spaceProtocol.ts
+index a23ce4dfcfd847eb1b01ae488ae2770c46a5088c..01ad1c134ef61ef179d4c69e1d08e5d1ca39e6a9 100644
+--- a/web/src/spaces/sdk/spaceProtocol.ts
++++ b/web/src/spaces/sdk/spaceProtocol.ts
+@@ -131,8 +131,11 @@ export const SPACE_AGENT_METHODS = [
+  * answers `ui.handOver`; `restored` answers `ui.takeOver`, and `failed` says that either went
+  * wrong. `attempt` repeats the number of the `ui.handOver` it answers, and `gone` says that the
+  * page dropped its client and can no longer hand over. The SDK sends it for `client.page.keepState`.
++ *
++ * `ui.v1.scroll` says that the viewer scrolled the page down (`away: true`), or up or to its top
++ * (`away: false`), so a phone can roll the bar above the space away. The SDK sends it by itself.
+  */
+-export const SPACE_UI_METHODS = ["ui.v1.selection", "ui.v1.pageState"] as const;
++export const SPACE_UI_METHODS = ["ui.v1.selection", "ui.v1.pageState", "ui.v1.scroll"] as const;
+ 
+ export type SpaceDataMethod = (typeof SPACE_DATA_METHODS)[number];
+ export type SpaceSessionMethod = (typeof SPACE_SESSION_METHODS)[number];
+@@ -170,6 +173,7 @@ export const SPACE_METHOD_CAPABILITY: Record<SpaceMethod, SpaceCapability | null
+   "agent.v1.progress": null,
+   "ui.v1.selection": null,
+   "ui.v1.pageState": null,
++  "ui.v1.scroll": null,
+ };
+ 
+ /** Methods with side effects. They are never retried automatically. */
+diff --git a/web/src/spaces/ui/SpaceRailTabs.test.tsx b/web/src/spaces/ui/SpaceRailTabs.test.tsx
+index 94f1513f0b4847630afe15383788f12eacb45475..5a5a9b6e59b4d283e256fc01cbcda497339176ef 100644
+--- a/web/src/spaces/ui/SpaceRailTabs.test.tsx
++++ b/web/src/spaces/ui/SpaceRailTabs.test.tsx
+@@ -102,16 +102,20 @@ vi.mock("./SpaceView", () => ({
+     space,
+     renderToolbar,
+     toolbarTarget,
++    onScrolledAway,
+   }: {
+     space: { name: string };
+     renderToolbar: (commentsButton: ReactNode) => ReactNode;
+     toolbarTarget: HTMLElement | null;
++    onScrolledAway?: (away: boolean) => void;
+   }) => {
+     const controls = <div data-testid="space-controls">{renderToolbar(null)}</div>;
+     return (
+       <>
+         {toolbarTarget ? createPortal(controls, toolbarTarget) : controls}
+-        <p>shows {space.name}</p>
++        <p onScroll={(event) => onScrolledAway?.(event.currentTarget.scrollTop > 0)}>
++          shows {space.name}
++        </p>
+       </>
+     );
+   },
+@@ -808,6 +812,31 @@ describe("space tabs in a session's side panel", () => {
+     expect(drawer).toHaveAttribute("data-state", "closed");
+   });
+ 
++  it("rolls the phone's bar away as the space is scrolled down, and has it back for the next space", async () => {
++    renderWithSpaces(<Rail conversationId="conv_1" mobile />);
++    await screen.findByRole("tab", { name: "Board" });
++    act(() => requestSpaceRailTab("conv_1", "space:1", { maximize: true }));
++    const drawer = await screen.findByTestId("space-panel-drawer");
++    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
++    const bar = within(drawer).getByRole("banner");
++
++    fireEvent.scroll(within(drawer).getByText("shows Board"), { target: { scrollTop: 90 } });
++    expect(bar).toHaveAttribute("data-rolled-away");
++    // Close can still be reached without scrolling.
++    act(() => within(bar).getByRole("button", { name: "Close" }).focus());
++    expect(bar).not.toHaveAttribute("data-rolled-away");
++
++    act(() => (document.activeElement as HTMLElement).blur());
++    const later = Date.now() + 5000;
++    vi.spyOn(Date, "now").mockReturnValue(later);
++    fireEvent.scroll(within(drawer).getByText("shows Board"), { target: { scrollTop: 90 } });
++    expect(bar).toHaveAttribute("data-rolled-away");
++    vi.mocked(Date.now).mockRestore();
++    act(() => requestSpaceRailTab("conv_1", "space:2", { maximize: true }));
++    await within(drawer).findByText("shows Report");
++    expect(bar).not.toHaveAttribute("data-rolled-away");
++  });
++
+   it("switches to another pinned space from the bar of the one open on a phone", async () => {
+     vi.mocked(getSpaceShelf).mockResolvedValue({
+       pinned: [
+@@ -1704,6 +1733,17 @@ describe("the space beside New session", () => {
+     });
+     afterEach(() => vi.unstubAllGlobals());
+ 
++    it("rolls its bar away as the space is scrolled down, and back", async () => {
++      useSpaceRailRequest.setState({ newSessionMaximized: true });
++      renderWithSpaces(<SpaceNewSessionPanel active />, { path: "/?space_start=1" });
++      const page = await screen.findByText("shows Board");
++      const bar = screen.getByRole("toolbar", { name: "Board tabs" });
++      fireEvent.scroll(page, { target: { scrollTop: 90 } });
++      expect(bar).toHaveAttribute("data-rolled-away");
++      fireEvent.scroll(page, { target: { scrollTop: 0 } });
++      expect(bar).not.toHaveAttribute("data-rolled-away");
++    });
++
+     it.each(["data-ios-native", "data-android-native"])(
+       "keeps the full screen space clear of the status bar (%s)",
+       async (shell) => {
+diff --git a/web/src/spaces/ui/SpaceRailTabs.tsx b/web/src/spaces/ui/SpaceRailTabs.tsx
+index 1f8ee0cd79f7ee05cd10ba47d6818cb1581d5fd0..d2fa5edc8c6bb2364589bae7e4ebde57d8eeb6a7 100644
+--- a/web/src/spaces/ui/SpaceRailTabs.tsx
++++ b/web/src/spaces/ui/SpaceRailTabs.tsx
+@@ -9,6 +9,7 @@ import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
+ import { Button } from "@/components/ui/button";
+ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
++import { useRollingBar } from "@/hooks/useRollingBar";
+ import { useViewerId } from "@/hooks/useViewerId";
+ import { useServerInfo } from "@/lib/CapabilitiesContext";
+ import { emitOmnigentAnalytics } from "@/lib/analyticsEmit";
+@@ -106,6 +107,8 @@ export interface SpaceTabView {
+   fullScreen: boolean;
+   /** In full screen, the panel's bar where the tab puts its controls; null otherwise. */
+   toolbar: HTMLElement | null;
++  /** On a phone: rolls that bar away as the space's page is scrolled down (true), or back. */
++  onScrolledAway?: (away: boolean) => void;
+ }
+ 
+ export interface SpaceRailTabState {
+@@ -175,6 +178,7 @@ function SpaceRailPane({
+       toolbarTarget={view.toolbar}
+       fullScreen={view.fullScreen}
+       onOpenSession={onOpenSession}
++      onScrolledAway={view.onScrolledAway}
+       renderToolbar={(commentsButton) => (
+         <>
+           <span className="flex min-w-0 flex-1 items-center">
+@@ -1128,6 +1132,9 @@ export function SpaceRailTabStrip({
+ function SpaceMobileBody({ state }: { state: SpaceRailTabState }) {
+   const header = useMobilePanelHeaderTarget();
+   const [slot, setSlot] = useState<HTMLElement | null>(null);
++  // Another tab, or a space that shows no page, starts with the bar in place.
++  const rollHeader = header?.rollHeader;
++  useEffect(() => rollHeader?.(false), [rollHeader, state.selected]);
+   if (state.selected === null) return null;
+   return (
+     <>
+@@ -1144,7 +1151,12 @@ function SpaceMobileBody({ state }: { state: SpaceRailTabState }) {
+           header.title,
+         )}
+       {header?.actions && createPortal(<PinnedSpacesButton inSpaceBar />, header.actions)}
+-      {state.render(state.selected, { shown: state.mobileOpen, fullScreen: true, toolbar: slot })}
++      {state.render(state.selected, {
++        shown: state.mobileOpen,
++        fullScreen: true,
++        toolbar: slot,
++        onScrolledAway: header?.rollHeader,
++      })}
+     </>
+   );
+ }
+@@ -1157,6 +1169,7 @@ export function SpaceMobileDrawer({ state }: { state: SpaceRailTabState }) {
+       open={state.mobileOpen}
+       title={label}
+       onClose={state.closeMobile}
++      headerRolls
+       testId="space-panel-drawer"
+     >
+       <SpaceMobileBody state={state} />
+@@ -1285,6 +1298,11 @@ export const SpaceNewSessionPanel = memo(function SpaceNewSessionPanel({
+   const maximized = useSpaceRailRequest((state) => state.newSessionMaximized);
+   const [toolbar, setToolbar] = useState<HTMLElement | null>(null);
+   const mobile = useIsMobileViewport();
++  const {
++    roll: rollBar,
++    barProps,
++    bodyProps,
++  } = useRollingBar<HTMLDivElement>(mobile && maximized && active);
+   const navigate = useNavigate();
+   const queryClient = useQueryClient();
+   const location = useLocation();
+@@ -1458,91 +1476,96 @@ export const SpaceNewSessionPanel = memo(function SpaceNewSessionPanel({
+           : "hidden border-l border-border md:flex md:w-[min(560px,45%)] md:shrink-0",
+       )}
+     >
+-      <div
+-        role="toolbar"
+-        aria-label={`${label} tabs`}
+-        className={cn(
+-          "flex shrink-0 items-center gap-1 border-b border-border px-2 py-3",
+-          // Full screen reaches the window's top-left corner while the sidebar is collapsed.
+-          panelMaximized && sidebarOpen === false && "traffic-light-clearance",
+-        )}
+-      >
+-        {panelMaximized ? (
+-          <SpaceFullScreenSlot
+-            onToolbar={setToolbar}
+-            sidebarOpen={sidebarOpen}
+-            onOpenSidebar={onOpenSidebar}
+-          />
+-        ) : (
+-          <div className={cn(TAB_CLASS, ACTIVE_TAB_CLASS, "min-w-0")}>
+-            <PanelsTopLeftIcon className="size-4 shrink-0" />
+-            <span className="max-w-[24ch] truncate">{label}</span>
+-          </div>
+-        )}
+-        <div className="ml-auto flex shrink-0 items-center gap-1 pl-1">
+-          {mobile && <PinnedSpacesButton inSpaceBar />}
++      {/* Inside the safe area, so a bar rolling away never crosses the status bar. */}
++      <div className="relative flex min-h-0 flex-1 flex-col overflow-clip">
++        <div
++          {...barProps}
++          role="toolbar"
++          aria-label={`${label} tabs`}
++          className={cn(
++            "rolling-bar flex shrink-0 items-center gap-1 border-b border-border px-2 py-3",
++            // Full screen reaches the window's top-left corner while the sidebar is collapsed.
++            panelMaximized && sidebarOpen === false && "traffic-light-clearance",
++          )}
++        >
+           {panelMaximized ? (
+-            // Leaving full screen shows New session, so the button shows the harness New session
+-            // will start, in grey until it starts, with New session's controls in a popover.
+-            <SpaceOpenSessionButton
+-              sessionId={null}
+-              spaceId={spaceId}
+-              starting={covering}
+-              onOpenSession={() => setFullScreen(false)}
+-              className={PANEL_ICON_BUTTON}
++            <SpaceFullScreenSlot
++              onToolbar={setToolbar}
++              sidebarOpen={sidebarOpen}
++              onOpenSidebar={onOpenSidebar}
+             />
+           ) : (
+-            <Tooltip>
+-              <TooltipTrigger asChild>
+-                <Button
+-                  type="button"
+-                  variant="ghost"
+-                  size="icon-xs"
+-                  aria-label="Full screen"
+-                  className={PANEL_ICON_BUTTON}
+-                  onClick={() => setFullScreen(true)}
+-                >
+-                  <MaximizeIcon className="size-4" />
+-                </Button>
+-              </TooltipTrigger>
+-              <TooltipContent side="bottom">Full screen</TooltipContent>
+-            </Tooltip>
+-          )}
+-          {!panelMaximized && (
+-            <Tooltip>
+-              <TooltipTrigger asChild>
+-                <Button
+-                  type="button"
+-                  variant="ghost"
+-                  size="icon-xs"
+-                  aria-label={`Close ${label}`}
+-                  className={PANEL_ICON_BUTTON}
+-                  componentId="spaces.new_session.close"
+-                  onClick={close}
+-                >
+-                  <XIcon className="size-4" />
+-                </Button>
+-              </TooltipTrigger>
+-              <TooltipContent side="bottom">Close</TooltipContent>
+-            </Tooltip>
++            <div className={cn(TAB_CLASS, ACTIVE_TAB_CLASS, "min-w-0")}>
++              <PanelsTopLeftIcon className="size-4 shrink-0" />
++              <span className="max-w-[24ch] truncate">{label}</span>
++            </div>
+           )}
++          <div className="ml-auto flex shrink-0 items-center gap-1 pl-1">
++            {mobile && <PinnedSpacesButton inSpaceBar />}
++            {panelMaximized ? (
++              // Leaving full screen shows New session, so the button shows the harness New session
++              // will start, in grey until it starts, with New session's controls in a popover.
++              <SpaceOpenSessionButton
++                sessionId={null}
++                spaceId={spaceId}
++                starting={covering}
++                onOpenSession={() => setFullScreen(false)}
++                className={PANEL_ICON_BUTTON}
++              />
++            ) : (
++              <Tooltip>
++                <TooltipTrigger asChild>
++                  <Button
++                    type="button"
++                    variant="ghost"
++                    size="icon-xs"
++                    aria-label="Full screen"
++                    className={PANEL_ICON_BUTTON}
++                    onClick={() => setFullScreen(true)}
++                  >
++                    <MaximizeIcon className="size-4" />
++                  </Button>
++                </TooltipTrigger>
++                <TooltipContent side="bottom">Full screen</TooltipContent>
++              </Tooltip>
++            )}
++            {!panelMaximized && (
++              <Tooltip>
++                <TooltipTrigger asChild>
++                  <Button
++                    type="button"
++                    variant="ghost"
++                    size="icon-xs"
++                    aria-label={`Close ${label}`}
++                    className={PANEL_ICON_BUTTON}
++                    componentId="spaces.new_session.close"
++                    onClick={close}
++                  >
++                    <XIcon className="size-4" />
++                  </Button>
++                </TooltipTrigger>
++                <TooltipContent side="bottom">Close</TooltipContent>
++              </Tooltip>
++            )}
++          </div>
+         </div>
++        <RenderErrorBoundary name="this space" resetKey={coverSpaceId}>
++          <div {...bodyProps} className="flex min-h-0 flex-1 flex-col">
++            <SpaceNewSessionPane
++              key={coverSpaceId}
++              spaceId={coverSpaceId}
++              view={{
++                shown: active,
++                fullScreen: panelMaximized,
++                toolbar: panelMaximized ? toolbar : null,
++                onScrolledAway: rollBar,
++              }}
++              onOpenSession={() => setFullScreen(false)}
++              onDeleted={onDeleted}
++            />
++          </div>
++        </RenderErrorBoundary>
+       </div>
+-      <RenderErrorBoundary name="this space" resetKey={coverSpaceId}>
+-        <div className="flex min-h-0 flex-1 flex-col">
+-          <SpaceNewSessionPane
+-            key={coverSpaceId}
+-            spaceId={coverSpaceId}
+-            view={{
+-              shown: active,
+-              fullScreen: panelMaximized,
+-              toolbar: panelMaximized ? toolbar : null,
+-            }}
+-            onOpenSession={() => setFullScreen(false)}
+-            onDeleted={onDeleted}
+-          />
+-        </div>
+-      </RenderErrorBoundary>
+     </aside>
+   );
+ });
+diff --git a/web/src/spaces/ui/SpaceView.tsx b/web/src/spaces/ui/SpaceView.tsx
+index abfef2768244e04d3e6f47c18d6b00004b8a79bd..b3f433294f8f74ec9841b99adb9af7126b69e87a 100644
+--- a/web/src/spaces/ui/SpaceView.tsx
++++ b/web/src/spaces/ui/SpaceView.tsx
+@@ -114,6 +114,7 @@ function PublishedSpace({
+   ticketsViewerId,
+   ticketsActive,
+   hostedComposer,
++  onScrolledAway,
+ }: {
+   space: Space;
+   revision: string;
+@@ -125,6 +126,7 @@ function PublishedSpace({
+   ticketsViewerId?: SpaceFrameProps["ticketsViewerId"];
+   ticketsActive?: SpaceFrameProps["ticketsActive"];
+   hostedComposer?: SpaceFrameProps["hostedComposer"];
++  onScrolledAway?: SpaceFrameProps["onScrolledAway"];
+ }) {
+   // Once the viewer has used the page, it keeps the content on screen until they reload. A newer
+   // version, or a refresh of this one, would otherwise remount the frame and clear what they typed.
+@@ -443,6 +445,7 @@ function PublishedSpace({
+                 ticketsViewerId={ticketsViewerId}
+                 ticketsActive={ticketsActive}
+                 hostedComposer={hostedComposer}
++                onScrolledAway={standby ? undefined : onScrolledAway}
+               />
+             </div>
+           );
+@@ -473,6 +476,8 @@ export interface SpaceViewProps {
+   ticketsActive?: SpaceFrameProps["ticketsActive"];
+   /** Reply opens this session composer over the space instead of leaving the page. */
+   hostedComposer?: SpaceFrameProps["hostedComposer"];
++  /** Told as its page is scrolled down (true) or back up (false), to roll the bar above it. */
++  onScrolledAway?: SpaceFrameProps["onScrolledAway"];
+ }
+ 
+ export function SpaceView({
+@@ -488,6 +493,7 @@ export function SpaceView({
+   ticketsViewerId,
+   ticketsActive,
+   hostedComposer,
++  onScrolledAway,
+ }: SpaceViewProps) {
+   const navigate = useSpaceNavigate();
+   const queryClient = useQueryClient();
+@@ -568,6 +574,7 @@ export function SpaceView({
+               ticketsViewerId={ticketsViewerId}
+               ticketsActive={ticketsActive}
+               hostedComposer={hostedComposer}
++              onScrolledAway={onScrolledAway}
+             />
+           ) : (
+             <SpaceBuildingState
